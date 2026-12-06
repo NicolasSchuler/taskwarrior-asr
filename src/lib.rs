@@ -344,7 +344,10 @@ enum StageResult<T> {
 }
 
 pub(crate) enum ReviewDecision {
-    Commit(Vec<StructuredItem>),
+    Commit {
+        items: Vec<StructuredItem>,
+        transcript: Option<String>,
+    },
     ReRecord,
     Cancel,
 }
@@ -715,7 +718,10 @@ async fn run_voice_flow(
         .await;
 
         match decision {
-            Ok(ReviewDecision::Commit(items)) => {
+            Ok(ReviewDecision::Commit {
+                items,
+                transcript: edited_transcript,
+            }) => {
                 guard.restore();
                 commit_and_finalize(
                     &mut renderer,
@@ -725,6 +731,7 @@ async fn run_voice_flow(
                     state_dir,
                     cwd,
                     &items,
+                    edited_transcript.as_deref(),
                     Some(&transcript),
                     true,
                     metrics,
@@ -852,7 +859,10 @@ async fn run_text_string_flow(
     .await;
 
     match decision {
-        Ok(ReviewDecision::Commit(items)) => {
+        Ok(ReviewDecision::Commit {
+            items,
+            transcript: edited_transcript,
+        }) => {
             guard.restore();
             commit_and_finalize(
                 &mut renderer,
@@ -862,6 +872,7 @@ async fn run_text_string_flow(
                 state_dir,
                 cwd,
                 &items,
+                edited_transcript.as_deref(),
                 Some(trimmed),
                 preserve_transcript_on_total_failure,
                 metrics,
@@ -1233,6 +1244,8 @@ pub(crate) fn review_items_interactive(
     allow_rerecord: bool,
 ) -> anyhow::Result<ReviewDecision> {
     let repo_badge = ctx.badge_label();
+    let mut current_transcript = transcript_preview.map(ToString::to_string);
+    let mut active_commit_opts = commit_opts.clone();
 
     if cli.yes {
         if let Some(w) = combined_warning
@@ -1240,7 +1253,10 @@ pub(crate) fn review_items_interactive(
         {
             eprintln!("{} {w}", style::amber(ui.color, "⚠"));
         }
-        return Ok(ReviewDecision::Commit(items));
+        return Ok(ReviewDecision::Commit {
+            items,
+            transcript: current_transcript,
+        });
     }
 
     // Decoupled confirmation safety:
@@ -1249,7 +1265,12 @@ pub(crate) fn review_items_interactive(
     // - Non-TTY / `--json` without `--yes` → refuse silent commit with an actionable error!
     if !ui.is_tty {
         if ui.can_prompt && !cli.json {
-            return confirm_plain_commit(&items, commit_opts, combined_warning);
+            return confirm_plain_commit(
+                &items,
+                current_transcript,
+                &active_commit_opts,
+                combined_warning,
+            );
         }
         bail!(
             "refusing to commit {} item(s) without confirmation in non-interactive mode (pass --yes to commit automatically)",
@@ -1273,9 +1294,9 @@ pub(crate) fn review_items_interactive(
         }
         let banner = inline_notice.as_deref().or(combined_warning);
         let frame = render_review_frame(
-            transcript_preview,
+            current_transcript.as_deref(),
             &items,
-            commit_opts,
+            &active_commit_opts,
             repo_badge.as_deref(),
             &view_state,
             banner,
@@ -1305,7 +1326,10 @@ pub(crate) fn review_items_interactive(
                         );
                         continue;
                     }
-                    return Ok(ReviewDecision::Commit(selected_items));
+                    return Ok(ReviewDecision::Commit {
+                        items: selected_items,
+                        transcript: current_transcript,
+                    });
                 }
                 (KeyCode::Up, _) | (KeyCode::Char('k'), _) if is_nav && items.len() > 1 => {
                     view_state.select_prev(items.len());
@@ -1370,9 +1394,21 @@ pub(crate) fn review_items_interactive(
                 (KeyCode::Char('e') | KeyCode::Char('E'), _) if is_press => {
                     renderer.clear()?;
                     guard.restore();
-                    match edit_items_in_editor(state_dir, &items, &cfg.behavior.default_due_time) {
+                    match edit_items_in_editor(
+                        state_dir,
+                        &items,
+                        current_transcript.as_deref(),
+                        cfg.behavior.annotate_transcript,
+                        &cfg.behavior.default_due_time,
+                    ) {
                         Ok(edited) => {
-                            items = edited;
+                            items = edited.items;
+                            current_transcript = edited.transcript;
+                            active_commit_opts.raw_transcript = cfg
+                                .behavior
+                                .annotate_transcript
+                                .then(|| current_transcript.clone())
+                                .flatten();
                             view_state.sync_after_edit(items.len());
                             view_state.related_hints =
                                 compute_related_hints(&items, open_tasks, recent_findings);
@@ -1403,6 +1439,7 @@ pub(crate) fn review_items_interactive(
 
 fn confirm_plain_commit(
     items: &[StructuredItem],
+    transcript: Option<String>,
     commit_opts: &CommitOptions,
     warning: Option<&str>,
 ) -> anyhow::Result<ReviewDecision> {
@@ -1454,7 +1491,10 @@ fn confirm_plain_commit(
     }
     let trimmed = answer.trim().to_ascii_lowercase();
     if trimmed.is_empty() || trimmed == "y" || trimmed == "yes" {
-        Ok(ReviewDecision::Commit(items.to_vec()))
+        Ok(ReviewDecision::Commit {
+            items: items.to_vec(),
+            transcript,
+        })
     } else {
         Ok(ReviewDecision::Cancel)
     }
@@ -1469,7 +1509,8 @@ fn commit_and_finalize(
     state_dir: &Path,
     cwd: &Path,
     items: &[StructuredItem],
-    raw_transcript: Option<&str>,
+    annotation_transcript: Option<&str>,
+    fallback_transcript: Option<&str>,
     preserve_transcript_on_total_failure: bool,
     mut metrics: RunMetrics,
     cli: &Cli,
@@ -1485,7 +1526,7 @@ fn commit_and_finalize(
         raw_transcript: cfg
             .behavior
             .annotate_transcript
-            .then(|| raw_transcript.map(ToString::to_string))
+            .then(|| annotation_transcript.map(ToString::to_string))
             .flatten(),
         source_annotation: None,
         git_ref: cfg
@@ -1555,7 +1596,9 @@ fn commit_and_finalize(
                 cfg.behavior.record_metrics,
                 &metrics.into_record("commit_error"),
             );
-            if preserve_transcript_on_total_failure && let Some(txt) = raw_transcript {
+            if preserve_transcript_on_total_failure
+                && let Some(txt) = annotation_transcript.or(fallback_transcript)
+            {
                 let meta = FailedCaptureMeta {
                     project: ctx.project.clone(),
                     cwd: ctx.repo_root.as_deref().unwrap_or(cwd).to_path_buf(),
@@ -1688,7 +1731,10 @@ fn run_items_retry_flow(
     );
 
     match decision {
-        Ok(ReviewDecision::Commit(selected)) => {
+        Ok(ReviewDecision::Commit {
+            items: selected,
+            transcript: edited_transcript,
+        }) => {
             guard.restore();
             commit_and_finalize(
                 &mut renderer,
@@ -1698,6 +1744,7 @@ fn run_items_retry_flow(
                 state_dir,
                 cwd,
                 &selected,
+                edited_transcript.as_deref(),
                 None,
                 false,
                 metrics,
@@ -2185,7 +2232,15 @@ async fn run_ask_flow(
 
 #[derive(Debug, Serialize, Deserialize)]
 struct EditableDocument {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript: Option<String>,
     items: Vec<StructuredItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedReviewDraft {
+    pub transcript: Option<String>,
+    pub items: Vec<StructuredItem>,
 }
 
 /// Split an `$EDITOR` / `$VISUAL` string respecting single/double quotes and backslash escapes.
@@ -2219,22 +2274,47 @@ pub fn split_editor_command(raw: &str) -> Vec<String> {
     tokens
 }
 
-/// Open proposed items in `$EDITOR` as cleanly formatted TOML (accepting TOML or JSON on save).
-/// Uses a `0600` temp file inside `state_dir/tmp/` and preserves the file on parse error so
-/// user edits are never lost.
+fn format_editable_draft(
+    items: &[StructuredItem],
+    transcript: Option<&str>,
+    annotate_transcript: bool,
+) -> anyhow::Result<String> {
+    let doc = EditableDocument {
+        transcript: transcript
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        items: items.to_vec(),
+    };
+    let transcript_note = if doc.transcript.is_some() {
+        if annotate_transcript {
+            "# `transcript` is attached as a Taskwarrior annotation (edit it, or clear/delete it to skip).\n"
+        } else {
+            "# `transcript` is shown for reference (set `behavior.annotate_transcript = true` to attach it).\n"
+        }
+    } else {
+        ""
+    };
+    let header = format!(
+        "# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
+         # kind = \"todo\" | \"finding\" | \"complete\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n\
+         # priority = \"H\" | \"M\" | \"L\" | due = \"YYYY-MM-DD\" | wait = \"YYYY-MM-DD\" | project = \"\" (global)\n\
+         {transcript_note}\n"
+    );
+    Ok(format!("{header}{}", toml::to_string_pretty(&doc)?))
+}
+
+/// Open proposed items (and optional raw transcript) in `$EDITOR` as cleanly formatted TOML
+/// (accepting TOML or JSON on save). Uses a `0600` temp file inside `state_dir/tmp/` and
+/// preserves the file on parse error so user edits are never lost.
 fn edit_items_in_editor(
     state_dir: &Path,
     items: &[StructuredItem],
+    transcript: Option<&str>,
+    annotate_transcript: bool,
     default_due_time: &str,
-) -> anyhow::Result<Vec<StructuredItem>> {
-    let doc = EditableDocument {
-        items: items.to_vec(),
-    };
-    let header = "\
-# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
-# kind = \"todo\" | \"finding\" | \"complete\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n\
-# priority = \"H\" | \"M\" | \"L\" | due = \"YYYY-MM-DD\" | wait = \"YYYY-MM-DD\" | project = \"\" (global)\n\n";
-    let body = format!("{header}{}", toml::to_string_pretty(&doc)?);
+) -> anyhow::Result<EditedReviewDraft> {
+    let body = format_editable_draft(items, transcript, annotate_transcript)?;
 
     let tmp_dir = state_dir.join("tmp");
     ensure_private_dir(&tmp_dir)?;
@@ -2264,7 +2344,7 @@ fn edit_items_in_editor(
         bail!("editor exited with non-zero status");
     }
 
-    match parse_edited_items(&edited, default_due_time) {
+    match parse_edited_document(&edited, default_due_time) {
         Ok(parsed) => {
             let _ = fs::remove_file(&tmp_path);
             Ok(parsed)
@@ -2280,6 +2360,13 @@ pub fn parse_edited_items(
     raw: &str,
     default_due_time: &str,
 ) -> anyhow::Result<Vec<StructuredItem>> {
+    Ok(parse_edited_document(raw, default_due_time)?.items)
+}
+
+pub fn parse_edited_document(
+    raw: &str,
+    default_due_time: &str,
+) -> anyhow::Result<EditedReviewDraft> {
     let trimmed = raw.trim();
     let parsed: EditableDocument = if trimmed.starts_with('{') {
         serde_json::from_str(trimmed)?
@@ -2289,6 +2376,11 @@ pub fn parse_edited_items(
     if parsed.items.is_empty() {
         bail!("items list cannot be empty");
     }
+
+    let transcript = parsed
+        .transcript
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut out = Vec::with_capacity(parsed.items.len());
     for mut item in parsed.items {
@@ -2332,7 +2424,10 @@ pub fn parse_edited_items(
             .collect();
         out.push(item);
     }
-    Ok(out)
+    Ok(EditedReviewDraft {
+        transcript,
+        items: out,
+    })
 }
 
 #[cfg(test)]
@@ -2364,10 +2459,56 @@ description = ""
         assert_eq!(items[1].kind, ItemKind::Complete);
         assert_eq!(items[1].target.as_deref(), Some("42"));
 
-        let json_doc = r#"{"items":[{"kind":"finding","description":"LoRA r=16 matched full FT","tags":["lora"]}]}"#;
-        let items2 = parse_edited_items(json_doc, "23:59:59").unwrap();
-        assert_eq!(items2.len(), 1);
-        assert_eq!(items2[0].kind, ItemKind::Finding);
+        let json_doc = r#"{"transcript":"LoRA rank 16 matched full finetuning","items":[{"kind":"finding","description":"LoRA r=16 matched full FT","tags":["lora"]}]}"#;
+        let draft = parse_edited_document(json_doc, "23:59:59").unwrap();
+        assert_eq!(
+            draft.transcript.as_deref(),
+            Some("LoRA rank 16 matched full finetuning")
+        );
+        assert_eq!(draft.items.len(), 1);
+        assert_eq!(draft.items[0].kind, ItemKind::Finding);
+    }
+
+    #[test]
+    fn editable_draft_includes_and_roundtrips_raw_transcript() {
+        let items = vec![StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Run final eval".into(),
+            target: None,
+            project: None,
+            due: Some("2026-12-12T23:59:59".into()),
+            wait: None,
+            priority: Some(Priority::H),
+            tags: vec!["eval".into()],
+        }];
+
+        let rendered = format_editable_draft(
+            &items,
+            Some("Remember to run the final eval by Saturday"),
+            true,
+        )
+        .unwrap();
+        assert!(rendered.contains("transcript = \"Remember to run the final eval by Saturday\""));
+        assert!(rendered.contains("[[items]]"));
+
+        let parsed = parse_edited_document(&rendered, "23:59:59").unwrap();
+        assert_eq!(
+            parsed.transcript.as_deref(),
+            Some("Remember to run the final eval by Saturday")
+        );
+        assert_eq!(parsed.items.len(), 1);
+
+        // Clearing transcript to "" suppresses it cleanly.
+        let cleared = rendered.replace(
+            "transcript = \"Remember to run the final eval by Saturday\"",
+            "transcript = \"\"",
+        );
+        let parsed_cleared = parse_edited_document(&cleared, "23:59:59").unwrap();
+        assert_eq!(parsed_cleared.transcript, None);
+
+        // When no transcript exists (e.g. meeting review), `transcript` is omitted.
+        let no_tx = format_editable_draft(&items, None, true).unwrap();
+        assert!(!no_tx.contains("transcript ="));
     }
 
     #[test]

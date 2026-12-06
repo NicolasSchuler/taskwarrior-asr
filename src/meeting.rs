@@ -2387,7 +2387,10 @@ async fn summarize_review_and_commit_meeting(
         )?;
 
         match decision {
-            ReviewDecision::Commit(selected_items) => {
+            ReviewDecision::Commit {
+                items: selected_items,
+                ..
+            } => {
                 guard.restore();
                 tw.reset_call_count();
                 let commit_t0 = Instant::now();
