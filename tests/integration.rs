@@ -1531,3 +1531,75 @@ fn mcp_sigterm_exits_cleanly_with_stdin_open_and_honors_project_flag() {
         "expected clean exit on SIGTERM, got {status}"
     );
 }
+
+#[tokio::test]
+async fn voice_file_with_no_project_ignores_git_repo_project() {
+    if !task_installed() {
+        return;
+    }
+
+    let asr_server = MockServer::start().await;
+    let llm_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "text": "Buy milk on the way home"
+        })))
+        .mount(&asr_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "items": [{
+                            "kind": "todo",
+                            "description": "Buy milk on the way home",
+                            "tags": ["errands"]
+                        }]
+                    })).unwrap()
+                }
+            }]
+        })))
+        .mount(&llm_server)
+        .await;
+
+    let env = IsolatedEnv::new(
+        &format!("{}/v1", asr_server.uri()),
+        &format!("{}/v1", llm_server.uri()),
+    );
+    let wav_path = write_test_wav(&env.repo);
+
+    let output = env
+        .cmd()
+        .args([
+            "--no-project",
+            "--yes",
+            "--plain",
+            "--json",
+            "--file",
+            wav_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run taskvoice --no-project");
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let batch: Value = serde_json::from_slice(&output.stdout).expect("valid json output");
+    assert_eq!(batch["items"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["items"][0]["project"], Value::Null);
+    assert_eq!(
+        batch["items"][0]["description"],
+        "Buy milk on the way home"
+    );
+    // Repo sync_markdown must not be created/touched when --no-project is used.
+    assert!(!env.repo.join(".taskvoice/TASKS.md").exists());
+}

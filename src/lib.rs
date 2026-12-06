@@ -93,7 +93,10 @@ pub async fn run_with_start_and_notify(
         return init::run_init(cli.config.as_deref(), ui.color);
     }
 
-    let cfg = Config::load(cli.config.as_deref())?;
+    let mut cfg = Config::load(cli.config.as_deref())?;
+    if cli.no_project {
+        cfg.behavior.auto_detect_repo = false;
+    }
     let state = state_dir()?;
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ui = UiContext::detect(cli.plain, cli.json, cfg.ui.animations);

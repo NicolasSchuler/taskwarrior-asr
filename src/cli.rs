@@ -28,8 +28,18 @@ pub struct Cli {
     pub overlay: bool,
 
     /// Override the detected Taskwarrior project name.
-    #[arg(short = 'p', long, global = true, value_name = "PROJECT")]
+    #[arg(
+        short = 'p',
+        long,
+        global = true,
+        value_name = "PROJECT",
+        conflicts_with = "no_project"
+    )]
     pub project: Option<String>,
+
+    /// Disable automatic Git repository project binding (record/operate globally).
+    #[arg(long, global = true)]
+    pub no_project: bool,
 
     /// Suppress desktop and Kitty OSC 99 notifications.
     #[arg(long, global = true)]
@@ -519,4 +529,27 @@ pub enum InstallTarget {
     Shell,
     Hotkey,
     Agy,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_project_flag_parses_and_conflicts_with_project() {
+        let cli = Cli::try_parse_from(["taskvoice", "--overlay", "--no-project"]).unwrap();
+        assert!(cli.overlay);
+        assert!(cli.no_project);
+        assert!(cli.project.is_none());
+
+        let cli_rec =
+            Cli::try_parse_from(["taskvoice", "record", "--no-project", "--overlay"]).unwrap();
+        assert!(cli_rec.no_project);
+        assert!(cli_rec.overlay);
+
+        assert!(
+            Cli::try_parse_from(["taskvoice", "--no-project", "--project", "demo"]).is_err(),
+            "--no-project must conflict with --project"
+        );
+    }
 }

@@ -7,8 +7,9 @@ use crate::cli::InstallTarget;
 use crate::config::home_dir;
 
 pub const KITTY_SNIPPET: &str = "\
-# taskvoice overlays (fast voice capture & conversational recall)
+# taskvoice overlays (fast voice capture, global capture without repo project, & conversational recall)
 map ctrl+shift+v launch --type=overlay --cwd=current taskvoice --overlay
+map ctrl+shift+alt+v launch --type=overlay --cwd=current taskvoice --overlay --no-project
 map ctrl+shift+a launch --type=overlay --cwd=current taskvoice ask --overlay
 ";
 
@@ -198,6 +199,9 @@ mod tests {
     fn install_snippets_contain_expected_commands() {
         let kitty = run_install(InstallTarget::Kitty, false).unwrap();
         assert!(kitty.contains("launch --type=overlay --cwd=current taskvoice --overlay"));
+        assert!(
+            kitty.contains("launch --type=overlay --cwd=current taskvoice --overlay --no-project")
+        );
         assert!(kitty.contains("taskvoice ask --overlay"));
 
         let shell = run_install(InstallTarget::Shell, false).unwrap();
@@ -226,7 +230,11 @@ mod tests {
         let first = install_kitty_to_path(&conf).unwrap();
         assert!(first.contains("Appended"));
         let after_first = fs::read_to_string(&conf).unwrap();
-        assert_eq!(after_first.matches("taskvoice --overlay").count(), 1);
+        assert_eq!(after_first.matches("taskvoice --overlay\n").count(), 1);
+        assert_eq!(
+            after_first.matches("taskvoice --overlay --no-project\n").count(),
+            1
+        );
 
         let second = install_kitty_to_path(&conf).unwrap();
         assert!(second.contains("already present"));

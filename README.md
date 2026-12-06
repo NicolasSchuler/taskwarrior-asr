@@ -67,7 +67,7 @@ taskvoice
 | `taskvoice doctor [--skip-mic]` | Animated diagnostic checklist (Taskwarrior, mic, ASR, LLM JSON, Kitty/agy) |
 | `taskvoice install <kitty\|shell\|hotkey\|agy> [--apply]` | Print or install ready-to-use integration configs |
 
-**Useful global flags:** `-y` / `--yes` (commit without review), `--timings` (print stage waterfall), `--plain` (no ANSI/animations), `--json` (machine-readable JSON), `--overlay` (Kitty overlay exit handling), `-p <PROJECT>` (project override).
+**Useful global flags:** `-y` / `--yes` (commit without review), `--timings` (print stage waterfall), `--plain` (no ANSI/animations), `--json` (machine-readable JSON), `--overlay` (Kitty overlay exit handling), `-p <PROJECT>` (project override), `--no-project` (disable Git repo project scoping).
 
 ### Interactive Key Controls
 - **Recording:** `Enter` send · `Space` pause/resume · `Esc` / `Ctrl+C` cancel
@@ -173,6 +173,7 @@ Run `taskvoice install kitty --apply` (or add manually to `~/.config/kitty/kitty
 
 ```conf
 map ctrl+shift+v launch --type=overlay --cwd=current taskvoice --overlay
+map ctrl+shift+alt+v launch --type=overlay --cwd=current taskvoice --overlay --no-project
 map ctrl+shift+a launch --type=overlay --cwd=current taskvoice ask --overlay
 ```
 

@@ -481,6 +481,8 @@ pub fn run_toggle(
     }
     if let Some(proj) = &ctx.project {
         cmd.arg("--project").arg(proj);
+    } else if !cfg.behavior.auto_detect_repo {
+        cmd.arg("--no-project");
     }
     if !notify_enabled {
         cmd.arg("--no-notify");
