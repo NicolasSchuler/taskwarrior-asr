@@ -1,0 +1,234 @@
+use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::terminal;
+
+use crate::config::OverlayExit;
+
+const OVERLAY_NOTIFY_FLASH_MS: u64 = 450;
+
+/// Detect whether the current process is running inside a Kitty terminal.
+pub fn is_kitty() -> bool {
+    is_kitty_with(|k| std::env::var(k).ok())
+}
+
+pub fn is_kitty_with(env_lookup: impl Fn(&str) -> Option<String>) -> bool {
+    if env_lookup("KITTY_WINDOW_ID")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    env_lookup("TERM")
+        .map(|t| t.eq_ignore_ascii_case("xterm-kitty") || t.contains("kitty"))
+        .unwrap_or(false)
+}
+
+/// Detect whether the current process is running inside tmux (where raw Kitty OSC 99
+/// and keyboard enhancement sequences are swallowed or mangled without passthrough).
+pub fn is_tmux() -> bool {
+    is_tmux_with(|k| std::env::var(k).ok())
+}
+
+pub fn is_tmux_with(env_lookup: impl Fn(&str) -> Option<String>) -> bool {
+    env_lookup("TMUX")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Sanitize OSC 99 payload text by stripping ESC, BEL, and control characters
+/// so untrusted speech or task text can never inject terminal escape sequences.
+pub fn sanitize_osc99_payload(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Sanitize notification identifier (alphanumeric, `-`, `_`, `.`, `+`).
+pub fn sanitize_osc99_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "taskvoice".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Format a two-chunk Kitty OSC 99 desktop notification (title + body).
+///
+/// Format per Kitty OSC 99 protocol:
+/// `\x1b]99;i=<id>:p=title:d=0;<title>\x1b\\`
+/// `\x1b]99;i=<id>:p=body;<body>\x1b\\`
+pub fn format_osc99_notification(id: &str, title: &str, body: &str) -> String {
+    let safe_id = sanitize_osc99_id(id);
+    let safe_title = sanitize_osc99_payload(title);
+    let safe_body = sanitize_osc99_payload(body);
+
+    if safe_body.is_empty() {
+        format!("\x1b]99;i={safe_id}:p=title:d=1;{safe_title}\x1b\\")
+    } else {
+        format!(
+            "\x1b]99;i={safe_id}:p=title:d=0;{safe_title}\x1b\\\x1b]99;i={safe_id}:p=body;{safe_body}\x1b\\"
+        )
+    }
+}
+
+/// Emit a Kitty OSC 99 notification directly to stderr (or stdout) when attached to a TTY.
+/// Skips OSC 99 inside `tmux` so callers cleanly fall back to OS notifications.
+pub fn send_osc99_notification(id: &str, title: &str, body: &str) -> bool {
+    if !is_kitty() || is_tmux() {
+        return false;
+    }
+    let seq = format_osc99_notification(id, title, body);
+    if io::stderr().is_terminal() {
+        let mut err = io::stderr().lock();
+        if err.write_all(seq.as_bytes()).is_ok() && err.flush().is_ok() {
+            return true;
+        }
+    }
+    if io::stdout().is_terminal() {
+        let mut out = io::stdout().lock();
+        if out.write_all(seq.as_bytes()).is_ok() && out.flush().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Apply Kitty overlay exit policy (`notify` = interruptible 450ms flash, `pause` = wait for key,
+/// `instant` = return immediately) when `--overlay` is active.
+pub fn handle_overlay_exit(overlay: bool, mode: OverlayExit, plain: bool) {
+    if !overlay {
+        return;
+    }
+    match mode {
+        OverlayExit::Instant => {}
+        OverlayExit::Notify => {
+            wait_interruptible_flash(Duration::from_millis(OVERLAY_NOTIFY_FLASH_MS));
+        }
+        OverlayExit::Pause => {
+            wait_for_overlay_keypress(plain, "Press any key to close");
+        }
+    }
+}
+
+/// Keep a Kitty overlay open on error so the user can read the error message before closing.
+pub fn handle_overlay_error(overlay: bool, plain: bool) {
+    if !overlay {
+        return;
+    }
+    wait_for_overlay_keypress(plain, "Error above — press any key to close");
+}
+
+fn wait_interruptible_flash(duration: Duration) {
+    if !io::stdin().is_terminal() {
+        std::thread::sleep(duration);
+        return;
+    }
+    let raw_ok = terminal::enable_raw_mode().is_ok();
+    let deadline = Instant::now() + duration;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        match event::poll(remaining.min(Duration::from_millis(50))) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(k))
+                    if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            },
+            Ok(false) => continue,
+            Err(_) => break,
+        }
+    }
+    if raw_ok {
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+fn wait_for_overlay_keypress(plain: bool, prompt: &str) {
+    if !io::stdin().is_terminal() {
+        return;
+    }
+    if !plain {
+        let _ = write!(io::stderr(), "\x1b[2m{prompt}…\x1b[0m");
+    } else {
+        let _ = write!(io::stderr(), "{prompt}...");
+    }
+    let _ = io::stderr().flush();
+
+    let raw_ok = terminal::enable_raw_mode().is_ok();
+    loop {
+        match event::read() {
+            Ok(Event::Key(k)) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    if raw_ok {
+        let _ = terminal::disable_raw_mode();
+    }
+    let _ = writeln!(io::stderr());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_kitty_and_tmux_from_env() {
+        assert!(is_kitty_with(
+            |k| (k == "KITTY_WINDOW_ID").then(|| "7".into())
+        ));
+        assert!(is_kitty_with(
+            |k| (k == "TERM").then(|| "xterm-kitty".into())
+        ));
+        assert!(!is_kitty_with(
+            |k| (k == "TERM").then(|| "xterm-256color".into())
+        ));
+        assert!(!is_kitty_with(|_| None));
+
+        assert!(is_tmux_with(
+            |k| (k == "TMUX").then(|| "/tmp/tmux-1000/default,1,0".into())
+        ));
+        assert!(!is_tmux_with(|k| (k == "TMUX").then(|| "  ".into())));
+        assert!(!is_tmux_with(|_| None));
+    }
+
+    #[test]
+    fn formats_osc99_with_title_and_body_and_strips_escapes() {
+        let seq = format_osc99_notification(
+            "tv-42",
+            "taskvoice · saved\x1b[31m!",
+            "#42 Run ablation\n+finding Logged result",
+        );
+        assert_eq!(
+            seq,
+            "\x1b]99;i=tv-42:p=title:d=0;taskvoice · saved [31m!\x1b\\\x1b]99;i=tv-42:p=body;#42 Run ablation +finding Logged result\x1b\\"
+        );
+    }
+
+    #[test]
+    fn formats_osc99_title_only_when_body_empty() {
+        let seq = format_osc99_notification("rec", "Recording...", "");
+        assert_eq!(seq, "\x1b]99;i=rec:p=title:d=1;Recording...\x1b\\");
+    }
+}
