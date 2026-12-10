@@ -1,20 +1,33 @@
+//! Desktop notifications: Kitty OSC 99 when running in Kitty outside tmux, otherwise
+//! `osascript` on macOS or `notify-send` on Linux (nothing on other systems).
+//!
+//! Notifications are best effort: a missing backend or a failing notifier is ignored, and the
+//! notifier process is never waited for on the caller's thread. Title and body are flattened to
+//! one line and truncated before they reach any backend, and escaped for AppleScript or Pango
+//! markup as the backend requires.
+
 use std::process::{Command, Stdio};
 
 use uuid::Uuid;
 
 use crate::kitty;
-use crate::taskwarrior::{CommittedItem, ItemKind};
+use crate::taskwarrior::{CommittedItem, CommittedKind};
 
+/// Longest notification title, in characters (an ellipsis replaces the excess).
+const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
+/// Longest notification body, in characters (an ellipsis replaces the excess).
 const MAX_NOTIFICATION_BODY_CHARS: usize = 240;
+/// Committed items listed in a summary notification; the rest are counted as `(+N more)`.
+const MAX_NOTIFIED_ITEMS: usize = 4;
 
-/// Send a desktop notification with automatic Kitty OSC 99 preference (outside tmux) and OS
-/// fallback. Fails silently in headless environments where no notification backend is available.
+/// Send a desktop notification, preferring Kitty OSC 99 (outside tmux) and falling back to the
+/// OS notifier. Does nothing when `enabled` is false or no notification backend is available.
 pub fn send_notification(enabled: bool, title: &str, body: &str) {
     if !enabled {
         return;
     }
 
-    let safe_title = truncate_notification_text(title, 120);
+    let safe_title = truncate_notification_text(title, MAX_NOTIFICATION_TITLE_CHARS);
     let safe_body = truncate_notification_text(body, MAX_NOTIFICATION_BODY_CHARS);
 
     let id = format!("tv-{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -58,7 +71,8 @@ pub fn send_notification(enabled: bool, title: &str, body: &str) {
     }
 }
 
-/// Format a rich, compact notification summary for a batch of committed Taskwarrior items.
+/// Title and one-line body summarizing a batch of committed items: the first
+/// `MAX_NOTIFIED_ITEMS` with a kind marker and task ID, then a count of the rest.
 pub fn summarize_committed_items(
     items: &[CommittedItem],
     project: Option<&str>,
@@ -70,42 +84,50 @@ pub fn summarize_committed_items(
 
     let lines: Vec<String> = items
         .iter()
-        .take(4)
+        .take(MAX_NOTIFIED_ITEMS)
         .map(|item| {
             let prefix = match item.kind {
-                ItemKind::Todo => item
+                CommittedKind::Todo => item
                     .id
                     .map(|id| format!("#{id}"))
                     .unwrap_or_else(|| "+todo".to_string()),
-                ItemKind::Finding => "◆".to_string(),
-                ItemKind::Complete => item
+                CommittedKind::Finding => "◆".to_string(),
+                CommittedKind::Complete => item
                     .id
                     .map(|id| format!("✓#{id}"))
                     .unwrap_or_else(|| "✓".to_string()),
-                ItemKind::Update => item
+                CommittedKind::Update => item
                     .id
                     .map(|id| format!("✎#{id}"))
                     .unwrap_or_else(|| "✎".to_string()),
-                ItemKind::Annotate => item
+                CommittedKind::Annotate => item
                     .id
                     .map(|id| format!("📝#{id}"))
                     .unwrap_or_else(|| "📝".to_string()),
-                ItemKind::Start => item
+                CommittedKind::Start => item
                     .id
                     .map(|id| format!("▶#{id}"))
                     .unwrap_or_else(|| "▶".to_string()),
-                ItemKind::Stop => item
+                CommittedKind::Stop => item
                     .id
                     .map(|id| format!("■#{id}"))
                     .unwrap_or_else(|| "■".to_string()),
+                CommittedKind::Snooze => item
+                    .id
+                    .map(|id| format!("⏸#{id}"))
+                    .unwrap_or_else(|| "⏸".to_string()),
+                CommittedKind::Delete => item
+                    .id
+                    .map(|id| format!("✗#{id}"))
+                    .unwrap_or_else(|| "✗".to_string()),
             };
             format!("{prefix} {}", item.description)
         })
         .collect();
 
     let mut body = lines.join(" | ");
-    if items.len() > 4 {
-        body.push_str(&format!(" (+{} more)", items.len() - 4));
+    if items.len() > MAX_NOTIFIED_ITEMS {
+        body.push_str(&format!(" (+{} more)", items.len() - MAX_NOTIFIED_ITEMS));
     }
     (title, body)
 }
@@ -153,7 +175,7 @@ mod tests {
     fn summarize_formats_todos_findings_and_mutations() {
         let items = vec![
             CommittedItem {
-                kind: ItemKind::Todo,
+                kind: CommittedKind::Todo,
                 id: Some(42),
                 uuid: None,
                 description: "Benchmark RoPE".into(),
@@ -167,7 +189,7 @@ mod tests {
                 prior_state: None,
             },
             CommittedItem {
-                kind: ItemKind::Finding,
+                kind: CommittedKind::Finding,
                 id: None,
                 uuid: None,
                 description: "lr=1e-2 diverged".into(),
@@ -181,7 +203,7 @@ mod tests {
                 prior_state: None,
             },
             CommittedItem {
-                kind: ItemKind::Complete,
+                kind: CommittedKind::Complete,
                 id: Some(7),
                 uuid: None,
                 description: "Send camera-ready".into(),

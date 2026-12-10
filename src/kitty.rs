@@ -1,3 +1,11 @@
+//! Kitty terminal support: detecting Kitty and tmux, desktop notifications through Kitty's
+//! OSC 99 escape sequence, and how a `--overlay` window closes when the command is done.
+//!
+//! Notification text comes from speech and task descriptions, so everything placed in an OSC 99
+//! sequence goes through [`sanitize_osc99_payload`] / [`sanitize_osc99_id`] first. Inside tmux
+//! no OSC 99 is sent, so [`crate::notify`] falls back to the OS notifier. The overlay waits never
+//! block a process that received SIGTERM or SIGHUP.
+
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
@@ -6,6 +14,8 @@ use crossterm::terminal;
 
 use crate::config::OverlayExit;
 
+/// How long, in milliseconds, an overlay in `notify` exit mode stays open after the command
+/// finished, unless a key is pressed first.
 const OVERLAY_NOTIFY_FLASH_MS: u64 = 450;
 
 /// Detect whether the current process is running inside a Kitty terminal.
@@ -52,7 +62,8 @@ pub fn sanitize_osc99_payload(raw: &str) -> String {
         .join(" ")
 }
 
-/// Sanitize notification identifier (alphanumeric, `-`, `_`, `.`, `+`).
+/// Sanitize a notification identifier: keep ASCII alphanumerics, `-`, `_`, `.` and `+`, at most
+/// 48 characters; `taskvoice` when nothing is left.
 pub fn sanitize_osc99_id(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -66,11 +77,10 @@ pub fn sanitize_osc99_id(raw: &str) -> String {
     }
 }
 
-/// Format a two-chunk Kitty OSC 99 desktop notification (title + body).
-///
-/// Format per Kitty OSC 99 protocol:
-/// `\x1b]99;i=<id>:p=title:d=0;<title>\x1b\\`
-/// `\x1b]99;i=<id>:p=body;<body>\x1b\\`
+/// Format a Kitty OSC 99 desktop notification: a title chunk marked not done (`d=0`) followed
+/// by the body chunk,
+/// `\x1b]99;i=<id>:p=title:d=0;<title>\x1b\\` `\x1b]99;i=<id>:p=body;<body>\x1b\\`,
+/// or, when the sanitized body is empty, a single title chunk marked done (`d=1`).
 pub fn format_osc99_notification(id: &str, title: &str, body: &str) -> String {
     let safe_id = sanitize_osc99_id(id);
     let safe_title = sanitize_osc99_payload(title);
@@ -107,10 +117,12 @@ pub fn send_osc99_notification(id: &str, title: &str, body: &str) -> bool {
     false
 }
 
-/// Apply Kitty overlay exit policy (`notify` = interruptible 450ms flash, `pause` = wait for key,
-/// `instant` = return immediately) when `--overlay` is active.
+/// Apply the Kitty overlay exit policy when `--overlay` is active: `notify` stays open for
+/// `OVERLAY_NOTIFY_FLASH_MS` unless a key is pressed, `pause` waits for a key, `instant` returns
+/// immediately. After SIGTERM / SIGHUP it returns at once instead of waiting for a key nobody may
+/// be able to press.
 pub fn handle_overlay_exit(overlay: bool, mode: OverlayExit, plain: bool) {
-    if !overlay {
+    if !overlay || crate::termination_signal().is_some() {
         return;
     }
     match mode {
@@ -124,12 +136,19 @@ pub fn handle_overlay_exit(overlay: bool, mode: OverlayExit, plain: bool) {
     }
 }
 
-/// Keep a Kitty overlay open on error so the user can read the error message before closing.
+/// Keep a Kitty overlay open on error so the user can read the error message before closing
+/// (not after SIGTERM / SIGHUP: the process should exit at once).
 pub fn handle_overlay_error(overlay: bool, plain: bool) {
-    if !overlay {
+    hold_overlay_open(overlay, plain, "Error above — press any key to close");
+}
+
+/// Keep a Kitty overlay open with `prompt` until a key is pressed, so a message above it can be
+/// read (not after SIGTERM / SIGHUP: the process should exit at once).
+pub fn hold_overlay_open(overlay: bool, plain: bool, prompt: &str) {
+    if !overlay || crate::termination_signal().is_some() {
         return;
     }
-    wait_for_overlay_keypress(plain, "Error above — press any key to close");
+    wait_for_overlay_keypress(plain, prompt);
 }
 
 fn wait_interruptible_flash(duration: Duration) {

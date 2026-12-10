@@ -1,41 +1,84 @@
-use std::time::Duration;
+//! Client for an OpenAI-compatible chat-completions endpoint (`POST {base_url}/chat/completions`)
+//! and the validation that turns its replies into data the rest of the crate can trust.
+//!
+//! Three uses: structuring a capture transcript into [`StructuredItem`]s, analysing a meeting
+//! transcript (map-reduce over segments when it is too long for one prompt), and answering
+//! `taskvoice ask` questions from a context [`crate::qa`] builds. System prompts are constant;
+//! workspace data, custom instructions and transcripts go into the user message, which the
+//! prompts tell the model to treat as data. The constants below bound how much context a prompt
+//! carries. No `max_tokens` is sent, so reply length is up to the server.
+//!
+//! Replies are parsed leniently ([`extract_json_object`], harmless type variations) but validated
+//! strictly: dates, priorities and kinds must be valid, and when an open-task snapshot is given,
+//! a mutation's target must be in it and is pinned to that task's UUID. An invalid reply gets one
+//! repair request; if that fails too, structuring falls back to the raw transcript as one todo and
+//! meeting analysis to a record without a summary, so the LLM never loses a capture. This module
+//! does not call Taskwarrior or write files.
+
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Duration as ChronoDuration, Local};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::config::LlmConfig;
+use crate::http::{
+    Attempt, ConnectFailure, RetryPolicy, attempts_note, describe_connect_error,
+    error_body_excerpt, is_transient_send_error, is_transient_status, retry_after,
+    send_with_retries,
+};
 use crate::taskwarrior::{
     DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TwTask, normalize_due, sanitize_tag,
     validate_task_identifier,
 };
 
+/// Why a chat-completion request failed or its reply was unusable.
 #[derive(Debug, Error)]
 pub enum LlmError {
-    #[error("LLM authentication failed (HTTP 401): {hint}")]
+    /// The server answered HTTP 401 or 403. `hint` says where the API key was expected to come
+    /// from, without revealing it.
+    #[error("LLM authentication failed (HTTP 401/403): {hint}")]
     Unauthorized { hint: String },
 
+    /// The server answered HTTP 404 for the chat-completions URL.
     #[error("LLM endpoint or model not found (HTTP 404) at `{url}` (model `{model}`)")]
     NotFound { url: String, model: String },
 
+    /// The overall deadline (`llm.timeout_secs`, at least 5 s, covering all attempts) ran out
+    /// while sending or reading the response. Not retried.
     #[error("LLM request timed out after {timeout_secs}s against `{url}`")]
     Timeout { url: String, timeout_secs: u64 },
 
-    #[error("could not connect to LLM server at `{url}`: {details}")]
-    ConnectionFailed { url: String, details: String },
+    /// The request could not be delivered (connection refused, DNS, TLS, connect timeout, broken
+    /// send), or the HTTP client could not be built. `attempts` counts the sends made.
+    #[error("could not connect to LLM server at `{url}`{}: {details}", attempts_note(*attempts))]
+    ConnectionFailed {
+        url: String,
+        failure: ConnectFailure,
+        details: String,
+        attempts: u32,
+    },
 
-    #[error("LLM server returned HTTP {status} from `{url}`: {body}")]
+    /// Any other non-success status. `body` is the response body, trimmed and truncated.
+    #[error("LLM server returned HTTP {status} from `{url}`{}: {body}", attempts_note(*attempts))]
     HttpStatus {
         status: u16,
         url: String,
         body: String,
+        attempts: u32,
     },
 
+    /// The reply was unusable: unreadable body, malformed envelope, empty content, no JSON
+    /// found, or JSON that fails validation. The message names the field but never quotes
+    /// model-written strings.
     #[error("LLM returned invalid JSON structure: {0}")]
     InvalidSchema(String),
 }
 
+/// Token counts the server reported, summed over every request one operation made (repair and
+/// map-reduce requests included). `None` when the server did not report them. Part of the
+/// `ask --json` output and copied into perf records.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt_tokens: Option<u64>,
@@ -73,13 +116,17 @@ impl Default for WorkspaceSnapshot {
     }
 }
 
+/// A moment the user marked during a live meeting. Stored in the `bookmarks` array of a meeting's
+/// `session.json`; `note` is optional, so bookmarks without one still load.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MeetingBookmark {
+    /// Seconds of recorded audio (pauses excluded) before the mark.
     pub offset_secs: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
+/// One discussion topic of a [`MeetingAnalysis`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MeetingTopic {
     pub topic: String,
@@ -87,6 +134,9 @@ pub struct MeetingTopic {
     pub bullets: Vec<String>,
 }
 
+/// A validated meeting summary, or the summary-less fallback when the LLM failed. Stored as
+/// `analysis` in a meeting's `session.json`; every list is `#[serde(default)]` so a record
+/// missing one still loads, and fields added later must be too.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MeetingAnalysis {
     pub title: String,
@@ -172,28 +222,35 @@ impl StructureOutcome {
     }
 }
 
+/// One message of a chat-completions request (`role` is `system`, `user` or `assistant`).
 #[derive(Debug, Serialize, Clone)]
 struct ChatMessage {
     role: String,
     content: String,
 }
 
+/// Variables for the model's chat template, honoured by servers that support this extension;
+/// sent only to turn off thinking when `llm.disable_thinking` is set.
 #[derive(Debug, Serialize)]
 struct ChatTemplateKwargs {
     enable_thinking: bool,
 }
 
+/// Body of `POST /chat/completions`.
 #[derive(Debug, Serialize)]
 struct ChatRequest {
     model: String,
     messages: Vec<ChatMessage>,
     temperature: f32,
+    /// `llm.reasoning_effort`, sent only when configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
 }
 
+/// The parts of a chat-completions response that are read: the first choice's content and the
+/// optional usage. Other fields are ignored.
 #[derive(Debug, Deserialize)]
 struct ChatResponse {
     #[serde(default)]
@@ -218,49 +275,174 @@ struct ChatChoiceMessage {
     content: Option<String>,
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawPayloadEnvelope {
-    Wrapped { items: Vec<RawStructuredItem> },
-    Array(Vec<RawStructuredItem>),
-}
-
-#[derive(Debug, Deserialize)]
+/// One item as the model wrote it, before its values are validated. Built by
+/// [`RawStructuredItem::from_json`], which accepts the harmless type variations small models
+/// produce and names the item index and field of anything else.
+#[derive(Debug)]
 struct RawStructuredItem {
     kind: String,
-    #[serde(default)]
     description: String,
-    #[serde(default)]
     target: Option<String>,
-    #[serde(default)]
     project: Option<String>,
-    #[serde(default)]
     due: Option<String>,
-    #[serde(default)]
     wait: Option<String>,
-    #[serde(default)]
     priority: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     tags: Vec<String>,
+}
+
+impl RawStructuredItem {
+    /// Read item `idx` of the model's `items` list. Accepted variations: `null` for a field
+    /// with a default (empty description, no tags, ...), a JSON number as `target` (the prompt
+    /// shows open-task ids as numbers), and a single string where the tag list is expected.
+    /// Whether the values themselves are valid (kind, dates, priority, target in scope) is
+    /// checked afterwards by `validate_raw_items`.
+    fn from_json(idx: usize, value: Value) -> Result<Self, LlmError> {
+        let path = format!("item[{idx}]");
+        let Value::Object(mut obj) = value else {
+            return Err(schema_type_error(&path, "a JSON object", &value));
+        };
+        let kind = match obj.remove("kind") {
+            Some(Value::String(kind)) => kind,
+            None | Some(Value::Null) => {
+                return Err(LlmError::InvalidSchema(format!("{path}.kind is missing")));
+            }
+            Some(other) => {
+                return Err(schema_type_error(
+                    &format!("{path}.kind"),
+                    "a string",
+                    &other,
+                ));
+            }
+        };
+        let target = match obj.remove("target") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(target)) => Some(target),
+            Some(Value::Number(n)) if n.is_u64() || n.is_i64() => Some(n.to_string()),
+            Some(other) => {
+                return Err(schema_type_error(
+                    &format!("{path}.target"),
+                    "a task id or UUID string, or null",
+                    &other,
+                ));
+            }
+        };
+        let field = |name: &str| format!("{path}.{name}");
+        Ok(Self {
+            kind,
+            description: optional_string(
+                obj.remove("description"),
+                &field("description"),
+                "a string or null",
+            )?
+            .unwrap_or_default(),
+            target,
+            project: optional_string(obj.remove("project"), &field("project"), "a string or null")?,
+            due: optional_string(obj.remove("due"), &field("due"), "a date string or null")?,
+            wait: optional_string(obj.remove("wait"), &field("wait"), "a date string or null")?,
+            priority: optional_string(
+                obj.remove("priority"),
+                &field("priority"),
+                "\"H\", \"M\", \"L\" or null",
+            )?,
+            tags: string_list(obj.remove("tags"), &field("tags"))?,
+        })
+    }
+}
+
+/// Name a JSON value's type for a validation error. Strings, arrays and objects are named by
+/// type only, so model-written text (often derived from the transcript) stays out of the message.
+fn json_value_kind(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => format!("boolean `{b}`"),
+        Value::Number(n) => format!("number `{n}`"),
+        Value::String(_) => "a string".to_string(),
+        Value::Array(_) => "an array".to_string(),
+        Value::Object(_) => "an object".to_string(),
+    }
+}
+
+fn schema_type_error(path: &str, expected: &str, got: &Value) -> LlmError {
+    LlmError::InvalidSchema(format!(
+        "{path} must be {expected}, got {}",
+        json_value_kind(got)
+    ))
+}
+
+/// A string field where a missing field and `null` both mean "not set".
+fn optional_string(
+    value: Option<Value>,
+    path: &str,
+    expected: &str,
+) -> Result<Option<String>, LlmError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => Err(schema_type_error(path, expected, &other)),
+    }
+}
+
+/// The elements of a list field: a missing field or `null` is empty, and a single non-list
+/// value counts as a one-element list.
+fn list_values(value: Option<Value>) -> Vec<Value> {
+    match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) => values,
+        Some(single) => vec![single],
+    }
+}
+
+/// A list of strings, read leniently as described in [`list_values`].
+fn string_list(value: Option<Value>, path: &str) -> Result<Vec<String>, LlmError> {
+    list_values(value)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            Value::String(s) => Ok(s),
+            other => Err(schema_type_error(
+                &format!("{path}[{i}]"),
+                "a string",
+                &other,
+            )),
+        })
+        .collect()
+}
+
+fn raw_items_from_list(value: Option<Value>) -> Result<Vec<RawStructuredItem>, LlmError> {
+    list_values(value)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| RawStructuredItem::from_json(idx, item))
+        .collect()
+}
+
+/// Parse a JSON text the model returned; `what` names it in the error.
+fn parse_json_value(json_text: &str, what: &str) -> Result<Value, LlmError> {
+    serde_json::from_str(json_text)
+        .map_err(|e| LlmError::InvalidSchema(format!("{what} JSON deserialization error: {e}")))
+}
+
+/// Read a top-level JSON value as an object, naming `what` in the error.
+fn json_object(value: Value, what: &str) -> Result<serde_json::Map<String, Value>, LlmError> {
+    match value {
+        Value::Object(obj) => Ok(obj),
+        other => Err(schema_type_error(what, "a JSON object", &other)),
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
     config: LlmConfig,
+    retry: RetryPolicy,
 }
 
-/// Static system prompt kept completely invariant across invocations to maximize
-/// KV-cache prefix reuse on local servers (`llama.cpp`) and isolate untrusted workspace
-/// text cleanly inside the user message data block.
+/// The local servers suggested when a local LLM address refuses the connection.
+const LOCAL_LLM_SERVERS: &str = "llama.cpp/LLM";
+
+/// System prompt for structuring. It is identical on every call, so servers that cache prompt
+/// prefixes (such as llama.cpp) can reuse it; all workspace data and the transcript go into the
+/// user message.
 const STATIC_STRUCTURING_SYSTEM_PROMPT: &str = r#"You convert spoken or typed researcher/engineer notes into structured Taskwarrior actions.
 Return ONLY a single valid JSON object matching this exact schema (no markdown, no prose):
 {
@@ -344,33 +526,75 @@ Rules:
 - Preserve exact technical terms, numbers, names, and dates. Be concise and factual.
 - If a "Custom instructions:" block is provided in the user message, prioritize capturing details relevant to those instructions while staying factual and adhering strictly to the JSON schema."#;
 
+/// Longest meeting transcript, in characters, sent to the LLM in one prompt; longer ones are
+/// summarized segment by segment first (map-reduce).
 const MEETING_DIRECT_MAX_CHARS: usize = 32_000;
+/// Target segment length, in characters, for the map step of a long meeting transcript.
 const MEETING_MAP_CHUNK_CHARS: usize = 22_000;
+/// Smallest segment length, in characters, [`split_transcript_segments`] accepts as its cap.
+const MIN_SEGMENT_CHARS: usize = 500;
+/// Days, starting today, listed in the prompt's `calendar_14d` lookup table for resolving
+/// relative dates.
+const CALENDAR_DAYS: i64 = 14;
+/// Open tasks, most relevant first, listed in a structuring prompt.
+const STRUCTURING_OPEN_TASKS: usize = 15;
+/// Open tasks, most relevant first, listed in a meeting-analysis prompt.
+const MEETING_OPEN_TASKS: usize = 25;
+/// Existing Taskwarrior project names listed in a structuring or meeting prompt.
+const PROMPT_PROJECTS: usize = 25;
+/// Existing Taskwarrior tags listed in a structuring or meeting prompt.
+const PROMPT_TAGS: usize = 30;
+/// Sampling temperature of the first structuring request.
+const STRUCTURING_TEMPERATURE: f32 = 0.1;
+/// Sampling temperature of each map-step request for a long meeting.
+const MEETING_MAP_TEMPERATURE: f32 = 0.1;
+/// Sampling temperature of the meeting-analysis request.
+const MEETING_TEMPERATURE: f32 = 0.15;
+/// Sampling temperature of every repair request sent after a reply failed validation.
+const REPAIR_TEMPERATURE: f32 = 0.0;
+/// Sampling temperature of `taskvoice ask` answers.
+const ANSWER_TEMPERATURE: f32 = 0.2;
+/// Sampling temperature of the `taskvoice doctor` probe.
+const DOCTOR_PROBE_TEMPERATURE: f32 = 0.0;
 
 impl LlmClient {
     pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(config.timeout_secs.max(5)))
-            .build()
-            .map_err(|e| LlmError::ConnectionFailed {
+        let http = crate::asr::build_http_client(config.timeout_secs).map_err(|e| {
+            LlmError::ConnectionFailed {
                 url: config.base_url.clone(),
-                details: e.to_string(),
-            })?;
-        Ok(Self { http, config })
+                failure: ConnectFailure::Other,
+                details: format!("could not set up the HTTP client: {e}"),
+                attempts: 1,
+            }
+        })?;
+        Ok(Self::with_http_client(config, http))
     }
 
     pub fn with_http_client(config: LlmConfig, http: reqwest::Client) -> Self {
-        Self { http, config }
+        Self {
+            http,
+            config,
+            retry: RetryPolicy::default(),
+        }
     }
 
+    /// A client whose request deadline is at least `timeout_secs` (it never shortens the
+    /// configured one).
     pub fn with_timeout_secs(&self, timeout_secs: u64) -> Self {
         let mut cfg = self.config.clone();
         cfg.timeout_secs = timeout_secs.max(cfg.timeout_secs);
         Self {
             http: self.http.clone(),
             config: cfg,
+            retry: self.retry,
         }
+    }
+
+    /// Shrink the retry waits so retry tests stay fast.
+    #[cfg(test)]
+    pub(crate) fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     pub fn chat_url(&self) -> String {
@@ -388,19 +612,20 @@ impl LlmClient {
         STATIC_STRUCTURING_SYSTEM_PROMPT.to_string()
     }
 
-    /// Build the structured user message carrying a 14-day calendar lookup table, workspace
-    /// data (projects, tags, top open tasks, domain vocabulary), and the raw utterance.
+    /// Build the user message: a calendar lookup table for the next `CALENDAR_DAYS` days,
+    /// workspace data (projects, tags, the most relevant open tasks, domain vocabulary), custom
+    /// instructions if any, and the utterance.
     pub fn build_structuring_user_prompt(transcript: &str, ctx: &WorkspaceSnapshot) -> String {
         let today = ctx.now.date_naive();
-        let calendar_14d: Vec<String> = (0..14)
+        let calendar_14d: Vec<String> = (0..CALENDAR_DAYS)
             .map(|d| {
                 let date = today + ChronoDuration::days(d);
                 format!("{} {}", date.format("%a"), date.format("%Y-%m-%d"))
             })
             .collect();
 
-        // Rank open tasks so tasks sharing words with the transcript appear first (top 15).
-        let ranked_tasks = rank_relevant_tasks(&ctx.open_tasks, transcript, 15);
+        // Open tasks sharing words with the transcript come first.
+        let ranked_tasks = rank_relevant_tasks(&ctx.open_tasks, transcript, STRUCTURING_OPEN_TASKS);
         let open_views: Vec<serde_json::Value> = ranked_tasks
             .into_iter()
             .map(|t| {
@@ -421,8 +646,8 @@ impl LlmClient {
             "finding_tag": ctx.finding_tag,
             "default_tags": ctx.default_tags,
             "vocabulary": ctx.vocabulary,
-            "existing_projects": ctx.existing_projects.iter().take(25).collect::<Vec<_>>(),
-            "existing_tags": ctx.existing_tags.iter().take(30).collect::<Vec<_>>(),
+            "existing_projects": ctx.existing_projects.iter().take(PROMPT_PROJECTS).collect::<Vec<_>>(),
+            "existing_tags": ctx.existing_tags.iter().take(PROMPT_TAGS).collect::<Vec<_>>(),
             "open_tasks": open_views,
         });
 
@@ -462,55 +687,85 @@ impl LlmClient {
             }),
         };
 
-        let mut req = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(self.config.timeout_secs.max(5)))
-            .json(&req_body);
-        if let Some(key) = self.config.resolve_api_key() {
-            req = req.bearer_auth(key);
-        }
-
-        let resp = req.send().await.map_err(|e| {
-            if e.is_timeout() {
-                LlmError::Timeout {
-                    url: url.clone(),
-                    timeout_secs: self.config.timeout_secs,
-                }
-            } else {
-                LlmError::ConnectionFailed {
-                    url: url.clone(),
-                    details: if e.is_connect() {
-                        "connection refused (is your local llama.cpp/LLM server running?)".into()
-                    } else {
-                        e.to_string()
-                    },
-                }
+        // One deadline covers every attempt, so retries never make a call wait longer.
+        let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
+        let api_key = self.config.resolve_api_key();
+        let (url, req_body, api_key) = (&url, &req_body, &api_key);
+        let body = send_with_retries(self.retry, deadline, |attempt, remaining| async move {
+            let mut req = self.http.post(url).timeout(remaining).json(req_body);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
             }
-        })?;
+            let timeout = || LlmError::Timeout {
+                url: url.clone(),
+                timeout_secs: deadline.as_secs(),
+            };
 
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            LlmError::InvalidSchema(format!("failed reading LLM response body: {e}"))
-        })?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(LlmError::Unauthorized {
-                hint: self.config.api_key_hint(),
-            });
-        }
-        if status.as_u16() == 404 {
-            return Err(LlmError::NotFound {
-                url,
-                model: self.config.model.clone(),
-            });
-        }
-        if !status.is_success() {
-            return Err(LlmError::HttpStatus {
-                status: status.as_u16(),
-                url,
-                body: truncate_str(&body, 240),
-            });
-        }
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(e) if e.is_timeout() && !e.is_connect() => {
+                    return Attempt::Finished(Err(timeout()));
+                }
+                Err(e) => {
+                    let (failure, details) = describe_connect_error(&e, url, LOCAL_LLM_SERVERS);
+                    let error = LlmError::ConnectionFailed {
+                        url: url.clone(),
+                        failure,
+                        details,
+                        attempts: attempt,
+                    };
+                    return if is_transient_send_error(&e, failure) {
+                        Attempt::Transient {
+                            error,
+                            retry_after: None,
+                        }
+                    } else {
+                        Attempt::Finished(Err(error))
+                    };
+                }
+            };
+
+            let status = resp.status();
+            let wait = retry_after(resp.headers(), SystemTime::now());
+            let body = match resp.text().await {
+                Ok(body) => body,
+                Err(e) if e.is_timeout() => return Attempt::Finished(Err(timeout())),
+                Err(e) => {
+                    return Attempt::Finished(Err(LlmError::InvalidSchema(format!(
+                        "failed reading LLM response body: {e}"
+                    ))));
+                }
+            };
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                return Attempt::Finished(Err(LlmError::Unauthorized {
+                    hint: self.config.api_key_hint(),
+                }));
+            }
+            if status.as_u16() == 404 {
+                return Attempt::Finished(Err(LlmError::NotFound {
+                    url: url.clone(),
+                    model: self.config.model.clone(),
+                }));
+            }
+            if !status.is_success() {
+                let error = LlmError::HttpStatus {
+                    status: status.as_u16(),
+                    url: url.clone(),
+                    body: error_body_excerpt(&body, 240),
+                    attempts: attempt,
+                };
+                return if is_transient_status(status) {
+                    Attempt::Transient {
+                        error,
+                        retry_after: wait,
+                    }
+                } else {
+                    Attempt::Finished(Err(error))
+                };
+            }
+            Attempt::Finished(Ok(body))
+        })
+        .await?;
 
         let parsed: ChatResponse = serde_json::from_str(&body).map_err(|e| {
             LlmError::InvalidSchema(format!("malformed chat completion envelope: {e}"))
@@ -552,7 +807,10 @@ impl LlmClient {
             },
         ];
 
-        let (first_reply, usage1) = match self.chat_complete(initial_messages.clone(), 0.1).await {
+        let (first_reply, usage1) = match self
+            .chat_complete(initial_messages.clone(), STRUCTURING_TEMPERATURE)
+            .await
+        {
             Ok(pair) => pair,
             Err(err) => {
                 return StructureOutcome::Fallback {
@@ -587,7 +845,10 @@ impl LlmClient {
                     ),
                 });
 
-                match self.chat_complete(repair_messages, 0.0).await {
+                match self
+                    .chat_complete(repair_messages, REPAIR_TEMPERATURE)
+                    .await
+                {
                     Ok((repaired_reply, usage2)) => {
                         let combined = merge_usage(usage1, usage2);
                         match parse_and_validate_items_in_snapshot(
@@ -629,14 +890,14 @@ impl LlmClient {
         ctx: &WorkspaceSnapshot,
     ) -> String {
         let today = ctx.now.date_naive();
-        let calendar_14d: Vec<String> = (0..14)
+        let calendar_14d: Vec<String> = (0..CALENDAR_DAYS)
             .map(|d| {
                 let date = today + ChronoDuration::days(d);
                 format!("{} {}", date.format("%a"), date.format("%Y-%m-%d"))
             })
             .collect();
 
-        let ranked_tasks = rank_relevant_tasks(&ctx.open_tasks, transcript, 25);
+        let ranked_tasks = rank_relevant_tasks(&ctx.open_tasks, transcript, MEETING_OPEN_TASKS);
         let open_views: Vec<serde_json::Value> = ranked_tasks
             .into_iter()
             .map(|t| {
@@ -678,8 +939,8 @@ impl LlmClient {
                 "finding_tag": ctx.finding_tag,
                 "default_tags": ctx.default_tags,
                 "vocabulary": ctx.vocabulary,
-                "existing_projects": ctx.existing_projects.iter().take(25).collect::<Vec<_>>(),
-                "existing_tags": ctx.existing_tags.iter().take(30).collect::<Vec<_>>(),
+                "existing_projects": ctx.existing_projects.iter().take(PROMPT_PROJECTS).collect::<Vec<_>>(),
+                "existing_tags": ctx.existing_tags.iter().take(PROMPT_TAGS).collect::<Vec<_>>(),
                 "open_tasks": open_views,
             },
             "meeting": {
@@ -710,8 +971,10 @@ impl LlmClient {
     }
 
     /// Analyze a full meeting transcript into a summary, decisions, topics, open questions,
-    /// and validated Taskwarrior items. Automatically runs map-reduce for ultra-long transcripts
-    /// (> 32,000 chars), retries once on invalid JSON, and falls back safely if the LLM fails.
+    /// and validated Taskwarrior items. A transcript longer than `MEETING_DIRECT_MAX_CHARS`
+    /// characters is first summarized per segment (map) and the segment summaries are analysed
+    /// together (reduce). Each request that returns invalid JSON is repaired once; any failure
+    /// after that returns the fallback analysis, which keeps the transcript and bookmarks.
     pub async fn analyze_meeting_with_fallback(
         &self,
         transcript: &str,
@@ -755,7 +1018,10 @@ impl LlmClient {
                         ),
                     },
                 ];
-                match self.chat_complete(map_messages.clone(), 0.1).await {
+                match self
+                    .chat_complete(map_messages.clone(), MEETING_MAP_TEMPERATURE)
+                    .await
+                {
                     Ok((reply, u)) => {
                         total_usage = merge_usage(total_usage, u);
                         match validate_map_segment_reply(&reply) {
@@ -779,7 +1045,7 @@ impl LlmClient {
                                         "Your segment summary failed JSON validation: {first_err}\nReturn ONLY a valid JSON object with `segment_summary`, `key_decisions`, `discussion_topics`, `open_questions`, and `candidate_actions`."
                                     ),
                                 });
-                                match self.chat_complete(repair_map, 0.0).await {
+                                match self.chat_complete(repair_map, REPAIR_TEMPERATURE).await {
                                     Ok((rep, u2)) => {
                                         total_usage = merge_usage(total_usage, u2);
                                         match validate_map_segment_reply(&rep) {
@@ -856,7 +1122,10 @@ impl LlmClient {
             },
         ];
 
-        let (first_reply, usage1) = match self.chat_complete(initial_messages.clone(), 0.15).await {
+        let (first_reply, usage1) = match self
+            .chat_complete(initial_messages.clone(), MEETING_TEMPERATURE)
+            .await
+        {
             Ok(pair) => pair,
             Err(err) => {
                 return MeetingAnalysisOutcome::Fallback {
@@ -896,7 +1165,10 @@ impl LlmClient {
                     ),
                 });
 
-                match self.chat_complete(repair_messages, 0.0).await {
+                match self
+                    .chat_complete(repair_messages, REPAIR_TEMPERATURE)
+                    .await
+                {
                     Ok((repaired_reply, usage2)) => {
                         total_usage = merge_usage(total_usage, usage2);
                         match parse_and_validate_meeting_analysis_in_snapshot(
@@ -968,7 +1240,7 @@ impl LlmClient {
                         content: user_msg,
                     },
                 ],
-                0.2,
+                ANSWER_TEMPERATURE,
             )
             .await?;
 
@@ -989,7 +1261,7 @@ impl LlmClient {
                         content: "ping".to_string(),
                     },
                 ],
-                0.0,
+                DOCTOR_PROBE_TEMPERATURE,
             )
             .await?;
 
@@ -1112,8 +1384,8 @@ fn strip_code_fences(raw: &str) -> &str {
 }
 
 /// Strip Markdown code fences and locate the outermost balanced `{ ... }` or `[ ... ]` JSON value.
-/// Tries parsing the clean/unfenced response BEFORE stripping `<think>` tags so a valid JSON
-/// task description containing literal `<think>` text is never corrupted.
+/// The unfenced response is tried as JSON before `<think>` blocks are stripped, so a valid reply
+/// whose text contains a literal `<think>` is not corrupted.
 pub fn extract_json_object(raw: &str) -> Option<String> {
     let unfenced_raw = strip_code_fences(raw);
     if serde_json::from_str::<serde_json::Value>(unfenced_raw)
@@ -1182,7 +1454,7 @@ pub fn extract_json_object(raw: &str) -> Option<String> {
         }
     }
 
-    // Prefer a candidate containing `"items"` if multiple JSON objects appeared in prose.
+    // Several JSON values in prose: take the last one containing `"items"`, else the first.
     candidates
         .iter()
         .rev()
@@ -1217,10 +1489,17 @@ fn parse_and_validate_items_opt(
     let json_text = extract_json_object(raw_output)
         .ok_or_else(|| LlmError::InvalidSchema("no JSON object found in model response".into()))?;
 
-    let envelope: RawPayloadEnvelope = serde_json::from_str(&json_text)
-        .map_err(|e| LlmError::InvalidSchema(format!("JSON deserialization error: {e}")))?;
-    let raw_items = match envelope {
-        RawPayloadEnvelope::Wrapped { items } | RawPayloadEnvelope::Array(items) => items,
+    let raw_items = match parse_json_value(&json_text, "response")? {
+        list @ Value::Array(_) => raw_items_from_list(Some(list))?,
+        Value::Object(mut obj) => match obj.remove("items") {
+            Some(items) => raw_items_from_list(Some(items))?,
+            None => {
+                return Err(LlmError::InvalidSchema(
+                    "expected a JSON object with an `items` array".into(),
+                ));
+            }
+        },
+        other => return Err(schema_type_error("the response", "a JSON object", &other)),
     };
 
     if raw_items.is_empty() {
@@ -1232,31 +1511,31 @@ fn parse_and_validate_items_opt(
     validate_raw_items(raw_items, default_due_time, open_tasks)
 }
 
-#[derive(Debug, Deserialize)]
-struct RawMapSegment {
-    #[serde(default)]
-    segment_summary: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    key_decisions: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    discussion_topics: Vec<RawMeetingTopic>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    open_questions: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    candidate_actions: Vec<String>,
-}
-
+/// Check a map-stage segment summary (read with the same leniency as the meeting payload) and
+/// return its JSON text for the reduce prompt.
 fn validate_map_segment_reply(raw_output: &str) -> Result<String, LlmError> {
     let json_text = extract_json_object(raw_output).ok_or_else(|| {
         LlmError::InvalidSchema("no JSON object found in map segment reply".into())
     })?;
-    let seg: RawMapSegment = serde_json::from_str(&json_text)
-        .map_err(|e| LlmError::InvalidSchema(format!("map segment JSON invalid: {e}")))?;
-    let has_content = !seg.segment_summary.trim().is_empty()
-        || !seg.key_decisions.is_empty()
-        || !seg.discussion_topics.is_empty()
-        || !seg.open_questions.is_empty()
-        || !seg.candidate_actions.is_empty();
+    let mut seg = json_object(
+        parse_json_value(&json_text, "map segment")?,
+        "the map segment reply",
+    )?;
+    let segment_summary = optional_string(
+        seg.remove("segment_summary"),
+        "segment_summary",
+        "a string or null",
+    )?
+    .unwrap_or_default();
+    let key_decisions = string_list(seg.remove("key_decisions"), "key_decisions")?;
+    let discussion_topics = meeting_topics(seg.remove("discussion_topics"))?;
+    let open_questions = string_list(seg.remove("open_questions"), "open_questions")?;
+    let candidate_actions = string_list(seg.remove("candidate_actions"), "candidate_actions")?;
+    let has_content = !segment_summary.trim().is_empty()
+        || !key_decisions.is_empty()
+        || !discussion_topics.is_empty()
+        || !open_questions.is_empty()
+        || !candidate_actions.is_empty();
     if !has_content {
         return Err(LlmError::InvalidSchema(
             "map segment summary contained no content".into(),
@@ -1265,28 +1544,64 @@ fn validate_map_segment_reply(raw_output: &str) -> Result<String, LlmError> {
     Ok(json_text)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct RawMeetingTopic {
-    #[serde(default)]
     topic: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     bullets: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The `discussion_topics` list: each entry an object whose `topic` may be `null` and whose
+/// `bullets` are read like any other string list.
+fn meeting_topics(value: Option<Value>) -> Result<Vec<RawMeetingTopic>, LlmError> {
+    list_values(value)
+        .into_iter()
+        .enumerate()
+        .map(|(i, topic)| {
+            let path = format!("discussion_topics[{i}]");
+            let Value::Object(mut obj) = topic else {
+                return Err(schema_type_error(
+                    &path,
+                    "an object with `topic` and `bullets`",
+                    &topic,
+                ));
+            };
+            Ok(RawMeetingTopic {
+                topic: optional_string(
+                    obj.remove("topic"),
+                    &format!("{path}.topic"),
+                    "a string or null",
+                )?
+                .unwrap_or_default(),
+                bullets: string_list(obj.remove("bullets"), &format!("{path}.bullets"))?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug)]
 struct RawMeetingPayload {
-    #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
     summary: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     key_decisions: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     discussion_topics: Vec<RawMeetingTopic>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     open_questions: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
     items: Vec<RawStructuredItem>,
+}
+
+impl RawMeetingPayload {
+    /// Read the meeting payload with the same leniency as structuring items: `null` for any
+    /// field with a default and a single string where a list is expected.
+    fn from_json(value: Value) -> Result<Self, LlmError> {
+        let mut obj = json_object(value, "the meeting response")?;
+        Ok(Self {
+            title: optional_string(obj.remove("title"), "title", "a string or null")?,
+            summary: optional_string(obj.remove("summary"), "summary", "a non-empty string")?,
+            key_decisions: string_list(obj.remove("key_decisions"), "key_decisions")?,
+            discussion_topics: meeting_topics(obj.remove("discussion_topics"))?,
+            open_questions: string_list(obj.remove("open_questions"), "open_questions")?,
+            items: raw_items_from_list(obj.remove("items"))?,
+        })
+    }
 }
 
 /// Parse, clean, and strictly validate LLM JSON for a full meeting summary & extracted items.
@@ -1322,8 +1637,7 @@ fn parse_and_validate_meeting_analysis_opt(
     let json_text = extract_json_object(raw_output)
         .ok_or_else(|| LlmError::InvalidSchema("no JSON object found in model response".into()))?;
 
-    let raw: RawMeetingPayload = serde_json::from_str(&json_text)
-        .map_err(|e| LlmError::InvalidSchema(format!("meeting JSON deserialization error: {e}")))?;
+    let raw = RawMeetingPayload::from_json(parse_json_value(&json_text, "meeting")?)?;
 
     let summary = raw
         .summary
@@ -1440,8 +1754,8 @@ fn validate_raw_items(
             )));
         }
 
-        // Pin mutation target to canonical UUID from the scoped workspace snapshot so
-        // hallucinated cross-project IDs and Taskwarrior ID renumbering can never hit the wrong task.
+        // With a snapshot, pin the target to the UUID of the snapshot task it names, so an id
+        // from another project or one renumbered since the snapshot cannot hit the wrong task.
         let target = if is_mutation {
             let raw_t = target.unwrap();
             if let Some(tasks) = open_tasks {
@@ -1576,10 +1890,10 @@ fn fallback_meeting_analysis(
     }
 }
 
-/// Split a long transcript into readable segments capped around `max_chars`, breaking on
-/// newline or whitespace boundaries when possible.
+/// Split a long transcript into segments of at most `max_chars` characters (at least 500),
+/// breaking on newlines, then whitespace, and inside a word only when the word alone is longer.
 pub fn split_transcript_segments(text: &str, max_chars: usize) -> Vec<String> {
-    let cap = max_chars.max(500);
+    let cap = max_chars.max(MIN_SEGMENT_CHARS);
     let trimmed = text.trim();
     if trimmed.chars().count() <= cap {
         return vec![trimmed.to_string()];
@@ -1643,16 +1957,6 @@ pub fn split_transcript_segments(text: &str, max_chars: usize) -> Vec<String> {
         segments.push(current.trim().to_string());
     }
     segments
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let prefix: String = trimmed.chars().take(max_chars).collect();
-        format!("{prefix}…")
-    }
 }
 
 #[cfg(test)]
@@ -1722,6 +2026,167 @@ Hope that helps!"#;
                 "23:59:59"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn llm_payload_asking_for_a_delete_or_snooze_is_rejected() {
+        for kind in ["delete", "snooze"] {
+            let payload =
+                format!(r#"{{"items": [{{"kind":"{kind}","description":"x","target":"1"}}]}}"#);
+            let err = parse_and_validate_items(&payload, "23:59:59").unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("kind `{kind}` is invalid")),
+                "{kind}: {err}"
+            );
+        }
+    }
+
+    fn open_task(id: u64, uuid: &str, description: &str) -> TwTask {
+        TwTask {
+            id: Some(id),
+            uuid: uuid.into(),
+            description: description.into(),
+            status: "pending".into(),
+            project: None,
+            due: None,
+            wait: None,
+            scheduled: None,
+            start: None,
+            entry: None,
+            end: None,
+            modified: None,
+            priority: None,
+            tags: vec![],
+            annotations: vec![],
+            depends: vec![],
+            urgency: None,
+        }
+    }
+
+    #[test]
+    fn llm_items_with_slightly_wrong_scalar_types_are_accepted_or_rejected_by_field() {
+        let uuid = "22222222-2222-4222-8222-222222222222";
+        let open_tasks = vec![open_task(12, uuid, "Benchmark RoPE")];
+
+        // Harmless variations a small model produces: each must parse to the intended item.
+        let accepted: &[(&str, &str)] = &[
+            (
+                "numeric target id",
+                r#"{"items":[{"kind":"done","target":12,"description":"Benchmark RoPE"}]}"#,
+            ),
+            (
+                "null description on a mutation",
+                r#"{"items":[{"kind":"done","target":"12","description":null}]}"#,
+            ),
+            (
+                "single string where a tag list is expected",
+                r#"{"items":[{"kind":"todo","description":"Write intro","tags":"paper"}]}"#,
+            ),
+            (
+                "top-level array with numeric target",
+                r#"[{"kind":"start","target":12,"description":null,"tags":null}]"#,
+            ),
+        ];
+        for (case, payload) in accepted {
+            let items = parse_and_validate_items_in_snapshot(payload, "23:59:59", &open_tasks)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(items.len(), 1, "{case}");
+            if items[0].kind != ItemKind::Todo {
+                assert_eq!(items[0].target.as_deref(), Some(uuid), "{case}");
+            } else {
+                assert_eq!(items[0].tags, vec!["paper".to_string()], "{case}");
+            }
+        }
+
+        // Still-invalid input is rejected with an error naming the item index and field, so the
+        // repair request can tell the model exactly what to fix.
+        let rejected: &[(&str, &str, &str)] = &[
+            (
+                "numeric priority",
+                r#"{"items":[{"kind":"todo","description":"a"},{"kind":"todo","description":"b","priority":1}]}"#,
+                "item[1].priority",
+            ),
+            (
+                "list of numbers as tags",
+                r#"{"items":[{"kind":"todo","description":"a","tags":["ok",3]}]}"#,
+                "item[0].tags[1]",
+            ),
+            (
+                "object as description",
+                r#"{"items":[{"kind":"todo","description":{"text":"a"}}]}"#,
+                "item[0].description",
+            ),
+            (
+                "fractional target",
+                r#"{"items":[{"kind":"done","target":12.5,"description":"a"}]}"#,
+                "item[0].target",
+            ),
+            (
+                "missing kind",
+                r#"{"items":[{"description":"a"}]}"#,
+                "item[0].kind",
+            ),
+            (
+                "numeric target outside the snapshot",
+                r#"{"items":[{"kind":"done","target":999,"description":"a"}]}"#,
+                "item[0].target `999` is not in workspace.open_tasks",
+            ),
+        ];
+        for (case, payload, expected) in rejected {
+            let err = parse_and_validate_items_in_snapshot(payload, "23:59:59", &open_tasks)
+                .expect_err(case)
+                .to_string();
+            assert!(err.contains(expected), "{case}: {err}");
+        }
+    }
+
+    #[test]
+    fn meeting_payload_with_slightly_wrong_types_is_accepted_or_rejected_by_field() {
+        let uuid = "33333333-3333-4333-8333-333333333333";
+        let open_tasks = vec![open_task(4, uuid, "Ship release")];
+
+        let analysis = parse_and_validate_meeting_analysis_in_snapshot(
+            r#"{"title":null,"summary":"Shipped.","key_decisions":"Ship Friday","open_questions":null,
+                "discussion_topics":[{"topic":"Release","bullets":"All green"}],
+                "items":[{"kind":"done","target":4,"description":null,"tags":"release"}]}"#,
+            "23:59:59",
+            None,
+            &open_tasks,
+        )
+        .unwrap();
+        assert_eq!(analysis.title, "Meeting Notes");
+        assert_eq!(analysis.key_decisions, vec!["Ship Friday".to_string()]);
+        assert!(analysis.open_questions.is_empty());
+        assert_eq!(analysis.discussion_topics[0].bullets, vec!["All green"]);
+        assert_eq!(analysis.items[0].target.as_deref(), Some(uuid));
+
+        let err = parse_and_validate_meeting_analysis_in_snapshot(
+            r#"{"summary":"x","key_decisions":["ok",{"a":1}],"items":[]}"#,
+            "23:59:59",
+            None,
+            &open_tasks,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("key_decisions[1]"), "{err}");
+
+        let err = parse_and_validate_meeting_analysis_in_snapshot(
+            r#"{"summary":"x","items":[{"kind":"todo","description":"a","priority":2}]}"#,
+            "23:59:59",
+            None,
+            &open_tasks,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("item[0].priority"), "{err}");
+
+        assert!(
+            validate_map_segment_reply(
+                r#"{"segment_summary":"Discussed launch.","key_decisions":"Ship Friday","candidate_actions":null}"#
+            )
+            .is_ok()
         );
     }
 
@@ -1809,7 +2274,8 @@ Hope that helps!"#;
             model: "qwen3".into(),
             ..Default::default()
         })
-        .unwrap();
+        .unwrap()
+        .with_retry_policy(crate::http::tests::FAST_RETRIES);
 
         let ctx = WorkspaceSnapshot {
             active_project: Some("demo".into()),
@@ -1822,6 +2288,7 @@ Hope that helps!"#;
         match outcome {
             StructureOutcome::Fallback { items, warning, .. } => {
                 assert!(warning.contains("503"));
+                assert!(warning.contains("(after 3 attempts)"), "{warning}");
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].kind, ItemKind::Todo);
                 assert_eq!(items[0].description, "Don't lose this spoken thought");
@@ -1829,6 +2296,163 @@ Hope that helps!"#;
             }
             StructureOutcome::Structured { .. } => panic!("expected fallback"),
         }
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    fn chat_reply(content: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"content": content}}]
+        }))
+    }
+
+    fn fast_llm_client(server: &MockServer) -> LlmClient {
+        LlmClient::new(LlmConfig {
+            base_url: format!("{}/v1", server.uri()),
+            model: "qwen3".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_retry_policy(crate::http::tests::FAST_RETRIES)
+    }
+
+    #[tokio::test]
+    async fn one_transient_llm_failure_is_retried_instead_of_falling_back() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("swapping model"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(chat_reply(
+                r#"{"items":[{"kind":"todo","description":"Email the reviewers"}]}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let outcome = fast_llm_client(&server)
+            .structure_with_fallback("email the reviewers", &WorkspaceSnapshot::default())
+            .await;
+        match outcome {
+            StructureOutcome::Structured {
+                items, repaired, ..
+            } => {
+                assert!(!repaired);
+                assert_eq!(items[0].description, "Email the reviewers");
+            }
+            StructureOutcome::Fallback { warning, .. } => panic!("fell back: {warning}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn llm_rejected_credentials_are_attempted_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let err = fast_llm_client(&server)
+            .answer_question("what is due?", "[]", "all", Local::now())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Unauthorized { .. }), "{err}");
+        // The message covers the 403 it got, not only 401.
+        assert!(err.to_string().contains("(HTTP 401/403)"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_error_body_cannot_carry_escape_sequences_or_control_characters_into_the_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string(
+                    "\x1b[31mbad\x07 request\x1b]0;owned\x07\r\nline\x00two\x1b[0m",
+                ),
+            )
+            .mount(&server)
+            .await;
+        let err = fast_llm_client(&server)
+            .answer_question("what is due?", "[]", "all", Local::now())
+            .await
+            .unwrap_err();
+        let LlmError::HttpStatus { status, body, .. } = &err else {
+            panic!("{err}");
+        };
+        assert_eq!(*status, 400);
+        // Escape sequences and NUL vanish; the line break becomes spaces.
+        assert_eq!(body, "bad request  linetwo");
+        let text = err.to_string();
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(text.ends_with(": bad request  linetwo"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn llm_retry_waits_as_long_as_retry_after_asks() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(chat_reply("Nothing is due."))
+            .mount(&server)
+            .await;
+
+        let started = std::time::Instant::now();
+        let (answer, _) = fast_llm_client(&server)
+            .answer_question("what is due?", "[]", "all", Local::now())
+            .await
+            .unwrap();
+        assert_eq!(answer, "Nothing is due.");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn repair_request_names_the_item_and_field_that_failed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("failed validation"))
+            .respond_with(chat_reply(
+                r#"{"items":[{"kind":"todo","description":"Run eval","priority":"H"}]}"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(chat_reply(
+                r#"{"items":[{"kind":"todo","description":"Run eval","priority":1}]}"#,
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let outcome = fast_llm_client(&server)
+            .structure_with_fallback("run eval, high priority", &WorkspaceSnapshot::default())
+            .await;
+        assert!(matches!(
+            outcome,
+            StructureOutcome::Structured { repaired: true, .. }
+        ));
+        let requests = server.received_requests().await.unwrap();
+        let repair = String::from_utf8_lossy(&requests[1].body);
+        assert!(
+            repair.contains(
+                r#"item[0].priority must be \"H\", \"M\", \"L\" or null, got number `1`"#
+            ),
+            "{repair}"
+        );
     }
 
     #[test]
@@ -2127,7 +2751,7 @@ Hope that helps!"#;
         .unwrap();
         assert_eq!(pinned[0].target.as_deref(), Some(uuid));
 
-        // Out-of-scope ID #999 (absent from open_tasks) MUST be rejected!
+        // Out-of-scope ID #999 (absent from open_tasks) must be rejected.
         let oos = parse_and_validate_items_in_snapshot(
             r#"{"items":[{"kind":"complete","target":"999","description":"Other project task"}]}"#,
             &snapshot.default_due_time,
@@ -2135,7 +2759,7 @@ Hope that helps!"#;
         );
         assert!(oos.is_err());
 
-        // Empty/no-op update MUST be rejected!
+        // An update that changes nothing must be rejected.
         let noop = parse_and_validate_items_in_snapshot(
             r#"{"items":[{"kind":"update","target":"7","description":""}]}"#,
             &snapshot.default_due_time,
@@ -2257,10 +2881,8 @@ Hope that helps!"#;
             &MeetingAnalysisContext::default(),
             &focused_ws,
         );
-        assert!(
-            focused_meeting.contains(
-                "Custom instructions:\nFocus on GPU memory regressions\n\nMeeting transcript:"
-            )
-        );
+        assert!(focused_meeting.contains(
+            "Custom instructions:\nFocus on GPU memory regressions\n\nMeeting transcript:"
+        ));
     }
 }

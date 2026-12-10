@@ -4,6 +4,12 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    # Weekly run so newly published advisories and toolchain lints surface without a push.
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,6 +31,8 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Install Linux audio headers (ALSA) & Taskwarrior
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev taskwarrior
@@ -33,11 +41,42 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install task
 
+      # Format, clippy and tests each report on their own: a failure in one does not
+      # skip the others. Clippy and tests only run once setup has succeeded.
       - name: Check formatting
+        id: fmt
         run: cargo fmt --check
 
       - name: Run clippy
+        id: clippy
+        if: ${{ !cancelled() && steps.fmt.outcome != 'skipped' }}
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
+        if: ${{ !cancelled() && steps.fmt.outcome != 'skipped' }}
         run: cargo test --locked
+
+  minimum-rust-version:
+    name: Check on minimum supported Rust version (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux audio headers (ALSA)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
+      - name: Check all targets
+        run: cargo check --locked --all-targets
+
+  cargo-deny:
+    name: Advisories, licences & sources (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: EmbarkStudios/cargo-deny-action@v2

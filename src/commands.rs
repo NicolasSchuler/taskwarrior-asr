@@ -1,3 +1,14 @@
+//! The commands that work on existing tasks or add them without the ASR/LLM capture pipeline:
+//! `add`, `note`, `done`, `today`, `triage`, `findings`, `status`, `digest`, `perf`, `undo` and
+//! `context`, plus the CLI date and cooldown flag parsers.
+//!
+//! Capture, meeting, hotkey and MCP flows live elsewhere ([`crate`], [`crate::meeting`],
+//! [`crate::toggle`], [`crate::mcp`]). Every Taskwarrior read and write goes through
+//! [`TaskwarriorClient`], and every change is recorded as an undo batch so `taskvoice undo` can
+//! revert it. A command's result (lists, receipts, `--json` documents) goes to stdout; warnings
+//! and the interactive `today`/`triage` views go to stderr. `status --cooldown` keeps one
+//! timestamp file per scope in `status_cooldown/` in the state directory.
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
@@ -5,7 +16,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::bail;
-use chrono::{Duration as ChronoDuration, Local, Utc};
+use chrono::{Duration as ChronoDuration, Local, NaiveDate, Utc};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::json;
 
@@ -22,17 +33,29 @@ use crate::llm::{LlmClient, tokenize_lower};
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::{load_perf_records, render_perf_report, summarize_perf};
 use crate::taskwarrior::{
-    CommitOptions, DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TaskUpdate,
-    TaskwarriorClient, TwTask, normalize_due, peek_last_undo_batch, sanitize_tag,
-    validate_task_identifier,
+    CommitOptions, DEFAULT_WAIT_TIME, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate,
+    TaskwarriorClient, TaskwarriorError, TwTask, UndoBatch, normalize_due, peek_last_undo_batch,
+    sanitize_tag, short_id, validate_task_identifier,
 };
+use crate::toggle::count_failed_captures;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    render_digest_markdown, render_findings_table, render_permanent_receipt, render_today_frame,
-    render_triage_frame,
+    StatusMessage, render_digest_markdown, render_findings_table, render_permanent_receipt,
+    render_today_frame, render_triage_frame, today_viewport_rows,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
-use crate::{drain_pending_key_events, sigterm_triggered};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
+use crate::{drain_pending_key_events, termination_requested};
+
+/// The hint that captures wait in `failed/`, or `None` when there are none.
+pub(crate) fn failed_captures_hint(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 failed capture waiting — run `taskvoice retry`".to_string()),
+        n => Some(format!(
+            "{n} failed captures waiting — run `taskvoice retry`"
+        )),
+    }
+}
 
 pub fn emit_context_warning(ctx: &ResolvedContext, cli: &Cli, ui: UiContext) {
     if !cli.json
@@ -53,8 +76,25 @@ pub fn sync_markdown_warn(ctx: &ResolvedContext, tw: &TaskwarriorClient, cli: &C
     }
 }
 
+/// The date forms `--due` / `--wait` accept, for error messages.
+pub const CLI_DATE_FORMS: &str = "`today`, `tomorrow`, `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`";
+
+/// Clap value parser for `--due` / `--wait`: rejects a value [`resolve_cli_date`] cannot read
+/// while parsing arguments, naming the flag and the accepted forms. The value is resolved again
+/// when the command runs, with the configured default time of day.
+pub fn parse_date_flag(raw: &str) -> Result<String, String> {
+    // Midday cannot fall into a daylight-saving gap, so only the form is checked here.
+    resolve_cli_date_or_reason(raw, "12:00:00").map(|_| raw.trim().to_string())
+}
+
 /// Resolve shorthand dates (`today`, `tomorrow`, `+7d`, `+2w`) or ISO dates for CLI flags.
 pub fn resolve_cli_date(raw: &str, default_due_time: &str) -> anyhow::Result<String> {
+    resolve_cli_date_or_reason(raw, default_due_time)
+        .map_err(|reason| anyhow::anyhow!("invalid date `{}`: {reason}", raw.trim()))
+}
+
+/// [`resolve_cli_date`], with the reason a value is rejected.
+fn resolve_cli_date_or_reason(raw: &str, default_due_time: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     let today = Local::now().date_naive();
@@ -85,7 +125,12 @@ pub fn resolve_cli_date(raw: &str, default_due_time: &str) -> anyhow::Result<Str
         trimmed.to_string()
     };
 
-    Ok(normalize_due(&candidate, default_due_time)?)
+    normalize_due(&candidate, default_due_time).map_err(|err| match err {
+        // `normalize_due` reports a value it cannot read as the value itself, and a date-time
+        // that does not exist locally (a daylight-saving gap) with the reason appended.
+        TaskwarriorError::InvalidDue { raw: detail } if detail != candidate => detail,
+        _ => format!("expected {CLI_DATE_FORMS}"),
+    })
 }
 
 /// Parse cooldown durations such as `60m`, `2h`, `30s`, or bare minutes (`60`).
@@ -94,16 +139,27 @@ pub fn parse_cooldown_secs(raw: &str) -> anyhow::Result<u64> {
     if trimmed.is_empty() || trimmed == "0" {
         return Ok(0);
     }
-    if let Some(s) = trimmed.strip_suffix('s') {
-        return Ok(s.parse::<u64>()?);
+    let (number, unit_secs) = if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1)
+    } else if let Some(m) = trimmed.strip_suffix('m') {
+        (m, 60)
+    } else if let Some(h) = trimmed.strip_suffix('h') {
+        (h, 3600)
+    } else {
+        (trimmed.as_str(), 60)
+    };
+    match number.trim().parse::<u64>() {
+        Ok(n) => Ok(n.saturating_mul(unit_secs)),
+        Err(_) => bail!("invalid duration `{}`: {COOLDOWN_FORMS}", raw.trim()),
     }
-    if let Some(m) = trimmed.strip_suffix('m') {
-        return Ok(m.parse::<u64>()?.saturating_mul(60));
-    }
-    if let Some(h) = trimmed.strip_suffix('h') {
-        return Ok(h.parse::<u64>()?.saturating_mul(3600));
-    }
-    Ok(trimmed.parse::<u64>()?.saturating_mul(60))
+}
+
+const COOLDOWN_FORMS: &str =
+    "expected `30s`, `60m`, `2h`, or a bare number of minutes (`30` = 30 minutes)";
+
+/// Clap value parser for `status --cooldown`, in seconds.
+pub fn parse_cooldown_flag(raw: &str) -> Result<u64, String> {
+    parse_cooldown_secs(raw).map_err(|_| COOLDOWN_FORMS.to_string())
 }
 
 fn read_text_or_stdin(args_text: &[String], usage_hint: &str) -> anyhow::Result<String> {
@@ -190,7 +246,13 @@ pub fn run_quick_add_flow(
     } else {
         println!(
             "{}",
-            render_permanent_receipt(&batch.items, &ctx.finding_tag, None, Local::now(), ui.color)
+            render_permanent_receipt(
+                &batch.items,
+                &ctx.finding_tag,
+                None,
+                Local::now(),
+                ui.stdout_color
+            )
         );
     }
 
@@ -258,7 +320,13 @@ pub fn run_quick_note_flow(
     } else {
         println!(
             "{}",
-            render_permanent_receipt(&batch.items, &ctx.finding_tag, None, Local::now(), ui.color)
+            render_permanent_receipt(
+                &batch.items,
+                &ctx.finding_tag,
+                None,
+                Local::now(),
+                ui.stdout_color
+            )
         );
     }
 
@@ -308,9 +376,9 @@ pub fn run_done_flow(
                 scope_project.unwrap_or("all projects")
             );
         }
-        if matches.len() == 1 || cli.yes {
+        if matches.len() == 1 || args.first {
             matches[0].uuid.clone()
-        } else if ui.can_prompt && !cli.json {
+        } else if ui.can_prompt && !cli.json && !cli.yes {
             eprintln!(
                 "{} Multiple tasks match `{}`:",
                 style::cyan(ui.color, "?"),
@@ -319,7 +387,7 @@ pub fn run_done_flow(
             for (idx, t) in matches.iter().take(8).enumerate() {
                 let id_str =
                     t.id.map(|n| format!("#{n}"))
-                        .unwrap_or_else(|| format!("[{}]", &t.uuid[..8.min(t.uuid.len())]));
+                        .unwrap_or_else(|| format!("[{}]", short_id(&t.uuid)));
                 eprintln!(
                     "  [{}] {}  {}",
                     idx + 1,
@@ -347,14 +415,20 @@ pub fn run_done_flow(
             }
             matches[num - 1].uuid.clone()
         } else {
-            for t in matches.iter().take(5) {
+            // `--yes` means "do not ask", not "guess": an ambiguous query never completes a task
+            // unless `--first` explicitly asks for the top match.
+            const SHOWN: usize = 8;
+            for t in matches.iter().take(SHOWN) {
                 let id_str =
                     t.id.map(|n| format!("#{n}"))
                         .unwrap_or_else(|| t.uuid.clone());
                 eprintln!("  {id_str}  {}", sanitize_display_text(&t.description));
             }
+            if matches.len() > SHOWN {
+                eprintln!("  … and {} more", matches.len() - SHOWN);
+            }
             bail!(
-                "ambiguous query `{raw_query}` matched {} tasks; specify an exact ID or pass --yes",
+                "ambiguous query `{raw_query}` matched {} tasks; pass a task ID, or --first to complete the top match",
                 matches.len()
             );
         }
@@ -382,7 +456,13 @@ pub fn run_done_flow(
     } else {
         println!(
             "{}",
-            render_permanent_receipt(&batch.items, &ctx.finding_tag, None, Local::now(), ui.color)
+            render_permanent_receipt(
+                &batch.items,
+                &ctx.finding_tag,
+                None,
+                Local::now(),
+                ui.stdout_color
+            )
         );
     }
 
@@ -392,6 +472,9 @@ pub fn run_done_flow(
     Ok(())
 }
 
+/// Tasks matching `query`, best first: 10 points when the description contains the whole query
+/// and 3 per query token found in the description or tags, ties broken by higher urgency. Tasks
+/// that score nothing are left out.
 pub fn rank_local_task_matches<'a>(tasks: &'a [TwTask], query: &str) -> Vec<&'a TwTask> {
     let q_lower = query.trim().to_ascii_lowercase();
     let q_tokens = tokenize_lower(&q_lower);
@@ -423,6 +506,8 @@ pub fn rank_local_task_matches<'a>(tasks: &'a [TwTask], query: &str) -> Vec<&'a 
     scored.into_iter().map(|(_, t)| t).collect()
 }
 
+/// The scope's open tasks that are ready now, and how many are waiting (a future `wait:` date),
+/// each task counted once although Taskwarrior can report it under both statuses.
 fn export_open_tasks_split(
     tw: &TaskwarriorClient,
     scope_project: Option<&str>,
@@ -449,6 +534,110 @@ fn export_open_tasks_split(
         waiting += 1;
     }
     Ok((ready, waiting))
+}
+
+/// A change the `today` or `triage` view applies to the selected task. Every action is recorded
+/// in undo history as its own batch, so `taskvoice undo` reverts the most recent one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewAction {
+    /// Start the task, or stop it when it is already active.
+    ToggleActive,
+    Annotate(String),
+    /// Hide the task until this date (`wait:` at the default wait time).
+    Snooze {
+        until: NaiveDate,
+    },
+    /// Raise the task to priority H.
+    Promote,
+    Delete,
+}
+
+/// Apply `action` to `task` from the `view` named (`today` / `triage`) and record it in undo
+/// history with the source `"<view> <action>"`.
+pub(crate) fn apply_view_action(
+    tw: &TaskwarriorClient,
+    state_dir: &Path,
+    opts: &CommitOptions,
+    view: &str,
+    task: &TwTask,
+    action: &ViewAction,
+) -> Result<UndoBatch, TaskwarriorError> {
+    let target_item = |kind: ItemKind, description: &str| StructuredItem {
+        kind,
+        description: description.to_string(),
+        target: Some(task.uuid.clone()),
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: Vec::new(),
+    };
+    match action {
+        ViewAction::ToggleActive => {
+            let (kind, label) = if task.is_active() {
+                (ItemKind::Stop, "stop")
+            } else {
+                (ItemKind::Start, "start")
+            };
+            let source = format!("{view} {label}");
+            tw.commit_batch_with_source(&[target_item(kind, "")], opts, state_dir, Some(&source))
+        }
+        ViewAction::Annotate(note) => {
+            let source = format!("{view} annotate");
+            tw.commit_batch_with_source(
+                &[target_item(ItemKind::Annotate, note)],
+                opts,
+                state_dir,
+                Some(&source),
+            )
+        }
+        ViewAction::Snooze { until } => {
+            let change = DirectChange::Snooze {
+                wait: until.format("%Y-%m-%d").to_string(),
+            };
+            let source = format!("{view} snooze");
+            tw.apply_recorded_change(&task.uuid, &change, opts, state_dir, &source)
+        }
+        ViewAction::Promote => {
+            let change = DirectChange::Update(TaskUpdate {
+                priority: Some(Some(Priority::H)),
+                ..Default::default()
+            });
+            let source = format!("{view} promote");
+            tw.apply_recorded_change(&task.uuid, &change, opts, state_dir, &source)
+        }
+        ViewAction::Delete => {
+            let source = format!("{view} delete");
+            tw.apply_recorded_change(&task.uuid, &DirectChange::Delete, opts, state_dir, &source)
+        }
+    }
+}
+
+/// The status line after a `today` / `triage` action: `done` as information, or as a warning
+/// carrying the warnings Taskwarrior reported for the changed task.
+fn action_status(batch: &UndoBatch, done: String) -> StatusMessage {
+    let warnings: Vec<&str> = batch
+        .items
+        .iter()
+        .filter_map(|item| item.warning.as_deref())
+        .collect();
+    if warnings.is_empty() {
+        StatusMessage::information(done)
+    } else {
+        StatusMessage::warning(format!("{done} ({})", warnings.join("; ")))
+    }
+}
+
+/// Printed after a `today` / `triage` session that changed something, matching the capture
+/// receipts' undo hint.
+fn print_session_undo_hint(ui: UiContext) {
+    println!(
+        "{}",
+        style::dim(
+            ui.stdout_color,
+            "  undo: taskvoice undo (reverts the most recent change; repeat for earlier ones)"
+        )
+    );
 }
 
 pub fn run_today_flow(
@@ -495,12 +684,15 @@ pub fn run_today_flow(
                 "active_count": active_count,
                 "waiting_count": waiting_count,
                 "ready": tasks,
+                "failed_captures": count_failed_captures(state_dir),
             }))?
         );
         return Ok(());
     }
 
-    if !ui.is_tty || tasks.is_empty() {
+    // The list is this command's output: with stdout redirected it is printed, not shown in
+    // the interactive view.
+    if !ui.interactive_lists || tasks.is_empty() {
         let mut lines = render_today_frame(
             &tasks,
             waiting_count,
@@ -509,25 +701,38 @@ pub fn run_today_flow(
             args.all,
             None,
             Local::now(),
-            ui.color,
+            tasks.len(),
+            ui.width,
+            ui.stdout_color,
         );
-        // Drop the interactive control hint line in non-TTY / --plain / empty-state output.
+        // Drop the trailing blank line and key-hint bar: without the interactive view no key
+        // does anything.
         if lines.len() >= 2 {
             lines.truncate(lines.len() - 2);
         }
         println!("{}", lines.join("\n"));
+        if let Some(hint) = failed_captures_hint(count_failed_captures(state_dir)) {
+            println!("{}", style::amber(ui.stdout_color, &format!("⚠ {hint}")));
+        }
         return Ok(());
     }
 
+    let view_opts = CommitOptions {
+        default_project: ctx.project.clone(),
+        default_due_time: cfg.behavior.default_due_time.clone(),
+        finding_tag: ctx.finding_tag.clone(),
+        ..Default::default()
+    };
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
     let mut selected = 0usize;
-    let mut status_msg: Option<String> = None;
+    let mut status_msg: Option<StatusMessage> = None;
     let mut pending_delete: Option<usize> = None;
     let mut modified = false;
+    let (mut cols, mut rows) = ui.current_size();
 
     loop {
-        if sigterm_triggered() {
+        if termination_requested() {
             break;
         }
         if !tasks.is_empty() {
@@ -547,8 +752,10 @@ pub fn run_today_flow(
             scope_label,
             Some(selected),
             args.all,
-            status_msg.as_deref(),
+            status_msg.as_ref(),
             Local::now(),
+            today_viewport_rows(rows),
+            cols,
             ui.color,
         );
         renderer.render(&frame)?;
@@ -556,7 +763,12 @@ pub fn run_today_flow(
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
-        if let Event::Key(key) = event::read()? {
+        let event = event::read()?;
+        if let Event::Resize(new_cols, new_rows) = event {
+            (cols, rows) = usable_size(new_cols, new_rows);
+            continue;
+        }
+        if let Event::Key(key) = event {
             if let Some(del_idx) = pending_delete {
                 if key.kind != KeyEventKind::Press {
                     continue;
@@ -565,19 +777,29 @@ pub fn run_today_flow(
                 match (key.code, key.modifiers) {
                     (KeyCode::Char('y') | KeyCode::Char('Y'), _) if del_idx < tasks.len() => {
                         let task = &tasks[del_idx];
-                        match tw.delete_task(&task.uuid) {
-                            Ok(_) => {
-                                status_msg = Some(format!("✗ deleted {}", task.description));
+                        match apply_view_action(
+                            &tw,
+                            state_dir,
+                            &view_opts,
+                            "today",
+                            task,
+                            &ViewAction::Delete,
+                        ) {
+                            Ok(batch) => {
+                                status_msg = Some(action_status(
+                                    &batch,
+                                    format!("✗ deleted {}", task.description),
+                                ));
                                 modified = true;
                                 (tasks, waiting_count) = load_tasks()?;
                             }
-                            Err(e) => status_msg = Some(format!("error: {e}")),
+                            Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                         }
                         drain_pending_key_events(ui);
                     }
                     (KeyCode::Char('c'), KeyModifiers::CONTROL) => break,
                     _ => {
-                        status_msg = Some("Delete cancelled.".to_string());
+                        status_msg = Some(StatusMessage::information("Delete cancelled."));
                     }
                 }
                 continue;
@@ -601,20 +823,25 @@ pub fn run_today_flow(
                 }
                 (KeyCode::Char('s') | KeyCode::Char('S'), _) if is_press && !tasks.is_empty() => {
                     let task = &tasks[selected];
-                    let res = if task.is_active() {
-                        tw.stop_task(&task.uuid)
-                            .map(|r| format!("■ stopped {}", r.description))
+                    let msg = if task.is_active() {
+                        format!("■ stopped {}", task.description)
                     } else {
-                        tw.start_task(&task.uuid)
-                            .map(|r| format!("▶ started {}", r.description))
+                        format!("▶ started {}", task.description)
                     };
-                    match res {
-                        Ok(msg) => {
-                            status_msg = Some(msg);
+                    match apply_view_action(
+                        &tw,
+                        state_dir,
+                        &view_opts,
+                        "today",
+                        task,
+                        &ViewAction::ToggleActive,
+                    ) {
+                        Ok(batch) => {
+                            status_msg = Some(action_status(&batch, msg));
                             modified = true;
                             (tasks, waiting_count) = load_tasks()?;
                         }
-                        Err(e) => status_msg = Some(format!("error: {e}")),
+                        Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                     }
                     drain_pending_key_events(ui);
                 }
@@ -636,28 +863,32 @@ pub fn run_today_flow(
                         ..Default::default()
                     };
                     match tw.commit_batch_with_source(&[item], &opts, state_dir, Some("today")) {
-                        Ok(_) => {
-                            status_msg = Some(format!("✓ completed {}", task.description));
+                        Ok(batch) => {
+                            status_msg = Some(action_status(
+                                &batch,
+                                format!("✓ completed {}", task.description),
+                            ));
                             modified = true;
                             (tasks, waiting_count) = load_tasks()?;
                         }
-                        Err(e) => status_msg = Some(format!("error: {e}")),
+                        Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                     }
                     drain_pending_key_events(ui);
                 }
                 (KeyCode::Char('w') | KeyCode::Char('W'), _) if is_press && !tasks.is_empty() => {
                     let task = &tasks[selected];
-                    let wait_until = (Local::now().date_naive() + ChronoDuration::days(7))
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    match tw.snooze_task(&task.uuid, &wait_until) {
-                        Ok(_) => {
-                            status_msg =
-                                Some(format!("deferred until {wait_until}: {}", task.description));
+                    let wait_until = Local::now().date_naive() + ChronoDuration::days(7);
+                    let action = ViewAction::Snooze { until: wait_until };
+                    match apply_view_action(&tw, state_dir, &view_opts, "today", task, &action) {
+                        Ok(batch) => {
+                            status_msg = Some(action_status(
+                                &batch,
+                                format!("deferred until {wait_until}: {}", task.description),
+                            ));
                             modified = true;
                             (tasks, waiting_count) = load_tasks()?;
                         }
-                        Err(e) => status_msg = Some(format!("error: {e}")),
+                        Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                     }
                     drain_pending_key_events(ui);
                 }
@@ -671,29 +902,36 @@ pub fn run_today_flow(
                     let _ = io::stdin().read_line(&mut note);
                     let trimmed = note.trim();
                     if !trimmed.is_empty() {
-                        match tw.annotate_task(&task.uuid, trimmed) {
-                            Ok(()) => {
-                                status_msg = Some(format!("✎ annotated {}", task.description));
+                        let action = ViewAction::Annotate(trimmed.to_string());
+                        match apply_view_action(&tw, state_dir, &view_opts, "today", &task, &action)
+                        {
+                            Ok(batch) => {
+                                status_msg = Some(action_status(
+                                    &batch,
+                                    format!("✎ annotated {}", task.description),
+                                ));
                                 modified = true;
                                 (tasks, waiting_count) = load_tasks()?;
                             }
-                            Err(e) => status_msg = Some(format!("error: {e}")),
+                            Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                         }
                     }
                     guard = TerminalGuard::enter(ui)?;
                     drain_pending_key_events(ui);
+                    // The terminal may have been resized while the note was typed.
+                    (cols, rows) = ui.current_size();
                 }
                 (KeyCode::Char('x') | KeyCode::Char('X'), _) if is_press && !tasks.is_empty() => {
                     let task = &tasks[selected];
                     let id_label = task
                         .id
                         .map(|n| format!("#{n}"))
-                        .unwrap_or_else(|| task.uuid[..8.min(task.uuid.len())].to_string());
+                        .unwrap_or_else(|| short_id(&task.uuid).to_string());
                     pending_delete = Some(selected);
-                    status_msg = Some(format!(
+                    status_msg = Some(StatusMessage::confirmation(format!(
                         "Delete {id_label} ({})? Press [y] to confirm or any other key to cancel",
                         task.description
-                    ));
+                    )));
                 }
                 (KeyCode::Esc, _)
                 | (KeyCode::Char('q'), _)
@@ -711,6 +949,7 @@ pub fn run_today_flow(
     guard.restore();
     if modified {
         sync_markdown_warn(&ctx, &tw, cli, ui);
+        print_session_undo_hint(ui);
     }
     Ok(())
 }
@@ -768,7 +1007,9 @@ pub fn run_triage_flow(
         return Ok(());
     }
 
-    if !ui.is_tty {
+    // The list is this command's output: with stdout redirected it is printed, not shown in
+    // the interactive view.
+    if !ui.interactive_lists {
         println!(
             "Stale tasks (≥{}d untouched) in [{scope_label}] ({} total):",
             args.stale_days,
@@ -777,7 +1018,7 @@ pub fn run_triage_flow(
         for t in &stale {
             let id_str =
                 t.id.map(|n| format!("#{n}"))
-                    .unwrap_or_else(|| format!("[{}]", &t.uuid[..8.min(t.uuid.len())]));
+                    .unwrap_or_else(|| format!("[{}]", short_id(&t.uuid)));
             let days = t.untouched_days(now).unwrap_or(0);
             println!(
                 "  {id_str:<5} ({days}d) {}",
@@ -787,16 +1028,23 @@ pub fn run_triage_flow(
         return Ok(());
     }
 
+    let view_opts = CommitOptions {
+        default_project: ctx.project.clone(),
+        default_due_time: cfg.behavior.default_due_time.clone(),
+        finding_tag: ctx.finding_tag.clone(),
+        ..Default::default()
+    };
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
     let mut idx = 0usize;
     let total = stale.len();
-    let mut status_msg: Option<String> = None;
+    let mut status_msg: Option<StatusMessage> = None;
     let mut pending_delete = false;
+    let mut cols = ui.current_width();
     let (mut done_n, mut wait_n, mut promo_n, mut drop_n, mut keep_n) = (0, 0, 0, 0, 0);
 
     while idx < stale.len() {
-        if sigterm_triggered() {
+        if termination_requested() {
             break;
         }
         let task = &stale[idx];
@@ -805,8 +1053,9 @@ pub fn run_triage_flow(
             idx,
             total,
             scope_label,
-            status_msg.as_deref(),
+            status_msg.as_ref(),
             Local::now(),
+            cols,
             ui.color,
         );
         renderer.render(&frame)?;
@@ -814,7 +1063,12 @@ pub fn run_triage_flow(
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
-        if let Event::Key(key) = event::read()? {
+        let event = event::read()?;
+        if let Event::Resize(new_cols, new_rows) = event {
+            cols = usable_size(new_cols, new_rows).0;
+            continue;
+        }
+        if let Event::Key(key) = event {
             if key.kind != KeyEventKind::Press {
                 continue;
             }
@@ -822,19 +1076,26 @@ pub fn run_triage_flow(
                 pending_delete = false;
                 match (key.code, key.modifiers) {
                     (KeyCode::Char('y') | KeyCode::Char('Y'), _) => {
-                        match tw.delete_task(&task.uuid) {
-                            Ok(_) => {
+                        match apply_view_action(
+                            &tw,
+                            state_dir,
+                            &view_opts,
+                            "triage",
+                            task,
+                            &ViewAction::Delete,
+                        ) {
+                            Ok(batch) => {
                                 drop_n += 1;
-                                status_msg = Some("dropped task".to_string());
+                                status_msg = Some(action_status(&batch, "dropped task".into()));
                                 idx += 1;
                             }
-                            Err(e) => status_msg = Some(format!("error: {e}")),
+                            Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                         }
                         drain_pending_key_events(ui);
                     }
                     (KeyCode::Char('c'), KeyModifiers::CONTROL) => break,
                     _ => {
-                        status_msg = Some("Drop cancelled.".to_string());
+                        status_msg = Some(StatusMessage::information("Drop cancelled."));
                     }
                 }
                 continue;
@@ -858,58 +1119,65 @@ pub fn run_triage_flow(
                         ..Default::default()
                     };
                     match tw.commit_batch_with_source(&[item], &opts, state_dir, Some("triage")) {
-                        Ok(_) => {
+                        Ok(batch) => {
                             done_n += 1;
-                            status_msg = Some(format!("✓ completed {}", task.description));
+                            status_msg = Some(action_status(
+                                &batch,
+                                format!("✓ completed {}", task.description),
+                            ));
                             idx += 1;
                         }
-                        Err(e) => status_msg = Some(format!("error: {e}")),
+                        Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                     }
                     drain_pending_key_events(ui);
                 }
                 (KeyCode::Char('w'), _) => {
-                    let target_date = (Local::now().date_naive() + ChronoDuration::days(7))
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    match tw.snooze_task(&task.uuid, &target_date) {
-                        Ok(_) => {
+                    let target_date = Local::now().date_naive() + ChronoDuration::days(7);
+                    let action = ViewAction::Snooze { until: target_date };
+                    match apply_view_action(&tw, state_dir, &view_opts, "triage", task, &action) {
+                        Ok(batch) => {
                             wait_n += 1;
-                            status_msg = Some(format!("deferred +7d ({target_date})"));
+                            status_msg = Some(action_status(
+                                &batch,
+                                format!("deferred +7d ({target_date})"),
+                            ));
                             idx += 1;
                         }
-                        Err(e) => status_msg = Some(format!("error: {e}")),
+                        Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                     }
                     drain_pending_key_events(ui);
                 }
                 (KeyCode::Char('W'), _) => {
-                    let target_date = (Local::now().date_naive() + ChronoDuration::days(30))
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    match tw.snooze_task(&task.uuid, &target_date) {
-                        Ok(_) => {
+                    let target_date = Local::now().date_naive() + ChronoDuration::days(30);
+                    let action = ViewAction::Snooze { until: target_date };
+                    match apply_view_action(&tw, state_dir, &view_opts, "triage", task, &action) {
+                        Ok(batch) => {
                             wait_n += 1;
-                            status_msg = Some(format!("deferred +30d ({target_date})"));
+                            status_msg = Some(action_status(
+                                &batch,
+                                format!("deferred +30d ({target_date})"),
+                            ));
                             idx += 1;
                         }
-                        Err(e) => status_msg = Some(format!("error: {e}")),
+                        Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                     }
                     drain_pending_key_events(ui);
                 }
                 (KeyCode::Char('p') | KeyCode::Char('P'), _) => {
-                    match tw.update_task_receipt(
-                        &task.uuid,
-                        &TaskUpdate {
-                            priority: Some(Some(Priority::H)),
-                            ..Default::default()
-                        },
-                        &cfg.behavior.default_due_time,
+                    match apply_view_action(
+                        &tw,
+                        state_dir,
+                        &view_opts,
+                        "triage",
+                        task,
+                        &ViewAction::Promote,
                     ) {
-                        Ok(_) => {
+                        Ok(batch) => {
                             promo_n += 1;
-                            status_msg = Some("promoted to P:H".to_string());
+                            status_msg = Some(action_status(&batch, "promoted to P:H".into()));
                             idx += 1;
                         }
-                        Err(e) => status_msg = Some(format!("error: {e}")),
+                        Err(e) => status_msg = Some(StatusMessage::error(e.to_string())),
                     }
                     drain_pending_key_events(ui);
                 }
@@ -920,10 +1188,9 @@ pub fn run_triage_flow(
                 }
                 (KeyCode::Char('x') | KeyCode::Char('X'), _) => {
                     pending_delete = true;
-                    status_msg = Some(
-                        "Drop this task permanently? Press [y] to confirm or any other key to cancel"
-                            .to_string(),
-                    );
+                    status_msg = Some(StatusMessage::confirmation(
+                        "Drop this task permanently? Press [y] to confirm or any other key to cancel",
+                    ));
                 }
                 (KeyCode::Esc, _)
                 | (KeyCode::Char('q'), _)
@@ -941,8 +1208,11 @@ pub fn run_triage_flow(
     }
     println!(
         "{} Triage complete: {done_n} done · {wait_n} deferred · {promo_n} promoted · {drop_n} dropped · {keep_n} kept",
-        style::green(ui.color, "✓")
+        style::green(ui.stdout_color, "✓")
     );
+    if done_n + wait_n + promo_n + drop_n > 0 {
+        print_session_undo_hint(ui);
+    }
     Ok(())
 }
 
@@ -1007,7 +1277,7 @@ pub fn run_findings_flow(
                 &ctx.finding_tag,
                 args.all,
                 args.verbose,
-                ui.color
+                ui.stdout_color
             )
         );
     }
@@ -1022,10 +1292,7 @@ pub fn run_status_flow(
     cli: &Cli,
     ui: UiContext,
 ) -> anyhow::Result<()> {
-    let cooldown_secs = match args.cooldown.as_deref() {
-        Some(raw) => parse_cooldown_secs(raw)?,
-        None => 0,
-    };
+    let cooldown_secs = args.cooldown.unwrap_or(0);
 
     let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
     let scope_label = ctx.project.as_deref().unwrap_or("global");
@@ -1054,6 +1321,7 @@ pub fn run_status_flow(
     let tw = TaskwarriorClient::default();
     let now = Utc::now();
     let (ready_tasks, waiting) = export_open_tasks_split(&tw, ctx.project.as_deref())?;
+    let failed_captures = count_failed_captures(state_dir);
 
     let mut active = 0usize;
     let mut overdue = 0usize;
@@ -1089,32 +1357,39 @@ pub fn run_status_flow(
                 "ready": ready,
                 "stale": stale,
                 "waiting": waiting,
+                "failed_captures": failed_captures,
             }))?
         );
         return Ok(());
     }
 
     if args.oneline {
-        if cooldown_secs > 0 && active == 0 && overdue == 0 && ready == 0 {
+        if cooldown_secs > 0 && active == 0 && overdue == 0 && ready == 0 && failed_captures == 0 {
             return Ok(());
         }
         let mut parts = Vec::new();
         if active > 0 {
-            parts.push(style::green(ui.color, &format!("▶ {active} active")));
+            parts.push(style::green(ui.stdout_color, &format!("▶ {active} active")));
         }
         if overdue > 0 {
-            parts.push(style::red(ui.color, &format!("{overdue} overdue")));
+            parts.push(style::red(ui.stdout_color, &format!("{overdue} overdue")));
         }
-        parts.push(style::cyan(ui.color, &format!("{ready} ready")));
+        parts.push(style::cyan(ui.stdout_color, &format!("{ready} ready")));
         if stale > 0 {
-            parts.push(style::amber(ui.color, &format!("{stale} stale")));
+            parts.push(style::amber(ui.stdout_color, &format!("{stale} stale")));
         }
         if waiting > 0 {
-            parts.push(style::dim(ui.color, &format!("{waiting} waiting")));
+            parts.push(style::dim(ui.stdout_color, &format!("{waiting} waiting")));
+        }
+        if failed_captures > 0 {
+            parts.push(style::amber(
+                ui.stdout_color,
+                &format!("⚠ {failed_captures} failed (taskvoice retry)"),
+            ));
         }
         println!(
             "{} {}",
-            style::purple(ui.color, &format!("[{scope_label}]")),
+            style::purple(ui.stdout_color, &format!("[{scope_label}]")),
             parts.join(" · ")
         );
         return Ok(());
@@ -1122,14 +1397,17 @@ pub fn run_status_flow(
 
     println!(
         "{} {}",
-        style::cyan_bold(ui.color, "◆ taskvoice status"),
-        style::purple(ui.color, &format!("[{scope_label}]"))
+        style::cyan_bold(ui.stdout_color, "◆ taskvoice status"),
+        style::purple(ui.stdout_color, &format!("[{scope_label}]"))
     );
     println!("  active:  {active}");
     println!("  overdue: {overdue}");
     println!("  ready:   {ready}");
     println!("  stale:   {stale} (≥14d untouched)");
     println!("  waiting: {waiting}");
+    if let Some(hint) = failed_captures_hint(failed_captures) {
+        println!("  {}", style::amber(ui.stdout_color, &format!("⚠ {hint}")));
+    }
     Ok(())
 }
 
@@ -1152,24 +1430,12 @@ pub async fn run_digest_flow(
     let tw = TaskwarriorClient::default();
 
     let cutoff = Utc::now() - ChronoDuration::days(args.since as i64);
-    let cutoff_str = cutoff.format("%Y%m%dT%H%M%SZ").to_string();
 
-    let all_completed = tw.export_tasks(scope_project, Some("completed"), None)?;
-    let mut findings = Vec::new();
-    let mut completed = Vec::new();
-    for task in all_completed {
-        let ts = task.end.as_deref().or(task.entry.as_deref()).unwrap_or("");
-        if ts < cutoff_str.as_str() {
-            continue;
-        }
-        if task.tags.iter().any(|t| t == &ctx.finding_tag) {
-            findings.push(task);
-        } else {
-            completed.push(task);
-        }
-    }
-    findings.sort_by(|a, b| b.end.cmp(&a.end));
-    completed.sort_by(|a, b| b.end.cmp(&a.end));
+    // Completed since the cutoff, newest first.
+    let since_cutoff = tw.export_completed_since(scope_project, None, cutoff)?;
+    let (findings, completed): (Vec<_>, Vec<_>) = since_cutoff
+        .into_iter()
+        .partition(|task| task.tags.iter().any(|t| t == &ctx.finding_tag));
 
     let now = Utc::now();
     let pending = tw.export_tasks(scope_project, Some("pending"), None)?;
@@ -1182,8 +1448,10 @@ pub async fn run_digest_flow(
         })
         .count();
 
-    let summary = if args.summarize && (!completed.is_empty() || !findings.is_empty()) {
-        let llm = LlmClient::new(cfg.llm.clone())?;
+    // The digest is useful without its summary: an unavailable LLM costs only the summary.
+    let (summary, summary_warning) = if args.summarize
+        && (!completed.is_empty() || !findings.is_empty())
+    {
         let payload = serde_json::to_string(&json!({
             "scope": scope_label,
             "since_days": args.since,
@@ -1192,17 +1460,18 @@ pub async fn run_digest_flow(
             "open_ready": ready_count,
             "stale": stale_count,
         }))?;
-        let (text, _) = llm
-            .answer_question(
-                "Synthesize a crisp 3-5 bullet weekly lab-meeting summary highlighting shipped work, key experimental findings/dead ends, and any stalled open items.",
-                &payload,
-                scope_label,
-                Local::now(),
-            )
-            .await?;
-        Some(text)
+        match summarize_digest(cfg, &payload, scope_label).await {
+            Ok(text) => (Some(text), None),
+            Err(err) => (
+                None,
+                Some(format!(
+                    "no summary: the LLM could not be reached or failed ({}); showing the digest without it",
+                    sanitize_display_text(&format!("{err:#}"))
+                )),
+            ),
+        }
     } else {
-        None
+        (None, None)
     };
 
     if cli.json {
@@ -1212,6 +1481,7 @@ pub async fn run_digest_flow(
                 "scope": scope_label,
                 "since_days": args.since,
                 "summary": summary,
+                "summary_warning": summary_warning,
                 "active_count": active_count,
                 "ready_count": ready_count,
                 "stale_count": stale_count,
@@ -1234,8 +1504,28 @@ pub async fn run_digest_flow(
                 summary.as_deref()
             )
         );
+        if let Some(warning) = &summary_warning {
+            eprintln!("{} {warning}", style::amber(ui.color, "⚠"));
+        }
     }
     Ok(())
+}
+
+async fn summarize_digest(
+    cfg: &Config,
+    payload: &str,
+    scope_label: &str,
+) -> anyhow::Result<String> {
+    let llm = LlmClient::new(cfg.llm.clone())?;
+    let (text, _) = llm
+        .answer_question(
+            "Synthesize a crisp 3-5 bullet weekly lab-meeting summary highlighting shipped work, key experimental findings/dead ends, and any stalled open items.",
+            payload,
+            scope_label,
+            Local::now(),
+        )
+        .await?;
+    Ok(text)
 }
 
 pub fn run_perf_flow(
@@ -1267,7 +1557,10 @@ pub fn run_perf_flow(
             }))?
         );
     } else {
-        println!("{}", render_perf_report(&summary, &recent_totals, ui.color));
+        println!(
+            "{}",
+            render_perf_report(&summary, &recent_totals, ui.stdout_color)
+        );
     }
     Ok(())
 }
@@ -1281,7 +1574,7 @@ pub fn run_undo_flow(
     ui: UiContext,
 ) -> anyhow::Result<()> {
     if args.dry_run {
-        let Some(batch) = peek_last_undo_batch(state_dir)? else {
+        let Some(report) = peek_last_undo_batch(state_dir)? else {
             if cli.json {
                 println!("{{\"dry_run\": true, \"batch\": null}}");
             } else {
@@ -1289,14 +1582,17 @@ pub fn run_undo_flow(
             }
             return Ok(());
         };
+        emit_history_warnings(&report.history_warnings, cli, ui);
+        let batch = &report.batch;
         if cli.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "dry_run": true,
-                    "batch": batch
-                }))?
-            );
+            let mut out = json!({
+                "dry_run": true,
+                "batch": batch
+            });
+            if !report.history_warnings.is_empty() {
+                out["history_warnings"] = json!(report.history_warnings);
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
             let src = batch
                 .source
@@ -1305,9 +1601,9 @@ pub fn run_undo_flow(
                 .unwrap_or_default();
             println!(
                 "{} Would revert {} item(s) from batch {}{src}:",
-                style::amber(ui.color, "⚠ dry-run:"),
+                style::amber(ui.stdout_color, "⚠ dry-run:"),
                 batch.items.len(),
-                &batch.batch_id[..8.min(batch.batch_id.len())]
+                short_id(&batch.batch_id)
             );
             for item in &batch.items {
                 println!("  - {}", sanitize_display_text(&item.description));
@@ -1317,7 +1613,7 @@ pub fn run_undo_flow(
     }
 
     let tw = TaskwarriorClient::default();
-    let Some(undone) = tw.undo_last_batch(state_dir)? else {
+    let Some(report) = tw.undo_last_batch(state_dir)? else {
         if cli.json {
             println!("{{\"undone\": null}}");
         } else {
@@ -1325,13 +1621,15 @@ pub fn run_undo_flow(
         }
         return Ok(());
     };
+    emit_history_warnings(&report.history_warnings, cli, ui);
 
     let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
     sync_markdown_warn(&ctx, &tw, cli, ui);
 
     if cli.json {
-        println!("{}", serde_json::to_string_pretty(&undone)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
+        let undone = &report.batch;
         let src = undone
             .source
             .as_deref()
@@ -1342,17 +1640,17 @@ pub fn run_undo_flow(
         if skipped_count == 0 {
             println!(
                 "{} Reverted {} item(s) from batch {}{src}:",
-                style::green(ui.color, "✓"),
+                style::green(ui.stdout_color, "✓"),
                 reverted_count,
-                &undone.batch_id[..8.min(undone.batch_id.len())]
+                short_id(&undone.batch_id)
             );
         } else {
             println!(
                 "{} Reverted {} of {} item(s) from batch {}{src} ({skipped_count} non-reversible):",
-                style::amber(ui.color, "⚠"),
+                style::amber(ui.stdout_color, "⚠"),
                 reverted_count,
                 undone.items.len(),
-                &undone.batch_id[..8.min(undone.batch_id.len())]
+                short_id(&undone.batch_id)
             );
         }
         for item in &undone.items {
@@ -1360,13 +1658,28 @@ pub fn run_undo_flow(
             if let Some(ref warn) = item.warning {
                 println!(
                     "    {} {}",
-                    style::amber(ui.color, "⚠"),
+                    style::amber(ui.stdout_color, "⚠"),
                     sanitize_display_text(warn)
                 );
             }
         }
     }
     Ok(())
+}
+
+/// Print undo-history damage on stderr in human mode. In `--json` mode stderr stays quiet and
+/// the `history_warnings` field carries the same text.
+fn emit_history_warnings(warnings: &[String], cli: &Cli, ui: UiContext) {
+    if cli.json {
+        return;
+    }
+    for warn in warnings {
+        eprintln!(
+            "{} {}",
+            style::amber(ui.color, "⚠ undo history:"),
+            sanitize_display_text(warn)
+        );
+    }
 }
 
 pub fn run_context_flow(
@@ -1404,6 +1717,42 @@ pub fn run_context_flow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_action_with_task_warnings_is_reported_as_a_warning() {
+        use crate::taskwarrior::{CommittedItem, CommittedKind};
+        use crate::ui::views::Severity;
+        let item = |warning: Option<&str>| CommittedItem {
+            kind: CommittedKind::Snooze,
+            id: Some(3),
+            uuid: None,
+            description: "Write intro".into(),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+            annotation: None,
+            warning: warning.map(str::to_string),
+            prior_state: None,
+        };
+        let batch = |items| UndoBatch {
+            batch_id: "b".into(),
+            timestamp: Utc::now(),
+            source: None,
+            project: None,
+            finding_tag: "finding".into(),
+            items,
+        };
+        let clean = action_status(&batch(vec![item(None)]), "deferred".into());
+        assert_eq!(clean, StatusMessage::information("deferred"));
+        let warned = action_status(
+            &batch(vec![item(Some("annotation failed"))]),
+            "deferred".into(),
+        );
+        assert_eq!(warned.severity, Severity::Warning);
+        assert_eq!(warned.text, "deferred (annotation failed)");
+    }
 
     #[test]
     fn parses_cooldown_durations_and_relative_dates() {
@@ -1466,5 +1815,182 @@ mod tests {
         let matched = rank_local_task_matches(&tasks, "rope");
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id, Some(2));
+    }
+
+    /// Fresh Taskwarrior store under `tmp`: `(client, state_dir)`.
+    fn isolated_store(tmp: &tempfile::TempDir) -> (TaskwarriorClient, std::path::PathBuf) {
+        let taskrc = tmp.path().join("taskrc");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+        let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+        (tw, tmp.path().join("state"))
+    }
+
+    fn new_todo(
+        description: &str,
+        priority: Option<Priority>,
+        wait: Option<&str>,
+    ) -> StructuredItem {
+        StructuredItem {
+            kind: ItemKind::Todo,
+            description: description.into(),
+            target: None,
+            project: None,
+            due: None,
+            wait: wait.map(ToString::to_string),
+            priority,
+            tags: vec!["keep".into()],
+        }
+    }
+
+    /// An isolated store whose newest undo batch is `earlier_batch_id`.
+    struct ViewHarness<'a> {
+        tw: &'a TaskwarriorClient,
+        state: &'a Path,
+        opts: &'a CommitOptions,
+        earlier_batch_id: &'a str,
+    }
+
+    /// Apply `action` from `view`, check that it is the batch `undo` would act on, undo it, and
+    /// check that the earlier batch is on top again. Returns the task as it was right after the
+    /// action and after the undo.
+    fn act_then_undo(
+        h: &ViewHarness<'_>,
+        view: &str,
+        uuid: &str,
+        action: &ViewAction,
+        expected_label: &str,
+    ) -> (TwTask, TwTask) {
+        let (tw, state, opts, earlier_batch_id) = (h.tw, h.state, h.opts, h.earlier_batch_id);
+        let before = tw.fetch_task(uuid).unwrap().unwrap();
+        let batch = apply_view_action(tw, state, opts, view, &before, action).unwrap();
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0].warning, None, "{action:?}");
+
+        let peeked = peek_last_undo_batch(state).unwrap().unwrap().batch;
+        assert_eq!(
+            peeked.batch_id, batch.batch_id,
+            "{action:?} was not recorded"
+        );
+        assert_eq!(
+            peeked.source.as_deref(),
+            Some(format!("{view} {expected_label}").as_str())
+        );
+        assert_eq!(peeked.items[0].uuid.as_deref(), Some(uuid));
+        assert_eq!(peeked.items[0].description, before.description);
+
+        let changed = tw.fetch_task(uuid).unwrap().unwrap();
+        let undone = tw.undo_last_batch(state).unwrap().unwrap();
+        assert_eq!(undone.batch.batch_id, batch.batch_id);
+        let restored = tw.fetch_task(uuid).unwrap().unwrap();
+        let top = peek_last_undo_batch(state).unwrap().unwrap().batch;
+        assert_eq!(
+            top.batch_id, earlier_batch_id,
+            "undo touched the earlier batch"
+        );
+        (changed, restored)
+    }
+
+    #[test]
+    fn today_and_triage_actions_are_recorded_and_undo_reverts_exactly_them() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "today_and_triage_actions_are_recorded_and_undo_reverts_exactly_them",
+        ) {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (tw, state) = isolated_store(&tmp);
+        let opts = CommitOptions {
+            default_project: Some("views".into()),
+            ..Default::default()
+        };
+        // Targets are created without recording, so the only history is the earlier capture.
+        let plain = tw
+            .commit_item(&new_todo("Plain target", Some(Priority::L), None), &opts)
+            .unwrap()
+            .uuid
+            .unwrap();
+        let waited = tw
+            .commit_item(&new_todo("Waited target", None, Some("2020-01-02")), &opts)
+            .unwrap()
+            .uuid
+            .unwrap();
+        let earlier = tw
+            .commit_batch_with_source(
+                &[new_todo("Earlier capture", None, None)],
+                &opts,
+                &state,
+                Some("record"),
+            )
+            .unwrap();
+        let earlier_uuid = earlier.items[0].uuid.clone().unwrap();
+        let harness = ViewHarness {
+            tw: &tw,
+            state: &state,
+            opts: &opts,
+            earlier_batch_id: &earlier.batch_id,
+        };
+        let run = |view: &str, uuid: &str, action: ViewAction, label: &str| {
+            act_then_undo(&harness, view, uuid, &action, label)
+        };
+        let before_plain = tw.fetch_task(&plain).unwrap().unwrap();
+        let before_waited = tw.fetch_task(&waited).unwrap().unwrap();
+        assert!(before_waited.wait.is_some());
+
+        // today: start, then stop (on an active task), annotate, snooze, delete.
+        let (changed, restored) = run("today", &plain, ViewAction::ToggleActive, "start");
+        assert!(changed.is_active());
+        assert!(!restored.is_active());
+
+        tw.start_task(&plain).unwrap();
+        let (changed, restored) = run("today", &plain, ViewAction::ToggleActive, "stop");
+        assert!(!changed.is_active());
+        assert!(restored.is_active());
+        tw.stop_task(&plain).unwrap();
+
+        let note = "Checked with Ana";
+        let (changed, restored) = run(
+            "today",
+            &plain,
+            ViewAction::Annotate(note.into()),
+            "annotate",
+        );
+        assert!(changed.annotations.iter().any(|a| a.description == note));
+        assert!(restored.annotations.iter().all(|a| a.description != note));
+
+        let until = Local::now().date_naive() + ChronoDuration::days(7);
+        let (changed, restored) = run("today", &plain, ViewAction::Snooze { until }, "snooze");
+        assert!(changed.is_waiting_now());
+        assert_eq!(restored.wait, None);
+
+        tw.start_task(&plain).unwrap();
+        let active_before_delete = tw.fetch_task(&plain).unwrap().unwrap();
+        let (changed, restored) = run("today", &plain, ViewAction::Delete, "delete");
+        assert_eq!(changed.status, "deleted");
+        assert_eq!(restored.status, "pending");
+        assert_eq!(restored.start, active_before_delete.start);
+        tw.stop_task(&plain).unwrap();
+
+        // triage: promote, snooze over an existing wait, delete.
+        let (changed, restored) = run("triage", &plain, ViewAction::Promote, "promote");
+        assert_eq!(changed.priority.as_deref(), Some("H"));
+        assert_eq!(restored.priority, before_plain.priority);
+        assert_eq!(restored.tags, before_plain.tags);
+        assert_eq!(restored.description, before_plain.description);
+
+        let until = Local::now().date_naive() + ChronoDuration::days(30);
+        let (changed, restored) = run("triage", &waited, ViewAction::Snooze { until }, "snooze");
+        assert_ne!(changed.wait, before_waited.wait);
+        assert_eq!(restored.wait, before_waited.wait);
+
+        let (changed, restored) = run("triage", &waited, ViewAction::Delete, "delete");
+        assert_eq!(changed.status, "deleted");
+        assert_eq!(restored.status, "pending");
+        assert_eq!(restored.wait, before_waited.wait);
+
+        // The earlier capture was never touched.
+        let earlier_task = tw.fetch_task(&earlier_uuid).unwrap().unwrap();
+        assert_eq!(earlier_task.status, "pending");
     }
 }

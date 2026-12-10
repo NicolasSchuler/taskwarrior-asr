@@ -1,15 +1,28 @@
+//! Pure rendering of every terminal view: the capture pipeline frames (recording,
+//! transcription, structuring, Review), receipts, `ask` answers, the `today`/`triage`/`findings`
+//! views, the `digest` report, the `doctor` checklist and the meeting frames.
+//!
+//! Functions here only build lines of text from their arguments; they do not read input, run
+//! Taskwarrior or write to a stream, which is what keeps them unit-testable. Every piece of text
+//! that came from speech, the LLM or Taskwarrior is passed through [`sanitize_display_text`]
+//! before it is placed in a line, and interactive frames are laid out to fit the `width` they
+//! are given so the [`InlineRenderer`](crate::ui::renderer::InlineRenderer) row accounting stays
+//! correct.
+
 use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
+use unicode_width::UnicodeWidthStr;
 
 use crate::meeting::{MeetingListEntry, MeetingRecord, format_human_duration};
 use crate::taskwarrior::{
-    CommitOptions, CommittedItem, ItemKind, Priority, StructuredItem, TwTask, format_due_pill,
-    format_preview_commands,
+    CommitOptions, CommittedItem, CommittedKind, ItemKind, Priority, StructuredItem, TwTask,
+    format_due_pill, format_preview_commands, short_id,
 };
+use crate::ui::renderer::strip_ansi;
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{sanitize_display_text, style};
+use crate::ui::{count_noun, sanitize_display_text, style};
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -33,6 +46,11 @@ pub struct ReviewViewState {
     pub related_hints: Vec<Option<String>>,
     /// Optional viewport cap on visible cards (auto-windows around `selected` for big batches).
     pub max_visible_cards: Option<usize>,
+    /// Whether this capture was recorded and transcribed, so the header shows those stages
+    /// (`false` for typed text and saved transcripts or items).
+    pub audio_stages: bool,
+    /// The first cancel key was pressed: the key-hint bar asks for a second press to discard.
+    pub confirm_discard: bool,
 }
 
 impl ReviewViewState {
@@ -44,6 +62,8 @@ impl ReviewViewState {
             allow_rerecord,
             related_hints: vec![None; item_count],
             max_visible_cards: None,
+            audio_stages: true,
+            confirm_discard: false,
         }
     }
 
@@ -89,11 +109,13 @@ impl ReviewViewState {
 }
 
 /// Render the compact top pipeline header (`● REC ▸ Transcribe ▸ Structure ▸ Commit  [repo: name]`).
+/// Without `audio_stages` (typed input) the recording and transcription stages are left out.
 pub fn render_header(
     stage: PipelineStage,
     repo_badge: Option<&str>,
     color: bool,
     paused: bool,
+    audio_stages: bool,
 ) -> String {
     let rec = match stage {
         PipelineStage::Recording if paused => style::amber(color, "❚❚ PAUSED"),
@@ -119,7 +141,11 @@ pub fn render_header(
     };
 
     let sep = style::dim(color, " ▸ ");
-    let mut line = format!("{rec}{sep}{trans}{sep}{struc}{sep}{commit}");
+    let mut line = if audio_stages {
+        format!("{rec}{sep}{trans}{sep}{struc}{sep}{commit}")
+    } else {
+        format!("{struc}{sep}{commit}")
+    };
     if let Some(repo) = repo_badge {
         let safe_repo = sanitize_display_text(repo);
         let badge = style::purple(color, &format!("[repo: {safe_repo}]"));
@@ -128,21 +154,167 @@ pub fn render_header(
     line
 }
 
+/// Display width of `text` in terminal columns, ignoring colour codes.
+pub fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(strip_ansi(text).as_str())
+}
+
+/// One entry of a view's key-hint bar.
+#[derive(Debug, Clone)]
+pub struct KeyHint {
+    text: String,
+    /// Shorter text used when the bar does not fit.
+    short: Option<String>,
+    /// [`ESSENTIAL`] for the hints a bar always keeps (the primary action and cancel); hints
+    /// with larger numbers are shortened and then dropped first.
+    priority: u8,
+}
+
+/// Priority of a hint that is never dropped.
+pub const ESSENTIAL: u8 = 0;
+
+impl KeyHint {
+    pub fn new(text: impl Into<String>, priority: u8) -> Self {
+        Self {
+            text: text.into(),
+            short: None,
+            priority,
+        }
+    }
+
+    pub fn or_short(mut self, short: impl Into<String>) -> Self {
+        self.short = Some(short.into());
+        self
+    }
+}
+
+const HINT_INDENT: &str = "  ";
+const HINT_SEPARATOR: &str = " · ";
+/// Ends a key-hint bar that had to leave hints out.
+const MORE_KEYS: &str = "…";
+
+/// Lay out `hints` (in display order) on one row of at most `width` columns, indented by two.
+/// While the bar is too wide, the least important hints are first shortened and then dropped
+/// (ending the bar with `…`); essential hints always stay. Returns plain text.
+pub fn fit_key_hints(hints: &[KeyHint], width: usize) -> String {
+    let mut shortened = vec![false; hints.len()];
+    let mut shown = vec![true; hints.len()];
+    let layout = |shortened: &[bool], shown: &[bool]| {
+        let mut parts: Vec<&str> = hints
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| shown[*i])
+            .map(|(i, h)| match (&h.short, shortened[i]) {
+                (Some(short), true) => short.as_str(),
+                _ => h.text.as_str(),
+            })
+            .collect();
+        if shown.iter().any(|s| !s) {
+            parts.push(MORE_KEYS);
+        }
+        format!("{HINT_INDENT}{}", parts.join(HINT_SEPARATOR))
+    };
+
+    // Least important first; among equals, the later hint gives way first.
+    let mut order: Vec<usize> = (0..hints.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(hints[i].priority), std::cmp::Reverse(i)));
+
+    let mut line = layout(&shortened, &shown);
+    for &i in &order {
+        if display_width(&line) <= width {
+            return line;
+        }
+        if hints[i].short.is_some() {
+            shortened[i] = true;
+            line = layout(&shortened, &shown);
+        }
+    }
+    for &i in &order {
+        if display_width(&line) <= width || hints[i].priority == ESSENTIAL {
+            break;
+        }
+        shown[i] = false;
+        line = layout(&shortened, &shown);
+    }
+    line
+}
+
+/// The first of `variants` (longest first) that fits `width` columns after the two-column
+/// indent, or the last one.
+fn first_fitting<'a>(variants: &[&'a str], width: usize) -> &'a str {
+    variants
+        .iter()
+        .copied()
+        .find(|v| display_width(v) + HINT_INDENT.len() <= width)
+        .unwrap_or_else(|| variants.last().copied().unwrap_or_default())
+}
+
+/// The notice that replaces the recording's key hints after the first cancel key.
+const RECORDING_DISCARD_NOTICE: [&str; 4] = [
+    "⚠ Press Esc or q again to discard the recording, Enter to send it, or any other key to continue",
+    "⚠ Press Esc/q again to discard, Enter to send, or any other key to continue",
+    "⚠ Esc/q again: discard · Enter: send · other key: continue",
+    "⚠ Esc/q again to discard",
+];
+
+/// The notice that replaces Review's key hints after the first cancel key.
+const REVIEW_DISCARD_NOTICE: [&str; 4] = [
+    "⚠ Press Esc or q again to discard this capture, or any other key to keep reviewing",
+    "⚠ Press Esc/q again to discard, or any other key to keep reviewing",
+    "⚠ Esc/q again: discard · other key: keep reviewing",
+    "⚠ Esc/q again to discard",
+];
+
+/// The notice shown below the transcribing or structuring progress after the first Esc, while
+/// a long recording is processed.
+const PROCESSING_DISCARD_NOTICE: [&str; 4] = [
+    "⚠ Press Esc again to discard the recording, or any other key to keep it (processing continues)",
+    "⚠ Press Esc again to discard the recording, or any other key to keep it",
+    "⚠ Esc again: discard recording · other key: keep it",
+    "⚠ Esc again to discard",
+];
+
+/// The row added below the transcribing or structuring progress after the first Esc on a long
+/// recording, asking for a second press. Fits `width` columns.
+pub fn render_processing_discard_notice(width: usize, color: bool) -> String {
+    format!(
+        "{HINT_INDENT}{}",
+        style::amber(color, first_fitting(&PROCESSING_DISCARD_NOTICE, width))
+    )
+}
+
 /// Compute a responsive waveform bar width that prevents wrapping on narrow splits/overlays.
 pub fn responsive_waveform_width(term_cols: usize) -> usize {
     term_cols.saturating_sub(38).clamp(12, 36)
 }
 
-/// Stage 1: Recording frame with live waveform, VU meter, timer, quiet-mic warning, and key hints.
+/// How many Review cards fit a terminal of `rows` rows: a card takes about three rows and the
+/// header, transcript, warning, blank lines and key hints about nine. At least two.
+pub fn review_visible_cards(rows: usize) -> usize {
+    (rows.saturating_sub(9) / 3).max(2)
+}
+
+/// How many task rows the Today view shows in a terminal of `rows` rows: what its eight rows of
+/// chrome leave (header, status, two blank lines, the two scroll markers, the key hints and the
+/// row the cursor rests on). At least three.
+pub fn today_viewport_rows(rows: usize) -> usize {
+    rows.saturating_sub(8).max(3)
+}
+
+/// Recording frame with live waveform, VU meter, timer, quiet-mic warning, and key hints (or,
+/// after a first cancel key, the notice asking for a second press). Fits `width` columns.
+#[allow(clippy::too_many_arguments)]
 pub fn render_recording_frame(
     meter: &WaveformMeter,
     elapsed: Duration,
     paused: bool,
     repo_badge: Option<&str>,
     stream_warning: Option<&str>,
+    confirm_discard: bool,
+    width: usize,
     color: bool,
 ) -> Vec<String> {
-    let header = render_header(PipelineStage::Recording, repo_badge, color, paused);
+    let header = render_header(PipelineStage::Recording, repo_badge, color, paused, true);
     let bars = meter.render_bars(color, paused);
     let vu = meter.render_vu(color, paused);
     let timer = format_mm_ss_t(elapsed);
@@ -163,12 +335,24 @@ pub fn render_recording_frame(
         wave_line.push_str(&format!("  {}", style::amber(color, "quiet mic?")));
     }
 
-    let hint_text = if paused {
-        "Enter send · Space resume · Esc cancel"
+    let hints = if confirm_discard {
+        format!(
+            "{HINT_INDENT}{}",
+            style::amber(color, first_fitting(&RECORDING_DISCARD_NOTICE, width))
+        )
     } else {
-        "Enter send · Space pause · Esc cancel"
+        let pause = if paused {
+            "Space resume"
+        } else {
+            "Space pause"
+        };
+        let hints = [
+            KeyHint::new("Enter send", ESSENTIAL),
+            KeyHint::new(pause, 1),
+            KeyHint::new("Esc/q cancel", ESSENTIAL),
+        ];
+        style::dim(color, &fit_key_hints(&hints, width))
     };
-    let hints = format!("  {}", style::dim(color, hint_text));
 
     vec![header, wave_line, hints]
 }
@@ -181,7 +365,7 @@ fn spinner_glyph(tick: usize, animations: bool) -> &'static str {
     }
 }
 
-/// Stage 2: Transcribing frame (`⠋ Transcribing · whisper-large-v3 · 0.4s`).
+/// Transcription progress frame (`⠋ Transcribing · whisper-large-v3 · 0.4s`).
 pub fn render_transcribing_frame(
     tick: usize,
     model: &str,
@@ -190,7 +374,7 @@ pub fn render_transcribing_frame(
     color: bool,
     animations: bool,
 ) -> Vec<String> {
-    let header = render_header(PipelineStage::Transcribing, repo_badge, color, false);
+    let header = render_header(PipelineStage::Transcribing, repo_badge, color, false, true);
     let spin = style::cyan_bold(color, spinner_glyph(tick, animations));
     let secs = format!("{:.1}s", elapsed.as_secs_f64());
     let safe_model = sanitize_display_text(model);
@@ -198,7 +382,8 @@ pub fn render_transcribing_frame(
     vec![header, format!("  {spin} {detail}")]
 }
 
-/// Stage 3: Structuring frame immediately displaying the muted raw transcript above the spinner.
+/// Structuring progress frame: the transcript (first 120 characters, dimmed) above the spinner.
+#[allow(clippy::too_many_arguments)]
 pub fn render_structuring_frame(
     tick: usize,
     transcript: &str,
@@ -207,8 +392,15 @@ pub fn render_structuring_frame(
     repo_badge: Option<&str>,
     color: bool,
     animations: bool,
+    audio_stages: bool,
 ) -> Vec<String> {
-    let header = render_header(PipelineStage::Structuring, repo_badge, color, false);
+    let header = render_header(
+        PipelineStage::Structuring,
+        repo_badge,
+        color,
+        false,
+        audio_stages,
+    );
     let safe_raw = sanitize_display_text(transcript.trim());
     let quoted = format!("“{}”", truncate_chars(&safe_raw, 120));
     let transcript_line = format!("  {}", style::dim(color, &quoted));
@@ -220,9 +412,10 @@ pub fn render_structuring_frame(
     vec![header, transcript_line, format!("  {spin} {detail}")]
 }
 
-/// Stage 4: Interactive Review cards with per-card selection/skip/type-toggle/global-toggle/priority-cycle,
-/// color-coded badges, metadata pills, capture-time duplicate hints, optional `[d]` raw `task ...`
-/// command preview drawer, viewport windowing for large batches, and single-key control bar.
+/// The Review frame: one card per proposed item (kind badge, metadata pills, related-task hint,
+/// skipped state), the optional `[d]` preview of the `task` commands a commit would run, a window
+/// of at most `state.max_visible_cards` cards around the selection, and a key-hint bar that fits
+/// `width` columns.
 #[allow(clippy::too_many_arguments)]
 pub fn render_review_frame(
     transcript: Option<&str>,
@@ -232,6 +425,7 @@ pub fn render_review_frame(
     state: &ReviewViewState,
     warning: Option<&str>,
     now: DateTime<Local>,
+    width: usize,
     color: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -240,6 +434,7 @@ pub fn render_review_frame(
         repo_badge,
         color,
         false,
+        state.audio_stages,
     ));
 
     if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
@@ -370,11 +565,13 @@ pub fn render_review_frame(
     }
 
     lines.push(String::new());
-    let cmd_hint = if state.show_raw_commands {
-        "[d] hide cmds"
-    } else {
-        "[d] cmds"
-    };
+    if state.confirm_discard {
+        lines.push(format!(
+            "{HINT_INDENT}{}",
+            style::amber(color, first_fitting(&REVIEW_DISCARD_NOTICE, width))
+        ));
+        return lines;
+    }
     let active = state.active_count();
     let commit_hint = if multi && active < items.len() {
         format!("[Enter] commit ({active}/{})", items.len())
@@ -382,22 +579,26 @@ pub fn render_review_frame(
         "[Enter] commit".to_string()
     };
 
-    let mut controls = vec![commit_hint];
+    let mut controls = vec![KeyHint::new(commit_hint, ESSENTIAL)];
     if multi {
-        controls.push("[↑/↓] select".to_string());
-        controls.push("[x] skip".to_string());
+        controls.push(KeyHint::new("[↑/↓] select", 1));
+        controls.push(KeyHint::new("[x] skip", 2));
     }
-    controls.push("[t] type".to_string());
-    controls.push("[g] global".to_string());
-    controls.push("[p] prio".to_string());
-    controls.push(cmd_hint.to_string());
-    controls.push("[e] edit".to_string());
+    controls.push(KeyHint::new("[t] type", 4));
+    controls.push(KeyHint::new("[g] global", 6));
+    controls.push(KeyHint::new("[p] prio", 5));
+    controls.push(if state.show_raw_commands {
+        KeyHint::new("[d] hide cmds", 7).or_short("[d] cmds")
+    } else {
+        KeyHint::new("[d] cmds", 7)
+    });
+    controls.push(KeyHint::new("[e] edit", 2));
     if state.allow_rerecord {
-        controls.push("[r] re-record".to_string());
+        controls.push(KeyHint::new("[r] re-record", 3));
     }
-    controls.push("[Esc] cancel".to_string());
+    controls.push(KeyHint::new("[Esc/q] cancel", ESSENTIAL));
 
-    lines.push(format!("  {}", style::dim(color, &controls.join(" · "))));
+    lines.push(style::dim(color, &fit_key_hints(&controls, width)));
     lines
 }
 
@@ -518,24 +719,22 @@ pub fn render_permanent_receipt(
         let id_str = item
             .id
             .map(|n| format!("#{n}"))
-            .or_else(|| {
-                item.uuid
-                    .as_deref()
-                    .map(|u| format!("[{}]", &u[..8.min(u.len())]))
-            })
+            .or_else(|| item.uuid.as_deref().map(|u| format!("[{}]", short_id(u))))
             .unwrap_or_else(|| "saved".to_string());
 
         let mark = match item.kind {
-            ItemKind::Todo => style::green(color, &format!("✓ {id_str}")),
-            ItemKind::Finding => style::amber(
+            CommittedKind::Todo => style::green(color, &format!("✓ {id_str}")),
+            CommittedKind::Finding => style::amber(
                 color,
                 &format!("◆ logged (+{})", sanitize_display_text(finding_tag)),
             ),
-            ItemKind::Complete => style::cyan_bold(color, &format!("✓ done {id_str}")),
-            ItemKind::Update => style::cyan_bold(color, &format!("✎ updated {id_str}")),
-            ItemKind::Annotate => style::cyan(color, &format!("✎ noted {id_str}")),
-            ItemKind::Start => style::green(color, &format!("▶ started {id_str}")),
-            ItemKind::Stop => style::amber(color, &format!("■ stopped {id_str}")),
+            CommittedKind::Complete => style::cyan_bold(color, &format!("✓ done {id_str}")),
+            CommittedKind::Update => style::cyan_bold(color, &format!("✎ updated {id_str}")),
+            CommittedKind::Annotate => style::cyan(color, &format!("✎ noted {id_str}")),
+            CommittedKind::Start => style::green(color, &format!("▶ started {id_str}")),
+            CommittedKind::Stop => style::amber(color, &format!("■ stopped {id_str}")),
+            CommittedKind::Snooze => style::amber(color, &format!("⏸ snoozed {id_str}")),
+            CommittedKind::Delete => style::amber(color, &format!("✗ deleted {id_str}")),
         };
 
         let mut suffix = Vec::new();
@@ -617,7 +816,8 @@ pub fn render_thinking_frame(
     vec![q_line, status]
 }
 
-/// Clean Markdown-styled terminal output for `taskvoice ask` answers.
+/// A `taskvoice ask` answer for the terminal: Markdown lightly styled when `color` is set,
+/// otherwise only sanitized line by line.
 pub fn render_markdown_answer(markdown: &str, scope: &str, color: bool) -> String {
     if !color {
         return markdown
@@ -664,7 +864,7 @@ pub fn render_markdown_answer(markdown: &str, scope: &str, color: bool) -> Strin
     out.join("\n")
 }
 
-/// Safely style matched inline code (`` `...` ``), bold (`**...**`), and task IDs (`#42`)
+/// Style matched inline code (`` `...` ``), bold (`**...**`), and task IDs (`#42`)
 /// without bleeding color when a delimiter is unmatched.
 fn highlight_inline_tokens(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + 32);
@@ -718,7 +918,7 @@ fn highlight_inline_tokens(line: &str) -> String {
     out
 }
 
-/// Clean table view for `taskvoice findings` / `taskvoice notes` (with optional `-v` annotations).
+/// Table for `taskvoice findings` (alias `notes`), with annotations under each finding for `-v`.
 pub fn render_findings_table(
     findings: &[TwTask],
     scope: &str,
@@ -738,7 +938,10 @@ pub fn render_findings_table(
         "{} {} {}",
         style::amber(color, &format!("◆ Findings (+{safe_ftag})")),
         style::purple(color, &format!("[{safe_scope}]")),
-        style::dim(color, &format!("· {} entries", findings.len()))
+        style::dim(
+            color,
+            &format!("· {}", count_noun(findings.len(), "entry", "entries"))
+        )
     ));
     lines.push(String::new());
 
@@ -787,7 +990,64 @@ pub fn render_findings_table(
     lines.join("\n")
 }
 
-/// Interactive daily driver view for `taskvoice today` / `taskvoice focus`.
+/// How serious a status message in the Today and Triage views is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Information,
+    Warning,
+    Error,
+    /// A question the next key answers (`Delete …? Press [y] …`).
+    Confirmation,
+}
+
+/// The status line of the Today and Triage views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub severity: Severity,
+    pub text: String,
+}
+
+impl StatusMessage {
+    pub fn information(text: impl Into<String>) -> Self {
+        Self::with(Severity::Information, text)
+    }
+
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self::with(Severity::Warning, text)
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self::with(Severity::Error, text)
+    }
+
+    pub fn confirmation(text: impl Into<String>) -> Self {
+        Self::with(Severity::Confirmation, text)
+    }
+
+    fn with(severity: Severity, text: impl Into<String>) -> Self {
+        Self {
+            severity,
+            text: text.into(),
+        }
+    }
+}
+
+/// Render a status line. Each severity has its own prefix as well as its own colour, so the
+/// meaning survives without colour: information as is, `⚠` for warnings, `error:` for errors
+/// and `?` for a question waiting for its answer.
+pub fn render_status_line(msg: &StatusMessage, color: bool) -> String {
+    let text = sanitize_display_text(&msg.text);
+    let styled = match msg.severity {
+        Severity::Information => style::green(color, &text),
+        Severity::Warning => style::amber(color, &format!("⚠ {text}")),
+        Severity::Error => style::red(color, &format!("error: {text}")),
+        Severity::Confirmation => style::cyan_bold(color, &format!("? {text}")),
+    };
+    format!("  {styled}")
+}
+
+/// The daily focus view for `taskvoice today` / `taskvoice focus`. With a selection it
+/// shows at most `viewport_rows` tasks around it and a key-hint bar fitting `width` columns.
 #[allow(clippy::too_many_arguments)]
 pub fn render_today_frame(
     tasks: &[TwTask],
@@ -795,8 +1055,10 @@ pub fn render_today_frame(
     scope: &str,
     selected: Option<usize>,
     show_project: bool,
-    status_msg: Option<&str>,
+    status_msg: Option<&StatusMessage>,
     now: DateTime<Local>,
+    viewport_rows: usize,
+    width: usize,
     color: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -817,10 +1079,7 @@ pub fn render_today_frame(
     ));
 
     if let Some(msg) = status_msg {
-        lines.push(format!(
-            "  {}",
-            style::green(color, &sanitize_display_text(msg))
-        ));
+        lines.push(render_status_line(msg, color));
     }
 
     lines.push(String::new());
@@ -832,7 +1091,7 @@ pub fn render_today_frame(
         ));
     } else {
         let (win_start, win_end) = match selected {
-            Some(sel) => viewport_window(tasks.len(), sel, Some(12)),
+            Some(sel) => viewport_window(tasks.len(), sel, Some(viewport_rows)),
             None => (0, tasks.len()),
         };
         if win_start > 0 {
@@ -925,25 +1184,30 @@ pub fn render_today_frame(
     }
 
     lines.push(String::new());
-    lines.push(format!(
-        "  {}",
-        style::dim(
-            color,
-            "[↑/↓] select · [s] start/stop · [d] done · [w] wait +7d · [a] note · [x] del · [q] quit"
-        )
-    ));
+    let hints = [
+        KeyHint::new("[↑/↓] select", 1),
+        KeyHint::new("[s] start/stop", 2),
+        KeyHint::new("[d] done", ESSENTIAL),
+        KeyHint::new("[w] wait +7d", 3).or_short("[w] wait"),
+        KeyHint::new("[a] note", 4),
+        KeyHint::new("[x] del", 5),
+        KeyHint::new("[q] quit", ESSENTIAL),
+    ];
+    lines.push(style::dim(color, &fit_key_hints(&hints, width)));
     lines
 }
 
-/// Interactive single-card stale task sweeper view for `taskvoice triage`.
+/// The one-task-at-a-time view for `taskvoice triage`, with a key-hint bar
+/// fitting `width` columns.
 #[allow(clippy::too_many_arguments)]
 pub fn render_triage_frame(
     task: &TwTask,
     index: usize,
     total: usize,
     scope: &str,
-    status_msg: Option<&str>,
+    status_msg: Option<&StatusMessage>,
     now: DateTime<Local>,
+    width: usize,
     color: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -955,17 +1219,14 @@ pub fn render_triage_frame(
         style::dim(color, &format!("· {}/{total}", index + 1))
     ));
     if let Some(msg) = status_msg {
-        lines.push(format!(
-            "  {}",
-            style::green(color, &sanitize_display_text(msg))
-        ));
+        lines.push(render_status_line(msg, color));
     }
     lines.push(String::new());
 
     let id_badge = task
         .id
         .map(|id| format!("#{id}"))
-        .unwrap_or_else(|| format!("[{}]", &task.uuid[..8.min(task.uuid.len())]));
+        .unwrap_or_else(|| format!("[{}]", short_id(&task.uuid)));
     lines.push(format!(
         "  {}  {}",
         style::cyan_bold(color, &id_badge),
@@ -1014,17 +1275,21 @@ pub fn render_triage_frame(
     }
 
     lines.push(String::new());
-    lines.push(format!(
-        "  {}",
-        style::dim(
-            color,
-            "[d] done · [w] wait +7d · [W] wait +30d · [p] promote P:H · [k] keep · [x] drop · [q] quit"
-        )
-    ));
+    let hints = [
+        KeyHint::new("[d] done", ESSENTIAL),
+        KeyHint::new("[w] wait +7d", 1).or_short("[w] +7d"),
+        KeyHint::new("[W] wait +30d", 4).or_short("[W] +30d"),
+        KeyHint::new("[p] promote P:H", 3).or_short("[p] P:H"),
+        KeyHint::new("[k] keep", ESSENTIAL),
+        KeyHint::new("[x] drop", 2),
+        KeyHint::new("[q] quit", ESSENTIAL),
+    ];
+    lines.push(style::dim(color, &fit_key_hints(&hints, width)));
     lines
 }
 
-/// Render a clean, copy-pasteable weekly lab-meeting digest in Markdown.
+/// Render the `taskvoice digest` report in Markdown: what was completed and found in the last
+/// `since_days` days, the open-task counts, and the LLM `summary` when there is one.
 #[allow(clippy::too_many_arguments)]
 pub fn render_digest_markdown(
     completed: &[TwTask],
@@ -1113,6 +1378,7 @@ pub fn render_digest_markdown(
     out.join("\n")
 }
 
+/// State of one `taskvoice doctor` row; `Pending` and `Running` only appear while it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
     Pending,
@@ -1122,6 +1388,7 @@ pub enum CheckStatus {
     Fail,
 }
 
+/// One row of the `taskvoice doctor` checklist as drawn.
 #[derive(Debug, Clone)]
 pub struct DoctorRow {
     pub label: String,
@@ -1129,12 +1396,17 @@ pub struct DoctorRow {
     pub detail: String,
 }
 
-/// Render the animated `taskvoice doctor` checklist frame.
+/// Columns before a doctor row's detail: indent, icon, space, 18-column label, two spaces.
+const DOCTOR_DETAIL_COLUMN: usize = 24;
+
+/// Render the animated `taskvoice doctor` checklist frame. Details longer than the space left in
+/// `width` columns wrap at word boundaries, continuing under the detail column.
 pub fn render_doctor_frame(
     rows: &[DoctorRow],
     tick: usize,
     color: bool,
     animations: bool,
+    width: usize,
 ) -> Vec<String> {
     let mut lines = Vec::with_capacity(rows.len() + 2);
     lines.push(style::cyan_bold(color, "◆ taskvoice doctor"));
@@ -1149,17 +1421,76 @@ pub fn render_doctor_frame(
             CheckStatus::Fail => style::red(color, "✗"),
         };
         let label = format!("{:<18}", row.label);
-        let safe_detail = sanitize_display_text(&row.detail);
-        let detail = match row.status {
-            CheckStatus::Fail => style::red(color, &safe_detail),
-            CheckStatus::Warn => style::amber(color, &safe_detail),
-            CheckStatus::Pass => style::muted(color, &safe_detail),
-            _ => style::dim(color, &safe_detail),
+        let paint = |text: &str| match row.status {
+            CheckStatus::Fail => style::red(color, text),
+            CheckStatus::Warn => style::amber(color, text),
+            CheckStatus::Pass => style::muted(color, text),
+            _ => style::dim(color, text),
         };
+        let detail_width = width.saturating_sub(DOCTOR_DETAIL_COLUMN).max(20);
+        let wrapped = wrap_words(&sanitize_display_text(&row.detail), detail_width);
+        let mut wrapped = wrapped.iter();
         lines.push(format!(
-            "  {icon} {}  {detail}",
-            style::white_bold(color, &label)
+            "  {icon} {}  {}",
+            style::white_bold(color, &label),
+            paint(wrapped.next().map(String::as_str).unwrap_or_default())
         ));
+        for continuation in wrapped {
+            lines.push(format!(
+                "{}{}",
+                " ".repeat(DOCTOR_DETAIL_COLUMN),
+                paint(continuation)
+            ));
+        }
+    }
+    lines
+}
+
+/// Word-wrap `text` into lines of at most `width` columns. Runs of spaces between words become
+/// line breaks or single spaces; a word wider than `width` is split.
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut line_width = 0;
+    for word in text.split_whitespace() {
+        let mut word = word;
+        loop {
+            let word_width = UnicodeWidthStr::width(word);
+            let gap = usize::from(!line.is_empty());
+            if line_width + gap + word_width <= width {
+                if gap == 1 {
+                    line.push(' ');
+                }
+                line.push_str(word);
+                line_width += gap + word_width;
+                break;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0;
+                continue;
+            }
+            // A word wider than a whole line: put as much as fits and carry on with the rest.
+            let mut taken = 0;
+            let mut split_at = 0;
+            for (idx, ch) in word.char_indices() {
+                let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if taken + w > width && split_at > 0 {
+                    break;
+                }
+                taken += w;
+                split_at = idx + ch.len_utf8();
+            }
+            lines.push(word[..split_at].to_string());
+            word = &word[split_at..];
+            if word.is_empty() {
+                break;
+            }
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
     }
     lines
 }
@@ -1196,6 +1527,8 @@ pub struct MeetingRecordingStatus<'a> {
     pub last_snippet: Option<&'a str>,
     pub last_error: Option<&'a str>,
     pub stream_warning: Option<&'a str>,
+    /// Writing audio chunks to disk fell behind at least once; the audio was held in memory.
+    pub disk_writer_behind: bool,
     pub bookmark_input: Option<&'a str>,
     pub confirm_discard: bool,
     pub flash_message: Option<&'a str>,
@@ -1280,13 +1613,16 @@ pub fn render_meeting_recording_frame(
         };
         stats.push(chunk_str);
         if st.word_count > 0 {
-            stats.push(format!("{} words", st.word_count));
+            stats.push(count_noun(st.word_count, "word", "words"));
         }
     } else {
         stats.push(format!("chunks saved: {} (offline mode)", st.chunks_saved));
     }
     if st.chunks_failed > 0 {
         stats.push(format!("{} retry-queued", st.chunks_failed));
+    }
+    if st.disk_writer_behind {
+        stats.push("⚠ chunk writes fell behind (audio kept)".to_string());
     }
     if st.bookmark_count > 0 {
         stats.push(format!("★ {} bookmark(s)", st.bookmark_count));
@@ -1396,7 +1732,7 @@ pub fn render_meeting_summarizing_frame(
     vec![header, format!("  {spin} {detail}")]
 }
 
-/// Permanent terminal summary card printed once a meeting is summarized & saved.
+/// Summary printed to scrollback once a meeting is summarized and saved.
 pub fn render_meeting_summary_card(
     record: &MeetingRecord,
     markdown_path: &Path,
@@ -1484,7 +1820,10 @@ pub fn render_meetings_table(
         "{} {} {}",
         style::cyan_bold(color, "◆ Meetings"),
         style::purple(color, &format!("[{safe_scope}]")),
-        style::dim(color, &format!("· {} session(s)", entries.len()))
+        style::dim(
+            color,
+            &format!("· {}", count_noun(entries.len(), "session", "sessions"))
+        )
     ));
     lines.push(String::new());
 
@@ -1557,6 +1896,31 @@ mod tests {
     use crate::ui::renderer::strip_ansi;
 
     #[test]
+    fn typed_input_header_shows_only_the_stages_that_happen() {
+        let typed =
+            render_structuring_frame(0, "fix bug", "m", Duration::ZERO, None, false, false, false);
+        assert_eq!(typed[0], "● Structure ▸ Commit");
+        let spoken =
+            render_structuring_frame(0, "fix bug", "m", Duration::ZERO, None, false, false, true);
+        assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
+
+        let mut state = ReviewViewState::new(0, false, false);
+        state.audio_stages = false;
+        let review = render_review_frame(
+            Some("fix bug"),
+            &[],
+            &CommitOptions::default(),
+            None,
+            &state,
+            None,
+            Local::now(),
+            160,
+            false,
+        );
+        assert_eq!(review[0], "✓ Structure ▸ ● Review");
+    }
+
+    #[test]
     fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
         let items = vec![
             StructuredItem {
@@ -1612,6 +1976,7 @@ mod tests {
             &state,
             None,
             Local::now(),
+            160,
             false,
         )
         .join("\n");
@@ -1640,6 +2005,7 @@ mod tests {
             &state,
             None,
             Local::now(),
+            160,
             false,
         )
         .join("\n");
@@ -1656,7 +2022,7 @@ mod tests {
     fn receipt_is_compact_and_shows_ids_perf_badge_and_undo_hint() {
         let committed = vec![
             CommittedItem {
-                kind: ItemKind::Todo,
+                kind: CommittedKind::Todo,
                 id: Some(42),
                 uuid: Some("11111111-1111-4111-8111-111111111111".into()),
                 description: "Finish ablation table".into(),
@@ -1670,7 +2036,7 @@ mod tests {
                 prior_state: None,
             },
             CommittedItem {
-                kind: ItemKind::Finding,
+                kind: CommittedKind::Finding,
                 id: None,
                 uuid: Some("22222222-2222-4222-8222-222222222222".into()),
                 description: "Cosine warmup already tested".into(),
@@ -1739,7 +2105,7 @@ mod tests {
             urgency: Some(5.0),
         }];
         let table = render_findings_table(&sample, "all projects", "finding", true, true, false);
-        assert!(table.contains("◆ Findings (+finding) [all projects] · 1 entries"));
+        assert!(table.contains("◆ Findings (+finding) [all projects] · 1 entry"));
         assert!(table.contains("AdamW lr=1e-2 diverged"));
         assert!(table.contains("#opt"));
         assert!(table.contains("git: main@abc1234"));
@@ -1752,6 +2118,8 @@ mod tests {
             false,
             None,
             Local::now(),
+            12,
+            160,
             false,
         )
         .join("\n");
@@ -1759,8 +2127,8 @@ mod tests {
         assert!(today.contains("2 waiting"));
         assert!(today.contains("#7"));
 
-        let triage =
-            render_triage_frame(&sample[0], 0, 3, "paper", None, Local::now(), false).join("\n");
+        let triage = render_triage_frame(&sample[0], 0, 3, "paper", None, Local::now(), 160, false)
+            .join("\n");
         assert!(triage.contains("taskvoice triage"));
         assert!(triage.contains("1/3"));
 
@@ -1788,6 +2156,7 @@ mod tests {
             0,
             false,
             false,
+            80,
         )
         .join("\n");
         assert!(doc.contains("taskvoice doctor"));
@@ -1814,6 +2183,7 @@ mod tests {
             last_snippet: Some("…run the RoPE ablation by Friday"),
             last_error: None,
             stream_warning: None,
+            disk_writer_behind: false,
             bookmark_input: None,
             confirm_discard: false,
             flash_message: Some("★ Bookmarked 01:01:05"),
@@ -1866,7 +2236,8 @@ mod tests {
 
         let entries = vec![MeetingListEntry::from(&rec)];
         let table = render_meetings_table(&entries, "paper", false, false);
-        assert!(table.contains("◆ Meetings [paper] · 1 session(s)"));
+        assert!(table.contains("◆ Meetings [paper] · 1 session"));
+        assert!(!table.contains("1 sessions"), "{table}");
         assert!(table.contains("20261206-120000-abc123"));
         assert!(table.contains("Weekly Research Sync"));
     }
@@ -1895,9 +2266,20 @@ mod tests {
             })
             .collect();
 
-        // Plain/non-TTY render (`selected: None`) must NOT panic on >12 tasks and renders all 15!
-        let plain = render_today_frame(&tasks, 1, "paper", None, false, None, Local::now(), false)
-            .join("\n");
+        // The plain render (`selected: None`) does not panic on more than 12 tasks and shows all 15.
+        let plain = render_today_frame(
+            &tasks,
+            1,
+            "paper",
+            None,
+            false,
+            None,
+            Local::now(),
+            12,
+            80,
+            false,
+        )
+        .join("\n");
         for n in 1..=15 {
             assert!(
                 plain.contains(&format!("Task number {n}")),
@@ -1925,5 +2307,384 @@ mod tests {
         );
         assert!(!digest.contains('\x1b'));
         assert!(digest.contains("- Red bullet\n- Second bullet"));
+    }
+
+    fn stale_task(n: u64) -> TwTask {
+        TwTask {
+            id: Some(n),
+            uuid: format!("{n:08}-1111-4111-8111-111111111111"),
+            description: format!("Task number {n}"),
+            status: "pending".into(),
+            project: Some("paper".into()),
+            due: None,
+            wait: None,
+            scheduled: None,
+            start: None,
+            entry: None,
+            end: None,
+            modified: None,
+            priority: None,
+            tags: vec![],
+            annotations: vec![],
+            depends: vec![],
+            urgency: Some(1.0),
+        }
+    }
+
+    fn todo(description: &str) -> StructuredItem {
+        StructuredItem {
+            kind: ItemKind::Todo,
+            description: description.into(),
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        }
+    }
+
+    /// The key-hint bar of each view at `width`, with the texts that must always be in it.
+    fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
+        let meter = WaveformMeter::new(responsive_waveform_width(width));
+        let last = |lines: Vec<String>| lines.last().cloned().unwrap();
+        let mut bars = Vec::new();
+        for paused in [false, true] {
+            bars.push((
+                "recording",
+                last(render_recording_frame(
+                    &meter,
+                    Duration::from_secs(3),
+                    paused,
+                    Some("paper"),
+                    None,
+                    false,
+                    width,
+                    false,
+                )),
+                vec!["Enter send", "Esc/q cancel"],
+            ));
+        }
+        let items = [todo("one"), todo("two"), todo("three")];
+        let mut state = ReviewViewState::new(items.len(), true, true);
+        state.skipped[1] = true;
+        for (name, items) in [("review", &items[..]), ("review single", &items[..1])] {
+            bars.push((
+                name,
+                last(render_review_frame(
+                    None,
+                    items,
+                    &CommitOptions::default(),
+                    None,
+                    &state,
+                    None,
+                    Local::now(),
+                    width,
+                    false,
+                )),
+                vec!["[Enter] commit", "[Esc/q] cancel"],
+            ));
+        }
+        let tasks: Vec<TwTask> = (1..=3).map(stale_task).collect();
+        bars.push((
+            "today",
+            last(render_today_frame(
+                &tasks,
+                0,
+                "paper",
+                Some(0),
+                false,
+                None,
+                Local::now(),
+                12,
+                width,
+                false,
+            )),
+            vec!["[d] done", "[q] quit"],
+        ));
+        bars.push((
+            "triage",
+            last(render_triage_frame(
+                &tasks[0],
+                0,
+                3,
+                "paper",
+                None,
+                Local::now(),
+                width,
+                false,
+            )),
+            vec!["[d] done", "[k] keep", "[q] quit"],
+        ));
+        bars
+    }
+
+    #[test]
+    fn key_hint_bars_fit_one_row_and_keep_the_primary_action_and_cancel() {
+        for width in [60, 80, 120] {
+            for (view, bar, required) in hint_bars(width) {
+                assert!(!bar.contains('\n'), "{view} at {width}: {bar:?}");
+                assert!(
+                    display_width(&bar) <= width,
+                    "{view} at {width} is {} columns: {bar:?}",
+                    display_width(&bar)
+                );
+                for key in required {
+                    assert!(bar.contains(key), "{view} at {width} lacks {key}: {bar:?}");
+                }
+            }
+        }
+        // At 120 columns the recording, Today and Triage bars show every hint.
+        for (view, bar, _) in hint_bars(120) {
+            if !view.starts_with("review") {
+                assert!(!bar.ends_with(MORE_KEYS), "{view}: {bar:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fit_key_hints_shortens_then_drops_the_least_important_hints_first() {
+        let hints = [
+            KeyHint::new("[Enter] commit", ESSENTIAL),
+            KeyHint::new("[a] alpha", 2).or_short("[a] a"),
+            KeyHint::new("[b] bravo", 1),
+            KeyHint::new("[c] charlie", 3).or_short("[c] c"),
+            KeyHint::new("[Esc] cancel", ESSENTIAL),
+        ];
+        let full = "  [Enter] commit · [a] alpha · [b] bravo · [c] charlie · [Esc] cancel";
+        assert_eq!(fit_key_hints(&hints, 200), full);
+        assert_eq!(fit_key_hints(&hints, display_width(full)), full);
+        // One column less: the least important hint is shortened first.
+        assert_eq!(
+            fit_key_hints(&hints, display_width(full) - 1),
+            "  [Enter] commit · [a] alpha · [b] bravo · [c] c · [Esc] cancel"
+        );
+        assert_eq!(
+            fit_key_hints(&hints, 60),
+            "  [Enter] commit · [a] a · [b] bravo · [c] c · [Esc] cancel"
+        );
+        // Then hints are dropped, least important first, and the bar says so.
+        assert_eq!(
+            fit_key_hints(&hints, 55),
+            "  [Enter] commit · [a] a · [b] bravo · [Esc] cancel · …"
+        );
+        assert_eq!(
+            fit_key_hints(&hints, 50),
+            "  [Enter] commit · [b] bravo · [Esc] cancel · …"
+        );
+        assert_eq!(
+            fit_key_hints(&hints, 40),
+            "  [Enter] commit · [Esc] cancel · …"
+        );
+        // Essential hints stay even when they do not fit.
+        assert_eq!(
+            fit_key_hints(&hints, 10),
+            "  [Enter] commit · [Esc] cancel · …"
+        );
+    }
+
+    #[test]
+    fn discard_notices_replace_the_hints_and_fit_the_width() {
+        let meter = WaveformMeter::new(16);
+        for width in [40, 60, 80, 120] {
+            let recording = render_recording_frame(
+                &meter,
+                Duration::from_secs(30),
+                false,
+                None,
+                None,
+                true,
+                width,
+                false,
+            );
+            let notice = recording.last().unwrap();
+            assert!(
+                notice.contains("Esc") && notice.contains("again"),
+                "{notice}"
+            );
+            assert!(display_width(notice) <= width, "{width}: {notice:?}");
+            assert!(!notice.contains("Space pause"));
+
+            let mut state = ReviewViewState::new(1, false, false);
+            state.confirm_discard = true;
+            let review = render_review_frame(
+                None,
+                &[todo("one")],
+                &CommitOptions::default(),
+                None,
+                &state,
+                None,
+                Local::now(),
+                width,
+                false,
+            );
+            let notice = review.last().unwrap();
+            assert!(
+                notice.contains("Esc") && notice.contains("again") && notice.contains("discard"),
+                "{notice}"
+            );
+            assert!(display_width(notice) <= width, "{width}: {notice:?}");
+            assert!(!notice.contains("[Enter] commit"));
+        }
+        let wide = render_recording_frame(
+            &meter,
+            Duration::from_secs(30),
+            false,
+            None,
+            None,
+            true,
+            120,
+            false,
+        );
+        assert_eq!(
+            wide.last().unwrap(),
+            "  ⚠ Press Esc or q again to discard the recording, Enter to send it, or any other key to continue"
+        );
+    }
+
+    #[test]
+    fn the_processing_discard_notice_fits_the_width_and_names_only_esc() {
+        for width in [40, 60, 80, 120] {
+            let notice = render_processing_discard_notice(width, false);
+            assert!(
+                notice.contains("Esc again") && notice.contains("discard"),
+                "{notice}"
+            );
+            assert!(display_width(&notice) <= width, "{width}: {notice:?}");
+            assert!(!notice.contains('q'), "q does not cancel here: {notice}");
+        }
+        assert_eq!(
+            render_processing_discard_notice(120, false),
+            "  ⚠ Press Esc again to discard the recording, or any other key to keep it (processing continues)"
+        );
+        assert_eq!(
+            render_processing_discard_notice(80, false),
+            "  ⚠ Press Esc again to discard the recording, or any other key to keep it"
+        );
+        assert_eq!(
+            render_processing_discard_notice(60, false),
+            "  ⚠ Esc again: discard recording · other key: keep it"
+        );
+    }
+
+    #[test]
+    fn layout_follows_the_terminal_size() {
+        assert_eq!(review_visible_cards(10), 2);
+        assert_eq!(review_visible_cards(24), 5);
+        assert_eq!(review_visible_cards(60), 17);
+        assert_eq!(today_viewport_rows(10), 3);
+        assert_eq!(today_viewport_rows(24), 16);
+        assert_eq!(today_viewport_rows(50), 42);
+        assert_eq!(responsive_waveform_width(40), 12);
+        assert_eq!(responsive_waveform_width(60), 22);
+
+        // The Today view shows as many tasks as its viewport holds, and fits the terminal.
+        let tasks: Vec<TwTask> = (1..=60).map(stale_task).collect();
+        for rows in [10, 24, 50] {
+            let frame = render_today_frame(
+                &tasks,
+                0,
+                "paper",
+                Some(0),
+                false,
+                Some(&StatusMessage::information("✓ completed Task number 0")),
+                Local::now(),
+                today_viewport_rows(rows),
+                80,
+                false,
+            );
+            let shown = frame
+                .iter()
+                .filter(|l| l.contains("Task number") && !l.contains("completed"))
+                .count();
+            assert_eq!(shown, today_viewport_rows(rows), "{rows} rows");
+            if rows >= 24 {
+                assert!(frame.len() < rows, "{rows} rows: {} lines", frame.len());
+            }
+        }
+    }
+
+    #[test]
+    fn status_line_severity_shows_without_colour() {
+        let render = |msg: StatusMessage| render_status_line(&msg, false);
+        assert_eq!(
+            render(StatusMessage::information("✓ completed Write intro")),
+            "  ✓ completed Write intro"
+        );
+        assert_eq!(
+            render(StatusMessage::warning("deferred (annotation failed)")),
+            "  ⚠ deferred (annotation failed)"
+        );
+        assert_eq!(
+            render(StatusMessage::error("task exited with 1")),
+            "  error: task exited with 1"
+        );
+        assert_eq!(
+            render(StatusMessage::confirmation(
+                "Delete #3? Press [y] to confirm"
+            )),
+            "  ? Delete #3? Press [y] to confirm"
+        );
+        // With colour each severity has its own colour too.
+        let coloured: Vec<String> = [
+            StatusMessage::information("x"),
+            StatusMessage::warning("x"),
+            StatusMessage::error("x"),
+            StatusMessage::confirmation("x"),
+        ]
+        .into_iter()
+        .map(|m| render_status_line(&m, true))
+        .collect();
+        assert!(coloured[0].contains("158;206;106"));
+        assert!(coloured[1].contains("224;175;104"));
+        assert!(coloured[2].contains("247;118;142"));
+        assert!(coloured[3].contains("125;207;255"));
+    }
+
+    #[test]
+    fn doctor_details_wrap_at_words_under_the_detail_column() {
+        assert_eq!(wrap_words("", 10), vec![String::new()]);
+        assert_eq!(wrap_words("one two three", 7), vec!["one two", "three"]);
+        assert_eq!(wrap_words("one  two", 20), vec!["one two"]);
+        assert_eq!(
+            wrap_words("see /a/very/long/path/name now", 10),
+            vec!["see", "/a/very/lo", "ng/path/na", "me now"]
+        );
+        assert_eq!(wrap_words("漢字漢字", 5), vec!["漢字", "漢字"]);
+
+        let detail = "set TASKVOICE_ASR_API_KEY or `asr.api_key_env` in the config file, then run taskvoice doctor again";
+        let frame = render_doctor_frame(
+            &[DoctorRow {
+                label: "ASR endpoint".into(),
+                status: CheckStatus::Fail,
+                detail: detail.into(),
+            }],
+            0,
+            false,
+            false,
+            60,
+        );
+        let rows = &frame[2..];
+        assert!(rows.len() > 1, "{frame:?}");
+        assert!(rows[0].starts_with("  ✗ ASR endpoint"), "{}", rows[0]);
+        for row in rows {
+            assert!(display_width(row) <= 60, "{row:?}");
+        }
+        for continuation in &rows[1..] {
+            assert!(continuation.starts_with(&" ".repeat(DOCTOR_DETAIL_COLUMN)));
+            assert!(!continuation[DOCTOR_DETAIL_COLUMN..].starts_with(' '));
+        }
+        let rejoined: Vec<&str> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if i == 0 {
+                    &r[DOCTOR_DETAIL_COLUMN + 2..]
+                } else {
+                    r.trim()
+                }
+            })
+            .collect();
+        assert_eq!(rejoined.join(" "), detail);
     }
 }

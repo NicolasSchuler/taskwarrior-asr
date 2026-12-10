@@ -1,9 +1,27 @@
+//! `taskvoice ask`: answer a free-form question about the user's tasks.
+//!
+//! Exports pending and completed tasks for the resolved scope through [`TaskwarriorClient`],
+//! ranks and caps them into a compact JSON context, and has the LLM answer from that context
+//! only. Read-only: nothing here modifies Taskwarrior. The item caps below bound the prompt; tasks
+//! beyond them are not shown to the model, and the payload tells it how many were left out.
+
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde::Serialize;
 
 use crate::llm::{LlmClient, TokenUsage, tokenize_lower};
 use crate::taskwarrior::{TaskwarriorClient, TwTask, parse_tw_utc};
 
+/// Maximum number of pending tasks sent to the LLM, after keyword ranking.
+const MAX_PENDING_TASKS: usize = 120;
+/// Maximum number of completed (non-finding) todos sent to the LLM, after keyword ranking.
+const MAX_COMPLETED_TODOS: usize = 40;
+/// Maximum number of logged findings sent to the LLM, after keyword ranking.
+const MAX_FINDINGS: usize = 100;
+/// How far back, in days, completed todos are considered (by `end`, else `modified`).
+const COMPLETED_TODO_WINDOW_DAYS: i64 = 30;
+
+/// One task as the LLM sees it. Findings carry no id, due date or priority; `uuid` is the short
+/// form.
 #[derive(Debug, Serialize)]
 struct QaTaskView {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,6 +43,8 @@ struct QaTaskView {
     annotations: Vec<String>,
 }
 
+/// The JSON context sent with the question. `total_*` count everything in scope, `shown_*` what
+/// survived the caps, so the model can tell when it is looking at a subset.
 #[derive(Debug, Serialize)]
 struct QaContextPayload {
     scope: String,
@@ -38,24 +58,31 @@ struct QaContextPayload {
     logged_findings: Vec<QaTaskView>,
 }
 
+/// The result of `taskvoice ask`; printed as JSON with `--json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct QaAnswer {
     pub question: String,
+    /// The project asked about, or `all projects`.
     pub scope: String,
     pub answer_markdown: String,
+    /// Pending todos sent to the LLM.
     pub todo_count: usize,
+    /// Pending todos in scope.
     pub total_todos: usize,
+    /// Findings sent to the LLM.
     pub finding_count: usize,
+    /// Completed tasks carrying the finding tag in scope.
     pub total_findings: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
 }
 
-/// Export pending tasks, recent completed todos (30d), and keyword-ranked logged findings
-/// from Taskwarrior and answer `question` via the LLM.
+/// Export pending tasks, todos completed in the last `COMPLETED_TODO_WINDOW_DAYS` days, and
+/// logged findings from Taskwarrior, and answer `question` via the LLM.
 ///
-/// Pre-filtering ALL findings by question keyword overlap before applying the 100-item prompt
-/// cap guarantees older findings (e.g. #101+) are never silently forgotten!
+/// Each list is ranked by how many question keywords its tasks contain before it is capped, so
+/// an old finding that matches the question is kept ahead of newer ones that do not. Tasks that
+/// do not make the cut are omitted; `total_*` versus `shown_*` in the payload records how many.
 pub async fn run_qa(
     tw: &TaskwarriorClient,
     llm: &LlmClient,
@@ -81,7 +108,7 @@ pub async fn run_qa(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let cutoff_30d = Utc::now() - ChronoDuration::days(30);
+    let cutoff_30d = Utc::now() - ChronoDuration::days(COMPLETED_TODO_WINDOW_DAYS);
 
     let mut findings: Vec<TwTask> = Vec::new();
     let mut completed_todos: Vec<TwTask> = Vec::new();
@@ -113,7 +140,7 @@ pub async fn run_qa(
         let tb = b.end.as_deref().or(b.entry.as_deref()).unwrap_or("");
         sb.cmp(&sa).then_with(|| tb.cmp(ta))
     });
-    findings.truncate(100);
+    findings.truncate(MAX_FINDINGS);
 
     completed_todos.sort_by(|a, b| {
         let sa = match_score(a, &q_tokens);
@@ -122,9 +149,9 @@ pub async fn run_qa(
         let tb = b.end.as_deref().or(b.entry.as_deref()).unwrap_or("");
         sb.cmp(&sa).then_with(|| tb.cmp(ta))
     });
-    completed_todos.truncate(40);
+    completed_todos.truncate(MAX_COMPLETED_TODOS);
 
-    // Also promote keyword-matching pending tasks before capping at 120.
+    // Keyword matches first, then urgency.
     pending.sort_by(|a, b| {
         let sa = match_score(a, &q_tokens);
         let sb = match_score(b, &q_tokens);
@@ -134,7 +161,7 @@ pub async fn run_qa(
                 .total_cmp(&a.urgency.unwrap_or(0.0))
         })
     });
-    pending.truncate(120);
+    pending.truncate(MAX_PENDING_TASKS);
 
     let scope = project.unwrap_or("all projects").to_string();
     let to_view = |t: &TwTask, is_finding: bool| QaTaskView {
@@ -143,7 +170,7 @@ pub async fn run_qa(
         } else {
             t.id.filter(|&v| v > 0)
         },
-        uuid: t.uuid[..8.min(t.uuid.len())].to_string(),
+        uuid: crate::taskwarrior::short_id(&t.uuid).to_string(),
         status: t.status.clone(),
         description: t.description.clone(),
         project: t.project.clone(),
@@ -172,7 +199,7 @@ pub async fn run_qa(
 
     let todo_count = payload.pending_todos.len();
     let finding_count = payload.logged_findings.len();
-    // Compact JSON saves ~35% prompt tokens over pretty-printing.
+    // Compact rather than pretty-printed JSON, to keep the prompt small.
     let context_json = serde_json::to_string(&payload)?;
 
     let (answer_markdown, usage) = llm
@@ -217,14 +244,15 @@ mod tests {
     use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem};
     use serde_json::json;
     use std::fs;
-    use std::process::Command;
     use tempfile::TempDir;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn run_qa_exports_scoped_todos_completed_and_findings_without_sibling_leak() {
-        if Command::new("task").arg("--version").output().is_err() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "run_qa_exports_scoped_todos_completed_and_findings_without_sibling_leak",
+        ) {
             return;
         }
         let tmp = TempDir::new().unwrap();
@@ -262,7 +290,7 @@ mod tests {
             &CommitOptions::default(),
         )
         .unwrap();
-        // Sibling project `paper-private` MUST be isolated from `paper`!
+        // Sibling project `paper-private` must be isolated from `paper`.
         tw.commit_item(
             &StructuredItem {
                 kind: ItemKind::Todo,

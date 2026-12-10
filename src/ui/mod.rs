@@ -1,3 +1,13 @@
+//! Terminal presentation shared by every command: deciding colour and interactivity per stream
+//! ([`display_modes`]), raw mode and cursor handling ([`TerminalGuard`]), sanitizing untrusted
+//! text for display, and the colour palette ([`style`]).
+//!
+//! The split between the streams is the contract the rest of the crate relies on: interactive
+//! frames, prompts and warnings go to stderr and read keys from stdin, while a command's result
+//! (lists, receipts, answers, `--json`) goes to stdout, so piping stdout captures only the
+//! result. Each stream is coloured only when it is itself a terminal. Text that came from speech,
+//! the LLM or Taskwarrior must pass through [`sanitize_display_text`] before it is drawn.
+
 pub mod renderer;
 pub mod views;
 pub mod waveform;
@@ -17,35 +27,96 @@ static SUPPORTS_KBD_ENHANCEMENT: OnceLock<bool> = OnceLock::new();
 /// Capabilities and user display preferences for the inline terminal UI.
 #[derive(Debug, Clone, Copy)]
 pub struct UiContext {
+    /// Colour for the interactive UI and messages on stderr.
     pub color: bool,
+    /// Colour for output on stdout (lists, tables, receipts, answers).
+    pub stdout_color: bool,
+    /// Spinners and the live waveform are drawn: full inline UI and `ui.animations` enabled.
     pub animations: bool,
     /// Full inline TUI mode (`can_prompt && !plain && !json`).
     pub is_tty: bool,
     /// True whenever stdin and stderr are attached to a TTY, even under `--plain`.
     pub can_prompt: bool,
+    /// `today` and `triage` run their interactive view: full inline UI, and stdout (where their
+    /// list goes otherwise) is a terminal too.
+    pub interactive_lists: bool,
     pub is_kitty: bool,
+    /// Set by `--json`: human-oriented progress output is suppressed.
     pub quiet: bool,
+    /// Terminal columns when the context was detected (80 when unknown, at least 40); use
+    /// [`UiContext::current_width`] for the width after a resize.
     pub width: usize,
+}
+
+/// Which standard streams are attached to a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamTerminals {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
+/// How output is displayed, decided by [`display_modes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayModes {
+    pub stderr_color: bool,
+    pub stdout_color: bool,
+    pub can_prompt: bool,
+    pub is_tty: bool,
+    pub interactive_lists: bool,
+}
+
+/// Decide colour and interactivity from the streams' terminal-ness, `NO_COLOR`, `--plain` and
+/// `--json`. Each stream is coloured only when it is itself a terminal, so piping stdout never
+/// embeds escape codes in the piped text. The interactive UI lives on stderr and reads keys from
+/// stdin, so capture flows stay interactive with stdout redirected; `today` and `triage`, whose
+/// output is the list itself, only run their interactive view when stdout is a terminal too.
+pub fn display_modes(
+    terminals: StreamTerminals,
+    no_color: bool,
+    plain: bool,
+    json: bool,
+) -> DisplayModes {
+    let styled = !plain && !json && !no_color;
+    let can_prompt = terminals.stdin && terminals.stderr;
+    let is_tty = can_prompt && !plain && !json;
+    DisplayModes {
+        stderr_color: styled && terminals.stderr,
+        stdout_color: styled && terminals.stdout,
+        can_prompt,
+        is_tty,
+        interactive_lists: is_tty && terminals.stdout,
+    }
+}
+
+/// Terminal columns and rows as the views use them, with the same lower bounds everywhere.
+pub fn usable_size(cols: u16, rows: u16) -> (usize, usize) {
+    (usize::from(cols).max(40), usize::from(rows).max(10))
 }
 
 impl UiContext {
     pub fn detect(plain: bool, json: bool, config_animations: bool) -> Self {
-        let no_color = std::env::var_os("NO_COLOR").is_some();
-        let stderr_tty = io::stderr().is_terminal();
-        let stdin_tty = io::stdin().is_terminal();
-        let can_prompt = stderr_tty && stdin_tty;
-        let is_tty = can_prompt && !plain && !json;
-        let color = !plain && !json && !no_color && (stderr_tty || io::stdout().is_terminal());
-        let animations = is_tty && config_animations;
+        let modes = display_modes(
+            StreamTerminals {
+                stdin: io::stdin().is_terminal(),
+                stdout: io::stdout().is_terminal(),
+                stderr: io::stderr().is_terminal(),
+            },
+            std::env::var_os("NO_COLOR").is_some(),
+            plain,
+            json,
+        );
         let width = terminal::size()
             .map(|(w, _)| usize::from(w))
             .unwrap_or(80)
             .max(40);
         Self {
-            color,
-            animations,
-            is_tty,
-            can_prompt,
+            color: modes.stderr_color,
+            stdout_color: modes.stdout_color,
+            animations: modes.is_tty && config_animations,
+            is_tty: modes.is_tty,
+            can_prompt: modes.can_prompt,
+            interactive_lists: modes.interactive_lists,
             is_kitty: kitty::is_kitty(),
             quiet: json,
             width,
@@ -53,25 +124,29 @@ impl UiContext {
     }
 
     pub fn current_width(&self) -> usize {
-        terminal::size()
-            .map(|(w, _)| usize::from(w))
-            .unwrap_or(self.width)
-            .max(40)
+        self.current_size().0
     }
 
     pub fn current_height(&self) -> usize {
-        terminal::size()
-            .map(|(_, h)| usize::from(h))
-            .unwrap_or(24)
-            .max(10)
+        self.current_size().1
+    }
+
+    /// The terminal's current columns and rows (see [`usable_size`]).
+    pub fn current_size(&self) -> (usize, usize) {
+        match terminal::size() {
+            Ok((cols, rows)) => usable_size(cols, rows),
+            Err(_) => (self.width.max(40), 24),
+        }
     }
 
     pub fn plain_for_tests(width: usize) -> Self {
         Self {
             color: false,
+            stdout_color: false,
             animations: false,
             is_tty: false,
             can_prompt: false,
+            interactive_lists: false,
             is_kitty: false,
             quiet: false,
             width,
@@ -81,14 +156,21 @@ impl UiContext {
     pub fn styled_for_tests(width: usize) -> Self {
         Self {
             color: true,
+            stdout_color: true,
             animations: true,
             is_tty: true,
             can_prompt: true,
+            interactive_lists: true,
             is_kitty: true,
             quiet: false,
             width,
         }
     }
+}
+
+/// `n` with the singular or plural noun: `1 entry`, `2 entries`.
+pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
 /// Sanitize untrusted display text (speech transcripts, LLM output, Taskwarrior descriptions)
@@ -107,9 +189,10 @@ pub fn sanitize_display_text(raw: &str) -> String {
     out
 }
 
-/// Query Kitty keyboard enhancement support at most once per process, and ONLY when stdout
-/// is an interactive TTY (outside tmux) — preventing crossterm from leaking CSI `? u` bytes
-/// into piped stdout or stalling for 2+ seconds waiting for a non-existent reply.
+/// Query Kitty keyboard enhancement support at most once per process, and only inside Kitty,
+/// outside tmux, with stdout a terminal. crossterm (0.29) writes the `CSI ? u` query to
+/// `/dev/tty`, or to stdout when that cannot be opened, and waits up to two seconds for a reply
+/// that tmux or a non-Kitty terminal may never send.
 fn cached_keyboard_enhancement_support(ui: UiContext) -> bool {
     if !ui.is_kitty || kitty::is_tmux() || !io::stdout().is_terminal() {
         return false;
@@ -182,8 +265,8 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Lightweight Truecolor ANSI formatting helpers that automatically become no-ops
-/// when `color == false` (`NO_COLOR` / `--plain` / non-TTY).
+/// 24-bit colour ANSI formatting helpers. Each returns `text` unchanged when `color` is false
+/// (`NO_COLOR`, `--plain`, `--json`, or the stream is not a terminal).
 pub mod style {
     pub const RESET: &str = "\x1b[0m";
 
@@ -239,6 +322,104 @@ pub mod style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_and_interactivity_are_decided_per_stream() {
+        let t = |stdin: bool, stdout: bool, stderr: bool| StreamTerminals {
+            stdin,
+            stdout,
+            stderr,
+        };
+        let m = |stderr_color, stdout_color, can_prompt, is_tty, interactive_lists| DisplayModes {
+            stderr_color,
+            stdout_color,
+            can_prompt,
+            is_tty,
+            interactive_lists,
+        };
+        // (stdin, stdout, stderr), NO_COLOR, --plain, --json → expected
+        let cases = [
+            // Everything a terminal: colour everywhere, fully interactive.
+            (
+                t(true, true, true),
+                false,
+                false,
+                false,
+                m(true, true, true, true, true),
+            ),
+            // `taskvoice findings | grep …`: stdout piped, so no colour there and no list view;
+            // a capture flow still runs its UI on stderr.
+            (
+                t(true, false, true),
+                false,
+                false,
+                false,
+                m(true, false, true, true, false),
+            ),
+            // `taskvoice today 2>log`: stderr redirected, no inline UI at all.
+            (
+                t(true, true, false),
+                false,
+                false,
+                false,
+                m(false, true, false, false, false),
+            ),
+            // stdin not a terminal (input piped in): no prompts, no inline UI.
+            (
+                t(false, true, true),
+                false,
+                false,
+                false,
+                m(true, true, false, false, false),
+            ),
+            // Nothing a terminal (cron, CI).
+            (
+                t(false, false, false),
+                false,
+                false,
+                false,
+                m(false, false, false, false, false),
+            ),
+            // NO_COLOR keeps interactivity but drops colour on both streams.
+            (
+                t(true, true, true),
+                true,
+                false,
+                false,
+                m(false, false, true, true, true),
+            ),
+            // --plain: no colour, no inline UI, but plain prompts stay possible.
+            (
+                t(true, true, true),
+                false,
+                true,
+                false,
+                m(false, false, true, false, false),
+            ),
+            // --json: no colour, no inline UI.
+            (
+                t(true, true, true),
+                false,
+                false,
+                true,
+                m(false, false, true, false, false),
+            ),
+            (
+                t(true, false, true),
+                false,
+                false,
+                true,
+                m(false, false, true, false, false),
+            ),
+        ];
+        for (terminals, no_color, plain, json, expected) in cases {
+            assert_eq!(
+                display_modes(terminals, no_color, plain, json),
+                expected,
+                "{terminals:?} NO_COLOR={no_color} plain={plain} json={json}"
+            );
+        }
+    }
 
     #[test]
     fn sanitize_display_text_strips_ansi_and_controls() {

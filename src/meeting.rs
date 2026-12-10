@@ -1,3 +1,26 @@
+//! Meeting mode (`taskvoice meeting`, alias `meet`): record or ingest a long conversation,
+//! transcribe it in chunks, have the LLM summarize it and propose tasks, write a Markdown note,
+//! and commit the reviewed tasks. Also `meeting list | show | reprocess | delete`.
+//!
+//! Each meeting is a session directory `meeting_sessions/<id>/` in the state directory, owned by
+//! this module:
+//! - `session.json`: the full [`MeetingRecord`], rewritten atomically after every change;
+//! - `meta.json`: the [`MeetingListEntry`] summary, so listing does not parse transcripts;
+//! - `transcript.txt`: the assembled transcript, once there is one;
+//! - `chunks/chunk_NNNN.wav` (or `chunk_0000_<name>` for a non-WAV `--file`): chunk audio,
+//!   deleted after a clean transcription unless the session keeps audio.
+//!
+//! Live recording runs a pipeline of the audio callback, a disk spooler and a live ASR task (see
+//! `LivePipelineHandles`). Every chunk is recorded in `session.json` before it is transcribed,
+//! so an interrupted meeting can be finished with `meeting reprocess`.
+//!
+//! This module does not build the summary prompt ([`LlmClient::analyze_meeting_with_fallback`]
+//! does) and commits only through [`commit_capture`]. Invariants: session IDs and chunk file
+//! names are single path components; a loaded record takes its ID from its directory name;
+//! symlinked session directories and chunk files are skipped or refused; `committed_uuids`
+//! changes only through [`MeetingRecord::record_committed`], so `reprocess` without
+//! `--recommit` never commits a meeting's tasks twice.
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -7,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use chrono::{DateTime, Local, Utc};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -15,8 +38,10 @@ use uuid::Uuid;
 
 use crate::asr::{AsrClient, build_http_client};
 use crate::audio::{
-    ChunkedAudioCapture, RawAudioChunk, is_wav_file, load_audio_file, split_wav_file_into_chunks,
+    ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary, is_wav_file, load_audio_file,
+    split_wav_file_into_chunks,
 };
+use crate::capture_commit::{CaptureCommitFailure, CaptureOrigin, CaptureReview, commit_capture};
 use crate::cli::{
     Cli, MeetingArgs, MeetingCommand, MeetingDeleteArgs, MeetingListArgs, MeetingReprocessArgs,
     MeetingShowArgs,
@@ -35,8 +60,8 @@ use crate::perf::{
     RunMetrics, format_receipt_perf_badge, format_timings_waterfall, load_perf_records, record_perf,
 };
 use crate::taskwarrior::{
-    CommitOptions, ItemKind, StructuredItem, TaskwarriorClient, project_matches_scope,
-    sanitize_project,
+    CommitOptions, CommittedItem, ItemKind, StructuredItem, TaskwarriorClient,
+    project_matches_scope, sanitize_project,
 };
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
@@ -46,19 +71,28 @@ use crate::ui::views::{
     responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
 use crate::{
-    MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, ReviewDecision, poll_cancel_key,
-    review_items_interactive, sigterm_triggered, spawn_workspace_prefetch_at,
+    LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, ReviewDecision, is_separate_press,
+    poll_cancel_key, review_items_interactive, spawn_workspace_prefetch_at, termination_requested,
 };
 
+/// Where a meeting session stands; stored as `status` in `session.json` and `meta.json`
+/// (snake_case). Renaming a variant makes existing sessions unreadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MeetingStatus {
+    /// Created; audio or transcript not yet complete (also what an interrupted session shows).
     Recording,
+    /// Transcript complete, not yet summarized.
     Transcribed,
+    /// Summarized by the LLM.
     Summarized,
+    /// At least one chunk failed transcription; its audio is kept for `meeting reprocess`. Kept
+    /// even after a successful summary.
     PartialAsrError,
+    /// The LLM summary failed; the stored analysis is a placeholder without decisions or items
+    /// and the transcript is kept for `meeting reprocess`.
     LlmFallback,
 }
 
@@ -74,74 +108,135 @@ impl MeetingStatus {
     }
 }
 
+/// Transcription state of one audio chunk (snake_case in `session.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChunkStatus {
+    /// Audio is on disk and not transcribed yet; `meeting reprocess` picks it up.
     Pending,
     Transcribed,
+    /// Shorter than the minimum speech duration or below the minimum peak level; never sent to
+    /// ASR.
     Silent,
+    /// Writing, encoding or transcribing the chunk failed; see `error`. Retried by the
+    /// post-recording pass and by `meeting reprocess` while its audio exists.
     Failed,
 }
 
+/// One chunk of a meeting's audio, as stored in the `chunks` array of `session.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingChunkRecord {
+    /// Position in the recording, from 0. Unique within a session.
     pub index: usize,
+    /// Offset of the chunk's start from the beginning of the recording, in seconds. Both offsets
+    /// are 0 for a non-WAV `--file` and for chunks rebuilt from files found on disk.
     pub start_secs: f64,
+    /// Offset of the chunk's end, in seconds.
     pub end_secs: f64,
+    /// File name inside the session's `chunks/` directory; `None` once the audio was deleted or
+    /// never written. Names that are not a single path component are dropped on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_filename: Option<String>,
     pub status: ChunkStatus,
+    /// ASR text, set when `status` is `Transcribed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// Why the chunk failed, set when `status` is `Failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
+/// A meeting session: `meeting_sessions/<id>/session.json` in the state directory, also printed
+/// by `meeting show --json`. The MCP `get_meeting` tool returns a subset of its fields.
+///
+/// Compatibility: every field added after the first sessions were written carries
+/// `#[serde(default)]`, so older `session.json` files still load; new fields must do the same.
+/// Fields that are absent on old sessions are documented with how `None` is treated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingRecord {
+    /// `YYYYMMDD-HHMMSS-<6 hex>` from [`generate_meeting_id`]; also the session directory name,
+    /// which wins over this field when the two differ.
     pub id: String,
     pub created_at: DateTime<Utc>,
+    /// Last time the session was saved.
     pub updated_at: DateTime<Utc>,
+    /// `--title`, or a dated placeholder until the LLM summary replaces it with its own title.
     pub title: String,
+    /// Project the meeting was captured in; scopes `meeting list/show/delete` unless `--all`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(default)]
     pub attendees: Vec<String>,
+    /// Recorded audio length in seconds, excluding pauses; `None` for `--transcript` input and
+    /// non-WAV `--file` input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<f64>,
+    /// How the transcript was obtained: `mic`, `file` or `transcript`.
     pub source: String,
     pub status: MeetingStatus,
     #[serde(default)]
     pub bookmarks: Vec<MeetingBookmark>,
     #[serde(default)]
     pub chunks: Vec<MeetingChunkRecord>,
+    /// Transcript assembled from the transcribed chunks (with `[mm:ss – mm:ss]` headers when
+    /// there is more than one chunk), or the `--transcript` text.
     #[serde(default)]
     pub transcript: String,
+    /// The LLM summary, or the fallback analysis when the LLM failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<MeetingAnalysis>,
+    /// Where the Markdown note was written. [`write_meeting_markdown`] always stores an absolute
+    /// path; a relative one (from older sessions) is never deleted by `meeting delete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown_path: Option<PathBuf>,
+    /// Number of tasks committed from this meeting, across all commits.
     #[serde(default)]
     pub committed_task_count: usize,
+    /// UUIDs of the tasks committed from this meeting. While non-empty, `reprocess` does not
+    /// commit again unless `--recommit` is given. Changed only by [`Self::record_committed`].
     #[serde(default)]
     pub committed_uuids: Vec<String>,
+    /// Problems to show with the summary (failed chunks, LLM fallback, recording cut short),
+    /// joined with `; `.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// Effective audio retention preference captured when the meeting started (`Some(true)`
-    /// preserves chunk WAVs across `reprocess`; `None` on legacy sessions is treated conservatively).
+    /// Whether chunk audio is kept after a clean transcription, as decided when the meeting
+    /// started (`--keep-audio` or `meeting.keep_audio`). `None` (sessions written before this
+    /// field existed) keeps the audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_audio: Option<bool>,
-    /// Originating repository or working directory captured when the meeting was created.
+    /// Repository root, or the working directory outside a repository, where the meeting was
+    /// created. `reprocess` resolves context there when it still exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_cwd: Option<PathBuf>,
-    /// Originating meetings export directory so `reprocess` from another repo does not cross-export.
+    /// Directory the Markdown note goes to, fixed when the meeting was created so `reprocess`
+    /// from another repository does not write into that repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_meetings_dir: Option<PathBuf>,
-    /// Optional custom instructions / focus guidance passed via `--instructions` / `--focus`.
+    /// Instructions given with `--instructions` / `--focus` for this meeting; replaced by new
+    /// ones passed to `reprocess`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
 }
 
+impl MeetingRecord {
+    /// Count tasks committed from this meeting and remember their UUIDs, so `reprocess` without
+    /// `--recommit` never creates them again. The only place either field changes.
+    pub fn record_committed(&mut self, items: &[CommittedItem]) {
+        self.committed_task_count += items.len();
+        for item in items {
+            if let Some(ref u) = item.uuid
+                && !self.committed_uuids.contains(u)
+            {
+                self.committed_uuids.push(u.clone());
+            }
+        }
+    }
+}
+
+/// Summary of a [`MeetingRecord`] stored as `meta.json` next to `session.json`, and the row
+/// format of `meeting list --json`. Derived from the record on every save; when `meta.json` is
+/// missing, unreadable or names another ID, listing derives it from `session.json` instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingListEntry {
     pub id: String,
@@ -398,7 +493,7 @@ pub fn load_meeting_session_scoped(
         bail!("meeting ID cannot be empty (pass `latest` or an ID from `taskvoice meeting list`)");
     }
 
-    // Fast path: O(1) direct open for an exact valid ID without deserializing the whole archive!
+    // An exact ID opens its directory directly instead of listing every session.
     if !query.eq_ignore_ascii_case("latest") && is_safe_single_component(query) {
         let candidate_dir = session_dir(state_dir, query);
         if candidate_dir.is_dir()
@@ -557,12 +652,11 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn absolutize_path(path: &Path) -> anyhow::Result<PathBuf> {
+fn absolutize_path(path: &Path, cwd: &Path) -> PathBuf {
     if path.is_absolute() {
-        return Ok(path.to_path_buf());
+        return path.to_path_buf();
     }
-    let cwd = std::env::current_dir()?;
-    Ok(cwd.join(path))
+    cwd.join(path)
 }
 
 /// Assemble the canonical transcript text from chunk records.
@@ -830,10 +924,12 @@ fn reserve_unique_markdown_path(
 }
 
 /// Atomically write the rendered meeting Markdown note to `explicit_output`, existing absolute
-/// `record.markdown_path`, or a newly reserved file inside `target_dir`.
-/// Always returns an absolute canonical path and enforces `0600` when `private_default` is true.
+/// `record.markdown_path`, or a newly reserved file inside `target_dir`; relative paths are taken
+/// relative to `cwd`. Always returns an absolute canonical path and enforces `0600` when
+/// `private_default` is true.
 pub fn write_meeting_markdown(
     record: &MeetingRecord,
+    cwd: &Path,
     target_dir: &Path,
     explicit_output: Option<&Path>,
     repo_root_guard: Option<&Path>,
@@ -842,13 +938,13 @@ pub fn write_meeting_markdown(
     let md = render_meeting_markdown(record, true);
 
     let (target, force_0600) = if let Some(explicit) = explicit_output {
-        (absolutize_path(explicit)?, false)
+        (absolutize_path(explicit, cwd), false)
     } else if let Some(ref existing) = record.markdown_path
         && existing.is_absolute()
     {
         (existing.clone(), private_default)
     } else {
-        let abs_dir = absolutize_path(target_dir)?;
+        let abs_dir = absolutize_path(target_dir, cwd);
         if private_default {
             ensure_private_dir(&abs_dir)?;
         } else {
@@ -907,10 +1003,17 @@ pub(crate) struct LiveProgress {
     pub(crate) total_asr_ms: u64,
 }
 
-/// Handle to the two-stage live meeting pipeline:
-/// 1) Dedicated OS disk-spooler thread (flushes WAV chunks & updates `session.json` immediately,
-///    completely decoupled from network ASR latency).
-/// 2) Async live-ASR task (transcribes completed WAV chunks while recording continues).
+/// Handle to the live meeting pipeline behind the audio callback:
+/// - Disk spooler, a closure on Tokio's blocking thread pool (`spawn_blocking`): encodes each
+///   chunk, writes its WAV and records it in `session.json` right away, hands the emptied sample
+///   buffer back to the audio callback, and queues the chunk's index and file name for ASR. The
+///   ASR queue is unbounded and holds no audio, so the spooler never waits on transcription
+///   however slow it is.
+/// - Live ASR, an async Tokio task: reads each queued WAV back from disk and transcribes it while
+///   recording continues. Chunks it does not reach stay `Pending` on disk, for the
+///   post-recording pass or `meeting reprocess`.
+///
+/// Both update `shared_record` and save it after each chunk.
 pub(crate) struct LivePipelineHandles {
     pub(crate) shared_record: Arc<Mutex<MeetingRecord>>,
     pub(crate) progress: Arc<Mutex<LiveProgress>>,
@@ -919,39 +1022,42 @@ pub(crate) struct LivePipelineHandles {
     pub(crate) asr_handle: tokio::task::JoinHandle<()>,
 }
 
-/// Spawn the two-stage disk-spooler + live-ASR pipeline over a bounded `RawAudioChunk` receiver.
+/// Spawn the disk spooler and live ASR task over a chunked capture's receiver. With
+/// `live_transcribe` off, chunks are only written and stay `Pending`.
 pub(crate) fn spawn_live_chunk_pipeline(
-    mut chunk_rx: mpsc::Receiver<RawAudioChunk>,
+    mut chunks: ChunkReceiver,
     asr: AsrClient,
     state_dir: PathBuf,
     initial_record: MeetingRecord,
     vocabulary: Vec<String>,
     live_transcribe: bool,
 ) -> LivePipelineHandles {
-    let shared_record = Arc::new(Mutex::new(initial_record));
     let progress = Arc::new(Mutex::new(LiveProgress::default()));
     let skip_asr = Arc::new(AtomicBool::new(false));
 
-    let (asr_tx, mut asr_rx) = mpsc::channel::<(usize, String, Vec<u8>)>(8);
+    let meeting_id = initial_record.id.clone();
+    let shared_record = Arc::new(Mutex::new(initial_record));
+    // `(chunk index, WAV file name)` of each chunk written to disk and waiting for live ASR.
+    let (asr_tx, mut asr_rx) = mpsc::unbounded_channel::<(usize, String)>();
 
-    // Stage 1: Fast disk spooler (runs on blocking thread pool, independent of ASR latency).
+    // Disk spooler (Tokio blocking thread pool; never waits on ASR).
     let rec_spool = Arc::clone(&shared_record);
     let prog_spool = Arc::clone(&progress);
+    let chunks_dir = session_chunks_dir(&state_dir, &meeting_id);
     let state_spool = state_dir.clone();
     let spool_handle = tokio::task::spawn_blocking(move || {
-        while let Some(raw_chunk) = chunk_rx.blocking_recv() {
+        while let Some(raw_chunk) = chunks.blocking_recv() {
             let idx = raw_chunk.index;
             let start_secs = raw_chunk.start_secs;
             let end_secs = raw_chunk.end_secs;
             let peak_rms = raw_chunk.peak_rms;
 
-            let meeting_id = rec_spool.lock().map(|r| r.id.clone()).unwrap_or_default();
-            let chunks_dir = session_chunks_dir(&state_spool, &meeting_id);
             let _ = ensure_private_dir(&chunks_dir);
             let wav_name = format!("chunk_{idx:04}.wav");
 
-            let encoded_res = raw_chunk.into_wav_result();
-            let (chunk_rec, forward_payload) = match encoded_res {
+            let encoded_res = raw_chunk.encode_wav();
+            chunks.recycle(raw_chunk.mono_samples);
+            let (chunk_rec, queue_for_asr) = match encoded_res {
                 Ok(encoded) => {
                     match write_private_file_atomic(
                         &chunks_dir.join(&wav_name),
@@ -979,7 +1085,7 @@ pub(crate) fn spawn_live_chunk_pipeline(
                                         transcript: None,
                                         error: None,
                                     },
-                                    None,
+                                    false,
                                 )
                             } else {
                                 (
@@ -992,7 +1098,7 @@ pub(crate) fn spawn_live_chunk_pipeline(
                                         transcript: None,
                                         error: None,
                                     },
-                                    Some((idx, wav_name, encoded.wav_bytes)),
+                                    true,
                                 )
                             }
                         }
@@ -1012,7 +1118,7 @@ pub(crate) fn spawn_live_chunk_pipeline(
                                     transcript: None,
                                     error: Some(msg),
                                 },
-                                None,
+                                false,
                             )
                         }
                     }
@@ -1033,32 +1139,38 @@ pub(crate) fn spawn_live_chunk_pipeline(
                             transcript: None,
                             error: Some(msg),
                         },
-                        None,
+                        false,
                     )
                 }
             };
 
-            // Persist durable Pending/Silent/Failed chunk to session.json IMMEDIATELY before ASR!
+            let asr_job = queue_for_asr
+                .then(|| chunk_rec.audio_filename.clone())
+                .flatten();
+
+            // Record the chunk in session.json before it is queued for ASR, so it survives a
+            // crash or cancel during transcription.
             if let Ok(mut rec) = rec_spool.lock() {
                 rec.chunks.push(chunk_rec);
                 rec.updated_at = Utc::now();
                 let _ = save_meeting_session(&state_spool, &rec);
             }
 
-            if live_transcribe && let Some(payload) = forward_payload {
-                // Non-fatal if ASR channel closes early on cancel; chunk is already durable on disk!
-                let _ = asr_tx.blocking_send(payload);
+            if live_transcribe && let Some(wav_name) = asr_job {
+                // The ASR worker is gone only after a cancel; the chunk is on disk either way.
+                let _ = asr_tx.send((idx, wav_name));
             }
         }
     });
 
-    // Stage 2: Async live ASR worker (updates chunk records in-place inside shared_record).
+    // Live ASR task (updates chunk records in place inside shared_record).
     let rec_asr = Arc::clone(&shared_record);
     let prog_asr = Arc::clone(&progress);
     let skip_flag = Arc::clone(&skip_asr);
+    let chunks_dir = session_chunks_dir(&state_dir, &meeting_id);
     let asr_handle = tokio::spawn(async move {
         let mut previous_tail: Option<String> = None;
-        while let Some((idx, wav_name, wav_bytes)) = asr_rx.recv().await {
+        while let Some((idx, wav_name)) = asr_rx.recv().await {
             if skip_flag.load(Ordering::Relaxed) {
                 // Leave remaining queued chunks durable as `Pending` on disk for `reprocess`.
                 continue;
@@ -1073,9 +1185,13 @@ pub(crate) fn spawn_live_chunk_pipeline(
             let prompt =
                 AsrClient::format_meeting_prompt(&vocabulary, &attendees, previous_tail.as_deref());
             let t0 = Instant::now();
-            let res = asr
-                .transcribe_with_prompt(wav_bytes, &wav_name, prompt.as_deref())
-                .await;
+            let res = match fs::read(chunks_dir.join(&wav_name)) {
+                Ok(wav_bytes) => asr
+                    .transcribe_with_prompt(wav_bytes, &wav_name, prompt.as_deref())
+                    .await
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(format!("could not read audio chunk {wav_name}: {err}")),
+            };
             let elapsed_ms = t0.elapsed().as_millis() as u64;
 
             match res {
@@ -1102,8 +1218,7 @@ pub(crate) fn spawn_live_chunk_pipeline(
                         let _ = save_meeting_session(&state_dir, &rec);
                     }
                 }
-                Err(err) => {
-                    let msg = err.to_string();
+                Err(msg) => {
                     if let Ok(mut p) = prog_asr.lock() {
                         p.in_flight = false;
                         p.chunks_failed += 1;
@@ -1220,7 +1335,8 @@ async fn run_meeting_capture_flow(
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
 
-    // Stage 1 & 2: Acquire transcript (from --transcript, --file, or live chunked mic).
+    // Recording and transcription: obtain the transcript from --transcript, --file, or the
+    // live chunked microphone.
     if let Some(ref transcript_path) = args.transcript {
         let text = read_transcript_input(transcript_path)?;
         if text.trim().is_empty() {
@@ -1302,6 +1418,7 @@ async fn run_meeting_capture_flow(
 
         let title_for_ui = record.title.clone();
         let progress_ui = Arc::clone(&pipeline.progress);
+        // Blocking loop: `block_in_place` keeps other runtime tasks (live ASR) running.
         let loop_res = tokio::task::block_in_place(|| {
             run_live_meeting_recording_loop(
                 &mut renderer,
@@ -1328,13 +1445,9 @@ async fn run_meeting_capture_flow(
                 }
                 return Ok(());
             }
-            LiveRecordingResult::Finished {
-                duration_secs,
-                bookmarks,
-                truncated_by_limit,
-                stream_error,
-            } => {
-                // Always wait for disk spooler first so EVERY queued chunk is safely on disk!
+            LiveRecordingResult::Finished { capture, bookmarks } => {
+                let duration_secs = capture.active_secs;
+                // Wait for the disk spooler first so every queued chunk is on disk.
                 let _ = pipeline.spool_handle.await;
 
                 if let Ok(mut rec) = pipeline.shared_record.lock() {
@@ -1345,19 +1458,10 @@ async fn run_meeting_capture_flow(
                 }
                 metrics.audio_secs = Some(duration_secs);
 
-                let mut warns = Vec::new();
-                if truncated_by_limit {
-                    warns.push(format!(
-                        "recording stopped at {}s meeting safety limit",
-                        cfg.meeting.max_duration_secs
-                    ));
-                }
-                if let Some(se) = stream_error {
-                    warns.push(format!("mic warning: {se}"));
-                }
+                let warns = live_capture_warnings(&capture, cfg.meeting.max_duration_secs);
 
                 // Wait for live ASR task to finish any in-flight chunk; on cancel, set skip_asr
-                // without overwriting `session.json` so all chunks remain recoverable via `reprocess`!
+                // and abort it; untranscribed chunks stay `Pending` for `reprocess`.
                 let drain_t0 = Instant::now();
                 let mut tick = 0usize;
                 let mut interval = tokio::time::interval(Duration::from_millis(80));
@@ -1391,7 +1495,7 @@ async fn run_meeting_capture_flow(
                     }
                 };
 
-                // Pull authoritative chunk list & transcript from the shared record!
+                // The shared record holds the chunk list the pipeline built.
                 record = pipeline
                     .shared_record
                     .lock()
@@ -1455,7 +1559,7 @@ async fn run_meeting_capture_flow(
         }
     }
 
-    // Stage 3 & 4: Summarize + Save Markdown + Review & Commit Taskwarrior tasks.
+    // Summary, Markdown note, Review and commit.
     summarize_review_and_commit_meeting(
         &mut renderer,
         &mut guard,
@@ -1463,6 +1567,7 @@ async fn run_meeting_capture_flow(
         &llm,
         &tw,
         state_dir,
+        cwd,
         &ctx,
         &mut record,
         args.title.as_deref(),
@@ -1510,7 +1615,7 @@ async fn transcribe_audio_file_into_record(
     ensure_private_dir(&chunks_dir)?;
 
     if is_wav_file(audio_path) {
-        // Stream WAV directly from disk in bounded memory (~20 MB peak even for multi-hour WAVs).
+        // Stream the WAV from disk one chunk at a time, so memory does not grow with its length.
         let path_owned = audio_path.to_path_buf();
         let chunks_dir_bg = chunks_dir.clone();
         let (chunk_records, total_secs) = tokio::task::spawn_blocking(move || {
@@ -1607,12 +1712,86 @@ fn last_chars(text: &str, max: usize) -> String {
 
 enum LiveRecordingResult {
     Finished {
-        duration_secs: f64,
+        capture: ChunkedCaptureSummary,
         bookmarks: Vec<MeetingBookmark>,
-        truncated_by_limit: bool,
-        stream_error: Option<String>,
     },
     Discarded,
+}
+
+/// Whether a meeting recording must end without the user asking: a termination signal, the length
+/// cap, or a microphone that stopped working.
+fn meeting_capture_must_stop(capture: &ChunkedAudioCapture) -> bool {
+    termination_requested() || capture.is_limit_hit() || capture.microphone_lost()
+}
+
+/// Warnings about how a live meeting recording went, for the meeting record.
+fn live_capture_warnings(capture: &ChunkedCaptureSummary, max_duration_secs: u64) -> Vec<String> {
+    let mut warns = Vec::new();
+    if capture.truncated_by_limit {
+        warns.push(format!(
+            "recording stopped at {max_duration_secs}s meeting safety limit"
+        ));
+    }
+    match (&capture.stream_error, capture.microphone_lost) {
+        (Some(se), true) => warns.push(format!(
+            "recording stopped early because the microphone stopped working ({se}); the {} recorded until then were kept",
+            format_human_duration(capture.active_secs)
+        )),
+        (Some(se), false) => warns.push(format!("mic warning: {se}")),
+        (None, _) => {}
+    }
+    if capture.lost_secs > 0.0 {
+        warns.push(format!(
+            "{:.1}s of audio could not be saved because the chunk writer had stopped",
+            capture.lost_secs
+        ));
+    } else if capture.handoff_overrun {
+        warns.push(
+            "writing audio chunks to disk fell behind during the recording; the audio was held in memory until it caught up, and none was lost".to_string(),
+        );
+    }
+    warns
+}
+
+/// Esc or Ctrl-C, the keys that ask before discarding a meeting recording, other than a release.
+fn is_meeting_cancel_key(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && matches!(
+            (key.code, key.modifiers),
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+        )
+}
+
+/// What a key press does while the "Press Esc again to discard recording" notice shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmDiscardKey {
+    Discard,
+    Finish,
+    /// A cancel key inside [`HELD_KEY_GAP`](crate::HELD_KEY_GAP) of the previous one: the same key held down, so the
+    /// notice stays and nothing is discarded.
+    StillHeld,
+    Dismiss,
+}
+
+/// Decide a key press while the discard notice shows. Esc or Ctrl-C discards only as a separate
+/// press, more than [`HELD_KEY_GAP`](crate::HELD_KEY_GAP) after the previous Esc / Ctrl-C event
+/// (`since_previous_cancel_key`), so holding the key that showed the notice does not discard.
+/// Enter finishes and saves; any other key dismisses the notice.
+fn confirm_discard_key(
+    key: &KeyEvent,
+    since_previous_cancel_key: Option<Duration>,
+) -> ConfirmDiscardKey {
+    if is_meeting_cancel_key(key) {
+        if is_separate_press(since_previous_cancel_key) {
+            ConfirmDiscardKey::Discard
+        } else {
+            ConfirmDiscardKey::StillHeld
+        }
+    } else if key.code == KeyCode::Enter {
+        ConfirmDiscardKey::Finish
+    } else {
+        ConfirmDiscardKey::Dismiss
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1633,28 +1812,31 @@ fn run_live_meeting_recording_loop(
     let mut paused_duration = Duration::ZERO;
     let mut pause_started: Option<Instant> = None;
     let mut bookmarks: Vec<MeetingBookmark> = Vec::new();
-    // Stores `(captured_offset_secs, draft_text)` so bookmark timestamp reflects when `b` was pressed!
+    // `(offset_secs, draft_text)`: the offset is taken when note entry opens, not when it ends.
     let mut bookmark_input: Option<(f64, String)> = None;
     let mut confirm_discard = false;
+    let mut last_cancel_key = LastCancelKey::default();
     let mut status_flash: Option<(String, Instant)> = None;
 
     if !ui.is_tty {
         eprintln!("Recording meeting… press Enter to finish or send SIGTERM/Ctrl+C.");
         let stdin_done = Arc::new(AtomicBool::new(false));
-        let done_clone = Arc::clone(&stdin_done);
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            let _ = io::stdin().read_line(&mut line);
-            done_clone.store(true, Ordering::Relaxed);
-        });
+        let mut stdin_reader_started = false;
         loop {
-            if stdin_done.load(Ordering::Relaxed) || capture.is_limit_hit() || sigterm_triggered() {
-                let (duration_secs, truncated, stream_error) = capture.stop();
-                return Ok(LiveRecordingResult::Finished {
-                    duration_secs,
-                    bookmarks,
-                    truncated_by_limit: truncated,
-                    stream_error,
+            if stdin_done.load(Ordering::Relaxed) || meeting_capture_must_stop(&capture) {
+                let capture = capture.stop();
+                if capture.microphone_lost {
+                    eprintln!("Recording stopped: the microphone stopped working.");
+                }
+                return Ok(LiveRecordingResult::Finished { capture, bookmarks });
+            }
+            if !stdin_reader_started {
+                stdin_reader_started = true;
+                let done_clone = Arc::clone(&stdin_done);
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let _ = io::stdin().read_line(&mut line);
+                    done_clone.store(true, Ordering::Relaxed);
                 });
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1663,22 +1845,10 @@ fn run_live_meeting_recording_loop(
 
     let mut rendered_static = false;
     loop {
-        if sigterm_triggered() {
-            let (duration_secs, truncated, stream_error) = capture.stop();
+        if meeting_capture_must_stop(&capture) {
             return Ok(LiveRecordingResult::Finished {
-                duration_secs,
+                capture: capture.stop(),
                 bookmarks,
-                truncated_by_limit: truncated,
-                stream_error,
-            });
-        }
-        if capture.is_limit_hit() {
-            let (duration_secs, truncated, stream_error) = capture.stop();
-            return Ok(LiveRecordingResult::Finished {
-                duration_secs,
-                bookmarks,
-                truncated_by_limit: truncated,
-                stream_error,
             });
         }
 
@@ -1718,6 +1888,7 @@ fn run_live_meeting_recording_loop(
                 last_snippet: p.last_snippet.as_deref(),
                 last_error: p.last_error.as_deref(),
                 stream_warning: stream_warn.as_deref(),
+                disk_writer_behind: capture.handoff_overrun(),
                 bookmark_input: bookmark_input.as_ref().map(|(_, s)| s.as_str()),
                 confirm_discard,
                 flash_message: status_flash.as_ref().map(|(m, _)| m.as_str()),
@@ -1732,10 +1903,19 @@ fn run_live_meeting_recording_loop(
             rendered_static = true;
         }
 
-        if event::poll(Duration::from_millis(33))?
-            && let Event::Key(key) = event::read()?
-        {
-            // Inline bookmark note entry mode (audio keeps recording uninterrupted!).
+        if event::poll(Duration::from_millis(33))? {
+            let key = match event::read()? {
+                Event::Key(key) => key,
+                Event::Resize(cols, rows) => {
+                    meter.set_width(responsive_waveform_width(usable_size(cols, rows).0));
+                    rendered_static = false;
+                    continue;
+                }
+                _ => continue,
+            };
+            let since_previous_cancel_key =
+                last_cancel_key.since_previous(is_meeting_cancel_key(&key), Instant::now());
+            // Bookmark note entry; recording continues meanwhile.
             if let Some((captured_offset, ref mut draft)) = bookmark_input {
                 if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                     continue;
@@ -1778,28 +1958,27 @@ fn run_live_meeting_recording_loop(
                 continue;
             }
 
-            // Require deliberate Press events (never KeyEventKind::Repeat) for control & discard!
+            // Controls and discarding act on presses only. Most terminals report a held key's
+            // auto-repeats as presses too; the confirmation below tells those apart by timing.
             if key.kind != KeyEventKind::Press {
                 continue;
             }
 
-            // Double-Esc discard protection for recordings >= 10s.
+            // Recordings of 10 s or more need a second, separate Esc / Ctrl-C to discard.
             if confirm_discard {
-                match (key.code, key.modifiers) {
-                    (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                match confirm_discard_key(&key, since_previous_cancel_key) {
+                    ConfirmDiscardKey::Discard => {
                         capture.cancel();
                         return Ok(LiveRecordingResult::Discarded);
                     }
-                    (KeyCode::Enter, _) => {
-                        let (duration_secs, truncated, stream_error) = capture.stop();
+                    ConfirmDiscardKey::Finish => {
                         return Ok(LiveRecordingResult::Finished {
-                            duration_secs,
+                            capture: capture.stop(),
                             bookmarks,
-                            truncated_by_limit: truncated,
-                            stream_error,
                         });
                     }
-                    _ => {
+                    ConfirmDiscardKey::StillHeld => {}
+                    ConfirmDiscardKey::Dismiss => {
                         confirm_discard = false;
                         rendered_static = false;
                     }
@@ -1809,12 +1988,9 @@ fn run_live_meeting_recording_loop(
 
             match (key.code, key.modifiers) {
                 (KeyCode::Enter, _) => {
-                    let (duration_secs, truncated, stream_error) = capture.stop();
                     return Ok(LiveRecordingResult::Finished {
-                        duration_secs,
+                        capture: capture.stop(),
                         bookmarks,
-                        truncated_by_limit: truncated,
-                        stream_error,
                     });
                 }
                 (KeyCode::Char(' '), _) => {
@@ -1839,7 +2015,6 @@ fn run_live_meeting_recording_loop(
                     rendered_static = false;
                 }
                 (KeyCode::Char('M'), _) | (KeyCode::Char('b'), _) | (KeyCode::Char('B'), _) => {
-                    // Capture exact moment when bookmark entry opens!
                     bookmark_input = Some((active_elapsed.as_secs_f64(), String::new()));
                     rendered_static = false;
                 }
@@ -2106,8 +2281,8 @@ fn finalize_chunks_and_cleanup(
 
     record.status = MeetingStatus::Transcribed;
 
-    // Clean up temporary WAV chunk files once all chunks transcribed cleanly, unless keep_audio
-    // was requested (honoring the persisted per-session preference!).
+    // Delete chunk audio once every chunk transcribed cleanly, unless the caller or the session's
+    // stored preference keeps it (`None` keeps it).
     let effective_keep = keep_audio || record.keep_audio.unwrap_or(true);
     if !effective_keep {
         let chunks_dir = session_chunks_dir(state_dir, &record.id);
@@ -2140,6 +2315,7 @@ async fn summarize_review_and_commit_meeting(
     llm: &LlmClient,
     tw: &TaskwarriorClient,
     state_dir: &Path,
+    cwd: &Path,
     ctx: &ResolvedContext,
     record: &mut MeetingRecord,
     title_hint: Option<&str>,
@@ -2153,8 +2329,8 @@ async fn summarize_review_and_commit_meeting(
     ui: UiContext,
     notify_enabled: bool,
 ) -> anyhow::Result<()> {
-    // Anchor the LLM calendar to the original meeting date so reprocessing a week later
-    // resolves relative deadlines ("tomorrow", "by Friday") accurately!
+    // Anchor the LLM calendar to the meeting's creation time, so relative deadlines ("tomorrow",
+    // "by Friday") resolve the same when the meeting is reprocessed later.
     let anchor_now = record.created_at.with_timezone(&Local);
     let prefetch_handle = spawn_workspace_prefetch_at(
         tw.clone(),
@@ -2243,6 +2419,8 @@ async fn summarize_review_and_commit_meeting(
             }
         }
     };
+    // Release the future's borrow of `record.transcript` before the record is updated below.
+    drop(fut);
     metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
 
     let had_prior_good_summary =
@@ -2272,7 +2450,7 @@ async fn summarize_review_and_commit_meeting(
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;
             if had_prior_good_summary {
-                // Never clobber an existing valid summary/Markdown on an LLM outage during reprocess!
+                // An LLM outage during reprocess keeps the previous summary and Markdown note.
                 renderer.clear()?;
                 guard.restore();
                 bail!(
@@ -2296,8 +2474,8 @@ async fn summarize_review_and_commit_meeting(
     record.analysis = Some(analysis.clone());
     record.updated_at = Utc::now();
 
-    // Save Markdown to originating workspace's meetings_dir (or saved markdown_path),
-    // preventing `reprocess` from repo B from writing repo A's transcript into repo B!
+    // Write the note to the directory fixed when the meeting was created (or its saved
+    // markdown_path), so `reprocess` from another repository does not write into that one.
     let default_state_meetings = state_dir.join("meetings");
     let target_dir = record
         .source_meetings_dir
@@ -2312,6 +2490,7 @@ async fn summarize_review_and_commit_meeting(
 
     let md_path = write_meeting_markdown(
         record,
+        cwd,
         &target_dir,
         explicit_output,
         repo_root_guard,
@@ -2324,7 +2503,7 @@ async fn summarize_review_and_commit_meeting(
     renderer.clear()?;
 
     if !cli.json {
-        let card = render_meeting_summary_card(record, &md_path, ui.color);
+        let card = render_meeting_summary_card(record, &md_path, ui.stdout_color);
         println!("{card}");
     }
 
@@ -2363,19 +2542,17 @@ async fn summarize_review_and_commit_meeting(
         .unwrap_or("meeting.md");
     let provenance = format!("meeting: {} ({md_label})", record.title);
 
-    let commit_opts = CommitOptions {
-        default_project: ctx.project.clone(),
-        default_tags: ctx.default_tags.clone(),
-        default_due_time: cfg.behavior.default_due_time.clone(),
-        finding_tag: ctx.finding_tag.clone(),
-        raw_transcript: None,
-        source_annotation: Some(provenance),
-        git_ref: cfg
-            .behavior
-            .attach_git_context
-            .then(|| ctx.git_ref.clone())
-            .flatten(),
-        extra_tag: cfg.behavior.inbox_tag.clone(),
+    // After an LLM fallback there is no structured analysis (only the optional summary finding),
+    // so whatever is committed counts as unreviewed, like other fallback output.
+    let preview_review = if llm_warning.is_some() {
+        CaptureReview::Unreviewed
+    } else {
+        CaptureReview::Confirmed
+    };
+    // Meetings never annotate tasks with the (long) meeting transcript; they link the note instead.
+    let preview_opts = CommitOptions {
+        source_annotation: Some(provenance.clone()),
+        ..CommitOptions::for_capture(cfg, ctx, preview_review, None)
     };
 
     let mut committed_batch = None;
@@ -2387,7 +2564,7 @@ async fn summarize_review_and_commit_meeting(
             state_dir,
             ctx,
             proposed_items,
-            &commit_opts,
+            &preview_opts,
             &snapshot.open_tasks,
             &recent_findings,
             None,
@@ -2395,40 +2572,67 @@ async fn summarize_review_and_commit_meeting(
             cli,
             ui,
             false,
+            record.source != "transcript",
         )?;
 
         match decision {
             ReviewDecision::Commit {
                 items: selected_items,
+                review,
                 ..
             } => {
                 guard.restore();
+                let review = if llm_warning.is_some() {
+                    CaptureReview::Unreviewed
+                } else {
+                    review
+                };
+                let commit_opts = CommitOptions {
+                    source_annotation: Some(provenance),
+                    ..CommitOptions::for_capture(cfg, ctx, review, None)
+                };
+                let origin = CaptureOrigin {
+                    project: ctx.project.clone(),
+                    cwd: record
+                        .source_cwd
+                        .clone()
+                        .or_else(|| ctx.repo_root.clone())
+                        .unwrap_or_else(|| cwd.to_path_buf()),
+                    instructions: record.instructions.clone(),
+                    meeting_id: Some(record.id.clone()),
+                };
                 tw.reset_call_count();
                 let commit_t0 = Instant::now();
-                let batch = tw.commit_batch_with_source(
+                // Nothing is saved on total failure: the meeting session itself is the copy,
+                // and `meeting reprocess` proposes its tasks again.
+                let committed = commit_capture(
+                    tw,
+                    state_dir,
                     &selected_items,
                     &commit_opts,
-                    state_dir,
-                    Some("meeting"),
-                )?;
+                    "meeting",
+                    &origin,
+                    None,
+                );
                 metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
                 metrics.task_calls += tw.call_count();
+                let batch = match committed {
+                    Ok(batch) => batch,
+                    Err(failure) => {
+                        return Err(report_meeting_commit_failure(
+                            renderer, state_dir, ctx, record, failure, metrics, cfg, cli, ui,
+                        ));
+                    }
+                };
                 metrics.items = batch.items.len();
 
-                record.committed_task_count += batch.items.len();
-                for item in &batch.items {
-                    if let Some(ref u) = item.uuid
-                        && !record.committed_uuids.contains(u)
-                    {
-                        record.committed_uuids.push(u.clone());
-                    }
-                }
+                record.record_committed(&batch.items);
                 record.updated_at = Utc::now();
                 save_meeting_session(state_dir, record)?;
 
                 let recent_perf = load_perf_records(state_dir);
                 let preview = metrics.clone().into_record("ok");
-                let perf_badge = format_receipt_perf_badge(&preview, &recent_perf, ui.color);
+                let perf_badge = format_receipt_perf_badge(&preview, &recent_perf, ui.stdout_color);
                 renderer.clear()?;
 
                 if !cli.json {
@@ -2437,7 +2641,7 @@ async fn summarize_review_and_commit_meeting(
                         &ctx.finding_tag,
                         Some(&perf_badge),
                         Local::now(),
-                        ui.color,
+                        ui.stdout_color,
                     );
                     println!("\n{receipt}");
                 }
@@ -2494,6 +2698,77 @@ async fn summarize_review_and_commit_meeting(
     Ok(())
 }
 
+/// Record tasks committed outside the meeting flow (by `taskvoice retry` of a meeting's saved
+/// remainder) in the meeting's session, so `meeting reprocess` does not propose them again.
+pub(crate) fn record_committed_in_session(
+    state_dir: &Path,
+    meeting_id: &str,
+    items: &[CommittedItem],
+) -> anyhow::Result<()> {
+    let mut record = load_meeting_session(state_dir, meeting_id)?;
+    record.record_committed(items);
+    record.updated_at = Utc::now();
+    save_meeting_session(state_dir, &record)
+}
+
+/// After a meeting commit failed: record in the session what did reach Taskwarrior, show it, and
+/// build the error that says what was not committed and how to recover.
+#[allow(clippy::too_many_arguments)]
+fn report_meeting_commit_failure(
+    renderer: &mut InlineRenderer,
+    state_dir: &Path,
+    ctx: &ResolvedContext,
+    record: &mut MeetingRecord,
+    failure: CaptureCommitFailure,
+    metrics: RunMetrics,
+    cfg: &Config,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Error {
+    let committed = failure.committed_items().to_vec();
+    record.record_committed(&committed);
+    record.updated_at = Utc::now();
+    let session_saved = save_meeting_session(state_dir, record);
+
+    let outcome = if committed.is_empty() {
+        "commit_error"
+    } else {
+        "commit_partial_error"
+    };
+    record_perf(
+        state_dir,
+        cfg.behavior.record_metrics,
+        &metrics.into_record(outcome),
+    );
+
+    let _ = renderer.clear();
+    if !cli.json && !committed.is_empty() {
+        let receipt = render_permanent_receipt(
+            &committed,
+            &ctx.finding_tag,
+            None,
+            Local::now(),
+            ui.stdout_color,
+        );
+        println!("\n{receipt}");
+    }
+
+    let id = &record.id;
+    let n = committed.len();
+    let recovery = match session_saved {
+        _ if committed.is_empty() => format!(
+            "meeting `{id}`: no tasks were committed; the summary is saved (run `taskvoice meeting reprocess {id}` to propose the tasks again)"
+        ),
+        Ok(()) => format!(
+            "meeting `{id}`: {n} task(s) were committed and recorded in the session, so `taskvoice meeting reprocess {id}` will not create them again"
+        ),
+        Err(e) => format!(
+            "meeting `{id}`: {n} task(s) were committed, but the session could NOT be updated ({e}); `taskvoice meeting reprocess {id}` would propose them again"
+        ),
+    };
+    anyhow::Error::new(failure).context(recovery)
+}
+
 fn run_meeting_list(
     cfg: &Config,
     state_dir: &Path,
@@ -2520,7 +2795,12 @@ fn run_meeting_list(
     let scope_label = scope_project.unwrap_or("all projects");
     println!(
         "{}",
-        render_meetings_table(&entries, scope_label, scope_project.is_none(), ui.color)
+        render_meetings_table(
+            &entries,
+            scope_label,
+            scope_project.is_none(),
+            ui.stdout_color
+        )
     );
     Ok(())
 }
@@ -2545,7 +2825,7 @@ fn run_meeting_show(
         return Ok(());
     }
     let md = render_meeting_markdown(&record, args.transcript);
-    if args.raw || !ui.color {
+    if args.raw || !ui.stdout_color {
         print!("{md}");
     } else {
         let scope = record.project.as_deref().unwrap_or("global");
@@ -2585,8 +2865,8 @@ async fn run_meeting_reprocess(
         record.project = Some(clean);
     }
 
-    // Resolve context against the originating workspace (`source_cwd`) when available so
-    // reprocessing from another repo never loads the wrong repo's vocabulary or `meetings_dir`!
+    // Resolve context in the originating workspace (`source_cwd`) when it still exists, so
+    // reprocessing from another repository uses the meeting's own vocabulary and `meetings_dir`.
     let effective_cwd = record
         .source_cwd
         .as_deref()
@@ -2657,7 +2937,7 @@ async fn run_meeting_reprocess(
             return Ok(());
         }
         metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
-        // Honor original `--keep-audio` preference stored on the record!
+        // The session's stored audio preference (`None` keeps audio) or the config keeps it.
         let keep_audio = record.keep_audio.unwrap_or(true) || cfg.meeting.keep_audio;
         finalize_chunks_and_cleanup(state_dir, &mut record, keep_audio)?;
     }
@@ -2680,6 +2960,7 @@ async fn run_meeting_reprocess(
         &llm,
         &tw,
         state_dir,
+        cwd,
         &ctx,
         &mut record,
         title_hint,
@@ -2714,11 +2995,12 @@ fn run_meeting_delete(
 
     if !cli.yes {
         if !ui.can_prompt || cli.json {
-            bail!(
+            return Err(crate::ConfirmationRequired(format!(
                 "refusing to delete meeting `{}` ({}) without confirmation in non-interactive mode (pass --yes)",
                 target.id,
                 sanitize_display_text(&target.title)
-            );
+            ))
+            .into());
         }
         eprint!(
             "Delete meeting `{}` ({})? [y/N]: ",
@@ -2749,7 +3031,7 @@ fn run_meeting_delete(
     } else {
         println!(
             "{} Deleted meeting {} ({})",
-            style::green(ui.color, "✓"),
+            style::green(ui.stdout_color, "✓"),
             deleted.id,
             sanitize_display_text(&deleted.title)
         );
@@ -2760,6 +3042,68 @@ fn run_meeting_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holding_esc_or_ctrl_c_never_confirms_discarding_a_meeting_recording() {
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for key in [esc, ctrl_c] {
+            for &(initial, interval) in &crate::HELD_KEY_TIMINGS {
+                let times = crate::held_key_press_times(
+                    Duration::from_millis(initial),
+                    Duration::from_millis(interval),
+                    Duration::from_secs(5),
+                );
+                // As the recording loop does: the first press shows the notice (recording longer
+                // than 10 s), every later one goes through the confirmation.
+                let start = Instant::now();
+                let mut last = LastCancelKey::default();
+                last.since_previous(true, start);
+                for &at in &times[1..] {
+                    let since = last.since_previous(is_meeting_cancel_key(&key), start + at);
+                    assert_eq!(
+                        confirm_discard_key(&key, since),
+                        ConfirmDiscardKey::StillHeld,
+                        "{key:?} at {at:?}"
+                    );
+                }
+                // Released, then pressed again after a pause: discarded.
+                let again = *times.last().unwrap() + crate::HELD_KEY_GAP + Duration::from_millis(1);
+                let since = last.since_previous(true, start + again);
+                assert_eq!(confirm_discard_key(&key, since), ConfirmDiscardKey::Discard);
+            }
+        }
+
+        // A quick second tap inside the gap keeps the notice; a separate press discards.
+        let ms = Duration::from_millis;
+        assert_eq!(
+            confirm_discard_key(&esc, Some(ms(250))),
+            ConfirmDiscardKey::StillHeld
+        );
+        assert_eq!(
+            confirm_discard_key(&esc, Some(crate::HELD_KEY_GAP + ms(1))),
+            ConfirmDiscardKey::Discard
+        );
+        assert_eq!(confirm_discard_key(&esc, None), ConfirmDiscardKey::Discard);
+        // Enter still finishes and other keys still dismiss, whatever the timing.
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(
+            confirm_discard_key(&enter, Some(ms(10))),
+            ConfirmDiscardKey::Finish
+        );
+        assert_eq!(
+            confirm_discard_key(&space, Some(ms(10))),
+            ConfirmDiscardKey::Dismiss
+        );
+        // A plain `c` is not a cancel key.
+        let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(!is_meeting_cancel_key(&c));
+        assert_eq!(
+            confirm_discard_key(&c, Some(ms(10))),
+            ConfirmDiscardKey::Dismiss
+        );
+    }
     use crate::llm::MeetingTopic;
     use crate::taskwarrior::Priority;
     use tempfile::TempDir;
@@ -2845,7 +3189,7 @@ mod tests {
             instructions: None,
         };
 
-        let md_path = write_meeting_markdown(&rec, &md_dir, None, None, false).unwrap();
+        let md_path = write_meeting_markdown(&rec, tmp.path(), &md_dir, None, None, false).unwrap();
         assert!(md_path.exists());
         assert!(md_path.is_absolute());
         rec.markdown_path = Some(md_path.clone());
@@ -2859,7 +3203,7 @@ mod tests {
         assert!(md_text.contains("`[07:00]` switch to cosine schedule"));
         assert!(md_text.contains("## Transcript"));
 
-        // Lookup by latest, exact ID, and prefix (substring no longer matches!)
+        // Lookup by latest, exact ID, and prefix (a substring that is not a prefix does not match).
         assert_eq!(load_meeting_session(&state, "latest").unwrap().id, rec.id);
         assert_eq!(load_meeting_session(&state, "20261206").unwrap().id, rec.id);
         assert!(load_meeting_session(&state, "abc123").is_err());
@@ -2920,7 +3264,7 @@ mod tests {
         };
         save_meeting_session(&state, &rec).unwrap();
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<crate::audio::RawAudioChunk>(16);
+        let (tx, rx, _spent_buffers) = crate::audio::chunk_channel(16);
         let asr = AsrClient::new(crate::config::AsrConfig {
             base_url: format!("{}/v1", asr_server.uri()),
             ..Default::default()
@@ -2943,7 +3287,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Disk spooler MUST write chunk_0000.wav and session.json immediately while ASR is still sleeping!
+        // The disk spooler writes chunk_0000.wav and session.json while ASR is still sleeping.
         let chunk0_path = session_chunks_dir(&state, &id).join("chunk_0000.wav");
         let deadline = Instant::now() + Duration::from_secs(2);
         while !chunk0_path.exists() && Instant::now() < deadline {
@@ -2992,6 +3336,210 @@ mod tests {
         );
     }
 
+    fn live_test_record(id: &str) -> MeetingRecord {
+        let now = Utc::now();
+        MeetingRecord {
+            id: id.into(),
+            created_at: now,
+            updated_at: now,
+            title: "Live Pipeline Test".into(),
+            project: Some("paper".into()),
+            attendees: vec![],
+            duration_secs: None,
+            source: "mic".into(),
+            status: MeetingStatus::Recording,
+            bookmarks: vec![],
+            chunks: vec![],
+            transcript: String::new(),
+            analysis: None,
+            markdown_path: None,
+            committed_task_count: 0,
+            committed_uuids: vec![],
+            warning: None,
+            keep_audio: Some(true),
+            source_cwd: None,
+            source_meetings_dir: None,
+            instructions: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_returns_promptly() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Each transcription takes 20 times longer than recording a chunk does here, and there
+        // are more chunks than the chunk queue and the former 8-slot ASR queue held together.
+        const ASR_DELAY: Duration = Duration::from_millis(400);
+        const CHUNK_PERIOD: Duration = Duration::from_millis(20);
+        const CHUNKS: usize = 30;
+        const RATE: u32 = 8_000;
+
+        let asr_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(ASR_DELAY)
+                    .set_body_json(serde_json::json!({"text": "words"})),
+            )
+            .mount(&asr_server)
+            .await;
+        let asr = AsrClient::new(crate::config::AsrConfig {
+            base_url: format!("{}/v1", asr_server.uri()),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_test_timing(crate::http::tests::FAST_RETRIES, Duration::from_secs(10));
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let rec = live_test_record("20261210-100000-slow01");
+        save_meeting_session(&state, &rec).unwrap();
+
+        let (capture, callback, _levels, chunks) =
+            ChunkedAudioCapture::without_stream("Test Microphone".into(), 1, RATE, RATE, 15, None);
+        let pipeline =
+            spawn_live_chunk_pipeline(chunks, asr, state.clone(), rec.clone(), vec![], true);
+
+        // Continuous sound: a chunk is handed over every 30 s of audio, i.e. every period here.
+        let second = vec![0.3_f32; RATE as usize];
+        for _ in 0..CHUNKS {
+            for _ in 0..30 {
+                callback.ingest(&second, |s| s);
+            }
+            tokio::time::sleep(CHUNK_PERIOD).await;
+        }
+        callback.ingest(&second[..RATE as usize / 2], |s| s);
+        drop(callback);
+        let fed = CHUNKS * 30 * RATE as usize + RATE as usize / 2;
+
+        let stop_t0 = Instant::now();
+        let summary = tokio::task::spawn_blocking(move || capture.stop())
+            .await
+            .unwrap();
+        let stop_took = stop_t0.elapsed();
+        pipeline.spool_handle.await.unwrap();
+        let spooled_after = stop_t0.elapsed();
+
+        // Transcribing everything would take CHUNKS × ASR_DELAY = 12 s.
+        assert!(
+            stop_took < Duration::from_secs(2),
+            "stop waited {stop_took:?}"
+        );
+        assert!(
+            spooled_after < Duration::from_secs(6),
+            "spooler finished after {spooled_after:?}"
+        );
+        assert_eq!(summary.lost_secs, 0.0);
+        assert_eq!(summary.active_secs, fed as f64 / RATE as f64);
+
+        // Every chunk is on disk with a valid header, contiguous, and together they hold every
+        // sample recorded.
+        let record = pipeline.shared_record.lock().unwrap().clone();
+        let chunks_dir = session_chunks_dir(&state, &record.id);
+        let mut samples_on_disk = 0usize;
+        let mut expected_start = 0.0;
+        for (i, chunk) in record.chunks.iter().enumerate() {
+            assert_eq!(chunk.index, i);
+            assert_eq!(chunk.start_secs, expected_start);
+            expected_start = chunk.end_secs;
+            let name = chunk.audio_filename.as_deref().expect("chunk written");
+            let reader = hound::WavReader::open(chunks_dir.join(name)).unwrap();
+            assert_eq!(reader.spec().sample_rate, RATE);
+            assert_eq!(reader.spec().channels, 1);
+            samples_on_disk += reader.duration() as usize;
+        }
+        assert_eq!(samples_on_disk, fed, "no recorded sample may be dropped");
+        assert!(record.chunks.len() > 16, "{} chunks", record.chunks.len());
+
+        // Live ASR is far behind; the chunks it has not reached wait on disk as `Pending`, which
+        // the post-recording pass and `meeting reprocess` transcribe.
+        pipeline.skip_asr.store(true, Ordering::Relaxed);
+        pipeline.asr_handle.await.unwrap();
+        let reloaded = load_meeting_session(&state, &record.id).unwrap();
+        assert_eq!(reloaded.chunks.len(), record.chunks.len());
+        let pending = reloaded
+            .chunks
+            .iter()
+            .filter(|c| c.status == ChunkStatus::Pending)
+            .count();
+        assert!(pending > 0, "the ASR worker cannot have kept up");
+        assert!(
+            reloaded
+                .chunks
+                .iter()
+                .all(|c| matches!(c.status, ChunkStatus::Pending | ChunkStatus::Transcribed))
+        );
+    }
+
+    #[test]
+    fn a_lost_microphone_ends_the_meeting_recording_and_keeps_what_was_recorded() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config::default();
+        let ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
+        let ui = UiContext::plain_for_tests(80);
+        let mut renderer = InlineRenderer::new(ui);
+
+        let (capture, callback, mut levels, mut chunks) = ChunkedAudioCapture::without_stream(
+            "Test Microphone".into(),
+            1,
+            8_000,
+            8_000,
+            15,
+            None,
+        );
+        // One second of speech, then the headset disappears.
+        callback.ingest(&[0.3_f32; 8_000], |s| s);
+        drop(callback);
+        capture.report_stream_error_for_tests(cpal::StreamError::DeviceNotAvailable);
+
+        let progress = Arc::new(Mutex::new(LiveProgress::default()));
+        let t0 = Instant::now();
+        let result = run_live_meeting_recording_loop(
+            &mut renderer,
+            capture,
+            &mut levels,
+            &ctx,
+            "Sync",
+            true,
+            &progress,
+            ui,
+        )
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let LiveRecordingResult::Finished {
+            capture: summary, ..
+        } = result
+        else {
+            panic!("a lost microphone must not discard the meeting");
+        };
+        assert!(summary.microphone_lost);
+        assert_eq!(summary.active_secs, 1.0);
+        let last = chunks.blocking_recv().expect("the recorded second is kept");
+        assert_eq!(last.mono_samples.len(), 8_000);
+        assert!(chunks.blocking_recv().is_none());
+
+        let warns = live_capture_warnings(&summary, 0);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(
+            warns[0].contains("microphone stopped working") && warns[0].contains("1s"),
+            "{warns:?}"
+        );
+
+        let behind = ChunkedCaptureSummary {
+            handoff_overrun: true,
+            ..Default::default()
+        };
+        assert!(live_capture_warnings(&behind, 0)[0].contains("none was lost"));
+        let lost = ChunkedCaptureSummary {
+            handoff_overrun: true,
+            lost_secs: 2.5,
+            ..Default::default()
+        };
+        assert!(live_capture_warnings(&lost, 0)[0].contains("2.5s of audio could not be saved"));
+    }
+
     #[test]
     fn meeting_markdown_isolation_concurrent_titles_and_scoped_lookup() {
         let tmp = TempDir::new().unwrap();
@@ -3026,9 +3574,51 @@ mod tests {
         let mut rec_a = make_rec("20261206-100000-aaa111", "alpha", "Weekly Sync");
         let mut rec_b = make_rec("20261206-110000-bbb222", "beta", "Weekly Sync");
 
+        // Relative output paths resolve against the `cwd` passed in, not the process directory.
+        let rel = write_meeting_markdown(
+            &rec_a,
+            tmp.path(),
+            Path::new("relative-notes"),
+            Some(Path::new("relative-notes/sync.md")),
+            None,
+            true,
+        )
+        .unwrap();
+        let canonical_tmp = tmp.path().canonicalize().unwrap();
+        assert_eq!(rel, canonical_tmp.join("relative-notes/sync.md"));
+        assert!(rel.exists());
+        let rel_dir =
+            write_meeting_markdown(&rec_a, tmp.path(), Path::new("rel-dir"), None, None, true)
+                .unwrap();
+        assert!(
+            rel_dir.starts_with(canonical_tmp.join("rel-dir")),
+            "{rel_dir:?}"
+        );
+
+        // Committing records the count and the UUIDs together, without duplicating UUIDs.
+        let committed = |uuid: &str| crate::taskwarrior::CommittedItem {
+            kind: crate::taskwarrior::CommittedKind::Todo,
+            id: None,
+            uuid: Some(uuid.into()),
+            description: "t".into(),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+            annotation: None,
+            warning: None,
+            prior_state: None,
+        };
+        let mut counted = rec_a.clone();
+        counted.record_committed(&[committed("u1"), committed("u2")]);
+        counted.record_committed(&[committed("u2")]);
+        assert_eq!(counted.committed_task_count, 3);
+        assert_eq!(counted.committed_uuids, ["u1", "u2"]);
+
         // Same title writes two distinct files without clobbering.
-        let p1 = write_meeting_markdown(&rec_a, &md_dir, None, None, true).unwrap();
-        let p2 = write_meeting_markdown(&rec_b, &md_dir, None, None, true).unwrap();
+        let p1 = write_meeting_markdown(&rec_a, tmp.path(), &md_dir, None, None, true).unwrap();
+        let p2 = write_meeting_markdown(&rec_b, tmp.path(), &md_dir, None, None, true).unwrap();
         assert_ne!(p1, p2);
         assert!(p1.exists() && p2.exists());
         #[cfg(unix)]
@@ -3038,13 +3628,13 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Legacy relative `markdown_path` MUST NOT be deleted by `delete_meeting_session_scoped`.
+        // A relative `markdown_path` from an older session is not deleted by `delete_meeting_session_scoped`.
         rec_a.markdown_path = Some(PathBuf::from("relative-notes.md"));
         rec_b.markdown_path = Some(p2.clone());
         save_meeting_session(&state, &rec_a).unwrap();
         save_meeting_session(&state, &rec_b).unwrap();
 
-        // Scoped lookup isolates `latest` and prefix/exact IDs by project!
+        // Scoped lookup isolates `latest` and prefix/exact IDs by project.
         assert_eq!(
             load_meeting_session_scoped(&state, "latest", Some("alpha"))
                 .unwrap()

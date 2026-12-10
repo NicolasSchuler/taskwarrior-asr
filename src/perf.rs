@@ -1,3 +1,11 @@
+//! Local performance telemetry: one [`PerfRecord`] per capture appended to `perf.jsonl` in the
+//! state directory, the timing badge on receipts, `--timings`, and the `taskvoice perf` report.
+//!
+//! Records are written only when `behavior.record_metrics` is on, and recording never fails a
+//! command: every I/O error is ignored. Records hold timings, counts, model names and the project
+//! name; they must never hold transcript text, task descriptions or credentials. Writers
+//! serialize on `perf.lock` (`flock`); readers take no lock and skip lines that do not parse.
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,35 +18,49 @@ use crate::config::{ensure_private_dir, open_private_append, write_private_file_
 use crate::ui::style;
 use crate::ui::waveform::level_to_bar;
 
+/// Size of `perf.jsonl` above which the next append first trims it.
 const MAX_PERF_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Newest records kept when `perf.jsonl` is trimmed.
 const KEEP_ROTATED_LINES: usize = 5_000;
 
-/// Lightweight per-stage wall-clock timings for a single `taskvoice` invocation.
-/// Never stores transcript text, task descriptions, or credentials.
+/// Wall-clock time of each step of one invocation, in milliseconds; the `ms` object of a
+/// [`PerfRecord`]. A step that did not run is `None` and omitted from the JSON; every field
+/// defaults when absent, so records missing a field still load.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StageTimingsMs {
+    /// Opening the microphone stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mic_open: Option<u64>,
+    /// From starting the stream to the first audio samples arriving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_audio: Option<u64>,
+    /// Resolving the repository context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
+    /// Resampling and WAV encoding after the recording stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encode: Option<u64>,
+    /// Transcription, including retries; for meetings the sum over all chunks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr: Option<u64>,
+    /// Time spent waiting for the Taskwarrior workspace snapshot. It is fetched concurrently,
+    /// so this is at most its own fetch time and often much less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<u64>,
+    /// LLM structuring, summary or answer, including repair attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<u64>,
+    /// Committing the items to Taskwarrior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<u64>,
+    /// Rewriting the `sync_markdown` mirror.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_md: Option<u64>,
 }
 
 impl StageTimingsMs {
-    /// Total machine-only pipeline time (excluding human speaking & interactive review time).
+    /// Sum of the steps after recording: encode, ASR, snapshot wait, LLM, commit and Markdown
+    /// sync. Excludes microphone start-up, context resolution, speaking and Review time.
     pub fn total_machine_ms(&self) -> u64 {
         self.encode.unwrap_or(0)
             + self.asr.unwrap_or(0)
@@ -49,32 +71,48 @@ impl StageTimingsMs {
     }
 }
 
+/// One line of `perf.jsonl` in the state directory (JSON Lines, mode `0600`).
+///
+/// Compatibility: fields added after the first records carry `#[serde(default)]`, so older lines
+/// still load; a line that fails to parse is skipped by [`load_perf_records`]. New fields must
+/// default as well.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerfRecord {
+    /// When the record was written.
     pub ts: DateTime<Utc>,
+    /// The flow that ran, e.g. `voice`, `toggle`, `retry`, `ask`, `meeting`, `meeting_reprocess`.
     pub cmd: String,
+    /// How it ended, e.g. `ok`, `committed`, `silent`, `asr_error`, `commit_error`,
+    /// `commit_partial_error`.
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Length of the recorded audio in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_model: Option<String>,
+    /// Token counts as reported by the server's `usage`, when it reports them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens: Option<u64>,
+    /// The LLM's first answer was unusable and a repair request produced the result.
     #[serde(default)]
     pub llm_repaired: bool,
+    /// The LLM failed and fallback output was used instead of a structured result.
     #[serde(default)]
     pub llm_fallback: bool,
+    /// Number of items committed.
     #[serde(default)]
     pub items: usize,
+    /// Number of `task` processes started.
     #[serde(default)]
     pub task_calls: usize,
     pub ms: StageTimingsMs,
+    /// [`StageTimingsMs::total_machine_ms`] at the time of writing.
     pub total_machine_ms: u64,
 }
 
@@ -94,7 +132,8 @@ impl PerfRecord {
     }
 }
 
-/// Lightweight mutable collector carried through a single CLI invocation.
+/// Collects a [`PerfRecord`]'s fields while one invocation runs; [`RunMetrics::into_record`]
+/// stamps the time and outcome.
 #[derive(Debug, Clone)]
 pub struct RunMetrics {
     pub process_start: Instant,
@@ -153,6 +192,7 @@ impl RunMetrics {
     }
 }
 
+/// `perf.jsonl` in the state directory.
 pub fn perf_log_path(state_dir: &Path) -> PathBuf {
     state_dir.join("perf.jsonl")
 }
@@ -196,8 +236,9 @@ fn acquire_perf_lock(state_dir: &Path) -> std::io::Result<PerfLockGuard> {
     Ok(PerfLockGuard { file })
 }
 
-/// Append a `PerfRecord` to `~/.local/state/taskvoice/perf.jsonl` (mode `0600`), silently
-/// rotating the file under `perf.lock` when it exceeds 2 MB. Errors are intentionally non-fatal.
+/// Append `record` to `perf.jsonl` (mode `0600`) under `perf.lock` when `enabled`. A file larger
+/// than `MAX_PERF_FILE_BYTES` is first trimmed to its newest `KEEP_ROTATED_LINES` lines. All
+/// errors are ignored.
 pub fn record_perf(state_dir: &Path, enabled: bool, record: &PerfRecord) {
     if !enabled {
         return;
@@ -230,6 +271,7 @@ fn rotate_perf_log(path: &Path) -> std::io::Result<()> {
     write_private_file_atomic(path, kept.as_bytes(), true)
 }
 
+/// All records in `perf.jsonl`, oldest first, skipping lines that do not parse.
 pub fn load_perf_records(state_dir: &Path) -> Vec<PerfRecord> {
     let path = perf_log_path(state_dir);
     let Ok(raw) = fs::read_to_string(path) else {
@@ -241,8 +283,9 @@ pub fn load_perf_records(state_dir: &Path) -> Vec<PerfRecord> {
         .collect()
 }
 
-/// Format a subtle receipt footer timing badge (`· 1.4s`), expanding in amber only if any
-/// stage is anomalous (>1.5× rolling median AND >median + 300ms) or if repair/fallback ran.
+/// Format the receipt's timing badge (`1.4s`). It adds an amber note for ASR or LLM time that is
+/// anomalous against the last 20 records with the same model (see `is_anomalous`), a commit over
+/// 500 ms, or an LLM repair or fallback.
 pub fn format_receipt_perf_badge(
     current: &PerfRecord,
     history: &[PerfRecord],
@@ -299,6 +342,8 @@ pub fn format_receipt_perf_badge(
     parts.join(" · ")
 }
 
+/// More than 1.5 times the median and more than 300 ms above it; with fewer than three past
+/// values, 4 s or more.
 fn is_anomalous(value_ms: u64, history_ms: &[u64]) -> bool {
     if history_ms.len() < 3 {
         return value_ms >= 4_000;
@@ -430,7 +475,6 @@ pub fn summarize_perf(
         (fallbacks as f64) * 100.0 / (runs as f64)
     };
 
-    // Automatic bottleneck diagnostic hint.
     let hint = if let (Some(t), Some(l)) = (&total, &llm)
         && t.p50_ms > 1500
         && l.p50_ms * 100 / t.p50_ms.max(1) >= 65
@@ -481,7 +525,10 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
     lines.push(format!(
         "{} {}",
         style::cyan_bold(color, "◆ taskvoice perf"),
-        style::dim(color, &format!("· {} runs", summary.runs))
+        style::dim(
+            color,
+            &format!("· {}", crate::ui::count_noun(summary.runs, "run", "runs"))
+        )
     ));
     lines.push(String::new());
     lines.push(format!(

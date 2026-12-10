@@ -1,27 +1,64 @@
+//! Where a command runs: the Git repository, its Taskwarrior project, its `.taskvoice.toml`,
+//! and the project brief built from it.
+//!
+//! [`resolve_context`] turns the working directory, an explicit `-p` and the configuration into a
+//! [`ResolvedContext`]; every flow that reads or writes tasks resolves one first. This module also
+//! owns `last_repo` in the state directory (the repository the global hotkey falls back to) and
+//! writes the optional `sync_markdown` mirror of the brief.
+//!
+//! It does not run Taskwarrior commands itself; task data comes through [`TaskwarriorClient`].
+//! Invariants: paths taken from `.taskvoice.toml` are confined to the repository root (no absolute
+//! paths, `..`, `.git/` or symlinked components, see [`resolve_safe_repo_path`]); `git` calls run
+//! under `GIT_METADATA_TIMEOUT`; a `-p` override for another project never writes that
+//! project's tasks into this repository's `sync_markdown` file.
+
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, write_file_atomic_preserving_mode, write_private_file_atomic};
-use crate::taskwarrior::{TaskwarriorClient, TwTask, sanitize_project, sanitize_tag};
+use crate::config::{
+    Config, unknown_keys, unknown_settings_warning, write_file_atomic_preserving_mode,
+    write_private_file_atomic,
+};
+use crate::taskwarrior::{
+    TaskwarriorClient, TwTask, output_with_deadline, sanitize_project, sanitize_tag, short_id,
+};
 
-/// Per-repository `.taskvoice.toml` configuration placed at a Git repo root.
+/// Deadline for each `git rev-parse` metadata call. A repository on a hung network filesystem
+/// then degrades to "no git metadata" instead of freezing the CLI or MCP server.
+const GIT_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-repository settings: `.taskvoice.toml` at the root of a Git repository, written by hand.
+///
+/// Every field is optional (`#[serde(default)]` on the struct). Unknown keys do not fail the
+/// load; [`RepoConfig::load_from_repo`] reports them as a warning. A file that does not parse is
+/// ignored as a whole, with a warning.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RepoConfig {
+    /// Taskwarrior project for this repository, instead of one derived from the repository name.
     pub project: Option<String>,
+    /// Tags added to every task captured in this repository; invalid tags are dropped.
     pub tags: Vec<String>,
+    /// Terms passed to ASR and the LLM in addition to the global `vocabulary`.
     pub vocabulary: Vec<String>,
+    /// Tag marking findings in this repository; overrides `behavior.finding_tag`.
     pub finding_tag: Option<String>,
+    /// Repository-relative `.md` / `.markdown` file to keep a copy of the project brief in.
     pub sync_markdown: Option<String>,
+    /// Repository-relative directory for meeting notes; overrides `meeting.dir`.
     pub meetings_dir: Option<String>,
+    /// LLM instructions for this repository, added after the global `llm.instructions`.
     pub instructions: Option<String>,
 }
 
 impl RepoConfig {
+    /// Load `<repo_root>/.taskvoice.toml`. Returns the settings (`None` when the file is absent,
+    /// unreadable or malformed) and a warning to show the user, if any.
     pub fn load_from_repo(repo_root: &Path) -> (Option<Self>, Option<String>) {
         let path = repo_root.join(".taskvoice.toml");
         if !path.exists() {
@@ -36,8 +73,15 @@ impl RepoConfig {
                 );
             }
         };
-        match toml::from_str(&raw) {
-            Ok(cfg) => (Some(cfg), None),
+        let parsed = toml::from_str::<toml::Table>(&raw)
+            .and_then(|table| Ok((toml::from_str::<Self>(&raw)?, table)));
+        match parsed {
+            Ok((cfg, table)) => {
+                let unknown = unknown_keys(&table, &cfg);
+                let warning =
+                    (!unknown.is_empty()).then(|| unknown_settings_warning(&unknown, &path));
+                (Some(cfg), warning)
+            }
             Err(e) => (
                 None,
                 Some(format!("ignoring malformed {}: {e}", path.display())),
@@ -46,12 +90,17 @@ impl RepoConfig {
     }
 }
 
+/// Where [`ResolvedContext::project`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextSource {
+    /// `-p` / `--project`, or the MCP `project` argument.
     Explicit,
+    /// The Git repository containing the working directory.
     GitRepo,
+    /// The repository recorded in `last_repo`, used when the working directory is not in one.
     LastRepo,
+    /// No project.
     Global,
 }
 
@@ -64,27 +113,40 @@ pub struct GitMetadata {
     pub branch_sha: Option<String>,
 }
 
+/// The context one command runs in; produced by [`resolve_context`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedContext {
+    /// Repository root: the one containing the working directory, or the `last_repo` fallback.
     pub repo_root: Option<PathBuf>,
+    /// Repository name shared by all its worktrees (or the root's directory name).
     pub repo_name: Option<String>,
+    /// Taskwarrior project tasks are scoped to; `None` is global.
     pub project: Option<String>,
     /// The repository's own default project (ignoring explicit `-p` CLI overrides), used to
     /// prevent cross-project `-p other` operations from polluting this repo's `sync_markdown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_default_project: Option<String>,
-    /// True when inside a Git repository whose directory name sanitized to empty (e.g. non-ASCII)
+    /// True when inside a Git repository whose directory name sanitized to empty (no letters or digits)
     /// and no `.taskvoice.toml` `project` alias was configured.
     #[serde(default)]
     pub repo_project_unresolved: bool,
+    /// Valid tags from `.taskvoice.toml` `tags`.
     pub default_tags: Vec<String>,
+    /// Global and repository vocabulary, deduplicated case-insensitively.
     pub vocabulary: Vec<String>,
+    /// Global and repository LLM instructions joined by newlines; per-invocation instructions
+    /// are merged in by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     pub finding_tag: String,
+    /// Absolute `sync_markdown` path, already confined to the repository.
     pub sync_markdown: Option<PathBuf>,
+    /// Absolute `meetings_dir` path, already confined to the repository.
     pub meetings_dir: Option<PathBuf>,
+    /// `branch@short-sha` (or either part alone) of the repository, for finding annotations.
     pub git_ref: Option<String>,
+    /// First problem found while resolving (bad `.taskvoice.toml`, rejected path, unusable
+    /// repository name), for the caller to show.
     pub config_warning: Option<String>,
     pub source: ContextSource,
 }
@@ -95,6 +157,10 @@ impl ResolvedContext {
     }
 }
 
+/// Contents of `last_repo` in the state directory: the last repository a capture ran in, so the
+/// global hotkey (started outside any repository) captures into the same project. Pretty JSON,
+/// rewritten atomically with mode `0600`. [`read_last_repo`] also accepts a bare directory path
+/// on one line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LastRepoRecord {
     pub repo_root: PathBuf,
@@ -102,30 +168,35 @@ pub struct LastRepoRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Detect Git root, worktree-unified common repo name, and `branch@short-sha` in ONE subprocess call.
+/// Detect the Git root, the common repository name shared by all worktrees, and `branch@short-sha`.
+/// Runs `git rev-parse` twice (once for root, common dir and branch, once for the short SHA).
 pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args([
-            "rev-parse",
-            "--show-toplevel",
-            "--git-common-dir",
-            "--abbrev-ref",
-            "HEAD",
-        ])
-        .env("LC_ALL", "C")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        // Fallback for unborn repos where HEAD does not exist yet.
-        let root_only = Command::new("git")
+    let output = output_with_deadline(
+        Command::new("git")
             .arg("-C")
             .arg(cwd)
-            .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
-            .env("LC_ALL", "C")
-            .output()
-            .ok()?;
+            .args([
+                "rev-parse",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--abbrev-ref",
+                "HEAD",
+            ])
+            .env("LC_ALL", "C"),
+        GIT_METADATA_TIMEOUT,
+    )
+    .ok()?;
+    if !output.status.success() {
+        // Fallback for unborn repos where HEAD does not exist yet.
+        let root_only = output_with_deadline(
+            Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
+                .env("LC_ALL", "C"),
+            GIT_METADATA_TIMEOUT,
+        )
+        .ok()?;
         if !root_only.status.success() {
             return None;
         }
@@ -160,17 +231,19 @@ pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
         .or_else(|| path_basename(&toplevel));
     let branch = lines.get(2).copied().filter(|b| !b.is_empty());
 
-    // Fetch short SHA if HEAD resolves to a commit (fast, optional; ignore unborn repo error).
-    let sha = Command::new("git")
-        .arg("-C")
-        .arg(&toplevel)
-        .args(["rev-parse", "--short", "HEAD"])
-        .env("LC_ALL", "C")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    // Short SHA when HEAD resolves to a commit; absent in an unborn repository.
+    let sha = output_with_deadline(
+        Command::new("git")
+            .arg("-C")
+            .arg(&toplevel)
+            .args(["rev-parse", "--short", "HEAD"])
+            .env("LC_ALL", "C"),
+        GIT_METADATA_TIMEOUT,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty());
 
     let branch_sha = match (branch, sha) {
         (Some(b), Some(s)) if b != "HEAD" => Some(format!("{b}@{s}")),
@@ -224,8 +297,9 @@ pub fn write_last_repo(state_dir: &Path, repo_root: &Path, project: Option<&str>
     let _ = write_private_file_atomic(&target, serialized.as_bytes(), true);
 }
 
-/// Read the last active repository from `~/.local/state/taskvoice/last_repo`.
-/// Supports both JSON `LastRepoRecord` and a plain single-line directory path (e.g. from shell hooks).
+/// Read the last active repository from `last_repo` in the state directory: either a JSON
+/// [`LastRepoRecord`] or a plain single-line directory path. Returns `None` when the recorded
+/// directory no longer exists.
 pub fn read_last_repo(state_dir: &Path) -> Option<LastRepoRecord> {
     let path = state_dir.join("last_repo");
     let raw = fs::read_to_string(path).ok()?;
@@ -290,7 +364,7 @@ pub fn merge_instructions(parts: &[Option<&str>]) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if !merged.iter().any(|existing| *existing == trimmed) {
+        if !merged.contains(&trimmed) {
             merged.push(trimmed);
         }
     }
@@ -542,7 +616,7 @@ pub fn resolve_context(
         && explicit_project.is_none();
     if repo_project_unresolved && warning.is_none() {
         warning = Some(
-            "repository name contains no ASCII Taskwarrior project characters — set `project = \"...\"` in `.taskvoice.toml` or pass `-p <project>`"
+            "repository name contains no letters or digits usable as a Taskwarrior project — set `project = \"...\"` in `.taskvoice.toml` or pass `-p <project>`"
                 .to_string(),
         );
     }
@@ -656,6 +730,19 @@ impl From<&TwTask> for BriefFinding {
     }
 }
 
+/// How far back, in days, "recent" findings reach: the project brief and the findings a capture
+/// compares new items against leave out findings completed longer ago. A year keeps a paused
+/// project's findings in its brief, while `task export` stays small on stores that collect
+/// findings over many years.
+pub const RECENT_FINDINGS_WINDOW_DAYS: i64 = 365;
+
+/// The earliest completion time of a finding that counts as recent at `now`.
+pub fn recent_findings_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::days(RECENT_FINDINGS_WINDOW_DAYS)
+}
+
+/// Open (non-waiting) todos of `project`, most urgent first, and up to `findings_limit` findings
+/// completed within [`RECENT_FINDINGS_WINDOW_DAYS`], newest first.
 pub fn build_project_brief(
     tw: &TaskwarriorClient,
     project: Option<&str>,
@@ -674,12 +761,12 @@ pub fn build_project_brief(
     });
 
     let findings = if include_findings {
-        let mut logged = tw.export_tasks(project, Some("completed"), Some(finding_tag))?;
-        logged.sort_by(|a, b| {
-            let ta = a.end.as_deref().or(a.entry.as_deref()).unwrap_or("");
-            let tb = b.end.as_deref().or(b.entry.as_deref()).unwrap_or("");
-            tb.cmp(ta)
-        });
+        // Newest first, within the recent-findings window.
+        let mut logged = tw.export_completed_since(
+            project,
+            Some(finding_tag),
+            recent_findings_cutoff(Utc::now()),
+        )?;
         logged.truncate(findings_limit);
         logged.iter().map(BriefFinding::from).collect()
     } else {
@@ -732,7 +819,7 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
             let id_prefix = task.id.map(|id| format!("#{id} ")).unwrap_or_default();
             let active_mark = if task.start.is_some() { "▶ " } else { "" };
             let mut meta = Vec::new();
-            let short_uuid = &task.uuid[..8.min(task.uuid.len())];
+            let short_uuid = short_id(&task.uuid);
             meta.push(format!("uuid:{short_uuid}"));
             if brief.project.is_none()
                 && let Some(p) = &task.project
@@ -799,6 +886,9 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
     out
 }
 
+/// Most findings written to the `sync_markdown` mirror.
+const SYNC_MARKDOWN_FINDINGS_LIMIT: usize = 25;
+
 /// Atomically write the Markdown brief to `ctx.sync_markdown` if configured in `.taskvoice.toml`.
 /// - Skips cross-project sync when an explicit `-p` override targets a different project than the repo.
 /// - Refuses to overwrite a pre-existing file that was not generated by taskvoice.
@@ -815,7 +905,13 @@ pub fn sync_markdown_if_configured(
         return Ok(None);
     }
 
-    let brief = build_project_brief(tw, ctx.project.as_deref(), &ctx.finding_tag, true, 25)?;
+    let brief = build_project_brief(
+        tw,
+        ctx.project.as_deref(),
+        &ctx.finding_tag,
+        true,
+        SYNC_MARKDOWN_FINDINGS_LIMIT,
+    )?;
     let markdown = render_brief_markdown(&brief);
 
     // Re-verify containment, symlink safety, and ownership right before atomic replacement.
@@ -863,6 +959,58 @@ pub fn write_file_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn repo_config_names_unknown_keys_and_knows_every_field() {
+        let tmp = TempDir::new().unwrap();
+        // Exhaustive on purpose: a new field must be set here, and is then checked to be known.
+        let every_field = RepoConfig {
+            project: Some("paper".into()),
+            tags: vec!["research".into()],
+            vocabulary: vec!["RoPE".into()],
+            finding_tag: Some("note".into()),
+            sync_markdown: Some("TASKS.md".into()),
+            meetings_dir: Some("meetings".into()),
+            instructions: Some("only deadlines".into()),
+        };
+        let path = tmp.path().join(".taskvoice.toml");
+        fs::write(&path, toml::to_string(&every_field).unwrap()).unwrap();
+        let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
+        assert_eq!(warning, None);
+        assert_eq!(loaded, Some(every_field));
+
+        fs::write(
+            &path,
+            "project = \"paper\"\nprojct = \"x\"\n[llm]\nmodel = \"y\"\n",
+        )
+        .unwrap();
+        let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
+        let warning = warning.expect("unknown keys are reported");
+        assert!(
+            warning.contains("key `projct` (did you mean `project`?)"),
+            "{warning}"
+        );
+        assert!(warning.contains("table `[llm]`"), "{warning}");
+        assert!(warning.contains(".taskvoice.toml"), "{warning}");
+        assert!(
+            warning.ends_with(" are not taskvoice settings and are ignored"),
+            "{warning}"
+        );
+        assert_eq!(loaded.unwrap().project.as_deref(), Some("paper"));
+
+        fs::write(&path, "project = \"paper\"\nprojct = \"x\"\n").unwrap();
+        let (_, warning) = RepoConfig::load_from_repo(tmp.path());
+        assert_eq!(
+            warning.as_deref(),
+            Some(
+                format!(
+                    "key `projct` (did you mean `project`?) in {} is not a taskvoice setting and is ignored",
+                    path.display()
+                )
+                .as_str()
+            )
+        );
+    }
 
     fn init_git_repo(dir: &Path) {
         let status = Command::new("git")
@@ -1021,6 +1169,11 @@ meetings_dir = ".taskvoice/meetings"
 
     #[test]
     fn sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project",
+        ) {
+            return;
+        }
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("guard-repo");
         let state = tmp.path().join("state");
@@ -1037,7 +1190,7 @@ meetings_dir = ".taskvoice/meetings"
         assert!(resolve_safe_repo_path(&repo, "Cargo.toml", "sync_markdown").is_err());
         assert!(resolve_safe_repo_path(&repo, ".taskvoice/TASKS.md", "sync_markdown").is_ok());
 
-        // Handwritten README.md must NOT be overwritten!
+        // A handwritten README.md is not overwritten.
         fs::write(repo.join("README.md"), "# My Handwritten Readme\n").unwrap();
         fs::write(
             repo.join(".taskvoice.toml"),
@@ -1058,7 +1211,7 @@ meetings_dir = ".taskvoice/meetings"
             "# My Handwritten Readme\n"
         );
 
-        // Cross-project `-p other` must NOT overwrite repo's `sync_markdown` file!
+        // Cross-project `-p other` does not overwrite the repository's `sync_markdown` file.
         fs::write(
             repo.join(".taskvoice.toml"),
             "project = \"guard.proj\"\nsync_markdown = \".taskvoice/TASKS.md\"\n",
@@ -1075,18 +1228,35 @@ meetings_dir = ".taskvoice/meetings"
     }
 
     #[test]
-    fn non_ascii_repo_marks_unresolved_and_last_repo_uses_worktree_common_name() {
+    fn unicode_repo_resolves_symbol_only_repo_is_unresolved_and_last_repo_uses_worktree_common_name()
+     {
         let tmp = TempDir::new().unwrap();
-        let non_ascii_repo = tmp.path().join("研究");
         let state = tmp.path().join("state");
-        fs::create_dir_all(&non_ascii_repo).unwrap();
         fs::create_dir_all(&state).unwrap();
-        init_git_repo(&non_ascii_repo);
-
         let cfg = Config::default();
-        let ctx = resolve_context(&cfg, &non_ascii_repo, &state, None, false, false);
+
+        // Non-ASCII letters are valid Taskwarrior project characters.
+        let unicode_repo = tmp.path().join("研究");
+        fs::create_dir_all(&unicode_repo).unwrap();
+        init_git_repo(&unicode_repo);
+        let ctx = resolve_context(&cfg, &unicode_repo, &state, None, false, false);
+        assert_eq!(ctx.project.as_deref(), Some("研究"));
+        assert!(!ctx.repo_project_unresolved);
+
+        // A name with no letters or digits at all still cannot become a project.
+        let symbol_repo = tmp.path().join("+++");
+        fs::create_dir_all(&symbol_repo).unwrap();
+        init_git_repo(&symbol_repo);
+        let ctx = resolve_context(&cfg, &symbol_repo, &state, None, false, false);
         assert!(ctx.project.is_none());
         assert!(ctx.repo_project_unresolved);
+        assert!(
+            ctx.config_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("no letters or digits")),
+            "{:?}",
+            ctx.config_warning
+        );
 
         // Worktree plain-path `last_repo` resolves the main repository name (not the worktree folder).
         let main_repo = tmp.path().join("shared-paper");

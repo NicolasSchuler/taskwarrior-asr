@@ -1,13 +1,20 @@
+//! The live input-level display shown while recording: a scrolling bar waveform, a VU meter, and
+//! the "microphone seems quiet" warning. It only turns RMS values from the audio callback into
+//! text; it never touches the audio stream.
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::ui::style;
 
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+/// RMS (linear, full scale 1.0) below which unpaused input counts as quiet.
 const QUIET_RMS_THRESHOLD: f32 = 0.004;
+/// How long input must stay quiet before [`WaveformMeter::is_quiet_warning`] reports it.
 const QUIET_WARNING_AFTER: Duration = Duration::from_secs(2);
 
-/// Rolling audio waveform & VU meter driven by real-time microphone RMS samples.
+/// Rolling waveform and VU meter fed with microphone RMS values. Holds between 12 and 64
+/// samples, one per bar.
 #[derive(Debug, Clone)]
 pub struct WaveformMeter {
     width: usize,
@@ -35,6 +42,19 @@ impl WaveformMeter {
         }
     }
 
+    /// Change how many bars the waveform shows (after a terminal resize), keeping the most
+    /// recent samples and the quiet-microphone state.
+    pub fn set_width(&mut self, width: usize) {
+        let cap = width.clamp(12, 64);
+        while self.samples.len() > cap {
+            self.samples.pop_front();
+        }
+        while self.samples.len() < cap {
+            self.samples.push_front(0.0);
+        }
+        self.width = cap;
+    }
+
     /// Push a new RMS amplitude observation (in `[0.0, 1.0]`).
     pub fn push(&mut self, rms: f32, paused: bool) {
         self.push_at(rms, paused, Instant::now());
@@ -44,7 +64,8 @@ impl WaveformMeter {
         let normalized = if paused {
             0.0
         } else {
-            // Perceptual curve: normal speech (~0.02..0.20 RMS) maps cleanly across 8 bar levels.
+            // Square-root curve so quiet input stays visible: an RMS of 0.02 reaches about half
+            // height and 1/12 (about 0.083) or more fills the bar.
             (rms.clamp(0.0, 1.0) * 12.0).sqrt().clamp(0.0, 1.0)
         };
 
@@ -75,7 +96,8 @@ impl WaveformMeter {
         }
     }
 
-    /// Returns true if unpaused audio has stayed near-silent for longer than 2 seconds.
+    /// Returns true if unpaused input has stayed below `QUIET_RMS_THRESHOLD` for at least
+    /// `QUIET_WARNING_AFTER`.
     pub fn is_quiet_warning(&self) -> bool {
         self.is_quiet_warning_at(Instant::now())
     }
@@ -160,6 +182,23 @@ mod tests {
         let vu = meter.render_vu(false, false);
         assert_eq!(vu.chars().count(), 8);
         assert!(vu.contains('▰'));
+    }
+
+    #[test]
+    fn set_width_resizes_the_waveform_and_keeps_the_latest_samples() {
+        let mut meter = WaveformMeter::new(16);
+        let t0 = Instant::now();
+        meter.push_at(0.15, false, t0);
+        meter.set_width(30);
+        let bars = meter.render_bars(false, false);
+        assert_eq!(bars.chars().count(), 30);
+        assert_eq!(bars.chars().last().unwrap(), '█');
+        meter.set_width(12);
+        let bars = meter.render_bars(false, false);
+        assert_eq!(bars.chars().count(), 12);
+        assert_eq!(bars.chars().last().unwrap(), '█');
+        meter.push_at(0.0, false, t0);
+        assert_eq!(meter.render_bars(false, false).chars().count(), 12);
     }
 
     #[test]

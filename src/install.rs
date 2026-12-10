@@ -1,3 +1,15 @@
+//! `taskvoice install`: snippets that connect taskvoice to Kitty, the shell, global hotkey
+//! daemons and the Antigravity (`agy`) MCP client, and the detection `doctor` uses to report
+//! which of them are set up.
+//!
+//! Only two targets change anything, and only with `--apply`: `kitty` appends
+//! [`KITTY_SNIPPET`] to `kitty.conf` (once; it is skipped when the file already binds
+//! `taskvoice --overlay`), and `agy` runs `agy mcp add`. `shell` and `hotkey` only print text.
+//! The shell snippet's state-directory lookup (`TASKVOICE_STATE_DIR`, then
+//! `$XDG_STATE_HOME/taskvoice`, then `~/.local/state/taskvoice`) must stay in step with
+//! [`crate::config::state_dir`], since it writes the `last_repo` file that project detection
+//! falls back to outside a Git repository (see [`crate::context`]).
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,7 +25,8 @@ map ctrl+shift+alt+v launch --type=overlay --cwd=current taskvoice --overlay --n
 map ctrl+shift+a launch --type=overlay --cwd=current taskvoice ask --overlay
 ";
 
-pub const SHELL_SNIPPET: &str = r#"# taskvoice shell helpers (zsh / bash)
+pub const SHELL_SNIPPET: &str = r#"# taskvoice shell helpers (zsh / bash): paste into ~/.zshrc or ~/.bashrc, then register
+# the repo-tracking hook as described at the end.
 alias tv='taskvoice'
 alias tvt='taskvoice text'
 alias tvd='taskvoice today'
@@ -34,32 +47,106 @@ _taskvoice_track_repo() {
     tmp_file="$state_dir/.last_repo.tmp.$$"
     printf '%s\n' "$root" > "$tmp_file" && mv -f "$tmp_file" "$state_dir/last_repo"
   )
-  # Optional gentle reminder at most once per hour when entering a repo:
+  # Optional gentle reminder at most once per hour when entering a repo (uncomment to enable):
   # taskvoice status --oneline --cooldown 60m
 }
-# zsh:
+# The hook is defined above but not yet registered. To register it, uncomment the line
+# for your shell below (delete the leading `#   `), or append that line to your rc file:
+# zsh (~/.zshrc):
 #   autoload -Uz add-zsh-hook && add-zsh-hook chpwd _taskvoice_track_repo
-# bash:
+# bash (~/.bashrc):
 #   PROMPT_COMMAND="_taskvoice_track_repo;${PROMPT_COMMAND:-}"
 "#;
 
-pub const HOTKEY_SNIPPET: &str = r#"# Global OS hotkey examples calling `taskvoice toggle` (press once to record, press again to save)
+/// Platforms with hotkey examples in `taskvoice install hotkey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyPlatform {
+    /// skhd and Hammerspoon.
+    MacOs,
+    /// Hyprland and Sway / i3.
+    Linux,
+    /// Any other system: every example.
+    Other,
+}
 
-# macOS (skhd — ~/.skhdrc):
-cmd + shift - v : ~/.cargo/bin/taskvoice toggle
+impl HotkeyPlatform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+}
 
-# macOS (Hammerspoon — ~/.hammerspoon/init.lua):
--- GUI apps on macOS often omit ~/.cargo/bin from PATH; use the absolute binary path.
-hs.hotkey.bind({"cmd", "shift"}, "v", function()
-  hs.task.new(os.getenv("HOME") .. "/.cargo/bin/taskvoice", nil, {"toggle"}):start()
-end)
+/// `path` as one word for `sh`: unchanged when it holds only safe characters, else single-quoted.
+fn shell_word(path: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c);
+    if !path.is_empty() && path.chars().all(safe) {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
 
-# Linux (Hyprland — ~/.config/hypr/hyprland.conf):
-bind = SUPER SHIFT, V, exec, taskvoice toggle
+/// `path` as a Lua string literal.
+fn lua_string(path: &str) -> String {
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+}
 
-# Linux (Sway / i3 — ~/.config/sway/config):
-bindsym $mod+Shift+v exec taskvoice toggle
-"#;
+/// The `install hotkey` text for `platform`, calling the taskvoice binary at `exe` by its
+/// absolute path: hotkey daemons start commands with a minimal `PATH` that usually lacks the
+/// directory taskvoice was installed to.
+pub fn hotkey_snippet(platform: HotkeyPlatform, exe: &Path) -> String {
+    let exe = exe.display().to_string();
+    let sh = shell_word(&exe);
+    let mut out = String::from(
+        "# Global OS hotkey calling `taskvoice toggle` (press once to record, press again to save)\n",
+    );
+    let macos = format!(
+        "\n# macOS (skhd — ~/.skhdrc):\n\
+         cmd + shift - v : {sh} toggle\n\
+         \n# macOS (Hammerspoon — ~/.hammerspoon/init.lua):\n\
+         hs.hotkey.bind({{\"cmd\", \"shift\"}}, \"v\", function()\n\
+         \x20 hs.task.new({}, nil, {{\"toggle\"}}):start()\n\
+         end)\n",
+        lua_string(&exe)
+    );
+    let linux = format!(
+        "\n# Linux (Hyprland — ~/.config/hypr/hyprland.conf):\n\
+         bind = SUPER SHIFT, V, exec, {sh} toggle\n\
+         \n# Linux (Sway / i3 — ~/.config/sway/config):\n\
+         bindsym $mod+Shift+v exec {sh} toggle\n"
+    );
+    match platform {
+        HotkeyPlatform::MacOs => {
+            out.push_str("# Showing the macOS examples (detected platform).\n");
+            out.push_str(&macos);
+        }
+        HotkeyPlatform::Linux => {
+            out.push_str("# Showing the Linux examples (detected platform).\n");
+            out.push_str(&linux);
+        }
+        HotkeyPlatform::Other => {
+            out.push_str("# Showing the examples for every supported platform.\n");
+            out.push_str(&macos);
+            out.push_str(&linux);
+        }
+    }
+    out.push_str(&format!(
+        "\n# Notes:\n\
+         # - Hotkey daemons do not read your shell's rc files. An API key referenced through\n\
+         #   `api_key_env` must be set in the daemon's own environment, or the capture fails.\n\
+         # - Set `TASKVOICE_TASK_BIN` (in that environment) to pin the Taskwarrior binary; otherwise\n\
+         #   taskvoice looks for `task` on PATH, then in {}.\n\
+         # - Failed hotkey captures are kept for `taskvoice retry`; `taskvoice doctor` shows the\n\
+         #   last error the hotkey worker logged.\n",
+        crate::taskwarrior::FALLBACK_TASK_DIRS.join(", ")
+    ));
+    out
+}
 
 pub const AGY_ALLOWLIST_SNIPPET: &str = r#"{
   "permissions": {
@@ -78,6 +165,8 @@ pub const AGY_AGENTS_MD_SNIPPET: &str = "\
 - When finishing a tracked task or discovering a reusable dead end, offer to update Taskwarrior via `complete_todo` or `log_finding`.
 - Prefer `taskvoice` project context over guessing open tasks from commit history.";
 
+/// Which integrations are set up, judged from their config files: `kitty.conf` mentions
+/// `taskvoice --overlay`, and `~/.gemini/config/mcp_config.json` mentions `"taskvoice"`.
 #[derive(Debug, Default)]
 pub struct IntegrationStatus {
     pub kitty_conf_configured: bool,
@@ -104,13 +193,31 @@ pub fn detect_integrations() -> IntegrationStatus {
     }
 }
 
+/// Why `--apply` cannot be used with `target`, for targets that only print a snippet.
+pub fn print_only_note(target: InstallTarget) -> Option<&'static str> {
+    match target {
+        InstallTarget::Shell => Some(
+            "`install shell` only prints a snippet, so there is nothing to `--apply`: run `taskvoice install shell` and paste its output into ~/.zshrc or ~/.bashrc",
+        ),
+        InstallTarget::Hotkey => Some(
+            "`install hotkey` only prints examples, so there is nothing to `--apply`: run `taskvoice install hotkey` and copy the binding for your tool into its config (~/.skhdrc, ~/.hammerspoon/init.lua, hyprland.conf or the Sway/i3 config)",
+        ),
+        InstallTarget::Kitty | InstallTarget::Agy => None,
+    }
+}
+
 pub fn run_install(target: InstallTarget, apply: bool) -> anyhow::Result<String> {
     match target {
         InstallTarget::Kitty => install_kitty(apply),
         InstallTarget::Shell => Ok(SHELL_SNIPPET.to_string()),
-        InstallTarget::Hotkey => Ok(HOTKEY_SNIPPET.to_string()),
+        InstallTarget::Hotkey => Ok(hotkey_snippet(HotkeyPlatform::current(), &taskvoice_exe())),
         InstallTarget::Agy => install_agy(apply),
     }
+}
+
+/// Absolute path of the running taskvoice binary, or the bare name when it cannot be found.
+fn taskvoice_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("taskvoice"))
 }
 
 pub fn install_kitty(apply: bool) -> anyhow::Result<String> {
@@ -123,11 +230,23 @@ pub fn install_kitty(apply: bool) -> anyhow::Result<String> {
     install_kitty_to_path(&path)
 }
 
+/// Append [`KITTY_SNIPPET`] to the `kitty.conf` at `path` unless it already binds
+/// `taskvoice --overlay`.
 pub fn install_kitty_to_path(path: &Path) -> anyhow::Result<String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    // A missing file is simply empty; any other read error must stop us from appending blindly.
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(anyhow::Error::from(e).context(format!(
+                "could not read {}; nothing was appended",
+                path.display()
+            )));
+        }
+    };
     if existing.contains("taskvoice --overlay") {
         return Ok(format!(
             "✓ Kitty overlay binding already present in {}",
@@ -209,7 +328,11 @@ mod tests {
         assert!(shell.contains("taskvoice status --oneline --cooldown 60m"));
 
         let hotkey = run_install(InstallTarget::Hotkey, false).unwrap();
-        assert!(hotkey.contains(".cargo/bin/taskvoice"));
+        let exe = std::env::current_exe().unwrap();
+        assert!(
+            hotkey.contains(&format!("{} toggle", exe.display())),
+            "{hotkey}"
+        );
 
         let agy = run_install(InstallTarget::Agy, false).unwrap();
         assert!(agy.contains("agy mcp add taskvoice taskvoice mcp"));
@@ -218,6 +341,93 @@ mod tests {
         assert!(agy.contains("mcp(taskvoice/search_findings)"));
         assert!(agy.contains("mcp(taskvoice/list_projects_summary)"));
         assert_eq!(AGY_AGENTS_MD_SNIPPET.lines().count(), 4);
+    }
+
+    #[test]
+    fn hotkey_snippet_shows_the_detected_platform_with_the_absolute_binary_path() {
+        let exe = Path::new("/Users/me/.cargo/bin/taskvoice");
+        let mac = hotkey_snippet(HotkeyPlatform::MacOs, exe);
+        assert!(mac.contains("Showing the macOS examples"), "{mac}");
+        assert!(
+            mac.contains("cmd + shift - v : /Users/me/.cargo/bin/taskvoice toggle\n"),
+            "{mac}"
+        );
+        assert!(
+            mac.contains(
+                r#"hs.task.new("/Users/me/.cargo/bin/taskvoice", nil, {"toggle"}):start()"#
+            ),
+            "{mac}"
+        );
+        assert!(
+            !mac.contains("Hyprland") && !mac.contains("bindsym"),
+            "{mac}"
+        );
+
+        let linux = hotkey_snippet(HotkeyPlatform::Linux, Path::new("/home/me/bin/taskvoice"));
+        assert!(linux.contains("Showing the Linux examples"), "{linux}");
+        assert!(
+            linux.contains("bind = SUPER SHIFT, V, exec, /home/me/bin/taskvoice toggle\n"),
+            "{linux}"
+        );
+        assert!(
+            linux.contains("bindsym $mod+Shift+v exec /home/me/bin/taskvoice toggle\n"),
+            "{linux}"
+        );
+        assert!(
+            !linux.contains("skhd") && !linux.contains("hs.task"),
+            "{linux}"
+        );
+
+        let all = hotkey_snippet(HotkeyPlatform::Other, exe);
+        assert!(all.contains("skhd") && all.contains("Hyprland"), "{all}");
+
+        // Both notes appear for every platform.
+        for text in [&mac, &linux, &all] {
+            assert!(text.contains("`api_key_env` must be set in the daemon's own environment"));
+            assert!(text.contains("Set `TASKVOICE_TASK_BIN`"));
+            assert!(text.contains("/opt/homebrew/bin, /usr/local/bin, /usr/bin"));
+        }
+
+        // A path with spaces or quotes stays one word for the shell and one Lua string.
+        let odd = hotkey_snippet(
+            HotkeyPlatform::Other,
+            Path::new("/Users/Jo O'Neil/bin/taskvoice"),
+        );
+        assert!(
+            odd.contains(r#"cmd + shift - v : '/Users/Jo O'\''Neil/bin/taskvoice' toggle"#),
+            "{odd}"
+        );
+        assert!(
+            odd.contains(r#"hs.task.new("/Users/Jo O'Neil/bin/taskvoice", nil"#),
+            "{odd}"
+        );
+    }
+
+    #[test]
+    fn shell_snippet_says_how_to_register_the_hook() {
+        let shell = run_install(InstallTarget::Shell, false).unwrap();
+        assert!(
+            shell.contains("paste into ~/.zshrc or ~/.bashrc, then register"),
+            "{shell}"
+        );
+        assert!(
+            shell.contains("uncomment the line\n# for your shell below"),
+            "{shell}"
+        );
+        assert!(shell.contains("add-zsh-hook chpwd _taskvoice_track_repo"));
+        assert!(shell.contains(r#"PROMPT_COMMAND="_taskvoice_track_repo;${PROMPT_COMMAND:-}""#));
+    }
+
+    #[test]
+    fn kitty_binding_text_is_unchanged() {
+        assert_eq!(
+            run_install(InstallTarget::Kitty, false).unwrap(),
+            "# Add to ~/.config/kitty/kitty.conf (or run `taskvoice install kitty --apply`):\n\n\
+             # taskvoice overlays (fast voice capture, global capture without repo project, & conversational recall)\n\
+             map ctrl+shift+v launch --type=overlay --cwd=current taskvoice --overlay\n\
+             map ctrl+shift+alt+v launch --type=overlay --cwd=current taskvoice --overlay --no-project\n\
+             map ctrl+shift+a launch --type=overlay --cwd=current taskvoice ask --overlay\n"
+        );
     }
 
     #[test]
@@ -232,7 +442,9 @@ mod tests {
         let after_first = fs::read_to_string(&conf).unwrap();
         assert_eq!(after_first.matches("taskvoice --overlay\n").count(), 1);
         assert_eq!(
-            after_first.matches("taskvoice --overlay --no-project\n").count(),
+            after_first
+                .matches("taskvoice --overlay --no-project\n")
+                .count(),
             1
         );
 
@@ -240,5 +452,30 @@ mod tests {
         assert!(second.contains("already present"));
         let after_second = fs::read_to_string(&conf).unwrap();
         assert_eq!(after_first, after_second);
+    }
+
+    #[test]
+    fn install_kitty_refuses_to_append_to_an_unreadable_config() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conf = tmp.path().join("kitty.conf");
+        // Not valid UTF-8, so it cannot be read as text (independent of file permissions).
+        let original = b"font_size 13.0\n\xff\xfe broken\n".to_vec();
+        fs::write(&conf, &original).unwrap();
+
+        let err = install_kitty_to_path(&conf).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("nothing was appended"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read(&conf).unwrap(), original);
+
+        // A missing file is still created with the bindings.
+        let fresh = tmp.path().join("new/kitty.conf");
+        assert!(install_kitty_to_path(&fresh).unwrap().contains("Appended"));
+        assert!(
+            fs::read_to_string(&fresh)
+                .unwrap()
+                .contains("taskvoice --overlay")
+        );
     }
 }

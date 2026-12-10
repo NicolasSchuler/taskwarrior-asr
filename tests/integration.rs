@@ -1,3 +1,13 @@
+//! End-to-end tests of the `taskvoice` binary against a real `task` binary and wiremock ASR/LLM
+//! servers.
+//!
+//! Every test runs in an [`IsolatedEnv`]: a temporary directory holding a Git repository with a
+//! `.taskvoice.toml`, a config file, a state directory and a Taskwarrior `taskrc`/data directory,
+//! selected through `TASKVOICE_CONFIG`, `TASKVOICE_STATE_DIR`, `TASKRC` and `TASKDATA` with every
+//! inherited `TASKVOICE_*` variable removed. No test may touch the user's real Taskwarrior data or
+//! taskvoice state, or open the microphone. Tests that need Taskwarrior are skipped when `task` is
+//! not installed, except under `CI`, where they fail instead.
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,6 +48,13 @@ fn task_installed() -> bool {
         .unwrap_or(false);
     if !ok && std::env::var_os("CI").is_some() {
         panic!("Taskwarrior (`task`) is required in CI; refusing to skip integration tests");
+    }
+    if !ok {
+        // Written straight to the stderr handle so the test harness does not capture it.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED (task not installed): integration test needs Taskwarrior"
+        );
     }
     ok
 }
@@ -427,7 +444,7 @@ fn researcher_cli_workflows_add_note_done_today_status_digest_and_findings() {
         "second status call within cooldown should stay silent"
     );
 
-    // 6. `done <fuzzy query>` completes the task, and `undo` restores it to pending!
+    // 6. `done <fuzzy query>` completes the task, and `undo` restores it to pending.
     let done_out = env
         .cmd()
         .args(["done", "flashattention", "--yes", "--json"])
@@ -450,7 +467,7 @@ fn researcher_cli_workflows_add_note_done_today_status_digest_and_findings() {
     assert!(digest_md.contains("AdamW lr=1e-2 diverged on fp16"));
     assert!(digest_md.contains("Benchmark FlashAttention-3 kernels"));
 
-    // Undo `done` restores task #1 to pending!
+    // Undoing `done` restores task #1 to pending.
     let undo_done = env.cmd().args(["undo", "--json"]).output().unwrap();
     assert!(undo_done.status.success());
     let today_after = env.cmd().args(["today", "--json"]).output().unwrap();
@@ -480,7 +497,7 @@ async fn non_interactive_plain_refuses_silent_commit_and_timings_records_perf() 
 
     let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
 
-    // Non-TTY `--plain` WITHOUT `--yes` must refuse silent commit.
+    // Non-TTY `--plain` without `--yes` must refuse to commit unreviewed.
     let refused = env
         .cmd()
         .args(["text", "Verify latency telemetry", "--plain"])
@@ -493,6 +510,10 @@ async fn non_interactive_plain_refuses_silent_commit_and_timings_records_perf() 
     );
     let refused_err = String::from_utf8_lossy(&refused.stderr);
     assert!(refused_err.contains("pass --yes"), "stderr: {refused_err}");
+    assert!(
+        llm_server.received_requests().await.unwrap().is_empty(),
+        "refused before the LLM is called"
+    );
 
     // With `--yes --timings`, commits, writes `perf.jsonl`, and prints stage waterfall on stderr.
     let ok = env
@@ -573,6 +594,8 @@ async fn retry_list_preserves_on_unconfirmed_and_recovers_with_yes() {
         stage: "asr".into(),
         created_at: Utc::now(),
         instructions: None,
+        meeting_id: None,
+        source_annotation: None,
     };
     let failed_wav = save_failed_audio_with_meta(&env.state_dir, &wav_bytes, Some(&meta)).unwrap();
     assert!(failed_wav.exists());
@@ -589,7 +612,7 @@ async fn retry_list_preserves_on_unconfirmed_and_recovers_with_yes() {
     assert_eq!(list_json.as_array().unwrap().len(), 1);
     assert_eq!(list_json[0]["meta"]["project"], "paper.ablation");
 
-    // 2. Running `retry` non-interactively WITHOUT `--yes` fails cleanly and MUST keep the `.wav`!
+    // 2. `retry` without a terminal and without `--yes` fails and keeps the `.wav`.
     let unconfirmed = env
         .cmd()
         .args(["retry"])
@@ -627,7 +650,7 @@ async fn retry_list_preserves_on_unconfirmed_and_recovers_with_yes() {
 }
 
 #[test]
-fn mcp_stdio_subprocess_emits_pure_jsonrpc_batch_and_11_tools() {
+fn mcp_stdio_subprocess_emits_pure_jsonrpc_batch_and_full_tool_list() {
     if !task_installed() {
         return;
     }
@@ -835,7 +858,7 @@ meetings_dir = ".taskvoice/meetings"
     assert_eq!(res["meeting"]["chunks"].as_array().unwrap().len(), 2);
     assert_eq!(res["committed_batch"]["source"], "meeting");
     assert_eq!(res["committed_batch"]["items"].as_array().unwrap().len(), 2);
-    // Taskwarrior annotation should carry crisp `meeting: <title> (<file>)` provenance, NOT raw transcript!
+    // The annotation carries `meeting: <title> (<file>)` provenance, not the raw transcript.
     let ann = res["committed_batch"]["items"][0]["annotation"]
         .as_str()
         .unwrap();
@@ -972,7 +995,7 @@ meetings_dir = ".taskvoice/meetings"
             .contains("Bob confirmed cosine warmup")
     );
 
-    // `taskvoice meeting delete` non-interactively WITHOUT `--yes` must refuse deletion.
+    // `taskvoice meeting delete` without a terminal and without `--yes` must refuse deletion.
     let del_refused = env
         .cmd()
         .args([
@@ -1103,7 +1126,7 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
     let wav_path = env.repo.join("tone_meeting.wav");
     fs::write(&wav_path, encode_mono_wav_i16(&tone, sr).unwrap()).unwrap();
 
-    // 1. Initial ingest with `--keep-audio` while ASR fails -> exits non-zero but preserves session & WAV!
+    // 1. Ingest with `--keep-audio` while ASR fails: exits non-zero but keeps the session and WAV.
     let first = env
         .cmd()
         .args([
@@ -1172,7 +1195,7 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
         md_path.display()
     );
 
-    // 3. Reprocess again with `--yes` (without `--recommit`) -> MUST NOT duplicate committed tasks!
+    // 3. Reprocessing again with `--yes` (without `--recommit`) does not duplicate committed tasks.
     let repro2 = env
         .cmd()
         .env("TASKVOICE_ASR_BASE_URL", format!("{}/v1", asr_ok.uri()))
@@ -1189,7 +1212,7 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
     let today_json: Value = serde_json::from_slice(&today_out.stdout).unwrap();
     assert_eq!(today_json["ready"].as_array().unwrap().len(), 1);
 
-    // 4. Reprocess when LLM returns 503 -> MUST fail cleanly AND preserve prior good summary!
+    // 4. Reprocessing while the LLM returns 503 fails and keeps the previous summary.
     let repro_fail = env
         .cmd()
         .env("TASKVOICE_ASR_BASE_URL", format!("{}/v1", asr_ok.uri()))
@@ -1219,7 +1242,8 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
         "existing Markdown summary must remain intact after failed reprocess"
     );
 
-    // 5. Relative `--output notes.md` stored as absolute path; deleting from repo B leaves repo B's `notes.md` untouched!
+    // 5. A relative `--output notes.md` is stored as an absolute path; deleting from repo B leaves
+    // repo B's `notes.md` untouched.
     let tx_file = env.repo.join("quick.txt");
     fs::write(&tx_file, "Quick note transcript.").unwrap();
     let rel_out = env
@@ -1357,7 +1381,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
     );
 
     // Build a tiny fake `task` wrapper script that succeeds on `First committed task`
-    // and fails on `Second remaining task` to trigger a genuine PartialBatch!
+    // and fails on `Second remaining task`, producing a real PartialBatch.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1396,7 +1420,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
             "partial commit should return non-zero exit"
         );
 
-        // `retry --list --json` MUST hold an `items` capture (only the 1 uncommitted item)!
+        // `retry --list --json` holds an `items` capture with only the uncommitted item.
         let list_out = env
             .cmd()
             .args(["retry", "--list", "--json"])
@@ -1407,7 +1431,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
         assert_eq!(list_json.as_array().unwrap().len(), 1);
         assert_eq!(list_json[0]["kind"], "items");
 
-        // Now retry with the REAL `task` binary -> commits ONLY the 2nd item (zero duplicates)!
+        // Retrying with the real `task` binary commits only the second item (no duplicates).
         let retry_ok = env
             .cmd()
             .args(["retry", "--yes", "--json"])
@@ -1442,6 +1466,8 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
         stage: "asr".into(),
         created_at: Utc::now(),
         instructions: None,
+        meeting_id: None,
+        source_annotation: None,
     };
     let wav_a = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
     let wav_b = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
@@ -1499,7 +1525,7 @@ fn mcp_sigterm_exits_cleanly_with_stdin_open_and_honors_project_flag() {
         stdin.flush().unwrap();
     }
 
-    // Read the 1st response line so we know the server processed it and is now waiting on stdin.
+    // Read the first response line so we know the server processed it and is waiting on stdin.
     let mut stdout_reader = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     std::io::BufRead::read_line(&mut stdout_reader, &mut line).unwrap();
@@ -1510,7 +1536,7 @@ fn mcp_sigterm_exits_cleanly_with_stdin_open_and_honors_project_flag() {
         "override.proj"
     );
 
-    // Send SIGTERM while stdin is STILL open!
+    // Send SIGTERM while stdin is still open.
     let pid = child.id() as libc::pid_t;
     unsafe {
         libc::kill(pid, libc::SIGTERM);
@@ -1598,10 +1624,7 @@ async fn voice_file_with_no_project_ignores_git_repo_project() {
     let batch: Value = serde_json::from_slice(&output.stdout).expect("valid json output");
     assert_eq!(batch["items"].as_array().unwrap().len(), 1);
     assert_eq!(batch["items"][0]["project"], Value::Null);
-    assert_eq!(
-        batch["items"][0]["description"],
-        "Buy milk on the way home"
-    );
+    assert_eq!(batch["items"][0]["description"], "Buy milk on the way home");
     // Repo sync_markdown must not be created/touched when --no-project is used.
     assert!(!env.repo.join(".taskvoice/TASKS.md").exists());
 }
@@ -1761,4 +1784,1103 @@ async fn custom_instructions_flag_is_forwarded_to_text_and_meeting_reprocess_llm
     );
     let rep_json: Value = serde_json::from_slice(&reprocess_out.stdout).expect("valid json");
     assert_eq!(rep_json["meeting"]["title"], "API Review (Alice Blockers)");
+}
+
+#[test]
+fn undo_warns_when_a_corrupt_trailing_history_line_is_skipped() {
+    if !task_installed() {
+        return;
+    }
+    // No ASR/LLM traffic: the URLs are never contacted by `undo`.
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let batch = json!({
+        "batch_id": "cli-older-batch",
+        "timestamp": "2026-12-01T00:00:00Z",
+        "source": "test",
+        "project": null,
+        "finding_tag": "finding",
+        "items": []
+    });
+    fs::write(
+        env.state_dir.join("history.jsonl"),
+        format!("{batch}\n{{\"batch_id\": \"newer-but-corrupt\n"),
+    )
+    .unwrap();
+
+    // Human mode reports the damage on stderr.
+    let dry_human = env.cmd().args(["undo", "--dry-run"]).output().unwrap();
+    assert!(dry_human.status.success());
+    let human_stderr = String::from_utf8_lossy(&dry_human.stderr);
+    assert!(
+        human_stderr.contains("undo history:")
+            && human_stderr.contains("skipped 1 unreadable line"),
+        "stderr: {human_stderr}"
+    );
+
+    // `--json` mode carries it in `history_warnings` and keeps stderr quiet.
+    let dry = env
+        .cmd()
+        .args(["undo", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["batch"]["batch_id"], "cli-older-batch");
+    assert_eq!(dry_json["history_warnings"].as_array().unwrap().len(), 1);
+    assert!(
+        dry_json["history_warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("skipped 1 unreadable line")
+    );
+    assert!(
+        !String::from_utf8_lossy(&dry.stderr).contains("undo history:"),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+
+    let undo = env.cmd().args(["undo", "--json"]).output().unwrap();
+    assert!(
+        undo.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    let undo_json: Value = serde_json::from_slice(&undo.stdout).unwrap();
+    assert_eq!(undo_json["batch_id"], "cli-older-batch");
+    let warnings = undo_json["history_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("skipped 1 unreadable line")
+    );
+    let stderr = String::from_utf8_lossy(&undo.stderr);
+    assert!(!stderr.contains("undo history:"), "stderr: {stderr}");
+}
+
+#[test]
+fn done_with_yes_refuses_an_ambiguous_query_unless_first_is_given() {
+    if !task_installed() {
+        return;
+    }
+    // No ASR/LLM traffic: `add`, `done` and `today` never contact the URLs.
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    for description in [
+        "Benchmark attention kernels",
+        "Benchmark optimizer kernels",
+        "Write related work",
+    ] {
+        let out = env
+            .cmd()
+            .args(["add", description, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    let pending_descriptions = || -> Vec<String> {
+        let out = env.cmd().args(["today", "--json"]).output().unwrap();
+        assert!(out.status.success());
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["ready"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["description"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Ambiguous query with `--yes`: non-zero exit, candidates listed, nothing completed.
+    let ambiguous = env
+        .cmd()
+        .args(["done", "benchmark", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(!ambiguous.status.success());
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        stderr.contains("Benchmark attention kernels")
+            && stderr.contains("Benchmark optimizer kernels")
+            && stderr.contains("#1")
+            && stderr.contains("#2")
+            && stderr.contains("--first"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(pending_descriptions().len(), 3);
+
+    // `--first` explicitly takes the top-ranked match.
+    let first = env
+        .cmd()
+        .args(["done", "benchmark", "--first", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let completed = first_json["items"][0]["description"].as_str().unwrap();
+    assert!(completed.starts_with("Benchmark"), "{first_json}");
+    let remaining = pending_descriptions();
+    assert_eq!(remaining.len(), 2);
+    assert!(!remaining.iter().any(|d| d == completed));
+
+    // A unique match with `--yes` still completes it.
+    let unique = env
+        .cmd()
+        .args(["done", "related work", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        unique.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&unique.stderr)
+    );
+    let unique_json: Value = serde_json::from_slice(&unique.stdout).unwrap();
+    assert_eq!(unique_json["items"][0]["description"], "Write related work");
+    assert_eq!(pending_descriptions().len(), 1);
+}
+
+/// Put a substitute `task` first on `PATH` that fails whenever an argument contains `needle` and
+/// otherwise runs the real `task` (still isolated by the `TASKRC`/`TASKDATA` that `cmd()` sets).
+#[cfg(unix)]
+fn path_with_task_failing_on(env: &IsolatedEnv, needle: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let real_task = Command::new("which")
+        .arg("task")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap();
+    let fake_bin_dir = env._tmp.path().join("failing-task-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let fake_task = fake_bin_dir.join("task");
+    fs::write(
+        &fake_task,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"simulated task failure\" >&2; exit 1 ;;\n  esac\ndone\nexec \"{real_task}\" \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_task, fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}",
+        fake_bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+fn ready_descriptions(env: &IsolatedEnv) -> Vec<String> {
+    let out = env.cmd().args(["today", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut descriptions: Vec<String> = json["ready"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["description"].as_str().unwrap().to_string())
+        .collect();
+    descriptions.sort();
+    descriptions
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_retry() {
+    if !task_installed() {
+        return;
+    }
+
+    let llm_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "title": "Kernel Sync",
+                        "summary": "Planned the kernel benchmarks.",
+                        "key_decisions": [],
+                        "discussion_topics": [],
+                        "open_questions": [],
+                        "items": [
+                            {"kind": "todo", "description": "Benchmark the fused kernel"},
+                            {"kind": "todo", "description": "Profile memory traffic"},
+                            {"kind": "todo", "description": "Write up kernel results"}
+                        ]
+                    })).unwrap()
+                }
+            }]
+        })))
+        .mount(&llm_server)
+        .await;
+
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let transcript = env.repo.join("kernel-sync.txt");
+    fs::write(
+        &transcript,
+        "We will benchmark, profile and write up the kernel.",
+    )
+    .unwrap();
+
+    // 1. The second task fails: the first one is committed, the other two are not.
+    let partial = env
+        .cmd()
+        .env(
+            "PATH",
+            path_with_task_failing_on(&env, "Profile memory traffic"),
+        )
+        .args([
+            "meeting",
+            "--transcript",
+            transcript.to_str().unwrap(),
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&partial.stderr);
+    assert!(!partial.status.success(), "partial commit must fail");
+    assert!(
+        stderr.contains("1 task(s) were committed and recorded in the session"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("taskvoice retry"), "{stderr}");
+    assert_eq!(ready_descriptions(&env), ["Benchmark the fused kernel"]);
+
+    // 2. The session record holds the committed task.
+    let list = env
+        .cmd()
+        .args(["meeting", "list", "--json"])
+        .output()
+        .unwrap();
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let meeting_id = list_json[0]["id"].as_str().unwrap().to_string();
+    let show = env
+        .cmd()
+        .args(["meeting", "show", &meeting_id, "--json"])
+        .output()
+        .unwrap();
+    let record: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(record["committed_task_count"], 1);
+    assert_eq!(record["committed_uuids"].as_array().unwrap().len(), 1);
+
+    // 3. Exactly the two uncommitted tasks are saved for `retry`, with the meeting's project.
+    let retry_list = env
+        .cmd()
+        .args(["retry", "--list", "--json"])
+        .output()
+        .unwrap();
+    let retry_json: Value = serde_json::from_slice(&retry_list.stdout).unwrap();
+    assert_eq!(retry_json.as_array().unwrap().len(), 1);
+    assert_eq!(retry_json[0]["kind"], "items");
+    assert_eq!(retry_json[0]["meta"]["stage"], "commit_partial");
+    assert_eq!(retry_json[0]["meta"]["project"], "paper.ablation");
+    assert_eq!(retry_json[0]["meta"]["meeting_id"], meeting_id.as_str());
+    let saved = PathBuf::from(retry_json[0]["path"].as_str().unwrap());
+    let saved_descriptions: Vec<String> = taskvoice::toggle::read_failed_items(&saved)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.description)
+        .collect();
+    assert_eq!(
+        saved_descriptions,
+        ["Profile memory traffic", "Write up kernel results"]
+    );
+
+    // 4. `meeting reprocess` without `--recommit` does not create the committed task again.
+    let reprocess = env
+        .cmd()
+        .args(["meeting", "reprocess", &meeting_id, "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        reprocess.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reprocess.stderr)
+    );
+    let reprocess_json: Value = serde_json::from_slice(&reprocess.stdout).unwrap();
+    assert!(reprocess_json["committed_batch"].is_null());
+    assert_eq!(ready_descriptions(&env), ["Benchmark the fused kernel"]);
+
+    // 5. `retry` commits only the remainder.
+    let retry = env
+        .cmd()
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        retry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(
+        ready_descriptions(&env),
+        [
+            "Benchmark the fused kernel",
+            "Profile memory traffic",
+            "Write up kernel results"
+        ]
+    );
+
+    // 6. The retried tasks carry the meeting's link like the first one did.
+    let export = Command::new("task")
+        .env("TASKRC", &env.taskrc)
+        .env("TASKDATA", &env.taskdata)
+        .args(["rc.verbose=nothing", "export"])
+        .output()
+        .unwrap();
+    assert!(export.status.success());
+    let tasks: Vec<Value> = serde_json::from_slice(&export.stdout).unwrap();
+    let meeting_links = |task: &Value| -> Vec<String> {
+        task["annotations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["description"].as_str())
+            .filter(|d| d.starts_with("meeting: Kernel Sync"))
+            .map(ToString::to_string)
+            .collect()
+    };
+    let first_link = tasks
+        .iter()
+        .find(|t| t["description"] == "Benchmark the fused kernel")
+        .map(meeting_links)
+        .unwrap();
+    assert_eq!(first_link.len(), 1, "{tasks:?}");
+    for description in ["Profile memory traffic", "Write up kernel results"] {
+        let task = tasks
+            .iter()
+            .find(|t| t["description"] == description)
+            .unwrap();
+        assert_eq!(meeting_links(task), first_link, "{task}");
+    }
+
+    // ...and are recorded in the meeting session, so `reprocess` will not propose them again.
+    let show = env
+        .cmd()
+        .args(["meeting", "show", &meeting_id, "--json"])
+        .output()
+        .unwrap();
+    let record: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(record["committed_task_count"], 3);
+    let mut recorded: Vec<String> = record["committed_uuids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u.as_str().unwrap().to_string())
+        .collect();
+    recorded.sort();
+    let mut committed: Vec<String> = tasks
+        .iter()
+        .map(|t| t["uuid"].as_str().unwrap().to_string())
+        .collect();
+    committed.sort();
+    assert_eq!(recorded, committed);
+}
+
+#[tokio::test]
+async fn inbox_tag_marks_yes_captures_but_not_direct_commands() {
+    if !task_installed() {
+        return;
+    }
+
+    let llm_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": r#"{"items":[{"kind":"todo","description":"Rerun the ablation"}]}"#
+                }
+            }]
+        })))
+        .mount(&llm_server)
+        .await;
+
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let config = fs::read_to_string(&env.config_path).unwrap();
+    fs::write(
+        &env.config_path,
+        config.replace("[behavior]\n", "[behavior]\ninbox_tag = \"inbox\"\n"),
+    )
+    .unwrap();
+
+    let capture = env
+        .cmd()
+        .args(["text", "rerun the ablation", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        capture.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&capture.stderr)
+    );
+    let added = env
+        .cmd()
+        .args(["add", "Typed by hand", "--json"])
+        .output()
+        .unwrap();
+    assert!(added.status.success());
+
+    let export = Command::new("task")
+        .env("TASKRC", &env.taskrc)
+        .env("TASKDATA", &env.taskdata)
+        .args(["rc.verbose=nothing", "export"])
+        .output()
+        .unwrap();
+    assert!(export.status.success());
+    let tasks: Vec<Value> = serde_json::from_slice(&export.stdout).unwrap();
+    let tags_of = |description: &str| -> Vec<String> {
+        let task = tasks
+            .iter()
+            .find(|t| t["description"] == description)
+            .unwrap_or_else(|| panic!("no task `{description}` in {tasks:?}"));
+        task["tags"]
+            .as_array()
+            .map(|tags| {
+                tags.iter()
+                    .map(|t| t.as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert!(tags_of("Rerun the ablation").contains(&"inbox".to_string()));
+    assert!(!tags_of("Typed by hand").contains(&"inbox".to_string()));
+}
+
+/// Wait up to `limit` for `child` to exit.
+#[cfg(unix)]
+fn wait_with_deadline(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Wait until `server` has received a request, i.e. the child is in the middle of that call.
+#[cfg(unix)]
+async fn wait_for_request(server: &MockServer) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while server
+        .received_requests()
+        .await
+        .is_none_or(|requests| requests.is_empty())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never arrived"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_during_retry_transcription_keeps_the_capture_and_exits_non_zero() {
+    let asr_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "text": "never arrives" }))
+                .set_delay(std::time::Duration::from_secs(60)),
+        )
+        .mount(&asr_server)
+        .await;
+    let env = IsolatedEnv::new(&format!("{}/v1", asr_server.uri()), "http://127.0.0.1:9/v1");
+    let wav = encode_mono_wav_i16(&vec![0.1_f32; 1600], 16_000).unwrap();
+    let saved = save_failed_audio_with_meta(&env.state_dir, &wav, None).unwrap();
+
+    let mut child = env
+        .cmd()
+        .args(["retry", "--yes"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_request(&asr_server).await;
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = wait_with_deadline(&mut child, std::time::Duration::from_secs(10))
+        .expect("retry must end promptly on SIGTERM");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    // Exit code 1 (not death by signal) shows the handler ran and the flow ended normally.
+    assert_eq!(status.code(), Some(1), "{status} {stderr}");
+    assert!(stderr.contains("stopped by SIGTERM"), "{stderr}");
+    assert!(saved.exists(), "the capture being retried must be kept");
+
+    let list = env
+        .cmd()
+        .args(["retry", "--list", "--json"])
+        .output()
+        .unwrap();
+    let listed: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["path"], saved.to_str().unwrap());
+}
+
+#[tokio::test]
+async fn retrying_a_failed_spoken_question_answers_it_and_never_creates_tasks() {
+    if !task_installed() {
+        return;
+    }
+    const QUESTION: &str = "What is still due for the paper this week?";
+    // Only in the structuring system prompt, never in a question-answering request.
+    const STRUCTURING_MARKER: &str = "structured Taskwarrior actions";
+
+    let asr_server = MockServer::start().await;
+    let llm_server = MockServer::start().await;
+    // The first retry's transcription fails (HTTP 400 is not retried); the next one succeeds.
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("bad audio"))
+        .up_to_n_times(1)
+        .mount(&asr_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "text": QUESTION })))
+        .mount(&asr_server)
+        .await;
+    // Structuring would turn the question into a task; it must never be asked.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains(STRUCTURING_MARKER))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content":
+                r#"{"items":[{"kind":"todo","description":"What is still due for the paper","tags":[]}]}"#
+            }}]
+        })))
+        .expect(0)
+        .mount(&llm_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains(QUESTION))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "Nothing is due in `paper.ablation` this week."}}]
+        })))
+        .mount(&llm_server)
+        .await;
+
+    let env = IsolatedEnv::new(
+        &format!("{}/v1", asr_server.uri()),
+        &format!("{}/v1", llm_server.uri()),
+    );
+    let wav = encode_mono_wav_i16(&vec![0.1_f32; 1600], 16_000).unwrap();
+    let meta = FailedCaptureMeta {
+        project: Some("paper.ablation".into()),
+        cwd: env.repo.clone(),
+        stage: "ask_asr".into(),
+        created_at: Utc::now(),
+        instructions: None,
+        meeting_id: None,
+        source_annotation: None,
+    };
+    let saved = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
+    let task_count = || {
+        let export = Command::new("task")
+            .env("TASKRC", &env.taskrc)
+            .env("TASKDATA", &env.taskdata)
+            .args(["rc.verbose=nothing", "export"])
+            .output()
+            .unwrap();
+        assert!(export.status.success());
+        serde_json::from_slice::<Vec<Value>>(&export.stdout)
+            .unwrap()
+            .len()
+    };
+
+    // `retry --list` says the saved recording is a question.
+    let list = env.cmd().args(["retry", "--list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&list.stdout);
+    assert!(listed.contains("[question]"), "{listed}");
+    assert!(listed.contains("stage:ask_asr"), "{listed}");
+
+    // A failed attempt keeps the question. Answering needs no confirmation: without `--yes` it
+    // still reaches transcription.
+    let failed = env
+        .cmd()
+        .args(["retry", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("HTTP 400"), "{stderr}");
+    assert!(saved.exists() && meta_path_for(&saved).exists());
+
+    // The next attempt answers it and removes it. `--yes` would commit proposed items without
+    // review, so a question wrongly structured into tasks would show up in Taskwarrior.
+    let answered = env
+        .cmd()
+        .args(["retry", "--yes", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        answered.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&answered.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&answered.stdout).unwrap();
+    assert!(
+        answer["answer_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing is due"),
+        "{answer}"
+    );
+    assert!(!saved.exists() && !meta_path_for(&saved).exists());
+
+    assert_eq!(task_count(), 0, "a question must never become a task");
+    let requests = llm_server.received_requests().await.unwrap();
+    assert!(!requests.is_empty());
+    assert!(
+        requests
+            .iter()
+            .all(|r| !String::from_utf8_lossy(&r.body).contains(STRUCTURING_MARKER)),
+        "the structuring endpoint was called"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_during_text_structuring_exits_non_zero_instead_of_dying() {
+    let llm_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "{\"items\":[]}"}}]}))
+                .set_delay(std::time::Duration::from_secs(60)),
+        )
+        .mount(&llm_server)
+        .await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+
+    let mut child = env
+        .cmd()
+        .args(["text", "--yes", "email the reviewers"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_request(&llm_server).await;
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGHUP);
+    }
+    let status = wait_with_deadline(&mut child, std::time::Duration::from_secs(10))
+        .expect("text must end promptly on SIGHUP");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    assert_eq!(status.code(), Some(1), "{status} {stderr}");
+    assert!(stderr.contains("stopped by SIGHUP"), "{stderr}");
+}
+
+#[test]
+fn retry_never_sees_a_capture_still_being_processed_but_recovers_one_whose_process_died() {
+    use taskvoice::in_flight::{InFlightCapture, processing_dir};
+
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let listed = |env: &IsolatedEnv| -> Vec<Value> {
+        let out = env
+            .cmd()
+            .args(["retry", "--list", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let meta = FailedCaptureMeta {
+        project: Some("paper.ablation".into()),
+        cwd: env.repo.clone(),
+        stage: "processing".into(),
+        created_at: Utc::now(),
+        instructions: None,
+        meeting_id: None,
+        source_annotation: None,
+    };
+
+    // This test process owns the capture: `retry --list` and `retry --drop` cannot touch it.
+    let live = InFlightCapture::begin_with_audio(&env.state_dir, b"RIFFlive", &meta).unwrap();
+    assert!(listed(&env).is_empty());
+    let drop_out = env.cmd().args(["retry", "--drop"]).output().unwrap();
+    assert!(drop_out.status.success());
+    assert!(live.path().join("audio.wav").exists());
+    live.remove().unwrap();
+
+    // A capture left behind by a process that died (its lock file is free) becomes retryable.
+    let orphan = processing_dir(&env.state_dir).join("20261210-101500-000-abc123");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("owner.lock"), "").unwrap();
+    fs::write(orphan.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(orphan.join("audio.wav"), b"RIFForphan").unwrap();
+    let recovered = listed(&env);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0]["kind"], "audio");
+    assert_eq!(recovered[0]["meta"]["stage"], "interrupted");
+    assert_eq!(recovered[0]["meta"]["project"], "paper.ablation");
+    assert_eq!(
+        fs::read(recovered[0]["path"].as_str().unwrap()).unwrap(),
+        b"RIFForphan"
+    );
+    assert!(!orphan.exists());
+}
+
+/// A substitute `task` (a shell script) for one test, in its own directory.
+#[cfg(unix)]
+fn task_substitute(env: &IsolatedEnv, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = env._tmp.path().join("substitute-task-bin");
+    fs::create_dir_all(&dir).unwrap();
+    let task = dir.join("task");
+    fs::write(&task, script).unwrap();
+    fs::set_permissions(&task, fs::Permissions::from_mode(0o755)).unwrap();
+    task
+}
+
+#[cfg(unix)]
+#[test]
+fn status_and_today_point_at_failed_captures_waiting_for_retry() {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    // Every export is empty: the counts here come from the state directory only.
+    let task = task_substitute(&env, "#!/bin/sh\necho '[]'\n");
+    let run = |args: &[&str]| -> String {
+        let out = env
+            .cmd()
+            .env("TASKVOICE_TASK_BIN", &task)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json_count = |args: &[&str]| -> Value {
+        serde_json::from_str::<Value>(&run(args)).unwrap()["failed_captures"].clone()
+    };
+
+    assert!(!run(&["status"]).contains("retry"));
+    assert!(!run(&["status", "--oneline"]).contains("failed"));
+    assert_eq!(json_count(&["status", "--json"]), json!(0));
+    assert!(!run(&["today", "--plain"]).contains("retry"));
+    assert_eq!(json_count(&["today", "--json"]), json!(0));
+
+    let meta = FailedCaptureMeta {
+        project: Some("paper.ablation".into()),
+        cwd: env.repo.clone(),
+        stage: "asr".into(),
+        created_at: Utc::now(),
+        instructions: None,
+        meeting_id: None,
+        source_annotation: None,
+    };
+    save_failed_audio_with_meta(&env.state_dir, b"RIFFone", Some(&meta)).unwrap();
+    save_failed_audio_with_meta(&env.state_dir, b"RIFFtwo", Some(&meta)).unwrap();
+
+    let hint = "2 failed captures waiting — run `taskvoice retry`";
+    let status = run(&["status"]);
+    assert!(status.contains(hint), "{status}");
+    let oneline = run(&["status", "--oneline"]);
+    assert!(
+        oneline.contains("⚠ 2 failed (taskvoice retry)"),
+        "{oneline}"
+    );
+    assert_eq!(oneline.lines().count(), 1, "{oneline}");
+    assert_eq!(json_count(&["status", "--json"]), json!(2));
+    let today = run(&["today", "--plain"]);
+    assert!(today.trim_end().ends_with(hint), "{today}");
+    assert_eq!(json_count(&["today", "--json"]), json!(2));
+
+    // A chpwd hook shows waiting captures even with no tasks, and stays silent in its cooldown.
+    let first = run(&["status", "--oneline", "--cooldown", "60m"]);
+    assert!(first.contains("2 failed"), "{first}");
+    assert_eq!(run(&["status", "--oneline", "--cooldown", "60m"]), "");
+    // Listing for `status` moves nothing.
+    assert_eq!(
+        fs::read_dir(env.state_dir.join("failed")).unwrap().count(),
+        4
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn text_capture_says_when_taskwarrior_could_not_be_read() {
+    let llm_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content":
+                r#"{"items":[{"kind":"todo","description":"Mark the benchmark task done"}]}"#
+            }}]
+        })))
+        .mount(&llm_server)
+        .await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let task = task_substitute(
+        &env,
+        "#!/bin/sh\necho \"simulated export failure\" >&2\nexit 1\n",
+    );
+
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &task)
+        .args(["--plain", "text", "--yes", "mark the benchmark task done"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Committing fails as well, but the user learns before that why no task was matched.
+    assert!(!out.status.success(), "{stderr}");
+    let warning = stderr
+        .lines()
+        .find(|l| l.contains("could not read your Taskwarrior open tasks"))
+        .unwrap_or_else(|| panic!("no workspace warning in:\n{stderr}"));
+    assert!(warning.contains("simulated export failure"), "{warning}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn json_capture_output_carries_the_taskwarrior_read_warning() {
+    if !task_installed() {
+        return;
+    }
+    let llm_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content":
+                r#"{"items":[{"kind":"todo","description":"Email the reviewers"}]}"#
+            }}]
+        })))
+        .mount(&llm_server)
+        .await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    // Reading open tasks fails; committing works.
+    let path_env = path_with_task_failing_on(&env, "status:pending");
+
+    let out = env
+        .cmd()
+        .env("PATH", path_env)
+        .args(["--json", "text", "--yes", "email the reviewers"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["items"][0]["description"], "Email the reviewers");
+    let warnings = json["warnings"].as_array().expect("warnings in the output");
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .starts_with("could not read your Taskwarrior open tasks"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn text_json_without_yes_is_refused_before_the_llm_is_called() {
+    let llm_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content":
+                r#"{"items":[{"kind":"todo","description":"Email the reviewers"}]}"#
+            }}]
+        })))
+        .mount(&llm_server)
+        .await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+
+    let out = env
+        .cmd()
+        .args(["text", "email the reviewers", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must not succeed without --yes");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("`--json`"), "{stderr}");
+    assert!(stderr.contains("pass --yes"), "{stderr}");
+    assert!(out.stdout.is_empty(), "nothing on stdout");
+    assert!(
+        llm_server.received_requests().await.unwrap().is_empty(),
+        "the LLM must not be called for a result that could not be committed"
+    );
+    assert!(
+        !env.state_dir.join("failed").exists()
+            || fs::read_dir(env.state_dir.join("failed"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "nothing to retry: the text was never processed"
+    );
+}
+
+#[test]
+fn flags_that_would_be_ignored_are_usage_errors() {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let out = env
+        .cmd()
+        .args(["--file", "/nonexistent.wav", "status", "--oneline"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "status must not run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("`status` does not read an audio file"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_missing_config_file_is_reported_once_with_a_pointer_to_init() {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let missing = env.state_dir.join("no-such-config.toml");
+    let out = env
+        .cmd()
+        .arg("--config")
+        .arg(&missing)
+        .args(["perf"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("No such file or directory").count(),
+        1,
+        "the cause is printed once: {stderr}"
+    );
+    assert!(stderr.contains("taskvoice init --config"), "{stderr}");
+}
+
+#[test]
+fn config_warnings_go_to_stderr_but_never_into_json_or_the_status_hook() {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let mut config = fs::read_to_string(&env.config_path).unwrap();
+    config.push_str("\n[llmm]\nmodel = \"x\"\n\n[behaviour]\nnotify = false\n");
+    fs::write(&env.config_path, config).unwrap();
+
+    let run = |args: &[&str]| {
+        env.cmd()
+            .env("TASKVOICE_ASR_TIMEOUT_SECS", "sixty")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    let human = run(&["perf"]);
+    assert!(human.status.success());
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert_eq!(stderr.matches("[llmm]").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("[behaviour]` (did you mean `behavior`?)"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("TASKVOICE_ASR_TIMEOUT_SECS").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("sixty"),
+        "values are never printed: {stderr}"
+    );
+
+    let json = run(&["perf", "--json"]);
+    assert!(json.status.success());
+    assert!(
+        json.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    serde_json::from_slice::<Value>(&json.stdout).expect("stdout stays pure JSON");
+
+    if task_installed() {
+        let hook = run(&["status", "--oneline"]);
+        assert!(hook.status.success());
+        assert!(
+            hook.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&hook.stderr)
+        );
+    }
+}
+
+#[test]
+fn digest_summarize_without_an_llm_still_prints_the_digest() {
+    if !task_installed() {
+        return;
+    }
+    // Nothing listens on port 9: the LLM is unavailable.
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let note = env
+        .cmd()
+        .args(["note", "AdamW lr=1e-2 diverged on fp16", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        note.status.success(),
+        "{}",
+        String::from_utf8_lossy(&note.stderr)
+    );
+
+    let human = env.cmd().args(["digest", "--summarize"]).output().unwrap();
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains("AdamW lr=1e-2 diverged on fp16"),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.contains("no summary"), "{stderr}");
+
+    let json = env
+        .cmd()
+        .args(["digest", "--summarize", "--json"])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let digest: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(digest["summary"].is_null());
+    assert!(
+        digest["summary_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("no summary")),
+        "{digest}"
+    );
+    assert_eq!(digest["findings"].as_array().unwrap().len(), 1);
 }

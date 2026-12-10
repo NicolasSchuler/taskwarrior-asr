@@ -1,16 +1,35 @@
-use std::io::IsTerminal;
+//! The `taskvoice` binary: parses the command line, runs [`taskvoice::run_with_start_and_notify`],
+//! and turns an error into the process exit status.
+//!
+//! All behaviour lives in the library crate. This file only owns error presentation: the error
+//! and its causes are printed on stderr (sanitized of terminal control sequences) with at most
+//! one `hint:` line chosen by `actionable_hint`, and in a Kitty overlay the error is also sent
+//! as a notification and the overlay is held open so it can be read.
+
+use std::io::{ErrorKind, IsTerminal};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::Parser;
-
+use taskvoice::ConfirmationRequired;
+use taskvoice::asr::AsrError;
+use taskvoice::audio::AudioError;
 use taskvoice::cli::Cli;
+use taskvoice::config::{ConfigError, default_config_path};
+use taskvoice::http::ConnectFailure;
+use taskvoice::llm::LlmError;
+use taskvoice::taskwarrior::TaskwarriorError;
 use taskvoice::ui::{sanitize_display_text, style};
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let process_start = Instant::now();
-    let cli = Cli::parse();
+    let cli = Cli::parse_validated();
+    // Checked before running: `init` is the only command that creates the file.
+    let missing_default_config = match cli.config {
+        Some(_) => None,
+        None => default_config_path().ok().filter(|path| !path.exists()),
+    };
     let overlay = cli.overlay;
     let plain = cli.plain;
     let mut notify_enabled = !cli.no_notify;
@@ -28,7 +47,7 @@ async fn main() -> ExitCode {
                 let safe_cause = sanitize_display_text(&cause.to_string());
                 eprintln!("  {} {safe_cause}", style::dim(use_color, "caused by:"));
             }
-            if let Some(hint) = actionable_hint(&err) {
+            if let Some(hint) = actionable_hint(&err, missing_default_config.as_deref()) {
                 eprintln!("  {} {hint}", style::cyan(use_color, "hint:"));
             }
             if overlay {
@@ -44,19 +63,344 @@ async fn main() -> ExitCode {
     }
 }
 
-fn actionable_hint(err: &anyhow::Error) -> Option<&'static str> {
-    let msg = format!("{err:#}");
-    if msg.contains("HTTP 401") {
-        Some("check your API key environment variable or run `taskvoice init`")
-    } else if msg.contains("connection refused") {
-        Some("start your local ASR/LLM server or run `taskvoice doctor` to inspect endpoints")
-    } else if msg.contains("Cannot proceed without rc file") {
-        Some("run `task` once to initialize ~/.taskrc and your Taskwarrior data directory")
-    } else if msg.contains("no audio input device") {
-        Some("connect a microphone or pass `--file <audio.wav>` / use `taskvoice text`")
-    } else if msg.contains("pass --yes") {
-        Some("pass `-y` / `--yes` when invoking taskvoice non-interactively")
-    } else {
-        None
+/// A next step for the first error in the chain whose type has one. Hints are chosen by error
+/// type and variant, never by taskvoice's own message text, so rewording a message cannot
+/// silently drop its hint (the one text match is on Taskwarrior's own stderr).
+/// `missing_default_config` is the default config path when no file exists there (and none was
+/// given), which explains a connection failure to the built-in localhost endpoints.
+fn actionable_hint(err: &anyhow::Error, missing_default_config: Option<&Path>) -> Option<String> {
+    err.chain().find_map(|cause| {
+        if let Some(e) = cause.downcast_ref::<AsrError>() {
+            asr_hint(e, missing_default_config)
+        } else if let Some(e) = cause.downcast_ref::<LlmError>() {
+            llm_hint(e, missing_default_config)
+        } else if let Some(e) = cause.downcast_ref::<TaskwarriorError>() {
+            taskwarrior_hint(e)
+        } else if let Some(e) = cause.downcast_ref::<AudioError>() {
+            audio_hint(e)
+        } else if let Some(e) = cause.downcast_ref::<ConfigError>() {
+            config_hint(e)
+        } else if cause.downcast_ref::<ConfirmationRequired>().is_some() {
+            Some("pass `-y` / `--yes` when invoking taskvoice non-interactively".to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn config_hint(err: &ConfigError) -> Option<String> {
+    match err {
+        ConfigError::ReadFailed { path, source } if source.kind() == ErrorKind::NotFound => {
+            Some(format!(
+                "check the path given with `--config` / `TASKVOICE_CONFIG`, or create a config there with `taskvoice init --config {}`",
+                path.display()
+            ))
+        }
+        ConfigError::InvalidValue { .. } => Some(
+            "fix the value in the config file (or remove the key to use the default)".to_string(),
+        ),
+        _ => None,
+    }
+}
+
+fn asr_hint(err: &AsrError, missing_default_config: Option<&Path>) -> Option<String> {
+    match err {
+        AsrError::Unauthorized { .. } => Some(api_key_hint()),
+        AsrError::NotFound { .. } => Some(
+            "check `asr.base_url` (OpenAI-compatible servers usually end in `/v1`) and `asr.model`"
+                .to_string(),
+        ),
+        AsrError::Timeout { .. } => Some(
+            "raise `asr.timeout_secs` (long recordings already get proportionally more time) or check the server's load; `taskvoice retry` re-sends a saved capture"
+                .to_string(),
+        ),
+        AsrError::ConnectionFailed { failure, .. } => {
+            Some(connect_hint(*failure, "asr", missing_default_config))
+        }
+        _ => None,
+    }
+}
+
+fn llm_hint(err: &LlmError, missing_default_config: Option<&Path>) -> Option<String> {
+    match err {
+        LlmError::Unauthorized { .. } => Some(api_key_hint()),
+        LlmError::NotFound { .. } => Some(
+            "check `llm.base_url` (OpenAI-compatible servers usually end in `/v1`) and `llm.model`"
+                .to_string(),
+        ),
+        LlmError::Timeout { .. } => Some(
+            "raise `llm.timeout_secs` (`meeting.llm_timeout_secs` for meeting summaries) or use a faster model"
+                .to_string(),
+        ),
+        LlmError::ConnectionFailed { failure, .. } => {
+            Some(connect_hint(*failure, "llm", missing_default_config))
+        }
+        _ => None,
+    }
+}
+
+fn api_key_hint() -> String {
+    "check your API key environment variable or run `taskvoice init`".to_string()
+}
+
+fn connect_hint(
+    failure: ConnectFailure,
+    section: &str,
+    missing_default_config: Option<&Path>,
+) -> String {
+    if let Some(path) = missing_default_config {
+        return format!(
+            "no config file was found at {}, so taskvoice used its built-in endpoints (local servers on 127.0.0.1) unless `TASKVOICE_*` variables override them; run `taskvoice init` to configure your ASR and LLM servers",
+            path.display()
+        );
+    }
+    match failure {
+        ConnectFailure::Refused { local: true } => {
+            "start your local ASR/LLM server or run `taskvoice doctor` to inspect endpoints"
+                .to_string()
+        }
+        ConnectFailure::Refused { local: false } => format!(
+            "check the host and port in `{section}.base_url` and that the server is up; `taskvoice doctor` tests both endpoints"
+        ),
+        ConnectFailure::NameResolution => format!(
+            "check the host name in `{section}.base_url` for typos, and your network connection"
+        ),
+        ConnectFailure::Tls => format!(
+            "use `http://` in `{section}.base_url` if the server does not speak TLS; otherwise check its certificate"
+        ),
+        ConnectFailure::TimedOut => format!(
+            "the server did not accept a connection in time; check `{section}.base_url`, your network or VPN, and any firewall"
+        ),
+        ConnectFailure::Other => {
+            "run `taskvoice doctor` to inspect the ASR and LLM endpoints".to_string()
+        }
+    }
+}
+
+fn taskwarrior_hint(err: &TaskwarriorError) -> Option<String> {
+    match err {
+        TaskwarriorError::NotFound { .. } => Some(
+            "install Taskwarrior (`brew install task` on macOS, `sudo apt install taskwarrior` on Debian/Ubuntu), or set `TASKVOICE_TASK_BIN` to the path of your `task` binary"
+                .to_string(),
+        ),
+        // Taskwarrior's own wording when no ~/.taskrc exists yet.
+        TaskwarriorError::CommandFailed { stderr, .. }
+            if stderr.contains("Cannot proceed without rc file") =>
+        {
+            Some(
+                "run `task` once to initialize ~/.taskrc and your Taskwarrior data directory"
+                    .to_string(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn audio_hint(err: &AudioError) -> Option<String> {
+    match err {
+        AudioError::NoInputDevice => Some(
+            "connect a microphone or pass `--file <audio.wav>` / use `taskvoice text`".to_string(),
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn connect_failed(failure: ConnectFailure) -> AsrError {
+        AsrError::ConnectionFailed {
+            url: "http://127.0.0.1:8081/v1/audio/transcriptions".into(),
+            failure,
+            details: "details".into(),
+            attempts: 3,
+        }
+    }
+
+    #[test]
+    fn each_typed_error_still_gets_its_hint_through_context_layers() {
+        let cases: Vec<(&str, anyhow::Error, &str)> = vec![
+            (
+                "ASR 401",
+                AsrError::Unauthorized {
+                    hint: "set KEY".into(),
+                }
+                .into(),
+                "API key",
+            ),
+            (
+                "LLM 401",
+                LlmError::Unauthorized {
+                    hint: "set KEY".into(),
+                }
+                .into(),
+                "API key",
+            ),
+            (
+                "local server refused",
+                connect_failed(ConnectFailure::Refused { local: true }).into(),
+                "start your local ASR/LLM server",
+            ),
+            (
+                "remote server refused",
+                connect_failed(ConnectFailure::Refused { local: false }).into(),
+                "host and port in `asr.base_url`",
+            ),
+            (
+                "unresolvable host",
+                LlmError::ConnectionFailed {
+                    url: "https://llm.example.invalid/v1".into(),
+                    failure: ConnectFailure::NameResolution,
+                    details: "details".into(),
+                    attempts: 3,
+                }
+                .into(),
+                "host name in `llm.base_url`",
+            ),
+            (
+                "TLS handshake",
+                connect_failed(ConnectFailure::Tls).into(),
+                "use `http://` in `asr.base_url`",
+            ),
+            (
+                "connect timeout",
+                connect_failed(ConnectFailure::TimedOut).into(),
+                "did not accept a connection",
+            ),
+            (
+                "ASR deadline",
+                AsrError::Timeout {
+                    url: "u".into(),
+                    timeout_secs: 60,
+                    basis: "b".into(),
+                }
+                .into(),
+                "asr.timeout_secs",
+            ),
+            (
+                "LLM deadline",
+                LlmError::Timeout {
+                    url: "u".into(),
+                    timeout_secs: 45,
+                }
+                .into(),
+                "llm.timeout_secs",
+            ),
+            (
+                "ASR 404",
+                AsrError::NotFound {
+                    url: "u".into(),
+                    model: "m".into(),
+                }
+                .into(),
+                "asr.model",
+            ),
+            (
+                "missing rc file",
+                TaskwarriorError::CommandFailed {
+                    code: Some(2),
+                    stderr: "Cannot proceed without rc file.".into(),
+                }
+                .into(),
+                "run `task` once",
+            ),
+            (
+                "missing task binary",
+                TaskwarriorError::NotFound {
+                    bin: PathBuf::from("task"),
+                    error: std::io::Error::from(std::io::ErrorKind::NotFound),
+                }
+                .into(),
+                "TASKVOICE_TASK_BIN",
+            ),
+            (
+                "no microphone",
+                AudioError::NoInputDevice.into(),
+                "connect a microphone",
+            ),
+            (
+                "confirmation needed",
+                ConfirmationRequired("refusing to commit".into()).into(),
+                "--yes",
+            ),
+            (
+                "missing --config file",
+                ConfigError::ReadFailed {
+                    path: PathBuf::from("/tmp/nope/config.toml"),
+                    source: std::io::Error::from(std::io::ErrorKind::NotFound),
+                }
+                .into(),
+                "taskvoice init --config /tmp/nope/config.toml",
+            ),
+            (
+                "invalid config value",
+                ConfigError::InvalidValue {
+                    key: "behavior.default_due_time",
+                    value: "5pm".into(),
+                    path: PathBuf::from("/tmp/config.toml"),
+                    expected: "HH:MM",
+                }
+                .into(),
+                "fix the value",
+            ),
+        ];
+        for (case, err, expected) in cases {
+            let wrapped = err
+                .context("the recording was saved (recover with `taskvoice retry`)")
+                .context("capture failed");
+            let hint = actionable_hint(&wrapped, None).unwrap_or_else(|| panic!("{case}: no hint"));
+            assert!(hint.contains(expected), "{case}: {hint}");
+        }
+
+        let missing_task = actionable_hint(
+            &TaskwarriorError::NotFound {
+                bin: PathBuf::from("task"),
+                error: std::io::Error::from(std::io::ErrorKind::NotFound),
+            }
+            .into(),
+            None,
+        )
+        .unwrap();
+        assert!(missing_task.contains("brew install task"), "{missing_task}");
+        assert!(
+            missing_task.contains("sudo apt install taskwarrior"),
+            "{missing_task}"
+        );
+
+        assert_eq!(
+            actionable_hint(
+                &anyhow::anyhow!("HTTP 401 connection refused pass --yes"),
+                None
+            ),
+            None,
+            "hints must come from error types, not message text"
+        );
+    }
+
+    #[test]
+    fn connection_failure_without_a_config_file_points_at_init() {
+        let default_path = PathBuf::from("/home/me/.config/taskvoice/config.toml");
+        let llm_refused: anyhow::Error = LlmError::ConnectionFailed {
+            url: "http://127.0.0.1:8080/v1/chat/completions".into(),
+            failure: ConnectFailure::Refused { local: true },
+            details: "details".into(),
+            attempts: 3,
+        }
+        .into();
+        let hint = actionable_hint(&llm_refused, Some(&default_path)).unwrap();
+        assert!(hint.contains("no config file was found at"), "{hint}");
+        assert!(hint.contains(&default_path.display().to_string()), "{hint}");
+        assert!(hint.contains("taskvoice init"), "{hint}");
+
+        let asr_refused: anyhow::Error =
+            connect_failed(ConnectFailure::Refused { local: true }).into();
+        let hint = actionable_hint(&asr_refused, Some(&default_path)).unwrap();
+        assert!(hint.contains("taskvoice init"), "{hint}");
+
+        // With a config file the usual connection hint stays.
+        let hint = actionable_hint(&asr_refused, None).unwrap();
+        assert!(hint.contains("start your local ASR/LLM server"), "{hint}");
     }
 }

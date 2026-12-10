@@ -1,3 +1,19 @@
+//! The stdio MCP server (`taskvoice mcp`): JSON-RPC 2.0 over newline-delimited stdin/stdout,
+//! exposing Taskwarrior todos, findings and meeting sessions to coding agents as tools and one
+//! resource (`taskvoice://context/current`).
+//!
+//! Tool arguments are untyped JSON objects checked field by field (`req_*` / `opt_*` helpers);
+//! the `inputSchema` in `tool_definitions` is the published contract and must match what the
+//! handlers accept. A tool that fails returns a normal result with `isError: true`; JSON-RPC
+//! errors are for malformed requests, unknown methods, tools or resources, and a failed resource
+//! read.
+//!
+//! Invariants: stdout carries only JSON-RPC responses, one per line (nothing else may print to
+//! it while the server runs); every Taskwarrior read and write goes through the server's
+//! [`TaskwarriorClient`], and writes go through the recorded commit path so `taskvoice undo` can
+//! revert them; mutation tools refuse tasks outside the resolved project unless `any_project` is
+//! set. The server never records audio or calls ASR or the LLM.
+
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -14,18 +30,118 @@ use crate::meeting::{
     render_meeting_markdown,
 };
 use crate::taskwarrior::{
-    CommitOptions, DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TaskUpdate,
-    TaskwarriorClient, normalize_due, sanitize_tag,
+    CommitOptions, CommittedItem, DEFAULT_WAIT_TIME, DirectChange, ItemKind, Priority,
+    StructuredItem, TaskUpdate, TaskwarriorClient, TwTask, normalize_due, project_matches_scope,
+    sanitize_tag, short_id,
 };
 
+/// MCP protocol versions this server speaks. A client asking for another one gets the first.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const RESOURCE_CURRENT_URI: &str = "taskvoice://context/current";
+/// `limit` of `list_todos` and `search_findings` when the caller passes none.
 const DEFAULT_LIST_LIMIT: usize = 50;
+/// Largest `limit` honoured by any list tool; larger values are clamped. Matches the `maximum`
+/// in the tool schemas.
 const MAX_LIST_LIMIT: usize = 500;
+/// `limit` of `list_meetings` when the caller passes none.
+const DEFAULT_MEETING_LIST_LIMIT: usize = 20;
+/// Most recent findings included in the project brief (resource and `get_project_context`).
+const BRIEF_FINDINGS_LIMIT: usize = 20;
 
+// JSON-RPC 2.0 error codes, plus the MCP code for an unknown resource.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+const RESOURCE_NOT_FOUND: i64 = -32002;
+/// Longest accepted request line. Real MCP requests are a few KiB; anything longer is answered
+/// with a parse error and skipped instead of being buffered without bound.
+const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
+
+/// One newline-delimited message read from the client, before UTF-8 decoding.
+#[derive(Debug)]
+enum RequestLine {
+    Bytes(Vec<u8>),
+    /// The line exceeded `MAX_REQUEST_LINE_BYTES`; its bytes were discarded.
+    TooLong,
+}
+
+/// Append the bytes of `chunk` up to and including the first newline to `line` (dropping them
+/// once the line is over the cap). Returns `(bytes consumed, line complete)`.
+fn take_line_chunk(chunk: &[u8], line: &mut Vec<u8>, too_long: &mut bool) -> (usize, bool) {
+    let (used, complete) = match chunk.iter().position(|&b| b == b'\n') {
+        Some(pos) => (pos + 1, true),
+        None => (chunk.len(), false),
+    };
+    if !*too_long {
+        if line.len() + used > MAX_REQUEST_LINE_BYTES {
+            *too_long = true;
+            line.clear();
+        } else {
+            line.extend_from_slice(&chunk[..used]);
+        }
+    }
+    (used, complete)
+}
+
+/// Read one bounded line from a blocking reader (`None` at EOF).
+fn read_request_line_blocking<R: std::io::BufRead>(
+    reader: &mut R,
+) -> std::io::Result<Option<RequestLine>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut read_any = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        read_any = true;
+        let (used, complete) = take_line_chunk(chunk, &mut line, &mut too_long);
+        reader.consume(used);
+        if complete {
+            break;
+        }
+    }
+    Ok(read_any.then(|| finish_request_line(line, too_long)))
+}
+
+/// Read one bounded line from an async reader (`None` at EOF).
+async fn read_request_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<RequestLine>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut read_any = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        read_any = true;
+        let (used, complete) = take_line_chunk(chunk, &mut line, &mut too_long);
+        reader.consume(used);
+        if complete {
+            break;
+        }
+    }
+    Ok(read_any.then(|| finish_request_line(line, too_long)))
+}
+
+fn finish_request_line(line: Vec<u8>, too_long: bool) -> RequestLine {
+    if too_long {
+        RequestLine::TooLong
+    } else {
+        RequestLine::Bytes(line)
+    }
+}
+
+/// A JSON-RPC 2.0 response line: exactly one of `result` and `error` is set.
 #[derive(Debug, Serialize)]
 struct JsonRpcResponse {
     jsonrpc: &'static str,
+    /// The request's `id`, or `null` when the request could not be read far enough to know it.
     id: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
@@ -33,6 +149,7 @@ struct JsonRpcResponse {
     error: Option<JsonRpcError>,
 }
 
+/// The `error` member of a JSON-RPC response.
 #[derive(Debug, Serialize)]
 struct JsonRpcError {
     code: i64,
@@ -68,8 +185,11 @@ impl JsonRpcResponse {
 /// Built-in stdio JSON-RPC 2.0 MCP server (`taskvoice mcp`).
 pub struct McpServer {
     pub config: Config,
+    /// State directory holding the undo journal and meeting sessions.
     pub state_dir: PathBuf,
+    /// Directory the server was started in; used to resolve context when a call passes no `cwd`.
     pub default_cwd: PathBuf,
+    /// Project from `-p` at startup; applies when a call passes no `project`.
     pub default_project: Option<String>,
     pub tw: TaskwarriorClient,
 }
@@ -104,17 +224,17 @@ impl McpServer {
         &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<String>>(32);
-        // Use a dedicated OS thread rather than `tokio::io::stdin()` (whose `spawn_blocking`
-        // task would block Tokio runtime drop on SIGTERM whenever stdin remains open).
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<RequestLine>>(32);
+        // Read stdin on a plain OS thread rather than `tokio::io::stdin()`, whose read runs as a
+        // `spawn_blocking` task that Tokio runtime shutdown waits for, so SIGTERM would hang
+        // while stdin stays open. The thread is never joined; it ends with the process.
         std::thread::spawn(move || {
             let stdin = std::io::stdin();
             let mut reader = std::io::BufReader::new(stdin.lock());
             loop {
-                let mut line = String::new();
-                match std::io::BufRead::read_line(&mut reader, &mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
+                match read_request_line_blocking(&mut reader) {
+                    Ok(None) => break,
+                    Ok(Some(line)) => {
                         if tx.blocking_send(Ok(line)).is_err() {
                             break;
                         }
@@ -155,7 +275,7 @@ impl McpServer {
                 break;
             };
             let line = line_res?;
-            self.handle_line(&line, &mut stdout).await?;
+            self.handle_request_line(line, &mut stdout).await?;
         }
         Ok(())
     }
@@ -182,14 +302,12 @@ impl McpServer {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut line = String::new();
         let mut shutdown_active = true;
         loop {
             if shutdown_active && *shutdown.borrow() {
                 break;
             }
-            line.clear();
-            let bytes = if shutdown_active {
+            let next = if shutdown_active {
                 tokio::select! {
                     biased;
                     changed = shutdown.changed() => {
@@ -202,17 +320,40 @@ impl McpServer {
                             }
                         }
                     }
-                    res = reader.read_line(&mut line) => res?,
+                    res = read_request_line(&mut reader) => res?,
                 }
             } else {
-                reader.read_line(&mut line).await?
+                read_request_line(&mut reader).await?
             };
-            if bytes == 0 {
+            let Some(line) = next else {
                 break;
-            }
-            self.handle_line(&line, &mut writer).await?;
+            };
+            self.handle_request_line(line, &mut writer).await?;
         }
         Ok(())
+    }
+
+    /// Decode one raw request line and handle it. An oversized or non-UTF-8 line gets a JSON-RPC
+    /// parse error and the server keeps serving.
+    async fn handle_request_line<W: AsyncWrite + Unpin>(
+        &self,
+        line: RequestLine,
+        writer: &mut W,
+    ) -> anyhow::Result<()> {
+        let message = match line {
+            RequestLine::TooLong => format!(
+                "Parse error: message longer than {MAX_REQUEST_LINE_BYTES} bytes was discarded"
+            ),
+            RequestLine::Bytes(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => return self.handle_line(&text, writer).await,
+                Err(e) => format!(
+                    "Parse error: message is not valid UTF-8 ({})",
+                    e.utf8_error()
+                ),
+            },
+        };
+        let resp = JsonRpcResponse::err(Value::Null, PARSE_ERROR, message);
+        write_json_line(writer, &resp).await
     }
 
     async fn handle_line<W: AsyncWrite + Unpin>(
@@ -228,7 +369,8 @@ impl McpServer {
         let raw: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let resp = JsonRpcResponse::err(Value::Null, -32700, format!("Parse error: {e}"));
+                let resp =
+                    JsonRpcResponse::err(Value::Null, PARSE_ERROR, format!("Parse error: {e}"));
                 write_json_line(writer, &resp).await?;
                 return Ok(());
             }
@@ -237,8 +379,11 @@ impl McpServer {
         match raw {
             Value::Array(batch) => {
                 if batch.is_empty() {
-                    let resp =
-                        JsonRpcResponse::err(Value::Null, -32600, "Invalid Request: empty batch");
+                    let resp = JsonRpcResponse::err(
+                        Value::Null,
+                        INVALID_REQUEST,
+                        "Invalid Request: empty batch",
+                    );
                     write_json_line(writer, &resp).await?;
                     return Ok(());
                 }
@@ -265,7 +410,7 @@ impl McpServer {
         let Some(obj) = raw.as_object() else {
             return Some(JsonRpcResponse::err(
                 Value::Null,
-                -32600,
+                INVALID_REQUEST,
                 "Invalid Request: expected JSON object",
             ));
         };
@@ -277,7 +422,7 @@ impl McpServer {
             Some(_) => {
                 return Some(JsonRpcResponse::err(
                     Value::Null,
-                    -32600,
+                    INVALID_REQUEST,
                     "Invalid Request: `id` must be a non-null string or number",
                 ));
             }
@@ -287,7 +432,7 @@ impl McpServer {
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Some(JsonRpcResponse::err(
                 id.unwrap_or(Value::Null),
-                -32600,
+                INVALID_REQUEST,
                 "Invalid Request: `jsonrpc` must be \"2.0\"",
             ));
         }
@@ -299,7 +444,7 @@ impl McpServer {
         else {
             return Some(JsonRpcResponse::err(
                 id.unwrap_or(Value::Null),
-                -32600,
+                INVALID_REQUEST,
                 "Invalid Request: missing or invalid `method`",
             ));
         };
@@ -311,7 +456,7 @@ impl McpServer {
             Some(_) => {
                 return Some(JsonRpcResponse::err(
                     id.unwrap_or(Value::Null),
-                    -32600,
+                    INVALID_REQUEST,
                     "Invalid Request: `params` must be an object or array",
                 ));
             }
@@ -329,7 +474,9 @@ impl McpServer {
                 JsonRpcResponse::ok(id, json!({ "resources": resource_definitions() }))
             }
             "resources/read" => self.handle_resource_read(id, &params),
-            other => JsonRpcResponse::err(id, -32601, format!("Method not found: {other}")),
+            other => {
+                JsonRpcResponse::err(id, METHOD_NOT_FOUND, format!("Method not found: {other}"))
+            }
         };
         Some(resp)
     }
@@ -364,11 +511,14 @@ impl McpServer {
     fn handle_resource_read(&self, id: Value, params: &Value) -> JsonRpcResponse {
         let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
         if uri.is_empty() {
-            return JsonRpcResponse::err(id, -32602, "Missing required field `uri`");
+            return JsonRpcResponse::err(id, INVALID_PARAMS, "Missing required field `uri`");
         }
         if uri != RESOURCE_CURRENT_URI {
-            // MCP 2025-03-26 standard error code for Resource Not Found.
-            return JsonRpcResponse::err(id, -32002, format!("Resource not found: {uri}"));
+            return JsonRpcResponse::err(
+                id,
+                RESOURCE_NOT_FOUND,
+                format!("Resource not found: {uri}"),
+            );
         }
 
         let ctx = resolve_context(
@@ -379,7 +529,13 @@ impl McpServer {
             self.default_project.is_none(),
             false,
         );
-        match build_project_brief(&self.tw, ctx.project.as_deref(), &ctx.finding_tag, true, 20) {
+        match build_project_brief(
+            &self.tw,
+            ctx.project.as_deref(),
+            &ctx.finding_tag,
+            true,
+            BRIEF_FINDINGS_LIMIT,
+        ) {
             Ok(brief) => {
                 let md = render_brief_markdown(&brief);
                 JsonRpcResponse::ok(
@@ -393,19 +549,25 @@ impl McpServer {
                     }),
                 )
             }
-            Err(e) => JsonRpcResponse::err(id, -32603, format!("Failed to read context: {e}")),
+            Err(e) => {
+                JsonRpcResponse::err(id, INTERNAL_ERROR, format!("Failed to read context: {e}"))
+            }
         }
     }
 
     fn handle_tool_call(&self, id: Value, params: &Value) -> JsonRpcResponse {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return JsonRpcResponse::err(id, -32602, "Missing required field `name`");
+            return JsonRpcResponse::err(id, INVALID_PARAMS, "Missing required field `name`");
         };
         let args = match params.get("arguments") {
             None | Some(Value::Null) => json!({}),
             Some(v @ Value::Object(_)) => v.clone(),
             Some(_) => {
-                return JsonRpcResponse::err(id, -32602, "`arguments` must be a JSON object");
+                return JsonRpcResponse::err(
+                    id,
+                    INVALID_PARAMS,
+                    "`arguments` must be a JSON object",
+                );
             }
         };
 
@@ -423,7 +585,9 @@ impl McpServer {
             "list_projects_summary" => self.tool_list_projects_summary(),
             "list_meetings" => self.tool_list_meetings(&args),
             "get_meeting" => self.tool_get_meeting(&args),
-            other => return JsonRpcResponse::err(id, -32602, format!("Unknown tool: {other}")),
+            other => {
+                return JsonRpcResponse::err(id, INVALID_PARAMS, format!("Unknown tool: {other}"));
+            }
         };
 
         match result {
@@ -482,7 +646,7 @@ impl McpServer {
             ctx.project.as_deref(),
             &ctx.finding_tag,
             include_findings,
-            20,
+            BRIEF_FINDINGS_LIMIT,
         )
         .map_err(|e| format!("Failed to read Taskwarrior context: {e}"))?;
 
@@ -710,8 +874,13 @@ impl McpServer {
     }
 
     fn tool_update_todo(&self, args: &Value) -> Result<Value, String> {
-        let id_or_uuid = req_non_empty_string(args, "id_or_uuid")?;
-        let ctx = self.resolve_tool_context(args)?;
+        req_non_empty_string(args, "id_or_uuid")?;
+        // In this tool `project` is the task's new project, not the scope to resolve.
+        let mut scope_args = args.clone();
+        if let Some(obj) = scope_args.as_object_mut() {
+            obj.remove("project");
+        }
+        let ctx = self.resolve_tool_context(&scope_args)?;
 
         let priority = match opt_string(args, "priority")? {
             Some(raw) if raw.trim().is_empty() => Some(None),
@@ -734,101 +903,221 @@ impl McpServer {
             remove_tags,
             annotate: opt_string(args, "annotate")?.map(ToString::to_string),
         };
+        if update.is_empty() {
+            return Err("Failed to update todo: no update fields supplied".to_string());
+        }
 
-        let receipt = self
-            .tw
-            .update_task_receipt(id_or_uuid, &update, &self.config.behavior.default_due_time)
+        let task = self.confined_target(args, &ctx, "update todo")?;
+        let item = self
+            .record_change(
+                &task,
+                &DirectChange::Update(update),
+                &ctx,
+                "mcp update_todo",
+            )
             .map_err(|e| format!("Failed to update todo: {e}"))?;
 
         let synced = sync_markdown_if_configured(&ctx, &self.tw).ok().flatten();
 
         Ok(json!({
-            "uuid": receipt.uuid,
-            "id": receipt.id,
-            "description": receipt.description,
-            "warning": receipt.warning,
-            "updated": receipt.uuid,
+            "uuid": task.uuid,
+            "id": item.id,
+            "description": item.description,
+            "warning": item.warning,
+            "updated": task.uuid,
             "synced_markdown": synced.as_deref().map(Path::display).map(|d| d.to_string())
         }))
     }
 
     fn tool_complete_todo(&self, args: &Value) -> Result<Value, String> {
-        let id_or_uuid = req_non_empty_string(args, "id_or_uuid")?;
+        req_non_empty_string(args, "id_or_uuid")?;
         let ctx = self.resolve_tool_context(args)?;
-        let receipt = self
-            .tw
-            .complete_task_receipt(id_or_uuid)
+        let task = self.confined_target(args, &ctx, "complete todo")?;
+        let item = self
+            .commit_task_action(ItemKind::Complete, &task, &ctx, "mcp complete_todo")
             .map_err(|e| format!("Failed to complete todo: {e}"))?;
 
         let synced = sync_markdown_if_configured(&ctx, &self.tw).ok().flatten();
 
         Ok(json!({
-            "uuid": receipt.uuid,
-            "id": receipt.id,
-            "description": receipt.description,
-            "warning": receipt.warning,
-            "completed": receipt.uuid,
+            "uuid": task.uuid,
+            "id": item.id,
+            "description": item.description,
+            "warning": item.warning,
+            "completed": task.uuid,
             "synced_markdown": synced.as_deref().map(Path::display).map(|d| d.to_string())
         }))
     }
 
     fn tool_start_todo(&self, args: &Value) -> Result<Value, String> {
-        let id_or_uuid = req_non_empty_string(args, "id_or_uuid")?;
+        req_non_empty_string(args, "id_or_uuid")?;
         let ctx = self.resolve_tool_context(args)?;
-        let receipt = self
-            .tw
-            .start_task(id_or_uuid)
+        let task = self.confined_target(args, &ctx, "start todo")?;
+        let item = self
+            .commit_task_action(ItemKind::Start, &task, &ctx, "mcp start_todo")
             .map_err(|e| format!("Failed to start todo: {e}"))?;
 
         let synced = sync_markdown_if_configured(&ctx, &self.tw).ok().flatten();
 
         Ok(json!({
-            "uuid": receipt.uuid,
-            "id": receipt.id,
-            "description": receipt.description,
+            "uuid": task.uuid,
+            "id": item.id,
+            "description": item.description,
+            "warning": item.warning,
             "started": true,
             "synced_markdown": synced.as_deref().map(Path::display).map(|d| d.to_string())
         }))
     }
 
     fn tool_stop_todo(&self, args: &Value) -> Result<Value, String> {
-        let id_or_uuid = req_non_empty_string(args, "id_or_uuid")?;
+        req_non_empty_string(args, "id_or_uuid")?;
         let ctx = self.resolve_tool_context(args)?;
-        let receipt = self
-            .tw
-            .stop_task(id_or_uuid)
+        let task = self.confined_target(args, &ctx, "stop todo")?;
+        let item = self
+            .commit_task_action(ItemKind::Stop, &task, &ctx, "mcp stop_todo")
             .map_err(|e| format!("Failed to stop todo: {e}"))?;
 
         let synced = sync_markdown_if_configured(&ctx, &self.tw).ok().flatten();
 
         Ok(json!({
-            "uuid": receipt.uuid,
-            "id": receipt.id,
-            "description": receipt.description,
+            "uuid": task.uuid,
+            "id": item.id,
+            "description": item.description,
+            "warning": item.warning,
             "stopped": true,
             "synced_markdown": synced.as_deref().map(Path::display).map(|d| d.to_string())
         }))
     }
 
     fn tool_snooze_todo(&self, args: &Value) -> Result<Value, String> {
-        let id_or_uuid = req_non_empty_string(args, "id_or_uuid")?;
+        req_non_empty_string(args, "id_or_uuid")?;
         let raw_wait = req_non_empty_string(args, "wait")?;
         let ctx = self.resolve_tool_context(args)?;
         let norm_wait = normalize_due(raw_wait, DEFAULT_WAIT_TIME).map_err(|e| e.to_string())?;
-        let receipt = self
-            .tw
-            .snooze_task(id_or_uuid, &norm_wait)
+        let task = self.confined_target(args, &ctx, "snooze todo")?;
+        let change = DirectChange::Snooze {
+            wait: norm_wait.clone(),
+        };
+        let item = self
+            .record_change(&task, &change, &ctx, "mcp snooze_todo")
             .map_err(|e| format!("Failed to snooze todo: {e}"))?;
 
         let synced = sync_markdown_if_configured(&ctx, &self.tw).ok().flatten();
 
         Ok(json!({
-            "uuid": receipt.uuid,
-            "id": receipt.id,
-            "description": receipt.description,
+            "uuid": task.uuid,
+            "id": item.id,
+            "description": item.description,
+            "warning": item.warning,
             "wait": norm_wait,
             "synced_markdown": synced.as_deref().map(Path::display).map(|d| d.to_string())
         }))
+    }
+
+    /// Look up the task a mutation tool targets (`id_or_uuid`). When the resolved context has a
+    /// project, a task outside it (and its subprojects) is refused unless the caller passes
+    /// `any_project: true`, so a stale working-set ID from another repository cannot change it.
+    fn confined_target(
+        &self,
+        args: &Value,
+        ctx: &ResolvedContext,
+        action: &str,
+    ) -> Result<TwTask, String> {
+        let id_or_uuid = req_non_empty_string(args, "id_or_uuid")?;
+        let any_project = opt_bool(args, "any_project")?.unwrap_or(false);
+        let task = self
+            .tw
+            .fetch_task(id_or_uuid)
+            .map_err(|e| format!("Failed to {action}: {e}"))?
+            .ok_or_else(|| format!("Failed to {action}: task `{id_or_uuid}` not found"))?;
+        if let Some(scope) = ctx.project.as_deref()
+            && !any_project
+            && !project_matches_scope(task.project.as_deref(), scope)
+        {
+            let label = task
+                .id
+                .filter(|&n| n > 0)
+                .map(|n| format!("#{n}"))
+                .unwrap_or_else(|| short_id(&task.uuid).to_string());
+            let task_project = task
+                .project
+                .as_deref()
+                .map(|p| format!("project `{p}`"))
+                .unwrap_or_else(|| "no project".to_string());
+            return Err(format!(
+                "Refusing to {action}: task {label} (\"{}\") is in {task_project}, outside the active project `{scope}`. Pass `any_project: true` to change it anyway.",
+                task.description
+            ));
+        }
+        Ok(task)
+    }
+
+    fn mutation_options(&self, ctx: &ResolvedContext) -> CommitOptions {
+        CommitOptions {
+            default_project: ctx.project.clone(),
+            default_due_time: self.config.behavior.default_due_time.clone(),
+            finding_tag: ctx.finding_tag.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Apply a complete/start/stop through the recorded commit path so `undo` can revert it.
+    fn commit_task_action(
+        &self,
+        kind: ItemKind,
+        task: &TwTask,
+        ctx: &ResolvedContext,
+        source: &str,
+    ) -> Result<CommittedItem, String> {
+        let item = StructuredItem {
+            kind,
+            description: String::new(),
+            target: Some(task.uuid.clone()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: Vec::new(),
+        };
+        let batch = self
+            .tw
+            .commit_batch_with_source(
+                &[item],
+                &self.mutation_options(ctx),
+                &self.state_dir,
+                Some(source),
+            )
+            .map_err(|e| e.to_string())?;
+        batch
+            .items
+            .into_iter()
+            .next()
+            .ok_or_else(|| "nothing was committed".to_string())
+    }
+
+    /// Apply an update or snooze as its own undo-history batch.
+    fn record_change(
+        &self,
+        task: &TwTask,
+        change: &DirectChange,
+        ctx: &ResolvedContext,
+        source: &str,
+    ) -> Result<CommittedItem, String> {
+        let batch = self
+            .tw
+            .apply_recorded_change(
+                &task.uuid,
+                change,
+                &self.mutation_options(ctx),
+                &self.state_dir,
+                source,
+            )
+            .map_err(|e| e.to_string())?;
+        batch
+            .items
+            .into_iter()
+            .next()
+            .ok_or_else(|| "nothing was committed".to_string())
     }
 
     fn tool_list_projects_summary(&self) -> Result<Value, String> {
@@ -844,7 +1133,7 @@ impl McpServer {
 
     fn tool_list_meetings(&self, args: &Value) -> Result<Value, String> {
         let all_projects = opt_bool(args, "all_projects")?.unwrap_or(false);
-        let limit = opt_limit(args, 20)?;
+        let limit = opt_limit(args, DEFAULT_MEETING_LIST_LIMIT)?;
         let query = opt_string(args, "query")?
             .map(|q| q.trim().to_ascii_lowercase())
             .filter(|q| !q.is_empty());
@@ -1132,7 +1421,8 @@ fn tool_definitions() -> Value {
                     "add_tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags to add." },
                     "remove_tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags to remove." },
                     "annotate": { "type": "string", "description": "Optional annotation note to attach to the task." },
-                    "cwd": { "type": "string", "description": "Optional working directory (for refreshing sync_markdown if configured)." }
+                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
+                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
                 },
                 "additionalProperties": false
             }
@@ -1145,7 +1435,8 @@ fn tool_definitions() -> Value {
                 "required": ["id_or_uuid"],
                 "properties": {
                     "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID (e.g. \"42\") or UUID." },
-                    "cwd": { "type": "string", "description": "Optional working directory (for refreshing sync_markdown if configured)." }
+                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
+                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
                 },
                 "additionalProperties": false
             }
@@ -1158,7 +1449,8 @@ fn tool_definitions() -> Value {
                 "required": ["id_or_uuid"],
                 "properties": {
                     "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID or UUID." },
-                    "cwd": { "type": "string", "description": "Optional working directory for refreshing sync_markdown." }
+                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
+                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
                 },
                 "additionalProperties": false
             }
@@ -1171,7 +1463,8 @@ fn tool_definitions() -> Value {
                 "required": ["id_or_uuid"],
                 "properties": {
                     "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID or UUID." },
-                    "cwd": { "type": "string", "description": "Optional working directory for refreshing sync_markdown." }
+                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
+                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
                 },
                 "additionalProperties": false
             }
@@ -1185,7 +1478,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID or UUID." },
                     "wait": { "type": "string", "description": "ISO date (YYYY-MM-DD) or datetime (YYYY-MM-DDTHH:MM:SS) to defer until." },
-                    "cwd": { "type": "string", "description": "Optional working directory for refreshing sync_markdown." }
+                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
+                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
                 },
                 "additionalProperties": false
             }
@@ -1263,8 +1557,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_lifecycle_all_11_tools_batch_and_sync_markdown() {
-        if Command::new("task").arg("--version").output().is_err() {
+    async fn mcp_lifecycle_every_tool_batch_and_sync_markdown() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "mcp_lifecycle_every_tool_batch_and_sync_markdown",
+        ) {
             return;
         }
         let tmp = TempDir::new().unwrap();
@@ -1448,7 +1744,7 @@ mod tests {
         assert_eq!(summary["projects"][0]["project"], "mcp.proj");
         assert_eq!(summary["projects"][0]["open"], 1);
 
-        // After snooze to 2099, `get_project_context` hides waiting task from ready todos!
+        // After a snooze to 2099, `get_project_context` hides the waiting task from ready todos.
         assert_eq!(
             responses[8]["result"]["structuredContent"]["wait"],
             "2099-01-01T09:00:00"
@@ -1468,7 +1764,7 @@ mod tests {
                 >= 32
         );
 
-        // `list_todos(status: "completed")` excludes `+finding` entries so only the completed TODO returns!
+        // `list_todos(status: "completed")` excludes `+finding` entries, so only the completed todo returns.
         assert_eq!(responses[13]["result"]["structuredContent"]["count"], 1);
         assert_eq!(
             responses[13]["result"]["structuredContent"]["todos"][0]["status"],
@@ -1482,7 +1778,9 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_error_paths_jsonrpc_batch_and_last_repo_fallback() {
-        if Command::new("task").arg("--version").output().is_err() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "mcp_error_paths_jsonrpc_batch_and_last_repo_fallback",
+        ) {
             return;
         }
         let tmp = TempDir::new().unwrap();
@@ -1566,7 +1864,9 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_strict_jsonrpc_premutation_validation_and_meeting_scoping() {
-        if Command::new("task").arg("--version").output().is_err() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "mcp_strict_jsonrpc_premutation_validation_and_meeting_scoping",
+        ) {
             return;
         }
         let tmp = TempDir::new().unwrap();
@@ -1631,11 +1931,11 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": "invalid"}),
                 // Add task in `default_project = alpha`
                 json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_todo","arguments":{"description":"Guard mutation test"}}}),
-                // Invalid `cwd` type on `complete_todo` MUST fail BEFORE completing task #1!
+                // An invalid `cwd` type on `complete_todo` fails before task #1 is completed.
                 json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"complete_todo","arguments":{"id_or_uuid":"1","cwd":123}}}),
-                // Scoped `get_meeting("latest")` resolves alpha, NOT beta!
+                // Scoped `get_meeting("latest")` resolves alpha, not beta.
                 json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_meeting","arguments":{"id":"latest"}}}),
-                // Cross-project `get_meeting` on beta ID MUST fail without `all_projects: true`!
+                // Cross-project `get_meeting` on beta's ID fails without `all_projects: true`.
                 json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_meeting","arguments":{"id":"20261206-110000-bbb222"}}}),
                 // With `all_projects: true`, beta meeting is accessible.
                 json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_meeting","arguments":{"id":"20261206-110000-bbb222","all_projects":true}}}),
@@ -1664,5 +1964,328 @@ mod tests {
             responses[7]["result"]["structuredContent"]["title"],
             "Beta Secret Sync"
         );
+    }
+
+    /// Server over a fresh isolated Taskwarrior store, launched from a non-Git directory with
+    /// `default_project` as its scope (`None` = global).
+    fn isolated_server(tmp: &TempDir, default_project: Option<&str>) -> McpServer {
+        let data = tmp.path().join("tw-data");
+        let taskrc = tmp.path().join("taskrc");
+        let cwd = tmp.path().join("neutral");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+        let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+        McpServer::new(
+            Config::default(),
+            tmp.path().join("state"),
+            cwd,
+            default_project.map(ToString::to_string),
+            tw,
+        )
+    }
+
+    fn add_in_project(server: &McpServer, description: &str, project: &str) -> TwTask {
+        let added = server
+            .tool_add_todo(&json!({
+                "description": description,
+                "project": project,
+                "due": "2026-12-15",
+                "priority": "M",
+                "tags": ["exp"]
+            }))
+            .unwrap();
+        let uuid = added["item"]["uuid"].as_str().unwrap();
+        server.tw.fetch_task(uuid).unwrap().unwrap()
+    }
+
+    #[test]
+    fn mcp_mutations_are_recorded_and_undo_reverts_exactly_them() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "mcp_mutations_are_recorded_and_undo_reverts_exactly_them",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let server = isolated_server(&tmp, Some("alpha"));
+        let target = add_in_project(&server, "Ablate warmup", "alpha");
+        // The earlier unrelated batch: a second `add_todo`, recorded as `mcp`.
+        let earlier = add_in_project(&server, "Earlier capture", "alpha");
+        let earlier_batch = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+            .unwrap()
+            .unwrap()
+            .batch;
+        assert_eq!(
+            earlier_batch.items[0].uuid.as_deref(),
+            Some(earlier.uuid.as_str())
+        );
+
+        let id = target.id.unwrap().to_string();
+        let calls: Vec<(&str, Value)> = vec![
+            (
+                "update_todo",
+                json!({
+                    "id_or_uuid": id,
+                    "description": "Ablate cosine warmup",
+                    "priority": "",
+                    "wait": "2099-01-01",
+                    "add_tags": ["urgent"],
+                    "remove_tags": ["exp"],
+                    "annotate": "Needs 8xH100"
+                }),
+            ),
+            ("complete_todo", json!({ "id_or_uuid": id })),
+            ("start_todo", json!({ "id_or_uuid": id })),
+            (
+                "snooze_todo",
+                json!({ "id_or_uuid": id, "wait": "2099-02-01" }),
+            ),
+        ];
+        for (tool, args) in calls {
+            let result =
+                server.handle_tool_call(json!(1), &json!({ "name": tool, "arguments": args }));
+            let result = result.result.unwrap();
+            assert_eq!(result["isError"], false, "{tool}: {result}");
+
+            let peeked = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+                .unwrap()
+                .unwrap()
+                .batch;
+            assert_eq!(
+                peeked.source.as_deref(),
+                Some(format!("mcp {tool}").as_str())
+            );
+            assert_eq!(peeked.items[0].uuid.as_deref(), Some(target.uuid.as_str()));
+
+            server
+                .tw
+                .undo_last_batch(&server.state_dir)
+                .unwrap()
+                .unwrap();
+            let restored = server.tw.fetch_task(&target.uuid).unwrap().unwrap();
+            assert_eq!(restored.status, "pending", "{tool}");
+            assert_eq!(restored.description, target.description, "{tool}");
+            assert_eq!(restored.priority, target.priority, "{tool}");
+            assert_eq!(restored.tags, target.tags, "{tool}");
+            assert_eq!(restored.due, target.due, "{tool}");
+            assert_eq!(restored.wait, target.wait, "{tool}");
+            assert_eq!(restored.start, target.start, "{tool}");
+            assert!(
+                restored.annotations.is_empty(),
+                "{tool}: {:?}",
+                restored.annotations
+            );
+
+            let top = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+                .unwrap()
+                .unwrap()
+                .batch;
+            assert_eq!(
+                top.batch_id, earlier_batch.batch_id,
+                "{tool} undo touched the earlier batch"
+            );
+        }
+
+        // stop_todo on an active task: undo makes it active again.
+        server.tw.start_task(&target.uuid).unwrap();
+        let result = server
+            .tool_stop_todo(&json!({ "id_or_uuid": target.uuid }))
+            .unwrap();
+        assert_eq!(result["stopped"], true);
+        let peeked = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+            .unwrap()
+            .unwrap()
+            .batch;
+        assert_eq!(peeked.source.as_deref(), Some("mcp stop_todo"));
+        assert_eq!(peeked.items[0].uuid.as_deref(), Some(target.uuid.as_str()));
+        server
+            .tw
+            .undo_last_batch(&server.state_dir)
+            .unwrap()
+            .unwrap();
+        assert!(
+            server
+                .tw
+                .fetch_task(&target.uuid)
+                .unwrap()
+                .unwrap()
+                .is_active()
+        );
+        let top = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+            .unwrap()
+            .unwrap()
+            .batch;
+        assert_eq!(top.batch_id, earlier_batch.batch_id);
+
+        // Completing an active task and undoing it restarts the task.
+        server
+            .tool_complete_todo(&json!({ "id_or_uuid": target.uuid }))
+            .unwrap();
+        server
+            .tw
+            .undo_last_batch(&server.state_dir)
+            .unwrap()
+            .unwrap();
+        let restored = server.tw.fetch_task(&target.uuid).unwrap().unwrap();
+        assert_eq!(restored.status, "pending");
+        assert!(restored.is_active());
+
+        let earlier_now = server.tw.fetch_task(&earlier.uuid).unwrap().unwrap();
+        assert_eq!(earlier_now.status, "pending");
+    }
+
+    #[test]
+    fn mcp_mutations_are_confined_to_the_resolved_project() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "mcp_mutations_are_confined_to_the_resolved_project",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let scoped = isolated_server(&tmp, Some("alpha"));
+        let in_scope = add_in_project(&scoped, "Alpha task", "alpha");
+        let sub_scope = add_in_project(&scoped, "Alpha subproject task", "alpha.sub");
+        let foreign = add_in_project(&scoped, "Beta task", "beta");
+        let foreign_id = foreign.id.unwrap().to_string();
+
+        for tool in [
+            "complete_todo",
+            "start_todo",
+            "stop_todo",
+            "update_todo",
+            "snooze_todo",
+        ] {
+            let mut args = json!({ "id_or_uuid": foreign_id });
+            match tool {
+                "update_todo" => args["priority"] = json!("H"),
+                "snooze_todo" => args["wait"] = json!("2099-01-01"),
+                _ => {}
+            }
+            let resp = scoped
+                .handle_tool_call(json!(1), &json!({ "name": tool, "arguments": args }))
+                .result
+                .unwrap();
+            assert_eq!(resp["isError"], true, "{tool} crossed into another project");
+            let text = resp["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("Beta task")
+                    && text.contains("`beta`")
+                    && text.contains("any_project"),
+                "{tool}: {text}"
+            );
+        }
+        let untouched = scoped.tw.fetch_task(&foreign.uuid).unwrap().unwrap();
+        assert_eq!(untouched.status, "pending");
+        assert_eq!(untouched.priority.as_deref(), Some("M"));
+        assert_eq!(untouched.wait, None);
+        assert!(!untouched.is_active());
+
+        // `update_todo`'s `project` argument is the new project, not the scope: moving an
+        // in-scope task elsewhere is allowed, moving a foreign task in is not.
+        let moved = scoped.tool_update_todo(&json!({
+            "id_or_uuid": in_scope.uuid,
+            "project": "gamma"
+        }));
+        assert!(moved.is_ok(), "{moved:?}");
+        scoped
+            .tw
+            .undo_last_batch(&scoped.state_dir)
+            .unwrap()
+            .unwrap();
+        assert!(
+            scoped
+                .tool_update_todo(&json!({ "id_or_uuid": foreign.uuid, "project": "alpha" }))
+                .is_err()
+        );
+
+        // Explicit opt-in, in-scope and subproject targets succeed.
+        let resp = scoped
+            .tool_complete_todo(&json!({ "id_or_uuid": foreign_id, "any_project": true }))
+            .unwrap();
+        assert_eq!(resp["completed"], foreign.uuid.as_str());
+        assert_eq!(
+            scoped.tw.fetch_task(&foreign.uuid).unwrap().unwrap().status,
+            "completed"
+        );
+        scoped
+            .tool_complete_todo(&json!({ "id_or_uuid": in_scope.uuid }))
+            .unwrap();
+        scoped
+            .tool_start_todo(&json!({ "id_or_uuid": sub_scope.uuid }))
+            .unwrap();
+        assert!(
+            scoped
+                .tool_complete_todo(&json!({ "id_or_uuid": "1", "any_project": "yes" }))
+                .is_err()
+        );
+
+        // Global scope (no project resolved) confines nothing.
+        let global_tmp = TempDir::new().unwrap();
+        let global = isolated_server(&global_tmp, None);
+        let other = add_in_project(&global, "Beta elsewhere", "beta");
+        let resp = global
+            .tool_complete_todo(&json!({ "id_or_uuid": other.id.unwrap().to_string() }))
+            .unwrap();
+        assert_eq!(resp["completed"], other.uuid.as_str());
+    }
+
+    /// Feed raw bytes to the in-process stream harness.
+    async fn exchange_bytes(server: &McpServer, input: Vec<u8>) -> Vec<Value> {
+        let reader = BufReader::new(std::io::Cursor::new(input));
+        let mut output = Vec::<u8>::new();
+        server.serve_streams(reader, &mut output).await.unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_and_oversized_lines_get_parse_errors_and_serving_continues() {
+        let tmp = TempDir::new().unwrap();
+        let server = isolated_server(&tmp, None);
+        let ping = |id: u64| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n");
+
+        let mut input = b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\xff\"}\n".to_vec();
+        input.extend_from_slice(ping(1).as_bytes());
+        input.extend(std::iter::repeat_n(b' ', MAX_REQUEST_LINE_BYTES + 10));
+        input.extend_from_slice(b"\n");
+        input.extend_from_slice(ping(2).as_bytes());
+
+        let responses = exchange_bytes(&server, input).await;
+        assert_eq!(responses.len(), 4, "{responses:?}");
+        assert_eq!(responses[0]["error"]["code"], -32700);
+        assert!(
+            responses[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("UTF-8")
+        );
+        assert_eq!(responses[1]["id"], 1);
+        assert_eq!(responses[1]["result"], json!({}));
+        assert_eq!(responses[2]["error"]["code"], -32700);
+        assert_eq!(responses[3]["id"], 2);
+        assert_eq!(responses[3]["result"], json!({}));
+    }
+
+    #[test]
+    fn blocking_stdin_reader_caps_lines_and_keeps_reading() {
+        let mut input = vec![b'x'; MAX_REQUEST_LINE_BYTES + 1];
+        input.extend_from_slice(b"\nping\ntail");
+        let mut reader = std::io::BufReader::with_capacity(4096, std::io::Cursor::new(input));
+        assert!(matches!(
+            read_request_line_blocking(&mut reader).unwrap(),
+            Some(RequestLine::TooLong)
+        ));
+        match read_request_line_blocking(&mut reader).unwrap() {
+            Some(RequestLine::Bytes(b)) => assert_eq!(b, b"ping\n"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match read_request_line_blocking(&mut reader).unwrap() {
+            Some(RequestLine::Bytes(b)) => assert_eq!(b, b"tail"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(read_request_line_blocking(&mut reader).unwrap().is_none());
     }
 }

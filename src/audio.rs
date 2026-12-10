@@ -1,3 +1,18 @@
+//! Microphone capture, resampling, and WAV encoding, decoding and chunking.
+//!
+//! Two capture modes share the same device selection and sample conversion:
+//! - [`AudioCapture`] keeps the whole recording in memory, for single captures (interactive
+//!   and hotkey); `max_duration` bounds its memory.
+//! - [`ChunkedAudioCapture`] is for meetings: it cuts the stream into silence-aligned chunks and
+//!   hands each to a consumer (the meeting spooler) through a bounded channel, so memory stays
+//!   bounded however long the meeting runs.
+//!
+//! All audio leaves this module as mono 16-bit PCM WAV at the configured target rate (16 kHz
+//! when unset, never below [`MIN_AUDIO_SAMPLE_RATE`]). Both captures report levels over an
+//! unbounded channel; a dropped receiver is fine. The chunked capture's callback never blocks:
+//! it skips a block when its state is locked and never waits for the consumer. This module
+//! writes no files and makes no network requests.
+
 use std::f64::consts::PI;
 use std::fs;
 use std::io::{Cursor, Read};
@@ -14,23 +29,34 @@ use tokio::sync::mpsc;
 
 use crate::config::MIN_AUDIO_SAMPLE_RATE;
 
+/// Why recording, reading or converting audio failed.
 #[derive(Debug, Error)]
 pub enum AudioError {
+    /// No device was configured and the system has no default input device.
     #[error("no audio input device (microphone) found")]
     NoInputDevice,
 
+    /// The configured device name matched no device exactly (case-insensitively) and not
+    /// exactly one device by substring.
     #[error("audio input device `{name}` not found (available: {available})")]
     DeviceNotFound { name: String, available: String },
 
+    /// The device's input configuration could not be read or uses an unsupported sample format;
+    /// also a WAV file longer than the meeting's `max_duration_secs`.
     #[error("failed to query microphone configuration: {0}")]
     ConfigError(String),
 
+    /// The input stream could not be built or started, or it reported an error and nothing was
+    /// captured.
     #[error("failed to open audio input stream: {0}")]
     StreamError(String),
 
+    /// Encoding or decoding a WAV failed (including an unreadable WAV file), or the capture
+    /// buffer's lock was poisoned.
     #[error("failed to encode WAV audio: {0}")]
     EncodeError(String),
 
+    /// An audio file given on the command line could not be read.
     #[error("failed to read audio file {path}: {source}")]
     ReadFile {
         path: String,
@@ -38,8 +64,73 @@ pub enum AudioError {
         source: std::io::Error,
     },
 
+    /// The recording, file or WAV holds no samples, and no stream error explains why.
     #[error("no audio samples were captured")]
     EmptyCapture,
+
+    /// The device disappeared (see [`is_fatal_stream_error`]) before a single sample arrived.
+    #[error("the microphone stopped working before any audio was recorded: {0}")]
+    MicrophoneLost(String),
+}
+
+/// Whether an error reported by a running input stream means the microphone is gone, so that
+/// nothing more will be recorded and the recording should end with what it has.
+///
+/// `cpal` names the two fatal cases: the device disappeared (`DeviceNotAvailable`, e.g. a headset
+/// was unplugged) or the stream must be rebuilt (`StreamInvalidated`). An overrun is a glitch the
+/// stream recovers from. Backend-specific errors carry only a description, so for those the text
+/// decides (ALSA reports an unplugged USB microphone as `ENODEV: No such device`).
+pub fn is_fatal_stream_error(err: &cpal::StreamError) -> bool {
+    match err {
+        cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated => true,
+        cpal::StreamError::BufferUnderrun => false,
+        cpal::StreamError::BackendSpecific { err } => {
+            let lower = err.description.to_ascii_lowercase();
+            [
+                "no such device",
+                "no longer available",
+                "disconnected",
+                "unplugged",
+                "device not found",
+                "invalidated",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        }
+    }
+}
+
+/// Errors reported by a running input stream: the message to show, and whether any of them meant
+/// the microphone is gone (see [`is_fatal_stream_error`]).
+#[derive(Default)]
+struct StreamErrorState {
+    message: Mutex<Option<String>>,
+    microphone_lost: AtomicBool,
+}
+
+impl StreamErrorState {
+    /// Called from `cpal`'s error callback. Once the microphone is lost, later non-fatal errors do
+    /// not replace the message that explains why.
+    fn record(&self, err: &cpal::StreamError) {
+        let fatal = is_fatal_stream_error(err);
+        if !fatal && self.microphone_lost.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut guard) = self.message.lock() {
+            *guard = Some(err.to_string());
+        }
+        if fatal {
+            self.microphone_lost.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn message(&self) -> Option<String> {
+        self.message.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn microphone_lost(&self) -> bool {
+        self.microphone_lost.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +151,8 @@ pub struct AudioCaptureResult {
     pub peak_rms: f32,
     pub first_audio_ms: Option<u64>,
     pub stream_error: Option<String>,
+    /// The microphone stopped working, ending the recording early (see [`is_fatal_stream_error`]).
+    pub microphone_lost: bool,
     pub truncated_by_limit: bool,
 }
 
@@ -72,6 +165,9 @@ pub struct RawCapturedAudio {
     pub peak_rms: f32,
     pub first_audio_ms: Option<u64>,
     pub stream_error: Option<String>,
+    /// The microphone stopped working during the recording (see [`is_fatal_stream_error`]), so
+    /// the recording ended early with what was captured until then.
+    pub microphone_lost: bool,
     pub truncated_by_limit: bool,
 }
 
@@ -79,6 +175,9 @@ impl RawCapturedAudio {
     pub fn into_wav_result(self) -> Result<AudioCaptureResult, AudioError> {
         if self.mono_samples.is_empty() {
             if let Some(msg) = self.stream_error {
+                if self.microphone_lost {
+                    return Err(AudioError::MicrophoneLost(msg));
+                }
                 return Err(AudioError::StreamError(msg));
             }
             return Err(AudioError::EmptyCapture);
@@ -100,6 +199,7 @@ impl RawCapturedAudio {
             peak_rms: self.peak_rms,
             first_audio_ms: self.first_audio_ms,
             stream_error: self.stream_error,
+            microphone_lost: self.microphone_lost,
             truncated_by_limit: self.truncated_by_limit,
         })
     }
@@ -118,7 +218,9 @@ pub struct RawAudioChunk {
 }
 
 impl RawAudioChunk {
-    pub fn into_wav_result(self) -> Result<AudioCaptureResult, AudioError> {
+    /// Resample and encode the chunk as a mono WAV, leaving `mono_samples` in place so its buffer
+    /// can be handed back with [`ChunkReceiver::recycle`].
+    pub fn encode_wav(&self) -> Result<AudioCaptureResult, AudioError> {
         if self.mono_samples.is_empty() {
             return Err(AudioError::EmptyCapture);
         }
@@ -137,12 +239,13 @@ impl RawAudioChunk {
             peak_rms: self.peak_rms,
             first_audio_ms: None,
             stream_error: None,
+            microphone_lost: false,
             truncated_by_limit: false,
         })
     }
 }
 
-/// Pre-encoded 16 kHz mono WAV chunk produced by splitting a long WAV audio file.
+/// Mono 16-bit WAV chunk at the target sample rate, produced by splitting a long WAV file.
 #[derive(Debug, Clone)]
 pub struct EncodedAudioChunk {
     pub index: usize,
@@ -152,14 +255,98 @@ pub struct EncodedAudioChunk {
     pub wav_bytes: Vec<u8>,
 }
 
+/// Completed meeting chunks the audio callback can queue for the disk spooler; each normally holds
+/// at most `chunk_secs + 15` s of audio. The spooler only encodes and writes WAV files and never
+/// waits on transcription, so this queue is normally empty. When it is full the callback keeps the
+/// samples and hands them over, as one longer chunk, at its next flush point instead of dropping
+/// them.
+const CHUNK_HANDOFF_SLOTS: usize = 16;
+
+/// Emptied chunk buffers the spooler can hand back to the audio callback for reuse. Two cover the
+/// steady state (one being filled while the previous one is written); more would only keep
+/// memory allocated.
+const SPENT_BUFFER_SLOTS: usize = 2;
+
+/// Receiving side of a chunked capture: completed chunks in order, and the way back for their
+/// emptied sample buffers so the audio callback reuses their capacity instead of allocating.
+pub struct ChunkReceiver {
+    chunks: mpsc::Receiver<RawAudioChunk>,
+    spent_buffers: std::sync::mpsc::SyncSender<Vec<f32>>,
+}
+
+impl ChunkReceiver {
+    /// Wait for the next completed chunk; `None` once the capture has stopped and every chunk
+    /// has been received.
+    pub fn blocking_recv(&mut self) -> Option<RawAudioChunk> {
+        self.chunks.blocking_recv()
+    }
+
+    /// Hand an emptied sample buffer back to the audio callback. When the callback already has
+    /// enough spare buffers, or the capture is gone, the buffer is freed here, off the audio thread.
+    pub fn recycle(&self, mut buffer: Vec<f32>) {
+        buffer.clear();
+        let _ = self.spent_buffers.try_send(buffer);
+    }
+}
+
+/// The two paths between the audio callback and the spooler: the chunk sender (callback side),
+/// the spooler's [`ChunkReceiver`], and the receiving end for spent buffers (callback side).
+pub(crate) fn chunk_channel(
+    slots: usize,
+) -> (
+    mpsc::Sender<RawAudioChunk>,
+    ChunkReceiver,
+    std::sync::mpsc::Receiver<Vec<f32>>,
+) {
+    let (chunk_tx, chunks) = mpsc::channel(slots);
+    let (spent_tx, spent_rx) = std::sync::mpsc::sync_channel(SPENT_BUFFER_SLOTS);
+    (
+        chunk_tx,
+        ChunkReceiver {
+            chunks,
+            spent_buffers: spent_tx,
+        },
+        spent_rx,
+    )
+}
+
+/// What the audio callback reports about handing chunks to the spooler. Atomics, so the
+/// recording view reads them without contending for the callback's lock.
+#[derive(Default)]
+struct HandoffStatus {
+    /// A completed chunk found the spooler's queue full at least once; its samples stayed in the
+    /// active buffer and went out with a later chunk.
+    overrun: AtomicBool,
+    /// Samples discarded because the spooler was gone, so nothing could ever have written them.
+    lost_samples: AtomicU64,
+}
+
+/// What a chunked capture recorded, returned by [`ChunkedAudioCapture::stop`].
+#[derive(Debug, Clone, Default)]
+pub struct ChunkedCaptureSummary {
+    pub active_secs: f64,
+    pub truncated_by_limit: bool,
+    pub stream_error: Option<String>,
+    /// The microphone stopped working (see [`is_fatal_stream_error`]), ending the recording early.
+    pub microphone_lost: bool,
+    /// The spooler fell behind at least once; audio was held in memory until it caught up.
+    pub handoff_overrun: bool,
+    /// Seconds of audio that could not be handed to the spooler at all.
+    pub lost_secs: f64,
+}
+
 /// Bounded-memory streaming microphone capture for long meetings.
-/// Emits silence-aligned `RawAudioChunk` segments while streaming live ~30 Hz `AudioLevel` telemetry.
+///
+/// A chunk is handed over once it is at least `chunk_secs` (minimum 15) long and the input has
+/// been quiet for 0.35 s, or unconditionally at `chunk_secs + 15` s. An [`AudioLevel`] is sent for
+/// every 1/30 s of input frames (at most one per callback).
 pub struct ChunkedAudioCapture {
     stream: Option<Stream>,
     state: Arc<Mutex<ChunkIngestState>>,
     paused: Arc<AtomicBool>,
     limit_hit: Arc<AtomicBool>,
-    stream_error: Arc<Mutex<Option<String>>>,
+    handoff: Arc<HandoffStatus>,
+    stream_errors: Arc<StreamErrorState>,
     chunk_tx: Option<mpsc::Sender<RawAudioChunk>>,
     source_sample_rate: u32,
     target_sample_rate: u32,
@@ -167,8 +354,10 @@ pub struct ChunkedAudioCapture {
 }
 
 struct ChunkIngestState {
+    /// Samples of the chunk being recorded. Handing it over swaps in a spent buffer.
     buffer: Vec<f32>,
-    spare_buffer: Vec<f32>,
+    /// Emptied buffers handed back by the spooler ([`ChunkReceiver::recycle`]).
+    spent_buffers: std::sync::mpsc::Receiver<Vec<f32>>,
     chunk_index: usize,
     chunk_start_samples: u64,
     total_active_samples: u64,
@@ -185,14 +374,7 @@ impl ChunkedAudioCapture {
         target_sample_rate: u32,
         chunk_secs: u64,
         max_duration: Option<Duration>,
-    ) -> Result<
-        (
-            Self,
-            mpsc::UnboundedReceiver<AudioLevel>,
-            mpsc::Receiver<RawAudioChunk>,
-        ),
-        AudioError,
-    > {
+    ) -> Result<(Self, mpsc::UnboundedReceiver<AudioLevel>, ChunkReceiver), AudioError> {
         let host = cpal::default_host();
         let (device, device_name) = select_input_device(&host, preferred_device)?;
 
@@ -204,78 +386,25 @@ impl ChunkedAudioCapture {
         let source_sample_rate = default_cfg.sample_rate();
         let stream_config: cpal::StreamConfig = default_cfg.into();
 
-        let effective_target_sr = if target_sample_rate == 0 {
-            16_000
-        } else {
-            target_sample_rate.max(MIN_AUDIO_SAMPLE_RATE)
-        };
-        let clamped_chunk_secs = chunk_secs.max(15);
-        let soft_chunk_samples =
-            (source_sample_rate as usize).saturating_mul(clamped_chunk_secs as usize);
-        let hard_chunk_samples =
-            (source_sample_rate as usize).saturating_mul((clamped_chunk_secs + 15) as usize);
-        let quiet_trigger_frames = ((source_sample_rate as f32) * 0.35).max(1.0) as usize;
-        let max_total_samples = max_duration
-            .map(|d| (source_sample_rate as u64).saturating_mul(d.as_secs().max(1)))
-            .unwrap_or(u64::MAX);
-
-        let initial_cap = hard_chunk_samples.min((source_sample_rate as usize).saturating_mul(195));
-        let state = Arc::new(Mutex::new(ChunkIngestState {
-            buffer: Vec::with_capacity(initial_cap),
-            spare_buffer: Vec::with_capacity(initial_cap),
-            chunk_index: 0,
-            chunk_start_samples: 0,
-            total_active_samples: 0,
-            chunk_peak_rms: 0.0,
-            quiet_run_frames: 0,
-            accum_sum_sq: 0.0,
-            accum_peak: 0.0,
-            accum_frames: 0,
-        }));
-        let paused = Arc::new(AtomicBool::new(false));
-        let limit_hit = Arc::new(AtomicBool::new(false));
-        let stream_error = Arc::new(Mutex::new(None::<String>));
-        let started_at = Instant::now();
-        let (level_tx, level_rx) = mpsc::unbounded_channel();
-        let (chunk_tx, chunk_rx) = mpsc::channel(16);
-
-        let err_slot = Arc::clone(&stream_error);
-        let err_fn = move |err: cpal::StreamError| {
-            if let Ok(mut guard) = err_slot.lock() {
-                *guard = Some(err.to_string());
-            }
-        };
-
-        let emit_interval_frames = ((source_sample_rate as f32) / 30.0).max(1.0) as usize;
-        let params = ChunkCallbackParams {
+        let (mut capture, callback, level_rx, chunks) = Self::without_stream(
+            device_name,
             channels,
             source_sample_rate,
-            target_sample_rate: effective_target_sr,
-            soft_chunk_samples,
-            hard_chunk_samples,
-            quiet_trigger_frames,
-            max_total_samples,
-            emit_interval_frames,
-            started_at,
-        };
+            target_sample_rate,
+            chunk_secs,
+            max_duration,
+        );
+
+        let err_state = Arc::clone(&capture.stream_errors);
+        let err_fn = move |err: cpal::StreamError| err_state.record(&err);
 
         macro_rules! build_chunk_stream {
             ($sample_ty:ty, $conv:expr) => {{
-                let state_cb = Arc::clone(&state);
-                let paused_cb = Arc::clone(&paused);
-                let limit_cb = Arc::clone(&limit_hit);
-                let level_cb = level_tx.clone();
-                let chunk_cb = chunk_tx.clone();
-                let params_cb = params;
+                let callback = callback.clone();
                 device
                     .build_input_stream(
                         &stream_config,
-                        move |data: &[$sample_ty], _| {
-                            ingest_chunked_interleaved(
-                                data, $conv, &params_cb, &state_cb, &paused_cb, &limit_cb,
-                                &level_cb, &chunk_cb,
-                            );
-                        },
+                        move |data: &[$sample_ty], _| callback.ingest(data, $conv),
                         err_fn,
                         None,
                     )
@@ -303,22 +432,97 @@ impl ChunkedAudioCapture {
         stream
             .play()
             .map_err(|e| AudioError::StreamError(e.to_string()))?;
+        capture.stream = Some(stream);
 
-        Ok((
-            Self {
-                stream: Some(stream),
-                state,
-                paused,
-                limit_hit,
-                stream_error,
-                chunk_tx: Some(chunk_tx),
+        Ok((capture, level_rx, chunks))
+    }
+
+    /// The capture's state, channels and audio callback without an audio device: [`Self::start`]
+    /// attaches the callback to a `cpal` input stream, tests feed it samples directly.
+    pub(crate) fn without_stream(
+        device_name: String,
+        channels: usize,
+        source_sample_rate: u32,
+        target_sample_rate: u32,
+        chunk_secs: u64,
+        max_duration: Option<Duration>,
+    ) -> (
+        Self,
+        ChunkCallback,
+        mpsc::UnboundedReceiver<AudioLevel>,
+        ChunkReceiver,
+    ) {
+        let effective_target_sr = if target_sample_rate == 0 {
+            16_000
+        } else {
+            target_sample_rate.max(MIN_AUDIO_SAMPLE_RATE)
+        };
+        let clamped_chunk_secs = chunk_secs.max(15);
+        let soft_chunk_samples =
+            (source_sample_rate as usize).saturating_mul(clamped_chunk_secs as usize);
+        let hard_chunk_samples =
+            (source_sample_rate as usize).saturating_mul((clamped_chunk_secs + 15) as usize);
+        let quiet_trigger_frames = ((source_sample_rate as f32) * 0.35).max(1.0) as usize;
+        let max_total_samples = max_duration
+            .map(|d| (source_sample_rate as u64).saturating_mul(d.as_secs().max(1)))
+            .unwrap_or(u64::MAX);
+        let buffer_capacity =
+            hard_chunk_samples.min((source_sample_rate as usize).saturating_mul(195));
+
+        let (chunk_tx, chunks, spent_rx) = chunk_channel(CHUNK_HANDOFF_SLOTS);
+        // Allocate the active buffer and one spare up front, so the first hand-over reuses
+        // capacity before the spooler has returned any buffer.
+        chunks.recycle(Vec::with_capacity(buffer_capacity));
+        let state = Arc::new(Mutex::new(ChunkIngestState {
+            buffer: Vec::with_capacity(buffer_capacity),
+            spent_buffers: spent_rx,
+            chunk_index: 0,
+            chunk_start_samples: 0,
+            total_active_samples: 0,
+            chunk_peak_rms: 0.0,
+            quiet_run_frames: 0,
+            accum_sum_sq: 0.0,
+            accum_peak: 0.0,
+            accum_frames: 0,
+        }));
+        let paused = Arc::new(AtomicBool::new(false));
+        let limit_hit = Arc::new(AtomicBool::new(false));
+        let handoff = Arc::new(HandoffStatus::default());
+        let (level_tx, level_rx) = mpsc::unbounded_channel();
+
+        let callback = ChunkCallback {
+            params: ChunkCallbackParams {
+                channels,
                 source_sample_rate,
                 target_sample_rate: effective_target_sr,
-                device_name,
+                soft_chunk_samples,
+                hard_chunk_samples,
+                buffer_capacity,
+                quiet_trigger_frames,
+                max_total_samples,
+                emit_interval_frames: ((source_sample_rate as f32) / 30.0).max(1.0) as usize,
+                started_at: Instant::now(),
             },
-            level_rx,
-            chunk_rx,
-        ))
+            state: Arc::clone(&state),
+            paused: Arc::clone(&paused),
+            limit_hit: Arc::clone(&limit_hit),
+            handoff: Arc::clone(&handoff),
+            level_tx,
+            chunk_tx: chunk_tx.clone(),
+        };
+        let capture = Self {
+            stream: None,
+            state,
+            paused,
+            limit_hit,
+            handoff,
+            stream_errors: Arc::new(StreamErrorState::default()),
+            chunk_tx: Some(chunk_tx),
+            source_sample_rate,
+            target_sample_rate: effective_target_sr,
+            device_name,
+        };
+        (capture, callback, level_rx, chunks)
     }
 
     pub fn toggle_pause(&self) -> bool {
@@ -335,7 +539,23 @@ impl ChunkedAudioCapture {
     }
 
     pub fn stream_error(&self) -> Option<String> {
-        self.stream_error.lock().ok().and_then(|g| g.clone())
+        self.stream_errors.message()
+    }
+
+    /// The microphone stopped working; nothing more will be recorded.
+    pub fn microphone_lost(&self) -> bool {
+        self.stream_errors.microphone_lost()
+    }
+
+    /// The spooler fell behind at least once and audio is (or was) held in memory for it.
+    pub fn handoff_overrun(&self) -> bool {
+        self.handoff.overrun.load(Ordering::Relaxed)
+    }
+
+    /// Report `err` as `cpal`'s error callback would.
+    #[cfg(test)]
+    pub(crate) fn report_stream_error_for_tests(&self, err: cpal::StreamError) {
+        self.stream_errors.record(&err);
     }
 
     pub fn active_recorded_secs(&self) -> f64 {
@@ -347,43 +567,48 @@ impl ChunkedAudioCapture {
         (samples as f64) / (self.source_sample_rate.max(1) as f64)
     }
 
-    /// Stop recording, flush any remaining buffered samples into the chunk channel, and close it.
-    /// Returns `(total_active_secs, truncated_by_limit, stream_error)`.
-    pub fn stop(mut self) -> (f64, bool, Option<String>) {
+    /// Stop recording, hand the remaining samples to the spooler as the last chunk, and close the
+    /// chunk channel. This waits at most for the spooler to take that chunk, which it does as
+    /// soon as it has written the previous one; it never waits on transcription.
+    pub fn stop(mut self) -> ChunkedCaptureSummary {
         self.stream.take();
-        let err = self.stream_error();
-        let truncated = self.limit_hit.load(Ordering::Relaxed);
         let sr = self.source_sample_rate.max(1) as f64;
-        let total_secs = if let Ok(mut st) = self.state.lock() {
-            let secs = (st.total_active_samples as f64) / sr;
+        let mut active_secs = 0.0;
+        let mut last_chunk = None;
+        if let Ok(mut st) = self.state.lock() {
+            active_secs = (st.total_active_samples as f64) / sr;
             if !st.buffer.is_empty() {
-                let mono_samples = std::mem::take(&mut st.buffer);
-                let start_secs = (st.chunk_start_samples as f64) / sr;
-                let end_secs = (st.total_active_samples as f64) / sr;
-                let index = st.chunk_index;
-                let peak_rms = st.chunk_peak_rms;
+                last_chunk = Some(RawAudioChunk {
+                    index: st.chunk_index,
+                    start_secs: (st.chunk_start_samples as f64) / sr,
+                    end_secs: (st.total_active_samples as f64) / sr,
+                    mono_samples: std::mem::take(&mut st.buffer),
+                    source_sample_rate: self.source_sample_rate,
+                    target_sample_rate: self.target_sample_rate,
+                    peak_rms: st.chunk_peak_rms,
+                });
                 st.chunk_index += 1;
                 st.chunk_start_samples = st.total_active_samples;
                 st.chunk_peak_rms = 0.0;
-                if let Some(ref tx) = self.chunk_tx {
-                    let _ = tx.blocking_send(RawAudioChunk {
-                        index,
-                        start_secs,
-                        end_secs,
-                        mono_samples,
-                        source_sample_rate: self.source_sample_rate,
-                        target_sample_rate: self.target_sample_rate,
-                        peak_rms,
-                    });
-                }
             }
-            secs
-        } else {
-            0.0
-        };
-        // Drop sender so background chunk worker drains and exits cleanly.
-        self.chunk_tx.take();
-        (total_secs, truncated, err)
+        }
+        // Dropping the sender (after the last chunk) lets the spooler drain and exit.
+        if let Some(tx) = self.chunk_tx.take()
+            && let Some(chunk) = last_chunk
+            && let Err(unsent) = tx.blocking_send(chunk)
+        {
+            self.handoff
+                .lost_samples
+                .fetch_add(unsent.0.mono_samples.len() as u64, Ordering::Relaxed);
+        }
+        ChunkedCaptureSummary {
+            active_secs,
+            truncated_by_limit: self.limit_hit.load(Ordering::Relaxed),
+            stream_error: self.stream_errors.message(),
+            microphone_lost: self.stream_errors.microphone_lost(),
+            handoff_overrun: self.handoff.overrun.load(Ordering::Relaxed),
+            lost_secs: (self.handoff.lost_samples.load(Ordering::Relaxed) as f64) / sr,
+        }
     }
 
     /// Cancel capture without emitting the remaining tail.
@@ -400,130 +625,159 @@ struct ChunkCallbackParams {
     target_sample_rate: u32,
     soft_chunk_samples: usize,
     hard_chunk_samples: usize,
+    /// Capacity every active buffer starts with, so a chunk does not grow it inside the callback.
+    buffer_capacity: usize,
     quiet_trigger_frames: usize,
     max_total_samples: u64,
     emit_interval_frames: usize,
     started_at: Instant,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ingest_chunked_interleaved<T: Copy>(
-    interleaved: &[T],
-    to_f32: impl Fn(T) -> f32,
-    params: &ChunkCallbackParams,
-    state: &Arc<Mutex<ChunkIngestState>>,
-    paused: &Arc<AtomicBool>,
-    limit_hit: &Arc<AtomicBool>,
-    level_tx: &mpsc::UnboundedSender<AudioLevel>,
-    chunk_tx: &mpsc::Sender<RawAudioChunk>,
-) {
-    let ch = params.channels.max(1);
-    let frames = interleaved.len() / ch;
-    if frames == 0 {
-        return;
-    }
+/// Everything the audio callback of a [`ChunkedAudioCapture`] works with.
+#[derive(Clone)]
+pub(crate) struct ChunkCallback {
+    params: ChunkCallbackParams,
+    state: Arc<Mutex<ChunkIngestState>>,
+    paused: Arc<AtomicBool>,
+    limit_hit: Arc<AtomicBool>,
+    handoff: Arc<HandoffStatus>,
+    level_tx: mpsc::UnboundedSender<AudioLevel>,
+    chunk_tx: mpsc::Sender<RawAudioChunk>,
+}
 
-    let is_paused = paused.load(Ordering::Relaxed);
-    let Ok(mut st) = state.try_lock() else {
-        return;
-    };
-
-    let mut sum_sq = 0.0_f64;
-    let mut peak = 0.0_f32;
-
-    if !is_paused && !limit_hit.load(Ordering::Relaxed) {
-        let remaining = params
-            .max_total_samples
-            .saturating_sub(st.total_active_samples) as usize;
-        let to_take = frames.min(remaining);
-        if to_take < frames {
-            limit_hit.store(true, Ordering::Relaxed);
+impl ChunkCallback {
+    /// Take one block of interleaved samples from the input stream.
+    pub(crate) fn ingest<T: Copy>(&self, interleaved: &[T], to_f32: impl Fn(T) -> f32) {
+        let params = &self.params;
+        let ch = params.channels.max(1);
+        let frames = interleaved.len() / ch;
+        if frames == 0 {
+            return;
         }
-        st.buffer.reserve(to_take);
-        for frame in interleaved.chunks_exact(ch).take(to_take) {
-            let mut sum = 0.0_f32;
-            for &sample in frame {
-                sum += to_f32(sample);
-            }
-            let clamped = (sum / (ch as f32)).clamp(-1.0, 1.0);
-            st.buffer.push(clamped);
-            sum_sq += (clamped as f64) * (clamped as f64);
-            let a = clamped.abs();
-            if a > peak {
-                peak = a;
-            }
-        }
-        st.total_active_samples = st.total_active_samples.saturating_add(to_take as u64);
-    }
 
-    st.accum_sum_sq += sum_sq;
-    if peak > st.accum_peak {
-        st.accum_peak = peak;
-    }
-    st.accum_frames += frames;
-
-    if st.accum_frames >= params.emit_interval_frames {
-        let rms = if is_paused || st.accum_frames == 0 {
-            0.0
-        } else {
-            (st.accum_sum_sq / (st.accum_frames as f64)).sqrt() as f32
+        let is_paused = self.paused.load(Ordering::Relaxed);
+        let Ok(mut st) = self.state.try_lock() else {
+            return;
         };
-        let chunk_peak = if is_paused { 0.0 } else { st.accum_peak };
-        let interval_frames = st.accum_frames;
-        st.accum_sum_sq = 0.0;
-        st.accum_peak = 0.0;
-        st.accum_frames = 0;
 
-        if !is_paused {
-            if rms > st.chunk_peak_rms {
-                st.chunk_peak_rms = rms;
+        let mut sum_sq = 0.0_f64;
+        let mut peak = 0.0_f32;
+
+        if !is_paused && !self.limit_hit.load(Ordering::Relaxed) {
+            let remaining = params
+                .max_total_samples
+                .saturating_sub(st.total_active_samples) as usize;
+            let to_take = frames.min(remaining);
+            if to_take < frames {
+                self.limit_hit.store(true, Ordering::Relaxed);
             }
-            if rms < 0.012 {
-                st.quiet_run_frames = st.quiet_run_frames.saturating_add(interval_frames);
-            } else {
-                st.quiet_run_frames = 0;
+            st.buffer.reserve(to_take);
+            for frame in interleaved.chunks_exact(ch).take(to_take) {
+                let mut sum = 0.0_f32;
+                for &sample in frame {
+                    sum += to_f32(sample);
+                }
+                let clamped = (sum / (ch as f32)).clamp(-1.0, 1.0);
+                st.buffer.push(clamped);
+                sum_sq += (clamped as f64) * (clamped as f64);
+                let a = clamped.abs();
+                if a > peak {
+                    peak = a;
+                }
             }
+            st.total_active_samples = st.total_active_samples.saturating_add(to_take as u64);
         }
 
-        let _ = level_tx.send(AudioLevel {
-            rms,
-            peak: chunk_peak,
-            paused: is_paused,
-            elapsed: params.started_at.elapsed(),
-        });
+        st.accum_sum_sq += sum_sq;
+        if peak > st.accum_peak {
+            st.accum_peak = peak;
+        }
+        st.accum_frames += frames;
+
+        if st.accum_frames >= params.emit_interval_frames {
+            let rms = if is_paused || st.accum_frames == 0 {
+                0.0
+            } else {
+                (st.accum_sum_sq / (st.accum_frames as f64)).sqrt() as f32
+            };
+            let chunk_peak = if is_paused { 0.0 } else { st.accum_peak };
+            let interval_frames = st.accum_frames;
+            st.accum_sum_sq = 0.0;
+            st.accum_peak = 0.0;
+            st.accum_frames = 0;
+
+            if !is_paused {
+                if rms > st.chunk_peak_rms {
+                    st.chunk_peak_rms = rms;
+                }
+                if rms < 0.012 {
+                    st.quiet_run_frames = st.quiet_run_frames.saturating_add(interval_frames);
+                } else {
+                    st.quiet_run_frames = 0;
+                }
+            }
+
+            let _ = self.level_tx.send(AudioLevel {
+                rms,
+                peak: chunk_peak,
+                paused: is_paused,
+                elapsed: params.started_at.elapsed(),
+            });
+        }
+
+        let should_flush = !st.buffer.is_empty()
+            && (st.buffer.len() >= params.hard_chunk_samples
+                || (st.buffer.len() >= params.soft_chunk_samples
+                    && st.quiet_run_frames >= params.quiet_trigger_frames));
+
+        if should_flush {
+            self.hand_over_chunk(&mut st);
+        }
     }
 
-    let should_flush = !st.buffer.is_empty()
-        && (st.buffer.len() >= params.hard_chunk_samples
-            || (st.buffer.len() >= params.soft_chunk_samples
-                && st.quiet_run_frames >= params.quiet_trigger_frames));
-
-    if should_flush {
+    /// Hand the active buffer to the spooler as a completed chunk and continue in a spent buffer.
+    fn hand_over_chunk(&self, st: &mut ChunkIngestState) {
+        let params = &self.params;
         let sr = params.source_sample_rate.max(1) as f64;
-        // Swap with preallocated spare buffer so the audio callback avoids multi-MB reallocs.
-        let st_ref = &mut *st;
-        let mut mono_samples = Vec::new();
-        std::mem::swap(&mut mono_samples, &mut st_ref.buffer);
-        std::mem::swap(&mut st_ref.buffer, &mut st_ref.spare_buffer);
-        st_ref.buffer.clear();
-        let start_secs = (st.chunk_start_samples as f64) / sr;
-        let end_secs = (st.total_active_samples as f64) / sr;
-        let index = st.chunk_index;
-        let peak_rms = st.chunk_peak_rms;
+        match self.chunk_tx.try_reserve() {
+            Ok(permit) => {
+                // Continue in a buffer the spooler handed back. Only when it has none to return
+                // yet (it is still writing earlier chunks) is one allocated here, and then at full
+                // capacity, so the new chunk does not grow it inside the callback.
+                let mut next = st.spent_buffers.try_recv().unwrap_or_default();
+                next.clear();
+                next.reserve(params.buffer_capacity);
+                let mono_samples = std::mem::replace(&mut st.buffer, next);
+                permit.send(RawAudioChunk {
+                    index: st.chunk_index,
+                    start_secs: (st.chunk_start_samples as f64) / sr,
+                    end_secs: (st.total_active_samples as f64) / sr,
+                    mono_samples,
+                    source_sample_rate: params.source_sample_rate,
+                    target_sample_rate: params.target_sample_rate,
+                    peak_rms: st.chunk_peak_rms,
+                });
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                // The spooler is behind. Keep every sample in the active buffer; the whole run
+                // goes out as one chunk at the next flush point (the next callback, while the
+                // buffer stays over the chunk limit).
+                self.handoff.overrun.store(true, Ordering::Relaxed);
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                // Nothing will ever receive chunks again: count the samples instead of letting
+                // the buffer grow for the rest of the recording.
+                self.handoff
+                    .lost_samples
+                    .fetch_add(st.buffer.len() as u64, Ordering::Relaxed);
+                st.buffer.clear();
+            }
+        }
         st.chunk_index += 1;
         st.chunk_start_samples = st.total_active_samples;
         st.chunk_peak_rms = 0.0;
         st.quiet_run_frames = 0;
-
-        let _ = chunk_tx.try_send(RawAudioChunk {
-            index,
-            start_secs,
-            end_secs,
-            mono_samples,
-            source_sample_rate: params.source_sample_rate,
-            target_sample_rate: params.target_sample_rate,
-            peak_rms,
-        });
     }
 }
 
@@ -704,7 +958,8 @@ where
 }
 
 /// Decode a WAV byte buffer, resample to `target_sample_rate` mono, and split into
-/// silence-aware chunks of approximately `target_chunk_secs` (capped at `+15s` search window).
+/// silence-aligned chunks. With `c = max(target_chunk_secs, 15)`, each chunk but the last is cut
+/// at the quietest point between `c - 5` and `c + 15` seconds.
 pub fn split_wav_bytes_into_chunks(
     wav_bytes: &[u8],
     target_chunk_secs: u64,
@@ -782,13 +1037,13 @@ pub struct AudioCapture {
     source_sample_rate: u32,
     target_sample_rate: u32,
     peak_rms: Arc<Mutex<f32>>,
-    stream_error: Arc<Mutex<Option<String>>>,
+    stream_errors: Arc<StreamErrorState>,
     pub device_name: String,
 }
 
 impl AudioCapture {
     /// Start capturing audio immediately from the default (or configured) microphone.
-    /// Streams live ~30 Hz RMS amplitude telemetry into the returned channel.
+    /// Sends an [`AudioLevel`] for every 1/30 s of input frames into the returned channel.
     pub fn start(
         preferred_device: Option<&str>,
         target_sample_rate: u32,
@@ -827,16 +1082,12 @@ impl AudioCapture {
         let limit_hit = Arc::new(AtomicBool::new(false));
         let first_audio_ms = Arc::new(AtomicU64::new(u64::MAX));
         let peak_rms = Arc::new(Mutex::new(0.0_f32));
-        let stream_error = Arc::new(Mutex::new(None::<String>));
+        let stream_errors = Arc::new(StreamErrorState::default());
         let started_at = Instant::now();
         let (level_tx, level_rx) = mpsc::unbounded_channel();
 
-        let err_slot = Arc::clone(&stream_error);
-        let err_fn = move |err: cpal::StreamError| {
-            if let Ok(mut guard) = err_slot.lock() {
-                *guard = Some(err.to_string());
-            }
-        };
+        let err_state = Arc::clone(&stream_errors);
+        let err_fn = move |err: cpal::StreamError| err_state.record(&err);
 
         let samples_cb = Arc::clone(&samples);
         let paused_cb = Arc::clone(&paused);
@@ -844,7 +1095,7 @@ impl AudioCapture {
         let first_cb = Arc::clone(&first_audio_ms);
         let peak_cb = Arc::clone(&peak_rms);
 
-        // Emit RMS telemetry roughly every 33ms (~30 Hz).
+        // One level update per 1/30 s of input frames, at most one per callback.
         let emit_interval_frames = ((source_sample_rate as f32) / 30.0).max(1.0) as usize;
         let accum = Arc::new(Mutex::new((0.0_f64, 0.0_f32, 0usize)));
 
@@ -1063,11 +1314,34 @@ impl AudioCapture {
                     target_sample_rate.max(MIN_AUDIO_SAMPLE_RATE)
                 },
                 peak_rms,
-                stream_error,
+                stream_errors,
                 device_name,
             },
             level_rx,
         ))
+    }
+
+    /// A capture with no audio device behind it, holding `samples` as if they had been recorded.
+    #[cfg(test)]
+    pub(crate) fn without_device_for_tests(samples: Vec<f32>, sample_rate: u32) -> Self {
+        Self {
+            stream: None,
+            samples: Arc::new(Mutex::new(samples)),
+            paused: Arc::new(AtomicBool::new(false)),
+            limit_hit: Arc::new(AtomicBool::new(false)),
+            first_audio_ms: Arc::new(AtomicU64::new(u64::MAX)),
+            source_sample_rate: sample_rate,
+            target_sample_rate: sample_rate,
+            peak_rms: Arc::new(Mutex::new(0.5)),
+            stream_errors: Arc::new(StreamErrorState::default()),
+            device_name: "Test Microphone".to_string(),
+        }
+    }
+
+    /// Report `err` as `cpal`'s error callback would.
+    #[cfg(test)]
+    pub(crate) fn report_stream_error_for_tests(&self, err: cpal::StreamError) {
+        self.stream_errors.record(&err);
     }
 
     pub fn set_paused(&self, is_paused: bool) {
@@ -1088,10 +1362,15 @@ impl AudioCapture {
     }
 
     pub fn stream_error(&self) -> Option<String> {
-        self.stream_error.lock().ok().and_then(|g| g.clone())
+        self.stream_errors.message()
     }
 
-    /// Stop microphone capture and return raw mono PCM with zero buffer copy (`mem::take`).
+    /// The microphone stopped working; nothing more will be recorded.
+    pub fn microphone_lost(&self) -> bool {
+        self.stream_errors.microphone_lost()
+    }
+
+    /// Stop microphone capture and return the raw mono PCM, moving the buffer out without copying.
     pub fn stop_raw(mut self) -> Result<RawCapturedAudio, AudioError> {
         // Drop stream first so callback stops mutating buffer cleanly.
         self.stream.take();
@@ -1116,11 +1395,12 @@ impl AudioCapture {
             peak_rms,
             first_audio_ms,
             stream_error: err_msg,
+            microphone_lost: self.stream_errors.microphone_lost(),
             truncated_by_limit: self.limit_hit.load(Ordering::Relaxed),
         })
     }
 
-    /// Stop microphone capture and encode buffered PCM samples into a 16 kHz mono 16-bit WAV.
+    /// Stop microphone capture and encode the samples as a mono 16-bit WAV at the target rate.
     pub fn stop(self) -> Result<AudioCaptureResult, AudioError> {
         self.stop_raw()?.into_wav_result()
     }
@@ -1285,15 +1565,30 @@ pub fn list_input_devices() -> Vec<String> {
     devices.map(|d| device_display_name(&d)).collect()
 }
 
+/// What [`probe_microphone`] captured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MicProbe {
+    pub device_name: String,
+    /// Highest RMS level seen, in [0.0, 1.0].
+    pub peak_rms: f32,
+    /// Level updates received from the capture callback.
+    pub ticks: usize,
+    /// Mono samples captured.
+    pub samples: usize,
+    /// Every captured sample was exactly zero: what a muted input or a denied microphone
+    /// permission delivers, as opposed to a quiet room, which is never exactly zero.
+    pub all_zero: bool,
+}
+
 /// Probe microphone access and live signal amplitude adaptively (for `taskvoice doctor`).
 ///
-/// Built-in / USB mics finish quickly (~250 ms once non-silent signal is detected), while
-/// Bluetooth HFP headsets (e.g. WH-1000XM5, AirPods) are given up to `max_duration` to
-/// finish switching from A2DP playback to active microphone capture.
+/// Stops once at least 250 ms have passed and a level of RMS 0.002 or more was seen, otherwise
+/// after `max_duration`. The longer bound gives Bluetooth headsets time to switch from playback
+/// to their hands-free microphone profile, during which they deliver silence.
 pub fn probe_microphone(
     preferred_device: Option<&str>,
     max_duration: Duration,
-) -> Result<(String, f32, usize), AudioError> {
+) -> Result<MicProbe, AudioError> {
     let (capture, mut rx) = AudioCapture::start(preferred_device, 16_000)?;
     let device_name = capture.device_name.clone();
     let started = Instant::now();
@@ -1330,11 +1625,14 @@ pub fn probe_microphone(
         frames_received += 1;
     }
 
-    let result = capture.stop()?;
-    if result.peak_rms > max_rms {
-        max_rms = result.peak_rms;
-    }
-    Ok((device_name, max_rms, frames_received.max(1)))
+    let raw = capture.stop_raw()?;
+    Ok(MicProbe {
+        device_name,
+        peak_rms: max_rms.max(raw.peak_rms),
+        ticks: frames_received,
+        samples: raw.mono_samples.len(),
+        all_zero: raw.mono_samples.iter().all(|&s| s == 0.0),
+    })
 }
 
 /// Read an existing audio file from disk (supports `--file <path>`).
@@ -1368,9 +1666,11 @@ pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
 
 /// Resample mono `f32` audio from `src_rate` to `dst_rate`.
 ///
-/// Uses a precomputed 3-lobe Hann-windowed sinc FIR table when downsampling (`src_rate > dst_rate`)
-/// — eliminating all runtime `sin`/`cos` calls from the inner loop while providing >25 dB
-/// anti-aliasing attenuation above Nyquist — and linear interpolation when upsampling.
+/// Only upsampling interpolates linearly. Downsampling, the usual case (device rate to 16 kHz),
+/// low-pass filters at the target Nyquist frequency with a 3-lobe Hann-windowed sinc, so
+/// content above it does not alias into speech. The filter kernels are computed once per call:
+/// one for integer ratios, 64 fractional phases otherwise. Near the edges the in-range taps are
+/// renormalized. Downsampled output is clamped to [-1.0, 1.0].
 pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     if input.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
         return input.to_vec();
@@ -1418,7 +1718,8 @@ pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> 
                 }
             }
         } else {
-            // Polyphase 64-entry LUT for fractional ratios (e.g. 44.1 kHz -> 16 kHz): zero inner trig.
+            // Fractional ratios (e.g. 44.1 kHz -> 16 kHz): each output sample uses the kernel of
+            // the nearest of `PHASES` fractional offsets.
             const PHASES: usize = 64;
             let lut: Vec<Vec<f32>> = (0..PHASES)
                 .map(|p| {
@@ -1606,7 +1907,7 @@ mod tests {
             2,
             "expected 2 chunks for 36s audio at 15s target"
         );
-        // Split should land inside the 16..18s silence gap!
+        // The split should land inside the 16..18 s silence gap.
         assert!(
             chunks[0].end_secs >= 15.8 && chunks[0].end_secs <= 18.2,
             "expected split in silence gap, got {:.2}s",
@@ -1650,6 +1951,155 @@ mod tests {
         // Enforce max_duration_secs cap.
         let err = split_wav_file_into_chunks(&wav_path, 15, sr, Some(2), |_| Ok(())).unwrap_err();
         assert!(matches!(err, AudioError::ConfigError(_)));
+    }
+
+    /// A chunked capture at 1 kHz with 15 s chunks: chunks are handed over every 30 000 samples
+    /// of continuous sound.
+    fn test_chunked_capture() -> (
+        ChunkedAudioCapture,
+        ChunkCallback,
+        mpsc::UnboundedReceiver<AudioLevel>,
+        ChunkReceiver,
+    ) {
+        ChunkedAudioCapture::without_stream("Test Microphone".into(), 1, 1_000, 8_000, 15, None)
+    }
+
+    /// Feed `samples` of continuous sound to the callback in 100-sample blocks.
+    fn feed_sound(callback: &ChunkCallback, samples: usize) {
+        let block = [0.5_f32; 100];
+        for _ in 0..samples / block.len() {
+            callback.ingest(&block, |s| s);
+        }
+    }
+
+    #[test]
+    fn only_device_loss_and_invalidated_streams_are_fatal() {
+        use cpal::{BackendSpecificError, StreamError};
+        assert!(is_fatal_stream_error(&StreamError::DeviceNotAvailable));
+        assert!(is_fatal_stream_error(&StreamError::StreamInvalidated));
+        assert!(!is_fatal_stream_error(&StreamError::BufferUnderrun));
+        let backend = |description: &str| StreamError::BackendSpecific {
+            err: BackendSpecificError {
+                description: description.to_string(),
+            },
+        };
+        assert!(is_fatal_stream_error(&backend(
+            "ALSA function 'snd_pcm_poll_descriptors_revents' failed with error 'ENODEV: No such device'"
+        )));
+        assert!(is_fatal_stream_error(&backend("audio device disconnected")));
+        assert!(!is_fatal_stream_error(&backend(
+            "unexpected number of frames written"
+        )));
+    }
+
+    #[test]
+    fn a_fatal_stream_error_marks_the_microphone_lost_and_keeps_its_message() {
+        let state = StreamErrorState::default();
+        state.record(&cpal::StreamError::BufferUnderrun);
+        assert!(!state.microphone_lost());
+        assert_eq!(
+            state.message().as_deref(),
+            Some("Buffer underrun/overrun occurred.")
+        );
+
+        state.record(&cpal::StreamError::DeviceNotAvailable);
+        state.record(&cpal::StreamError::BufferUnderrun);
+        assert!(state.microphone_lost());
+        assert!(
+            state.message().unwrap().contains("no longer available"),
+            "a later glitch must not replace why the microphone was lost"
+        );
+
+        let capture = AudioCapture::without_device_for_tests(vec![0.1; 1_600], 16_000);
+        capture.report_stream_error_for_tests(cpal::StreamError::StreamInvalidated);
+        assert!(capture.microphone_lost());
+        let raw = capture.stop_raw().unwrap();
+        assert!(raw.microphone_lost);
+        assert_eq!(raw.mono_samples.len(), 1_600);
+
+        let empty = AudioCapture::without_device_for_tests(Vec::new(), 16_000);
+        empty.report_stream_error_for_tests(cpal::StreamError::DeviceNotAvailable);
+        let err = empty.stop_raw().unwrap().into_wav_result().unwrap_err();
+        assert!(matches!(err, AudioError::MicrophoneLost(_)), "{err}");
+    }
+
+    #[test]
+    fn a_full_chunk_queue_keeps_the_samples_and_raises_the_overrun_indicator() {
+        let (capture, callback, _levels, mut chunks) = test_chunked_capture();
+        let chunk_len = callback.params.hard_chunk_samples;
+        assert_eq!(chunk_len, 30_000);
+        assert!(!capture.handoff_overrun());
+
+        // Many chunks' worth of sound while nobody drains the queue.
+        let fed = 40 * chunk_len;
+        feed_sound(&callback, fed);
+        assert!(capture.handoff_overrun());
+
+        let mut emitted = Vec::new();
+        while let Ok(chunk) = chunks.chunks.try_recv() {
+            emitted.push(chunk);
+        }
+        assert_eq!(emitted.len(), CHUNK_HANDOFF_SLOTS);
+        let emitted_samples: usize = emitted.iter().map(|c| c.mono_samples.len()).sum();
+        let buffered = callback.state.lock().unwrap().buffer.len();
+        assert_eq!(emitted_samples + buffered, fed, "no sample may be dropped");
+        assert_eq!(capture.handoff.lost_samples.load(Ordering::Relaxed), 0);
+
+        // Once the spooler has room again, the held-back run goes out whole, continuing where
+        // the last chunk ended.
+        feed_sound(&callback, 100);
+        let backlog = chunks
+            .chunks
+            .try_recv()
+            .expect("held-back samples handed over");
+        assert_eq!(backlog.index, CHUNK_HANDOFF_SLOTS);
+        assert_eq!(backlog.mono_samples.len(), buffered + 100);
+        assert_eq!(backlog.start_secs, emitted.last().unwrap().end_secs);
+        assert_eq!(backlog.end_secs, (fed + 100) as f64 / 1_000.0);
+
+        drop(callback);
+        let summary = capture.stop();
+        assert!(summary.handoff_overrun);
+        assert_eq!(summary.lost_secs, 0.0);
+    }
+
+    #[test]
+    fn chunk_buffers_keep_their_capacity_and_are_reused_across_hand_overs() {
+        let (capture, callback, _levels, mut chunks) = test_chunked_capture();
+        let capacity = callback.params.buffer_capacity;
+        let chunk_len = callback.params.hard_chunk_samples;
+        assert!(capacity >= chunk_len);
+        let active = |cb: &ChunkCallback| {
+            let st = cb.state.lock().unwrap();
+            (st.buffer.as_ptr() as usize, st.buffer.capacity())
+        };
+
+        // The spooler hands each emptied buffer back, as `spawn_live_chunk_pipeline` does.
+        let mut active_buffers = std::collections::HashSet::new();
+        for round in 0..5 {
+            for _ in 0..chunk_len / 100 {
+                callback.ingest(&[0.5_f32; 100], |s| s);
+                assert!(active(&callback).1 >= capacity, "round {round}");
+            }
+            let chunk = chunks.chunks.try_recv().expect("one chunk per round");
+            assert_eq!(chunk.mono_samples.len(), chunk_len);
+            chunks.recycle(chunk.mono_samples);
+            active_buffers.insert(active(&callback).0);
+        }
+        assert_eq!(
+            active_buffers.len(),
+            2,
+            "the active buffer and the spare must alternate instead of new allocations"
+        );
+
+        // When the spooler has returned nothing, the replacement still starts at full capacity.
+        for _ in 0..3 {
+            feed_sound(&callback, chunk_len);
+            assert!(chunks.chunks.try_recv().is_ok());
+            assert!(active(&callback).1 >= capacity);
+        }
+        drop(callback);
+        capture.cancel();
     }
 
     #[test]

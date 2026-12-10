@@ -1,10 +1,31 @@
+//! Everything taskvoice does to Taskwarrior: building and running `task` commands, parsing
+//! exports, committing structured items, and the undo journal (`history.jsonl`).
+//!
+//! Invariants:
+//! - All Taskwarrior access goes through [`TaskwarriorClient`]; no other module spawns `task`.
+//!   Its base command (see [`TaskwarriorClient`]) carries the overrides that keep every call
+//!   non-interactive and independent of the user's active context.
+//! - Every value from a transcript, the LLM, an editor draft or an MCP client reaches `task` only
+//!   after validation: identifiers through [`validate_task_identifier`], projects and tags through
+//!   [`sanitize_project`] / [`sanitize_tag`], dates through [`normalize_due`], and free text after
+//!   a `--` separator, so it cannot become a filter, modifier or command.
+//! - Every mutation is recorded in `history.jsonl` in the state directory as one [`UndoBatch`]
+//!   per line, under the `history.lock` `flock`. Only this module reads or writes that file.
+//!   Deletion is never expressible by parsed input: [`ItemKind`] has no delete variant, and
+//!   [`DirectChange::Delete`] is constructed only by code.
+//!
+//! This module does not decide what to commit, resolve the repository context, or save failed
+//! captures; see [`crate::capture_commit`] and [`crate::context`].
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,48 +38,128 @@ use crate::config::{ensure_private_dir, open_private_append, write_private_file_
 /// `$EDITOR`, and MCP paths.
 pub const DEFAULT_WAIT_TIME: &str = "09:00:00";
 
+/// Default deadline for a single `task` invocation. Generous so slow hooks or a sync on a
+/// network filesystem still finish, but bounded so a hung hook cannot freeze the CLI, the
+/// hotkey worker or the MCP server forever.
+pub const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Error)]
 pub enum TaskwarriorError {
-    #[error("taskwarrior binary `{bin}` not found: {source}")]
-    NotFound {
-        bin: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
+    /// Spawning `bin` failed with `ErrorKind::NotFound`: no such executable (see
+    /// [`resolve_task_bin`]).
+    #[error("taskwarrior binary `{bin}` not found: {error}")]
+    NotFound { bin: PathBuf, error: std::io::Error },
 
+    /// Spawning or reading from `bin` failed for another reason (permissions, a pipe error).
+    #[error("failed to run taskwarrior binary `{bin}`: {error}")]
+    Spawn { bin: PathBuf, error: std::io::Error },
+
+    /// The call ran past [`TaskwarriorClient::timeout`] and the process was killed. Whether a
+    /// mutation took effect is unknown.
+    #[error(
+        "taskwarrior binary `{bin}` did not finish within {}s and was stopped",
+        .timeout.as_secs_f64()
+    )]
+    TimedOut { bin: PathBuf, timeout: Duration },
+
+    /// `task` exited unsuccessfully, or a task looked up by ID or UUID does not exist (`code` 1
+    /// with a "not found" message).
     #[error("taskwarrior command failed (exit {code:?}): {stderr}")]
     CommandFailed { code: Option<i32>, stderr: String },
 
+    /// A due or wait value is not one of the accepted forms, or names a local time skipped by a
+    /// daylight-saving change. Raised before anything is written.
     #[error("invalid due/wait date `{raw}`: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS")]
     InvalidDue { raw: String },
 
     #[error("invalid task identifier `{raw}`: expected a positive task ID or UUID")]
     InvalidIdentifier { raw: String },
 
+    /// A project, tag or status argument is empty after sanitizing or not an accepted value;
+    /// `field` names the parameter (`project`, `tag`, `status`, `tags`, `add_tags`, ...).
     #[error("invalid filter `{field}` value `{raw}`")]
     InvalidFilter { field: &'static str, raw: String },
 
+    /// An update or annotation would change nothing (no field set, or empty annotation text).
     #[error("no update fields supplied for task `{id}`")]
     NoOpUpdate { id: String },
 
-    #[error("partial batch failure after committing {committed} item(s): {reason}")]
+    #[error("a todo or finding needs a non-empty description")]
+    EmptyDescription,
+
+    #[error(
+        "partial batch failure after committing {} item(s): {reason}",
+        .committed_batch.items.len()
+    )]
+    /// An item of a batch failed after earlier items were committed. Items are committed in
+    /// order and the batch stops at the first failure, so `remaining` (the failed item and every
+    /// one after it) has not touched Taskwarrior.
     PartialBatch {
-        committed: usize,
+        /// The items that reached Taskwarrior before the failure, as recorded in undo history
+        /// (unless `history_warning` says that write failed).
+        committed_batch: Box<UndoBatch>,
         remaining: Vec<StructuredItem>,
         history_warning: Option<String>,
+        /// The failing item's error.
         reason: String,
     },
 
+    #[error(
+        "undo stopped before every item was reverted: {reason}{}",
+        format_history_warnings(.history_warnings)
+    )]
+    /// Reverting at least one item of the batch failed. The items that were reverted are removed
+    /// from the batch in `history.jsonl`, so the next `undo` retries only the rest.
+    UndoIncomplete {
+        /// The first revert error.
+        reason: String,
+        /// Problems with `history.jsonl` noticed while undoing (see `UndoBatchReport`).
+        history_warnings: Vec<String>,
+    },
+
+    /// `task export` printed something that is not a JSON array of tasks. Also raised by
+    /// `serde_json` failures while serializing an undo batch.
     #[error("failed to parse taskwarrior export JSON: {0}")]
     ParseExport(#[from] serde_json::Error),
 
+    /// Reading, locking or writing `history.jsonl` / `history.lock` failed.
     #[error("I/O error accessing taskvoice history: {0}")]
     Io(#[from] std::io::Error),
 }
 
+/// What a structured item does. Parsed from LLM output, `$EDITOR` drafts, MCP input and
+/// `failed/*.items.json`, and serialized in lowercase (`"todo"`, `"finding"`, ...). `"done"` is
+/// accepted as an alias of `complete`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ItemKind {
+    /// A new pending task (`task add`).
+    Todo,
+    /// A note logged as an already completed task carrying the finding tag (`task log`).
+    Finding,
+    /// Mark the `target` task done, adding `description` as an annotation when non-empty.
+    #[serde(alias = "done")]
+    Complete,
+    /// Modify the `target` task's description, project, due, wait, priority or add tags.
+    Update,
+    /// Add `description` as an annotation to the `target` task.
+    Annotate,
+    /// Start the `target` task (`task start`).
+    Start,
+    /// Stop the `target` task (`task stop`).
+    Stop,
+}
+
+/// What one undo-history item did: every [`ItemKind`] plus the direct actions that the
+/// `today` / `triage` views and the MCP tools record (`Delete`, `Snooze`).
+///
+/// LLM output, `$EDITOR` drafts and MCP input are only ever parsed into `ItemKind`, which has no
+/// delete or snooze variant, so none of those sources can express a deletion. This type is only
+/// read back from `history.jsonl`; its serialized names match `ItemKind`'s, so history lines
+/// written before it existed still parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommittedKind {
     Todo,
     Finding,
     #[serde(alias = "done")]
@@ -67,6 +168,37 @@ pub enum ItemKind {
     Annotate,
     Start,
     Stop,
+    Delete,
+    Snooze,
+}
+
+impl From<ItemKind> for CommittedKind {
+    fn from(kind: ItemKind) -> Self {
+        match kind {
+            ItemKind::Todo => Self::Todo,
+            ItemKind::Finding => Self::Finding,
+            ItemKind::Complete => Self::Complete,
+            ItemKind::Update => Self::Update,
+            ItemKind::Annotate => Self::Annotate,
+            ItemKind::Start => Self::Start,
+            ItemKind::Stop => Self::Stop,
+        }
+    }
+}
+
+/// A change to one existing task applied directly by the `today` / `triage` views or an MCP
+/// tool, recorded in undo history by [`TaskwarriorClient::apply_recorded_change`]. Kept apart
+/// from `StructuredItem` so that a deletion can only come from code, never from parsed input.
+#[derive(Debug, Clone)]
+pub enum DirectChange {
+    /// Field changes and an optional annotation; undo restores the prior fields and removes the
+    /// annotation.
+    Update(TaskUpdate),
+    /// Hide the task until `wait` (`YYYY-MM-DD` or ISO datetime); undo restores the prior `wait`
+    /// or clears it.
+    Snooze { wait: String },
+    /// Delete the task; undo returns it to pending.
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,25 +227,37 @@ impl Priority {
     }
 }
 
-/// Structured item proposed by the LLM or constructed via CLI.
+/// One proposed change: from the LLM, the `$EDITOR` draft, a direct CLI command, an MCP tool,
+/// or a `failed/*.items.json` file being retried.
+///
+/// The same serde shape is the LLM's output format, the editor draft format and the
+/// `.items.json` format, so field names and the lowercase kind names must not change; new fields
+/// need `#[serde(default)]` so older files and drafts still parse.
 ///
 /// Project semantics:
-/// - `project: None` → inherit active repository project (`CommitOptions::default_project`).
-/// - `project: Some("")` → explicitly **global / no project** (solves personal tasks inside a repo).
+/// - `project: None` → inherit the active repository project (`CommitOptions::default_project`).
+/// - `project: Some("")` → explicitly global (no project), e.g. a personal task captured inside
+///   a repository.
 /// - `project: Some("name")` → explicit project override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuredItem {
     pub kind: ItemKind,
+    /// The task text for `Todo` / `Finding`, the annotation for `Annotate` / `Complete`, the new
+    /// description for `Update` (empty keeps it). Ignored by `Start` / `Stop`.
     #[serde(default)]
     pub description: String,
-    /// Target numeric ID or UUID for `Complete`, `Update`, `Annotate`, or `Start`.
+    /// Numeric ID or UUID of the existing task that `Complete`, `Update`, `Annotate`, `Start` or
+    /// `Stop` acts on; required for those kinds and ignored for `Todo` / `Finding`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// `YYYY-MM-DD` (gets `behavior.default_due_time`) or a local / RFC 3339 datetime; see
+    /// [`normalize_due`]. Used by `Todo` and `Update`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
-    /// Native Taskwarrior `wait:` deferral date/datetime (hides task until ready).
+    /// Taskwarrior `wait:`, which hides the task until then. Same forms as `due`; a date-only
+    /// value gets [`DEFAULT_WAIT_TIME`]. Used by `Todo` and `Update`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,11 +266,17 @@ pub struct StructuredItem {
     pub tags: Vec<String>,
 }
 
+/// How a batch of [`StructuredItem`]s is turned into `task` commands, beyond the items
+/// themselves. Built for captures by `CommitOptions::for_capture` in [`crate::capture_commit`].
 #[derive(Debug, Clone)]
 pub struct CommitOptions {
+    /// Project for items whose `project` is `None`.
     pub default_project: Option<String>,
+    /// Tags added to every new todo and finding (the repository's `default_tags`).
     pub default_tags: Vec<String>,
+    /// Local time of day for date-only `due` values (`behavior.default_due_time`).
     pub default_due_time: String,
+    /// Tag added to every finding.
     pub finding_tag: String,
     /// Optional raw transcript to attach as a Taskwarrior annotation when it differs
     /// from the compressed description.
@@ -155,21 +305,27 @@ impl Default for CommitOptions {
     }
 }
 
-/// Snapshot of a task's fields before an `Update` / `Start` / `Stop` mutation so `undo`
-/// can genuinely restore the previous state.
+/// A task's fields just before taskvoice changed it (`Complete`, `Update`, `Start`, `Stop`,
+/// `Snooze`, `Delete`), stored in the [`CommittedItem`] so `undo` can restore them. Part of the
+/// `history.jsonl` format: `description` is required; every other field defaults when absent.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PriorTaskState {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Local `YYYY-MM-DDTHH:MM:SS`, converted from Taskwarrior's UTC export; the form undo passes
+    /// back to `task modify`. Same for `wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<String>,
+    /// Taskwarrior's priority value as exported (`H`, `M`, `L`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// The task was started (had `start`); undo of `Complete` / `Delete` restarts it, and undo
+    /// of `Start` / `Stop` does nothing when the state did not change.
     #[serde(default)]
     pub was_active: bool,
 }
@@ -188,38 +344,81 @@ impl From<&TwTask> for PriorTaskState {
     }
 }
 
+/// One change that reached Taskwarrior: an element of [`UndoBatch::items`] in `history.jsonl`,
+/// and the receipt printed (or returned as JSON) after a commit.
+///
+/// Compatibility: `kind`, `description` and `tags` are required when reading; `id`, `uuid`,
+/// `project`, `due` and `priority` may be `null` or absent; fields added later (`wait`,
+/// `annotation`, `warning`, `prior_state`) carry `#[serde(default)]` and are omitted when empty.
+/// A history line that does not parse is skipped by `undo` (and reported), so new fields must
+/// keep a default.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommittedItem {
-    pub kind: ItemKind,
+    pub kind: CommittedKind,
+    /// Working ID at commit time, for display only: IDs shift, undo uses `uuid`.
     pub id: Option<u64>,
+    /// The task's UUID; `None` when Taskwarrior did not report one, which makes the item
+    /// impossible to revert.
     pub uuid: Option<String>,
+    /// The new task's text for todos and findings; the target task's (resulting) description
+    /// for changes to an existing task.
     pub description: String,
+    /// For todos and findings, the project applied; for `Update`, the project requested; for
+    /// `Delete`, the deleted task's project. `None` otherwise.
     pub project: Option<String>,
+    /// For todos, the normalized due date applied; for updates, the value requested.
     pub due: Option<String>,
+    /// Like `due`; for `Snooze`, the normalized wait date applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<String>,
     pub priority: Option<Priority>,
+    /// For todos and findings, every tag applied (finding, default, inbox and item tags); for
+    /// updates, the tags added.
     pub tags: Vec<String>,
+    /// The annotation undo removes for `Complete`, `Annotate` and `Update`. For todos and
+    /// findings, the first annotation attached (transcript or source), for display; undo deletes
+    /// those tasks instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotation: Option<String>,
+    /// Something that went wrong after the change itself succeeded (an annotation, ID lookup or
+    /// history write failed), shown with the receipt. Not used by undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// The target task's fields before the change, for undo; set for changes to existing tasks
+    /// and absent on lines written before it was recorded (those are not reverted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_state: Option<PriorTaskState>,
 }
 
+/// One line of `history.jsonl`: everything one commit (or one direct change) did, which
+/// `taskvoice undo` reverts as a unit, newest batch first.
+///
+/// The file is append-only JSON Lines (`fsync`ed per append), written under `history.lock`, and
+/// trimmed to the newest `MAX_HISTORY_LINES` (2000) lines. Lines that do not parse are kept on rewrite
+/// and skipped (with a warning) by `undo`. Compatibility rules are those of [`CommittedItem`];
+/// `source` was added later and defaults to `None`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UndoBatch {
+    /// Random UUID identifying the batch within the file.
     pub batch_id: String,
+    /// When the batch was committed (UTC).
     pub timestamp: DateTime<Utc>,
+    /// Label of what committed it, shown by `undo`: a capture flow such as `voice`, `text`,
+    /// `toggle` or `retry`, or a direct action such as `today snooze`. `None` when unlabelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// The batch's default project (`CommitOptions::default_project`), not necessarily every
+    /// item's project.
     pub project: Option<String>,
+    /// The finding tag in effect when the batch was committed.
     pub finding_tag: String,
+    /// In commit order; undo reverts them in reverse.
     pub items: Vec<CommittedItem>,
 }
 
-/// Optional field updates for modifying an existing Taskwarrior task safely.
+/// Changes to an existing task. `None` leaves a field alone. For `project`, `due` and `wait`,
+/// `Some("")` clears the field; `priority: Some(None)` clears the priority. A blank
+/// `description` or `annotate` counts as unset.
 #[derive(Debug, Clone, Default)]
 pub struct TaskUpdate {
     pub description: Option<String>,
@@ -229,6 +428,7 @@ pub struct TaskUpdate {
     pub priority: Option<Option<Priority>>,
     pub add_tags: Vec<String>,
     pub remove_tags: Vec<String>,
+    /// Annotation added after the modification; its failure is a warning on the receipt.
     pub annotate: Option<String>,
 }
 
@@ -247,7 +447,8 @@ impl TaskUpdate {
     }
 }
 
-/// Receipt returned from single-task mutations (`complete`, `update`, `start`, `stop`, `snooze`).
+/// Receipt returned from single-task mutations (`complete`, `update`, `start`, `stop`, `snooze`,
+/// `delete`); serialized in MCP tool results.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskActionReceipt {
     pub uuid: String,
@@ -343,6 +544,12 @@ impl TwTask {
         self.end.as_deref().map(tw_timestamp_to_local_iso)
     }
 
+    /// When the task was completed, as Taskwarrior's UTC timestamp (`20261210T093000Z`), which
+    /// sorts chronologically as text: `end`, or `entry` for a task without one.
+    pub fn completed_at(&self) -> &str {
+        self.end.as_deref().or(self.entry.as_deref()).unwrap_or("")
+    }
+
     pub fn is_active(&self) -> bool {
         self.start.is_some()
     }
@@ -378,8 +585,11 @@ impl TwTask {
     }
 }
 
+/// Taskwarrior's compact UTC timestamp format (`20261211T225959Z`), as stored and exported.
+pub const TW_UTC_FORMAT: &str = "%Y%m%dT%H%M%SZ";
+
 pub fn parse_tw_utc(raw: &str) -> Option<DateTime<Utc>> {
-    NaiveDateTime::parse_from_str(raw.trim(), "%Y%m%dT%H%M%SZ")
+    NaiveDateTime::parse_from_str(raw.trim(), TW_UTC_FORMAT)
         .ok()
         .map(|naive| Utc.from_utc_datetime(&naive))
 }
@@ -396,11 +606,15 @@ pub fn tw_timestamp_to_local_iso(raw: &str) -> String {
 }
 
 /// Sanitize a project name for safe Taskwarrior CLI use.
+///
+/// Keeps Unicode letters and digits (`Büro`, `研究`) plus `.` and `_`, collapses runs of `-`, `/`
+/// and whitespace into one `-`, and drops everything else, so the result is always a single
+/// `project:<value>` argument with no whitespace or Taskwarrior operator characters.
 pub fn sanitize_project(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut prev_sep = false;
     for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
+        if ch.is_alphanumeric() || ch == '.' || ch == '_' {
             out.push(ch);
             prev_sep = false;
         } else if (ch == '-' || ch == '/' || ch.is_whitespace()) && !prev_sep && !out.is_empty() {
@@ -416,14 +630,16 @@ pub fn sanitize_project(raw: &str) -> Option<String> {
     }
 }
 
-/// Sanitize a Taskwarrior tag (lowercase alphanumeric, `-`, `_`, no leading `+`/`#`).
+/// Sanitize a Taskwarrior tag (lowercase Unicode letters and digits, `-`, `_`, no leading
+/// `+`/`#`), so the result is always a single `+tag` argument with no whitespace or operators.
 pub fn sanitize_tag(raw: &str) -> Option<String> {
     let stripped = raw.trim().trim_start_matches(['+', '#']);
     let mut out = String::new();
     let mut prev_sep = false;
     for ch in stripped.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+        if ch.is_alphanumeric() {
+            // Lowercasing can add combining marks (`İ` -> `i̇`); keep only letters and digits.
+            out.extend(ch.to_lowercase().filter(|c| c.is_alphanumeric()));
             prev_sep = false;
         } else if (ch == '_' || ch == '-' || ch.is_whitespace()) && !prev_sep && !out.is_empty() {
             out.push(if ch == '-' { '-' } else { '_' });
@@ -549,10 +765,11 @@ pub fn project_matches_scope(task_project: Option<&str>, scope: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('.'))
 }
 
+/// `behavior.default_due_time` is validated when the config is loaded; the fallback only covers
+/// callers that pass a time of their own.
 fn parse_default_time(raw: &str) -> NaiveTime {
-    NaiveTime::parse_from_str(raw.trim(), "%H:%M:%S")
-        .or_else(|_| NaiveTime::parse_from_str(raw.trim(), "%H:%M"))
-        .unwrap_or_else(|_| NaiveTime::from_hms_opt(23, 59, 59).unwrap())
+    crate::config::parse_time_of_day(raw)
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(23, 59, 59).unwrap())
 }
 
 /// Format an ISO due date into a human-friendly pill such as `Fri Dec 11 · in 5d`.
@@ -621,6 +838,11 @@ pub fn build_item_args(
     item: &StructuredItem,
     opts: &CommitOptions,
 ) -> Result<BuiltItemCommand, TaskwarriorError> {
+    // Taskwarrior rejects `add`/`log` without a description; catch it before the first write.
+    if matches!(item.kind, ItemKind::Todo | ItemKind::Finding) && item.description.trim().is_empty()
+    {
+        return Err(TaskwarriorError::EmptyDescription);
+    }
     let explicit_global = item
         .project
         .as_deref()
@@ -927,23 +1149,222 @@ pub struct ProjectSummaryRow {
     pub stale: usize,
 }
 
+/// First eight characters of a UUID or batch id for display, safe on any UTF-8 input
+/// (history and exports are read from files, so ids are not guaranteed to be ASCII).
+pub fn short_id(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(end, _)| &id[..end])
+}
+
+/// Run `cmd` with stdin closed and stdout/stderr captured, like `Command::output`, but kill
+/// and reap the child once `timeout` elapses and return an `ErrorKind::TimedOut` error.
+///
+/// Both pipes are drained on their own threads so a child writing more than a pipe buffer
+/// (a multi-megabyte `task export`, or a chatty hook on stderr) cannot deadlock. On timeout
+/// the reader threads are left to finish on their own: a grandchild such as a Taskwarrior
+/// hook may still hold the pipes open, and the caller must not wait for it.
+pub(crate) fn output_with_deadline(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + timeout;
+
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
+    let (tx, rx) = mpsc::channel();
+    for (index, pipe) in pipes.into_iter().enumerate() {
+        let Some(mut pipe) = pipe else { continue };
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let result = pipe.read_to_end(&mut buf).map(|_| buf);
+            let _ = tx.send((index, result));
+        });
+    }
+    drop(tx);
+
+    let kill_and_reap = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("did not finish within {}s", timeout.as_secs_f64()),
+        )
+    };
+
+    let mut captured = [Vec::new(), Vec::new()];
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((index, Ok(buf))) => captured[index] = buf,
+            Ok((_, Err(err))) => {
+                kill_and_reap(&mut child);
+                return Err(err);
+            }
+            // Every reader has reported: both pipes reached end of file.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kill_and_reap(&mut child);
+                return Err(timed_out());
+            }
+        }
+    }
+
+    // The pipes are closed, so the child is normally exiting; poll briefly for its status
+    // in case it closed its output early and kept running.
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill_and_reap(&mut child);
+            return Err(timed_out());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let [stdout, stderr] = captured;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn append_warning(slot: &mut Option<String>, msg: &str) {
+    *slot = Some(match slot.take() {
+        Some(prev) => format!("{prev}; {msg}"),
+        None => msg.to_string(),
+    });
+}
+
+/// Append a batch whose Taskwarrior writes all succeeded to undo history. A failed write becomes
+/// a visible warning on the first item instead of an error, so callers never replay (and
+/// duplicate) work that already happened.
+fn record_committed_batch(state_dir: &Path, batch: &mut UndoBatch) {
+    if let Err(e) = append_undo_batch(state_dir, batch)
+        && let Some(first) = batch.items.first_mut()
+    {
+        let msg = format!("committed to Taskwarrior, but undo history write failed: {e}");
+        append_warning(&mut first.warning, &msg);
+    }
+}
+
+fn format_history_warnings(warnings: &[String]) -> String {
+    warnings.iter().map(|w| format!(" ({w})")).collect()
+}
+
+/// The only way taskvoice runs Taskwarrior.
+///
+/// # Invocation contract
+///
+/// Every call except [`Self::version`] is built by `run_raw` as
+/// `<task_bin> <extra_rc…> rc.confirmation=no rc.bulk=0 rc.context=none <args…>` with `LC_ALL=C`:
+/// - `rc.confirmation=no`: stdin is `/dev/null`, so a confirmation prompt (deleting, modifying a
+///   recurring task) could never be answered.
+/// - `rc.bulk=0`: no "this command will modify N tasks, proceed?" prompt either, whatever the
+///   user's bulk threshold.
+/// - `rc.context=none`: the user's active context would otherwise add its filter to every read
+///   (hiding tasks from exports and lookups) and its defaults to every write.
+/// - `LC_ALL=C`: the "Created task N." / "Logged task …" receipts are parsed as text.
+///
+/// Per-call overrides add `rc.verbose=nothing` (or `new-id,new-uuid` for `add`/`log`, whose
+/// receipt is parsed), and reads add `rc.gc=0` and `rc.recurrence=no` so a query never renumbers
+/// IDs or creates recurring instances, plus `rc.json.array=on` for exports.
+///
+/// Every call, `version` included, runs with stdin closed and is killed after [`Self::timeout`]
+/// ([`DEFAULT_TASK_TIMEOUT`] by default), which surfaces as [`TaskwarriorError::TimedOut`].
+/// The binary is resolved once, when the client is created, by [`resolve_task_bin`]
+/// ([`TASK_BIN_ENV`], then `PATH`, then [`FALLBACK_TASK_DIRS`]). Task identifiers are always
+/// passed as separate arguments: a filter on several tasks gets one argument per UUID, never a
+/// comma-joined list (see `lookup_ids_by_uuids`).
 #[derive(Debug, Clone)]
 pub struct TaskwarriorClient {
+    /// Binary to run: a bare name looked up on `PATH` at spawn time, or a path.
     pub task_bin: PathBuf,
+    /// Arguments placed before the fixed overrides, e.g. `rc:<file>` and
+    /// `rc.data.location=<dir>` for an isolated store ([`Self::with_isolated_store`]).
     pub extra_rc: Vec<String>,
+    /// Deadline for each `task` invocation (`DEFAULT_TASK_TIMEOUT` unless a test shortens it).
+    pub timeout: Duration,
+    /// Number of `task` processes run through `run_raw` since the last reset, for perf records.
     call_counter: Arc<AtomicUsize>,
+}
+
+/// Environment variable that pins the Taskwarrior binary.
+pub const TASK_BIN_ENV: &str = "TASKVOICE_TASK_BIN";
+
+/// Directories searched for `task` when it is not on `PATH`: where Homebrew (Apple silicon and
+/// Intel) and system packages install it. Global-hotkey daemons often start taskvoice with a
+/// minimal `PATH` that lacks them.
+pub const FALLBACK_TASK_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+/// The Taskwarrior binary to run: `pinned` (the value of [`TASK_BIN_ENV`]) when set; else the
+/// name `task`, looked up on `PATH` when run, if `path` (the value of `PATH`) has it; else the
+/// first `task` executable in `fallback_dirs`; else the name `task`, which then fails with
+/// [`TaskwarriorError::NotFound`].
+pub fn resolve_task_bin(
+    pinned: Option<std::ffi::OsString>,
+    path: Option<std::ffi::OsString>,
+    fallback_dirs: &[PathBuf],
+) -> PathBuf {
+    if let Some(pinned) = pinned.filter(|p| !p.to_string_lossy().trim().is_empty()) {
+        return PathBuf::from(pinned);
+    }
+    let on_path = path
+        .as_deref()
+        .is_some_and(|p| find_executable(std::env::split_paths(p), "task").is_some());
+    if !on_path && let Some(found) = find_executable(fallback_dirs.iter().cloned(), "task") {
+        return found;
+    }
+    PathBuf::from("task")
+}
+
+/// The first `dir/name` among `dirs` that is an executable file.
+pub fn find_executable(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 impl Default for TaskwarriorClient {
     fn default() -> Self {
-        let bin = std::env::var("TASKVOICE_TASK_BIN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("task"));
+        let fallback_dirs: Vec<PathBuf> = FALLBACK_TASK_DIRS.iter().map(PathBuf::from).collect();
+        let bin = resolve_task_bin(
+            std::env::var_os(TASK_BIN_ENV),
+            std::env::var_os("PATH"),
+            &fallback_dirs,
+        );
         Self {
             task_bin: bin,
             extra_rc: Vec::new(),
+            timeout: DEFAULT_TASK_TIMEOUT,
             call_counter: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -961,8 +1382,22 @@ impl TaskwarriorClient {
                 format!("rc:{}", taskrc.display()),
                 format!("rc.data.location={}", data_dir.display()),
             ],
+            timeout: DEFAULT_TASK_TIMEOUT,
             call_counter: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Absolute path of the binary this client runs, if it exists: `task_bin` itself when it is
+    /// a path, else the first match for the name on `PATH`.
+    pub fn resolved_bin_path(&self) -> Option<PathBuf> {
+        if self.task_bin.components().count() > 1 {
+            return is_executable_file(&self.task_bin)
+                .then(|| std::path::absolute(&self.task_bin).ok())
+                .flatten();
+        }
+        let name = self.task_bin.to_str()?;
+        find_executable(std::env::split_paths(&std::env::var_os("PATH")?), name)
+            .and_then(|p| std::path::absolute(p).ok())
     }
 
     pub fn call_count(&self) -> usize {
@@ -973,7 +1408,7 @@ impl TaskwarriorClient {
         self.call_counter.store(0, Ordering::Relaxed);
     }
 
-    fn run_raw(&self, args: &[String]) -> Result<std::process::Output, TaskwarriorError> {
+    fn run_raw(&self, args: &[String]) -> Result<Output, TaskwarriorError> {
         self.call_counter.fetch_add(1, Ordering::Relaxed);
         let mut cmd = Command::new(&self.task_bin);
         for rc in &self.extra_rc {
@@ -984,23 +1419,33 @@ impl TaskwarriorClient {
         cmd.arg("rc.context=none");
         cmd.args(args);
         cmd.env("LC_ALL", "C");
+        self.run_with_deadline(&mut cmd)
+    }
 
-        cmd.output().map_err(|source| TaskwarriorError::NotFound {
-            bin: self.task_bin.clone(),
-            source,
+    /// Run a prepared `task` command under `self.timeout`, mapping spawn and deadline failures
+    /// to typed errors (only a missing binary is reported as `NotFound`).
+    fn run_with_deadline(&self, cmd: &mut Command) -> Result<Output, TaskwarriorError> {
+        output_with_deadline(cmd, self.timeout).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => TaskwarriorError::NotFound {
+                bin: self.task_bin.clone(),
+                error,
+            },
+            std::io::ErrorKind::TimedOut => TaskwarriorError::TimedOut {
+                bin: self.task_bin.clone(),
+                timeout: self.timeout,
+            },
+            _ => TaskwarriorError::Spawn {
+                bin: self.task_bin.clone(),
+                error,
+            },
         })
     }
 
     /// Query installed Taskwarrior version (`task --version`).
     pub fn version(&self) -> Result<String, TaskwarriorError> {
-        let output = Command::new(&self.task_bin)
-            .arg("--version")
-            .env("LC_ALL", "C")
-            .output()
-            .map_err(|source| TaskwarriorError::NotFound {
-                bin: self.task_bin.clone(),
-                source,
-            })?;
+        let mut cmd = Command::new(&self.task_bin);
+        cmd.arg("--version").env("LC_ALL", "C");
+        let output = self.run_with_deadline(&mut cmd)?;
         if !output.status.success() {
             return Err(TaskwarriorError::CommandFailed {
                 code: output.status.code(),
@@ -1035,6 +1480,42 @@ impl TaskwarriorClient {
         project: Option<&str>,
         status: Option<&str>,
         tag: Option<&str>,
+    ) -> Result<Vec<TwTask>, TaskwarriorError> {
+        self.export_tasks_filtered(project, status, tag, None)
+    }
+
+    /// Completed tasks (carrying `tag`, when given) completed at or after `since`, newest first
+    /// (see [`TwTask::completed_at`]).
+    ///
+    /// `task export` lists tasks in the order they were added, and a store collects years of
+    /// them, so the cutoff is also passed to Taskwarrior to keep the export small. That filter
+    /// starts a day early, so that no time-zone or rounding difference in Taskwarrior's date
+    /// handling can leave a task out; the cutoff applied here afterwards decides.
+    pub fn export_completed_since(
+        &self,
+        project: Option<&str>,
+        tag: Option<&str>,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TwTask>, TaskwarriorError> {
+        let prefilter_from = (since - chrono::Duration::days(1))
+            .format(TW_UTC_FORMAT)
+            .to_string();
+        let prefilter = format!("(end.after:{prefilter_from} or entry.after:{prefilter_from})");
+        let mut tasks =
+            self.export_tasks_filtered(project, Some("completed"), tag, Some(&prefilter))?;
+        let cutoff = since.format(TW_UTC_FORMAT).to_string();
+        tasks.retain(|t| t.completed_at() >= cutoff.as_str());
+        tasks.sort_by(|a, b| b.completed_at().cmp(a.completed_at()));
+        Ok(tasks)
+    }
+
+    /// [`Self::export_tasks`] with an extra raw Taskwarrior filter expression (one argument).
+    fn export_tasks_filtered(
+        &self,
+        project: Option<&str>,
+        status: Option<&str>,
+        tag: Option<&str>,
+        extra_filter: Option<&str>,
     ) -> Result<Vec<TwTask>, TaskwarriorError> {
         let mut args = vec![
             "rc.verbose=nothing".to_string(),
@@ -1081,6 +1562,9 @@ impl TaskwarriorClient {
                 })?;
                 args.push(format!("+{t}"));
             }
+        }
+        if let Some(filter) = extra_filter {
+            args.push(filter.to_string());
         }
         args.push("export".to_string());
 
@@ -1147,45 +1631,41 @@ impl TaskwarriorClient {
     }
 
     /// List existing projects from Taskwarrior.
-    pub fn list_projects(&self) -> Vec<String> {
-        let args = vec![
-            "rc.verbose=nothing".to_string(),
-            "rc.gc=0".to_string(),
-            "rc.recurrence=no".to_string(),
-            "_projects".to_string(),
-        ];
-        let Ok(out) = self.run_raw(&args) else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        String::from_utf8_lossy(&out.stdout)
+    pub fn list_projects(&self) -> Result<Vec<String>, TaskwarriorError> {
+        Ok(self
+            .run_read_query("_projects")?
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .collect()
+            .collect())
     }
 
     /// List existing tags from Taskwarrior (excluding virtual tags).
-    pub fn list_tags(&self) -> Vec<String> {
+    pub fn list_tags(&self) -> Result<Vec<String>, TaskwarriorError> {
+        Ok(self
+            .run_read_query("_tags")?
+            .lines()
+            .filter_map(sanitize_tag)
+            .collect())
+    }
+
+    /// Run a read-only helper command such as `_projects` and return its standard output.
+    fn run_read_query(&self, command: &str) -> Result<String, TaskwarriorError> {
         let args = vec![
             "rc.verbose=nothing".to_string(),
             "rc.gc=0".to_string(),
             "rc.recurrence=no".to_string(),
-            "_tags".to_string(),
+            command.to_string(),
         ];
-        let Ok(out) = self.run_raw(&args) else {
-            return Vec::new();
-        };
+        let out = self.run_raw(&args)?;
         if !out.status.success() {
-            return Vec::new();
+            return Err(TaskwarriorError::CommandFailed {
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
         }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(sanitize_tag)
-            .collect()
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// Summarize pending/active/overdue/waiting/stale counts grouped by project across all projects.
@@ -1232,8 +1712,9 @@ impl TaskwarriorClient {
         Ok(rows)
     }
 
-    /// Commit a single structured item (`add`, `log`, or mutation) without per-item ID export
-    /// lookup when `resolve_id_immediately` is false (used by `commit_batch_with_source` to batch ID lookups).
+    /// Commit a single structured item (`add`, `log`, or a change to an existing task), looking
+    /// up a new todo's working ID right away. Not recorded in undo history; batches go through
+    /// [`Self::commit_batch_with_source`], which defers the ID lookups to one export.
     pub fn commit_item(
         &self,
         item: &StructuredItem,
@@ -1251,6 +1732,8 @@ impl TaskwarriorClient {
         match item.kind {
             ItemKind::Complete => {
                 let target = item.target.as_deref().unwrap_or("");
+                // `task done` drops `start`; the snapshot lets undo restart an active task.
+                let prior_state = self.fetch_task(target)?.as_ref().map(PriorTaskState::from);
                 let receipt = self.complete_task_receipt(target)?;
                 let mut warning = None;
                 let mut annotation = None;
@@ -1261,7 +1744,7 @@ impl TaskwarriorClient {
                     }
                 }
                 return Ok(CommittedItem {
-                    kind: ItemKind::Complete,
+                    kind: CommittedKind::Complete,
                     id: receipt.id,
                     uuid: Some(receipt.uuid),
                     description: receipt.description,
@@ -1272,7 +1755,7 @@ impl TaskwarriorClient {
                     tags: vec![],
                     annotation,
                     warning,
-                    prior_state: None,
+                    prior_state,
                 });
             }
             ItemKind::Annotate => {
@@ -1280,7 +1763,7 @@ impl TaskwarriorClient {
                 let (uuid, id, desc) = self.resolve_task_identity(target)?;
                 self.annotate_task(&uuid, item.description.trim())?;
                 return Ok(CommittedItem {
-                    kind: ItemKind::Annotate,
+                    kind: CommittedKind::Annotate,
                     id,
                     uuid: Some(uuid),
                     description: desc,
@@ -1310,7 +1793,7 @@ impl TaskwarriorClient {
                 };
                 let receipt = self.update_task_receipt(target, &update, &opts.default_due_time)?;
                 return Ok(CommittedItem {
-                    kind: ItemKind::Update,
+                    kind: CommittedKind::Update,
                     id: receipt.id,
                     uuid: Some(receipt.uuid),
                     description: receipt.description,
@@ -1329,7 +1812,7 @@ impl TaskwarriorClient {
                 let prior_state = self.fetch_task(target)?.as_ref().map(PriorTaskState::from);
                 let receipt = self.start_task(target)?;
                 return Ok(CommittedItem {
-                    kind: ItemKind::Start,
+                    kind: CommittedKind::Start,
                     id: receipt.id,
                     uuid: Some(receipt.uuid),
                     description: receipt.description,
@@ -1348,7 +1831,7 @@ impl TaskwarriorClient {
                 let prior_state = self.fetch_task(target)?.as_ref().map(PriorTaskState::from);
                 let receipt = self.stop_task(target)?;
                 return Ok(CommittedItem {
-                    kind: ItemKind::Stop,
+                    kind: CommittedKind::Stop,
                     id: receipt.id,
                     uuid: Some(receipt.uuid),
                     description: receipt.description,
@@ -1452,7 +1935,7 @@ impl TaskwarriorClient {
         }
 
         Ok(CommittedItem {
-            kind: item.kind,
+            kind: item.kind.into(),
             id,
             uuid,
             description: item.description.trim().to_string(),
@@ -1503,9 +1986,16 @@ impl TaskwarriorClient {
     }
 
     /// Batch-resolve working numeric IDs for multiple UUIDs in a single `task export` call.
-    fn lookup_ids_by_uuids(&self, uuids: &[String]) -> HashMap<String, u64> {
+    ///
+    /// Each UUID is its own filter argument: Taskwarrior 3.x rejects or misparses a single
+    /// comma-joined UUID list (`Cannot subtract strings`). A UUID missing from the result simply
+    /// has no working ID (e.g. it was already completed); a failed export is an error.
+    fn lookup_ids_by_uuids(
+        &self,
+        uuids: &[String],
+    ) -> Result<HashMap<String, u64>, TaskwarriorError> {
         if uuids.is_empty() {
-            return HashMap::new();
+            return Ok(HashMap::new());
         }
         let mut args = vec![
             "rc.verbose=nothing".to_string(),
@@ -1513,21 +2003,22 @@ impl TaskwarriorClient {
             "rc.gc=0".to_string(),
             "rc.recurrence=no".to_string(),
         ];
-        args.push(uuids.join(","));
-        args.push("export".to_string());
-        let Ok(out) = self.run_raw(&args) else {
-            return HashMap::new();
-        };
-        if !out.status.success() {
-            return HashMap::new();
+        for uuid in uuids {
+            args.push(validate_task_identifier(uuid)?);
         }
-        let Ok(tasks) = serde_json::from_slice::<Vec<TwTask>>(&out.stdout) else {
-            return HashMap::new();
-        };
-        tasks
+        args.push("export".to_string());
+        let out = self.run_raw(&args)?;
+        if !out.status.success() {
+            return Err(TaskwarriorError::CommandFailed {
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        let tasks: Vec<TwTask> = serde_json::from_slice(&out.stdout)?;
+        Ok(tasks
             .into_iter()
             .filter_map(|t| t.id.filter(|&id| id > 0).map(|id| (t.uuid, id)))
-            .collect()
+            .collect())
     }
 
     /// Commit a batch of items and record them in `history.jsonl` for `taskvoice undo`.
@@ -1564,9 +2055,15 @@ impl TaskwarriorClient {
         Ok(())
     }
 
-    /// Pre-validate every item in the batch, execute commits, batch-resolve working IDs in one
-    /// call, suppress raw transcript annotations across mixed-project batches, and persist even
-    /// partial commits into `flock`-protected `history.jsonl` so no created task is ever orphaned.
+    /// Commit `items` in order and record what was committed in `history.jsonl` as one batch
+    /// labelled `source`.
+    ///
+    /// Every item is validated before the first write, so an invalid item fails the batch with
+    /// nothing written. The batch stops at the first Taskwarrior failure; the items committed
+    /// before it are still recorded, and returned in [`TaskwarriorError::PartialBatch`] with the
+    /// rest. When the new todos and findings go to more than one project, no transcript
+    /// annotation is added, so speech about one project does not land on another's tasks.
+    /// Missing working IDs of new todos are looked up in one export at the end.
     pub fn commit_batch_with_source(
         &self,
         items: &[StructuredItem],
@@ -1607,20 +2104,33 @@ impl TaskwarriorClient {
             }
         }
 
-        // Batch-resolve numeric IDs for all newly created todos missing an ID (1 subprocess total).
+        // Working IDs of new todos whose receipt lacked one, in a single export.
         let need_ids: Vec<String> = committed
             .iter()
-            .filter(|c| c.kind == ItemKind::Todo && c.id.is_none())
+            .filter(|c| c.kind == CommittedKind::Todo && c.id.is_none())
             .filter_map(|c| c.uuid.clone())
             .collect();
         if !need_ids.is_empty() {
-            let resolved = self.lookup_ids_by_uuids(&need_ids);
-            for item in &mut committed {
-                if item.id.is_none()
-                    && let Some(ref u) = item.uuid
-                    && let Some(&id) = resolved.get(u)
-                {
-                    item.id = Some(id);
+            match self.lookup_ids_by_uuids(&need_ids) {
+                Ok(resolved) => {
+                    for item in &mut committed {
+                        if item.id.is_none()
+                            && let Some(ref u) = item.uuid
+                            && let Some(&id) = resolved.get(u)
+                        {
+                            item.id = Some(id);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // The tasks were saved; only their working IDs are unknown. Say so on each
+                    // affected item instead of silently printing them without `#id`.
+                    let msg = format!("saved, but looking up its working task ID failed: {e}");
+                    for item in &mut committed {
+                        if item.uuid.as_ref().is_some_and(|u| need_ids.contains(u)) {
+                            append_warning(&mut item.warning, &msg);
+                        }
+                    }
                 }
             }
         }
@@ -1633,13 +2143,13 @@ impl TaskwarriorClient {
                     source: source.map(ToString::to_string),
                     project: effective_opts.default_project.clone(),
                     finding_tag: effective_opts.finding_tag.clone(),
-                    items: committed.clone(),
+                    items: committed,
                 };
                 let history_warning = append_undo_batch(state_dir, &partial_batch)
                     .err()
                     .map(|e| format!("failed to persist partial undo history: {e}"));
                 return Err(TaskwarriorError::PartialBatch {
-                    committed: committed.len(),
+                    committed_batch: Box::new(partial_batch),
                     remaining: items[failed_idx..].to_vec(),
                     history_warning,
                     reason: err.to_string(),
@@ -1656,17 +2166,93 @@ impl TaskwarriorClient {
             finding_tag: effective_opts.finding_tag.clone(),
             items: committed,
         };
-        if let Err(e) = append_undo_batch(state_dir, &batch)
-            && let Some(first) = batch.items.first_mut()
+        record_committed_batch(state_dir, &mut batch);
+        Ok(batch)
+    }
+
+    /// Apply one [`DirectChange`] to an existing task and record it in `history.jsonl` as its
+    /// own batch labelled `source`, so `taskvoice undo` reverts exactly this change.
+    ///
+    /// `opts` supplies the due-date default time, the batch's project and finding tag. A failed
+    /// history write after a successful change is reported as a warning on the item, never as an
+    /// error (the change already happened).
+    pub fn apply_recorded_change(
+        &self,
+        target: &str,
+        change: &DirectChange,
+        opts: &CommitOptions,
+        state_dir: &Path,
+        source: &str,
+    ) -> Result<UndoBatch, TaskwarriorError> {
+        if let DirectChange::Update(update) = change
+            && update.is_empty()
         {
-            // All Taskwarrior writes succeeded! Attach a visible warning rather than failing and
-            // tricking callers into replaying the entire batch as duplicates.
-            let msg = format!("committed to Taskwarrior, but undo history write failed: {e}");
-            first.warning = Some(match first.warning.take() {
-                Some(prev) => format!("{prev}; {msg}"),
-                None => msg,
+            return Err(TaskwarriorError::NoOpUpdate {
+                id: target.to_string(),
             });
         }
+        let task = self
+            .fetch_task(target)?
+            .ok_or_else(|| TaskwarriorError::CommandFailed {
+                code: Some(1),
+                stderr: format!("task `{target}` not found"),
+            })?;
+        let prior_state = Some(PriorTaskState::from(&task));
+        let mut item = CommittedItem {
+            kind: CommittedKind::Update,
+            id: task.id.filter(|&v| v > 0),
+            uuid: Some(task.uuid.clone()),
+            description: task.description.clone(),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+            annotation: None,
+            warning: None,
+            prior_state,
+        };
+        match change {
+            DirectChange::Update(update) => {
+                let receipt =
+                    self.update_task_receipt(&task.uuid, update, &opts.default_due_time)?;
+                item.description = receipt.description;
+                item.project = update.project.clone();
+                item.due = update.due.clone();
+                item.wait = update.wait.clone();
+                item.priority = update.priority.flatten();
+                item.tags = update.add_tags.clone();
+                if receipt.warning.is_none() {
+                    item.annotation = update
+                        .annotate
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                }
+                item.warning = receipt.warning;
+            }
+            DirectChange::Snooze { wait } => {
+                let normalized = normalize_due(wait, DEFAULT_WAIT_TIME)?;
+                self.snooze_task(&task.uuid, &normalized)?;
+                item.kind = CommittedKind::Snooze;
+                item.wait = Some(normalized);
+            }
+            DirectChange::Delete => {
+                self.delete_task(&task.uuid)?;
+                item.kind = CommittedKind::Delete;
+                item.project = task.project.clone();
+            }
+        }
+        let mut batch = UndoBatch {
+            batch_id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            source: Some(source.to_string()),
+            project: opts.default_project.clone(),
+            finding_tag: opts.finding_tag.clone(),
+            items: vec![item],
+        };
+        record_committed_batch(state_dir, &mut batch);
         Ok(batch)
     }
 
@@ -1912,8 +2498,9 @@ impl TaskwarriorClient {
     }
 
     /// Revert a single committed item by UUID.
-    /// Returns `Ok(true)` if the mutation was genuinely reverted, or `Ok(false)` if it was a
-    /// legacy non-reversible entry (no UUID or no stored prior state for `Update`).
+    /// Returns `Ok(true)` if the change was reverted (or is already undone), or `Ok(false)` if
+    /// the entry cannot be reverted: no UUID, no stored prior state for `Update` / `Snooze`, or
+    /// no recorded annotation for `Annotate`.
     pub fn revert_item(&self, item: &CommittedItem) -> Result<bool, TaskwarriorError> {
         let Some(uuid) = &item.uuid else {
             return Ok(false);
@@ -1921,7 +2508,7 @@ impl TaskwarriorClient {
         let validated = validate_task_identifier(uuid)?;
 
         match item.kind {
-            ItemKind::Todo => {
+            CommittedKind::Todo => {
                 if let Ok(Some(t)) = self.fetch_task(&validated)
                     && t.status == "deleted"
                 {
@@ -1951,7 +2538,7 @@ impl TaskwarriorClient {
                 }
                 Ok(true)
             }
-            ItemKind::Finding => {
+            CommittedKind::Finding => {
                 if let Ok(Some(t)) = self.fetch_task(&validated)
                     && t.status == "deleted"
                 {
@@ -1981,31 +2568,36 @@ impl TaskwarriorClient {
                 }
                 Ok(true)
             }
-            ItemKind::Complete => {
-                if let Ok(Some(t)) = self.fetch_task(&validated)
-                    && t.status == "pending"
-                {
-                    return Ok(true);
+            CommittedKind::Complete => {
+                let current = self.fetch_task(&validated)?;
+                if current.as_ref().is_none_or(|t| t.status != "pending") {
+                    self.set_status_pending(&validated)?;
+                    if let Some(ref note) = item.annotation {
+                        let _ = self.denotate_task(&validated, note);
+                    }
                 }
-                let args = vec![
-                    "rc.verbose=nothing".to_string(),
-                    validated.clone(),
-                    "modify".to_string(),
-                    "status:pending".to_string(),
-                ];
-                let out = self.run_raw(&args)?;
-                if !out.status.success() {
-                    return Err(TaskwarriorError::CommandFailed {
-                        code: out.status.code(),
-                        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                    });
-                }
-                if let Some(ref note) = item.annotation {
-                    let _ = self.denotate_task(&validated, note);
-                }
+                self.restart_if_was_active(&validated, item)?;
                 Ok(true)
             }
-            ItemKind::Start => {
+            CommittedKind::Delete => {
+                let current = self.fetch_task(&validated)?;
+                let Some(current) = current else {
+                    return Err(TaskwarriorError::CommandFailed {
+                        code: Some(1),
+                        stderr: format!("deleted task `{validated}` no longer exists (purged?)"),
+                    });
+                };
+                if current.status == "deleted" {
+                    self.set_status_pending(&validated)?;
+                }
+                self.restart_if_was_active(&validated, item)?;
+                Ok(true)
+            }
+            CommittedKind::Start => {
+                // Starting an already active task changed nothing, so there is nothing to undo.
+                if item.prior_state.as_ref().is_some_and(|p| p.was_active) {
+                    return Ok(true);
+                }
                 if let Ok(Some(t)) = self.fetch_task(&validated)
                     && !t.is_active()
                 {
@@ -2014,7 +2606,10 @@ impl TaskwarriorClient {
                 self.stop_task(&validated)?;
                 Ok(true)
             }
-            ItemKind::Stop => {
+            CommittedKind::Stop => {
+                if item.prior_state.as_ref().is_some_and(|p| !p.was_active) {
+                    return Ok(true);
+                }
                 if let Ok(Some(t)) = self.fetch_task(&validated)
                     && t.is_active()
                 {
@@ -2023,14 +2618,25 @@ impl TaskwarriorClient {
                 self.start_task(&validated)?;
                 Ok(true)
             }
-            ItemKind::Annotate => {
+            CommittedKind::Annotate => {
                 let Some(ref note) = item.annotation else {
                     return Ok(false);
                 };
                 self.denotate_task(&validated, note)?;
                 Ok(true)
             }
-            ItemKind::Update => {
+            CommittedKind::Snooze => {
+                let Some(ref prior) = item.prior_state else {
+                    return Ok(false);
+                };
+                let restore = TaskUpdate {
+                    wait: Some(prior.wait.clone().unwrap_or_default()),
+                    ..Default::default()
+                };
+                self.update_task_receipt(&validated, &restore, "23:59:59")?;
+                Ok(true)
+            }
+            CommittedKind::Update => {
                 let Some(ref prior) = item.prior_state else {
                     return Ok(false);
                 };
@@ -2060,17 +2666,68 @@ impl TaskwarriorClient {
                     annotate: None,
                 };
                 self.update_task_receipt(&validated, &restore, "23:59:59")?;
+                if let Some(ref note) = item.annotation {
+                    self.denotate_task(&validated, note)?;
+                }
                 Ok(true)
             }
         }
     }
 
+    /// `task <uuid> modify status:pending`: returns a completed or deleted task to pending
+    /// (Taskwarrior clears its `end` date and keeps `start` and `wait`).
+    fn set_status_pending(&self, validated_uuid: &str) -> Result<(), TaskwarriorError> {
+        let args = vec![
+            "rc.verbose=nothing".to_string(),
+            validated_uuid.to_string(),
+            "modify".to_string(),
+            "status:pending".to_string(),
+        ];
+        let out = self.run_raw(&args)?;
+        if !out.status.success() {
+            return Err(TaskwarriorError::CommandFailed {
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Restart a task that was active before `item`'s mutation and is no longer active now
+    /// (`task done` clears `start`). The restarted task gets a fresh start time.
+    fn restart_if_was_active(
+        &self,
+        validated_uuid: &str,
+        item: &CommittedItem,
+    ) -> Result<(), TaskwarriorError> {
+        if !item.prior_state.as_ref().is_some_and(|p| p.was_active) {
+            return Ok(());
+        }
+        if self
+            .fetch_task(validated_uuid)?
+            .is_some_and(|t| !t.is_active())
+        {
+            self.start_task(validated_uuid)?;
+        }
+        Ok(())
+    }
+
     /// Undo the most recently committed batch from `flock`-protected `history.jsonl`.
-    /// Reverts items in reverse order; if an error occurs mid-batch, rewrites the batch with ONLY
-    /// the remaining un-reverted items so subsequent `undo` calls never wedge on already-reverted work.
-    pub fn undo_last_batch(&self, state_dir: &Path) -> Result<Option<UndoBatch>, TaskwarriorError> {
+    /// Reverts items in reverse order. Every item is attempted; if any fails, the batch is
+    /// rewritten with only the items that failed, so the next `undo` does not repeat the ones
+    /// already reverted.
+    /// Damage noticed in the history file (unreadable newer lines, a failed rewrite) is reported in
+    /// `UndoBatchReport::history_warnings` or `TaskwarriorError::UndoIncomplete`, never dropped.
+    pub fn undo_last_batch(
+        &self,
+        state_dir: &Path,
+    ) -> Result<Option<UndoBatchReport>, TaskwarriorError> {
         let _lock = acquire_history_lock(state_dir)?;
-        let Some(mut batch) = peek_last_undo_batch_unlocked(state_dir)? else {
+        let Some(UndoBatchReport {
+            mut batch,
+            mut history_warnings,
+        }) = peek_last_undo_batch_unlocked(state_dir)?
+        else {
             return Ok(None);
         };
         let mut remaining_indices = Vec::new();
@@ -2100,13 +2757,34 @@ impl TaskwarriorClient {
                 .into_iter()
                 .map(|i| batch.items[i].clone())
                 .collect();
-            let _ = replace_undo_batch_unlocked(state_dir, &batch.batch_id, &un_reverted);
-            return Err(err);
+            if let Err(e) = replace_undo_batch_unlocked(state_dir, &batch.batch_id, &un_reverted) {
+                history_warnings.push(format!(
+                    "could not record which items of batch {} were already reverted, so the next undo will retry all of them: {e}",
+                    short_id(&batch.batch_id)
+                ));
+            }
+            return Err(TaskwarriorError::UndoIncomplete {
+                reason: err.to_string(),
+                history_warnings,
+            });
         }
 
         remove_undo_batch_unlocked(state_dir, &batch.batch_id)?;
-        Ok(Some(batch))
+        Ok(Some(UndoBatchReport {
+            batch,
+            history_warnings,
+        }))
     }
+}
+
+/// The batch `undo` acts on, plus any damage noticed in `history.jsonl` along the way.
+/// Serializes as the batch's own fields with an extra `history_warnings` array when non-empty.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UndoBatchReport {
+    #[serde(flatten)]
+    pub batch: UndoBatch,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub history_warnings: Vec<String>,
 }
 
 pub fn history_path(state_dir: &Path) -> PathBuf {
@@ -2164,14 +2842,36 @@ fn acquire_history_lock(state_dir: &Path) -> Result<FileLockGuard, TaskwarriorEr
     Ok(FileLockGuard { file })
 }
 
+/// Batches kept in `history.jsonl`; older ones can no longer be undone.
 const MAX_HISTORY_LINES: usize = 2_000;
+/// `append_undo_batch` lets the history grow this far past `MAX_HISTORY_LINES` before trimming
+/// back to the cap, so the file is rewritten once per this many appends rather than every time.
+const HISTORY_TRIM_MARGIN: usize = 200;
 
 pub fn append_undo_batch(state_dir: &Path, batch: &UndoBatch) -> Result<(), TaskwarriorError> {
     let _lock = acquire_history_lock(state_dir)?;
     let path = history_path(state_dir);
 
-    // If a prior crash left an unterminated fragment at the tail of `history.jsonl`,
-    // emit a separating newline first so this valid batch is never glued onto the torn line!
+    let existing_lines = match fs::read(&path) {
+        Ok(bytes) => bytes
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.trim_ascii().is_empty())
+            .count(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    if existing_lines >= MAX_HISTORY_LINES + HISTORY_TRIM_MARGIN {
+        let mut kept = read_history_lines(&path)?;
+        kept.push(serde_json::to_string(batch)?);
+        kept.drain(..kept.len().saturating_sub(MAX_HISTORY_LINES));
+        let mut out = kept.join("\n");
+        out.push('\n');
+        write_private_file_atomic(&path, out.as_bytes(), true)?;
+        return Ok(());
+    }
+
+    // If a crash left an unterminated fragment at the end of `history.jsonl`, start with a
+    // newline so this batch is not glued onto the torn line.
     let needs_leading_newline = if let Ok(mut f) = File::open(&path)
         && let Ok(meta) = f.metadata()
         && meta.len() > 0
@@ -2196,7 +2896,7 @@ pub fn append_undo_batch(state_dir: &Path, batch: &UndoBatch) -> Result<(), Task
     Ok(())
 }
 
-pub fn peek_last_undo_batch(state_dir: &Path) -> Result<Option<UndoBatch>, TaskwarriorError> {
+pub fn peek_last_undo_batch(state_dir: &Path) -> Result<Option<UndoBatchReport>, TaskwarriorError> {
     let _lock = acquire_history_lock(state_dir)?;
     peek_last_undo_batch_unlocked(state_dir)
 }
@@ -2210,16 +2910,29 @@ fn read_history_lines(path: &Path) -> Result<Vec<String>, TaskwarriorError> {
         .collect())
 }
 
-fn peek_last_undo_batch_unlocked(state_dir: &Path) -> Result<Option<UndoBatch>, TaskwarriorError> {
+/// Return the newest parseable batch. Unreadable lines after it are skipped rather than wedging
+/// undo permanently, but reported: they may be a newer batch that this undo will not touch.
+fn peek_last_undo_batch_unlocked(
+    state_dir: &Path,
+) -> Result<Option<UndoBatchReport>, TaskwarriorError> {
     let path = history_path(state_dir);
     if !path.exists() {
         return Ok(None);
     }
     let lines = read_history_lines(&path)?;
-    // Skip blank or truncated/corrupt lines rather than wedging undo permanently.
-    for line in lines.iter().rev() {
+    for (skipped, line) in lines.iter().rev().enumerate() {
         if let Ok(batch) = serde_json::from_str::<UndoBatch>(line) {
-            return Ok(Some(batch));
+            let mut history_warnings = Vec::new();
+            if skipped > 0 {
+                history_warnings.push(format!(
+                    "skipped {skipped} unreadable line(s) at the end of {}; they may hold a newer batch that this undo does not revert",
+                    path.display()
+                ));
+            }
+            return Ok(Some(UndoBatchReport {
+                batch,
+                history_warnings,
+            }));
         }
     }
     Ok(None)
@@ -2297,13 +3010,117 @@ pub fn pop_last_undo_batch(state_dir: &Path) -> Result<Option<UndoBatch>, Taskwa
     let Some(last) = peek_last_undo_batch_unlocked(state_dir)? else {
         return Ok(None);
     };
-    remove_undo_batch_unlocked(state_dir, &last.batch_id)
+    remove_undo_batch_unlocked(state_dir, &last.batch.batch_id)
+}
+
+/// Guard for unit tests that need a real `task` binary. Panics under CI (which installs
+/// Taskwarrior on purpose) and otherwise prints a visible skip notice, written straight to the
+/// stderr handle so the test harness does not capture it.
+#[cfg(test)]
+pub(crate) fn task_available_for_tests(test_name: &str) -> bool {
+    let installed = Command::new("task")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if installed {
+        return true;
+    }
+    if std::env::var_os("CI").is_some() {
+        panic!("Taskwarrior (`task`) is required in CI; refusing to skip `{test_name}`");
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIPPED (task not installed): {test_name}"
+    );
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A file named `task` in `dir` with the given mode; never run.
+    #[cfg(unix)]
+    fn substitute_task(dir: &Path, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).unwrap();
+        let bin = dir.join("task");
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(mode)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_missing_from_path_is_found_in_the_well_known_install_locations() {
+        let tmp = TempDir::new().unwrap();
+        let empty_path_dir = tmp.path().join("minimal-path");
+        fs::create_dir_all(&empty_path_dir).unwrap();
+        let fallback = tmp.path().join("homebrew-bin");
+        let fallback_task = substitute_task(&fallback, 0o755);
+        let minimal_path = Some(std::env::join_paths([&empty_path_dir]).unwrap());
+
+        // A hotkey daemon's minimal PATH lacks `task`: the install location is used instead.
+        assert_eq!(
+            resolve_task_bin(None, minimal_path.clone(), std::slice::from_ref(&fallback)),
+            fallback_task
+        );
+        // No PATH at all behaves the same.
+        assert_eq!(
+            resolve_task_bin(None, None, std::slice::from_ref(&fallback)),
+            fallback_task
+        );
+
+        // `task` on PATH keeps the bare name, so the lookup happens exactly as before.
+        let on_path_dir = tmp.path().join("user-bin");
+        substitute_task(&on_path_dir, 0o755);
+        let path_with_task = Some(std::env::join_paths([&empty_path_dir, &on_path_dir]).unwrap());
+        assert_eq!(
+            resolve_task_bin(None, path_with_task, std::slice::from_ref(&fallback)),
+            PathBuf::from("task")
+        );
+
+        // TASKVOICE_TASK_BIN wins over everything; a blank value is ignored.
+        let pinned = tmp.path().join("pinned/task");
+        assert_eq!(
+            resolve_task_bin(
+                Some(pinned.clone().into_os_string()),
+                minimal_path.clone(),
+                std::slice::from_ref(&fallback)
+            ),
+            pinned
+        );
+        assert_eq!(
+            resolve_task_bin(
+                Some(" ".into()),
+                minimal_path.clone(),
+                std::slice::from_ref(&fallback)
+            ),
+            fallback_task
+        );
+
+        // A non-executable file is not a match; nothing found keeps the name for a NotFound error.
+        let not_executable = tmp.path().join("not-executable");
+        substitute_task(&not_executable, 0o644);
+        assert_eq!(
+            resolve_task_bin(None, minimal_path, &[not_executable]),
+            PathBuf::from("task")
+        );
+
+        // The resolved absolute path of a client pointed at a path is that path.
+        let client = TaskwarriorClient {
+            task_bin: fallback_task.clone(),
+            ..TaskwarriorClient::default()
+        };
+        assert_eq!(client.resolved_bin_path(), Some(fallback_task));
+        let missing = TaskwarriorClient {
+            task_bin: tmp.path().join("no-such-task"),
+            ..TaskwarriorClient::default()
+        };
+        assert_eq!(missing.resolved_bin_path(), None);
+    }
 
     #[test]
     fn normalize_due_handles_date_only_datetimes_and_dst_offsets() {
@@ -2319,7 +3136,7 @@ mod tests {
             normalize_due("2026-12-11T14:30", "23:59:59").unwrap(),
             "2026-12-11T14:30:00"
         );
-        // DST fold instants in Europe/Berlin remain distinct UTC timestamps!
+        // DST fold instants in Europe/Berlin remain distinct UTC timestamps.
         let fold_a = normalize_due("2026-10-25T02:30:00+02:00", "23:59:59").unwrap();
         let fold_b = normalize_due("2026-10-25T02:30:00+01:00", "23:59:59").unwrap();
         assert_ne!(fold_a, fold_b);
@@ -2463,16 +3280,19 @@ mod tests {
         append_undo_batch(tmp.path(), &batch1).unwrap();
         append_undo_batch(tmp.path(), &batch2).unwrap();
 
-        // Append a corrupt trailing line — peek must still recover b2!
+        // Append a corrupt trailing line; peek must still recover b2.
         let mut f = OpenOptions::new()
             .append(true)
             .open(history_path(tmp.path()))
             .unwrap();
         writeln!(f, "{{\"truncated\": ").unwrap();
 
+        let peeked = peek_last_undo_batch(tmp.path()).unwrap().unwrap();
+        assert_eq!(peeked.batch.batch_id, "b2");
         assert_eq!(
-            peek_last_undo_batch(tmp.path()).unwrap().unwrap().batch_id,
-            "b2"
+            peeked.history_warnings.len(),
+            1,
+            "corrupt tail must be reported"
         );
         // Removing b1 specifically leaves b2 intact.
         remove_undo_batch_unlocked(tmp.path(), "b1").unwrap();
@@ -2487,7 +3307,7 @@ mod tests {
     fn identifier_validation_canonicalizes_uuids_and_blocks_injection() {
         assert_eq!(validate_task_identifier("42").unwrap(), "42");
         assert_eq!(validate_task_identifier("#7").unwrap(), "7");
-        // Compact/braced UUID forms are canonicalized to hyphenated lowercase!
+        // Compact/braced UUID forms are canonicalized to hyphenated lowercase.
         assert_eq!(
             validate_task_identifier("123E4567E89B12D3A456426614174000").unwrap(),
             "123e4567-e89b-12d3-a456-426614174000"
@@ -2520,7 +3340,9 @@ mod tests {
 
     #[test]
     fn real_taskwarrior_exact_project_isolation_annotations_and_undo_if_installed() {
-        if Command::new("task").arg("--version").output().is_err() {
+        if !task_available_for_tests(
+            "real_taskwarrior_exact_project_isolation_annotations_and_undo_if_installed",
+        ) {
             return;
         }
         let tmp = TempDir::new().unwrap();
@@ -2560,7 +3382,7 @@ mod tests {
                         project: None,
                         due: None,
                         wait: None,
-                        priority: Some(Priority::H), // must be cleared on Finding receipt!
+                        priority: Some(Priority::H), // must be cleared on Finding receipt
                         tags: vec![],
                     },
                 ],
@@ -2572,7 +3394,7 @@ mod tests {
         assert!(batch.items[0].id.is_some());
         assert_eq!(batch.items[1].priority, None);
 
-        // Sibling project `paper-private` MUST NOT leak into `paper` export!
+        // Sibling project `paper-private` must not leak into the `paper` export.
         tw.commit_item(
             &StructuredItem {
                 kind: ItemKind::Todo,
@@ -2587,7 +3409,7 @@ mod tests {
             &CommitOptions::default(),
         )
         .unwrap();
-        // Subproject `paper.sub` SHOULD match `paper`!
+        // Subproject `paper.sub` matches `paper`.
         tw.commit_item(
             &StructuredItem {
                 kind: ItemKind::Todo,
@@ -2623,7 +3445,7 @@ mod tests {
                 .any(|t| t.description == "Secret sibling task")
         );
 
-        // Verify git provenance + transcript annotations landed on the Finding!
+        // The git and transcript annotations landed on the finding.
         let findings = tw
             .export_tasks(Some("paper"), Some("completed"), Some("finding"))
             .unwrap();
@@ -2648,7 +3470,8 @@ mod tests {
 
         // Undo the initial batch cleanly.
         let undone = tw.undo_last_batch(&state).unwrap().unwrap();
-        assert_eq!(undone.items.len(), 2);
+        assert_eq!(undone.batch.items.len(), 2);
+        assert!(undone.history_warnings.is_empty());
     }
 
     #[test]
@@ -2749,12 +3572,16 @@ mod tests {
         let popped = pop_last_undo_batch(state).unwrap().unwrap();
         assert_eq!(popped.batch_id, "batch-2");
         let prev = peek_last_undo_batch(state).unwrap().unwrap();
-        assert_eq!(prev.batch_id, "batch-1");
+        assert_eq!(prev.batch.batch_id, "batch-1");
+        // The torn fragment now sits after batch-1, so acting on batch-1 must say so.
+        assert_eq!(prev.history_warnings.len(), 1);
     }
 
     #[test]
     fn precommit_validation_global_project_mixed_transcript_and_real_undo() {
-        if Command::new("task").arg("--version").output().is_err() {
+        if !task_available_for_tests(
+            "precommit_validation_global_project_mixed_transcript_and_real_undo",
+        ) {
             return;
         }
         let tmp = TempDir::new().unwrap();
@@ -2763,7 +3590,7 @@ mod tests {
         let taskrc = tmp.path().join("taskrc");
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&state).unwrap();
-        // Set default.project=work in taskrc to prove `--global` overrides it!
+        // Set default.project=work in taskrc to prove `--global` overrides it.
         fs::write(
             &taskrc,
             format!("data.location={}\ndefault.project=work\n", data.display()),
@@ -2772,7 +3599,7 @@ mod tests {
 
         let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
 
-        // 1. Pre-commit validation rejects [valid Todo, empty Update] with ZERO TW writes.
+        // Pre-commit validation rejects [valid Todo, empty Update] with no Taskwarrior write.
         let invalid_batch = vec![
             StructuredItem {
                 kind: ItemKind::Todo,
@@ -2805,7 +3632,7 @@ mod tests {
                 .is_empty()
         );
 
-        // 2. `--global` (`project: Some("")`) clears `default.project=work` cleanly.
+        // `--global` (`project: Some("")`) clears `default.project=work` cleanly.
         let global_opts = CommitOptions {
             default_project: Some("work".into()),
             ..Default::default()
@@ -2834,7 +3661,7 @@ mod tests {
             "--global must clear default.project"
         );
 
-        // 3. Mixed-project batch suppresses `raw_transcript` annotation to prevent cross-project leaks.
+        // Mixed-project batch suppresses `raw_transcript` annotation to prevent cross-project leaks.
         let mixed_opts = CommitOptions {
             default_project: Some("alpha".into()),
             raw_transcript: Some("secret alpha and beta combined speech".into()),
@@ -2880,7 +3707,7 @@ mod tests {
             );
         }
 
-        // 4. Real undo for Update, Annotate, and Start!
+        // Undo reverts Update, Annotate and Start.
         tw.commit_batch_with_source(
             &[
                 StructuredItem {
@@ -2931,10 +3758,10 @@ mod tests {
                 .any(|a| a.description == "Remember oat milk")
         );
 
-        // Undo MUST restore description, priority, tags, remove annotation, and stop active timer!
+        // Undo restores description, priority and tags, removes the annotation and stops the timer.
         let undone = tw.undo_last_batch(&state).unwrap().unwrap();
-        assert_eq!(undone.items.len(), 3);
-        assert!(undone.items.iter().all(|i| i.warning.is_none()));
+        assert_eq!(undone.batch.items.len(), 3);
+        assert!(undone.batch.items.iter().all(|i| i.warning.is_none()));
         let restored = tw.fetch_task(&global_uuid).unwrap().unwrap();
         assert_eq!(restored.description, "Buy milk globally");
         assert_eq!(restored.priority.as_deref(), Some("L"));
@@ -2945,5 +3772,613 @@ mod tests {
                 .iter()
                 .any(|a| a.description == "Remember oat milk")
         );
+    }
+
+    fn todo(description: &str) -> StructuredItem {
+        StructuredItem {
+            kind: ItemKind::Todo,
+            description: description.into(),
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        }
+    }
+
+    fn empty_batch(batch_id: &str) -> UndoBatch {
+        UndoBatch {
+            batch_id: batch_id.into(),
+            timestamp: Utc::now(),
+            source: Some("test".into()),
+            project: None,
+            finding_tag: "finding".into(),
+            items: vec![],
+        }
+    }
+
+    /// Fresh Taskwarrior store under a temp dir: `(client, taskrc, data_dir, state_dir)`.
+    fn isolated_store(tmp: &TempDir) -> (TaskwarriorClient, PathBuf, PathBuf, PathBuf) {
+        let taskrc = tmp.path().join("taskrc");
+        let data = tmp.path().join("data");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+        let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+        (tw, taskrc, data, state)
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn batch_commit_resolves_distinct_working_ids_for_multiple_todos() {
+        if !task_available_for_tests(
+            "batch_commit_resolves_distinct_working_ids_for_multiple_todos",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (tw, _, _, state) = isolated_store(&tmp);
+        let opts = CommitOptions::default();
+
+        let first = tw
+            .commit_batch(&[todo("Alpha one"), todo("Alpha two")], &opts, &state)
+            .unwrap();
+        let second = tw
+            .commit_batch(
+                &[todo("Beta one"), todo("Beta two"), todo("Beta three")],
+                &opts,
+                &state,
+            )
+            .unwrap();
+
+        let mut ids = HashSet::new();
+        for item in first.items.iter().chain(&second.items) {
+            assert_eq!(item.warning, None, "unexpected warning on {item:?}");
+            let id = item.id.unwrap_or_else(|| panic!("missing id on {item:?}"));
+            assert!(ids.insert(id), "duplicate id {id}");
+        }
+        assert_eq!(ids.len(), 5);
+    }
+
+    #[test]
+    fn sanitizers_keep_unicode_letters_and_still_neutralise_operators() {
+        assert_eq!(sanitize_project("Büro").as_deref(), Some("Büro"));
+        assert_eq!(sanitize_project("研究").as_deref(), Some("研究"));
+        assert_eq!(
+            sanitize_project(" Büro /\u{00A0}Ablage ").as_deref(),
+            Some("Büro-Ablage")
+        );
+        assert_eq!(sanitize_tag("Größe").as_deref(), Some("größe"));
+        assert_eq!(sanitize_tag("+#Ärger los").as_deref(), Some("ärger_los"));
+        // Lowercasing `İ` yields a combining mark, which must not leak into the tag.
+        assert_eq!(sanitize_tag("İstanbul").as_deref(), Some("istanbul"));
+        // Virtual tags stay rejected regardless of case.
+        assert_eq!(sanitize_tag("PENDING"), None);
+        assert_eq!(sanitize_tag("+Today"), None);
+        assert_eq!(sanitize_project("（）＋"), None);
+
+        let hostile = [
+            "x) or (project:y",
+            "a b\tc\u{3000}d",
+            "due:tomorrow +urgent -x",
+            "Büro＋ügé=1 ; rm -rf /",
+            "status:pending or 1=1",
+            "\"quoted\" 'single' `tick`",
+            "a\u{2028}b\u{0085}c",
+        ];
+        for raw in hostile {
+            for clean in [sanitize_project(raw), sanitize_tag(raw)]
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    clean
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                    "`{raw}` sanitized to unsafe `{clean}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_project_and_tag_round_trip_through_a_real_store() {
+        if !task_available_for_tests("unicode_project_and_tag_round_trip_through_a_real_store") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (tw, _, _, _) = isolated_store(&tmp);
+        let mut item = todo("Aktenordner kaufen");
+        item.project = Some("Büro".into());
+        item.tags = vec!["Größe".into()];
+        let committed = tw.commit_item(&item, &CommitOptions::default()).unwrap();
+        assert_eq!(committed.project.as_deref(), Some("Büro"));
+
+        let by_project = tw
+            .export_tasks(Some("Büro"), Some("pending"), None)
+            .unwrap();
+        assert_eq!(by_project.len(), 1);
+        assert_eq!(by_project[0].project.as_deref(), Some("Büro"));
+        assert_eq!(by_project[0].tags, vec!["größe".to_string()]);
+        let by_tag = tw
+            .export_tasks(None, Some("pending"), Some("größe"))
+            .unwrap();
+        assert_eq!(by_tag.len(), 1);
+        assert!(tw.list_projects().unwrap().contains(&"Büro".to_string()));
+    }
+
+    #[test]
+    fn append_trims_history_once_the_cap_is_exceeded_by_the_margin() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path();
+        ensure_private_dir(state).unwrap();
+        let prefill = MAX_HISTORY_LINES + HISTORY_TRIM_MARGIN - 1;
+        let mut lines = String::new();
+        for i in 0..prefill {
+            lines.push_str(&serde_json::to_string(&empty_batch(&format!("old-{i}"))).unwrap());
+            lines.push('\n');
+        }
+        fs::write(history_path(state), lines).unwrap();
+        let ids = || -> Vec<String> {
+            read_history_lines(&history_path(state))
+                .unwrap()
+                .iter()
+                .map(|l| serde_json::from_str::<UndoBatch>(l).unwrap().batch_id)
+                .collect()
+        };
+
+        // Below the threshold the append stays a plain append.
+        append_undo_batch(state, &empty_batch("new-1")).unwrap();
+        let after_first = ids();
+        assert_eq!(after_first.len(), MAX_HISTORY_LINES + HISTORY_TRIM_MARGIN);
+        assert_eq!(after_first[0], "old-0");
+
+        // Reaching it trims back to the cap, keeping the newest batches.
+        append_undo_batch(state, &empty_batch("new-2")).unwrap();
+        let after_second = ids();
+        assert_eq!(after_second.len(), MAX_HISTORY_LINES);
+        assert_eq!(after_second[after_second.len() - 1], "new-2");
+        assert_eq!(after_second[after_second.len() - 2], "new-1");
+        assert_eq!(
+            after_second[0],
+            format!("old-{}", prefill + 2 - MAX_HISTORY_LINES)
+        );
+        assert_eq!(
+            peek_last_undo_batch(state).unwrap().unwrap().batch.batch_id,
+            "new-2"
+        );
+    }
+
+    #[test]
+    fn history_lines_in_the_existing_format_still_parse_and_inputs_cannot_say_delete() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        // A line exactly as `taskvoice` wrote it before journal kinds existed (including the
+        // `done` alias and an update's prior state).
+        let line = r#"{"batch_id":"existing-format","timestamp":"2026-12-01T10:00:00Z","source":"record","project":"paper","finding_tag":"finding","items":[{"kind":"todo","id":3,"uuid":"11111111-1111-4111-8111-111111111111","description":"Benchmark RoPE","project":"paper","due":"2026-12-11T23:59:59","priority":"H","tags":["exp"]},{"kind":"update","id":4,"uuid":"22222222-2222-4222-8222-222222222222","description":"Renamed","project":null,"due":null,"priority":null,"tags":[],"prior_state":{"description":"Old","wait":"2026-12-20T09:00:00","priority":"L","tags":["a"],"was_active":false}},{"kind":"done","id":5,"uuid":"33333333-3333-4333-8333-333333333333","description":"Ship it","project":null,"due":null,"priority":null,"tags":[]}]}"#;
+        fs::write(history_path(&state), format!("{line}\n")).unwrap();
+        let report = peek_last_undo_batch(&state).unwrap().unwrap();
+        assert!(report.history_warnings.is_empty());
+        let kinds: Vec<CommittedKind> = report.batch.items.iter().map(|i| i.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                CommittedKind::Todo,
+                CommittedKind::Update,
+                CommittedKind::Complete
+            ]
+        );
+        let prior = report.batch.items[1].prior_state.as_ref().unwrap();
+        assert_eq!(prior.wait.as_deref(), Some("2026-12-20T09:00:00"));
+        assert_eq!(prior.priority.as_deref(), Some("L"));
+
+        // The journal can say `delete`/`snooze`; the input kind every parser uses cannot.
+        for kind in ["delete", "snooze"] {
+            assert!(serde_json::from_str::<CommittedKind>(&format!("\"{kind}\"")).is_ok());
+            assert!(serde_json::from_str::<ItemKind>(&format!("\"{kind}\"")).is_err());
+        }
+    }
+
+    #[test]
+    fn short_id_never_splits_a_multibyte_character() {
+        assert_eq!(short_id("123e4567-e89b-12d3"), "123e4567");
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id(""), "");
+        // Eight 2-byte characters plus more: a byte slice at 8 would cut `ü` in half.
+        assert_eq!(short_id("aüüüüüüüüü"), "aüüüüüüü");
+        assert_eq!(short_id("研究研究研究研究研究"), "研究研究研究研究");
+    }
+
+    #[test]
+    fn empty_todo_or_finding_description_is_rejected_before_any_write() {
+        for kind in [ItemKind::Todo, ItemKind::Finding] {
+            let mut item = todo("   ");
+            item.kind = kind;
+            assert!(matches!(
+                build_item_args(&item, &CommitOptions::default()),
+                Err(TaskwarriorError::EmptyDescription)
+            ));
+        }
+        let tmp = TempDir::new().unwrap();
+        let tw = TaskwarriorClient::with_isolated_store(
+            tmp.path().join("no-such-task"),
+            &tmp.path().join("taskrc"),
+            &tmp.path().join("data"),
+        );
+        let err = tw
+            .commit_batch(
+                &[todo("Valid first"), todo("")],
+                &CommitOptions::default(),
+                &tmp.path().join("state"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, TaskwarriorError::EmptyDescription), "{err}");
+        assert_eq!(
+            tw.call_count(),
+            0,
+            "validation must run before the first write"
+        );
+    }
+
+    #[test]
+    fn missing_binary_reports_cause_once_and_other_spawn_errors_keep_their_cause() {
+        let tmp = TempDir::new().unwrap();
+        let tw = TaskwarriorClient {
+            task_bin: tmp.path().join("no-such-task"),
+            ..Default::default()
+        };
+        let err = tw.check_ready().unwrap_err();
+        assert!(matches!(err, TaskwarriorError::NotFound { .. }), "{err}");
+        assert!(
+            std::error::Error::source(&err).is_none(),
+            "the cause is already in the message; a source would print it twice"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let not_executable = tmp.path().join("task-not-executable");
+            fs::write(&not_executable, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o644)).unwrap();
+            let tw = TaskwarriorClient {
+                task_bin: not_executable,
+                ..Default::default()
+            };
+            let err = tw.check_ready().unwrap_err();
+            match &err {
+                TaskwarriorError::Spawn { error, .. } => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                other => panic!("expected Spawn, got {other:?}"),
+            }
+            assert!(!err.to_string().contains("not found"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_since_passes_its_cutoff_to_taskwarrior_with_a_day_of_margin() {
+        let tmp = TempDir::new().unwrap();
+        let args_file = tmp.path().join("args");
+        let script = write_script(
+            tmp.path(),
+            "task",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\necho '[]'",
+                args_file.display()
+            ),
+        );
+        let tw = TaskwarriorClient {
+            task_bin: script,
+            ..Default::default()
+        };
+        let since = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
+        let tasks = tw
+            .export_completed_since(Some("paper"), Some("finding"), since)
+            .unwrap();
+        assert!(tasks.is_empty());
+        let args = fs::read_to_string(&args_file).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let filter = "(end.after:20261208T120000Z or entry.after:20261208T120000Z)";
+        assert!(args.contains(&"status:completed"), "{args:?}");
+        assert!(args.contains(&"+finding"), "{args:?}");
+        assert_eq!(args[args.len() - 2..], [filter, "export"], "{args:?}");
+    }
+
+    #[test]
+    fn completed_since_matches_filtering_the_full_export_in_rust() {
+        if !task_available_for_tests("completed_since_matches_filtering_the_full_export_in_rust") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (tw, taskrc, data, _state) = isolated_store(&tmp);
+        let since = Utc.with_ymd_and_hms(2025, 6, 1, 0, 0, 0).unwrap();
+        let task = |n: u32, end: &str, tags: &[&str], project: &str| {
+            serde_json::json!({
+                "uuid": format!("00000000-0000-4000-8000-{n:012}"),
+                "description": format!("task {n}"),
+                "status": "completed",
+                "entry": "20200101T000000Z",
+                "end": end,
+                "tags": tags,
+                "project": project,
+            })
+        };
+        // Added oldest first except one, as a long-lived store would hold them.
+        let seed = serde_json::json!([
+            task(1, "20200102T000000Z", &["finding"], "paper"),
+            task(2, "20250530T000000Z", &["finding"], "paper"), // before the day of margin
+            task(3, "20250531T230000Z", &["finding"], "paper"), // inside the margin, before the cutoff
+            task(4, "20250601T000000Z", &["finding"], "paper"), // exactly at the cutoff
+            task(5, "20250601T000001Z", &["finding"], "paper"),
+            task(6, "20261201T000000Z", &["finding"], "paper"),
+            task(7, "20261202T000000Z", &[], "paper"),
+            task(8, "20261203T000000Z", &["finding"], "other"),
+            task(9, "20250901T000000Z", &["finding"], "paper.sub"),
+        ]);
+        let mut import = Command::new("task")
+            .arg(format!("rc:{}", taskrc.display()))
+            .arg(format!("rc.data.location={}", data.display()))
+            .args(["rc.confirmation=no", "rc.verbose=nothing", "import", "-"])
+            .env("TASKRC", &taskrc)
+            .env("TASKDATA", &data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        import
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(seed.to_string().as_bytes())
+            .unwrap();
+        assert!(import.wait().unwrap().success());
+
+        for (project, tag) in [
+            (Some("paper"), Some("finding")),
+            (Some("paper"), None),
+            (None, Some("finding")),
+        ] {
+            let mut expected = tw.export_tasks(project, Some("completed"), tag).unwrap();
+            let cutoff = since.format(TW_UTC_FORMAT).to_string();
+            expected.retain(|t| t.completed_at() >= cutoff.as_str());
+            expected.sort_by(|a, b| b.completed_at().cmp(a.completed_at()));
+            let actual = tw.export_completed_since(project, tag, since).unwrap();
+            let uuids = |tasks: &[TwTask]| tasks.iter().map(|t| t.uuid.clone()).collect::<Vec<_>>();
+            assert_eq!(uuids(&actual), uuids(&expected), "{project:?} {tag:?}");
+        }
+
+        let paper_findings: Vec<String> = tw
+            .export_completed_since(Some("paper"), Some("finding"), since)
+            .unwrap()
+            .iter()
+            .map(|t| t.description.clone())
+            .collect();
+        assert_eq!(paper_findings, ["task 6", "task 9", "task 5", "task 4"]);
+
+        // The filter Taskwarrior receives already leaves out what is older than the margin.
+        let prefiltered = tw
+            .export_tasks_filtered(
+                Some("paper"),
+                Some("completed"),
+                Some("finding"),
+                Some("(end.after:20250531T000000Z or entry.after:20250531T000000Z)"),
+            )
+            .unwrap();
+        let mut prefiltered: Vec<String> = prefiltered.into_iter().map(|t| t.description).collect();
+        prefiltered.sort();
+        assert_eq!(
+            prefiltered,
+            ["task 3", "task 4", "task 5", "task 6", "task 9"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_task_binary_times_out_within_the_deadline() {
+        let tmp = TempDir::new().unwrap();
+        // `sleep` runs as a grandchild that keeps the output pipes open after `sh` is killed,
+        // like a hung Taskwarrior hook would.
+        let script = write_script(tmp.path(), "task", "sleep 5");
+        let tw = TaskwarriorClient {
+            task_bin: script,
+            timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let err = tw.check_ready().unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, TaskwarriorError::TimedOut { timeout, .. } if timeout == tw.timeout),
+            "{err}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_output_on_both_pipes_does_not_deadlock() {
+        let tmp = TempDir::new().unwrap();
+        // Fill stderr before stdout: draining only stdout first would block on a full pipe.
+        let script = write_script(
+            tmp.path(),
+            "task",
+            "head -c 2000000 /dev/zero >&2\nhead -c 3000000 /dev/zero\nexit 3",
+        );
+        let tw = TaskwarriorClient {
+            task_bin: script,
+            timeout: Duration::from_secs(20),
+            ..Default::default()
+        };
+        let out = tw.run_raw(&[]).unwrap();
+        assert_eq!(out.stdout.len(), 3_000_000);
+        assert_eq!(out.stderr.len(), 2_000_000);
+        assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_batch_error_carries_the_committed_items() {
+        if !task_available_for_tests("partial_batch_error_carries_the_committed_items") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (_, taskrc, data, state) = isolated_store(&tmp);
+        let failing = write_script(
+            tmp.path(),
+            "task-failing",
+            "for arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Third fails\"*) echo \"simulated failure\" >&2; exit 1 ;;\n  esac\ndone\nexec task \"$@\"",
+        );
+        let tw = TaskwarriorClient::with_isolated_store(failing, &taskrc, &data);
+        let items = [
+            todo("First lands"),
+            todo("Second lands"),
+            todo("Third fails"),
+            todo("Fourth never runs"),
+        ];
+        let err = tw
+            .commit_batch(&items, &CommitOptions::default(), &state)
+            .unwrap_err();
+        let TaskwarriorError::PartialBatch {
+            committed_batch,
+            remaining,
+            history_warning,
+            reason,
+        } = &err
+        else {
+            panic!("expected PartialBatch, got {err:?}");
+        };
+        assert!(
+            err.to_string().contains("after committing 2 item(s)"),
+            "{err}"
+        );
+        assert!(reason.contains("simulated failure"), "{reason}");
+        assert_eq!(history_warning, &None);
+        assert_eq!(remaining.as_slice(), &items[2..]);
+        let descriptions: Vec<&str> = committed_batch
+            .items
+            .iter()
+            .map(|i| i.description.as_str())
+            .collect();
+        assert_eq!(descriptions, ["First lands", "Second lands"]);
+        for item in &committed_batch.items {
+            let uuid = item.uuid.as_deref().expect("committed item has a UUID");
+            assert!(tw.fetch_task(uuid).unwrap().is_some());
+            assert!(item.id.is_some(), "working ID resolved for {item:?}");
+        }
+        // The batch in the error is the one recorded for undo.
+        let recorded = peek_last_undo_batch(&state).unwrap().unwrap();
+        assert_eq!(&recorded.batch, committed_batch.as_ref());
+    }
+
+    #[test]
+    fn undo_reports_a_corrupt_trailing_history_line_and_the_batch_it_acted_on() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        append_undo_batch(&state, &empty_batch("older-batch")).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(history_path(&state))
+            .unwrap();
+        writeln!(f, "{{\"batch_id\": \"newer-but-corrupt").unwrap();
+        drop(f);
+
+        // An empty batch needs no Taskwarrior calls, so no binary is required.
+        let tw = TaskwarriorClient {
+            task_bin: tmp.path().join("no-such-task"),
+            ..Default::default()
+        };
+        let report = tw.undo_last_batch(&state).unwrap().unwrap();
+        assert_eq!(report.batch.batch_id, "older-batch");
+        assert_eq!(report.history_warnings.len(), 1);
+        assert!(
+            report.history_warnings[0].contains("skipped 1 unreadable line"),
+            "{:?}",
+            report.history_warnings
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["batch_id"], "older-batch");
+        assert_eq!(json["history_warnings"].as_array().unwrap().len(), 1);
+        // A clean report keeps the plain batch JSON shape.
+        let clean = UndoBatchReport {
+            batch: empty_batch("clean"),
+            history_warnings: vec![],
+        };
+        assert!(
+            serde_json::to_value(&clean)
+                .unwrap()
+                .get("history_warnings")
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_history_rewrite_after_a_partial_undo_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let mut batch = empty_batch("needs-revert");
+        batch.items.push(CommittedItem {
+            kind: CommittedKind::Todo,
+            id: Some(1),
+            uuid: Some("123e4567-e89b-12d3-a456-426614174000".into()),
+            description: "Cannot be reverted".into(),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+            annotation: None,
+            warning: None,
+            prior_state: None,
+        });
+        append_undo_batch(&state, &batch).unwrap();
+        // The substitute `task` fails every revert and, after the history lock was taken, makes
+        // the state dir read-only so the follow-up history rewrite fails too.
+        let script = write_script(
+            tmp.path(),
+            "task",
+            &format!(
+                "chmod 500 '{}'\necho simulated revert failure >&2\nexit 1",
+                state.display()
+            ),
+        );
+        let tw = TaskwarriorClient {
+            task_bin: script,
+            ..Default::default()
+        };
+        let err = tw.undo_last_batch(&state).unwrap_err();
+        let rewrite_blocked = fs::write(state.join("probe"), b"").is_err();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let TaskwarriorError::UndoIncomplete {
+            reason,
+            history_warnings,
+        } = &err
+        else {
+            panic!("expected UndoIncomplete, got {err:?}");
+        };
+        assert!(reason.contains("simulated revert failure"), "{reason}");
+        if rewrite_blocked {
+            assert_eq!(history_warnings.len(), 1, "{history_warnings:?}");
+            assert!(err.to_string().contains("could not record"), "{err}");
+        } else {
+            // Running as root: permissions do not block the rewrite, so there is nothing to report.
+            let _ = writeln!(
+                std::io::stderr(),
+                "note: read-only directory not enforced (root?); rewrite-failure branch not exercised"
+            );
+        }
     }
 }

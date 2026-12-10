@@ -1,4 +1,17 @@
-use std::time::Duration;
+//! Client for an OpenAI-compatible speech-to-text endpoint (`POST {base_url}/audio/transcriptions`).
+//!
+//! Sends the audio as multipart form data with the configured model, optional language and an
+//! optional biasing prompt (domain vocabulary, attendee names, the previous meeting chunk's
+//! tail). Each request gets one overall deadline that grows with the audio's length
+//! ([`asr_request_deadline`]); transient failures are retried within it through
+//! [`crate::http::send_with_retries`]. An HTTP 200 body is only accepted if it is a transcript:
+//! JSON with `text`, or plain text; HTML pages and other JSON are rejected.
+//!
+//! This module does not record, encode or split audio ([`crate::audio`] and meeting mode do),
+//! and it never logs or persists the transcript.
+
+use std::io::Cursor;
+use std::time::{Duration, SystemTime};
 
 use reqwest::header::CONTENT_TYPE;
 use reqwest::multipart::{Form, Part};
@@ -6,35 +19,150 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::config::AsrConfig;
+use crate::http::{
+    Attempt, CONNECT_TIMEOUT, ConnectFailure, RetryPolicy, attempts_note, describe_connect_error,
+    error_body_excerpt, is_transient_send_error, is_transient_status, retry_after,
+    send_with_retries,
+};
 
+/// The local servers suggested when a local ASR address refuses the connection.
+const LOCAL_ASR_SERVERS: &str = "Whisper/Parakeet";
+
+/// The shortest deadline any ASR request gets, whatever `asr.timeout_secs` says.
+pub const ASR_MIN_TIMEOUT_SECS: u64 = 5;
+
+/// Seconds of deadline added per second of audio. It covers uploading 16 kHz mono 16-bit WAV
+/// (32 kB per second of audio: a quarter of the audio's length over a 1 Mbit/s uplink) plus
+/// transcription at real-time speed (a large model on CPU), with margin.
+pub const ASR_SECS_PER_AUDIO_SEC: f64 = 1.5;
+
+/// The most time a recording's length can add to its deadline: four hours, the length of the
+/// longest meeting recording.
+pub const ASR_MAX_AUDIO_ALLOWANCE: Duration = Duration::from_secs(4 * 3600);
+
+/// Assumed size per second of a compressed audio file (MP3, Opus, M4A, FLAC, ...) whose
+/// length cannot be read: 32 kbit/s, the low end for speech, so the estimate errs towards
+/// more time rather than a premature timeout.
+pub const COMPRESSED_AUDIO_BYTES_PER_SEC: u64 = 4_000;
+
+/// Characters of the previous meeting chunk's transcript, counted from its end, that
+/// [`AsrClient::format_meeting_prompt`] carries into the next chunk's prompt for continuity.
+const MEETING_PROMPT_TAIL_CHARS: usize = 220;
+
+/// How long the audio sent for transcription lasts, as far as the bytes tell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AudioLength {
+    /// Read from the WAV header: microphone captures, meeting chunks and WAV files.
+    Exact { secs: f64 },
+    /// Estimated from the size of a file in another format, at
+    /// [`COMPRESSED_AUDIO_BYTES_PER_SEC`].
+    Estimated { secs: f64 },
+    /// RIFF/WAVE bytes whose header could not be read; only the minimum deadline applies.
+    Unknown,
+}
+
+impl AudioLength {
+    pub fn of(bytes: &[u8]) -> Self {
+        if !crate::audio::is_wav_bytes(bytes) {
+            return Self::Estimated {
+                secs: bytes.len() as f64 / COMPRESSED_AUDIO_BYTES_PER_SEC as f64,
+            };
+        }
+        match hound::WavReader::new(Cursor::new(bytes)) {
+            Ok(reader) if reader.spec().sample_rate > 0 => Self::Exact {
+                secs: f64::from(reader.duration()) / f64::from(reader.spec().sample_rate),
+            },
+            _ => Self::Unknown,
+        }
+    }
+
+    fn secs(self) -> f64 {
+        match self {
+            Self::Exact { secs } | Self::Estimated { secs } => secs,
+            Self::Unknown => 0.0,
+        }
+    }
+
+    /// How the deadline was derived, for the timeout message.
+    fn deadline_basis(self) -> String {
+        match self {
+            Self::Exact { secs } => format!(
+                "allowed for a {secs:.0}s recording: asr.timeout_secs plus {ASR_SECS_PER_AUDIO_SEC}s per second of audio"
+            ),
+            Self::Estimated { secs } => format!(
+                "allowed for about {secs:.0}s of audio, estimated from the file size: asr.timeout_secs plus {ASR_SECS_PER_AUDIO_SEC}s per second of audio"
+            ),
+            Self::Unknown => {
+                "the audio length could not be read from its WAV header, so only asr.timeout_secs applies"
+                    .to_string()
+            }
+        }
+    }
+}
+
+/// Overall deadline of one transcription request, retries included. `minimum` (the configured
+/// `asr.timeout_secs`, at least [`ASR_MIN_TIMEOUT_SECS`]) covers connecting, queueing and model
+/// loading; each second of audio adds [`ASR_SECS_PER_AUDIO_SEC`] seconds, at most
+/// [`ASR_MAX_AUDIO_ALLOWANCE`] in total. Audio of unknown length gets just the minimum.
+pub fn asr_request_deadline(minimum: Duration, audio: AudioLength) -> Duration {
+    let allowance_secs =
+        (audio.secs() * ASR_SECS_PER_AUDIO_SEC).clamp(0.0, ASR_MAX_AUDIO_ALLOWANCE.as_secs_f64());
+    minimum + Duration::from_secs_f64(allowance_secs)
+}
+
+/// Why a transcription request or reachability check failed.
 #[derive(Debug, Error)]
 pub enum AsrError {
-    #[error("ASR authentication failed (HTTP 401): {hint}")]
+    /// The server answered HTTP 401 or 403. `hint` says where the API key was expected to come
+    /// from, without revealing it.
+    #[error("ASR authentication failed (HTTP 401/403): {hint}")]
     Unauthorized { hint: String },
 
+    /// The server answered HTTP 404 for the transcription URL.
     #[error("ASR endpoint or model not found (HTTP 404) at `{url}` (model `{model}`)")]
     NotFound { url: String, model: String },
 
-    #[error("ASR request timed out after {timeout_secs}s against `{url}`")]
-    Timeout { url: String, timeout_secs: u64 },
+    /// The overall deadline ran out while sending or reading the response. `timeout_secs` is
+    /// that deadline rounded up; `basis` explains how it was derived. Not retried.
+    #[error("ASR request timed out after {timeout_secs}s against `{url}` ({basis})")]
+    Timeout {
+        url: String,
+        timeout_secs: u64,
+        basis: String,
+    },
 
-    #[error("could not connect to ASR server at `{url}`: {details}")]
-    ConnectionFailed { url: String, details: String },
+    /// The request could not be delivered (connection refused, DNS, TLS, connect timeout, broken
+    /// send), or the HTTP client could not be built. `attempts` counts the sends made.
+    #[error("could not connect to ASR server at `{url}`{}: {details}", attempts_note(*attempts))]
+    ConnectionFailed {
+        url: String,
+        failure: ConnectFailure,
+        details: String,
+        attempts: u32,
+    },
 
-    #[error("ASR server returned HTTP {status} from `{url}`: {body}")]
+    /// Any other non-success status. `body` is the sanitized response body, truncated.
+    #[error("ASR server returned HTTP {status} from `{url}`{}: {body}", attempts_note(*attempts))]
     HttpStatus {
         status: u16,
         url: String,
         body: String,
+        attempts: u32,
     },
 
+    /// The server succeeded but the transcript is empty or whitespace only (for example, silence).
     #[error("ASR returned an empty transcript")]
     EmptyTranscript,
 
+    /// A success response that is not a transcript (HTML page, JSON without `text`, unsupported
+    /// content type), a response body that could not be read, or a request that could not be
+    /// built.
     #[error("failed to parse ASR response: {0}")]
     InvalidResponse(String),
 }
 
+/// JSON body of a successful transcription response (`response_format=json`, the API default).
+/// Extra fields are ignored.
 #[derive(Debug, Deserialize)]
 struct TranscriptionResponse {
     text: String,
@@ -44,32 +172,50 @@ struct TranscriptionResponse {
 pub struct AsrClient {
     http: reqwest::Client,
     config: AsrConfig,
+    retry: RetryPolicy,
+    /// Deadline of a request for audio of no length: `asr.timeout_secs`, at least
+    /// [`ASR_MIN_TIMEOUT_SECS`]. See [`asr_request_deadline`].
+    min_deadline: Duration,
 }
 
 /// Build a shared HTTP client with a short TCP connect timeout so ASR and LLM requests
-/// reuse TLS sessions and keep-alive connections across the pipeline.
+/// reuse TLS sessions and keep-alive connections across the pipeline. Transcription and chat
+/// requests set their own overall deadline, which replaces `timeout_secs` for them.
 pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(timeout_secs.max(5)))
         .build()
 }
 
 impl AsrClient {
     pub fn new(config: AsrConfig) -> Result<Self, AsrError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(config.timeout_secs.max(5)))
-            .build()
-            .map_err(|e| AsrError::ConnectionFailed {
+        let http =
+            build_http_client(config.timeout_secs).map_err(|e| AsrError::ConnectionFailed {
                 url: config.base_url.clone(),
-                details: e.to_string(),
+                failure: ConnectFailure::Other,
+                details: format!("could not set up the HTTP client: {e}"),
+                attempts: 1,
             })?;
-        Ok(Self { http, config })
+        Ok(Self::with_http_client(config, http))
     }
 
     pub fn with_http_client(config: AsrConfig, http: reqwest::Client) -> Self {
-        Self { http, config }
+        let min_deadline = Duration::from_secs(config.timeout_secs.max(ASR_MIN_TIMEOUT_SECS));
+        Self {
+            http,
+            config,
+            retry: RetryPolicy::default(),
+            min_deadline,
+        }
+    }
+
+    /// Shrink the retry waits and the minimum deadline so timing tests stay fast.
+    #[cfg(test)]
+    pub(crate) fn with_test_timing(mut self, retry: RetryPolicy, min_deadline: Duration) -> Self {
+        self.retry = retry;
+        self.min_deadline = min_deadline;
+        self
     }
 
     pub fn transcriptions_url(&self) -> String {
@@ -120,8 +266,10 @@ impl AsrClient {
         }
         if let Some(tail) = previous_tail.map(str::trim).filter(|s| !s.is_empty()) {
             let chars: Vec<char> = tail.chars().collect();
-            let keep = if chars.len() > 220 {
-                chars[chars.len() - 220..].iter().collect::<String>()
+            let keep = if chars.len() > MEETING_PROMPT_TAIL_CHARS {
+                chars[chars.len() - MEETING_PROMPT_TAIL_CHARS..]
+                    .iter()
+                    .collect::<String>()
             } else {
                 tail.to_string()
             };
@@ -148,6 +296,10 @@ impl AsrClient {
     }
 
     /// Transcribe audio bytes with an explicit optional biasing/continuity prompt.
+    ///
+    /// The request's overall deadline, retries included, grows with the audio's length (see
+    /// [`asr_request_deadline`]). Connection failures and HTTP 408/429/5xx are retried up to
+    /// twice (see [`crate::http`]); every other failure is returned at once.
     pub async fn transcribe_with_prompt(
         &self,
         audio_bytes: Vec<u8>,
@@ -156,89 +308,127 @@ impl AsrClient {
     ) -> Result<String, AsrError> {
         let url = self.transcriptions_url();
         let mime = mime_for_filename(filename);
-
-        let file_part = Part::bytes(audio_bytes)
-            .file_name(filename.to_string())
-            .mime_str(mime)
-            .map_err(|e| AsrError::InvalidResponse(e.to_string()))?;
-
-        let mut form = Form::new()
-            .part("file", file_part)
-            .text("model", self.config.model.clone());
-
-        if let Some(lang) = self
+        let audio = AudioLength::of(&audio_bytes);
+        let deadline = asr_request_deadline(self.min_deadline, audio);
+        let language = self
             .config
             .language
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            form = form.text("language", lang.to_string());
-        }
+            .filter(|s| !s.is_empty());
+        let prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+        let api_key = self.config.resolve_api_key();
+        let (audio_bytes, url, api_key) = (&audio_bytes, &url, &api_key);
 
-        if let Some(prompt) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
-            form = form.text("prompt", prompt.to_string());
-        }
-
-        let mut req = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(self.config.timeout_secs.max(5)))
-            .multipart(form);
-        if let Some(key) = self.config.resolve_api_key() {
-            req = req.bearer_auth(key);
-        }
-
-        let resp = req.send().await.map_err(|e| {
-            if e.is_timeout() {
-                AsrError::Timeout {
-                    url: url.clone(),
-                    timeout_secs: self.config.timeout_secs,
-                }
-            } else {
-                AsrError::ConnectionFailed {
-                    url: url.clone(),
-                    details: format_connect_hint(&e),
-                }
+        send_with_retries(self.retry, deadline, |attempt, remaining| async move {
+            // A multipart body is consumed by sending it, so every attempt builds its own.
+            let file_part = match Part::bytes(audio_bytes.clone())
+                .file_name(filename.to_string())
+                .mime_str(mime)
+            {
+                Ok(part) => part,
+                Err(e) => return Attempt::Finished(Err(AsrError::InvalidResponse(e.to_string()))),
+            };
+            let mut form = Form::new()
+                .part("file", file_part)
+                .text("model", self.config.model.clone());
+            if let Some(lang) = language {
+                form = form.text("language", lang.to_string());
             }
-        })?;
+            if let Some(prompt) = prompt {
+                form = form.text("prompt", prompt.to_string());
+            }
 
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let body = resp.text().await.map_err(|e| {
-            AsrError::InvalidResponse(format!("failed reading ASR response body: {e}"))
-        })?;
+            let mut req = self.http.post(url).timeout(remaining).multipart(form);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let timeout = || AsrError::Timeout {
+                url: url.clone(),
+                timeout_secs: deadline.as_secs_f64().ceil() as u64,
+                basis: audio.deadline_basis(),
+            };
 
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(AsrError::Unauthorized {
-                hint: self.config.api_key_hint(),
-            });
-        }
-        if status.as_u16() == 404 {
-            return Err(AsrError::NotFound {
-                url,
-                model: self.config.model.clone(),
-            });
-        }
-        if !status.is_success() {
-            return Err(AsrError::HttpStatus {
-                status: status.as_u16(),
-                url,
-                body: truncate_body(&body, 240),
-            });
-        }
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(e) if e.is_timeout() && !e.is_connect() => {
+                    return Attempt::Finished(Err(timeout()));
+                }
+                Err(e) => {
+                    let (failure, details) = describe_connect_error(&e, url, LOCAL_ASR_SERVERS);
+                    let error = AsrError::ConnectionFailed {
+                        url: url.clone(),
+                        failure,
+                        details,
+                        attempts: attempt,
+                    };
+                    return if is_transient_send_error(&e, failure) {
+                        Attempt::Transient {
+                            error,
+                            retry_after: None,
+                        }
+                    } else {
+                        Attempt::Finished(Err(error))
+                    };
+                }
+            };
 
-        let transcript = parse_asr_body(&body, &content_type)?;
-        let cleaned = transcript.trim().to_string();
-        if cleaned.is_empty() {
-            return Err(AsrError::EmptyTranscript);
-        }
-        Ok(cleaned)
+            let status = resp.status();
+            let wait = retry_after(resp.headers(), SystemTime::now());
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let body = match resp.text().await {
+                Ok(body) => body,
+                Err(e) if e.is_timeout() => return Attempt::Finished(Err(timeout())),
+                Err(e) => {
+                    return Attempt::Finished(Err(AsrError::InvalidResponse(format!(
+                        "failed reading ASR response body: {e}"
+                    ))));
+                }
+            };
+
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                return Attempt::Finished(Err(AsrError::Unauthorized {
+                    hint: self.config.api_key_hint(),
+                }));
+            }
+            if status.as_u16() == 404 {
+                return Attempt::Finished(Err(AsrError::NotFound {
+                    url: url.clone(),
+                    model: self.config.model.clone(),
+                }));
+            }
+            if !status.is_success() {
+                let error = AsrError::HttpStatus {
+                    status: status.as_u16(),
+                    url: url.clone(),
+                    body: error_body_excerpt(&body, 240),
+                    attempts: attempt,
+                };
+                return if is_transient_status(status) {
+                    Attempt::Transient {
+                        error,
+                        retry_after: wait,
+                    }
+                } else {
+                    Attempt::Finished(Err(error))
+                };
+            }
+
+            Attempt::Finished(parse_asr_body(&body, &content_type).and_then(|transcript| {
+                let cleaned = transcript.trim().to_string();
+                if cleaned.is_empty() {
+                    Err(AsrError::EmptyTranscript)
+                } else {
+                    Ok(cleaned)
+                }
+            }))
+        })
+        .await
     }
 
     /// Lightweight reachability check for `taskvoice doctor` (checks `/models`).
@@ -269,18 +459,25 @@ impl AsrClient {
                     Err(AsrError::HttpStatus {
                         status: code,
                         url: models_url,
-                        body: truncate_body(&body, 160),
+                        body: error_body_excerpt(&body, 160),
+                        attempts: 1,
                     })
                 }
             }
-            Err(e) if e.is_timeout() => Err(AsrError::Timeout {
+            Err(e) if e.is_timeout() && !e.is_connect() => Err(AsrError::Timeout {
                 url: models_url,
                 timeout_secs: 5,
+                basis: "the reachability probe waits 5s".to_string(),
             }),
-            Err(e) => Err(AsrError::ConnectionFailed {
-                url: models_url,
-                details: format_connect_hint(&e),
-            }),
+            Err(e) => {
+                let (failure, details) = describe_connect_error(&e, &models_url, LOCAL_ASR_SERVERS);
+                Err(AsrError::ConnectionFailed {
+                    url: models_url,
+                    failure,
+                    details,
+                    attempts: 1,
+                })
+            }
         }
     }
 }
@@ -310,7 +507,7 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<String, AsrError> {
     {
         return Err(AsrError::InvalidResponse(format!(
             "server returned HTML instead of a transcript (check asr.base_url): {}",
-            truncate_body(trimmed, 120)
+            error_body_excerpt(trimmed, 120)
         )));
     }
 
@@ -322,7 +519,7 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<String, AsrError> {
     {
         return Err(AsrError::InvalidResponse(format!(
             "unexpected JSON payload without `text`: {}",
-            truncate_body(trimmed, 160)
+            error_body_excerpt(trimmed, 160)
         )));
     }
 
@@ -334,7 +531,7 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<String, AsrError> {
 
     Err(AsrError::InvalidResponse(format!(
         "unsupported ASR content-type `{content_type}`: {}",
-        truncate_body(trimmed, 120)
+        error_body_excerpt(trimmed, 120)
     )))
 }
 
@@ -350,25 +547,6 @@ fn mime_for_filename(filename: &str) -> &'static str {
         "audio/mp4"
     } else {
         "audio/wav"
-    }
-}
-
-fn format_connect_hint(err: &reqwest::Error) -> String {
-    if err.is_connect() {
-        "connection refused (is your local Whisper/Parakeet server running?)".to_string()
-    } else {
-        err.to_string()
-    }
-}
-
-fn truncate_body(body: &str, max_chars: usize) -> String {
-    let cleaned = crate::ui::sanitize_display_text(body);
-    let trimmed = cleaned.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let prefix: String = trimmed.chars().take(max_chars).collect();
-        format!("{prefix}…")
     }
 }
 
@@ -529,6 +707,262 @@ mod tests {
                 .unwrap_err(),
             AsrError::EmptyTranscript
         ));
+    }
+
+    fn silent_wav(secs: f64) -> Vec<u8> {
+        let samples = vec![0.0f32; (secs * 16_000.0) as usize];
+        crate::audio::encode_mono_wav_i16(&samples, 16_000).unwrap()
+    }
+
+    fn asr_client(server: &MockServer, min_deadline: Duration) -> AsrClient {
+        AsrClient::new(AsrConfig {
+            base_url: format!("{}/v1", server.uri()),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_test_timing(crate::http::tests::FAST_RETRIES, min_deadline)
+    }
+
+    async fn mount_status_once(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_transcript(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "hello"})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[test]
+    fn asr_deadline_is_the_minimum_plus_time_per_second_of_audio() {
+        let minimum = Duration::from_secs(60);
+        assert_eq!(asr_request_deadline(minimum, AudioLength::Unknown), minimum);
+        assert_eq!(
+            asr_request_deadline(minimum, AudioLength::Exact { secs: 0.0 }),
+            minimum
+        );
+        // A 10-minute capture gets the minimum plus 1.5 s per second of audio.
+        assert_eq!(
+            asr_request_deadline(minimum, AudioLength::Exact { secs: 600.0 }),
+            Duration::from_secs(60 + 900)
+        );
+        assert_eq!(
+            asr_request_deadline(minimum, AudioLength::Estimated { secs: 10.0 }),
+            Duration::from_secs(75)
+        );
+        // However long the audio, the extra time stops at the cap.
+        assert_eq!(
+            asr_request_deadline(minimum, AudioLength::Estimated { secs: 1e9 }),
+            minimum + ASR_MAX_AUDIO_ALLOWANCE
+        );
+
+        // The length is read from WAV headers, estimated from the size of anything else, and
+        // unknown for a RIFF/WAVE header that cannot be read.
+        assert_eq!(
+            AudioLength::of(&silent_wav(2.5)),
+            AudioLength::Exact { secs: 2.5 }
+        );
+        assert_eq!(
+            AudioLength::of(&vec![0u8; 40_000]),
+            AudioLength::Estimated { secs: 10.0 }
+        );
+        assert_eq!(
+            AudioLength::of(b"RIFF\0\0\0\0WAVEjunk"),
+            AudioLength::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn long_recordings_get_more_time_than_the_minimum_and_short_ones_do_not() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "slow but fine"}))
+                    .set_delay(Duration::from_millis(800)),
+            )
+            .mount(&server)
+            .await;
+        // Minimum 300 ms: a 0.1 s clip gets 450 ms, a 2 s recording 3.3 s.
+        let client = asr_client(&server, Duration::from_millis(300));
+
+        let (long, short) = tokio::join!(
+            client.transcribe(silent_wav(2.0), "audio.wav", &[]),
+            client.transcribe(silent_wav(0.1), "audio.wav", &[]),
+        );
+        assert_eq!(long.unwrap(), "slow but fine");
+        let err = short.unwrap_err();
+        assert!(matches!(err, AsrError::Timeout { .. }), "{err}");
+        assert!(
+            err.to_string()
+                .contains("allowed for a 0s recording: asr.timeout_secs plus 1.5s"),
+            "{err}"
+        );
+        // A timeout uses up the deadline, so it is not retried.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn transient_asr_failure_is_retried_with_a_fresh_multipart_body() {
+        let server = MockServer::start().await;
+        mount_status_once(&server, ResponseTemplate::new(503).set_body_string("busy")).await;
+        mount_transcript(&server).await;
+        let client = asr_client(&server, Duration::from_secs(5));
+
+        let text = client
+            .transcribe(silent_wav(0.2), "audio.wav", &["RoPE".into()])
+            .await
+            .unwrap();
+        assert_eq!(text, "hello");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let body = String::from_utf8_lossy(&request.body);
+            assert!(body.contains("RIFF") && body.contains("whisper-large-v3"));
+            assert!(body.contains("Domain vocabulary: RoPE"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_credentials_are_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let err = asr_client(&server, Duration::from_secs(5))
+            .transcribe(silent_wav(0.2), "audio.wav", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AsrError::Unauthorized { .. }), "{err}");
+        assert!(err.to_string().contains("(HTTP 401/403)"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn persistent_asr_failure_stops_after_three_attempts() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("model loading"))
+            .mount(&server)
+            .await;
+        let err = asr_client(&server, Duration::from_secs(5))
+            .transcribe(silent_wav(0.2), "audio.wav", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AsrError::HttpStatus {
+                    status: 503,
+                    attempts: 3,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("(after 3 attempts): model loading"),
+            "{err}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_honoured_but_never_past_the_deadline() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .mount(&server)
+            .await;
+        // A 1.6 s deadline leaves room for one 1 s Retry-After wait but not a second.
+        let client = asr_client(&server, Duration::from_millis(1_600));
+        let started = std::time::Instant::now();
+        let err = client
+            .transcribe(silent_wav(0.0), "audio.wav", &[])
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                err,
+                AsrError::HttpStatus {
+                    status: 429,
+                    attempts: 2,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1_600), "{elapsed:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_transcription_cancels_its_retry_wait() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "1"))
+            .mount(&server)
+            .await;
+        let client = asr_client(&server, Duration::from_secs(10));
+        // Like a cancelled spinner: the future is dropped while it waits to retry.
+        let waited = tokio::time::timeout(
+            Duration::from_millis(300),
+            client.transcribe(silent_wav(0.2), "audio.wav", &[]),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "the request should still be waiting to retry"
+        );
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_local_connection_is_retried_and_named_with_its_cause() {
+        let client = AsrClient::new(AsrConfig {
+            base_url: crate::http::tests::closed_local_port_url(),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_test_timing(crate::http::tests::FAST_RETRIES, Duration::from_secs(5));
+        let err = client
+            .transcribe(silent_wav(0.2), "audio.wav", &[])
+            .await
+            .unwrap_err();
+        let AsrError::ConnectionFailed {
+            failure, attempts, ..
+        } = &err
+        else {
+            panic!("{err}");
+        };
+        assert_eq!(*failure, ConnectFailure::Refused { local: true });
+        assert_eq!(*attempts, 3);
+        let msg = err.to_string();
+        assert!(msg.contains("(after 3 attempts)"), "{msg}");
+        assert!(
+            msg.contains("is your local Whisper/Parakeet server running?"),
+            "{msg}"
+        );
+        assert!(msg.to_lowercase().contains("connection refused"), "{msg}");
     }
 
     #[test]
