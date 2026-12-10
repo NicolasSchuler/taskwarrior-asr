@@ -1695,7 +1695,7 @@ impl TaskwarriorClient {
                 if t.is_overdue() {
                     row.overdue += 1;
                 }
-                if t.untouched_days(now).unwrap_or(0) >= 14 {
+                if !t.is_active() && t.untouched_days(now).unwrap_or(0) >= 14 {
                     row.stale += 1;
                 }
             }

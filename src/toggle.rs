@@ -295,6 +295,17 @@ pub fn remove_failed_capture(capture_path: &Path) {
     let _ = fs::remove_file(meta_path_for(capture_path));
 }
 
+/// Remove a saved capture and its optional metadata sidecar, reporting an error if the capture
+/// file itself cannot be deleted.
+pub fn delete_failed_capture(capture_path: &Path) -> std::io::Result<()> {
+    fs::remove_file(capture_path)?;
+    match fs::remove_file(meta_path_for(capture_path)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Whether a file name in `failed/` is a capture (not a metadata sidecar or a stray file).
 fn is_failed_capture_name(name: &str) -> bool {
     !name.ends_with(".meta.json")

@@ -35,6 +35,72 @@ pub enum PipelineStage {
     Committing,
 }
 
+/// Resolved display metadata for an existing task targeted by a Review card (`Complete`,
+/// `Update`, `Annotate`, `Start`, `Stop`). Keeps Review human-readable without mutating the
+/// item's pinned UUID (`target`) or its note/rename text (`description`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewTargetInfo {
+    pub id: Option<u64>,
+    pub description: String,
+}
+
+/// Look up the existing task each mutation item targets against `open_tasks` (matching by numeric
+/// working ID, exact UUID, or unique ≥4-char UUID prefix).
+pub fn resolve_review_targets(
+    items: &[StructuredItem],
+    open_tasks: &[TwTask],
+) -> Vec<Option<ReviewTargetInfo>> {
+    items
+        .iter()
+        .map(|item| {
+            if !matches!(
+                item.kind,
+                ItemKind::Complete
+                    | ItemKind::Update
+                    | ItemKind::Annotate
+                    | ItemKind::Start
+                    | ItemKind::Stop
+            ) {
+                return None;
+            }
+            let target = item.target.as_deref()?.trim();
+            if target.is_empty() {
+                return None;
+            }
+            let matched = if let Some(num_str) = target.strip_prefix('#').or(Some(target))
+                && !num_str.is_empty()
+                && num_str.chars().all(|c| c.is_ascii_digit())
+            {
+                let id = num_str.parse::<u64>().ok().filter(|&v| v > 0)?;
+                open_tasks.iter().find(|t| t.id == Some(id))
+            } else if let Some(exact) = open_tasks
+                .iter()
+                .find(|t| t.uuid.eq_ignore_ascii_case(target))
+            {
+                Some(exact)
+            } else if target.len() >= 4 && target.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+            {
+                let lower = target.to_ascii_lowercase();
+                let mut matches = open_tasks
+                    .iter()
+                    .filter(|t| t.uuid.to_ascii_lowercase().starts_with(&lower));
+                let first = matches.next();
+                if matches.next().is_none() {
+                    first
+                } else {
+                    None
+                }
+            } else {
+                None
+            }?;
+            Some(ReviewTargetInfo {
+                id: matched.id.filter(|&v| v > 0),
+                description: matched.description.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Interactive per-card selection/skip state during the Review stage.
 #[derive(Debug, Clone)]
 pub struct ReviewViewState {
@@ -44,6 +110,8 @@ pub struct ReviewViewState {
     pub allow_rerecord: bool,
     /// Optional capture-time duplicate / related task hint aligned with each item index.
     pub related_hints: Vec<Option<String>>,
+    /// Resolved existing-task identity and description for mutation items, aligned with each index.
+    pub target_tasks: Vec<Option<ReviewTargetInfo>>,
     /// Optional viewport cap on visible cards (auto-windows around `selected` for big batches).
     pub max_visible_cards: Option<usize>,
     /// Whether this capture was recorded and transcribed, so the header shows those stages
@@ -61,6 +129,7 @@ impl ReviewViewState {
             show_raw_commands,
             allow_rerecord,
             related_hints: vec![None; item_count],
+            target_tasks: vec![None; item_count],
             max_visible_cards: None,
             audio_stages: true,
             confirm_discard: false,
@@ -71,12 +140,14 @@ impl ReviewViewState {
         self.selected = self.selected.min(item_count.saturating_sub(1));
         self.skipped = vec![false; item_count];
         self.related_hints.resize(item_count, None);
+        self.target_tasks.resize(item_count, None);
     }
 
     pub fn sync_after_edit(&mut self, item_count: usize) {
         self.selected = self.selected.min(item_count.saturating_sub(1));
         self.skipped = vec![false; item_count];
         self.related_hints = vec![None; item_count];
+        self.target_tasks = vec![None; item_count];
     }
 
     pub fn select_prev(&mut self, item_count: usize) {
@@ -487,37 +558,81 @@ pub fn render_review_frame(
             }
         };
 
-        let target_prefix = item
-            .target
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| {
-                let safe_t = sanitize_display_text(t.trim());
-                let label = if safe_t.chars().all(|c| c.is_ascii_digit()) {
-                    format!("#{safe_t} ")
-                } else {
-                    let short: String = safe_t.chars().take(8).collect();
-                    format!("[{short}] ")
-                };
-                if is_skipped {
-                    style::dim(color, &label)
-                } else {
-                    style::cyan(color, &label)
-                }
-            })
-            .unwrap_or_default();
-
-        let safe_desc = sanitize_display_text(item.description.trim());
-        let desc_text = if safe_desc.is_empty() {
-            match item.kind {
-                ItemKind::Complete => "(mark task complete)".to_string(),
-                ItemKind::Start => "(start active timer)".to_string(),
-                ItemKind::Stop => "(stop active timer)".to_string(),
-                ItemKind::Update => "(update task metadata)".to_string(),
-                _ => safe_desc,
+        let target_info = state.target_tasks.get(idx).and_then(|t| t.as_ref());
+        let target_prefix = if let Some(info) = target_info {
+            let label = if let Some(id) = info.id {
+                format!("#{id} ")
+            } else if let Some(t) = item
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let safe_t = sanitize_display_text(t);
+                let short: String = safe_t.chars().take(8).collect();
+                format!("[{short}] ")
+            } else {
+                String::new()
+            };
+            if label.is_empty() {
+                String::new()
+            } else if is_skipped {
+                style::dim(color, &label)
+            } else {
+                style::cyan(color, &label)
             }
         } else {
-            safe_desc
+            item.target
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| {
+                    let safe_t = sanitize_display_text(t.trim());
+                    let label = if safe_t.chars().all(|c| c.is_ascii_digit()) {
+                        format!("#{safe_t} ")
+                    } else {
+                        let short: String = safe_t.chars().take(8).collect();
+                        format!("[{short}] ")
+                    };
+                    if is_skipped {
+                        style::dim(color, &label)
+                    } else {
+                        style::cyan(color, &label)
+                    }
+                })
+                .unwrap_or_default()
+        };
+
+        let safe_desc = sanitize_display_text(item.description.trim());
+        let (desc_text, action_detail) = if let Some(info) = target_info {
+            let existing = sanitize_display_text(info.description.trim());
+            let title = if existing.is_empty() {
+                safe_desc.clone()
+            } else {
+                existing
+            };
+            let detail = match item.kind {
+                ItemKind::Complete | ItemKind::Annotate if !safe_desc.is_empty() => {
+                    Some(format!("note: {safe_desc}"))
+                }
+                ItemKind::Update if !safe_desc.is_empty() && safe_desc != title => {
+                    Some(format!("rename: {safe_desc}"))
+                }
+                _ => None,
+            };
+            (title, detail)
+        } else {
+            let title = if safe_desc.is_empty() {
+                match item.kind {
+                    ItemKind::Complete => "(mark task complete)".to_string(),
+                    ItemKind::Start => "(start active timer)".to_string(),
+                    ItemKind::Stop => "(stop active timer)".to_string(),
+                    ItemKind::Update => "(update task metadata)".to_string(),
+                    _ => safe_desc,
+                }
+            } else {
+                safe_desc
+            };
+            (title, None)
         };
 
         let desc = if is_skipped {
@@ -528,6 +643,12 @@ pub fn render_review_frame(
         lines.push(format!("{pointer} {badge}  {target_prefix}{desc}"));
 
         if !is_skipped {
+            if let Some(detail) = action_detail {
+                lines.push(format!(
+                    "             {}",
+                    style::dim(color, &format!("↳ {detail}"))
+                ));
+            }
             let pills = build_metadata_pills(item, commit_opts, now, color);
             if !pills.is_empty() {
                 lines.push(format!("             {}", pills.join("  ")));
@@ -2686,5 +2807,146 @@ mod tests {
             })
             .collect();
         assert_eq!(rejoined.join(" "), detail);
+    }
+
+    #[test]
+    fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
+        let make_task = |id: Option<u64>, uuid: &str, desc: &str| TwTask {
+            id,
+            uuid: uuid.into(),
+            description: desc.into(),
+            status: "pending".into(),
+            project: Some("paper".into()),
+            due: None,
+            wait: None,
+            priority: None,
+            urgency: None,
+            tags: vec![],
+            annotations: vec![],
+            entry: None,
+            modified: None,
+            end: None,
+            start: None,
+            depends: vec![],
+            scheduled: None,
+        };
+        let open_tasks = vec![
+            make_task(
+                Some(3),
+                "8045d1d7-aaaa-bbbb-cccc-dddddddddddd",
+                "Fix the tokenizer test",
+            ),
+            make_task(
+                None,
+                "99990000-1111-2222-3333-444444444444",
+                "Waiting benchmark",
+            ),
+        ];
+        let items = vec![
+            StructuredItem {
+                kind: ItemKind::Complete,
+                description: "Fixed on main".into(),
+                target: Some("8045d1d7-aaaa-bbbb-cccc-dddddddddddd".into()),
+                project: None,
+                due: None,
+                wait: None,
+                priority: None,
+                tags: vec![],
+            },
+            StructuredItem {
+                kind: ItemKind::Start,
+                description: String::new(),
+                target: Some("8045d1d7".into()),
+                project: None,
+                due: None,
+                wait: None,
+                priority: None,
+                tags: vec![],
+            },
+            StructuredItem {
+                kind: ItemKind::Update,
+                description: "Fix tokenizer UTF-8 edge case".into(),
+                target: Some("3".into()),
+                project: None,
+                due: Some("2026-12-20".into()),
+                wait: None,
+                priority: None,
+                tags: vec![],
+            },
+            StructuredItem {
+                kind: ItemKind::Annotate,
+                description: "Waiting on review".into(),
+                target: Some("99990000-1111-2222-3333-444444444444".into()),
+                project: None,
+                due: None,
+                wait: None,
+                priority: None,
+                tags: vec![],
+            },
+            StructuredItem {
+                kind: ItemKind::Stop,
+                description: String::new(),
+                target: Some("deadbeef-0000-0000-0000-000000000000".into()),
+                project: None,
+                due: None,
+                wait: None,
+                priority: None,
+                tags: vec![],
+            },
+        ];
+
+        let mut state = ReviewViewState::new(items.len(), false, false);
+        state.target_tasks = resolve_review_targets(&items, &open_tasks);
+        let opts = CommitOptions::default();
+        let frame = render_review_frame(
+            None,
+            &items,
+            &opts,
+            None,
+            &state,
+            None,
+            Local::now(),
+            100,
+            false,
+        );
+        let joined = frame.join("\n");
+
+        // Resolved UUID shows #3 + existing description, with closing note below (no UUID prefix).
+        assert!(
+            joined.contains("✓ DONE     #3 Fix the tokenizer test"),
+            "{joined}"
+        );
+        assert!(joined.contains("↳ note: Fixed on main"), "{joined}");
+        assert!(!joined.contains("[8045d1d7]"), "{joined}");
+
+        // Prefix-resolved Start shows #3 + existing description (not "(start active timer)").
+        assert!(
+            joined.contains("▶ START    #3 Fix the tokenizer test"),
+            "{joined}"
+        );
+        assert!(!joined.contains("(start active timer)"), "{joined}");
+
+        // Numeric-ID Update shows existing description + rename subline.
+        assert!(
+            joined.contains("✎ EDIT     #3 Fix the tokenizer test"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("↳ rename: Fix tokenizer UTF-8 edge case"),
+            "{joined}"
+        );
+
+        // Waiting task without numeric ID still shows its description alongside [short-uuid].
+        assert!(
+            joined.contains("✎ NOTE     [99990000] Waiting benchmark"),
+            "{joined}"
+        );
+        assert!(joined.contains("↳ note: Waiting on review"), "{joined}");
+
+        // Unknown target falls back cleanly to [short-uuid] + placeholder.
+        assert!(
+            joined.contains("■ STOP     [deadbeef] (stop active timer)"),
+            "{joined}"
+        );
     }
 }

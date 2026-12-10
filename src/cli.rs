@@ -83,15 +83,17 @@ Examples:
 const STATUS_EXAMPLES: &str = "\
 Examples:
   taskvoice status
-  taskvoice status --oneline --cooldown 60m   For a shell `chpwd` hook (`taskvoice install shell`)
+  taskvoice status --oneline --cooldown 60m   For a shell hook (`taskvoice install shell`)
   taskvoice status --json";
 
 #[derive(Debug, Parser)]
 #[command(
     name = "taskvoice",
     version,
-    about = "Blazing-fast voice- and LLM-powered companion CLI & MCP server for Taskwarrior.\n\
-             Run `taskvoice` without a command to record from the microphone (same as `taskvoice record`).",
+    about = concat!(
+        env!("CARGO_PKG_DESCRIPTION"),
+        ".\nRun `taskvoice` without a command to record from the microphone (same as `taskvoice record`)."
+    ),
     long_about = None,
     propagate_version = true,
     after_help = TOP_LEVEL_EXAMPLES
@@ -100,8 +102,8 @@ pub struct Cli {
     // `taskvoice toggle` starts the hotkey capture worker as a separate process: a global flag
     // that changes what a capture does must also be forwarded to it in
     // `toggle::capture_worker_command` (`src/toggle.rs`), or the worker silently ignores it.
-    /// Never ask: commit proposed items without review, delete without confirmation
-    /// (`meeting delete`), and let `done` fail on an ambiguous match instead of prompting.
+    /// Never ask: commit proposed items without review, drop or delete without confirmation
+    /// (`retry --drop`, `meeting delete`), and let `done` fail on an ambiguous match instead of prompting.
     #[arg(short = 'y', long, global = true, help_heading = GLOBAL)]
     pub yes: bool,
 
@@ -132,11 +134,11 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub no_project: bool,
 
-    /// Suppress desktop and Kitty OSC 99 notifications.
+    /// Suppress desktop and Kitty notifications.
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub no_notify: bool,
 
-    /// Print per-stage latency breakdown after capture or Q&A.
+    /// Print per-stage latency breakdown after capture, ask, or meeting.
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub timings: bool,
 
@@ -146,6 +148,7 @@ pub struct Cli {
         global = true,
         value_name = "PATH",
         env = "TASKVOICE_CONFIG",
+        hide_env_values = true,
         help_heading = GLOBAL
     )]
     pub config: Option<PathBuf>,
@@ -176,33 +179,36 @@ pub struct Cli {
 // integration.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Launch the interactive onboarding wizard to configure ASR, LLM, audio, and integrations.
+    /// Set up the speech-to-text and LLM servers, the microphone and the finding tag
+    /// interactively.
     Init,
 
-    /// Run a live diagnostic checklist for Taskwarrior, microphone, ASR, LLM, and Kitty.
+    /// Check the config, Taskwarrior, microphone, saved captures, hotkey worker and
+    /// integrations, and send a small test request to each server.
     Doctor(DoctorArgs),
 
-    /// Record audio from the microphone, transcribe, structure, and commit to Taskwarrior
-    /// (the default command).
+    /// Record a capture from the microphone, review it and commit it to Taskwarrior (the
+    /// default command).
     #[command(after_help = RECORD_EXAMPLES)]
     Record(RecordArgs),
 
-    /// Structure typed text through the LLM and commit to Taskwarrior without using a mic.
+    /// Capture typed or piped text instead of speech, review it and commit it to Taskwarrior.
     #[command(after_help = TEXT_EXAMPLES)]
     Text(TextArgs),
 
-    /// Record a full meeting (or process an audio/transcript file) to generate summaries, decisions, and tasks.
+    /// Record a meeting (or read an audio or transcript file) and turn it into a summary,
+    /// decisions and tasks.
     #[command(visible_alias = "meet", after_help = MEETING_EXAMPLES)]
     Meeting(MeetingArgs),
 
-    /// Zero-LLM direct task creation (instant, offline, auto-scoped to active repo).
+    /// Add a task directly, without the LLM, under the current repo's project.
     #[command(after_help = ADD_EXAMPLES)]
     Add(QuickAddArgs),
 
-    /// Zero-LLM direct finding/note logging (auto-attaches git branch@sha when enabled).
+    /// Log a finding directly, without the LLM, under the current repo's project.
     Note(QuickNoteArgs),
 
-    /// Headless start/stop voice capture for global OS hotkeys.
+    /// Start or stop a background capture from a global hotkey (committed without review).
     #[command(after_help = TOGGLE_EXAMPLES)]
     Toggle(ToggleArgs),
 
@@ -210,48 +216,50 @@ pub enum Command {
     #[command(name = "_capture-worker", hide = true)]
     CaptureWorker(CaptureWorkerArgs),
 
-    /// Interactive daily focus view (active, overdue, and top ready tasks with 1-key actions).
+    /// Show your open tasks, active and overdue first, and act on them with single keys.
     #[command(visible_alias = "focus")]
     Today(TodayArgs),
 
-    /// Sweep stale open tasks one card at a time (done, wait +7d/+30d, promote, keep, or drop).
+    /// Go through stale open tasks one at a time: done, wait, promote to P:H, keep or drop.
     Triage(TriageArgs),
 
-    /// Complete a task by numeric ID, UUID, or local fuzzy description match (zero LLM).
+    /// Complete a task by ID, UUID or words from its description (no LLM).
     Done(DoneArgs),
 
-    /// Revert the most recently committed capture batch.
+    /// Undo the most recent change to your tasks, from any command or project; run again to go
+    /// further back.
     Undo(UndoArgs),
 
-    /// Retry, list or drop saved captures: failed or interrupted recordings, their transcripts,
-    /// and the uncommitted rest of a partially committed batch.
+    /// Retry, list or drop captures that were saved after a failure or interruption.
     #[command(after_help = RETRY_EXAMPLES)]
     Retry(RetryArgs),
 
-    /// Ask a spoken or typed question over your Taskwarrior tasks and findings.
+    /// Ask a spoken or typed question about your tasks and findings.
     Ask(AskArgs),
 
-    /// Search and list logged findings / notes for the current repository (or --all).
+    /// List and search the findings of the current repo (or all projects with --all).
     #[command(visible_alias = "notes")]
     Findings(FindingsArgs),
 
-    /// Show compact repo task status (designed for shell chpwd hooks with --oneline --cooldown).
+    /// Show a short task summary for the current repo (--oneline fits a shell hook).
     #[command(after_help = STATUS_EXAMPLES)]
     Status(StatusArgs),
 
-    /// Generate a weekly Markdown digest of completed work and findings (optional --summarize).
+    /// Print a Markdown digest of recently completed tasks and findings (--summarize adds an LLM
+    /// summary).
     Digest(DigestArgs),
 
-    /// Show end-to-end latency telemetry (p50/p90/max, ASR RTF, LLM tok/s, bottleneck hints).
+    /// Show local latency stats for recent runs, stage by stage.
     Perf(PerfArgs),
 
-    /// Print an ANSI-free brief of open TODOs and recent findings for humans or coding agents.
+    /// Print a plain brief of open tasks and recent findings, for you or a coding agent.
     Context(ContextArgs),
 
-    /// Run the built-in stdio JSON-RPC 2.0 MCP server for coding agents.
+    /// Run the MCP server that lets coding agents read and update your tasks and findings.
     Mcp,
 
-    /// Print or install ready-to-use integrations for Kitty, shell, global hotkeys, or Antigravity CLI.
+    /// Print or install integrations for Kitty, your shell, global hotkeys or the Antigravity
+    /// CLI.
     Install(InstallArgs),
 }
 
@@ -308,7 +316,7 @@ pub struct MeetingArgs {
     #[arg(long)]
     pub no_tasks: bool,
 
-    /// Also include a one-line meeting summary card (`+finding`) in the Taskwarrior review batch.
+    /// Also propose a one-line meeting summary as a finding in Review.
     #[arg(long)]
     pub log_summary: bool,
 
@@ -393,7 +401,7 @@ pub struct MeetingReprocessArgs {
     #[arg(long)]
     pub recommit: bool,
 
-    /// Also include a one-line meeting summary card (`+finding`) in the Taskwarrior review batch.
+    /// Also propose a one-line meeting summary as a finding in Review.
     #[arg(long)]
     pub log_summary: bool,
 }
@@ -450,7 +458,7 @@ pub struct QuickAddArgs {
 
 #[derive(Debug, Args)]
 pub struct QuickNoteArgs {
-    /// Finding / note description (reads stdin if omitted and stdin is piped).
+    /// Finding text (reads stdin if omitted and stdin is piped).
     #[arg(value_name = "TEXT")]
     pub text: Vec<String>,
 
@@ -458,7 +466,7 @@ pub struct QuickNoteArgs {
     #[arg(short = 't', long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
 
-    /// Log as a global finding/note (no project) even when inside a Git repository.
+    /// Log as a global finding (no project) even when inside a Git repository.
     #[arg(long)]
     pub global: bool,
 }
@@ -555,7 +563,7 @@ pub struct FindingsArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct StatusArgs {
-    /// Emit a compact single-line status (ideal for shell `chpwd` hooks).
+    /// Print a single compact line, for the shell hook from `taskvoice install shell`.
     #[arg(long)]
     pub oneline: bool,
 
@@ -602,7 +610,7 @@ pub struct RetryArgs {
     #[arg(long, conflicts_with_all = ["drop", "id"])]
     pub list: bool,
 
-    /// Delete/discard the targeted saved capture instead of retrying it.
+    /// Delete/discard the targeted saved capture instead of retrying it (without NAME, asks for confirmation unless --yes).
     #[arg(long)]
     pub drop: bool,
 }
@@ -616,8 +624,8 @@ pub struct UndoArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct DoctorArgs {
-    /// Skip the live microphone capture probe (useful in headless CI environments).
-    #[arg(long, env = "TASKVOICE_DOCTOR_SKIP_MIC")]
+    /// Skip the microphone check (useful in CI or on a machine without a microphone).
+    #[arg(long, env = "TASKVOICE_DOCTOR_SKIP_MIC", hide_env_values = true)]
     pub skip_mic: bool,
 }
 
@@ -631,7 +639,7 @@ pub struct ContextArgs {
     #[arg(long, value_enum, default_value_t = ContextFormat::Md)]
     pub format: ContextFormat,
 
-    /// Exclude logged findings/notes from the context brief.
+    /// Leave findings out of the context brief.
     #[arg(long)]
     pub no_findings: bool,
 
@@ -1119,6 +1127,22 @@ mod tests {
                 .to_string();
             assert!(help.contains("Examples:"), "`{name}` help has no examples");
         }
+    }
+
+    #[test]
+    fn help_never_shows_the_value_of_an_environment_variable() {
+        fn check(cmd: &clap::Command) {
+            for arg in cmd.get_arguments().filter(|arg| arg.get_env().is_some()) {
+                assert!(
+                    arg.is_hide_env_values_set(),
+                    "`{}` would print the value of {:?} in --help; add `hide_env_values = true`",
+                    arg.get_id(),
+                    arg.get_env().unwrap()
+                );
+            }
+            cmd.get_subcommands().for_each(check);
+        }
+        check(&Cli::command());
     }
 
     #[test]

@@ -21,8 +21,8 @@ use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Config, unknown_keys, unknown_settings_warning, write_file_atomic_preserving_mode,
-    write_private_file_atomic,
+    Config, sanitize_toml_parse_error, unknown_keys, unknown_settings_warning,
+    write_file_atomic_preserving_mode, write_private_file_atomic,
 };
 use crate::taskwarrior::{
     TaskwarriorClient, TwTask, output_with_deadline, sanitize_project, sanitize_tag, short_id,
@@ -57,6 +57,20 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
+    /// A `RepoConfig` with every field populated, used so [`unknown_keys`] suggests unset
+    /// optional keys too. Exhaustive on purpose so new fields cannot be left out.
+    pub(crate) fn all_fields_exemplar() -> Self {
+        Self {
+            project: Some("paper".into()),
+            tags: vec!["research".into()],
+            vocabulary: vec!["RoPE".into()],
+            finding_tag: Some("note".into()),
+            sync_markdown: Some("TASKS.md".into()),
+            meetings_dir: Some("meetings".into()),
+            instructions: Some("only deadlines".into()),
+        }
+    }
+
     /// Load `<repo_root>/.taskvoice.toml`. Returns the settings (`None` when the file is absent,
     /// unreadable or malformed) and a warning to show the user, if any.
     pub fn load_from_repo(repo_root: &Path) -> (Option<Self>, Option<String>) {
@@ -77,14 +91,18 @@ impl RepoConfig {
             .and_then(|table| Ok((toml::from_str::<Self>(&raw)?, table)));
         match parsed {
             Ok((cfg, table)) => {
-                let unknown = unknown_keys(&table, &cfg);
+                let unknown = unknown_keys(&table, &Self::all_fields_exemplar());
                 let warning =
                     (!unknown.is_empty()).then(|| unknown_settings_warning(&unknown, &path));
                 (Some(cfg), warning)
             }
             Err(e) => (
                 None,
-                Some(format!("ignoring malformed {}: {e}", path.display())),
+                Some(format!(
+                    "ignoring malformed {}: {}",
+                    path.display(),
+                    sanitize_toml_parse_error(&raw, &e)
+                )),
             ),
         }
     }
@@ -925,7 +943,12 @@ pub fn sync_markdown_if_configured(
                 );
             }
             if meta.is_file() {
-                let existing = fs::read_to_string(target).unwrap_or_default();
+                let existing = fs::read_to_string(target).map_err(|e| {
+                    anyhow::anyhow!(
+                        "refusing to overwrite {}: could not verify taskvoice header ({e})",
+                        target.display()
+                    )
+                })?;
                 let trimmed = existing.trim_start();
                 if !trimmed.is_empty() && !trimmed.starts_with("# Taskvoice Context (") {
                     anyhow::bail!(
@@ -963,16 +986,7 @@ mod tests {
     #[test]
     fn repo_config_names_unknown_keys_and_knows_every_field() {
         let tmp = TempDir::new().unwrap();
-        // Exhaustive on purpose: a new field must be set here, and is then checked to be known.
-        let every_field = RepoConfig {
-            project: Some("paper".into()),
-            tags: vec!["research".into()],
-            vocabulary: vec!["RoPE".into()],
-            finding_tag: Some("note".into()),
-            sync_markdown: Some("TASKS.md".into()),
-            meetings_dir: Some("meetings".into()),
-            instructions: Some("only deadlines".into()),
-        };
+        let every_field = RepoConfig::all_fields_exemplar();
         let path = tmp.path().join(".taskvoice.toml");
         fs::write(&path, toml::to_string(&every_field).unwrap()).unwrap();
         let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
@@ -1009,6 +1023,37 @@ mod tests {
                 )
                 .as_str()
             )
+        );
+
+        // Suggestions still work when the optional key itself is unset.
+        fs::write(
+            &path,
+            "projct = \"x\"\nsync_markdwn = \"TASKS.md\"\nmeetings_dr = \"notes\"\n",
+        )
+        .unwrap();
+        let (_, warning) = RepoConfig::load_from_repo(tmp.path());
+        let warning = warning.expect("unset optional repo keys should still suggest");
+        assert!(
+            warning.contains("key `projct` (did you mean `project`?)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("key `sync_markdwn` (did you mean `sync_markdown`?)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("key `meetings_dr` (did you mean `meetings_dir`?)"),
+            "{warning}"
+        );
+
+        // Malformed .taskvoice.toml warnings must not quote raw source lines.
+        fs::write(&path, "instructions = \"private-secret-note\n").unwrap();
+        let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
+        assert!(loaded.is_none());
+        let warning = warning.expect("malformed repo config emits warning");
+        assert!(
+            !warning.contains("private-secret-note"),
+            "repo config parse warning must not leak raw line: {warning}"
         );
     }
 
@@ -1328,5 +1373,50 @@ meetings_dir = ".taskvoice/meetings"
             ]),
             Some("Global rule\nRepo rule\nFocus on latency".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let target = repo.join("TASKS.md");
+        let original = vec![0xff, 0xfe, b'n', b'o', b't', b'e'];
+        fs::write(&target, &original).unwrap();
+
+        let stub_task = tmp.path().join("task");
+        fs::write(&stub_task, "#!/bin/sh\necho '[]'\n").unwrap();
+        fs::set_permissions(&stub_task, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctx = ResolvedContext {
+            project: Some("demo".into()),
+            repo_root: Some(repo.clone()),
+            repo_name: Some("repo".into()),
+            repo_default_project: Some("demo".into()),
+            repo_project_unresolved: false,
+            git_ref: None,
+            default_tags: Vec::new(),
+            vocabulary: Vec::new(),
+            finding_tag: "finding".into(),
+            sync_markdown: Some(target.clone()),
+            meetings_dir: None,
+            instructions: None,
+            source: ContextSource::GitRepo,
+            config_warning: None,
+        };
+        let tw = TaskwarriorClient::with_isolated_store(
+            &stub_task,
+            &tmp.path().join("taskrc"),
+            &tmp.path().join("taskdata"),
+        );
+        let err = sync_markdown_if_configured(&ctx, &tw).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("could not verify taskvoice header"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), original);
     }
 }

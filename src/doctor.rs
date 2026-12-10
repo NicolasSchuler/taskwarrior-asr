@@ -164,7 +164,7 @@ pub async fn run_doctor_with_options(
         None
     };
 
-    let mut renderer = if !json_output {
+    let mut renderer = if !json_output && ui.is_tty {
         Some(InlineRenderer::new(ui))
     } else {
         None

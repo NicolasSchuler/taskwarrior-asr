@@ -181,10 +181,34 @@ pub struct AsrClient {
 /// Build a shared HTTP client with a short TCP connect timeout so ASR and LLM requests
 /// reuse TLS sessions and keep-alive connections across the pipeline. Transcription and chat
 /// requests set their own overall deadline, which replaces `timeout_secs` for them.
+///
+/// Redirects are allowed only within the same host (preserving scheme+port, or upgrading `http`
+/// to `https` on that same host), so audio, transcripts, and prompts are never redirected to a
+/// different host.
 pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let Some(prev) = attempt.previous().last() else {
+            return attempt.follow();
+        };
+        let next = attempt.url();
+        let same_host = prev.host() == next.host();
+        let same_origin = same_host
+            && prev.scheme() == next.scheme()
+            && prev.port_or_known_default() == next.port_or_known_default();
+        let safe_upgrade = same_host && prev.scheme() == "http" && next.scheme() == "https";
+        if same_origin || safe_upgrade {
+            attempt.follow()
+        } else {
+            attempt.error("refusing cross-host or scheme-downgrading HTTP redirect")
+        }
+    });
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(timeout_secs.max(5)))
+        .redirect(policy)
         .build()
 }
 
@@ -991,5 +1015,96 @@ mod tests {
             parse_asr_body(r#"[{"error":"bad"}]"#, "text/plain"),
             Err(AsrError::InvalidResponse(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn http_client_blocks_cross_host_redirects_and_allows_same_origin() {
+        let sink = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("leaked"))
+            .expect(0)
+            .mount(&sink)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "leaked"})),
+            )
+            .expect(0)
+            .mount(&sink)
+            .await;
+
+        let origin = MockServer::start().await;
+        let sink_port = sink.address().port();
+        // Cross-host 307 on a buffered JSON POST (LLM path) must be refused without contacting sink.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(307).insert_header(
+                "Location",
+                format!("http://localhost:{sink_port}/v1/chat/completions"),
+            ))
+            .mount(&origin)
+            .await;
+        // Cross-host 302 on multipart POST (ASR path) must also be refused without contacting sink.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "Location",
+                format!("http://localhost:{sink_port}/v1/audio/transcriptions"),
+            ))
+            .mount(&origin)
+            .await;
+
+        let http = build_http_client(5).unwrap();
+        let json_err = http
+            .post(format!("{}/v1/chat/completions", origin.uri()))
+            .json(&serde_json::json!({"model": "test"}))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            json_err.is_redirect(),
+            "expected redirect error: {json_err}"
+        );
+
+        let asr = AsrClient::new(AsrConfig {
+            base_url: format!("{}/v1", origin.uri()),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_test_timing(crate::http::tests::FAST_RETRIES, Duration::from_secs(5));
+        let asr_err = asr
+            .transcribe(silent_wav(0.2), "audio.wav", &[])
+            .await
+            .unwrap_err();
+        let AsrError::ConnectionFailed { attempts, .. } = &asr_err else {
+            panic!("expected ConnectionFailed on cross-host 302 redirect, got: {asr_err:?}");
+        };
+        assert_eq!(*attempts, 1, "redirect refusal must not retry: {asr_err}");
+
+        // Same-origin 307 redirect on a buffered JSON POST succeeds cleanly.
+        let same_host = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(307).insert_header(
+                "Location",
+                format!("{}/v2/chat/completions", same_host.uri()),
+            ))
+            .mount(&same_host)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&same_host)
+            .await;
+
+        let resp = http
+            .post(format!("{}/v1/chat/completions", same_host.uri()))
+            .json(&serde_json::json!({"model": "test"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
     }
 }

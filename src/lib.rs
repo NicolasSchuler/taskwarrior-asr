@@ -109,10 +109,10 @@ use crate::perf::{
 };
 use crate::taskwarrior::{
     CommitOptions, DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TaskwarriorClient,
-    TwTask, normalize_due, sanitize_tag, validate_task_identifier,
+    TwTask, normalize_due, sanitize_tag, short_id, validate_task_identifier,
 };
 use crate::toggle::{
-    ASK_ASR_STAGE, FailedCapture, FailedCaptureMeta, acquire_retry_lock,
+    ASK_ASR_STAGE, FailedCapture, FailedCaptureMeta, acquire_retry_lock, delete_failed_capture,
     find_latest_failed_capture, list_failed_captures, read_failed_items, read_failed_meta,
     remove_failed_capture, save_failed_audio_with_meta,
 };
@@ -121,7 +121,7 @@ use crate::ui::views::{
     ReviewViewState, render_markdown_answer, render_permanent_receipt,
     render_processing_discard_notice, render_recording_frame, render_review_frame,
     render_structuring_frame, render_thinking_frame, render_transcribing_frame,
-    responsive_waveform_width, review_visible_cards,
+    resolve_review_targets, responsive_waveform_width, review_visible_cards,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
@@ -1235,7 +1235,7 @@ async fn process_recording(
                 transcript: edited_transcript,
                 review,
             },
-            workspace_warning,
+            capture_warnings,
         )) => {
             guard.restore();
             commit_and_finalize(
@@ -1252,7 +1252,7 @@ async fn process_recording(
                 true,
                 in_flight,
                 None,
-                workspace_warning.as_deref(),
+                &capture_warnings,
                 metrics,
                 cli,
                 ui,
@@ -1468,7 +1468,7 @@ async fn run_text_string_flow(
                 transcript: edited_transcript,
                 review,
             },
-            workspace_warning,
+            capture_warnings,
         )) => {
             guard.restore();
             commit_and_finalize(
@@ -1485,7 +1485,7 @@ async fn run_text_string_flow(
                 preserve_transcript_on_total_failure,
                 None,
                 None,
-                workspace_warning.as_deref(),
+                &capture_warnings,
                 metrics,
                 cli,
                 ui,
@@ -2046,7 +2046,7 @@ async fn run_structure_and_review(
     allow_rerecord: bool,
     audio_stages: bool,
     cancel: &mut ProcessingCancel,
-) -> anyhow::Result<(ReviewDecision, Option<String>)> {
+) -> anyhow::Result<(ReviewDecision, Vec<String>)> {
     let repo_badge = ctx.badge_label();
     let started = Instant::now();
 
@@ -2076,7 +2076,7 @@ async fn run_structure_and_review(
                 let polled = cancel.poll(ui);
                 if polled == ProcessingPoll::Cancel {
                     prefetch_handle.abort();
-                    return Ok((ReviewDecision::Cancel, None));
+                    return Ok((ReviewDecision::Cancel, Vec::new()));
                 }
                 if ui.animations || polled == ProcessingPoll::NoticeChanged {
                     if ui.animations {
@@ -2119,7 +2119,10 @@ async fn run_structure_and_review(
             _ = interval.tick() => {
                 let polled = cancel.poll(ui);
                 if polled == ProcessingPoll::Cancel {
-                    return Ok((ReviewDecision::Cancel, workspace_warning));
+                    return Ok((
+                        ReviewDecision::Cancel,
+                        workspace_warning.into_iter().collect(),
+                    ));
                 }
                 if ui.animations || polled == ProcessingPoll::NoticeChanged {
                     if ui.animations {
@@ -2168,15 +2171,15 @@ async fn run_structure_and_review(
     // LLM fallback output is the raw transcript kept as a todo: it stays unreviewed (and gets the
     // inbox tag) even when confirmed, because nobody has structured it yet.
     let llm_fell_back = llm_warning.is_some();
-    let warnings: Vec<&str> = [
-        prior_warning,
-        workspace_warning.as_deref(),
-        llm_warning.as_deref(),
+    let capture_warnings: Vec<String> = [
+        prior_warning.map(ToString::to_string),
+        workspace_warning,
+        llm_warning,
     ]
     .into_iter()
     .flatten()
     .collect();
-    let combined_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+    let combined_warning = (!capture_warnings.is_empty()).then(|| capture_warnings.join("; "));
 
     let preview_review = if llm_fell_back {
         CaptureReview::Unreviewed
@@ -2205,7 +2208,7 @@ async fn run_structure_and_review(
     if llm_fell_back && let ReviewDecision::Commit { review, .. } = &mut decision {
         *review = CaptureReview::Unreviewed;
     }
-    Ok((decision, workspace_warning))
+    Ok((decision, capture_warnings))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2251,6 +2254,7 @@ pub(crate) fn review_items_interactive(
         if ui.can_prompt && !cli.json {
             return confirm_plain_commit(
                 &items,
+                open_tasks,
                 current_transcript,
                 &active_commit_opts,
                 combined_warning,
@@ -2270,6 +2274,7 @@ pub(crate) fn review_items_interactive(
         ReviewViewState::new(items.len(), cfg.ui.show_raw_commands, allow_rerecord);
     view_state.audio_stages = audio_stages;
     view_state.related_hints = compute_related_hints(&items, open_tasks, recent_findings);
+    view_state.target_tasks = resolve_review_targets(&items, open_tasks);
     let (mut cols, rows) = ui.current_size();
     view_state.max_visible_cards = Some(review_visible_cards(rows));
     let mut inline_notice: Option<String> = None;
@@ -2413,6 +2418,7 @@ pub(crate) fn review_items_interactive(
                         view_state.sync_after_edit(items.len());
                         view_state.related_hints =
                             compute_related_hints(&items, open_tasks, recent_findings);
+                        view_state.target_tasks = resolve_review_targets(&items, open_tasks);
                         inline_notice = None;
                     }
                     Err(e) => {
@@ -2494,6 +2500,7 @@ pub(crate) fn review_key(
 
 fn confirm_plain_commit(
     items: &[StructuredItem],
+    open_tasks: &[TwTask],
     transcript: Option<String>,
     commit_opts: &CommitOptions,
     warning: Option<&str>,
@@ -2501,6 +2508,7 @@ fn confirm_plain_commit(
     if let Some(w) = warning {
         eprintln!("warning: {}", sanitize_display_text(w));
     }
+    let resolved_targets = resolve_review_targets(items, open_tasks);
     eprintln!("Proposed {} item(s):", items.len());
     for (idx, item) in items.iter().enumerate() {
         let proj = match item.project.as_deref() {
@@ -2509,7 +2517,10 @@ fn confirm_plain_commit(
             None => commit_opts.default_project.as_deref().unwrap_or("global"),
         };
         let mut details = vec![format!("proj:{}", sanitize_display_text(proj))];
-        if let Some(ref target) = item.target {
+        let target_info = resolved_targets.get(idx).and_then(|t| t.as_ref());
+        if target_info.is_none()
+            && let Some(ref target) = item.target
+        {
             details.push(format!("target:{}", sanitize_display_text(target)));
         }
         if let Some(ref due) = item.due {
@@ -2529,11 +2540,37 @@ fn confirm_plain_commit(
                 .collect();
             details.push(safe_tags.join(" "));
         }
+        let summary = if let Some(info) = target_info {
+            let id_label = info
+                .id
+                .map(|n| format!("#{n} "))
+                .or_else(|| {
+                    item.target
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|t| format!("[{}] ", short_id(t)))
+                })
+                .unwrap_or_default();
+            let existing = sanitize_display_text(info.description.trim());
+            let proposed = sanitize_display_text(item.description.trim());
+            match item.kind {
+                ItemKind::Complete | ItemKind::Annotate if !proposed.is_empty() => {
+                    format!("{id_label}{existing} (note: {proposed})")
+                }
+                ItemKind::Update if !proposed.is_empty() && proposed != existing => {
+                    format!("{id_label}{existing} -> {proposed}")
+                }
+                _ => format!("{id_label}{existing}"),
+            }
+        } else {
+            sanitize_display_text(&item.description)
+        };
         eprintln!(
             "  {}. [{:?}] {} ({})",
             idx + 1,
             item.kind,
-            sanitize_display_text(&item.description),
+            summary,
             details.join(" · ")
         );
     }
@@ -2561,8 +2598,8 @@ fn confirm_plain_commit(
 /// `in_flight` (the microphone recording's on-disk copy) is deleted once the items are committed
 /// or what was not committed is saved for `retry`, and moved into `failed/` otherwise. When
 /// `origin` names a meeting, the committed tasks are recorded in its session.
-/// `workspace_warning` (Taskwarrior could not be read before Review) was shown in Review; with
-/// `--json` it is repeated in the output's `warnings`.
+/// `capture_warnings` (prior recording, Taskwarrior read, or LLM fallback warnings) were already
+/// shown in Review or `--yes` stderr; with `--json` they are repeated in the output's `warnings`.
 #[allow(clippy::too_many_arguments)]
 fn commit_and_finalize(
     renderer: &mut InlineRenderer,
@@ -2578,7 +2615,7 @@ fn commit_and_finalize(
     preserve_transcript_on_total_failure: bool,
     in_flight: Option<InFlightCapture>,
     source_annotation: Option<&str>,
-    workspace_warning: Option<&str>,
+    capture_warnings: &[String],
     mut metrics: RunMetrics,
     cli: &Cli,
     ui: UiContext,
@@ -2669,9 +2706,10 @@ fn commit_and_finalize(
 
     if cli.json {
         let mut output = serde_json::to_value(&batch).map_err(anyhow::Error::from)?;
-        let json_warnings: Vec<&str> = workspace_warning
-            .into_iter()
-            .chain(warnings.iter().map(String::as_str))
+        let json_warnings: Vec<&str> = capture_warnings
+            .iter()
+            .chain(warnings.iter())
+            .map(String::as_str)
             .collect();
         if !json_warnings.is_empty()
             && let Some(object) = output.as_object_mut()
@@ -2777,6 +2815,7 @@ fn run_items_retry_flow(
             review,
         }) => {
             guard.restore();
+            let capture_warnings: Vec<String> = workspace_warning.into_iter().collect();
             commit_and_finalize(
                 &mut renderer,
                 &tw,
@@ -2791,7 +2830,7 @@ fn run_items_retry_flow(
                 false,
                 None,
                 source_annotation,
-                workspace_warning.as_deref(),
+                &capture_warnings,
                 metrics,
                 cli,
                 ui,
@@ -2944,7 +2983,44 @@ async fn run_retry_flow(
     let question = is_saved_question(&capture, meta.as_ref());
 
     if args.drop {
-        remove_failed_capture(capture.path());
+        let explicit_selector = args
+            .id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !explicit_selector && !cli.yes {
+            let what = if question { "question" } else { "capture" };
+            let name = capture
+                .path()
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(sanitize_display_text)
+                .unwrap_or_else(|| capture.path().display().to_string());
+            let mut details = vec![capture.kind_label().to_string()];
+            if let Some(ref m) = meta {
+                details.push(format!("stage:{}", sanitize_display_text(&m.stage)));
+                if let Some(ref p) = m.project {
+                    details.push(format!("proj:{}", sanitize_display_text(p)));
+                }
+            }
+            let summary = format!("saved {what} `{name}` ({})", details.join(", "));
+            if !ui.can_prompt || cli.json {
+                return Err(ConfirmationRequired(format!(
+                    "refusing to drop newest {summary} without a name or confirmation (pass a NAME from `taskvoice retry --list`, or `--yes`)"
+                ))
+                .into());
+            }
+            eprint!("Drop newest {summary}? [y/N]: ");
+            let _ = io::stderr().flush();
+            let mut answer = String::new();
+            let n = io::stdin().read_line(&mut answer)?;
+            let trimmed = answer.trim().to_ascii_lowercase();
+            if n == 0 || (trimmed != "y" && trimmed != "yes") {
+                eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                return Ok(());
+            }
+        }
+        delete_failed_capture(capture.path())?;
         if cli.json {
             println!(
                 "{}",
@@ -2969,10 +3045,21 @@ async fn run_retry_flow(
         require_confirmation_possible(cli, ui, "retry the saved capture")?;
     }
 
-    let retry_project = cli
-        .project
-        .as_deref()
-        .or_else(|| meta.as_ref().and_then(|m| m.project.as_deref()));
+    let retry_project = if cli.no_project {
+        None
+    } else {
+        cli.project
+            .as_deref()
+            .or_else(|| meta.as_ref().and_then(|m| m.project.as_deref()))
+    };
+    // Preserve global scope when `--no-project` is passed or when the original capture explicitly
+    // recorded `project: None`, so retrying inside a Git repo does not silently re-bind it.
+    let mut retry_cfg = cfg.clone();
+    if cli.no_project
+        || (cli.project.is_none() && meta.as_ref().is_some_and(|m| m.project.is_none()))
+    {
+        retry_cfg.behavior.auto_detect_repo = false;
+    }
     let retry_instructions = cli
         .instructions
         .as_deref()
@@ -3010,7 +3097,7 @@ async fn run_retry_flow(
                 file: Some(path.clone()),
             };
             run_ask_flow(
-                cfg,
+                &retry_cfg,
                 state_dir,
                 retry_cwd,
                 &ask,
@@ -3025,7 +3112,7 @@ async fn run_retry_flow(
         }
         FailedCapture::AudioWav(path) => {
             run_voice_flow(
-                cfg,
+                &retry_cfg,
                 state_dir,
                 retry_cwd,
                 Some(path.as_path()),
@@ -3042,7 +3129,7 @@ async fn run_retry_flow(
         FailedCapture::Transcript(path) => {
             let text = fs::read_to_string(path)?;
             run_text_string_flow(
-                cfg,
+                &retry_cfg,
                 state_dir,
                 retry_cwd,
                 &text,
@@ -3060,7 +3147,7 @@ async fn run_retry_flow(
         FailedCapture::Items(path) => {
             let items = read_failed_items(path)?;
             run_items_retry_flow(
-                cfg,
+                &retry_cfg,
                 state_dir,
                 retry_cwd,
                 items,

@@ -2,8 +2,9 @@
 #
 # Copy to ~/.config/taskvoice/config.toml (or $XDG_CONFIG_HOME/taskvoice/config.toml), or point
 # --config / TASKVOICE_CONFIG at it. Every key is optional: a missing key keeps its default.
-# Unknown keys are ignored with a warning. Each setting can also be overridden by a
-# TASKVOICE_* environment variable (see the README).
+# Unknown keys are ignored with a warning. Environment variables such as TASKVOICE_ASR_MODEL
+# override settings, except that TASKVOICE_VOCABULARY adds terms and the API keys have their own
+# variables (TASKVOICE_ASR_API_KEY, TASKVOICE_LLM_API_KEY); see docs/configuration.md.
 # `taskvoice init` rewrites this file from its answers and drops these comments.
 
 # Domain terms sent to the ASR server as a prompt and to the LLM (names, jargon, acronyms),
@@ -19,7 +20,7 @@ base_url = "http://127.0.0.1:8081/v1"
 # api_key = ""
 # Model name sent with every transcription request.
 model = "whisper-large-v3"
-# Base request timeout in seconds; longer audio gets extra time on top.
+# Base request timeout in seconds (minimum 5); longer audio gets extra time on top.
 timeout_secs = 60
 # Language hint (for example "en" or "de"); unset lets the server detect the language.
 # language = "en"
@@ -33,7 +34,7 @@ base_url = "http://127.0.0.1:8080/v1"
 # api_key = ""
 # Chat model name.
 model = "qwen3"
-# Request timeout in seconds for structuring, ask and digest --summarize.
+# Request timeout in seconds for structuring, ask and digest --summarize (minimum 5).
 timeout_secs = 45
 # Reasoning effort hint sent as `reasoning_effort` (for example "none" or "low"); unset sends nothing.
 # reasoning_effort = "low"
@@ -45,9 +46,11 @@ disable_thinking = false
 [audio]
 # Input device name; unset uses the system default input.
 # device = "MacBook Pro Microphone"
-# Recording sample rate in Hz (values from 1 to 7999 are raised to 8000).
+# Recording sample rate in Hz (0 uses 16000; values from 1 to 7999 are raised to 8000).
 sample_rate = 16000
-# Longest single capture in seconds (record, ask, toggle); 0 means no limit.
+# Longest single capture in seconds (record, ask, toggle); 0 means no limit. Recording stops
+# there and continues with what was recorded: to Review, answered (`ask`), or committed directly
+# (`toggle` or `--yes`).
 max_duration_secs = 600
 
 [ui]
@@ -73,7 +76,9 @@ annotate_transcript = true
 record_metrics = true
 # Annotate findings logged inside a Git repository with `git: <branch>@<sha>`.
 attach_git_context = true
-# Tag added to new todos and findings that were committed without review; unset adds none.
+# Tag added to new tasks and findings committed without review: by the hotkey worker, with --yes,
+# or as LLM-fallback output (even when confirmed in Review). Never added by `add`, `note`, MCP
+# tools or changes to existing tasks. Unset adds none.
 # inbox_tag = "inbox"
 
 [meeting]
@@ -81,7 +86,7 @@ attach_git_context = true
 # dir = "~/Documents/meetings"
 # Target audio chunk length in seconds for chunked transcription (minimum 15).
 chunk_secs = 120
-# Longest live meeting recording in seconds; 0 means no limit.
+# Longest meeting recording or WAV file import in seconds; 0 means no limit.
 max_duration_secs = 14400
 # Transcribe finished chunks in the background while the meeting is still recording.
 live_transcribe = true

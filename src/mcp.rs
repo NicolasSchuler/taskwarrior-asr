@@ -930,6 +930,7 @@ impl McpServer {
     }
 
     fn tool_complete_todo(&self, args: &Value) -> Result<Value, String> {
+        reject_undeclared_project(args, "complete_todo")?;
         req_non_empty_string(args, "id_or_uuid")?;
         let ctx = self.resolve_tool_context(args)?;
         let task = self.confined_target(args, &ctx, "complete todo")?;
@@ -950,6 +951,7 @@ impl McpServer {
     }
 
     fn tool_start_todo(&self, args: &Value) -> Result<Value, String> {
+        reject_undeclared_project(args, "start_todo")?;
         req_non_empty_string(args, "id_or_uuid")?;
         let ctx = self.resolve_tool_context(args)?;
         let task = self.confined_target(args, &ctx, "start todo")?;
@@ -970,6 +972,7 @@ impl McpServer {
     }
 
     fn tool_stop_todo(&self, args: &Value) -> Result<Value, String> {
+        reject_undeclared_project(args, "stop_todo")?;
         req_non_empty_string(args, "id_or_uuid")?;
         let ctx = self.resolve_tool_context(args)?;
         let task = self.confined_target(args, &ctx, "stop todo")?;
@@ -990,6 +993,7 @@ impl McpServer {
     }
 
     fn tool_snooze_todo(&self, args: &Value) -> Result<Value, String> {
+        reject_undeclared_project(args, "snooze_todo")?;
         req_non_empty_string(args, "id_or_uuid")?;
         let raw_wait = req_non_empty_string(args, "wait")?;
         let ctx = self.resolve_tool_context(args)?;
@@ -1315,6 +1319,15 @@ fn resource_definitions() -> Value {
     ])
 }
 
+fn reject_undeclared_project(args: &Value, tool: &str) -> Result<(), String> {
+    if args.as_object().is_some_and(|m| m.contains_key("project")) {
+        return Err(format!(
+            "`{tool}` does not accept `project`; pass `cwd` to select the repo scope or `any_project: true` to change a task outside the active project"
+        ));
+    }
+    Ok(())
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
@@ -1486,7 +1499,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_projects_summary",
-            "description": "List all Taskwarrior projects with open, active, overdue, waiting, and logged finding counts for cross-project orientation.",
+            "description": "List all Taskwarrior projects with open, active, overdue, waiting, and stale task counts for cross-project orientation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -2219,6 +2232,51 @@ mod tests {
                 .is_err()
         );
 
+        // Undeclared `project` argument on mutation tools is rejected so it cannot bypass confinement.
+        let other_beta = add_in_project(&scoped, "Beta protected", "beta");
+        for (tool_name, mut bad_args) in [
+            (
+                "complete_todo",
+                json!({ "id_or_uuid": other_beta.uuid, "project": "beta" }),
+            ),
+            (
+                "start_todo",
+                json!({ "id_or_uuid": other_beta.uuid, "project": "beta" }),
+            ),
+            (
+                "stop_todo",
+                json!({ "id_or_uuid": other_beta.uuid, "project": "beta" }),
+            ),
+            (
+                "snooze_todo",
+                json!({ "id_or_uuid": other_beta.uuid, "wait": "2099-01-01", "project": "beta" }),
+            ),
+        ] {
+            let res = match tool_name {
+                "complete_todo" => scoped.tool_complete_todo(&bad_args),
+                "start_todo" => scoped.tool_start_todo(&bad_args),
+                "stop_todo" => scoped.tool_stop_todo(&bad_args),
+                "snooze_todo" => scoped.tool_snooze_todo(&bad_args),
+                _ => unreachable!(),
+            };
+            let err = res.expect_err(&format!("{tool_name} must reject undeclared project"));
+            assert!(
+                err.contains("does not accept `project`"),
+                "{tool_name}: {err}"
+            );
+            // Even without `project`, `bad_args` must not have modified the task.
+            bad_args.as_object_mut().unwrap().remove("project");
+        }
+        assert_eq!(
+            scoped
+                .tw
+                .fetch_task(&other_beta.uuid)
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+
         // Global scope (no project resolved) confines nothing.
         let global_tmp = TempDir::new().unwrap();
         let global = isolated_server(&global_tmp, None);
@@ -2287,5 +2345,27 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(read_request_line_blocking(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn list_projects_summary_description_matches_returned_counts() {
+        let defs = tool_definitions();
+        let summary_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "list_projects_summary")
+            .expect("list_projects_summary tool definition");
+        let desc = summary_tool["description"].as_str().unwrap();
+        for field in ["open", "active", "overdue", "waiting", "stale"] {
+            assert!(
+                desc.contains(field),
+                "list_projects_summary description should mention `{field}`: {desc}"
+            );
+        }
+        assert!(
+            !desc.contains("finding"),
+            "list_projects_summary description must not promise finding counts it does not return: {desc}"
+        );
     }
 }

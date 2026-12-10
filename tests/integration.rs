@@ -2884,3 +2884,177 @@ fn digest_summarize_without_an_llm_still_prints_the_digest() {
     );
     assert_eq!(digest["findings"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn yes_json_includes_llm_fallback_warning() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let out = env
+        .cmd()
+        .args(["text", "Fallback warning check", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    assert_eq!(payload["items"].as_array().unwrap().len(), 1);
+    let warnings = payload["warnings"]
+        .as_array()
+        .expect("LLM fallback warning must appear in JSON warnings");
+    assert!(
+        warnings
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("LLM")),
+        "expected LLM fallback warning in {warnings:?}"
+    );
+}
+
+#[test]
+fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let meta = FailedCaptureMeta {
+        project: Some("paper.ablation".into()),
+        cwd: env.repo.clone(),
+        stage: "commit".into(),
+        created_at: Utc::now(),
+        instructions: None,
+        meeting_id: None,
+        source_annotation: None,
+    };
+    let saved = taskvoice::toggle::save_failed_transcript_with_meta(
+        &env.state_dir,
+        "Check unnamed drop confirmation",
+        Some(&meta),
+    )
+    .unwrap();
+
+    // Non-interactive `retry --drop` without NAME or --yes refuses and preserves the capture.
+    let refused = env
+        .cmd()
+        .args(["retry", "--drop"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert!(
+        saved.exists(),
+        "capture must stay intact when drop is refused"
+    );
+
+    // `--json` without NAME or --yes also refuses.
+    let refused_json = env
+        .cmd()
+        .args(["retry", "--drop", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!refused_json.status.success());
+    assert!(saved.exists());
+
+    // Passing `--yes` drops the newest capture cleanly.
+    let dropped = env
+        .cmd()
+        .args(["retry", "--drop", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        dropped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dropped.stderr)
+    );
+    assert!(!saved.exists());
+
+    // `retry --no-project` overrides a saved project.
+    let _saved_proj = taskvoice::toggle::save_failed_transcript_with_meta(
+        &env.state_dir,
+        "Retry without project override",
+        Some(&meta),
+    )
+    .unwrap();
+    let retry_no_proj = env
+        .cmd()
+        .args(["retry", "--no-project", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        retry_no_proj.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry_no_proj.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&retry_no_proj.stdout).unwrap();
+    assert!(
+        payload["items"][0]["project"].is_null(),
+        "expected global task when retrying with --no-project, got {payload}"
+    );
+
+    // A capture saved globally (`project: None`) inside a Git repo stays global on bare `retry`.
+    let global_meta = FailedCaptureMeta {
+        project: None,
+        cwd: env.repo.clone(),
+        stage: "commit".into(),
+        created_at: Utc::now(),
+        instructions: None,
+        meeting_id: None,
+        source_annotation: None,
+    };
+    let _saved_global = taskvoice::toggle::save_failed_transcript_with_meta(
+        &env.state_dir,
+        "Retry stays global",
+        Some(&global_meta),
+    )
+    .unwrap();
+    let retry_global = env
+        .cmd()
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        retry_global.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry_global.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&retry_global.stdout).unwrap();
+    assert!(
+        payload["items"][0]["project"].is_null(),
+        "expected saved global capture to stay global on retry, got {payload}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_plain_prints_header_once_on_stdout_only() {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let task = task_substitute(
+        &env,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '3.4.0'; else echo '[]'; fi\n",
+    );
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &task)
+        .args(["doctor", "--plain", "--skip-mic"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stdout.matches("◆ taskvoice doctor").count(),
+        1,
+        "stdout should contain header exactly once:\n{stdout}"
+    );
+    assert_eq!(
+        stderr.matches("◆ taskvoice doctor").count(),
+        0,
+        "stderr must not repeat header in --plain mode:\n{stderr}"
+    );
+}

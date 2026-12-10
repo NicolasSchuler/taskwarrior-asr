@@ -592,12 +592,68 @@ impl Config {
         };
         let table: toml::Table = toml::from_str(raw).map_err(parse_failed)?;
         let mut cfg: Self = toml::from_str(raw).map_err(parse_failed)?;
-        let warnings = unknown_keys(&table, &cfg)
+        let warnings = unknown_keys(&table, &Self::all_fields_exemplar())
             .into_iter()
             .map(|key| unknown_settings_warning(&[key], path))
             .collect();
         cfg.normalize();
         Ok((cfg, warnings))
+    }
+
+    /// A `Config` with every field — including every `Option` — populated with a non-default
+    /// value. The struct literals are exhaustive on purpose: adding a field stops this from
+    /// compiling until it is listed here, which keeps [`unknown_keys`] typo suggestions and
+    /// `config.example.toml` coverage in sync automatically.
+    pub(crate) fn all_fields_exemplar() -> Self {
+        Self {
+            vocabulary: vec!["Taskwarrior".into()],
+            asr: AsrConfig {
+                base_url: "https://asr.example/v1".into(),
+                api_key: Some("inline".into()),
+                api_key_env: Some("ASR_KEY".into()),
+                model: "whisper".into(),
+                timeout_secs: 30,
+                language: Some("en".into()),
+            },
+            llm: LlmConfig {
+                base_url: "https://llm.example/v1".into(),
+                api_key: Some("inline".into()),
+                api_key_env: Some("LLM_KEY".into()),
+                model: "model".into(),
+                timeout_secs: 20,
+                reasoning_effort: Some("low".into()),
+                disable_thinking: true,
+                instructions: Some("only deadlines".into()),
+            },
+            audio: AudioConfig {
+                device: Some("USB mic".into()),
+                sample_rate: 48_000,
+                max_duration_secs: 60,
+            },
+            ui: UiConfig {
+                animations: false,
+                overlay_exit: OverlayExit::Pause,
+                show_raw_commands: true,
+            },
+            behavior: BehaviorConfig {
+                default_due_time: "18:00".into(),
+                auto_detect_repo: false,
+                notify: false,
+                finding_tag: "note".into(),
+                annotate_transcript: false,
+                record_metrics: false,
+                attach_git_context: false,
+                inbox_tag: Some("inbox".into()),
+            },
+            meeting: MeetingConfig {
+                dir: Some("~/meetings".into()),
+                chunk_secs: 60,
+                max_duration_secs: 600,
+                live_transcribe: false,
+                keep_audio: true,
+                llm_timeout_secs: 90,
+            },
+        }
     }
 
     /// Clamp values that would break audio processing: a sample rate below
@@ -858,14 +914,14 @@ pub fn parse_time_of_day(raw: &str) -> Option<chrono::NaiveTime> {
         .ok()
 }
 
-/// The tables and keys of a parsed config file that `parsed` (the same file deserialized) does
-/// not have, as `[table]` or `table.key`, each with a suggestion when a known name is close.
+/// The tables and keys of a parsed config file that `schema` (an exemplar with every field
+/// populated, including optional ones) does not have, as `[table]` or `table.key`, each with a
+/// suggestion when a known name is close.
 ///
-/// A key is known when it survives deserializing and serializing again: every field the config
-/// types declare does (a value the user set is never `None`), so a field added to them is known
-/// without a separate list.
-pub(crate) fn unknown_keys<T: Serialize>(raw: &toml::Table, parsed: &T) -> Vec<String> {
-    let known = toml::Table::try_from(parsed).unwrap_or_default();
+/// Using an all-fields exemplar ensures unset optional settings (`api_key`, `language`,
+/// `inbox_tag`, etc.) are still present as typo-suggestion candidates.
+pub(crate) fn unknown_keys<T: Serialize>(raw: &toml::Table, schema: &T) -> Vec<String> {
+    let known = toml::Table::try_from(schema).unwrap_or_default();
     let mut out = Vec::new();
     collect_unknown_keys(raw, &known, "", &mut out);
     out
@@ -931,8 +987,9 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Format a TOML parse error as line/column and message only, without the source snippet the
-/// parser would quote, so an inline `api_key` cannot leak to stderr or a notification.
-fn sanitize_toml_parse_error(raw: &str, err: &toml::de::Error) -> String {
+/// parser would quote, so an inline `api_key` or invalid value cannot leak to stderr, logs, or a
+/// notification.
+pub(crate) fn sanitize_toml_parse_error(raw: &str, err: &toml::de::Error) -> String {
     let loc = err
         .span()
         .map(|span| {
@@ -947,9 +1004,13 @@ fn sanitize_toml_parse_error(raw: &str, err: &toml::de::Error) -> String {
         })
         .unwrap_or_default();
     let msg = err.message();
-    // Redact quoted literal values if toml ever echoes them inside the message.
+    // Redact literal values if toml/serde ever echoes them inside the message.
     if msg.to_ascii_lowercase().contains("api_key") {
         format!("{loc}invalid `api_key` entry (value redacted)")
+    } else if let Some(rest) = msg.strip_prefix("unknown variant `")
+        && let Some((_, tail)) = rest.split_once('`')
+    {
+        format!("{loc}unknown variant (value redacted){tail}")
     } else {
         format!("{loc}{msg}")
     }
@@ -1202,59 +1263,8 @@ mod tests {
         );
     }
 
-    /// A config with every field set to a non-default value. The struct literals are exhaustive
-    /// on purpose: adding a config field stops this from compiling until the field is set here,
-    /// and `every_config_field_is_a_known_key` then checks the loader knows it.
     fn config_with_every_field_set() -> Config {
-        Config {
-            vocabulary: vec!["Taskwarrior".into()],
-            asr: AsrConfig {
-                base_url: "https://asr.example/v1".into(),
-                api_key: Some("inline".into()),
-                api_key_env: Some("ASR_KEY".into()),
-                model: "whisper".into(),
-                timeout_secs: 30,
-                language: Some("en".into()),
-            },
-            llm: LlmConfig {
-                base_url: "https://llm.example/v1".into(),
-                api_key: Some("inline".into()),
-                api_key_env: Some("LLM_KEY".into()),
-                model: "model".into(),
-                timeout_secs: 20,
-                reasoning_effort: Some("low".into()),
-                disable_thinking: true,
-                instructions: Some("only deadlines".into()),
-            },
-            audio: AudioConfig {
-                device: Some("USB mic".into()),
-                sample_rate: 48_000,
-                max_duration_secs: 60,
-            },
-            ui: UiConfig {
-                animations: false,
-                overlay_exit: OverlayExit::Pause,
-                show_raw_commands: true,
-            },
-            behavior: BehaviorConfig {
-                default_due_time: "18:00".into(),
-                auto_detect_repo: false,
-                notify: false,
-                finding_tag: "note".into(),
-                annotate_transcript: false,
-                record_metrics: false,
-                attach_git_context: false,
-                inbox_tag: Some("inbox".into()),
-            },
-            meeting: MeetingConfig {
-                dir: Some("~/meetings".into()),
-                chunk_secs: 60,
-                max_duration_secs: 600,
-                live_transcribe: false,
-                keep_audio: true,
-                llm_timeout_secs: 90,
-            },
-        }
+        Config::all_fields_exemplar()
     }
 
     #[test]
@@ -1313,6 +1323,30 @@ mod tests {
         let (all_set, warnings) = Config::parse_file_contents(&uncommented, path).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_ne!(all_set, Config::default());
+
+        // And every setting is in it, set or commented out, so a new field cannot be left out.
+        let mut settings = Vec::new();
+        let every_field = toml::Table::try_from(config_with_every_field_set()).unwrap();
+        dotted_keys(&every_field, "", &mut settings);
+        let mut shown = Vec::new();
+        dotted_keys(&toml::from_str(&uncommented).unwrap(), "", &mut shown);
+        for setting in settings {
+            assert!(
+                shown.contains(&setting),
+                "config.example.toml lacks the setting `{setting}`: add it with its default, commented out if it is unset by default"
+            );
+        }
+    }
+
+    /// The dotted names (`asr.model`, `vocabulary`) of the values in `table`.
+    fn dotted_keys(table: &toml::Table, prefix: &str, out: &mut Vec<String>) {
+        for (key, value) in table {
+            let name = format!("{prefix}{key}");
+            match value {
+                toml::Value::Table(inner) => dotted_keys(inner, &format!("{name}."), out),
+                _ => out.push(name),
+            }
+        }
     }
 
     #[test]
@@ -1339,7 +1373,10 @@ mod tests {
             all.contains("key `llm.modle` (did you mean `llm.model`?)"),
             "{all}"
         );
-        assert!(all.contains("key `llm.api_kye`"), "{all}");
+        assert!(
+            all.contains("key `llm.api_kye` (did you mean `llm.api_key`?)"),
+            "{all}"
+        );
         assert!(all.contains(&path.display().to_string()), "{all}");
         // One warning per key, each a whole sentence.
         assert!(
@@ -1356,6 +1393,65 @@ mod tests {
         // Unknown keys are ignored, not fatal: the rest of the file still applies.
         assert!(loaded.config.behavior.notify);
         assert_eq!(loaded.config.llm.model, LlmConfig::default().model);
+    }
+
+    #[test]
+    fn unknown_key_suggestions_cover_unset_optional_settings() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[asr]\nlanguag = \"en\"\napi_key_en = \"OPENAI_API_KEY\"\n\
+             [llm]\ninstruction = \"be brief\"\nreasoning_effrt = \"low\"\n\
+             [audio]\ndevic = \"USB\"\n\
+             [behavior]\ninbox_ta = \"inbox\"\n\
+             [meeting]\ndr = \"~/meetings\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        let all = loaded.warnings.join("\n");
+        for expected in [
+            "key `asr.languag` (did you mean `asr.language`?)",
+            "key `asr.api_key_en` (did you mean `asr.api_key_env`?)",
+            "key `llm.instruction` (did you mean `llm.instructions`?)",
+            "key `llm.reasoning_effrt` (did you mean `llm.reasoning_effort`?)",
+            "key `audio.devic` (did you mean `audio.device`?)",
+            "key `behavior.inbox_ta` (did you mean `behavior.inbox_tag`?)",
+            "key `meeting.dr` (did you mean `meeting.dir`?)",
+        ] {
+            assert!(all.contains(expected), "missing `{expected}` in:\n{all}");
+        }
+    }
+
+    #[test]
+    fn example_config_doc_references_exist() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut checked = 0usize;
+        for token in EXAMPLE_CONFIG.split_whitespace() {
+            let clean =
+                token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '`' | ';'));
+            if clean.starts_with("docs/") && clean.ends_with(".md") {
+                assert!(
+                    manifest_dir.join(clean).is_file(),
+                    "config.example.toml references missing doc file `{clean}`"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "expected at least one docs/*.md reference");
+    }
+
+    #[test]
+    fn parse_error_redacts_invalid_enum_variant_values() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bad-enum.toml");
+        fs::write(&path, "[ui]\noverlay_exit = \"secret-bad-token\"\n").unwrap();
+        let err_msg = Config::load(Some(&path)).unwrap_err().to_string();
+        assert!(
+            !err_msg.contains("secret-bad-token"),
+            "invalid enum value must not leak: {err_msg}"
+        );
+        assert!(err_msg.contains("expected one of"), "{err_msg}");
     }
 
     #[test]

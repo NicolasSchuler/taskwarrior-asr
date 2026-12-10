@@ -2307,6 +2307,24 @@ fn finalize_chunks_and_cleanup(
     Ok(())
 }
 
+fn is_fallback_meeting_analysis(analysis: &MeetingAnalysis) -> bool {
+    analysis
+        .summary
+        .contains("LLM summarization was unavailable.")
+        && analysis.key_decisions.is_empty()
+        && analysis.discussion_topics.is_empty()
+        && analysis.open_questions.is_empty()
+        && analysis.items.is_empty()
+}
+
+fn has_prior_good_summary(record: &MeetingRecord) -> bool {
+    record.status != MeetingStatus::LlmFallback
+        && record
+            .analysis
+            .as_ref()
+            .is_some_and(|a| !is_fallback_meeting_analysis(a))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn summarize_review_and_commit_meeting(
     renderer: &mut InlineRenderer,
@@ -2423,8 +2441,7 @@ async fn summarize_review_and_commit_meeting(
     drop(fut);
     metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
 
-    let had_prior_good_summary =
-        is_reprocess && record.analysis.is_some() && record.status == MeetingStatus::Summarized;
+    let had_prior_good_summary = is_reprocess && has_prior_good_summary(record);
 
     let (analysis, llm_warning) = match outcome {
         MeetingAnalysisOutcome::Analyzed {
@@ -3655,5 +3672,70 @@ mod tests {
             err.to_string().contains("relative markdown path"),
             "unexpected err: {err}"
         );
+    }
+
+    #[test]
+    fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
+        let now = Utc::now();
+        let mut rec = MeetingRecord {
+            id: "rec-good".into(),
+            created_at: now,
+            updated_at: now,
+            title: "Sprint Sync".into(),
+            project: Some("alpha".into()),
+            attendees: vec![],
+            duration_secs: Some(60.0),
+            source: "audio".into(),
+            status: MeetingStatus::Recording,
+            bookmarks: vec![],
+            chunks: vec![],
+            transcript: "hello".into(),
+            analysis: None,
+            markdown_path: None,
+            committed_task_count: 0,
+            committed_uuids: vec![],
+            warning: None,
+            keep_audio: Some(false),
+            source_cwd: None,
+            source_meetings_dir: None,
+            instructions: None,
+        };
+        assert!(!has_prior_good_summary(&rec));
+
+        // Real summary with Summarized, PartialAsrError, or recovered Transcribed status.
+        rec.analysis = Some(MeetingAnalysis {
+            title: "Sprint Sync".into(),
+            summary: "Aligned on release scope.".into(),
+            key_decisions: vec!["Ship Friday".into()],
+            discussion_topics: vec![],
+            open_questions: vec![],
+            items: vec![],
+        });
+        for status in [
+            MeetingStatus::Summarized,
+            MeetingStatus::PartialAsrError,
+            MeetingStatus::Transcribed,
+        ] {
+            rec.status = status;
+            assert!(
+                has_prior_good_summary(&rec),
+                "expected good summary to be preserved for status {status:?}"
+            );
+        }
+
+        // LlmFallback status or fallback placeholder analysis is NOT a good summary.
+        rec.status = MeetingStatus::LlmFallback;
+        assert!(!has_prior_good_summary(&rec));
+
+        rec.status = MeetingStatus::PartialAsrError;
+        rec.analysis = Some(MeetingAnalysis {
+            title: "Meeting Notes (2026-12-10 10:00)".into(),
+            summary: "Raw transcript preserved (42 words); LLM summarization was unavailable. Re-run `taskvoice meeting reprocess` once your LLM is online.".into(),
+            key_decisions: vec![],
+            discussion_topics: vec![],
+            open_questions: vec![],
+            items: vec![],
+        });
+        assert!(!has_prior_good_summary(&rec));
     }
 }
