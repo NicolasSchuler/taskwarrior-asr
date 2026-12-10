@@ -18,6 +18,7 @@ pub struct RepoConfig {
     pub finding_tag: Option<String>,
     pub sync_markdown: Option<String>,
     pub meetings_dir: Option<String>,
+    pub instructions: Option<String>,
 }
 
 impl RepoConfig {
@@ -78,6 +79,8 @@ pub struct ResolvedContext {
     pub repo_project_unresolved: bool,
     pub default_tags: Vec<String>,
     pub vocabulary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     pub finding_tag: String,
     pub sync_markdown: Option<PathBuf>,
     pub meetings_dir: Option<PathBuf>,
@@ -277,6 +280,27 @@ pub fn merge_vocabulary(global: &[String], repo: &[String]) -> Vec<String> {
     merged
 }
 
+/// Merge multiple optional custom instruction layers (global config, repo `.taskvoice.toml`,
+/// per-invocation `--instructions` / `--focus`) into a single trimmed string, skipping empty
+/// segments and deduplicating identical entries.
+pub fn merge_instructions(parts: &[Option<&str>]) -> Option<String> {
+    let mut merged: Vec<&str> = Vec::new();
+    for part in parts.iter().flatten() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !merged.iter().any(|existing| *existing == trimmed) {
+            merged.push(trimmed);
+        }
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged.join("\n"))
+    }
+}
+
 /// Confine a repository-configured path (`sync_markdown`, `meetings_dir`) strictly inside
 /// `repo_root`. Rejects absolute paths, `..` traversal components, symlinked targets, and any
 /// parent directory symlink escaping `repo_root`.
@@ -444,6 +468,10 @@ pub fn resolve_context(
         .collect();
 
     let vocabulary = merge_vocabulary(&cfg.vocabulary, &repo_cfg.vocabulary);
+    let instructions = merge_instructions(&[
+        cfg.llm.instructions.as_deref(),
+        repo_cfg.instructions.as_deref(),
+    ]);
 
     let finding_tag = repo_cfg
         .finding_tag
@@ -534,6 +562,7 @@ pub fn resolve_context(
         repo_project_unresolved,
         default_tags,
         vocabulary,
+        instructions,
         finding_tag,
         sync_markdown,
         meetings_dir,
@@ -1115,5 +1144,19 @@ meetings_dir = ".taskvoice/meetings"
         fs::write(state.join("last_repo"), format!("{}\n", wt_dir.display())).unwrap();
         let loaded = read_last_repo(&state).expect("read worktree last_repo");
         assert_eq!(loaded.project.as_deref(), Some("shared-paper"));
+    }
+
+    #[test]
+    fn merge_instructions_combines_layers_and_deduplicates() {
+        assert_eq!(merge_instructions(&[None, Some("   ")]), None);
+        assert_eq!(
+            merge_instructions(&[
+                Some("  Global rule  "),
+                Some("Repo rule"),
+                Some("Global rule"),
+                Some("Focus on latency"),
+            ]),
+            Some("Global rule\nRepo rule\nFocus on latency".to_string())
+        );
     }
 }

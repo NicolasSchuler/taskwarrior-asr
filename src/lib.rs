@@ -41,7 +41,7 @@ use crate::commands::{emit_context_warning, sync_markdown_warn};
 use crate::config::{
     Config, OverlayExit, ensure_private_dir, state_dir, write_private_file_atomic,
 };
-use crate::context::{ResolvedContext, resolve_context};
+use crate::context::{ResolvedContext, merge_instructions, resolve_context};
 use crate::doctor::DoctorOptions;
 use crate::llm::{LlmClient, StructureOutcome, WorkspaceSnapshot, tokenize_lower};
 use crate::mcp::McpServer;
@@ -131,6 +131,7 @@ pub async fn run_with_start_and_notify(
                 &cwd,
                 cli.file.as_deref(),
                 cli.project.as_deref(),
+                cli.instructions.as_deref(),
                 &cli,
                 ui,
                 notify_enabled,
@@ -149,6 +150,7 @@ pub async fn run_with_start_and_notify(
                 &cwd,
                 file,
                 cli.project.as_deref(),
+                cli.instructions.as_deref(),
                 &cli,
                 ui,
                 notify_enabled,
@@ -436,6 +438,7 @@ pub(crate) fn spawn_workspace_prefetch_at(
             existing_projects: tw.list_projects(),
             existing_tags: tw.list_tags(),
             open_tasks,
+            custom_instructions: ctx.instructions.clone(),
         };
         PrefetchedWorkspace {
             snapshot,
@@ -509,6 +512,7 @@ async fn run_voice_flow(
     cwd: &Path,
     audio_file: Option<&Path>,
     explicit_project: Option<&str>,
+    explicit_instructions: Option<&str>,
     cli: &Cli,
     ui: UiContext,
     notify_enabled: bool,
@@ -531,7 +535,9 @@ async fn run_voice_flow(
         // Taskwarrior workspace snapshot in parallel while the user speaks!
         let (ctx, audio_output, prefetch_handle) = if let Some(path) = audio_file {
             let ctx_t0 = Instant::now();
-            let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+            let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+            ctx.instructions =
+                merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
             emit_context_warning(&ctx, cli, ui);
             let handle = spawn_workspace_prefetch(
@@ -553,7 +559,9 @@ async fn run_voice_flow(
             metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
 
             let ctx_t0 = Instant::now();
-            let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+            let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+            ctx.instructions =
+                merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
             emit_context_warning(&ctx, cli, ui);
 
@@ -684,6 +692,10 @@ async fn run_voice_flow(
                         cwd: ctx.repo_root.as_deref().unwrap_or(cwd).to_path_buf(),
                         stage: "asr".to_string(),
                         created_at: Utc::now(),
+                        instructions: explicit_instructions
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
                     };
                     if let Ok(saved) =
                         save_failed_audio_with_meta(state_dir, &audio_bytes, Some(&meta))
@@ -794,6 +806,7 @@ async fn run_text_flow(
         cwd,
         &input,
         cli.project.as_deref(),
+        cli.instructions.as_deref(),
         cli,
         ui,
         notify_enabled,
@@ -812,6 +825,7 @@ async fn run_text_string_flow(
     cwd: &Path,
     input: &str,
     explicit_project: Option<&str>,
+    explicit_instructions: Option<&str>,
     cli: &Cli,
     ui: UiContext,
     notify_enabled: bool,
@@ -828,7 +842,8 @@ async fn run_text_string_flow(
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let ctx_t0 = Instant::now();
-    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     metrics.project = ctx.project.clone();
     emit_context_warning(&ctx, cli, ui);
@@ -1573,6 +1588,7 @@ fn commit_and_finalize(
                 cwd: ctx.repo_root.as_deref().unwrap_or(cwd).to_path_buf(),
                 stage: "commit_partial".to_string(),
                 created_at: Utc::now(),
+                instructions: None,
             };
             let base_err = anyhow::anyhow!(
                 "committed {committed} item(s), {} remaining failed: {reason}",
@@ -1607,6 +1623,12 @@ fn commit_and_finalize(
                     cwd: ctx.repo_root.as_deref().unwrap_or(cwd).to_path_buf(),
                     stage: "commit".to_string(),
                     created_at: Utc::now(),
+                    instructions: cli
+                        .instructions
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
                 };
                 if let Ok(saved) = save_failed_transcript_with_meta(state_dir, txt, Some(&meta)) {
                     return Err(FlowAttemptError {
@@ -1893,6 +1915,12 @@ async fn run_retry_flow(
         .project
         .as_deref()
         .or_else(|| meta.as_ref().and_then(|m| m.project.as_deref()));
+    let retry_instructions = cli
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| meta.as_ref().and_then(|m| m.instructions.as_deref()));
     let retry_cwd = meta
         .as_ref()
         .map(|m| m.cwd.as_path())
@@ -1918,6 +1946,7 @@ async fn run_retry_flow(
                 retry_cwd,
                 Some(path.as_path()),
                 retry_project,
+                retry_instructions,
                 cli,
                 ui,
                 notify_enabled,
@@ -1934,6 +1963,7 @@ async fn run_retry_flow(
                 retry_cwd,
                 &text,
                 retry_project,
+                retry_instructions,
                 cli,
                 ui,
                 notify_enabled,
@@ -2112,6 +2142,7 @@ async fn run_ask_flow(
                         cwd: ctx.repo_root.as_deref().unwrap_or(cwd).to_path_buf(),
                         stage: "ask_asr".to_string(),
                         created_at: Utc::now(),
+                        instructions: None,
                     };
                     if let Ok(saved) = save_failed_audio_with_meta(state_dir, &bytes, Some(&meta)) {
                         return Err(err.context(format!("audio preserved at {}", saved.display())));

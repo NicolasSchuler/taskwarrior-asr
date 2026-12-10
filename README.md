@@ -100,6 +100,7 @@ base_url = "http://127.0.0.1:8080/v1"
 model = "qwen3"
 timeout_secs = 45
 # disable_thinking = false
+# instructions = "Keep task descriptions concise and tag GPU experiments with +gpu"
 
 [audio]
 # device = "MacBook Pro Microphone"
@@ -148,7 +149,7 @@ model = "gpt-4o-mini"
 timeout_secs = 45
 ```
 
-Every setting can also be overridden via `TASKVOICE_*` environment variables (e.g. `TASKVOICE_ASR_BASE_URL`, `TASKVOICE_ASR_API_KEY`, `TASKVOICE_LLM_BASE_URL`, `TASKVOICE_LLM_MODEL`, `TASKVOICE_LLM_API_KEY`, `TASKVOICE_FINDING_TAG`, `TASKVOICE_RECORD_METRICS`, `TASKVOICE_ATTACH_GIT_CONTEXT`, `TASKVOICE_VOCABULARY`).
+Every setting can also be overridden via `TASKVOICE_*` environment variables (e.g. `TASKVOICE_ASR_BASE_URL`, `TASKVOICE_ASR_API_KEY`, `TASKVOICE_LLM_BASE_URL`, `TASKVOICE_LLM_MODEL`, `TASKVOICE_LLM_API_KEY`, `TASKVOICE_LLM_INSTRUCTIONS`, `TASKVOICE_FINDING_TAG`, `TASKVOICE_RECORD_METRICS`, `TASKVOICE_ATTACH_GIT_CONTEXT`, `TASKVOICE_VOCABULARY`). You can also pass per-run focus guidance to any LLM structuring or meeting pass with `-i` / `--instructions` / `--focus "<text>"` (including `meeting reprocess`).
 
 ### Per-Repository `.taskvoice.toml`
 
@@ -161,6 +162,7 @@ vocabulary = ["FlashAttention-3", "SwiGLU", "Muon"]
 finding_tag = "note"                  # optional per-repo override (default: config behavior.finding_tag)
 sync_markdown = ".taskvoice/TASKS.md" # optional repo-local atomic Markdown mirror (no symlinks / `..`)
 meetings_dir = ".taskvoice/meetings"  # optional repo-local directory for Markdown meeting summaries
+# instructions = "Focus on benchmark numbers, regressions, and ablation action items"
 ```
 
 ---

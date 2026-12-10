@@ -1606,6 +1606,7 @@ mod tests {
                 keep_audio: Some(false),
                 source_cwd: None,
                 source_meetings_dir: None,
+                instructions: None,
             };
             crate::meeting::save_meeting_session(&state, &rec).unwrap();
         }

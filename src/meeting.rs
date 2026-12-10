@@ -26,7 +26,7 @@ use crate::config::{
     Config, ensure_private_dir, home_dir, write_file_atomic_preserving_mode,
     write_private_file_atomic,
 };
-use crate::context::{ResolvedContext, resolve_context};
+use crate::context::{ResolvedContext, merge_instructions, resolve_context};
 use crate::llm::{
     LlmClient, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome, MeetingBookmark,
 };
@@ -137,6 +137,9 @@ pub struct MeetingRecord {
     /// Originating meetings export directory so `reprocess` from another repo does not cross-export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_meetings_dir: Option<PathBuf>,
+    /// Optional custom instructions / focus guidance passed via `--instructions` / `--focus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1206,6 +1209,12 @@ async fn run_meeting_capture_flow(
         keep_audio: Some(keep_audio),
         source_cwd: Some(ctx.repo_root.clone().unwrap_or_else(|| cwd.to_path_buf())),
         source_meetings_dir: Some(target_meetings_dir),
+        instructions: cli
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
     };
 
     let mut renderer = InlineRenderer::new(ui);
@@ -2179,7 +2188,9 @@ async fn summarize_review_and_commit_meeting(
             .min(prefetched.elapsed_ms as u128) as u64,
     );
     metrics.task_calls += prefetched.task_calls;
-    let snapshot = prefetched.snapshot;
+    let mut snapshot = prefetched.snapshot;
+    snapshot.custom_instructions =
+        merge_instructions(&[ctx.instructions.as_deref(), record.instructions.as_deref()]);
     let recent_findings = prefetched.recent_findings;
 
     let meeting_ctx = MeetingAnalysisContext {
@@ -2596,6 +2607,14 @@ async fn run_meeting_reprocess(
     if !args.attendees.is_empty() {
         record.attendees = parse_attendees(&args.attendees);
     }
+    if let Some(inst) = cli
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        record.instructions = Some(inst.to_string());
+    }
     record.warning = None;
 
     // Recover orphan WAV chunks if a prior interruption wiped the chunk index.
@@ -2823,6 +2842,7 @@ mod tests {
             keep_audio: Some(false),
             source_cwd: None,
             source_meetings_dir: Some(md_dir.clone()),
+            instructions: None,
         };
 
         let md_path = write_meeting_markdown(&rec, &md_dir, None, None, false).unwrap();
@@ -2896,6 +2916,7 @@ mod tests {
             keep_audio: Some(true),
             source_cwd: None,
             source_meetings_dir: None,
+            instructions: None,
         };
         save_meeting_session(&state, &rec).unwrap();
 
@@ -2999,6 +3020,7 @@ mod tests {
             keep_audio: Some(false),
             source_cwd: None,
             source_meetings_dir: Some(md_dir.clone()),
+            instructions: None,
         };
 
         let mut rec_a = make_rec("20261206-100000-aaa111", "alpha", "Weekly Sync");

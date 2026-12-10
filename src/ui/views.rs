@@ -1853,6 +1853,7 @@ mod tests {
             keep_audio: None,
             source_cwd: None,
             source_meetings_dir: None,
+            instructions: None,
             committed_task_count: 2,
             committed_uuids: vec![],
             warning: None,

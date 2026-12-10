@@ -53,6 +53,16 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH", env = "TASKVOICE_CONFIG")]
     pub config: Option<PathBuf>,
 
+    /// Custom instructions / focus guidance passed to the LLM structuring or meeting summarization pass.
+    #[arg(
+        short = 'i',
+        long = "instructions",
+        alias = "focus",
+        global = true,
+        value_name = "TEXT"
+    )]
+    pub instructions: Option<String>,
+
     /// Transcribe an existing audio file instead of opening the microphone (default command).
     #[arg(long, value_name = "WAV_PATH")]
     pub file: Option<PathBuf>,
@@ -551,5 +561,25 @@ mod tests {
             Cli::try_parse_from(["taskvoice", "--no-project", "--project", "demo"]).is_err(),
             "--no-project must conflict with --project"
         );
+    }
+
+    #[test]
+    fn instructions_and_focus_aliases_parse_globally() {
+        let c1 = Cli::try_parse_from(["taskvoice", "--focus", "extract deadlines only"]).unwrap();
+        assert_eq!(c1.instructions.as_deref(), Some("extract deadlines only"));
+
+        let c2 = Cli::try_parse_from([
+            "taskvoice",
+            "meeting",
+            "reprocess",
+            "latest",
+            "--instructions",
+            "focus on API decisions",
+        ])
+        .unwrap();
+        assert_eq!(c2.instructions.as_deref(), Some("focus on API decisions"));
+
+        let c3 = Cli::try_parse_from(["taskvoice", "text", "-i", "only bugs", "fix crash"]).unwrap();
+        assert_eq!(c3.instructions.as_deref(), Some("only bugs"));
     }
 }

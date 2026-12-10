@@ -120,6 +120,9 @@ pub struct LlmConfig {
     /// Optional llama.cpp / vLLM flag sending `chat_template_kwargs.enable_thinking = false`.
     #[serde(default)]
     pub disable_thinking: bool,
+    /// Optional default custom instructions / focus guidance passed to LLM structuring and meeting passes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl Default for LlmConfig {
@@ -132,6 +135,7 @@ impl Default for LlmConfig {
             timeout_secs: 45,
             reasoning_effort: None,
             disable_thinking: false,
+            instructions: None,
         }
     }
 }
@@ -483,6 +487,10 @@ impl Config {
         }
         if let Some(v) = env_lookup("TASKVOICE_LLM_DISABLE_THINKING").and_then(|s| parse_bool(&s)) {
             self.llm.disable_thinking = v;
+        }
+        if let Some(v) = env_lookup("TASKVOICE_LLM_INSTRUCTIONS") {
+            let trimmed = v.trim();
+            self.llm.instructions = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
 
         if let Some(v) = env_lookup("TASKVOICE_AUDIO_DEVICE").filter(|s| !s.trim().is_empty()) {

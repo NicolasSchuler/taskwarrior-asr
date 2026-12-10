@@ -572,6 +572,7 @@ async fn retry_list_preserves_on_unconfirmed_and_recovers_with_yes() {
         cwd: env.repo.clone(),
         stage: "asr".into(),
         created_at: Utc::now(),
+        instructions: None,
     };
     let failed_wav = save_failed_audio_with_meta(&env.state_dir, &wav_bytes, Some(&meta)).unwrap();
     assert!(failed_wav.exists());
@@ -1440,6 +1441,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
         cwd: env.repo.clone(),
         stage: "asr".into(),
         created_at: Utc::now(),
+        instructions: None,
     };
     let wav_a = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
     let wav_b = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
@@ -1602,4 +1604,161 @@ async fn voice_file_with_no_project_ignores_git_repo_project() {
     );
     // Repo sync_markdown must not be created/touched when --no-project is used.
     assert!(!env.repo.join(".taskvoice/TASKS.md").exists());
+}
+
+#[tokio::test]
+async fn custom_instructions_flag_is_forwarded_to_text_and_meeting_reprocess_llm_passes() {
+    if !task_installed() {
+        return;
+    }
+
+    let asr_server = MockServer::start().await;
+    let llm_server = MockServer::start().await;
+
+    // 1. Expect `text --focus` to forward the custom instructions block to the LLM.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Custom instructions:"))
+        .and(body_string_contains("Focus on GPU memory regressions"))
+        .and(body_string_contains("Utterance to structure:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "items": [{
+                            "kind": "finding",
+                            "description": "Peak VRAM jumped by 4GB after RoPE change",
+                            "tags": ["gpu"]
+                        }]
+                    })).unwrap()
+                }
+            }]
+        })))
+        .up_to_n_times(1)
+        .mount(&llm_server)
+        .await;
+
+    // 2. Expect `meeting --transcript --focus` to forward initial focus and persist it.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Custom instructions:"))
+        .and(body_string_contains("Emphasize API design decisions"))
+        .and(body_string_contains("Meeting transcript:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "title": "API Review",
+                        "summary": "Focused on API design decisions.",
+                        "key_decisions": ["Freeze v2 schema"],
+                        "discussion_topics": [],
+                        "open_questions": [],
+                        "items": []
+                    })).unwrap()
+                }
+            }]
+        })))
+        .up_to_n_times(1)
+        .mount(&llm_server)
+        .await;
+
+    // 3. Expect `meeting reprocess latest --focus` to override the saved focus.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("Custom instructions:"))
+        .and(body_string_contains("Extract only blockers for Alice"))
+        .and(body_string_contains("Meeting transcript:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "title": "API Review (Alice Blockers)",
+                        "summary": "Focused on Alice's blockers.",
+                        "key_decisions": [],
+                        "discussion_topics": [],
+                        "open_questions": ["Alice blocked on staging credentials"],
+                        "items": []
+                    })).unwrap()
+                }
+            }]
+        })))
+        .up_to_n_times(1)
+        .mount(&llm_server)
+        .await;
+
+    let env = IsolatedEnv::new(
+        &format!("{}/v1", asr_server.uri()),
+        &format!("{}/v1", llm_server.uri()),
+    );
+
+    let text_out = env
+        .cmd()
+        .args([
+            "text",
+            "--focus",
+            "Focus on GPU memory regressions",
+            "--yes",
+            "--plain",
+            "--json",
+            "Peak VRAM jumped by 4GB after RoPE change",
+        ])
+        .output()
+        .expect("run taskvoice text --focus");
+    assert!(
+        text_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&text_out.stdout),
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+
+    let transcript_path = env.repo.join("sync.txt");
+    fs::write(
+        &transcript_path,
+        "Alice: We should freeze the v2 schema, and I am blocked on staging credentials.",
+    )
+    .unwrap();
+
+    let meet_out = env
+        .cmd()
+        .args([
+            "meeting",
+            "--transcript",
+            transcript_path.to_str().unwrap(),
+            "--focus",
+            "Emphasize API design decisions",
+            "--no-tasks",
+            "--plain",
+            "--json",
+        ])
+        .output()
+        .expect("run taskvoice meeting --focus");
+    assert!(
+        meet_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&meet_out.stdout),
+        String::from_utf8_lossy(&meet_out.stderr)
+    );
+
+    let reprocess_out = env
+        .cmd()
+        .args([
+            "meeting",
+            "reprocess",
+            "latest",
+            "--focus",
+            "Extract only blockers for Alice",
+            "--no-tasks",
+            "--plain",
+            "--json",
+        ])
+        .output()
+        .expect("run taskvoice meeting reprocess --focus");
+    assert!(
+        reprocess_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&reprocess_out.stdout),
+        String::from_utf8_lossy(&reprocess_out.stderr)
+    );
+    let rep_json: Value = serde_json::from_slice(&reprocess_out.stdout).expect("valid json");
+    assert_eq!(rep_json["meeting"]["title"], "API Review (Alice Blockers)");
 }

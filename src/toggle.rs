@@ -77,6 +77,8 @@ pub struct FailedCaptureMeta {
     pub cwd: PathBuf,
     pub stage: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 pub fn default_pid_file(state_dir: &Path) -> PathBuf {
@@ -767,6 +769,7 @@ pub async fn run_capture_worker(
             existing_projects: tw_bg.list_projects(),
             existing_tags: tw_bg.list_tags(),
             open_tasks,
+            custom_instructions: ctx_bg.instructions.clone(),
         };
         (
             snapshot,
@@ -782,6 +785,7 @@ pub async fn run_capture_worker(
         cwd: effective_cwd.to_path_buf(),
         stage: "asr".to_string(),
         created_at: Utc::now(),
+        instructions: None,
     };
     let spooled_wav =
         save_failed_audio_with_meta(state_dir, &audio.wav_bytes, Some(&pre_asr_meta)).ok();
@@ -877,6 +881,7 @@ pub async fn run_capture_worker(
                 cwd: effective_cwd.to_path_buf(),
                 stage: "commit".to_string(),
                 created_at: Utc::now(),
+                instructions: None,
             };
             let saved_res = match &err {
                 TaskwarriorError::PartialBatch { remaining, .. } if !remaining.is_empty() => {
@@ -1075,6 +1080,7 @@ mod tests {
             cwd: PathBuf::from("/tmp/repo"),
             stage: "asr".into(),
             created_at: Utc::now(),
+            instructions: None,
         };
         let wav = save_failed_audio_with_meta(tmp.path(), b"RIFFdemo", Some(&meta)).unwrap();
         assert!(wav.exists());
