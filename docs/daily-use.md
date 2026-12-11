@@ -51,7 +51,7 @@ taskvoice done flaky --first
 
 `TASK_ID` is the number Taskwarrior shows for the task (with or without a leading `#`), or its UUID.
 
-- By ID or UUID, `done` completes that task, whichever project it belongs to.
+- By ID or UUID, `done` completes that task, whichever project it belongs to. A number on its own must be a valid positive task ID, even with `--first`.
 - By words, `done` searches the open tasks of the current project and ranks them by how well they match. Add `--all` to search every project; outside a repository it searches every project anyway.
   - One match: it is completed.
   - Several matches on a terminal: taskvoice lists the best matches with numbers, and you type the number of the one to complete. <kbd>Enter</kbd> on its own cancels.
@@ -68,7 +68,7 @@ Output of `taskvoice done the` run from a script after the commands above, where
 error: ambiguous query `the` matched 5 tasks; pass a task ID, or --first to complete the top match
 ```
 
-Every `add`, `note` and `done` can be taken back with `taskvoice undo`. Undo reverts the newest change first, across all projects; run it again to go further back. See [Undo changes and recover failed captures](undo-and-retry.md).
+Use `taskvoice undo --dry-run` to check the newest recorded change across all projects. If a receipt says undo is unavailable, the change reached Taskwarrior but the newest recorded change may be an earlier one. See [Undo changes and recover failed captures](undo-and-retry.md).
 
 ## Plan your day
 
@@ -80,10 +80,13 @@ taskvoice triage --stale-days 30
 
 - `today` (alias `focus`) lists the project's open tasks: active ones first, then overdue ones, then the rest by urgency. Waiting tasks are hidden and only counted.
   - Single keys start or stop, complete, defer by a week, annotate or delete the selected task.
+  - The selection follows the task when its position changes, for example when you start it.
 - `triage` shows one card per stale task. A task is stale when it is open, not started, not waiting, and has not changed for 14 days. `--stale-days N` changes that threshold.
   - Single keys complete, defer by a week or a month, raise the priority to H, keep or delete the task.
 - Deleting asks first: press <kbd>x</kbd>, then <kbd>y</kbd>. `today` and `triage` are the only commands that delete tasks.
-- Each change is its own undo step (keeping a task with <kbd>k</kbd> makes no change).
+- Completing a task leaves its annotations alone. In `today`, press <kbd>a</kbd> to add a note.
+- Each recorded change is its own undo step. Keeping a task with <kbd>k</kbd> makes no change.
+- If the selected task does not fit, enlarge the terminal or press <kbd>q</kbd> to quit. Task actions are disabled until you can see the selection.
 - With `--plain`, or when the output goes to a pipe or a file, both print a plain list instead of the interactive view.
 
 All keys are listed in the [Keyboard reference](keys.md).
@@ -135,7 +138,7 @@ taskvoice ask --all --file QUESTION_AUDIO
 
 `QUESTION_AUDIO` is the path to a recording of your question, in any format your speech-to-text server accepts.
 
-- Without a question, `ask` records one from the microphone. <kbd>Enter</kbd> stops the recording.
+- Give a typed question or an audio file. With neither, `ask` records from the microphone until you press <kbd>Enter</kbd>.
 - The LLM answers from your question and a selection of the project's open tasks, recently completed tasks and findings, with their annotations. When there are many, the ones that best match the words of your question are sent.
 - `--all` asks across every project. [Privacy and your data](privacy.md) lists exactly what is sent.
 - `ask` only reads. It never changes a task.
@@ -181,6 +184,7 @@ Output of `taskvoice status` and `taskvoice status --oneline`, in the same sandb
 
 - `--all` covers every project for `today`, `triage`, `findings`, `digest` and `context`. (`context` prints a brief for coding agents; see [Share tasks with your coding agent](coding-agents.md).)
 - Outside a Git repository, or with `--no-project`, these commands show every project anyway.
+- If taskvoice cannot derive a project from a Git repository name, choose one with `-p PROJECT` or set `project` in `.taskvoice.toml`. Scoped reads and changes to existing tasks require a resolved project or an explicit choice to work across projects.
 - These commands work without a speech-to-text or LLM server: `add`, `note`, `done`, `today`, `triage`, `findings`, `status`, `digest` without `--summarize`, `context`, `undo`, `perf`, `retry --list` and `retry --drop`, `meeting list`, `meeting show` and `meeting delete`, `install` and `mcp`.
 
 Next: [Record and summarize meetings](meetings.md) · [Undo changes and recover failed captures](undo-and-retry.md) · [Keyboard reference](keys.md)

@@ -95,7 +95,8 @@ pub fn format_osc99_notification(id: &str, title: &str, body: &str) -> String {
     }
 }
 
-/// Emit a Kitty OSC 99 notification directly to stderr (or stdout) when attached to a TTY.
+/// Emit a Kitty OSC 99 notification directly to stderr when attached to a TTY.
+/// Never writes to stdout so `--json` and piped command output stay clean.
 /// Skips OSC 99 inside `tmux` so callers cleanly fall back to OS notifications.
 pub fn send_osc99_notification(id: &str, title: &str, body: &str) -> bool {
     if !is_kitty() || is_tmux() {
@@ -108,12 +109,6 @@ pub fn send_osc99_notification(id: &str, title: &str, body: &str) -> bool {
             return true;
         }
     }
-    if io::stdout().is_terminal() {
-        let mut out = io::stdout().lock();
-        if out.write_all(seq.as_bytes()).is_ok() && out.flush().is_ok() {
-            return true;
-        }
-    }
     false
 }
 
@@ -122,7 +117,7 @@ pub fn send_osc99_notification(id: &str, title: &str, body: &str) -> bool {
 /// immediately. After SIGTERM / SIGHUP it returns at once instead of waiting for a key nobody may
 /// be able to press.
 pub fn handle_overlay_exit(overlay: bool, mode: OverlayExit, plain: bool) {
-    if !overlay || crate::termination_signal().is_some() {
+    if !overlay || crate::termination_requested() {
         return;
     }
     match mode {
@@ -145,24 +140,65 @@ pub fn handle_overlay_error(overlay: bool, plain: bool) {
 /// Keep a Kitty overlay open with `prompt` until a key is pressed, so a message above it can be
 /// read (not after SIGTERM / SIGHUP: the process should exit at once).
 pub fn hold_overlay_open(overlay: bool, plain: bool, prompt: &str) {
-    if !overlay || crate::termination_signal().is_some() {
+    if !overlay || crate::termination_requested() {
         return;
     }
     wait_for_overlay_keypress(plain, prompt);
 }
 
 fn wait_interruptible_flash(duration: Duration) {
+    wait_for_key(Some(Instant::now() + duration));
+}
+
+fn wait_for_overlay_keypress(plain: bool, prompt: &str) {
     if !io::stdin().is_terminal() {
-        std::thread::sleep(duration);
         return;
     }
-    let raw_ok = terminal::enable_raw_mode().is_ok();
-    let deadline = Instant::now() + duration;
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if remaining.is_zero() {
-            break;
+    let mut err = io::stderr();
+    if !plain && err.is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+        let _ = write!(err, "\x1b[2m{prompt}…\x1b[0m");
+    } else {
+        let _ = write!(err, "{prompt}...");
+    }
+    let _ = err.flush();
+    wait_for_key(None);
+    let _ = writeln!(err);
+}
+
+struct RawModeGuard(bool);
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = terminal::disable_raw_mode();
         }
-        match event::poll(remaining.min(Duration::from_millis(50))) {
+    }
+}
+
+/// Bound every terminal read by a poll so the signal watcher can interrupt an overlay even
+/// when no input arrives. If raw mode is unavailable, wait for a line in canonical mode.
+fn wait_for_key(deadline: Option<Instant>) {
+    let tty = io::stdin().is_terminal();
+    let raw = RawModeGuard(tty && terminal::enable_raw_mode().is_ok());
+    if !raw.0 && deadline.is_none() {
+        if tty {
+            let _ = crate::read_prompt_line();
+        }
+        return;
+    }
+    while !crate::termination_requested() {
+        let mut timeout = Duration::from_millis(50);
+        if let Some(deadline) = deadline {
+            timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+            if timeout.is_zero() {
+                break;
+            }
+        }
+        if !raw.0 {
+            std::thread::sleep(timeout);
+            continue;
+        }
+        match event::poll(timeout) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(k))
                     if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -176,36 +212,6 @@ fn wait_interruptible_flash(duration: Duration) {
             Err(_) => break,
         }
     }
-    if raw_ok {
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-fn wait_for_overlay_keypress(plain: bool, prompt: &str) {
-    if !io::stdin().is_terminal() {
-        return;
-    }
-    if !plain {
-        let _ = write!(io::stderr(), "\x1b[2m{prompt}…\x1b[0m");
-    } else {
-        let _ = write!(io::stderr(), "{prompt}...");
-    }
-    let _ = io::stderr().flush();
-
-    let raw_ok = terminal::enable_raw_mode().is_ok();
-    loop {
-        match event::read() {
-            Ok(Event::Key(k)) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                break;
-            }
-            Ok(_) => continue,
-            Err(_) => break,
-        }
-    }
-    if raw_ok {
-        let _ = terminal::disable_raw_mode();
-    }
-    let _ = writeln!(io::stderr());
 }
 
 #[cfg(test)]

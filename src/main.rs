@@ -31,7 +31,7 @@ async fn main() -> ExitCode {
         None => default_config_path().ok().filter(|path| !path.exists()),
     };
     let overlay = cli.overlay;
-    let plain = cli.plain;
+    let plain = cli.plain || cli.json;
     let mut notify_enabled = !cli.no_notify;
     let use_color = !cli.plain
         && !cli.json

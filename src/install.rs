@@ -173,11 +173,18 @@ pub struct IntegrationStatus {
     pub agy_mcp_configured: bool,
 }
 
+fn has_kitty_overlay_binding(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with('#') && trimmed.contains("taskvoice --overlay")
+    })
+}
+
 pub fn detect_integrations() -> IntegrationStatus {
     let kitty_conf_configured = kitty_conf_path()
         .ok()
         .and_then(|p| fs::read_to_string(p).ok())
-        .map(|s| s.contains("taskvoice --overlay"))
+        .map(|s| has_kitty_overlay_binding(&s))
         .unwrap_or(false);
 
     let agy_mcp_configured = home_dir()
@@ -193,18 +200,7 @@ pub fn detect_integrations() -> IntegrationStatus {
     }
 }
 
-/// Why `--apply` cannot be used with `target`, for targets that only print a snippet.
-pub fn print_only_note(target: InstallTarget) -> Option<&'static str> {
-    match target {
-        InstallTarget::Shell => Some(
-            "`install shell` only prints a snippet, so there is nothing to `--apply`: run `taskvoice install shell` and paste its output into ~/.zshrc or ~/.bashrc",
-        ),
-        InstallTarget::Hotkey => Some(
-            "`install hotkey` only prints examples, so there is nothing to `--apply`: run `taskvoice install hotkey` and copy the binding for your tool into its config (~/.skhdrc, ~/.hammerspoon/init.lua, hyprland.conf or the Sway/i3 config)",
-        ),
-        InstallTarget::Kitty | InstallTarget::Agy => None,
-    }
-}
+pub use crate::cli::print_only_note;
 
 pub fn run_install(target: InstallTarget, apply: bool) -> anyhow::Result<String> {
     match target {
@@ -247,7 +243,7 @@ pub fn install_kitty_to_path(path: &Path) -> anyhow::Result<String> {
             )));
         }
     };
-    if existing.contains("taskvoice --overlay") {
+    if has_kitty_overlay_binding(&existing) {
         return Ok(format!(
             "✓ Kitty overlay binding already present in {}",
             path.display()
@@ -477,5 +473,20 @@ mod tests {
                 .unwrap()
                 .contains("taskvoice --overlay")
         );
+    }
+
+    #[test]
+    fn commented_kitty_binding_is_not_treated_as_configured() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conf = tmp.path().join("kitty.conf");
+        fs::write(&conf, "# map f1 launch taskvoice --overlay\n").unwrap();
+        assert!(!has_kitty_overlay_binding(
+            &fs::read_to_string(&conf).unwrap()
+        ));
+        let msg = install_kitty_to_path(&conf).unwrap();
+        assert!(msg.contains("Appended"));
+        assert!(has_kitty_overlay_binding(
+            &fs::read_to_string(&conf).unwrap()
+        ));
     }
 }

@@ -64,7 +64,7 @@ You see, for example:
 You see one of these:
 
 - `failed to parse config file PATH: …`: the file is not valid TOML.
-- ``invalid `KEY` = "VALUE" in PATH: expected …``: a value has the wrong form.
+- ``invalid `KEY` in PATH: expected …``: a value has the wrong form (the raw value is omitted so secrets are not printed).
 - `failed to read config file PATH`: the file named by `--config` or `TASKVOICE_CONFIG` does not exist or cannot be read.
 
 1. Fix the syntax or value at the place the message names, or remove the key to use its default.
@@ -96,7 +96,7 @@ Review needs a terminal. In a pipe or script, or with `--json`, there is none, s
 
 ## Servers
 
-In the messages below, `URL` is the full address taskvoice called, `MODEL` is your configured model, and other UPPER_CASE words stand for values from your setup.
+In the messages below, `URL` is the server origin (`scheme://host[:port]`, without path or credentials), `MODEL` is your configured model, and other UPPER_CASE words stand for values from your setup.
 
 ### Cannot connect
 
@@ -136,7 +136,7 @@ You see:
 LLM endpoint or model not found (HTTP 404) at `URL` (model `MODEL`)
 ```
 
-1. Check that `base_url` ends with your server's API prefix, usually `/v1`. The `URL` in the message shows the full path taskvoice called.
+1. Check that `asr.base_url` or `llm.base_url` in your config (or environment override) ends with your server's API prefix, usually `/v1`. The `URL` in the message shows the server origin; check your configured `base_url` for the path.
 2. Check that `MODEL` is a model your server serves.
 
 [Connect your servers](connect-servers.md) explains how `base_url` becomes the request path.
@@ -224,6 +224,14 @@ The receipt ends in `· fallback`, and you see a warning that ends in `kept raw 
 3. With a reasoning model, set `llm.disable_thinking = true` or `llm.reasoning_effort = "none"` (see [Connect your servers](connect-servers.md)).
 4. Try a different `llm.model`.
 
+### An answer is empty or a response is too large
+
+Taskvoice rejects blank answers and replies containing only reasoning. A saved spoken question stays in the queue. Check that the selected model returns visible answer text. A response larger than 16 MiB also fails. Check the server logs and try a shorter input or a lower output limit. Provider error messages omit raw response bodies because they can repeat sensitive input.
+
+### A command stopped during a write
+
+Check the affected tasks in Taskwarrior before repeating a command whose receipt you lost. Run `taskvoice retry --list` and read the warnings as well as the queue. See [If a write might have succeeded](undo-and-retry.md#if-a-write-might-have-succeeded) for the saved files and how to interpret them.
+
 ## Slow captures
 
 The receipt after each capture shows how long taskvoice spent processing it (recording and Review time are not counted). A step that took unusually long is flagged with ▲, as in this real receipt line:
@@ -238,11 +246,13 @@ The receipt after each capture shows how long taskvoice spent processing it (rec
    taskvoice text "email the reviewers by Friday" --timings
    ```
 
-   Example output, from a real `text` capture (a voice capture also lists `mic_open`, `encode` and `asr`):
+   In this example from a `text` capture, most of the time went to the model. A voice capture also lists `mic_open`, `encode` and `asr`.
 
    ```text
-   timings: snapshot 33ms · llm 5905ms (385 tok/s) · commit 56ms (10 task calls) · sync_md 0ms  [total 5.99s]
+   timings: snapshot 33ms · llm 5905ms (385 tok/s) · commit 56ms · sync_md 0ms · 10 task calls  [total 5.99s]
    ```
+
+   The task count covers the whole run, including workspace reads and Markdown sync. For `ask`, `snapshot` includes the task queries and preparation of the question context. The model request appears under `llm`.
 
 2. Run `taskvoice perf` to see each step across your recent runs. Use `--last N` for the number of runs and `--since DAYS` to limit the time range. It needs `behavior.record_metrics` (on by default).
 3. Act on the slowest step:

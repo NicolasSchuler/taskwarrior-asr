@@ -1,5 +1,5 @@
 //! The user configuration (`config.toml`), its `TASKVOICE_*` environment overrides, the config
-//! and state directory locations, and the private-file helpers every module uses to write state.
+//! and state directory locations, and compatibility exports for the shared file helpers.
 //!
 //! Precedence, lowest to highest: built-in defaults, the config file (`--config`,
 //! `TASKVOICE_CONFIG`, or `~/.config/taskvoice/config.toml`), then environment variables. A
@@ -15,13 +15,17 @@
 //! - Files under the state directory are written with [`write_private_file_atomic`] (`0600`,
 //!   temporary file plus rename) and directories with [`ensure_private_dir`] (`0700`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use crate::state::{
+    ensure_private_dir, open_private_append, write_file_atomic_preserving_mode,
+    write_private_file_atomic,
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -39,7 +43,7 @@ pub enum ConfigError {
     },
 
     /// The file is not valid TOML or a value has the wrong type. `message` carries the position
-    /// and the parser's message, never the offending source text.
+    /// and a safe diagnostic, never the offending source text.
     #[error("failed to parse config file {path}: {message}")]
     ParseFailed { path: PathBuf, message: String },
 
@@ -51,7 +55,7 @@ pub enum ConfigError {
     },
 
     /// A value parsed but is not usable (currently only `behavior.default_due_time`).
-    #[error("invalid `{key}` = \"{value}\" in {path}: expected {expected}")]
+    #[error("invalid `{key}` in {path}: expected {expected}")]
     InvalidValue {
         key: &'static str,
         value: String,
@@ -150,21 +154,29 @@ impl AsrConfig {
         &self,
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<String> {
-        if let Some(val) = env_lookup("TASKVOICE_ASR_API_KEY").filter(|s| !s.trim().is_empty()) {
-            return Some(val);
-        }
-        if let Some(env_name) = &self.api_key_env
-            && is_valid_env_var_name(env_name)
-            && let Some(val) = env_lookup(env_name).filter(|s| !s.trim().is_empty())
+        if let Some(val) = env_lookup("TASKVOICE_ASR_API_KEY")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
         {
             return Some(val);
         }
-        self.api_key.clone().filter(|s| !s.trim().is_empty())
+        if let Some(env_name) = self.api_key_env.as_deref().map(str::trim)
+            && is_valid_env_var_name(env_name)
+            && let Some(val) = env_lookup(env_name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+        self.api_key
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn api_key_hint(&self) -> String {
         if let Some(env_name) = &self.api_key_env {
-            if !is_valid_env_var_name(env_name) {
+            if looks_like_literal_secret(env_name) {
                 return "`asr.api_key_env` looks like a literal API key rather than an env var name — rename `api_key_env` to `api_key` in config.toml or set it to an env var name like `TASKVOICE_ASR_API_KEY`".to_string();
             }
             format!("set environment variable `{env_name}` (or `TASKVOICE_ASR_API_KEY`)")
@@ -238,21 +250,29 @@ impl LlmConfig {
         &self,
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<String> {
-        if let Some(val) = env_lookup("TASKVOICE_LLM_API_KEY").filter(|s| !s.trim().is_empty()) {
-            return Some(val);
-        }
-        if let Some(env_name) = &self.api_key_env
-            && is_valid_env_var_name(env_name)
-            && let Some(val) = env_lookup(env_name).filter(|s| !s.trim().is_empty())
+        if let Some(val) = env_lookup("TASKVOICE_LLM_API_KEY")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
         {
             return Some(val);
         }
-        self.api_key.clone().filter(|s| !s.trim().is_empty())
+        if let Some(env_name) = self.api_key_env.as_deref().map(str::trim)
+            && is_valid_env_var_name(env_name)
+            && let Some(val) = env_lookup(env_name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+        self.api_key
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn api_key_hint(&self) -> String {
         if let Some(env_name) = &self.api_key_env {
-            if !is_valid_env_var_name(env_name) {
+            if looks_like_literal_secret(env_name) {
                 return "`llm.api_key_env` looks like a literal API key rather than an env var name — rename `api_key_env` to `api_key` in config.toml or set it to an env var name like `TASKVOICE_LLM_API_KEY`".to_string();
             }
             format!("set environment variable `{env_name}` (or `TASKVOICE_LLM_API_KEY`)")
@@ -261,6 +281,37 @@ impl LlmConfig {
                 .to_string()
         }
     }
+}
+
+/// Credentials can follow a path change within an HTTP origin. Unparseable endpoints
+/// never qualify, even when the strings happen to match.
+fn same_provider_origin(previous: &str, next: &str) -> bool {
+    let (Ok(previous), Ok(next)) = (reqwest::Url::parse(previous), reqwest::Url::parse(next))
+    else {
+        return false;
+    };
+    matches!(previous.scheme(), "http" | "https")
+        && previous.host_str().is_some()
+        && previous.origin() == next.origin()
+        && previous.username() == next.username()
+        && previous.password() == next.password()
+}
+
+/// Apply the same origin policy to the wizard and runtime URL overrides. Callers may
+/// explicitly select a key or variable for the new provider afterward.
+pub(crate) fn replace_provider_url(
+    url: &mut String,
+    next: String,
+    key: &mut Option<String>,
+    env_name: &mut Option<String>,
+) -> bool {
+    let changed = !same_provider_origin(url, &next);
+    if changed {
+        *key = None;
+        *env_name = None;
+    }
+    *url = next;
+    changed
 }
 
 /// Minimum supported sample rate (Hz) to prevent degenerate DSP/chunking math.
@@ -557,7 +608,8 @@ impl Config {
         {
             return Err(ConfigError::InvalidValue {
                 key: "behavior.default_due_time",
-                value: config.behavior.default_due_time.clone(),
+                // Retain the public error shape without keeping the offending value in Debug.
+                value: "<redacted>".to_string(),
                 path: path.clone(),
                 expected: TIME_OF_DAY_FORMS,
             });
@@ -702,37 +754,51 @@ impl Config {
         let lookup: &dyn Fn(&str) -> Option<String> = &env_lookup;
         let w = &mut warnings;
 
-        if let Some(v) = env_lookup("TASKVOICE_ASR_BASE_URL").filter(|s| !s.trim().is_empty()) {
-            self.asr.base_url = v;
+        let trimmed_env = |name: &str| {
+            env_lookup(name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+
+        if let Some(v) = trimmed_env("TASKVOICE_ASR_BASE_URL") {
+            replace_provider_url(
+                &mut self.asr.base_url,
+                v,
+                &mut self.asr.api_key,
+                &mut self.asr.api_key_env,
+            );
         }
-        if let Some(v) = env_lookup("TASKVOICE_ASR_MODEL").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = trimmed_env("TASKVOICE_ASR_MODEL") {
             self.asr.model = v;
         }
-        if let Some(v) = env_lookup("TASKVOICE_ASR_API_KEY_ENV").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = trimmed_env("TASKVOICE_ASR_API_KEY_ENV") {
             self.asr.api_key_env = Some(v);
         }
-        if let Some(v) = env_lookup("TASKVOICE_ASR_LANGUAGE").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = trimmed_env("TASKVOICE_ASR_LANGUAGE") {
             self.asr.language = Some(v);
         }
         if let Some(secs) = read_env(lookup, w, "TASKVOICE_ASR_TIMEOUT_SECS", SECONDS, parse_u64) {
             self.asr.timeout_secs = secs;
         }
 
-        if let Some(v) = env_lookup("TASKVOICE_LLM_BASE_URL").filter(|s| !s.trim().is_empty()) {
-            self.llm.base_url = v;
+        if let Some(v) = trimmed_env("TASKVOICE_LLM_BASE_URL") {
+            replace_provider_url(
+                &mut self.llm.base_url,
+                v,
+                &mut self.llm.api_key,
+                &mut self.llm.api_key_env,
+            );
         }
-        if let Some(v) = env_lookup("TASKVOICE_LLM_MODEL").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = trimmed_env("TASKVOICE_LLM_MODEL") {
             self.llm.model = v;
         }
-        if let Some(v) = env_lookup("TASKVOICE_LLM_API_KEY_ENV").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = trimmed_env("TASKVOICE_LLM_API_KEY_ENV") {
             self.llm.api_key_env = Some(v);
         }
         if let Some(secs) = read_env(lookup, w, "TASKVOICE_LLM_TIMEOUT_SECS", SECONDS, parse_u64) {
             self.llm.timeout_secs = secs;
         }
-        if let Some(v) =
-            env_lookup("TASKVOICE_LLM_REASONING_EFFORT").filter(|s| !s.trim().is_empty())
-        {
+        if let Some(v) = trimmed_env("TASKVOICE_LLM_REASONING_EFFORT") {
             self.llm.reasoning_effort = Some(v);
         }
         if let Some(v) = read_env(
@@ -749,7 +815,7 @@ impl Config {
             self.llm.instructions = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
 
-        if let Some(v) = env_lookup("TASKVOICE_AUDIO_DEVICE").filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = trimmed_env("TASKVOICE_AUDIO_DEVICE") {
             self.audio.device = Some(v);
         }
         if let Some(rate) = read_env(
@@ -986,9 +1052,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Format a TOML parse error as line/column and message only, without the source snippet the
-/// parser would quote, so an inline `api_key` or invalid value cannot leak to stderr, logs, or a
-/// notification.
+/// Keep the source position and a fixed diagnostic. Both TOML and Serde can embed
+/// configuration values in the error message itself, including backticks and newlines.
 pub(crate) fn sanitize_toml_parse_error(raw: &str, err: &toml::de::Error) -> String {
     let loc = err
         .span()
@@ -1003,120 +1068,19 @@ pub(crate) fn sanitize_toml_parse_error(raw: &str, err: &toml::de::Error) -> Str
             format!("line {line}, col {col}: ")
         })
         .unwrap_or_default();
-    let msg = err.message();
-    // Redact literal values if toml/serde ever echoes them inside the message.
-    if msg.to_ascii_lowercase().contains("api_key") {
-        format!("{loc}invalid `api_key` entry (value redacted)")
-    } else if let Some(rest) = msg.strip_prefix("unknown variant `")
-        && let Some((_, tail)) = rest.split_once('`')
-    {
-        format!("{loc}unknown variant (value redacted){tail}")
+    let message = err.message();
+    let diagnostic = if message.starts_with("unknown variant") {
+        "invalid `ui.overlay_exit`, expected one of `notify`, `pause`, `instant`"
+    } else if message.starts_with("invalid type") {
+        "wrong value type, check the setting in config.example.toml"
+    } else if message.starts_with("duplicate key") {
+        "duplicate key"
+    } else if message.starts_with("invalid basic string") {
+        "invalid quoted string, check the closing quote and escapes"
     } else {
-        format!("{loc}{msg}")
-    }
-}
-
-/// Atomically replace `target` (temporary file in the same directory, `fsync`, rename, directory
-/// `fsync`). With `restrict_0600` on Unix the temporary file is created `0600` before any byte is
-/// written, so the content is never readable by others, not even briefly.
-pub fn write_private_file_atomic(
-    target: &Path,
-    content: &[u8],
-    restrict_0600: bool,
-) -> std::io::Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp = target.with_file_name(format!(".{name}.tmp.{}", uuid::Uuid::new_v4()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if restrict_0600 {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let mut file = opts.open(&tmp)?;
-    if let Err(e) = file.write_all(content).and_then(|_| file.sync_data()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    #[cfg(unix)]
-    if let Some(parent) = target.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
-/// Atomically write `content` to `target`, creating the temporary file with `0600` when
-/// `force_0600` is true OR when an existing `target` already has owner-only (`mode & 0o077 == 0`)
-/// permissions, and preserving any existing file mode across replacement.
-pub fn write_file_atomic_preserving_mode(
-    target: &Path,
-    content: &[u8],
-    force_0600: bool,
-) -> std::io::Result<()> {
-    #[cfg(unix)]
-    let existing_mode: Option<u32> = {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(target)
-            .ok()
-            .map(|m| m.permissions().mode() & 0o777)
+        "invalid TOML, check the syntax and value type at this location"
     };
-    #[cfg(unix)]
-    let restrict = force_0600 || existing_mode.is_some_and(|m| (m & 0o077) == 0);
-    #[cfg(not(unix))]
-    let restrict = force_0600;
-
-    write_private_file_atomic(target, content, restrict)?;
-
-    #[cfg(unix)]
-    if !force_0600
-        && let Some(mode) = existing_mode
-        && (mode & 0o077) != 0
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(target, fs::Permissions::from_mode(mode));
-    }
-    Ok(())
-}
-
-/// Ensure a private directory exists with owner-only `0700` permissions on Unix.
-pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
-}
-
-/// Open an append-only private file created with `0600` permissions on Unix.
-pub fn open_private_append(path: &Path) -> std::io::Result<fs::File> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
+    format!("{loc}{diagnostic}")
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -1442,6 +1406,62 @@ mod tests {
     }
 
     #[test]
+    fn malformed_values_are_absent_from_display_and_debug_diagnostics() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        for (raw, sensitive) in [
+            ("[asr]\napi_key=12345678", "12345678"),
+            ("[llm]\ntimeout_secs='sensitive-value'", "sensitive-value"),
+            (
+                "[ui]\noverlay_exit='some`sensitive-value'",
+                "sensitive-value",
+            ),
+            (
+                "[behavior]\ndefault_due_time='sensitive-value'",
+                "sensitive-value",
+            ),
+        ] {
+            fs::write(&path, raw).unwrap();
+            let err = Config::load_with_env(Some(&path), |_| None).unwrap_err();
+            assert!(!format!("{err:?} {err}").contains(sensitive));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("line 2, col ") || msg.contains("behavior.default_due_time"),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_origin_changes_require_explicit_key_overrides() {
+        let mut cfg = Config::default();
+        cfg.asr.api_key = Some("old-key".into());
+        cfg.llm.api_key_env = Some("OLD_KEY".into());
+        let overrides = |name: &str| match name {
+            "TASKVOICE_ASR_BASE_URL" | "TASKVOICE_LLM_BASE_URL" => {
+                Some("https://new.example/v1".to_string())
+            }
+            "TASKVOICE_LLM_API_KEY_ENV" => Some("NEW_KEY".to_string()),
+            "NEW_KEY" => Some("new-key".to_string()),
+            _ => None,
+        };
+        let _ = cfg.apply_env_with(overrides);
+        assert!(cfg.asr.resolve_api_key_with(overrides).is_none());
+        assert_eq!(
+            cfg.llm.resolve_api_key_with(overrides).as_deref(),
+            Some("new-key")
+        );
+        assert_eq!(
+            cfg.asr
+                .resolve_api_key_with(
+                    |key| (key == "TASKVOICE_ASR_API_KEY").then(|| "direct".to_string())
+                )
+                .as_deref(),
+            Some("direct")
+        );
+    }
+
+    #[test]
     fn parse_error_redacts_invalid_enum_variant_values() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bad-enum.toml");
@@ -1638,5 +1658,24 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn provider_origin_checks_userinfo_and_trims_api_key_whitespace() {
+        assert!(!same_provider_origin(
+            "https://tenant-a:pass-a@proxy.example/v1",
+            "https://tenant-b:pass-b@proxy.example/v1"
+        ));
+        assert!(same_provider_origin(
+            "https://proxy.example/v1",
+            "https://proxy.example/v2"
+        ));
+        let asr = AsrConfig {
+            api_key_env: Some(" MY_KEY ".into()),
+            ..Default::default()
+        };
+        let resolved =
+            asr.resolve_api_key_with(|k| (k == "MY_KEY").then(|| " sk-trimmed \n".into()));
+        assert_eq!(resolved.as_deref(), Some("sk-trimmed"));
     }
 }

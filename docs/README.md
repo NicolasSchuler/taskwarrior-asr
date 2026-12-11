@@ -29,6 +29,10 @@ For everyone using taskvoice: find the page for what you want to do, or look up 
 - [How taskvoice picks a project](projects.md): where your tasks go, and the settings a repository can add.
 - [Privacy and your data](privacy.md): what leaves your machine, what is stored, and how to delete it.
 
+## Proposed features
+
+- [Proposed improvements to taskvoice](feature-proposals.md) ranks ideas for future work and shows how each would fit into everyday use.
+
 ## Glossary
 
 - **Capture:** one voice or text input. taskvoice transcribes it if needed and proposes items from it.

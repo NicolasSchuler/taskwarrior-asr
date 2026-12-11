@@ -1,0 +1,346 @@
+//! Executable discovery, subprocess overrides, active pipe drains and deadlines.
+use super::TaskwarriorError;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// Default deadline for a single `task` invocation. Generous so slow hooks or a sync on a
+/// network filesystem still finish, but bounded so a hung hook cannot freeze the CLI, the
+/// hotkey worker or the MCP server forever.
+pub const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run `cmd` with stdin closed and stdout/stderr captured, like `Command::output`, but kill
+/// and reap the child once `timeout` elapses and return an `ErrorKind::TimedOut` error.
+///
+/// Both pipes are drained on their own threads so a child writing more than a pipe buffer
+/// (a multi-megabyte `task export`, or a chatty hook on stderr) cannot deadlock. On timeout
+/// the reader threads are left to finish on their own: a grandchild such as a Taskwarrior
+/// hook may still hold the pipes open, and the caller must not wait for it.
+pub(crate) fn output_with_deadline(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    collect_output(spawn_piped(cmd)?, timeout)
+}
+
+fn spawn_piped(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+fn collect_output(mut child: std::process::Child, timeout: Duration) -> std::io::Result<Output> {
+    let deadline = Instant::now() + timeout;
+
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
+    let (tx, rx) = mpsc::channel();
+    for (index, pipe) in pipes.into_iter().enumerate() {
+        let Some(mut pipe) = pipe else { continue };
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let result = pipe.read_to_end(&mut buf).map(|_| buf);
+            let _ = tx.send((index, result));
+        });
+    }
+    drop(tx);
+
+    let kill_and_reap = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("did not finish within {}s", timeout.as_secs_f64()),
+        )
+    };
+
+    let mut captured = [Vec::new(), Vec::new()];
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((index, Ok(buf))) => captured[index] = buf,
+            Ok((_, Err(err))) => {
+                kill_and_reap(&mut child);
+                return Err(err);
+            }
+            // Every reader has reported: both pipes reached end of file.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                kill_and_reap(&mut child);
+                return Err(timed_out());
+            }
+        }
+    }
+
+    // The pipes are closed, so the child is normally exiting; poll briefly for its status
+    // in case it closed its output early and kept running.
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill_and_reap(&mut child);
+            return Err(timed_out());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let [stdout, stderr] = captured;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+/// The only way taskvoice runs Taskwarrior.
+///
+/// # Invocation contract
+///
+/// Every call except [`Self::version`] is built by `run_command` as
+/// `<task_bin> <extra_rc…> rc.confirmation=no rc.bulk=0 rc.context=none <args…>` with `LC_ALL=C`:
+/// - `rc.confirmation=no`: stdin is `/dev/null`, so a confirmation prompt (deleting, modifying a
+///   recurring task) could never be answered.
+/// - `rc.bulk=0`: no "this command will modify N tasks, proceed?" prompt either, whatever the
+///   user's bulk threshold.
+/// - `rc.context=none`: the user's active context would otherwise add its filter to every read
+///   (hiding tasks from exports and lookups) and its defaults to every write.
+/// - `LC_ALL=C`: the "Created task N." / "Logged task …" receipts are parsed as text.
+///
+/// Per-call overrides add `rc.verbose=nothing` (or `new-id,new-uuid` for `add`/`log`, whose
+/// receipt is parsed), and reads add `rc.gc=0` and `rc.recurrence=no` so a query never renumbers
+/// IDs or creates recurring instances, plus `rc.json.array=on` for exports.
+///
+/// Every call, `version` included, runs with stdin closed and is killed after [`Self::timeout`]
+/// ([`DEFAULT_TASK_TIMEOUT`] by default). A read reports [`TaskwarriorError::TimedOut`].
+/// An interrupted write reports [`TaskwarriorError::UnknownWrite`] once the child was launched.
+/// The binary is resolved once, when the client is created, by [`resolve_task_bin`]
+/// ([`TASK_BIN_ENV`], then `PATH`, then [`FALLBACK_TASK_DIRS`]). Task identifiers are always
+/// passed as separate arguments: a filter on several tasks gets one argument per UUID, never a
+/// comma-joined list (see `fetch_by_uuids`).
+#[derive(Debug, Clone)]
+pub struct TaskwarriorClient {
+    /// Binary to run: a bare name looked up on `PATH` at spawn time, or a path.
+    pub task_bin: PathBuf,
+    /// Arguments placed before the fixed overrides, e.g. `rc:<file>` and
+    /// `rc.data.location=<dir>` for an isolated store ([`Self::with_isolated_store`]).
+    pub extra_rc: Vec<String>,
+    /// Deadline for each `task` invocation (`DEFAULT_TASK_TIMEOUT` unless a test shortens it).
+    pub timeout: Duration,
+    /// Number of `task` processes run through `run_raw` since the last reset, for perf records.
+    pub(super) call_counter: Arc<AtomicUsize>,
+}
+
+/// Environment variable that pins the Taskwarrior binary.
+pub const TASK_BIN_ENV: &str = "TASKVOICE_TASK_BIN";
+
+/// Directories searched for `task` when it is not on `PATH`: where Homebrew (Apple silicon and
+/// Intel) and system packages install it. Global-hotkey daemons often start taskvoice with a
+/// minimal `PATH` that lacks them.
+pub const FALLBACK_TASK_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+/// The Taskwarrior binary to run: `pinned` (the value of [`TASK_BIN_ENV`]) when set; else the
+/// name `task`, looked up on `PATH` when run, if `path` (the value of `PATH`) has it; else the
+/// first `task` executable in `fallback_dirs`; else the name `task`, which then fails with
+/// [`TaskwarriorError::NotFound`].
+pub fn resolve_task_bin(
+    pinned: Option<std::ffi::OsString>,
+    path: Option<std::ffi::OsString>,
+    fallback_dirs: &[PathBuf],
+) -> PathBuf {
+    if let Some(pinned) = pinned.filter(|p| !p.to_string_lossy().trim().is_empty()) {
+        return PathBuf::from(pinned);
+    }
+    let on_path = path
+        .as_deref()
+        .is_some_and(|p| find_executable(std::env::split_paths(p), "task").is_some());
+    if !on_path && let Some(found) = find_executable(fallback_dirs.iter().cloned(), "task") {
+        return found;
+    }
+    PathBuf::from("task")
+}
+
+/// The first `dir/name` among `dirs` that is an executable file.
+pub fn find_executable(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+impl Default for TaskwarriorClient {
+    fn default() -> Self {
+        let fallback_dirs: Vec<PathBuf> = FALLBACK_TASK_DIRS.iter().map(PathBuf::from).collect();
+        let bin = resolve_task_bin(
+            std::env::var_os(TASK_BIN_ENV),
+            std::env::var_os("PATH"),
+            &fallback_dirs,
+        );
+        Self {
+            task_bin: bin,
+            extra_rc: Vec::new(),
+            timeout: DEFAULT_TASK_TIMEOUT,
+            call_counter: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl TaskwarriorClient {
+    pub fn with_isolated_store(
+        task_bin: impl Into<PathBuf>,
+        taskrc: &Path,
+        data_dir: &Path,
+    ) -> Self {
+        Self {
+            task_bin: task_bin.into(),
+            extra_rc: vec![
+                format!("rc:{}", taskrc.display()),
+                format!("rc.data.location={}", data_dir.display()),
+            ],
+            timeout: DEFAULT_TASK_TIMEOUT,
+            call_counter: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Absolute path of the binary this client runs, if it exists: `task_bin` itself when it is
+    /// a path, else the first match for the name on `PATH`.
+    pub fn resolved_bin_path(&self) -> Option<PathBuf> {
+        if self.task_bin.components().count() > 1 {
+            return is_executable_file(&self.task_bin)
+                .then(|| std::path::absolute(&self.task_bin).ok())
+                .flatten();
+        }
+        let name = self.task_bin.to_str()?;
+        find_executable(std::env::split_paths(&std::env::var_os("PATH")?), name)
+            .and_then(|p| std::path::absolute(p).ok())
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.call_counter.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_call_count(&self) {
+        self.call_counter.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn run_raw(&self, args: &[String]) -> Result<Output, TaskwarriorError> {
+        self.run_command(args, false)
+    }
+
+    pub(super) fn run_command(
+        &self,
+        args: &[String],
+        mutating: bool,
+    ) -> Result<Output, TaskwarriorError> {
+        self.call_counter.fetch_add(1, Ordering::Relaxed);
+        let mut cmd = Command::new(&self.task_bin);
+        for rc in &self.extra_rc {
+            cmd.arg(rc);
+        }
+        cmd.arg("rc.confirmation=no");
+        cmd.arg("rc.bulk=0");
+        cmd.arg("rc.context=none");
+        cmd.args(args);
+        cmd.env("LC_ALL", "C");
+        self.run_with_deadline(&mut cmd, mutating)
+    }
+
+    /// Run a prepared `task` command under `self.timeout`, mapping spawn and deadline failures
+    /// to typed errors (only a missing binary is reported as `NotFound`).
+    fn run_with_deadline(
+        &self,
+        cmd: &mut Command,
+        mutating: bool,
+    ) -> Result<Output, TaskwarriorError> {
+        let child = spawn_piped(cmd).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                TaskwarriorError::NotFound {
+                    bin: self.task_bin.clone(),
+                    error,
+                }
+            } else {
+                TaskwarriorError::Spawn {
+                    bin: self.task_bin.clone(),
+                    error,
+                }
+            }
+        })?;
+        // Pipe and wait errors after spawn are just as uncertain as a timeout.
+        collect_output(child, self.timeout).map_err(|error| {
+            if mutating {
+                TaskwarriorError::UnknownWrite {
+                    reason: error.to_string(),
+                }
+            } else if error.kind() == std::io::ErrorKind::TimedOut {
+                TaskwarriorError::TimedOut {
+                    bin: self.task_bin.clone(),
+                    timeout: self.timeout,
+                }
+            } else {
+                TaskwarriorError::Spawn {
+                    bin: self.task_bin.clone(),
+                    error,
+                }
+            }
+        })
+    }
+
+    /// Query installed Taskwarrior version (`task --version`).
+    pub fn version(&self) -> Result<String, TaskwarriorError> {
+        let mut cmd = Command::new(&self.task_bin);
+        cmd.arg("--version").env("LC_ALL", "C");
+        let output = self.run_with_deadline(&mut cmd, false)?;
+        if !output.status.success() {
+            return Err(TaskwarriorError::CommandFailed {
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Check whether Taskwarrior can execute a read query (verifies `.taskrc` / data store).
+    pub fn check_ready(&self) -> Result<(), TaskwarriorError> {
+        let args = vec![
+            "rc.verbose=nothing".to_string(),
+            "rc.gc=0".to_string(),
+            "_version".to_string(),
+        ];
+        let out = self.run_raw(&args)?;
+        if !out.status.success() {
+            return Err(TaskwarriorError::CommandFailed {
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+}

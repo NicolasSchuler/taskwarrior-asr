@@ -56,7 +56,7 @@ The MCP server needs only Taskwarrior. It never records audio and never calls yo
      - Write a regression test for the tokenizer
    ```
 
-7. Undo the agent's changes. Each tool call that changed something is its own undo step, so run this once per change (twice for the two changes above):
+7. Undo the agent's changes. Each recorded tool call is one undo step. Check that the preview matches the expected change before each undo.
 
    ```bash
    taskvoice undo
@@ -146,7 +146,7 @@ Your MCP client shows each tool's full argument schema, which comes from the ser
 | `stop_todo` | Stops a started task |
 | `snooze_todo` | Hides a task until a date by setting its wait date |
 
-Every write is recorded, so `taskvoice undo` can revert it, one tool call per undo step. There is no delete tool: an agent cannot delete tasks.
+A successful write returns `undo_available`. When it is false, check the warning on the result or its `item`. The change reached Taskwarrior, but undo could affect an earlier change. Avoid repeating the write. The server has no delete tool.
 
 ## The context resource
 
@@ -155,11 +155,13 @@ The server also offers one resource, `taskvoice://context/current`. It is the sa
 ## How tool calls behave
 
 - **Project.** A call that names no `cwd` or `project` uses the project pinned with `-p`, else the repository the server was started in. [How the project is chosen](projects.md#how-the-project-is-chosen) has the full order.
+- **Arguments.** Use the fields and types in `tools/list`. Unknown fields, `null`, unsupported enum values and limits outside the published range fail before a write. Omit optional fields to use their defaults.
 - **Choosing a repository or project.** Every tool except `list_projects_summary` accepts `cwd`, a folder inside a repository. The other read tools, `add_todo` and `log_finding` also accept `project`. In `update_todo`, `project` sets the task's new project instead. `complete_todo`, `start_todo`, `stop_todo` and `snooze_todo` do not accept `project` (pass `cwd` or `any_project: true`).
+- **Unresolved scope.** An explicit `cwd` must be an existing directory. If a repository name cannot provide a project, scoped reads, the context resource and changes to existing tasks fail. Set a project in `.taskvoice.toml`, pin one with `-p`, or explicitly request access across projects where the tool supports it.
 - **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (in global scope, with no active project, any task can be changed). Reading and adding are not limited: a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`.
 - **Dates.** Dates must be ISO dates or times: `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. Words such as `tomorrow` or `+3d` work on the command line but are refused here. A due date without a time gets `behavior.default_due_time`.
 - **Clearing a field.** In `update_todo`, an empty string (`""`) clears the project, due date, wait date or priority. In `add_todo` and `log_finding`, `project: ""` saves the item without a project.
-- **Errors.** A failed call comes back as a tool error with a message the agent can read and act on, for example:
+- **Errors.** A tool error has `isError: true` and a message the agent can act on. Malformed requests and unknown tool names receive a JSON-RPC error. Here is an example of a tool error.
 
   ```text
   invalid due/wait date `tomorrow`: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS

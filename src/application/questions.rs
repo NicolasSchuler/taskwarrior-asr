@@ -1,0 +1,322 @@
+//! Answer typed, recorded, and recovered questions without creating tasks.
+
+use super::capture::{
+    CaptureStageOutput, StageResult, capture_microphone_loop, heard_nothing, microphone_lost_note,
+    report_nothing_heard, run_transcribing_stage,
+};
+use super::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
+use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, safety_copy_note};
+use crate::application::workspace::emit_context_warning;
+use crate::asr::AsrClient;
+use crate::audio::{AudioCapture, load_audio_file};
+use crate::cli::AskArgs;
+use crate::config::OverlayExit;
+use crate::context::resolve_context;
+use crate::http::build_http_client;
+use crate::llm::LlmClient;
+use crate::perf::{RunMetrics, format_timings_waterfall, record_perf};
+use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
+use crate::taskwarrior::TaskwarriorClient;
+use crate::ui::renderer::InlineRenderer;
+use crate::ui::views::{render_markdown_answer, render_thinking_frame};
+use crate::ui::{TerminalGuard, sanitize_display_text, style};
+use crate::{kitty, qa};
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+/// Answer a question about the tasks in `explicit_project` (or the project `cwd` resolves to),
+/// typed, spoken, or read from `args.file`. A spoken question whose transcription fails is saved
+/// under `failed/` at [`ASK_ASR_STAGE`] for `retry`, which runs this again with the saved audio
+/// as `args.file`. Ends [`FlowOutcome::Committed`] once the answer is printed.
+pub(crate) async fn run_ask_flow(
+    request: CaptureRequest<'_>,
+    output: CaptureOutput<'_>,
+    args: &AskArgs,
+) -> anyhow::Result<FlowOutcome> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        process_start,
+        ..
+    } = request;
+    let CaptureOutput {
+        cli,
+        ui,
+        notify_enabled,
+    } = output;
+    let mut metrics = RunMetrics::new("ask", process_start);
+    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.llm_model = Some(cfg.llm.model.clone());
+
+    let shared_http = build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs))?;
+    let mut renderer = InlineRenderer::new(ui);
+    let mut guard = TerminalGuard::enter(ui)?;
+
+    let (ctx, question) = if !args.question.is_empty() {
+        let ctx_t0 = Instant::now();
+        let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+        metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+        emit_context_warning(&ctx, cli, ui);
+        (ctx, args.question.join(" "))
+    } else {
+        let (ctx, audio_out, device_name) = if let Some(path) = args.file.as_deref() {
+            let ctx_t0 = Instant::now();
+            let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+            metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+            emit_context_warning(&ctx, cli, ui);
+            let (bytes, filename) = load_audio_file(path)?;
+            (ctx, CaptureStageOutput::File { bytes, filename }, None)
+        } else {
+            let max_dur = (cfg.audio.max_duration_secs > 0)
+                .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
+            let mic_t0 = Instant::now();
+            let (capture, mut level_rx) = AudioCapture::start_with_limit(
+                cfg.audio.device.as_deref(),
+                cfg.audio.sample_rate,
+                max_dur,
+            )?;
+            metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
+            let device_name = capture.device_name.clone();
+            let ctx_t0 = Instant::now();
+            let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+            metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+            emit_context_warning(&ctx, cli, ui);
+            // Blocking loop: `block_in_place` keeps other runtime tasks running.
+            let out = tokio::task::block_in_place(|| {
+                capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
+            })?;
+            (ctx, out, Some(device_name))
+        };
+
+        let (bytes, filename, from_mic) = match audio_out {
+            CaptureStageOutput::File { bytes, filename } => (bytes, filename, false),
+            // A question is not a capture: stopped by a signal, it is dropped like a cancel.
+            CaptureStageOutput::Cancelled
+            | CaptureStageOutput::RawMic {
+                stopped_by_signal: true,
+                ..
+            } => {
+                renderer.clear()?;
+                guard.restore();
+                if !cli.json {
+                    eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                }
+                return Ok(FlowOutcome::Cancelled);
+            }
+            CaptureStageOutput::RawMic { raw, .. } => {
+                let enc_t0 = Instant::now();
+                let encoded =
+                    match tokio::task::spawn_blocking(move || raw.into_wav_result()).await? {
+                        Ok(encoded) => encoded,
+                        Err(err) => {
+                            let _ = renderer.clear();
+                            guard.restore();
+                            return Err(err.into());
+                        }
+                    };
+                if crate::termination_requested() {
+                    let _ = renderer.clear();
+                    guard.restore();
+                    if !cli.json {
+                        eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                    }
+                    return Ok(FlowOutcome::Cancelled);
+                }
+                metrics.ms.encode = Some(enc_t0.elapsed().as_millis() as u64);
+                metrics.ms.first_audio = encoded.first_audio_ms;
+                metrics.audio_secs = Some(encoded.duration.as_secs_f64());
+
+                // Without a terminal the recording loop has already said why it stopped. On
+                // one, clear the frame and say it above the next one.
+                if ui.is_tty
+                    && !cli.json
+                    && let Some(note) = microphone_lost_note(&encoded)
+                {
+                    renderer.clear()?;
+                    // Raw mode is on: end the line with an explicit carriage return.
+                    eprint!(
+                        "{} {}\r\n",
+                        style::amber(ui.color, "⚠"),
+                        sanitize_display_text(&note)
+                    );
+                }
+
+                if heard_nothing(encoded.duration, encoded.peak_rms) {
+                    renderer.clear()?;
+                    guard.restore();
+                    record_perf(
+                        state_dir,
+                        cfg.behavior.record_metrics,
+                        &metrics.into_record("silent"),
+                    );
+                    report_nothing_heard(
+                        device_name.as_deref().unwrap_or("the microphone"),
+                        cli,
+                        ui,
+                        notify_enabled,
+                    );
+                    return Ok(FlowOutcome::Cancelled);
+                }
+                (encoded.wav_bytes, "audio.wav".to_string(), true)
+            }
+        };
+
+        let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
+        let asr_t0 = Instant::now();
+        let text = match run_transcribing_stage(
+            &mut renderer,
+            &asr,
+            bytes.clone(),
+            &filename,
+            &ctx,
+            ui,
+            &mut ProcessingCancel::new(ProcessingInput::Question),
+        )
+        .await
+        {
+            Ok(StageResult::Ready(t)) => {
+                metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
+                t
+            }
+            Ok(StageResult::Cancelled) => {
+                renderer.clear()?;
+                guard.restore();
+                if !cli.json {
+                    eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                }
+                return Ok(FlowOutcome::Cancelled);
+            }
+            Err(err) => {
+                let saved = if from_mic {
+                    let origin = capture_origin(&ctx, cwd, None);
+                    Some(save_failed_audio_with_meta(
+                        state_dir,
+                        &bytes,
+                        Some(&origin.failed_meta(ASK_ASR_STAGE)),
+                    ))
+                } else {
+                    None
+                };
+                let _ = renderer.clear();
+                guard.restore();
+                if let Some(saved) = saved {
+                    return Err(err.context(safety_copy_note("audio", &saved, "")));
+                }
+                return Err(err);
+            }
+        };
+        (ctx, text)
+    };
+    metrics.project = ctx.project.clone();
+
+    let scope_project = match ctx.query_scope(args.all) {
+        Ok(scope) => scope.project(),
+        Err(err) => {
+            let _ = renderer.clear();
+            guard.restore();
+            return Err(err);
+        }
+    };
+    let scope_label = scope_project.unwrap_or("all projects").to_string();
+
+    let tw = TaskwarriorClient::default();
+    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http);
+    let started = Instant::now();
+    let mut tick = 0usize;
+
+    let initial = render_thinking_frame(
+        0,
+        &question,
+        &cfg.llm.model,
+        Duration::ZERO,
+        &scope_label,
+        ui.color,
+        ui.animations,
+    );
+    let _ = renderer.render(&initial);
+
+    let mut fut = Box::pin(qa::run_qa_timed(
+        &tw,
+        &llm,
+        &question,
+        scope_project,
+        &ctx.finding_tag,
+        &mut metrics.ms,
+    ));
+    let mut interval = tokio::time::interval(Duration::from_millis(80));
+    interval.tick().await;
+
+    let answer = loop {
+        tokio::select! {
+            res = &mut fut => match res {
+                Ok(ans) => break ans,
+                Err(err) => {
+                    let _ = renderer.clear();
+                    guard.restore();
+                    return Err(err);
+                }
+            },
+            _ = interval.tick() => {
+                if poll_cancel_key(ui) {
+                    renderer.clear()?;
+                    guard.restore();
+                    if !cli.json {
+                        eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                    }
+                    return Ok(FlowOutcome::Cancelled);
+                }
+                if ui.animations {
+                    tick = tick.wrapping_add(1);
+                    let frame = render_thinking_frame(
+                        tick,
+                        &question,
+                        &cfg.llm.model,
+                        started.elapsed(),
+                        &scope_label,
+                        ui.color,
+                        true,
+                    );
+                    let _ = renderer.render(&frame);
+                }
+            }
+        }
+    };
+    drop(fut);
+    metrics.task_calls = tw.call_count();
+    metrics.prompt_tokens = answer.usage.as_ref().and_then(|u| u.prompt_tokens);
+    metrics.completion_tokens = answer.usage.as_ref().and_then(|u| u.completion_tokens);
+
+    renderer.clear()?;
+    guard.restore();
+
+    if cli.json {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&answer)?
+        )?;
+    } else {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            render_markdown_answer(&answer.answer_markdown, &answer.scope, ui.stdout_color)
+        )?;
+    }
+    crate::mark_work_completed();
+
+    let perf_rec = metrics.into_record("ok");
+    record_perf(state_dir, cfg.behavior.record_metrics, &perf_rec);
+    if cli.timings && !cli.json {
+        eprintln!("\n{}", format_timings_waterfall(&perf_rec, ui.color));
+    }
+
+    // In Kitty overlays, `ask` answers must stay readable until keypress (override `notify` flash).
+    let ask_overlay_exit = match cfg.ui.overlay_exit {
+        OverlayExit::Instant => OverlayExit::Instant,
+        OverlayExit::Notify | OverlayExit::Pause => OverlayExit::Pause,
+    };
+    kitty::handle_overlay_exit(cli.overlay, ask_overlay_exit, cli.plain || cli.json);
+    Ok(FlowOutcome::Committed)
+}

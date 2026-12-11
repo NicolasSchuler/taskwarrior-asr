@@ -4,6 +4,8 @@ For daily users: look up every key on each taskvoice screen, and how discarding 
 
 The key bar at the bottom of each screen is the main reference. On a narrow terminal, most screens shorten it and end it with `…`; the meeting recording bar is never shortened.
 
+Today, Triage and Review keep the selected task or item in view as text wraps. When space runs out, the position indicator shows which item is selected. Enlarge the window to see more text or restore actions if the terminal is too small. Review commits all unskipped items, including those outside the visible area.
+
 ## Recording
 
 `taskvoice`, `taskvoice record`, and `taskvoice ask` without a typed question.

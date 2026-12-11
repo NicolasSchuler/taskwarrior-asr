@@ -130,7 +130,9 @@ For a change to an existing task, <kbd>t</kbd> reminds you to use the editor ins
 2. Change any field or kind, delete items, or add new ones. With [transcript annotations](#transcript-annotations) on, the `transcript` you save is what gets attached; clear it to attach none.
 3. Save and close the editor. Review shows the edited items.
 
-If the draft has an error, Review shows it and keeps the draft file, so your edits are not lost.
+The model can change only tasks included in the prompt it received. The same restriction applies to a repaired reply. In the editor you can target any open task in the current Review snapshot. Taskvoice resolves a working ID to its UUID before confirmation, so renumbering cannot redirect the action. It checks the task status and project again before writing.
+
+If the draft has an invalid target or another error, Review shows the problem and keeps the draft file so your edits are not lost.
 
 ### Re-record
 
@@ -145,7 +147,7 @@ A line such as `↳ similar to open #12: "Fix the tokenizer test"` means a new t
 Sometimes the LLM cannot turn a capture into items:
 
 - the request fails, for example because the server is down or rejects your API key, or
-- its reply is still unusable after one repair request, for example not valid JSON, an invalid date, or a target that is not one of your open tasks.
+- its reply is still unusable after one repair request, for example not valid JSON, an invalid date, or a target omitted from the prompt.
 
 Review then shows the whole transcript as a single task with a warning (and with `--yes --json`, the warning is included in the JSON `warnings` list). Commit it as it is, fix it with <kbd>e</kbd>, or discard it. Nothing is saved for `retry` in this case. The item counts as unreviewed, so it gets your `behavior.inbox_tag` (if you set one) even when you confirm it. To fix the cause, see [Connect your servers](connect-servers.md) and [Troubleshooting](troubleshooting.md).
 

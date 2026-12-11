@@ -1,0 +1,718 @@
+//! Recorded mutations and undo in disposable Taskwarrior stores.
+mod support;
+use std::fs;
+use support::*;
+use taskvoice::taskwarrior::{
+    CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, TaskwarriorClient,
+    TaskwarriorError, UndoOutcome, history_path, peek_last_undo_batch,
+};
+
+fn isolated() -> (IsolatedEnv, TaskwarriorClient) {
+    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let tw = TaskwarriorClient::with_isolated_store("task", &env.taskrc, &env.taskdata);
+    (env, tw)
+}
+
+fn todo(text: &str) -> StructuredItem {
+    StructuredItem {
+        kind: ItemKind::Todo,
+        target: None,
+        description: text.into(),
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    }
+}
+
+fn update(target: &str, priority: Priority) -> StructuredItem {
+    StructuredItem {
+        kind: ItemKind::Update,
+        target: Some(target.into()),
+        priority: Some(priority),
+        ..todo("")
+    }
+}
+
+fn seed(env: &IsolatedEnv) -> String {
+    env.task(&["add", "priority:L", "--", "Seed"]);
+    env.export()[0]["uuid"].as_str().unwrap().to_owned()
+}
+
+#[cfg(unix)]
+fn substitute(env: &IsolatedEnv, script: &str) -> TaskwarriorClient {
+    use std::os::unix::fs::PermissionsExt;
+    let path = env._tmp.path().join("wrapped-task");
+    fs::write(&path, format!("#!/bin/sh\n{script}\nexec task \"$@\"\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    TaskwarriorClient::with_isolated_store(path, &env.taskrc, &env.taskdata)
+}
+
+#[test]
+fn uuid_preflight_reads_once_then_rechecks_before_later_writes() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let first = seed(&env);
+    env.task(&["add", "priority:L", "--", "Another"]);
+    let tasks = env.export();
+    let second = tasks.iter().find(|t| t["uuid"] != first).unwrap()["uuid"]
+        .as_str()
+        .unwrap();
+    let opts = CommitOptions::default();
+    let state = &env.state_dir;
+    let plan = [update(&first, Priority::H), update(second, Priority::M)];
+    let batch = tw.commit_batch(&plan, &opts, state).unwrap();
+    // One preflight, two modifications, two post-reads, one fresh prior.
+    assert_eq!(tw.call_count(), 6);
+    assert!(batch.undo_available());
+    tw.undo_last_batch(state).unwrap().unwrap();
+    assert!(env.export().iter().all(|t| t["priority"] == "L"));
+    let missing = update("00000000-0000-4000-8000-000000000001", Priority::M);
+    assert!(
+        tw.commit_batch(&[plan[0].clone(), missing], &opts, state)
+            .is_err()
+    );
+    let first_id = tasks.iter().find(|t| t["uuid"] == first).unwrap()["id"].to_string();
+    let repeated = [
+        StructuredItem::complete(first_id, None),
+        plan[1].clone(),
+        plan[0].clone(),
+    ];
+    assert!(tw.commit_batch(&repeated, &opts, state).is_err());
+    env.task(&[&first, "modify", "project:paper"]);
+    assert!(
+        tw.commit_batch_scoped(&plan, &opts, state, None, Some("paper"))
+            .is_err()
+    );
+    env.task(&[second, "done"]);
+    assert!(tw.commit_batch(&plan, &opts, state).is_err());
+    assert!(env.export().iter().all(|t| t["priority"] == "L"));
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+}
+
+#[test]
+#[cfg(unix)]
+fn an_external_edit_after_preflight_stops_the_remaining_writes() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _) = isolated();
+    let first = seed(&env);
+    env.task(&["add", "priority:L", "--", "Second"]);
+    let tasks = env.export();
+    let second = tasks.iter().find(|t| t["uuid"] != first).unwrap()["uuid"]
+        .as_str()
+        .unwrap();
+    // Use this test's explicit store even if the caller has a different TASKDATA.
+    let tw = substitute(
+        &env,
+        &format!(
+            r#"
+        for arg in "$@"; do
+            if [ "$arg" = modify ]; then
+                task "$@" || exit 1
+                task "$1" "$2" rc.confirmation=no {second} done >/dev/null || exit 1
+                exit 0
+            fi
+        done"#
+        ),
+    );
+    let err = tw
+        .commit_batch(
+            &[update(&first, Priority::H), update(second, Priority::M)],
+            &CommitOptions::default(),
+            &env.state_dir,
+        )
+        .unwrap_err();
+    let TaskwarriorError::PartialBatch {
+        committed_batch,
+        remaining,
+        ..
+    } = err
+    else {
+        panic!("{err}")
+    };
+    assert_eq!(committed_batch.items.len(), 1);
+    assert_eq!(remaining.len(), 1);
+    let after = tw.fetch_task(second).unwrap().unwrap();
+    assert_eq!(after.status, "completed");
+    assert_eq!(after.priority.as_deref(), Some("L"));
+    assert_eq!(
+        peek_last_undo_batch(&env.state_dir)
+            .unwrap()
+            .unwrap()
+            .batch
+            .items
+            .len(),
+        1
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn uncertain_annotations_and_failed_post_reads_keep_acknowledged_writes() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _) = isolated();
+    let uuid = seed(&env);
+    let state = &env.state_dir;
+    let opts = CommitOptions::default();
+    let interrupted = substitute(
+        &env,
+        r#"for arg in "$@"; do
+        if [ "$arg" = annotate ]; then task "$@" || exit 1; kill -TERM $$; fi
+    done"#,
+    );
+    let patch = TaskUpdate {
+        annotate: Some("Only once".into()),
+        priority: Some(Some(Priority::H)),
+        ..Default::default()
+    };
+    let batch = interrupted
+        .apply_recorded_change(&uuid, &DirectChange::Update(patch), &opts, state, "test")
+        .unwrap();
+    assert!(
+        batch.items[0]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("Check whether")
+    );
+    let journal = peek_last_undo_batch(state).unwrap().unwrap().batch;
+    assert_eq!(
+        journal.items[0].undo.as_ref().unwrap().follow_up_notes,
+        [taskvoice::history::AnnotationOutcome::Unknown]
+    );
+    let rows = env.export();
+    assert_eq!(rows[0]["priority"], "H");
+    assert_eq!(rows[0]["annotations"].as_array().unwrap().len(), 1);
+    let unreadable = substitute(
+        &env,
+        r#"for arg in "$@"; do
+        if [ "$arg" = export ]; then echo broken; exit 0; fi
+    done"#,
+    );
+    let failed = unreadable.commit_batch(
+        &[update(&uuid, Priority::M), update(&uuid, Priority::L)],
+        &opts,
+        state,
+    );
+    assert!(failed.is_err());
+    assert_eq!(unreadable.call_count(), 1);
+    let created = unreadable
+        .commit_batch(&[todo("Recorded once")], &opts, state)
+        .unwrap();
+    assert!(!created.undo_available());
+    assert!(
+        created.items[0]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("Could not verify")
+    );
+    assert_eq!(
+        peek_last_undo_batch(state).unwrap().unwrap().batch.batch_id,
+        created.batch_id
+    );
+    assert_eq!(env.export().len(), 2);
+}
+
+#[test]
+fn preview_reports_conflicts_and_repeated_changes_keep_reverse_order() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let uuid = seed(&env);
+    let state = &env.state_dir;
+    let items = [
+        update(&uuid, Priority::M),
+        update(&uuid, Priority::H),
+        todo("Independent"),
+    ];
+    let batch = tw
+        .commit_batch(&items, &CommitOptions::default(), state)
+        .unwrap();
+    let receipt = batch.receipt_json().unwrap();
+    assert_eq!(receipt["undo_available"], true);
+    assert!(receipt["items"][2].get("undo").is_none());
+    assert!(batch.items[0].receipt_json().unwrap().get("undo").is_none());
+    assert!(
+        serde_json::to_value(&batch).unwrap()["items"][2]
+            .get("undo")
+            .is_some()
+    );
+    let created = batch.items[2].uuid.as_ref().unwrap();
+    let preview = tw.preview_undo(state).unwrap().unwrap();
+    assert!(
+        preview.receipt_json().unwrap()["items"][0]
+            .get("undo")
+            .is_none()
+    );
+    assert_eq!(preview.reversals, vec![UndoOutcome::Ready; 3]);
+    env.task(&[&uuid, "modify", "priority:", "+later"]);
+    let file = history_path(state);
+    let before = fs::read(&file).unwrap();
+    let preview = tw.preview_undo(state).unwrap().unwrap();
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert!(matches!(
+        preview.reversals.as_slice(),
+        [
+            UndoOutcome::Conflict { .. },
+            UndoOutcome::Conflict { .. },
+            UndoOutcome::Ready
+        ]
+    ));
+    assert!(matches!(
+        tw.undo_last_batch(state),
+        Err(TaskwarriorError::UndoIncomplete { .. })
+    ));
+    let pending = peek_last_undo_batch(state).unwrap().unwrap();
+    assert_eq!(pending.batch.items, batch.items[..2]);
+    assert_eq!(tw.fetch_task(created).unwrap().unwrap().status, "deleted");
+    assert_eq!(tw.fetch_task(&uuid).unwrap().unwrap().priority, None);
+    env.task(&[&uuid, "modify", "priority:H"]);
+    tw.undo_last_batch(state).unwrap().unwrap();
+    let restored = tw.fetch_task(&uuid).unwrap().unwrap();
+    assert_eq!(restored.priority.as_deref(), Some("L"));
+    assert_eq!(restored.tags, ["later"]);
+    assert!(tw.undo_last_batch(state).unwrap().is_none());
+}
+
+#[test]
+fn undo_does_not_delete_changed_creations_or_replace_legacy_state() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let batch = tw
+        .commit_batch(
+            &[todo("First"), todo("Second")],
+            &CommitOptions::default(),
+            state,
+        )
+        .unwrap();
+    // Two writes and one batched export, including snapshots.
+    assert_eq!(tw.call_count(), 3);
+    tw.reset_call_count();
+    let uuid = batch.items[0].uuid.as_ref().unwrap();
+    env.task(&[uuid, "annotate", "--", "More work"]);
+    assert!(matches!(
+        tw.preview_undo(state).unwrap().unwrap().reversals[0],
+        UndoOutcome::Conflict { .. }
+    ));
+    assert_eq!(
+        tw.call_count(),
+        1,
+        "preview should read both tasks together"
+    );
+    assert!(tw.undo_last_batch(state).is_err());
+    let mut legacy = peek_last_undo_batch(state).unwrap().unwrap().batch;
+    legacy.items[0].undo = None;
+    fs::write(history_path(state), serde_json::to_string(&legacy).unwrap()).unwrap();
+    let report = tw.undo_last_batch(state).unwrap().unwrap();
+    assert!(matches!(report.reversals[0], UndoOutcome::Skipped { .. }));
+    assert_eq!(tw.fetch_task(uuid).unwrap().unwrap().status, "pending");
+}
+
+#[cfg(unix)]
+#[test]
+fn optional_and_primary_annotation_failures_have_different_results() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let uuid = seed(&env);
+    let refusing = substitute(
+        &env,
+        r#"for arg in "$@"; do
+        if [ "$arg" = annotate ]; then echo rejected >&2; exit 1; fi
+    done"#,
+    );
+    let mut patch = TaskUpdate {
+        annotate: Some("Note".into()),
+        ..TaskUpdate::default()
+    };
+    let apply = |patch| {
+        refusing.apply_recorded_change(
+            &uuid,
+            &DirectChange::Update(patch),
+            &CommitOptions::default(),
+            state,
+            "test",
+        )
+    };
+    assert!(apply(patch.clone()).is_err());
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+    patch.priority = Some(Some(Priority::H));
+    let batch = apply(patch).unwrap();
+    assert!(batch.undo_available());
+    assert!(batch.items[0].warning.is_some());
+    assert_eq!(batch.items[0].annotation, None);
+    assert_eq!(
+        batch.items[0].undo.as_ref().unwrap().follow_up_notes,
+        [taskvoice::history::AnnotationOutcome::Rejected]
+    );
+    tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(
+        tw.fetch_task(&uuid).unwrap().unwrap().priority.as_deref(),
+        Some("L")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_keeps_a_failed_note_removal_without_repeating_status_restoration() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let uuid = seed(&env);
+    tw.commit_batch(
+        &[StructuredItem::complete(&uuid, Some("Check report"))],
+        &CommitOptions::default(),
+        state,
+    )
+    .unwrap();
+    let refusing = substitute(
+        &env,
+        r#"for arg in "$@"; do
+        if [ "$arg" = denotate ]; then echo rejected >&2; exit 1; fi
+    done"#,
+    );
+    assert!(matches!(
+        refusing.undo_last_batch(state),
+        Err(TaskwarriorError::UndoIncomplete { .. })
+    ));
+    let restored = tw.fetch_task(&uuid).unwrap().unwrap();
+    assert_eq!(restored.status, "pending");
+    assert_eq!(restored.annotations.len(), 1);
+    // A native completion after the partial reversal must survive retry.
+    env.task(&[&uuid, "done"]);
+    tw.undo_last_batch(state).unwrap().unwrap();
+    let restored = tw.fetch_task(&uuid).unwrap().unwrap();
+    assert_eq!(restored.status, "completed");
+    assert!(restored.annotations.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_uuid_and_failed_journal_never_advertise_undo() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let silent = substitute(&env, r#"exec task "$@" >/dev/null 2>&1"#);
+    let batch = silent
+        .commit_batch(&[todo("No receipt")], &CommitOptions::default(), state)
+        .unwrap();
+    assert!(!batch.undo_available());
+    assert!(batch.items[0].warning.is_some());
+    assert!(matches!(
+        tw.undo_last_batch(state).unwrap().unwrap().reversals[0],
+        UndoOutcome::Skipped { .. }
+    ));
+    let unwritable = state.join("unwritable");
+    fs::create_dir_all(history_path(&unwritable)).unwrap();
+    let batch = tw
+        .commit_batch(
+            &[todo("No journal"), todo("Same batch")],
+            &CommitOptions::default(),
+            &unwritable,
+        )
+        .unwrap();
+    assert!(!batch.undo_available());
+    assert!(!batch.items[1].undo_available());
+    assert!(
+        batch.items[0]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("undo history")
+    );
+    assert_eq!(env.export().len(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_after_native_write_separates_uncertain_item_from_unattempted_suffix() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _) = isolated();
+    let mut timeout = substitute(
+        &env,
+        r#"for arg in "$@"; do
+        if [ "$arg" = Uncertain ]; then task "$@"; exec sleep 15; fi
+    done"#,
+    );
+    timeout.timeout = std::time::Duration::from_secs(2);
+    let state = &env.state_dir;
+    let items = [todo("Known"), todo("Uncertain"), todo("Unattempted")];
+    let err = timeout
+        .commit_batch(&items, &CommitOptions::default(), state)
+        .unwrap_err();
+    let TaskwarriorError::MutationUnknown {
+        committed_batch,
+        uncertain,
+        remaining,
+        ..
+    } = err
+    else {
+        panic!("{err}")
+    };
+    assert_eq!(committed_batch.unwrap().items.len(), 1);
+    assert_eq!(*uncertain, items[1]);
+    assert_eq!(remaining, items[2..]);
+    assert_eq!(
+        peek_last_undo_batch(state)
+            .unwrap()
+            .unwrap()
+            .batch
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(env.export().len(), 2);
+}
+
+#[test]
+fn target_status_and_project_are_rechecked_before_any_writes() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let uuid = seed(&env);
+    let state = &env.state_dir;
+    let opts = CommitOptions::default();
+    let items = [todo("Must not land"), StructuredItem::complete("1", None)];
+    assert!(
+        tw.commit_batch_scoped(&items, &opts, state, Some("test"), Some("other"))
+            .is_err()
+    );
+    assert!(
+        tw.apply_recorded_change_scoped(
+            &uuid,
+            &DirectChange::Delete,
+            &opts,
+            state,
+            "test",
+            Some("other")
+        )
+        .is_err()
+    );
+    env.task(&[&uuid, "done"]);
+    assert!(
+        tw.commit_batch(
+            &[
+                todo("Also must not land"),
+                StructuredItem::complete(uuid, None)
+            ],
+            &opts,
+            state
+        )
+        .is_err()
+    );
+    assert_eq!(env.export().len(), 1);
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+}
+
+#[test]
+fn unchanged_fields_and_native_reversals_are_not_rewritten() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let uuid = seed(&env);
+    let state = &env.state_dir;
+    let batch = tw
+        .commit_batch(
+            &[update(&uuid, Priority::L)],
+            &CommitOptions::default(),
+            state,
+        )
+        .unwrap();
+    assert!(!batch.undo_available(), "no field was changed");
+    env.task(&[&uuid, "modify", "priority:H"]);
+    let report = tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(report.reversals, [UndoOutcome::AlreadyReverted]);
+    assert_eq!(
+        tw.fetch_task(&uuid).unwrap().unwrap().priority.as_deref(),
+        Some("H")
+    );
+    tw.commit_batch(
+        &[update(&uuid, Priority::M)],
+        &CommitOptions::default(),
+        state,
+    )
+    .unwrap();
+    env.task(&[&uuid, "modify", "priority:H"]);
+    let report = tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(report.reversals, [UndoOutcome::AlreadyReverted]);
+}
+
+#[test]
+fn extra_native_attributes_prevent_deletion() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let batch = tw
+        .commit_batch(&[todo("Follow up")], &CommitOptions::default(), state)
+        .unwrap();
+    let uuid = batch.items[0].uuid.as_ref().unwrap();
+    env.task(&[uuid, "modify", "until:2099-12-01"]);
+    let preview = tw.preview_undo(state).unwrap().unwrap();
+    assert!(matches!(preview.reversals[0], UndoOutcome::Conflict { .. }));
+    assert!(tw.undo_last_batch(state).is_err());
+    assert_eq!(tw.fetch_task(uuid).unwrap().unwrap().status, "pending");
+}
+
+#[cfg(unix)]
+#[test]
+fn competing_writers_serialize_the_prior_read_and_journal_append() {
+    if !task_installed() {
+        return;
+    }
+    use std::time::{Duration, Instant};
+    let (env, tw) = isolated();
+    let uuid = seed(&env);
+    let state = &env.state_dir;
+    let ready = env._tmp.path().join("first-read");
+    let release = env._tmp.path().join("continue");
+    let delayed = substitute(
+        &env,
+        r#"
+dir=$(dirname "$0")
+if [ ! -e "$dir/first-read" ]; then
+    touch "$dir/first-read"
+    n=0
+    while [ ! -f "$dir/continue" ] && [ "$n" -lt 500 ]; do
+        sleep 0.01
+        n=$((n+1))
+    done
+fi"#,
+    );
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            delayed.commit_batch(
+                &[update(&uuid, Priority::M)],
+                &CommitOptions::default(),
+                state,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lock = fs::File::open(state.join("history.lock")).unwrap();
+        let held = matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock));
+        drop(lock);
+        let second = scope.spawn(|| {
+            tw.commit_batch(
+                &[update(&uuid, Priority::H)],
+                &CommitOptions::default(),
+                state,
+            )
+        });
+        fs::write(&release, []).unwrap();
+        assert!(
+            ready.exists() && held,
+            "the prior read requires the history lock"
+        );
+        first.join().unwrap().unwrap();
+        let batch = second.join().unwrap().unwrap();
+        let prior = batch.items[0].prior_state.as_ref().unwrap();
+        assert_eq!(prior.priority.as_deref(), Some("M"));
+        assert_eq!(peek_last_undo_batch(state).unwrap().unwrap().batch, batch);
+    });
+    for expected in ["M", "L"] {
+        tw.undo_last_batch(state).unwrap().unwrap();
+        assert_eq!(
+            tw.fetch_task(&uuid).unwrap().unwrap().priority.as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn undo_handles_unavailable_steps_quoted_notes_same_batch_moves_and_native_projects() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let opts = CommitOptions::default();
+
+    // 1. Native Taskwarrior project names altered by `sanitize_project` (e.g. `team/infra`)
+    // can be safely restored by undo without wedging history.
+    env.task(&["add", "project:team/infra", "--", "Native project task"]);
+    let native_uuid = env.export()[0]["uuid"].as_str().unwrap().to_owned();
+    let moved = StructuredItem {
+        kind: ItemKind::Update,
+        target: Some(native_uuid.clone()),
+        project: Some("paper".into()),
+        ..todo("")
+    };
+    let batch = tw.commit_batch(&[moved], &opts, state).unwrap();
+    assert!(batch.undo_available());
+    tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(
+        tw.fetch_task(&native_uuid)
+            .unwrap()
+            .unwrap()
+            .project
+            .as_deref(),
+        Some("team/infra")
+    );
+
+    // 2. Same-batch project move followed by an annotation on the same task stays valid under scope.
+    env.task(&[&native_uuid, "modify", "project:paper"]);
+    let move_then_note = [
+        StructuredItem {
+            kind: ItemKind::Update,
+            target: Some(native_uuid.clone()),
+            project: Some("archive".into()),
+            ..todo("")
+        },
+        StructuredItem {
+            kind: ItemKind::Annotate,
+            target: Some(native_uuid.clone()),
+            description: "\"Quoted follow-up\"".into(),
+            ..todo("")
+        },
+    ];
+    let batch = tw
+        .commit_batch_scoped(&move_then_note, &opts, state, Some("test"), Some("paper"))
+        .unwrap();
+    assert!(batch.undo_available(), "{batch:?}");
+    let report = tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(report.reversals, vec![UndoOutcome::Reverted; 2]);
+    let restored = tw.fetch_task(&native_uuid).unwrap().unwrap();
+    assert_eq!(restored.project.as_deref(), Some("paper"));
+    assert!(restored.annotations.is_empty());
+
+    // 3. Duplicate annotation text produces UndoStep::Unavailable paired with a field change:
+    // both preview and undo skip it consistently instead of silently partially reverting.
+    env.task(&[&native_uuid, "annotate", "--", "Done"]);
+    let complete_dup = StructuredItem::complete(&native_uuid, Some("Done"));
+    let dup_batch = tw.commit_batch(&[complete_dup], &opts, state).unwrap();
+    assert!(!dup_batch.undo_available());
+    let preview = tw.preview_undo(state).unwrap().unwrap();
+    assert!(matches!(preview.reversals[0], UndoOutcome::Skipped { .. }));
+    let actual = tw.undo_last_batch(state).unwrap().unwrap();
+    assert!(matches!(actual.reversals[0], UndoOutcome::Skipped { .. }));
+    assert_eq!(
+        tw.fetch_task(&native_uuid).unwrap().unwrap().status,
+        "completed"
+    );
+}

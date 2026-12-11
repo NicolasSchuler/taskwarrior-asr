@@ -56,11 +56,12 @@ error: refusing to structure the text: there is no terminal to review on (stdin 
 | Commands | What the JSON holds |
 | --- | --- |
 | `taskvoice`, `record`, `text`, `retry` (all with `--yes`), `add`, `note`, `done` | The committed batch (see below). A silent recording writes nothing to stdout (exit code 0). On `retry`, an empty queue prints `{"retried": null}`, and retrying a saved spoken question prints the `ask` shape |
-| `undo` | The reverted batch. `undo --dry-run` returns `{"dry_run": true, "batch": …}` |
+| `undo` | The reverted batch with a `reversals` array. The preview places the batch under `batch` and includes `dry_run: true` |
 | `retry --list`, `retry NAME --drop` (or `retry --drop --yes`) | The saved captures with their stage and project; the dropped capture |
-| `today`, `triage`, `findings`, `status`, `digest`, `perf`, `context` | The same information as the normal output |
+| `today`, `triage`, `findings`, `status`, `digest`, `context` | The same information as the normal output |
+| `perf` | A `summary` and matching `records`, newest first. An empty selection has zero runs and an empty array |
 | `ask` | The question, its scope, the answer as Markdown, and counts |
-| `doctor` | Each check with its name, status (`pass`, `warn` or `fail`) and detail |
+| `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its name, status (`pass`, `warn` or `fail`) and detail |
 | `toggle` | Whether the press started or stopped a recording, and the worker's process ID |
 | `meeting`, `meeting reprocess` | The meeting, the path of its Markdown file and any committed batch |
 | `meeting list`, `meeting show`, `meeting delete` | The meetings; one meeting; what was deleted |
@@ -80,6 +81,7 @@ Captures, `add`, `note` and `done` print the batch they committed. Rely on these
 | `items[].id` | The task's working ID at commit time; `null` for findings or when unknown. IDs change later |
 | `items[].uuid` | The task's UUID, or `null` if Taskwarrior did not report one (with an item-level `warning`); use it to refer to the task later |
 | `items[].description` | The new task's or finding's text; for a change, the target task's description |
+| `undo_available` | Whether the entire batch has recorded undo information. If false, inspect the item warnings before taking further action |
 | `warnings` | A list of messages (such as recording, Taskwarrior read, LLM fallback or cleanup warnings), present only when there is something to report |
 
 ```bash
@@ -115,6 +117,12 @@ Example output, trimmed to the fields above:
 }
 ```
 
+### Undo results
+
+`undo --dry-run --json` checks the current tasks without changing them. Read `reversals` in the same order as `batch.items`. A status of `ready` means the item can be reversed. A `conflict` or `skipped` status includes a `reason`. An item can also be `already_reverted`. When there is no history, `batch` is `null`.
+
+A successful `undo --json` returns `items` and `reversals` at the top level, or `{"undone": null}` for empty history. Look for `reverted` to count changes made by this run. If a conflict interrupts undo, check the error on stderr and preview again before retrying.
+
 ## Exit codes
 
 | Code | When |
@@ -125,13 +133,14 @@ Example output, trimmed to the fields above:
 
 ### Signals
 
-- SIGTERM and SIGHUP (for example, closing the terminal) stop the interactive commands cleanly: `taskvoice`, `record`, `text`, `retry`, `meeting`, `ask`, `today`, `triage` and `doctor`. The command exits with code 1. A microphone capture in progress is saved for `taskvoice retry` ([When something fails](undo-and-retry.md#when-something-fails)).
-- `taskvoice mcp` treats SIGTERM and SIGHUP as a normal shutdown and exits with code 0.
-- Other commands, such as `add`, `note`, `done` or `status`, are simply terminated by the signal.
-- Outside the full-screen UI (with `--plain`, with `--json`, or without a terminal), <kbd>Ctrl</kbd>+<kbd>C</kbd> is an ordinary interrupt that ends the process; most shells then report 130.
+- SIGTERM, SIGHUP (for example, closing the terminal), and SIGINT (<kbd>Ctrl</kbd>+<kbd>C</kbd>) stop watched commands cleanly, including `taskvoice`, `record`, `text`, `retry`, `meeting`, `ask`, `add`, `note`, `done`, `undo`, `today`, `triage`, `doctor`, and `init`. If stopped before completing, the command exits with code 1; a late signal after a commit or answer has already been delivered does not turn success into an error. Before commit, an interrupted microphone capture is saved for `taskvoice retry`. If a write may already have started, [check Taskwarrior before replay](undo-and-retry.md#if-a-write-might-have-succeeded). This also applies if stdout closes before a receipt is delivered.
+- `taskvoice mcp` treats SIGTERM, SIGHUP, and SIGINT as a normal shutdown and exits with code 0.
+- Other read-only and snippet commands, such as `status`, `findings`, `context`, or `install`, are simply terminated by the signal.
 
 ## Timings
 
 `--timings` prints a breakdown of where the time went on stderr, so it never mixes with results on stdout. [Troubleshooting](troubleshooting.md) shows an example, explains when it is printed, and covers `taskvoice perf` for trends across many runs.
+
+`taskvoice perf` applies the time window before selecting the most recent matching runs. The summary, chart and JSON use that selection. The chart shows its most recent values from oldest to newest. Use `--last 0` for every matching run. A lookback of `--since 0` starts at the current instant and normally selects no records.
 
 Next: [Configuration reference](configuration.md) · [Capture and review](capture.md) · [Troubleshooting](troubleshooting.md)

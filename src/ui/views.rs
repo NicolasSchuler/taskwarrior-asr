@@ -13,14 +13,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::meeting::{MeetingListEntry, MeetingRecord, format_human_duration};
 use crate::taskwarrior::{
     CommitOptions, CommittedItem, CommittedKind, ItemKind, Priority, StructuredItem, TwTask,
-    format_due_pill, format_preview_commands, short_id,
+    format_due_pill, plan_batch, preview_operation, short_id,
 };
-use crate::ui::renderer::strip_ansi;
+use crate::ui::renderer::{SelectionFrame, strip_ansi};
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -112,6 +113,8 @@ pub struct ReviewViewState {
     pub related_hints: Vec<Option<String>>,
     /// Resolved existing-task identity and description for mutation items, aligned with each index.
     pub target_tasks: Vec<Option<ReviewTargetInfo>>,
+    /// Flags items whose target is no longer an open task in the workspace (must be skipped/edited).
+    pub unresolved_targets: Vec<bool>,
     /// Optional viewport cap on visible cards (auto-windows around `selected` for big batches).
     pub max_visible_cards: Option<usize>,
     /// Whether this capture was recorded and transcribed, so the header shows those stages
@@ -130,6 +133,7 @@ impl ReviewViewState {
             allow_rerecord,
             related_hints: vec![None; item_count],
             target_tasks: vec![None; item_count],
+            unresolved_targets: vec![false; item_count],
             max_visible_cards: None,
             audio_stages: true,
             confirm_discard: false,
@@ -141,6 +145,7 @@ impl ReviewViewState {
         self.skipped = vec![false; item_count];
         self.related_hints.resize(item_count, None);
         self.target_tasks.resize(item_count, None);
+        self.unresolved_targets.resize(item_count, false);
     }
 
     pub fn sync_after_edit(&mut self, item_count: usize) {
@@ -148,6 +153,7 @@ impl ReviewViewState {
         self.skipped = vec![false; item_count];
         self.related_hints = vec![None; item_count];
         self.target_tasks = vec![None; item_count];
+        self.unresolved_targets = vec![false; item_count];
     }
 
     pub fn select_prev(&mut self, item_count: usize) {
@@ -499,6 +505,33 @@ pub fn render_review_frame(
     width: usize,
     color: bool,
 ) -> Vec<String> {
+    render_review_selection(
+        transcript,
+        items,
+        commit_opts,
+        repo_badge,
+        state,
+        warning,
+        now,
+        width,
+        color,
+    )
+    .lines
+}
+
+/// The Review frame with explicit card boundaries for the interactive renderer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_review_selection(
+    transcript: Option<&str>,
+    items: &[StructuredItem],
+    commit_opts: &CommitOptions,
+    repo_badge: Option<&str>,
+    state: &ReviewViewState,
+    warning: Option<&str>,
+    now: DateTime<Local>,
+    width: usize,
+    color: bool,
+) -> SelectionFrame {
     let mut lines = Vec::new();
     lines.push(render_header(
         PipelineStage::Review,
@@ -514,6 +547,25 @@ pub fn render_review_frame(
         lines.push(format!("  {}", style::dim(color, &quoted)));
     }
 
+    let active: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !state.skipped.get(*idx).copied().unwrap_or(false))
+        .map(|(_, item)| item.clone())
+        .collect();
+    let has_unresolved_active_target = items.iter().enumerate().any(|(idx, _)| {
+        !state.skipped.get(idx).copied().unwrap_or(false)
+            && state.unresolved_targets.get(idx).copied().unwrap_or(false)
+    });
+    let plan = (!has_unresolved_active_target)
+        .then(|| plan_batch(&active, commit_opts).ok())
+        .flatten();
+    let warning = if plan.is_some() {
+        warning
+    } else {
+        Some("Cannot commit these items. Edit or skip invalid entries.")
+    };
+    let status = warning.map(|_| lines.len());
     if let Some(warn) = warning {
         let safe_warn = sanitize_display_text(warn);
         lines.push(format!(
@@ -535,9 +587,28 @@ pub fn render_review_frame(
         ));
     }
 
+    let mut cards = Vec::new();
+    let mut planned_index = win_start
+        - state
+            .skipped
+            .iter()
+            .take(win_start)
+            .filter(|&&skip| skip)
+            .count();
+    let commit_opts = plan.as_ref().map_or(commit_opts, |p| p.options());
     for (idx, item) in items.iter().enumerate().take(win_end).skip(win_start) {
+        let start = lines.len();
         let is_selected = idx == state.selected;
         let is_skipped = state.skipped.get(idx).copied().unwrap_or(false);
+        let planned = if is_skipped {
+            None
+        } else {
+            let index = planned_index;
+            planned_index += 1;
+            plan.as_ref()
+                .map(|p| (&p.items()[index], &p.operations()[index]))
+        };
+        let item = planned.map_or(item, |(item, _)| item);
         let pointer = if is_selected {
             style::cyan_bold(color, "▸")
         } else {
@@ -662,8 +733,10 @@ pub fn render_review_frame(
                 ));
             }
 
-            if state.show_raw_commands {
-                for cmd in format_preview_commands(item, commit_opts) {
+            if state.show_raw_commands
+                && let Some((_, operation)) = planned
+            {
+                for cmd in preview_operation(operation) {
                     let safe_cmd = sanitize_display_text(&cmd);
                     lines.push(format!(
                         "             {}",
@@ -673,6 +746,7 @@ pub fn render_review_frame(
             }
         }
 
+        cards.push(start..lines.len());
         if idx + 1 < win_end {
             lines.push(String::new());
         }
@@ -686,21 +760,33 @@ pub fn render_review_frame(
     }
 
     lines.push(String::new());
+    let finish = |lines| SelectionFrame {
+        lines,
+        cards,
+        first: win_start,
+        selected: state.selected,
+        total: items.len(),
+        status,
+        enabled: plan.is_some(),
+    };
     if state.confirm_discard {
         lines.push(format!(
             "{HINT_INDENT}{}",
             style::amber(color, first_fitting(&REVIEW_DISCARD_NOTICE, width))
         ));
-        return lines;
+        return finish(lines);
     }
     let active = state.active_count();
-    let commit_hint = if multi && active < items.len() {
-        format!("[Enter] commit ({active}/{})", items.len())
+    let mut controls = if plan.is_none() {
+        Vec::new()
     } else {
-        "[Enter] commit".to_string()
+        let commit_hint = if multi && active < items.len() {
+            format!("[Enter] commit ({active}/{})", items.len())
+        } else {
+            "[Enter] commit".to_string()
+        };
+        vec![KeyHint::new(commit_hint, ESSENTIAL)]
     };
-
-    let mut controls = vec![KeyHint::new(commit_hint, ESSENTIAL)];
     if multi {
         controls.push(KeyHint::new("[↑/↓] select", 1));
         controls.push(KeyHint::new("[x] skip", 2));
@@ -713,14 +799,17 @@ pub fn render_review_frame(
     } else {
         KeyHint::new("[d] cmds", 7)
     });
-    controls.push(KeyHint::new("[e] edit", 2));
+    controls.push(KeyHint::new(
+        "[e] edit",
+        if plan.is_none() { ESSENTIAL } else { 2 },
+    ));
     if state.allow_rerecord {
         controls.push(KeyHint::new("[r] re-record", 3));
     }
     controls.push(KeyHint::new("[Esc/q] cancel", ESSENTIAL));
 
     lines.push(style::dim(color, &fit_key_hints(&controls, width)));
-    lines
+    finish(lines)
 }
 
 fn viewport_window(total: usize, selected: usize, max_visible: Option<usize>) -> (usize, usize) {
@@ -898,14 +987,15 @@ pub fn render_permanent_receipt(
         }
     }
 
-    match perf_badge {
-        Some(badge) if !badge.trim().is_empty() => {
-            out.push(format!(
-                "{}{badge}",
-                style::dim(color, "  undo: taskvoice undo · ")
-            ));
-        }
-        _ => out.push(style::dim(color, "  undo: taskvoice undo")),
+    let undo = !committed.is_empty() && committed.iter().all(CommittedItem::undo_available);
+    match (undo, perf_badge.filter(|s| !s.trim().is_empty())) {
+        (true, Some(badge)) => out.push(format!(
+            "{}{badge}",
+            style::dim(color, "  undo: taskvoice undo · ")
+        )),
+        (true, None) => out.push(style::dim(color, "  undo: taskvoice undo")),
+        (false, Some(badge)) => out.push(format!("  {badge}")),
+        (false, None) => {}
     }
     out.join("\n")
 }
@@ -1182,6 +1272,35 @@ pub fn render_today_frame(
     width: usize,
     color: bool,
 ) -> Vec<String> {
+    render_today_selection(
+        tasks,
+        waiting_count,
+        scope,
+        selected,
+        show_project,
+        status_msg,
+        now,
+        viewport_rows,
+        width,
+        color,
+    )
+    .lines
+}
+
+/// The Today frame with explicit card boundaries for the interactive renderer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_today_selection(
+    tasks: &[TwTask],
+    waiting_count: usize,
+    scope: &str,
+    selected: Option<usize>,
+    show_project: bool,
+    status_msg: Option<&StatusMessage>,
+    now: DateTime<Local>,
+    viewport_rows: usize,
+    width: usize,
+    color: bool,
+) -> SelectionFrame {
     let mut lines = Vec::new();
     let safe_scope = sanitize_display_text(scope);
     let active_count = tasks.iter().filter(|t| t.is_active()).count();
@@ -1199,22 +1318,24 @@ pub fn render_today_frame(
         style::dim(color, &meta)
     ));
 
+    let status = status_msg.map(|_| lines.len());
     if let Some(msg) = status_msg {
         lines.push(render_status_line(msg, color));
     }
 
     lines.push(String::new());
 
+    let mut cards = Vec::new();
+    let (win_start, win_end) = match selected {
+        Some(sel) => viewport_window(tasks.len(), sel, Some(viewport_rows)),
+        None => (0, tasks.len()),
+    };
     if tasks.is_empty() {
         lines.push(format!(
             "  {}",
             style::muted(color, "All clear — no ready tasks in this scope.")
         ));
     } else {
-        let (win_start, win_end) = match selected {
-            Some(sel) => viewport_window(tasks.len(), sel, Some(viewport_rows)),
-            None => (0, tasks.len()),
-        };
         if win_start > 0 {
             lines.push(format!(
                 "  {}",
@@ -1237,10 +1358,10 @@ pub fn render_today_frame(
             let id_col = task
                 .id
                 .map(|id| format!("#{id:<3}"))
-                .unwrap_or_else(|| "    ".to_string());
+                .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))));
             let id_styled = if task.is_active() {
                 style::green(color, &id_col)
-            } else if task.is_overdue() {
+            } else if task.is_overdue_at(now.into()) {
                 style::red(color, &id_col)
             } else {
                 style::cyan(color, &id_col)
@@ -1261,8 +1382,8 @@ pub fn render_today_frame(
                 ));
             }
             if let Some(due) = task.due_iso() {
-                let pill = format_due_pill(&due, now);
-                if task.is_overdue() {
+                let pill = sanitize_display_text(&format_due_pill(&due, now));
+                if task.is_overdue_at(now.into()) {
                     pills.push(style::red(color, &format!("overdue:{pill}")));
                 } else {
                     pills.push(style::cyan(color, &format!("due:{pill}")));
@@ -1272,7 +1393,7 @@ pub fn render_today_frame(
                 let styled = match prio {
                     "H" => style::red(color, "P:H"),
                     "M" => style::amber(color, "P:M"),
-                    _ => style::dim(color, &format!("P:{prio}")),
+                    _ => style::dim(color, &format!("P:{}", sanitize_display_text(prio))),
                 };
                 pills.push(styled);
             }
@@ -1291,9 +1412,11 @@ pub fn render_today_frame(
             } else {
                 format!("  {}", pills.join(" "))
             };
+            let start = lines.len();
             lines.push(format!(
                 "{pointer} {active_mark}{id_styled} {desc_styled}{suffix}"
             ));
+            cards.push(start..lines.len());
         }
 
         if win_end < tasks.len() {
@@ -1315,7 +1438,15 @@ pub fn render_today_frame(
         KeyHint::new("[q] quit", ESSENTIAL),
     ];
     lines.push(style::dim(color, &fit_key_hints(&hints, width)));
-    lines
+    SelectionFrame {
+        lines,
+        cards,
+        first: win_start,
+        selected: selected.unwrap_or(0),
+        total: tasks.len(),
+        status,
+        enabled: selected.is_some(),
+    }
 }
 
 /// The one-task-at-a-time view for `taskvoice triage`, with a key-hint bar
@@ -1331,6 +1462,21 @@ pub fn render_triage_frame(
     width: usize,
     color: bool,
 ) -> Vec<String> {
+    render_triage_selection(task, index, total, scope, status_msg, now, width, color).lines
+}
+
+/// The Triage frame with explicit card boundaries for the interactive renderer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_triage_selection(
+    task: &TwTask,
+    index: usize,
+    total: usize,
+    scope: &str,
+    status_msg: Option<&StatusMessage>,
+    now: DateTime<Local>,
+    width: usize,
+    color: bool,
+) -> SelectionFrame {
     let mut lines = Vec::new();
     let safe_scope = sanitize_display_text(scope);
     lines.push(format!(
@@ -1339,15 +1485,17 @@ pub fn render_triage_frame(
         style::purple(color, &format!("[{safe_scope}]")),
         style::dim(color, &format!("· {}/{total}", index + 1))
     ));
+    let status = status_msg.map(|_| lines.len());
     if let Some(msg) = status_msg {
         lines.push(render_status_line(msg, color));
     }
     lines.push(String::new());
 
+    let start = lines.len();
     let id_badge = task
         .id
         .map(|id| format!("#{id}"))
-        .unwrap_or_else(|| format!("[{}]", short_id(&task.uuid)));
+        .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))));
     lines.push(format!(
         "  {}  {}",
         style::cyan_bold(color, &id_badge),
@@ -1365,15 +1513,18 @@ pub fn render_triage_frame(
         pills.push(style::amber(color, &format!("untouched {days}d")));
     }
     if let Some(due) = task.due_iso() {
-        let pill = format_due_pill(&due, now);
-        if task.is_overdue() {
+        let pill = sanitize_display_text(&format_due_pill(&due, now));
+        if task.is_overdue_at(now.into()) {
             pills.push(style::red(color, &format!("overdue:{pill}")));
         } else {
             pills.push(style::cyan(color, &format!("due:{pill}")));
         }
     }
     if let Some(prio) = task.priority.as_deref() {
-        pills.push(style::muted(color, &format!("P:{prio}")));
+        pills.push(style::muted(
+            color,
+            &format!("P:{}", sanitize_display_text(prio)),
+        ));
     }
     for t in &task.tags {
         pills.push(style::muted(
@@ -1395,6 +1546,7 @@ pub fn render_triage_frame(
         ));
     }
 
+    let end = lines.len();
     lines.push(String::new());
     let hints = [
         KeyHint::new("[d] done", ESSENTIAL),
@@ -1406,7 +1558,15 @@ pub fn render_triage_frame(
         KeyHint::new("[q] quit", ESSENTIAL),
     ];
     lines.push(style::dim(color, &fit_key_hints(&hints, width)));
-    lines
+    SelectionFrame {
+        lines,
+        cards: std::iter::once(start..end).collect(),
+        first: index,
+        selected: index,
+        total,
+        status,
+        enabled: true,
+    }
 }
 
 /// Render the `taskvoice digest` report in Markdown: what was completed and found in the last
@@ -1499,17 +1659,10 @@ pub fn render_digest_markdown(
     out.join("\n")
 }
 
-/// State of one `taskvoice doctor` row; `Pending` and `Running` only appear while it runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckStatus {
-    Pending,
-    Running,
-    Pass,
-    Warn,
-    Fail,
-}
+// Keep the view names available for callers while Doctor owns the data and its wire format.
+pub use crate::doctor::CheckStatus;
 
-/// One row of the `taskvoice doctor` checklist as drawn.
+/// Original public input format for `render_doctor_frame`.
 #[derive(Debug, Clone)]
 pub struct DoctorRow {
     pub label: String,
@@ -1529,6 +1682,25 @@ pub fn render_doctor_frame(
     animations: bool,
     width: usize,
 ) -> Vec<String> {
+    let checks: Vec<_> = rows
+        .iter()
+        .map(|row| crate::doctor::DoctorCheckResult {
+            name: row.label.clone(),
+            status: row.status,
+            detail: row.detail.clone(),
+        })
+        .collect();
+    render_doctor_checks(&checks, tick, color, animations, width)
+}
+
+/// Live checks and the final checklist read the same typed rows as JSON.
+pub(crate) fn render_doctor_checks(
+    rows: &[crate::doctor::DoctorCheckResult],
+    tick: usize,
+    color: bool,
+    animations: bool,
+    width: usize,
+) -> Vec<String> {
     let mut lines = Vec::with_capacity(rows.len() + 2);
     lines.push(style::cyan_bold(color, "◆ taskvoice doctor"));
     lines.push(String::new());
@@ -1541,14 +1713,14 @@ pub fn render_doctor_frame(
             CheckStatus::Warn => style::amber(color, "⚠"),
             CheckStatus::Fail => style::red(color, "✗"),
         };
-        let label = format!("{:<18}", row.label);
+        let label = format!("{:<18}", row.name);
         let paint = |text: &str| match row.status {
             CheckStatus::Fail => style::red(color, text),
             CheckStatus::Warn => style::amber(color, text),
             CheckStatus::Pass => style::muted(color, text),
             _ => style::dim(color, text),
         };
-        let detail_width = width.saturating_sub(DOCTOR_DETAIL_COLUMN).max(20);
+        let detail_width = width.saturating_sub(DOCTOR_DETAIL_COLUMN).max(16);
         let wrapped = wrap_words(&sanitize_display_text(&row.detail), detail_width);
         let mut wrapped = wrapped.iter();
         lines.push(format!(
@@ -1592,16 +1764,17 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
                 line_width = 0;
                 continue;
             }
-            // A word wider than a whole line: put as much as fits and carry on with the rest.
+            // A word wider than a whole line: split on whole grapheme clusters so ZWJ emoji and
+            // combining marks are never torn apart or mismeasured.
             let mut taken = 0;
             let mut split_at = 0;
-            for (idx, ch) in word.char_indices() {
-                let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            for (idx, cluster) in word.grapheme_indices(true) {
+                let w = UnicodeWidthStr::width(cluster);
                 if taken + w > width && split_at > 0 {
                     break;
                 }
                 taken += w;
-                split_at = idx + ch.len_utf8();
+                split_at = idx + cluster.len();
             }
             lines.push(word[..split_at].to_string());
             word = &word[split_at..];
@@ -1917,7 +2090,10 @@ pub fn render_meeting_summary_card(
     lines.push(format!(
         "  {} {}",
         style::dim(color, "saved:"),
-        style::cyan(color, &markdown_path.display().to_string())
+        style::cyan(
+            color,
+            &sanitize_display_text(&markdown_path.display().to_string())
+        )
     ));
     lines.join("\n")
 }
@@ -1978,7 +2154,7 @@ pub fn render_meetings_table(
         );
         lines.push(format!(
             "  {}  {}  {:>7}{proj_col}  {}  {}  {}",
-            style::dim(color, &entry.id),
+            style::dim(color, &sanitize_display_text(&entry.id)),
             style::dim(color, &date),
             style::muted(color, &dur),
             style::white_bold(
@@ -2155,6 +2331,7 @@ mod tests {
                 annotation: None,
                 warning: None,
                 prior_state: None,
+                undo: Some(crate::history::UndoEffect::fixture()),
             },
             CommittedItem {
                 kind: CommittedKind::Finding,
@@ -2169,6 +2346,7 @@ mod tests {
                 annotation: None,
                 warning: Some("annotation failed".into()),
                 prior_state: None,
+                undo: Some(crate::history::UndoEffect::fixture()),
             },
         ];
 
@@ -2180,6 +2358,15 @@ mod tests {
         assert!(lines[1].contains("◆ logged (+finding)"));
         assert!(lines[2].contains("⚠ annotation failed"));
         assert!(lines[3].contains("undo: taskvoice undo · 1.2s"));
+
+        let mut unidentified = committed;
+        unidentified[0].uuid = None;
+        let receipt =
+            render_permanent_receipt(&unidentified, "finding", Some("1.2s"), Local::now(), false);
+        assert!(receipt.contains("1.2s") && !receipt.contains("taskvoice undo"));
+        assert!(
+            !render_permanent_receipt(&[], "finding", None, Local::now(), false).contains("undo")
+        );
     }
 
     #[test]
@@ -2347,6 +2534,7 @@ mod tests {
             instructions: None,
             committed_task_count: 2,
             committed_uuids: vec![],
+            progress: Default::default(),
             warning: None,
         };
         let card = render_meeting_summary_card(&rec, Path::new("/tmp/meeting.md"), false);
@@ -2463,6 +2651,134 @@ mod tests {
             priority: None,
             tags: vec![],
         }
+    }
+
+    fn measured_selection(frame: &SelectionFrame, size: (u16, u16)) -> String {
+        let layout = frame.layout(size);
+        let actual: usize = layout
+            .lines
+            .iter()
+            .map(|line| crate::ui::renderer::visual_rows(line, usize::from(size.0)))
+            .sum();
+        assert_eq!(actual, layout.rows, "{size:?} {:?}", layout.lines);
+        assert!(actual < usize::from(size.1), "{size:?} {:?}", layout.lines);
+        assert!(layout.can_act);
+        strip_ansi(&layout.lines.join("\n"))
+    }
+
+    #[test]
+    fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
+        let tasks: Vec<_> = (1..=16)
+            .map(|i| {
+                let mut task = stale_task(i);
+                task.description = format!("Target {i} {}", "漢e\u{301}".repeat(30));
+                task
+            })
+            .collect();
+        let question = StatusMessage::confirmation("[y] delete selected task?");
+        for selected in [15, 14, 8, 0] {
+            let task = &tasks[selected];
+            let today = render_today_selection(
+                &tasks,
+                0,
+                "paper",
+                Some(selected),
+                true,
+                Some(&question),
+                Local::now(),
+                today_viewport_rows(24),
+                80,
+                true,
+            );
+            let triage = render_triage_selection(
+                task,
+                selected,
+                tasks.len(),
+                "paper",
+                Some(&question),
+                Local::now(),
+                80,
+                true,
+            );
+            for size in [(80, 24), (40, 8), (24, 6), (50, 20)] {
+                let expected = format!("Target {} ", selected + 1);
+                let list = measured_selection(&today, size);
+                let card = measured_selection(&triage, size);
+                assert!(
+                    list.lines()
+                        .any(|line| line.starts_with('▸') && line.contains(&expected)),
+                    "{list}"
+                );
+                assert!(card.contains(&expected), "{card}");
+                assert!(list.contains("[y]") && card.contains("[y]"));
+            }
+            for size in [(10, 4), (80, 2), (23, 12)] {
+                assert!(!today.layout(size).can_act);
+                assert!(!triage.layout(size).can_act);
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_commands() {
+        let mut items: Vec<_> = (1..=7)
+            .map(|i| todo(&format!("Target {i} {}", "漢".repeat(90))))
+            .collect();
+        items[0].project = Some("home".into());
+        let opts = CommitOptions {
+            default_project: Some("work".into()),
+            raw_transcript: Some("synthetic capture".into()),
+            ..Default::default()
+        };
+        let mut state = ReviewViewState::new(items.len(), true, false);
+        state.selected = items.len() - 1;
+        state.max_visible_cards = Some(5);
+        let render = |state: &ReviewViewState, items: &[StructuredItem]| {
+            render_review_selection(
+                Some("transcript"),
+                items,
+                &opts,
+                Some("repo"),
+                state,
+                Some("warning"),
+                Local::now(),
+                80,
+                true,
+            )
+        };
+        let frame = render(&state, &items);
+        assert!(
+            !frame
+                .lines
+                .join("\n")
+                .contains("transcript: synthetic capture")
+        );
+        for size in [(80, 24), (40, 8), (24, 6)] {
+            let display = measured_selection(&frame, size);
+            assert!(
+                display
+                    .lines()
+                    .any(|l| l.starts_with('▸') && l.contains("Target 7")),
+                "{display}"
+            );
+            assert!(
+                display.contains("warning") && display.contains("[Enter]"),
+                "{display}"
+            );
+        }
+        state.skipped[0] = true;
+        let frame = render(&state, &items);
+        assert!(
+            frame
+                .lines
+                .join("\n")
+                .contains("transcript: synthetic capture")
+        );
+        items[6].project = Some("🎉".into());
+        let invalid = render(&state, &items);
+        assert!(!invalid.layout((80, 24)).can_act);
+        assert!(invalid.lines.join("\n").contains("Cannot commit"));
+        assert!(!invalid.lines.join("\n").contains("[Enter] commit"));
     }
 
     /// The key-hint bar of each view at `width`, with the texts that must always be in it.

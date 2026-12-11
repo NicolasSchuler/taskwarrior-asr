@@ -1,0 +1,1156 @@
+//! Record or load audio, transcribe it, and route text through structuring and Review.
+
+use super::commit::{CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize};
+use super::input::{
+    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, is_discard_key,
+    recording_discard_key,
+};
+use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
+use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch};
+use super::{
+    CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, preserve_in_flight,
+    remove_in_flight,
+};
+use crate::application::workspace::emit_context_warning;
+use crate::asr::AsrClient;
+use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_audio_file};
+use crate::capture_commit::CaptureReview;
+use crate::cli::{Cli, TextArgs};
+use crate::config::Config;
+use crate::context::{ResolvedContext, merge_instructions, resolve_context};
+use crate::http::build_http_client;
+use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::llm::{LlmClient, StructureOutcome};
+use crate::notify::send_notification;
+use crate::perf::{RunMetrics, record_perf};
+use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
+use crate::ui::renderer::InlineRenderer;
+use crate::ui::views::{
+    render_recording_frame, render_structuring_frame, render_transcribing_frame,
+    responsive_waveform_width,
+};
+use crate::ui::waveform::WaveformMeter;
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
+use crate::{
+    audio, kitty, poll_prompt_line, read_prompt_line, stopped_by_signal_error,
+    termination_requested,
+};
+use anyhow::bail;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use std::io::{self, IsTerminal, Read};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Shortest recording, and lowest peak level, that can hold speech. Shorter or quieter
+/// recordings are dropped before transcription as "nothing heard".
+pub(crate) const MIN_SPEECH_DURATION_MS: u64 = 250;
+/// Peak RMS level, on the 0.0–1.0 scale of normalized samples.
+pub(crate) const MIN_SPEECH_PEAK_RMS: f32 = 0.0015;
+
+/// Notification title for a recording that held no speech.
+pub(crate) const NOTHING_HEARD_TITLE: &str = "taskvoice · nothing heard";
+
+/// Whether a recording is too short or too quiet to hold speech.
+pub(crate) fn heard_nothing(duration: Duration, peak_rms: f32) -> bool {
+    duration < Duration::from_millis(MIN_SPEECH_DURATION_MS) || peak_rms < MIN_SPEECH_PEAK_RMS
+}
+
+/// What to tell the user when a recording from `device` held no speech: nothing was saved, and
+/// where to look (a muted or wrong input device, or on macOS a missing microphone permission).
+pub(crate) fn nothing_heard_message(device: &str) -> String {
+    nothing_heard_message_for(device, cfg!(target_os = "macos"))
+}
+
+pub(super) fn nothing_heard_message_for(device: &str, macos: bool) -> String {
+    let mut message = format!(
+        "Nothing heard from \"{device}\" (silent or shorter than {:.2}s) — nothing was saved. Check the input device and its level",
+        MIN_SPEECH_DURATION_MS as f64 / 1000.0
+    );
+    if macos {
+        message.push_str("; on macOS also System Settings → Privacy & Security → Microphone");
+    }
+    message.push('.');
+    message
+}
+
+/// Tell the user a recording held no speech. Under `--overlay` the overlay would otherwise close
+/// just as it does after a saved capture, so it also sends a notification and stays open until a
+/// key is pressed, the way it does after an error.
+pub(super) fn report_nothing_heard(device: &str, cli: &Cli, ui: UiContext, notify_enabled: bool) {
+    let message = nothing_heard_message(device);
+    if !cli.json {
+        eprintln!(
+            "{} {}",
+            style::amber(ui.color, "⚠"),
+            sanitize_display_text(&message)
+        );
+    }
+    if cli.overlay && !termination_requested() {
+        send_notification(notify_enabled, NOTHING_HEARD_TITLE, &message);
+        kitty::hold_overlay_open(
+            true,
+            cli.plain || cli.json,
+            "Nothing saved — press any key to close",
+        );
+    }
+}
+
+pub(super) enum CaptureStageOutput {
+    RawMic {
+        raw: RawCapturedAudio,
+        /// Recording stopped because SIGTERM or SIGHUP arrived, not because the user finished.
+        stopped_by_signal: bool,
+    },
+    File {
+        bytes: Vec<u8>,
+        filename: String,
+    },
+    Cancelled,
+}
+
+pub(super) enum StageResult<T> {
+    Ready(T),
+    Cancelled,
+}
+
+pub(crate) async fn run_voice_flow(
+    request: CaptureRequest<'_>,
+    output: CaptureOutput<'_>,
+    audio_file: Option<&Path>,
+    source: CaptureSource<'_>,
+) -> anyhow::Result<FlowOutcome> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        explicit_instructions,
+        process_start,
+    } = request;
+    let CaptureOutput {
+        cli,
+        ui,
+        notify_enabled,
+    } = output;
+    let tw = TaskwarriorClient::default();
+    let shared_http = build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs))?;
+
+    loop {
+        let mut metrics = RunMetrics::new(source.label(), process_start);
+        metrics.asr_model = Some(cfg.asr.model.clone());
+        metrics.llm_model = Some(cfg.llm.model.clone());
+
+        let mut renderer = InlineRenderer::new(ui);
+        // One terminal guard spans recording, transcription, structuring and Review.
+        let mut guard = TerminalGuard::enter(ui)?;
+
+        // Recording. The microphone opens before context resolution (`git rev-parse`), and the
+        // Taskwarrior workspace is fetched while the user speaks.
+        let (ctx, audio_output, prefetch_handle, device_name) = if let Some(path) = audio_file {
+            let ctx_t0 = Instant::now();
+            let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+            ctx.instructions =
+                merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+            metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+            emit_context_warning(&ctx, cli, ui);
+            let handle = spawn_workspace_prefetch(
+                tw.clone(),
+                ctx.clone(),
+                cfg.behavior.default_due_time.clone(),
+                ui.is_tty && !cli.yes,
+            );
+            let (bytes, filename) = load_audio_file(path)?;
+            (
+                ctx,
+                CaptureStageOutput::File { bytes, filename },
+                handle,
+                None,
+            )
+        } else {
+            let max_dur = (cfg.audio.max_duration_secs > 0)
+                .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
+            let mic_t0 = Instant::now();
+            let (capture, mut level_rx) = AudioCapture::start_with_limit(
+                cfg.audio.device.as_deref(),
+                cfg.audio.sample_rate,
+                max_dur,
+            )?;
+            metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
+            let device_name = capture.device_name.clone();
+
+            let ctx_t0 = Instant::now();
+            let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+            ctx.instructions =
+                merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+            metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+            emit_context_warning(&ctx, cli, ui);
+
+            // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
+            // outlasts the recording and transcription.
+            let handle = spawn_workspace_prefetch(
+                tw.clone(),
+                ctx.clone(),
+                cfg.behavior.default_due_time.clone(),
+                ui.is_tty && !cli.yes,
+            );
+
+            // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
+            let out = tokio::task::block_in_place(|| {
+                capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
+            })?;
+            (ctx, out, handle, Some(device_name))
+        };
+        metrics.project = ctx.project.clone();
+        let origin = capture_origin(&ctx, cwd, explicit_instructions);
+
+        // WAV bytes. For a microphone recording the transcribing frame is shown first and the
+        // encoding runs on the blocking pool (`spawn_blocking`).
+        let recording = match audio_output {
+            // The user still has the file, so it is not copied into the in-flight spool.
+            CaptureStageOutput::File { bytes, filename } => Recording {
+                bytes,
+                filename,
+                in_flight: None,
+                no_safety_copy: None,
+                warning: None,
+                input: ProcessingInput::File,
+            },
+            CaptureStageOutput::Cancelled => {
+                prefetch_handle.abort();
+                renderer.clear()?;
+                guard.restore();
+                if !cli.json && !cli.plain {
+                    eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                }
+                return Ok(FlowOutcome::Cancelled);
+            }
+            CaptureStageOutput::RawMic {
+                raw,
+                stopped_by_signal,
+            } => {
+                let repo_badge = ctx.badge_label();
+                let initial = render_transcribing_frame(
+                    0,
+                    &cfg.asr.model,
+                    Duration::ZERO,
+                    repo_badge.as_deref(),
+                    ui.color,
+                    ui.animations,
+                );
+                let _ = renderer.render(&initial);
+
+                let microphone_lost = raw.microphone_lost;
+                let enc_t0 = Instant::now();
+                let encoded: AudioCaptureResult =
+                    match tokio::task::spawn_blocking(move || raw.into_wav_result()).await? {
+                        Ok(encoded) => encoded,
+                        Err(err) => {
+                            prefetch_handle.abort();
+                            let _ = renderer.clear();
+                            guard.restore();
+                            return Err(err.into());
+                        }
+                    };
+                metrics.ms.encode = Some(enc_t0.elapsed().as_millis() as u64);
+                metrics.ms.first_audio = encoded.first_audio_ms;
+                metrics.audio_secs = Some(encoded.duration.as_secs_f64());
+
+                if heard_nothing(encoded.duration, encoded.peak_rms) {
+                    prefetch_handle.abort();
+                    renderer.clear()?;
+                    guard.restore();
+                    record_perf(
+                        state_dir,
+                        cfg.behavior.record_metrics,
+                        &metrics.into_record("silent"),
+                    );
+                    report_nothing_heard(
+                        device_name.as_deref().unwrap_or("the microphone"),
+                        cli,
+                        ui,
+                        notify_enabled,
+                    );
+                    if stopped_by_signal || termination_requested() {
+                        return Err(stopped_by_signal_error());
+                    }
+                    return Ok(FlowOutcome::Cancelled);
+                }
+
+                // Keep the recording on disk before ASR and before anything touches the terminal
+                // again, so closing the terminal, a kill or an error from here on cannot lose it.
+                let (in_flight, no_safety_copy) = match InFlightCapture::begin_with_audio(
+                    state_dir,
+                    &encoded.wav_bytes,
+                    &origin.failed_meta("processing"),
+                ) {
+                    Ok(capture) => (Some(capture), None),
+                    Err(err) => (
+                        None,
+                        Some(format!("the recording has no safety copy ({err})")),
+                    ),
+                };
+                if stopped_by_signal || termination_requested() {
+                    prefetch_handle.abort();
+                    let failure = preserve_in_flight(
+                        in_flight,
+                        INTERRUPTED_STAGE,
+                        no_safety_copy,
+                        stopped_by_signal_error(),
+                    );
+                    let _ = renderer.clear();
+                    guard.restore();
+                    return Err(failure);
+                }
+
+                let mut warns = Vec::new();
+                if encoded.truncated_by_limit {
+                    warns.push(format!(
+                        "recording stopped at {}s safety limit",
+                        cfg.audio.max_duration_secs
+                    ));
+                }
+                warns.extend(mic_warning(
+                    encoded.stream_error.as_deref(),
+                    microphone_lost,
+                    encoded.duration,
+                ));
+                warns.extend(no_safety_copy.clone());
+                Recording {
+                    bytes: encoded.wav_bytes,
+                    filename: "audio.wav".to_string(),
+                    in_flight,
+                    no_safety_copy,
+                    warning: (!warns.is_empty()).then(|| warns.join("; ")),
+                    input: ProcessingInput::Microphone(encoded.duration),
+                }
+            }
+        };
+
+        // Transcription, structuring, Review and commit.
+        let outcome = process_recording(
+            &mut renderer,
+            &mut guard,
+            CaptureExecution {
+                cfg,
+                ctx: &ctx,
+                state_dir,
+                origin: &origin,
+                tw: &tw,
+                source,
+            },
+            RecordingInput {
+                shared_http: &shared_http,
+                prefetch_handle,
+                recording,
+                allow_rerecord: audio_file.is_none(),
+            },
+            metrics,
+            output,
+        )
+        .await?;
+        match outcome {
+            RecordingOutcome::Committed => return Ok(FlowOutcome::Committed),
+            RecordingOutcome::Cancelled => return Ok(FlowOutcome::Cancelled),
+            RecordingOutcome::ReRecord => continue,
+        }
+    }
+}
+
+/// An encoded recording on its way through transcription, Review and commit.
+pub(super) struct Recording {
+    pub(super) bytes: Vec<u8>,
+    pub(super) filename: String,
+    /// The microphone recording's on-disk copy; `None` for `--file` captures and when the copy
+    /// could not be written (`no_safety_copy` then says why).
+    pub(super) in_flight: Option<InFlightCapture>,
+    pub(super) no_safety_copy: Option<String>,
+    /// Shown in Review: recording limits, mic warnings, a missing safety copy.
+    pub(super) warning: Option<String>,
+    /// Where the audio came from, for what the cancel keys do while it is processed.
+    pub(super) input: ProcessingInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordingOutcome {
+    Committed,
+    Cancelled,
+    ReRecord,
+}
+
+/// Transcribe a recording, structure and review it, and commit it. The in-flight copy is
+/// deleted when the capture is committed or the user cancels, and moved into `failed/` (with the
+/// transcript, once there is one) when anything fails or a termination signal arrives.
+pub(super) struct RecordingInput<'a> {
+    pub(super) shared_http: &'a reqwest::Client,
+    pub(super) prefetch_handle: tokio::task::JoinHandle<PrefetchedWorkspace>,
+    pub(super) recording: Recording,
+    pub(super) allow_rerecord: bool,
+}
+
+pub(super) async fn process_recording(
+    renderer: &mut InlineRenderer,
+    guard: &mut TerminalGuard,
+    execution: CaptureExecution<'_>,
+    input: RecordingInput<'_>,
+    mut metrics: RunMetrics,
+    output: CaptureOutput<'_>,
+) -> anyhow::Result<RecordingOutcome> {
+    let CaptureExecution {
+        cfg,
+        ctx,
+        state_dir,
+        ..
+    } = execution;
+    let CaptureOutput { cli, ui, .. } = output;
+    let RecordingInput {
+        shared_http,
+        prefetch_handle,
+        recording,
+        allow_rerecord,
+    } = input;
+    let Recording {
+        bytes,
+        filename,
+        in_flight,
+        no_safety_copy,
+        mut warning,
+        input,
+    } = recording;
+    let mut cancel = ProcessingCancel::new(input);
+
+    let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
+    let asr_t0 = Instant::now();
+    let transcribed =
+        run_transcribing_stage(renderer, &asr, bytes, &filename, ctx, ui, &mut cancel).await;
+    let transcript = match transcribed {
+        Ok(StageResult::Ready(text)) => {
+            metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
+            text
+        }
+        Ok(StageResult::Cancelled) => {
+            prefetch_handle.abort();
+            return end_before_commit(renderer, guard, in_flight, no_safety_copy, cli, ui);
+        }
+        Err(err) => {
+            prefetch_handle.abort();
+            let failure = preserve_in_flight(in_flight, "asr", no_safety_copy, err);
+            let _ = renderer.clear();
+            guard.restore();
+            metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
+            record_perf(
+                state_dir,
+                cfg.behavior.record_metrics,
+                &metrics.into_record("asr_error"),
+            );
+            return Err(failure);
+        }
+    };
+    if let Some(capture) = &in_flight
+        && let Err(err) = capture.save_transcript(&transcript)
+    {
+        let note = format!("the transcript has no safety copy ({err})");
+        warning = Some(match warning {
+            Some(prev) => format!("{prev}; {note}"),
+            None => note,
+        });
+    }
+
+    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http.clone());
+    let reviewed = run_structure_and_review(
+        renderer,
+        guard,
+        StructureRequest {
+            cfg,
+            llm: &llm,
+            prefetch_handle,
+            state_dir,
+            ctx,
+            transcript: &transcript,
+            prior_warning: warning.as_deref(),
+            allow_rerecord,
+            audio_stages: true,
+        },
+        output,
+        &mut metrics,
+        &mut cancel,
+    )
+    .await;
+
+    match reviewed {
+        Ok((
+            ReviewDecision::Commit {
+                items,
+                transcript: edited_transcript,
+                review,
+            },
+            capture_warnings,
+        )) => {
+            guard.restore();
+            commit_and_finalize(
+                renderer,
+                execution,
+                ReviewedCapture {
+                    items: &items,
+                    review,
+                    annotation_transcript: edited_transcript.as_deref(),
+                    fallback_transcript: Some(&transcript),
+                    in_flight,
+                    source_annotation: None,
+                    warnings: &capture_warnings,
+                },
+                output,
+                metrics,
+            )?;
+            Ok(RecordingOutcome::Committed)
+        }
+        Ok((ReviewDecision::ReRecord, _)) => {
+            let removal_warning = remove_in_flight(in_flight);
+            renderer.clear()?;
+            guard.restore();
+            warn_unless_json(removal_warning, cli, ui);
+            Ok(RecordingOutcome::ReRecord)
+        }
+        Ok((ReviewDecision::Cancel, _)) => {
+            end_before_commit(renderer, guard, in_flight, no_safety_copy, cli, ui)
+        }
+        Err(err) => {
+            let failure = preserve_in_flight(in_flight, "review", no_safety_copy, err);
+            let _ = renderer.clear();
+            guard.restore();
+            Err(failure)
+        }
+    }
+}
+
+/// A capture stopped before commit: by a termination signal, which moves its in-flight copy into
+/// `failed/` and ends with an error, or by the user, which discards it as before.
+fn end_before_commit(
+    renderer: &mut InlineRenderer,
+    guard: &mut TerminalGuard,
+    in_flight: Option<InFlightCapture>,
+    no_safety_copy: Option<String>,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<RecordingOutcome> {
+    if termination_requested() {
+        let failure = preserve_in_flight(
+            in_flight,
+            INTERRUPTED_STAGE,
+            no_safety_copy,
+            stopped_by_signal_error(),
+        );
+        let _ = renderer.clear();
+        guard.restore();
+        return Err(failure);
+    }
+    let removal_warning = remove_in_flight(in_flight);
+    renderer.clear()?;
+    guard.restore();
+    warn_unless_json(removal_warning, cli, ui);
+    if !cli.json && !cli.plain {
+        eprintln!("{}", style::dim(ui.color, "Cancelled."));
+    }
+    Ok(RecordingOutcome::Cancelled)
+}
+
+fn warn_unless_json(warning: Option<String>, cli: &Cli, ui: UiContext) {
+    if let Some(warning) = warning
+        && !cli.json
+    {
+        eprintln!("{} {warning}", style::amber(ui.color, "⚠"));
+    }
+}
+
+pub(crate) async fn run_text_flow(
+    request: CaptureRequest<'_>,
+    output: CaptureOutput<'_>,
+    args: &TextArgs,
+) -> anyhow::Result<FlowOutcome> {
+    let input = if !args.input.is_empty() {
+        args.input.join(" ")
+    } else if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        bail!("provide text input (e.g. `taskvoice text \"fix bug by Friday\"`) or pipe via stdin");
+    };
+
+    run_text_string_flow(request, output, &input, CaptureSource::Text).await
+}
+
+pub(super) async fn run_text_string_flow(
+    request: CaptureRequest<'_>,
+    output: CaptureOutput<'_>,
+    input: &str,
+    source: CaptureSource<'_>,
+) -> anyhow::Result<FlowOutcome> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        explicit_instructions,
+        process_start,
+    } = request;
+    let CaptureOutput { cli, ui, .. } = output;
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow::anyhow!("text input cannot be empty"));
+    }
+
+    let mut metrics = RunMetrics::new(source.label(), process_start);
+    metrics.llm_model = Some(cfg.llm.model.clone());
+
+    let ctx_t0 = Instant::now();
+    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+    metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+    metrics.project = ctx.project.clone();
+    emit_context_warning(&ctx, cli, ui);
+
+    let tw = TaskwarriorClient::default();
+    let prefetch_handle = spawn_workspace_prefetch(
+        tw.clone(),
+        ctx.clone(),
+        cfg.behavior.default_due_time.clone(),
+        ui.is_tty && !cli.yes,
+    );
+    let llm = LlmClient::new(cfg.llm.clone())?;
+
+    let mut renderer = InlineRenderer::new(ui);
+    let mut guard = TerminalGuard::enter(ui)?;
+
+    let reviewed = run_structure_and_review(
+        &mut renderer,
+        &mut guard,
+        StructureRequest {
+            cfg,
+            llm: &llm,
+            prefetch_handle,
+            state_dir,
+            ctx: &ctx,
+            transcript: trimmed,
+            prior_warning: None,
+            allow_rerecord: false,
+            audio_stages: false,
+        },
+        output,
+        &mut metrics,
+        &mut ProcessingCancel::new(ProcessingInput::Text),
+    )
+    .await;
+
+    match reviewed {
+        Ok((
+            ReviewDecision::Commit {
+                items,
+                transcript: edited_transcript,
+                review,
+            },
+            capture_warnings,
+        )) => {
+            guard.restore();
+            commit_and_finalize(
+                &mut renderer,
+                CaptureExecution {
+                    cfg,
+                    ctx: &ctx,
+                    state_dir,
+                    origin: &capture_origin(&ctx, cwd, explicit_instructions),
+                    tw: &tw,
+                    source,
+                },
+                ReviewedCapture {
+                    items: &items,
+                    review,
+                    annotation_transcript: edited_transcript.as_deref(),
+                    fallback_transcript: matches!(source, CaptureSource::Text).then_some(trimmed),
+                    in_flight: None,
+                    source_annotation: None,
+                    warnings: &capture_warnings,
+                },
+                output,
+                metrics,
+            )?;
+            Ok(FlowOutcome::Committed)
+        }
+        Ok((ReviewDecision::Cancel | ReviewDecision::ReRecord, _)) => {
+            renderer.clear()?;
+            guard.restore();
+            if !cli.json {
+                eprintln!("{}", style::dim(ui.color, "Cancelled."));
+            }
+            Ok(FlowOutcome::Cancelled)
+        }
+        Err(err) => {
+            renderer.clear()?;
+            guard.restore();
+            Err(err)
+        }
+    }
+}
+
+/// Why a microphone recording ends without the user pressing a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnaskedStop {
+    /// SIGTERM / SIGHUP: the recording stops but is kept, like meeting mode does.
+    Signal,
+    /// The configured maximum recording length was reached.
+    Limit,
+    /// The microphone stopped working; the flow continues with what was captured.
+    MicrophoneLost,
+}
+
+fn unasked_stop(capture: &AudioCapture) -> Option<UnaskedStop> {
+    if termination_requested() {
+        Some(UnaskedStop::Signal)
+    } else if capture.is_limit_hit() {
+        Some(UnaskedStop::Limit)
+    } else if capture.microphone_lost() {
+        Some(UnaskedStop::MicrophoneLost)
+    } else {
+        None
+    }
+}
+
+/// The warning for a microphone stream error, saying so when it ended the recording. Shown in
+/// Review, after a voice question, and in the hotkey worker's notification.
+pub(crate) fn mic_warning(
+    stream_error: Option<&str>,
+    microphone_lost: bool,
+    recorded: Duration,
+) -> Option<String> {
+    let err = stream_error?;
+    Some(if microphone_lost {
+        format!(
+            "recording stopped early because the microphone stopped working ({err}); continuing with the {:.1}s recorded until then",
+            recorded.as_secs_f64()
+        )
+    } else {
+        format!("mic warning: {err}")
+    })
+}
+
+/// Why a recording ended early, when the microphone stopped working during it.
+pub(super) fn microphone_lost_note(audio: &AudioCaptureResult) -> Option<String> {
+    if !audio.microphone_lost {
+        return None;
+    }
+    mic_warning(audio.stream_error.as_deref(), true, audio.duration)
+}
+
+pub(super) fn capture_microphone_loop(
+    renderer: &mut InlineRenderer,
+    capture: AudioCapture,
+    level_rx: &mut tokio::sync::mpsc::UnboundedReceiver<audio::AudioLevel>,
+    ctx: &ResolvedContext,
+    ui: UiContext,
+) -> anyhow::Result<CaptureStageOutput> {
+    let (mut cols, _) = ui.current_size();
+    let mut meter = WaveformMeter::new(responsive_waveform_width(cols));
+    let repo_badge = ctx.badge_label();
+    let started_at = Instant::now();
+    let mut paused_duration = Duration::ZERO;
+    let mut pause_started: Option<Instant> = None;
+
+    if !ui.is_tty {
+        eprintln!("Recording… press Ctrl+C to cancel or Enter to stop.");
+        level_rx.close();
+        let stdin_is_tty = io::stdin().is_terminal();
+        let mut stdin_open = true;
+        loop {
+            if let Some(reason) = unasked_stop(&capture) {
+                if reason == UnaskedStop::MicrophoneLost {
+                    eprintln!("Recording stopped: the microphone stopped working.");
+                }
+                return Ok(CaptureStageOutput::RawMic {
+                    raw: capture.stop_raw()?,
+                    stopped_by_signal: reason == UnaskedStop::Signal,
+                });
+            }
+            if !stdin_open {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            if poll_prompt_line()? {
+                let line = read_prompt_line()?;
+                if termination_requested() {
+                    return Ok(CaptureStageOutput::RawMic {
+                        raw: capture.stop_raw()?,
+                        stopped_by_signal: true,
+                    });
+                }
+                if line.is_empty() {
+                    if stdin_is_tty {
+                        capture.cancel();
+                        return Ok(CaptureStageOutput::Cancelled);
+                    }
+                    // Non-TTY EOF (e.g., `/dev/null`): keep recording until signal or duration limit.
+                    stdin_open = false;
+                    continue;
+                }
+                return Ok(CaptureStageOutput::RawMic {
+                    raw: capture.stop_raw()?,
+                    stopped_by_signal: false,
+                });
+            }
+        }
+    }
+
+    let mut rendered_static = false;
+    let mut confirm_discard = false;
+    let mut last_cancel_key = LastCancelKey::default();
+    loop {
+        if let Some(reason) = unasked_stop(&capture) {
+            return Ok(CaptureStageOutput::RawMic {
+                raw: capture.stop_raw()?,
+                stopped_by_signal: reason == UnaskedStop::Signal,
+            });
+        }
+
+        while let Ok(level) = level_rx.try_recv() {
+            meter.push(level.rms, level.paused);
+        }
+
+        let paused = capture.is_paused();
+        let active_elapsed = if let Some(ps) = pause_started {
+            ps.saturating_duration_since(started_at)
+                .saturating_sub(paused_duration)
+        } else {
+            started_at.elapsed().saturating_sub(paused_duration)
+        };
+        let stream_warn = capture.stream_error();
+
+        if ui.animations || !rendered_static {
+            let frame = render_recording_frame(
+                &meter,
+                active_elapsed,
+                paused,
+                repo_badge.as_deref(),
+                stream_warn.as_deref(),
+                confirm_discard,
+                cols,
+                ui.color,
+            );
+            renderer.render(&frame)?;
+            rendered_static = true;
+        }
+
+        if !event::poll(Duration::from_millis(33))? {
+            continue;
+        }
+        let key = match event::read()? {
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                key
+            }
+            Event::Resize(new_cols, new_rows) => {
+                cols = usable_size(new_cols, new_rows).0;
+                meter.set_width(responsive_waveform_width(cols));
+                rendered_static = false;
+                continue;
+            }
+            _ => continue,
+        };
+        let since_previous = last_cancel_key.since_previous(is_discard_key(&key), Instant::now());
+        match recording_discard_key(&key, confirm_discard, active_elapsed, since_previous) {
+            DiscardKey::Discard => {
+                capture.cancel();
+                return Ok(CaptureStageOutput::Cancelled);
+            }
+            step @ (DiscardKey::AskAgain | DiscardKey::Dismiss) => {
+                confirm_discard = step == DiscardKey::AskAgain;
+                rendered_static = false;
+                continue;
+            }
+            DiscardKey::Other => {}
+        }
+        match key.code {
+            KeyCode::Enter => {
+                return Ok(CaptureStageOutput::RawMic {
+                    raw: capture.stop_raw()?,
+                    stopped_by_signal: false,
+                });
+            }
+            KeyCode::Char(' ') => {
+                let now_paused = capture.toggle_pause();
+                rendered_static = false;
+                if now_paused {
+                    pause_started = Some(Instant::now());
+                } else if let Some(ps) = pause_started.take() {
+                    paused_duration += ps.elapsed();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Transcribe `audio_bytes` behind the transcription progress frame; `cancel` decides what the
+/// cancel keys do meanwhile.
+pub(super) async fn run_transcribing_stage(
+    renderer: &mut InlineRenderer,
+    asr: &AsrClient,
+    audio_bytes: Vec<u8>,
+    filename: &str,
+    ctx: &ResolvedContext,
+    ui: UiContext,
+    cancel: &mut ProcessingCancel,
+) -> anyhow::Result<StageResult<String>> {
+    let model = asr.model();
+    let repo_badge = ctx.badge_label();
+    let started = Instant::now();
+    let mut tick = 0usize;
+
+    let initial = render_transcribing_frame(
+        0,
+        model,
+        Duration::ZERO,
+        repo_badge.as_deref(),
+        ui.color,
+        ui.animations,
+    );
+    let _ = renderer.render(&cancel.with_notice(initial, ui));
+
+    if cancel.poll(ui) == ProcessingPoll::Cancel {
+        return Ok(StageResult::Cancelled);
+    }
+
+    let mut fut = Box::pin(asr.transcribe(audio_bytes, filename, &ctx.vocabulary));
+    let mut interval = tokio::time::interval(Duration::from_millis(80));
+    interval.tick().await;
+
+    loop {
+        tokio::select! {
+            res = &mut fut => {
+                return Ok(StageResult::Ready(res?));
+            }
+            _ = interval.tick() => {
+                let polled = cancel.poll(ui);
+                if polled == ProcessingPoll::Cancel {
+                    return Ok(StageResult::Cancelled);
+                }
+                if ui.animations || polled == ProcessingPoll::NoticeChanged {
+                    if ui.animations {
+                        tick = tick.wrapping_add(1);
+                    }
+                    let frame = render_transcribing_frame(
+                        tick,
+                        model,
+                        started.elapsed(),
+                        repo_badge.as_deref(),
+                        ui.color,
+                        ui.animations,
+                    );
+                    let _ = renderer.render(&cancel.with_notice(frame, ui));
+                }
+            }
+        }
+    }
+}
+
+/// The transcript and its corresponding workspace must go through Review together.
+struct StructureRequest<'a> {
+    cfg: &'a Config,
+    llm: &'a LlmClient,
+    prefetch_handle: tokio::task::JoinHandle<PrefetchedWorkspace>,
+    state_dir: &'a Path,
+    ctx: &'a ResolvedContext,
+    transcript: &'a str,
+    prior_warning: Option<&'a str>,
+    allow_rerecord: bool,
+    audio_stages: bool,
+}
+
+async fn run_structure_and_review(
+    renderer: &mut InlineRenderer,
+    guard: &mut TerminalGuard,
+    request: StructureRequest<'_>,
+    output: CaptureOutput<'_>,
+    metrics: &mut RunMetrics,
+    cancel: &mut ProcessingCancel,
+) -> anyhow::Result<(ReviewDecision, Vec<String>)> {
+    let StructureRequest {
+        cfg,
+        llm,
+        prefetch_handle,
+        state_dir,
+        ctx,
+        transcript,
+        prior_warning,
+        allow_rerecord,
+        audio_stages,
+    } = request;
+    let CaptureOutput { cli, ui, .. } = output;
+    let repo_badge = ctx.badge_label();
+    let started = Instant::now();
+
+    // Immediately show the raw transcript in dimmed text while awaiting prefetched snapshot + LLM.
+    let initial_frame = render_structuring_frame(
+        0,
+        transcript,
+        &cfg.llm.model,
+        Duration::ZERO,
+        repo_badge.as_deref(),
+        ui.color,
+        ui.animations,
+        audio_stages,
+    );
+    let _ = renderer.render(&cancel.with_notice(initial_frame, ui));
+
+    let wait_snap_t0 = Instant::now();
+    let mut interval = tokio::time::interval(Duration::from_millis(80));
+    interval.tick().await;
+    let mut tick = 0usize;
+    let mut prefetch_handle = prefetch_handle;
+
+    let prefetched = loop {
+        tokio::select! {
+            res = &mut prefetch_handle => break res?,
+            _ = interval.tick() => {
+                let polled = cancel.poll(ui);
+                if polled == ProcessingPoll::Cancel {
+                    prefetch_handle.abort();
+                    return Ok((ReviewDecision::Cancel, Vec::new()));
+                }
+                if ui.animations || polled == ProcessingPoll::NoticeChanged {
+                    if ui.animations {
+                        tick = tick.wrapping_add(1);
+                    }
+                    let frame = render_structuring_frame(
+                        tick,
+                        transcript,
+                        &cfg.llm.model,
+                        started.elapsed(),
+                        repo_badge.as_deref(),
+                        ui.color,
+                        ui.animations,
+                        audio_stages,
+                    );
+                    let _ = renderer.render(&cancel.with_notice(frame, ui));
+                }
+            }
+        }
+    };
+    // The smaller of the wait here and the fetch's own duration: when the fetch finished during
+    // recording or transcription, only the wait (near zero) delayed the capture.
+    metrics.ms.snapshot = Some(
+        wait_snap_t0
+            .elapsed()
+            .as_millis()
+            .min(prefetched.elapsed_ms as u128) as u64,
+    );
+    metrics.task_calls += prefetched.task_calls;
+    let snapshot = prefetched.snapshot;
+    let recent_findings = prefetched.recent_findings;
+    let workspace_warning = prefetched.warning;
+
+    if cancel.poll(ui) == ProcessingPoll::Cancel {
+        return Ok((
+            ReviewDecision::Cancel,
+            workspace_warning.into_iter().collect(),
+        ));
+    }
+
+    let llm_t0 = Instant::now();
+    let mut fut = Box::pin(llm.structure_with_fallback(transcript, &snapshot));
+
+    let outcome = loop {
+        tokio::select! {
+            res = &mut fut => break res,
+            _ = interval.tick() => {
+                let polled = cancel.poll(ui);
+                if polled == ProcessingPoll::Cancel {
+                    return Ok((
+                        ReviewDecision::Cancel,
+                        workspace_warning.into_iter().collect(),
+                    ));
+                }
+                if ui.animations || polled == ProcessingPoll::NoticeChanged {
+                    if ui.animations {
+                        tick = tick.wrapping_add(1);
+                    }
+                    let frame = render_structuring_frame(
+                        tick,
+                        transcript,
+                        &cfg.llm.model,
+                        started.elapsed(),
+                        repo_badge.as_deref(),
+                        ui.color,
+                        ui.animations,
+                        audio_stages,
+                    );
+                    let _ = renderer.render(&cancel.with_notice(frame, ui));
+                }
+            }
+        }
+    };
+    metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
+
+    let (items, llm_warning) = match outcome {
+        StructureOutcome::Structured {
+            items,
+            repaired,
+            usage,
+        } => {
+            metrics.llm_repaired = repaired;
+            metrics.prompt_tokens = usage.prompt_tokens;
+            metrics.completion_tokens = usage.completion_tokens;
+            (items, None)
+        }
+        StructureOutcome::Fallback {
+            items,
+            warning,
+            usage,
+        } => {
+            metrics.llm_fallback = true;
+            metrics.prompt_tokens = usage.prompt_tokens;
+            metrics.completion_tokens = usage.completion_tokens;
+            (items, Some(warning))
+        }
+    };
+
+    // LLM fallback output is the raw transcript kept as a todo: it stays unreviewed (and gets the
+    // inbox tag) even when confirmed, because nobody has structured it yet.
+    let llm_fell_back = llm_warning.is_some();
+    let capture_warnings: Vec<String> = [
+        prior_warning.map(ToString::to_string),
+        workspace_warning,
+        llm_warning,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let combined_warning = (!capture_warnings.is_empty()).then(|| capture_warnings.join("; "));
+
+    let preview_review = if llm_fell_back {
+        CaptureReview::Unreviewed
+    } else {
+        CaptureReview::Confirmed
+    };
+    let commit_opts = CommitOptions::for_capture(cfg, ctx, preview_review, Some(transcript));
+
+    let mut decision = review_items_interactive(
+        renderer,
+        guard,
+        items,
+        ReviewRequest {
+            cfg,
+            state_dir,
+            ctx,
+            commit_opts: &commit_opts,
+            open_tasks: &snapshot.open_tasks,
+            recent_findings: &recent_findings,
+            transcript_preview: Some(transcript),
+            combined_warning: combined_warning.as_deref(),
+            cli,
+            ui,
+            allow_rerecord,
+            audio_stages,
+        },
+    )?;
+    if llm_fell_back && let ReviewDecision::Commit { review, .. } = &mut decision {
+        *review = CaptureReview::Unreviewed;
+    }
+    Ok((decision, capture_warnings))
+}

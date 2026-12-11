@@ -1,0 +1,310 @@
+//! Resolve durable capture state before emitting receipts and notifications.
+
+use super::{CaptureOutput, preserve_in_flight, remove_in_flight};
+use crate::application::workspace::sync_markdown_warn;
+use crate::capture_commit::{CaptureOrigin, CaptureReview, commit_capture};
+use crate::config::Config;
+use crate::context::ResolvedContext;
+use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::notify::{send_notification, summarize_committed_items};
+use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
+use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
+use crate::ui::renderer::InlineRenderer;
+use crate::ui::style;
+use crate::ui::views::render_permanent_receipt;
+use crate::{kitty, meeting, recovery, stopped_by_signal_error, termination_requested};
+use chrono::Local;
+use serde_json::json;
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Instant;
+
+/// Shared by the capture workflows. Output and terminal state stay with callers.
+#[derive(Clone, Copy)]
+pub(super) struct CaptureExecution<'a> {
+    pub(super) cfg: &'a Config,
+    pub(super) ctx: &'a ResolvedContext,
+    pub(super) state_dir: &'a Path,
+    pub(super) origin: &'a CaptureOrigin,
+    pub(super) tw: &'a TaskwarriorClient,
+    pub(super) source: CaptureSource<'a>,
+}
+
+pub(super) struct ReviewedCapture<'a> {
+    pub(super) items: &'a [StructuredItem],
+    pub(super) review: CaptureReview,
+    pub(super) annotation_transcript: Option<&'a str>,
+    pub(super) fallback_transcript: Option<&'a str>,
+    pub(super) in_flight: Option<InFlightCapture>,
+    pub(super) source_annotation: Option<&'a str>,
+    pub(super) warnings: &'a [String],
+}
+
+/// Retried writes have a durable input that must be claimed before execution.
+#[derive(Clone, Copy)]
+pub(crate) enum CaptureSource<'a> {
+    Voice,
+    Text,
+    Retry(&'a Path),
+}
+
+impl CaptureSource<'_> {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Voice => "voice",
+            Self::Text => "text",
+            Self::Retry(_) => "retry",
+        }
+    }
+}
+
+/// Commit a reviewed capture, then print the receipt, notify and sync.
+///
+/// `in_flight` (the microphone recording's on-disk copy) is deleted once the items are committed
+/// or what was not committed is saved for `retry`, and moved into `failed/` otherwise. When
+/// `origin` names a meeting, the committed tasks are recorded in its session.
+/// `capture_warnings` (prior recording, Taskwarrior read, or LLM fallback warnings) were already
+/// shown in Review or `--yes` stderr; with `--json` they are repeated in the output's `warnings`.
+pub(super) fn commit_and_finalize(
+    renderer: &mut InlineRenderer,
+    execution: CaptureExecution<'_>,
+    reviewed: ReviewedCapture<'_>,
+    output: CaptureOutput<'_>,
+    mut metrics: RunMetrics,
+) -> anyhow::Result<()> {
+    let CaptureExecution {
+        cfg,
+        ctx,
+        state_dir,
+        origin,
+        tw,
+        source,
+    } = execution;
+    let CaptureOutput {
+        cli,
+        ui,
+        notify_enabled,
+    } = output;
+    let ReviewedCapture {
+        items,
+        review,
+        annotation_transcript,
+        fallback_transcript,
+        in_flight,
+        source_annotation,
+        warnings: capture_warnings,
+    } = reviewed;
+    if termination_requested() {
+        let _ = renderer.clear();
+        return Err(preserve_in_flight(
+            in_flight,
+            INTERRUPTED_STAGE,
+            None,
+            stopped_by_signal_error(),
+        ));
+    }
+    let commit_opts = CommitOptions {
+        source_annotation: source_annotation.map(ToString::to_string),
+        ..CommitOptions::for_capture(cfg, ctx, review, annotation_transcript)
+    };
+    let transcript_to_save =
+        fallback_transcript.map(|original| annotation_transcript.unwrap_or(original));
+
+    // The global retry lock is already held for saved items. Take a meeting
+    // lock only after Review, before entering the Taskwarrior journal.
+    let session = match origin
+        .meeting_id
+        .as_deref()
+        .map(|id| meeting::lock_session(state_dir, id))
+        .transpose()
+    {
+        Ok(session) => session,
+        Err(err) => {
+            let _ = renderer.clear();
+            return Err(preserve_in_flight(in_flight, "commit", None, err));
+        }
+    };
+    if let Some(recording) = &in_flight
+        && let Err(err) = recording.begin_commit()
+    {
+        let _ = renderer.clear();
+        return Err(preserve_in_flight(in_flight, "commit", None, err.into()));
+    }
+    let claim = match source {
+        CaptureSource::Retry(path) => match recovery::RetryClaim::begin(path) {
+            Ok(claim) => Some(claim),
+            Err(err) => {
+                if let Some(ref recording) = in_flight {
+                    recording.clear_commit_marker();
+                }
+                let _ = renderer.clear();
+                return Err(preserve_in_flight(in_flight, "commit", None, err.into()));
+            }
+        },
+        _ => None,
+    };
+    tw.reset_call_count();
+    let commit_t0 = Instant::now();
+    let committed = commit_capture(
+        tw,
+        state_dir,
+        items,
+        &commit_opts,
+        source.label(),
+        origin,
+        transcript_to_save,
+    );
+
+    let mut warnings = Vec::new();
+    // Retire the input before any fallible presentation. On uncertainty or
+    // unsaved partial success, retain the claim for manual reconciliation.
+    let mut claim_restore_failed = false;
+    if let Some(claim) = claim {
+        let transition = match &committed {
+            Err(failure) if failure.needs_reconciliation() => None,
+            Err(failure) if failure.saved_path().is_none() => {
+                let res = claim.restore();
+                if res.is_err() {
+                    claim_restore_failed = true;
+                }
+                Some(res)
+            }
+            _ => Some(claim.finish()),
+        };
+        match transition {
+            Some(Ok(())) => {}
+            Some(Err(err)) => warnings.push(format!(
+                "could not finalize saved capture ({err}). Check the failed directory"
+            )),
+            None => warnings.push(
+                "Original input retained outside the retry queue. Check Taskwarrior before recovering it manually."
+                    .into(),
+            ),
+        }
+    }
+
+    if let Some(session) = session {
+        let items = match &committed {
+            Ok(batch) => batch.items.as_slice(),
+            Err(failure) => failure.committed_items(),
+        };
+        let uncertain = committed
+            .as_ref()
+            .is_err_and(|failure| failure.needs_reconciliation())
+            || claim_restore_failed;
+        let pending = committed.as_ref().is_err_and(|failure| {
+            failure.saved_path().is_some()
+                || (!failure.needs_reconciliation() && failure.committed.is_none())
+        });
+        if let Err(err) = session.record_retry_outcome(items, pending, uncertain) {
+            warnings.push(format!(
+                "could not update the meeting after the task write ({err:#}). Check the meeting before reprocessing it"
+            ));
+        }
+    }
+
+    let batch = match committed {
+        Ok(b) => {
+            warnings.extend(remove_in_flight(in_flight));
+            b
+        }
+        Err(failure) => {
+            let outcome = if failure.committed.is_some() {
+                "commit_partial_error"
+            } else {
+                "commit_error"
+            };
+            let failure = if failure.needs_reconciliation() {
+                // Drop leaves a recording with its commit marker for inspection.
+                drop(in_flight);
+                failure.into()
+            } else if failure.saved_path().is_some() {
+                warnings.extend(remove_in_flight(in_flight));
+                failure.into()
+            } else {
+                if failure.committed.is_none()
+                    && let Some(ref recording) = in_flight
+                {
+                    recording.clear_commit_marker();
+                }
+                preserve_in_flight(in_flight, "commit", None, failure.into())
+            };
+            let _ = renderer.clear();
+            for warning in warnings {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "{} {warning}",
+                    style::amber(ui.color, "⚠")
+                );
+            }
+            metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
+            metrics.task_calls += tw.call_count();
+            record_perf(
+                state_dir,
+                cfg.behavior.record_metrics,
+                &metrics.into_record(outcome),
+            );
+            return Err(failure);
+        }
+    };
+    metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
+    metrics.items = batch.items.len();
+
+    // The perf badge (which reads `perf.jsonl`) is computed before the frame is cleared, so the
+    // receipt replaces it without a gap.
+    let perf_badge = (!cli.json).then(|| receipt_badge(state_dir, &metrics, ui.stdout_color));
+
+    if let Err(error) = renderer.clear() {
+        warnings.push(format!("could not clear the Review display ({error})"));
+    }
+    let receipt = if cli.json {
+        let mut output = batch.receipt_json()?;
+        let json_warnings: Vec<_> = capture_warnings.iter().chain(&warnings).collect();
+        if !json_warnings.is_empty() {
+            output["warnings"] = json!(json_warnings);
+        }
+        serde_json::to_string_pretty(&output)?
+    } else {
+        render_permanent_receipt(
+            &batch.items,
+            &ctx.finding_tag,
+            perf_badge.as_deref(),
+            Local::now(),
+            ui.stdout_color,
+        )
+    };
+    let delivery = writeln!(io::stdout().lock(), "{receipt}");
+    for warning in warnings {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{} {warning}",
+            style::amber(ui.color, "⚠")
+        );
+    }
+
+    let (title, body) = summarize_committed_items(&batch.items, ctx.project.as_deref());
+    send_notification(notify_enabled, &title, &body);
+
+    // The Markdown brief sync runs after the receipt is printed, so it never delays it.
+    let sync_t0 = Instant::now();
+    sync_markdown_warn(ctx, tw, cli, ui);
+    metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
+    metrics.task_calls += tw.call_count();
+
+    let final_record = metrics.into_record(if delivery.is_ok() {
+        "ok"
+    } else {
+        "receipt_error"
+    });
+    record_perf(state_dir, cfg.behavior.record_metrics, &final_record);
+    delivery.map_err(|error|anyhow::anyhow!(
+        "Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."
+    ))?;
+    crate::mark_work_completed();
+    if cli.timings && !cli.json {
+        eprintln!("\n{}", format_timings_waterfall(&final_record, ui.color));
+    }
+
+    kitty::handle_overlay_exit(cli.overlay, cfg.ui.overlay_exit, cli.plain || cli.json);
+    Ok(())
+}

@@ -1,0 +1,605 @@
+//! Meeting analysis, Review, and recording the Taskwarrior outcome.
+
+use super::{AnalysisStatus, MeetingRecord, MeetingRun, MeetingStatus, SessionLock, notes};
+use crate::application::workspace::PrefetchedWorkspace;
+use crate::application::workspace::sync_markdown_warn;
+use crate::capture_commit::{CaptureCommitFailure, CaptureOrigin, CaptureReview, commit_capture};
+use crate::context::{ResolvedContext, merge_instructions};
+use crate::llm::{LlmClient, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome};
+use crate::notify::{send_notification, summarize_committed_items};
+use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
+use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem, TaskwarriorClient};
+use crate::ui::renderer::InlineRenderer;
+use crate::ui::views::{
+    render_meeting_summarizing_frame, render_meeting_summary_card, render_permanent_receipt,
+};
+use crate::ui::{TerminalGuard, style};
+use crate::{
+    ReviewDecision, poll_cancel_key, review_items_interactive, spawn_workspace_prefetch_at,
+};
+use anyhow::{Context, bail};
+use chrono::{Local, Utc};
+use serde_json::json;
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn is_fallback_meeting_analysis(analysis: &MeetingAnalysis) -> bool {
+    analysis
+        .summary
+        .contains("LLM summarization was unavailable.")
+        && analysis.key_decisions.is_empty()
+        && analysis.discussion_topics.is_empty()
+        && analysis.open_questions.is_empty()
+        && analysis.items.is_empty()
+}
+
+pub(super) fn has_prior_good_summary(record: &MeetingRecord) -> bool {
+    if let Some(status) = record.progress.analysis {
+        return status == AnalysisStatus::Summarized && record.analysis.is_some();
+    }
+    // Older sessions predate the separate analysis outcome.
+    record.status != MeetingStatus::LlmFallback
+        && record
+            .analysis
+            .as_ref()
+            .is_some_and(|a| !is_fallback_meeting_analysis(a))
+}
+
+/// Options shared by the capture and reprocess commands.
+pub(super) struct SummaryOptions<'a> {
+    pub title_hint: Option<&'a str>,
+    pub explicit_output: Option<&'a Path>,
+    pub no_tasks: bool,
+    pub log_summary: bool,
+    pub recommit: bool,
+    pub save_on_cancel: bool,
+}
+
+/// The session lock covers the full operation, including the time spent in Review.
+pub(super) struct SummaryRun<'a> {
+    pub run: MeetingRun<'a>,
+    pub session: &'a SessionLock,
+    pub ctx: &'a ResolvedContext,
+    pub llm: &'a LlmClient,
+    pub tw: TaskwarriorClient,
+}
+
+impl SummaryRun<'_> {
+    /// Resolve the model outcome without changing any tasks or notes.
+    async fn analyze(
+        &self,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        options: &SummaryOptions<'_>,
+        metrics: &mut RunMetrics,
+    ) -> anyhow::Result<Option<PrefetchedWorkspace>> {
+        let MeetingRun { cfg, ui, cli, .. } = self.run;
+        let Self {
+            session,
+            ctx,
+            llm,
+            tw,
+            ..
+        } = self;
+        // Anchor the LLM calendar to the meeting's creation time, so relative deadlines ("tomorrow",
+        // "by Friday") resolve the same when the meeting is reprocessed later.
+        let anchor_now = record.created_at.with_timezone(&Local);
+        let prefetch_handle = spawn_workspace_prefetch_at(
+            tw.clone(),
+            (*ctx).clone(),
+            cfg.behavior.default_due_time.clone(),
+            anchor_now,
+            ui.is_tty && !cli.yes && !options.no_tasks && !record.skip_commit(options.recommit),
+        );
+
+        let repo_badge = ctx.badge_label();
+        let word_count = record.transcript.split_whitespace().count();
+        let started = Instant::now();
+        let mut tick = 0usize;
+
+        let initial = render_meeting_summarizing_frame(
+            0,
+            word_count,
+            &cfg.llm.model,
+            Duration::ZERO,
+            repo_badge.as_deref(),
+            ui.color,
+            ui.animations,
+        );
+        let _ = renderer.render(&initial);
+
+        let wait_snap_t0 = Instant::now();
+        let mut prefetched = prefetch_handle.await?;
+        metrics.ms.snapshot = Some(
+            wait_snap_t0
+                .elapsed()
+                .as_millis()
+                .min(prefetched.elapsed_ms as u128) as u64,
+        );
+        metrics.task_calls += prefetched.task_calls;
+        if prefetched.warning.is_some() {
+            record.add_warning("Taskwarrior workspace data was incomplete. Check your tasks and findings before accepting suggestions");
+        }
+        let snapshot = &mut prefetched.snapshot;
+        snapshot.custom_instructions =
+            merge_instructions(&[ctx.instructions.as_deref(), record.instructions.as_deref()]);
+
+        let meeting_ctx = MeetingAnalysisContext {
+            title_hint: options
+                .title_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            attendees: record.attendees.clone(),
+            bookmarks: record.bookmarks.clone(),
+            duration_secs: record.duration_secs,
+        };
+
+        let llm_t0 = Instant::now();
+        let mut fut =
+            Box::pin(llm.analyze_meeting_with_fallback(&record.transcript, &meeting_ctx, snapshot));
+        let mut interval = tokio::time::interval(Duration::from_millis(80));
+        interval.tick().await;
+
+        let outcome = loop {
+            tokio::select! {
+                res = &mut fut => break res,
+                _ = interval.tick() => {
+                    if poll_cancel_key(ui) {
+                        renderer.clear()?;
+                        guard.restore();
+                        if options.save_on_cancel {
+                            record.updated_at = Utc::now();
+                            session.save(record)?;
+                        }
+                        if !cli.json {
+                            eprintln!(
+                                "{} Cancelled LLM summary. Transcript preserved (reprocess with `taskvoice meeting reprocess {}`).",
+                                style::amber(ui.color, "⚠"),
+                                record.id
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    if ui.animations {
+                        tick = tick.wrapping_add(1);
+                        let frame = render_meeting_summarizing_frame(
+                            tick,
+                            word_count,
+                            &cfg.llm.model,
+                            started.elapsed(),
+                            repo_badge.as_deref(),
+                            ui.color,
+                            true,
+                        );
+                        let _ = renderer.render(&frame);
+                    }
+                }
+            }
+        };
+        // Release the future's borrow of `record.transcript` before the record is updated below.
+        drop(fut);
+        metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
+
+        let had_prior_good_summary = has_prior_good_summary(record);
+
+        let (analysis, llm_warning) = match outcome {
+            MeetingAnalysisOutcome::Analyzed {
+                analysis,
+                repaired,
+                map_reduced: _,
+                usage,
+            } => {
+                metrics.llm_repaired = repaired;
+                metrics.prompt_tokens = usage.prompt_tokens;
+                metrics.completion_tokens = usage.completion_tokens;
+                if record.status != MeetingStatus::PartialAsrError {
+                    record.status = MeetingStatus::Summarized;
+                }
+                record.progress.analysis = Some(AnalysisStatus::Summarized);
+                (analysis, None)
+            }
+            MeetingAnalysisOutcome::Fallback {
+                analysis,
+                warning,
+                usage,
+            } => {
+                metrics.llm_fallback = true;
+                metrics.prompt_tokens = usage.prompt_tokens;
+                metrics.completion_tokens = usage.completion_tokens;
+                if had_prior_good_summary {
+                    // An LLM outage during reprocess keeps the previous summary and Markdown note.
+                    renderer.clear()?;
+                    guard.restore();
+                    bail!(
+                        "reprocess aborted ({warning}); preserved previous summary and Markdown export intact"
+                    );
+                }
+                if record.status != MeetingStatus::PartialAsrError {
+                    record.status = MeetingStatus::LlmFallback;
+                }
+                record.progress.analysis = Some(AnalysisStatus::Fallback);
+                (analysis, Some(warning))
+            }
+        };
+
+        record.title = analysis.title.clone();
+        if let Some(ref w) = llm_warning {
+            record.add_warning(w);
+        }
+        record.analysis = Some(analysis);
+        record.updated_at = Utc::now();
+        Ok(Some(prefetched))
+    }
+
+    pub(super) async fn finish(
+        self,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        options: SummaryOptions<'_>,
+        mut metrics: RunMetrics,
+    ) -> anyhow::Result<()> {
+        let MeetingRun {
+            cfg,
+            state_dir,
+            cwd,
+            ui,
+            cli,
+            notify_enabled,
+            ..
+        } = self.run;
+        let SummaryOptions {
+            title_hint: _,
+            explicit_output,
+            log_summary,
+            no_tasks,
+            recommit,
+            save_on_cancel: _,
+        } = options;
+        let session = self.session;
+        let ctx = self.ctx;
+        let tw = &self.tw;
+        let Some(workspace) = self
+            .analyze(renderer, guard, record, &options, &mut metrics)
+            .await?
+        else {
+            return Ok(());
+        };
+        if record.progress.commit_pending && !recommit {
+            record.add_warning("An earlier Taskwarrior write has an unknown outcome. Check Taskwarrior before using `--recommit`");
+        }
+        if record.progress.pending_retry {
+            record.add_warning("Uncommitted tasks are awaiting `taskvoice retry`");
+        }
+        let md_path = match notes::export_session_note(
+            session,
+            record,
+            cwd,
+            cfg,
+            ctx,
+            explicit_output,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                record.add_warning("The meeting note could not be updated. Check its location or choose another output file");
+                session.save(record)?;
+                return Err(error.context(format!(
+                    "Meeting `{}` saved without updating its note. No tasks were written",
+                    record.id
+                )));
+            }
+        };
+        session.save(record)?;
+
+        // Clear the spinner before printing the permanent Meeting Summary card.
+        renderer.clear()?;
+
+        if !cli.json {
+            let card = render_meeting_summary_card(record, &md_path, ui.stdout_color);
+            writeln!(io::stdout().lock(), "{card}")?;
+        }
+
+        let proposed_items = proposed_items(record, log_summary);
+        let already_committed_skip = record.skip_commit(recommit);
+        if already_committed_skip
+            && !no_tasks
+            && !proposed_items.is_empty()
+            && !cli.json
+            && !record.progress.pending_retry
+            && !record.progress.commit_pending
+        {
+            eprintln!(
+                "{}",
+                style::dim(
+                    ui.color,
+                    &format!(
+                        "  Skipped Taskwarrior commit ({} task(s) already committed for this meeting; pass `--recommit` to re-run).",
+                        record
+                            .committed_task_count
+                            .max(record.committed_uuids.len())
+                    )
+                )
+            );
+        }
+
+        let md_label = md_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("meeting.md");
+        let provenance = format!("meeting: {} ({md_label})", record.title);
+
+        // Meetings never annotate tasks with the (long) meeting transcript; they link the note instead.
+        let preview_opts = CommitOptions {
+            source_annotation: Some(provenance.clone()),
+            ..CommitOptions::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
+        };
+
+        let mut committed_batch = None;
+        if !no_tasks && !already_committed_skip && !proposed_items.is_empty() {
+            let decision = review_items_interactive(
+                renderer,
+                guard,
+                proposed_items,
+                crate::ReviewRequest {
+                    cfg,
+                    state_dir,
+                    ctx,
+                    commit_opts: &preview_opts,
+                    open_tasks: &workspace.snapshot.open_tasks,
+                    recent_findings: &workspace.recent_findings,
+                    transcript_preview: None,
+                    combined_warning: record.warning.as_deref(),
+                    cli,
+                    ui,
+                    allow_rerecord: false,
+                    audio_stages: record.source != "transcript",
+                },
+            )?;
+
+            match decision {
+                ReviewDecision::Commit {
+                    items: selected_items,
+                    review,
+                    ..
+                } => {
+                    guard.restore();
+                    if crate::termination_requested() {
+                        return Ok(());
+                    }
+                    let commit_opts = CommitOptions {
+                        source_annotation: Some(provenance),
+                        ..CommitOptions::for_capture(cfg, ctx, review, None)
+                    };
+                    let origin = CaptureOrigin {
+                        project: ctx.project.clone(),
+                        cwd: record
+                            .source_cwd
+                            .clone()
+                            .or_else(|| ctx.repo_root.clone())
+                            .unwrap_or_else(|| cwd.to_path_buf()),
+                        instructions: record.instructions.clone(),
+                        meeting_id: Some(record.id.clone()),
+                    };
+                    // Persist the uncertainty window *before* touching Taskwarrior. A crash
+                    // after a write but before its receipt must not make it replayable.
+                    let previous_pending = record.progress.commit_pending;
+                    record.progress.commit_pending = true;
+                    record.updated_at = Utc::now();
+                    session
+                        .save(record)
+                        .context("could not mark the meeting for commit. No tasks were written")?;
+                    if crate::termination_requested() {
+                        record.progress.commit_pending = previous_pending;
+                        session.save(record)?;
+                        return Err(crate::stopped_by_signal_error());
+                    }
+                    tw.reset_call_count();
+                    let commit_t0 = Instant::now();
+                    // Nothing is saved on total failure: the meeting session itself is the copy,
+                    // and `meeting reprocess` proposes its tasks again.
+                    let committed = commit_capture(
+                        tw,
+                        state_dir,
+                        &selected_items,
+                        &commit_opts,
+                        "meeting",
+                        &origin,
+                        None,
+                    );
+                    metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
+                    let batch = match committed {
+                        Ok(batch) => batch,
+                        Err(failure) => {
+                            metrics.task_calls += tw.call_count();
+                            return Err(self.report_failure(
+                                renderer,
+                                record,
+                                failure,
+                                metrics,
+                                previous_pending,
+                            ));
+                        }
+                    };
+                    metrics.items = batch.items.len();
+
+                    record.progress.commit_pending = false;
+                    record.record_committed(&batch.items);
+                    record.updated_at = Utc::now();
+                    session.save(record).context("tasks were written but the meeting receipt could not be saved. Check Taskwarrior before repeating this operation")?;
+
+                    let perf_badge =
+                        (!cli.json).then(|| receipt_badge(state_dir, &metrics, ui.stdout_color));
+                    renderer.clear()?;
+
+                    if let Some(perf_badge) = perf_badge {
+                        let receipt = render_permanent_receipt(
+                            &batch.items,
+                            &ctx.finding_tag,
+                            Some(&perf_badge),
+                            Local::now(),
+                            ui.stdout_color,
+                        );
+                        writeln!(io::stdout().lock(), "\n{receipt}")?;
+                    }
+
+                    let (title, body) =
+                        summarize_committed_items(&batch.items, ctx.project.as_deref());
+                    send_notification(notify_enabled, &title, &body);
+
+                    let sync_t0 = Instant::now();
+                    sync_markdown_warn(ctx, tw, cli, ui);
+                    metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
+                    metrics.task_calls += tw.call_count();
+                    committed_batch = Some(batch);
+                }
+                ReviewDecision::Cancel | ReviewDecision::ReRecord => {
+                    renderer.clear()?;
+                    guard.restore();
+                    if !cli.json {
+                        eprintln!(
+                            "{}",
+                            style::dim(
+                                ui.color,
+                                "Skipped Taskwarrior commit (meeting summary Markdown remains saved)."
+                            )
+                        );
+                    }
+                }
+            }
+        } else {
+            guard.restore();
+            send_notification(
+                notify_enabled,
+                &format!("taskvoice meeting · {}", record.title),
+                &format!("Saved summary to {}", md_path.display()),
+            );
+        }
+
+        if cli.json {
+            let committed_batch = committed_batch
+                .as_ref()
+                .map(|batch| batch.receipt_json())
+                .transpose()?;
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "meeting": record,
+                    "markdown_path": md_path,
+                    "committed_batch": committed_batch,
+                }))?
+            )?;
+        }
+        crate::mark_work_completed();
+
+        let final_record = metrics.into_record("ok");
+        record_perf(state_dir, cfg.behavior.record_metrics, &final_record);
+        if cli.timings && !cli.json {
+            eprintln!("\n{}", format_timings_waterfall(&final_record, ui.color));
+        }
+
+        crate::kitty::handle_overlay_exit(cli.overlay, cfg.ui.overlay_exit, cli.plain || cli.json);
+        Ok(())
+    }
+
+    /// After a meeting commit failed: record in the session what did reach Taskwarrior, show it, and
+    /// build the error that says what was not committed and how to recover.
+    fn report_failure(
+        &self,
+        renderer: &mut InlineRenderer,
+        record: &mut MeetingRecord,
+        failure: CaptureCommitFailure,
+        mut metrics: RunMetrics,
+        previous_pending: bool,
+    ) -> anyhow::Error {
+        let MeetingRun {
+            cfg,
+            state_dir,
+            cli,
+            ui,
+            ..
+        } = self.run;
+        let session = self.session;
+        let ctx = self.ctx;
+        let committed = failure.committed_items().to_vec();
+        record.progress.commit_pending = previous_pending || failure.needs_reconciliation();
+        record.progress.pending_retry = failure.saved_path().is_some();
+        record.record_committed(&committed);
+        record.updated_at = Utc::now();
+        let session_saved = session.save(record);
+
+        metrics.items = committed.len();
+        let outcome = if committed.is_empty() {
+            "commit_error"
+        } else {
+            "commit_partial_error"
+        };
+        record_perf(
+            state_dir,
+            cfg.behavior.record_metrics,
+            &metrics.into_record(outcome),
+        );
+
+        let _ = renderer.clear();
+        if !cli.json && !committed.is_empty() {
+            let receipt = render_permanent_receipt(
+                &committed,
+                &ctx.finding_tag,
+                None,
+                Local::now(),
+                ui.stdout_color,
+            );
+            let _ = writeln!(io::stdout().lock(), "\n{receipt}");
+        }
+
+        let id = &record.id;
+        let n = committed.len();
+        let recovery = match session_saved {
+            Err(e) => format!(
+                "meeting `{id}` could not save the commit outcome ({e}). Check Taskwarrior before recommitting"
+            ),
+            Ok(()) if failure.uncertain => {
+                format!(
+                    "meeting `{id}` has an unconfirmed task write. Automatic recommit is disabled"
+                )
+            }
+            Ok(()) if committed.is_empty() => format!(
+                "meeting `{id}`: no tasks were committed; the summary is saved (run `taskvoice meeting reprocess {id}` to propose the tasks again)"
+            ),
+            Ok(()) => format!(
+                "meeting `{id}`: {n} task(s) were committed and recorded in the session, so `taskvoice meeting reprocess {id}` will not create them again"
+            ),
+        };
+        anyhow::Error::new(failure).context(recovery)
+    }
+}
+
+/// Only a successful analysis can justify proposing any tasks, including a summary finding.
+fn proposed_items(record: &MeetingRecord, log_summary: bool) -> Vec<StructuredItem> {
+    let Some(analysis) = record
+        .analysis
+        .as_ref()
+        .filter(|_| has_prior_good_summary(record))
+    else {
+        return Vec::new();
+    };
+    let mut proposed_items = analysis.items.clone();
+    if log_summary && !analysis.summary.trim().is_empty() {
+        let summary_desc = format!("{}: {}", analysis.title, analysis.summary);
+        proposed_items.push(StructuredItem {
+            kind: ItemKind::Finding,
+            description: summary_desc,
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec!["meeting".to_string()],
+        });
+    }
+
+    proposed_items
+}

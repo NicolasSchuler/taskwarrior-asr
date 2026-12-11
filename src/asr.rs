@@ -11,18 +11,15 @@
 //! and it never logs or persists the transcript.
 
 use std::io::Cursor;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use reqwest::header::CONTENT_TYPE;
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::config::AsrConfig;
 use crate::http::{
-    Attempt, CONNECT_TIMEOUT, ConnectFailure, RetryPolicy, attempts_note, describe_connect_error,
-    error_body_excerpt, is_transient_send_error, is_transient_status, retry_after,
-    send_with_retries,
+    ConnectFailure, RequestError, RetryPolicy, attempts_note, diagnostic_origin, request,
 };
 
 /// The local servers suggested when a local ASR address refuses the connection.
@@ -107,7 +104,7 @@ impl AudioLength {
 pub fn asr_request_deadline(minimum: Duration, audio: AudioLength) -> Duration {
     let allowance_secs =
         (audio.secs() * ASR_SECS_PER_AUDIO_SEC).clamp(0.0, ASR_MAX_AUDIO_ALLOWANCE.as_secs_f64());
-    minimum + Duration::from_secs_f64(allowance_secs)
+    minimum.saturating_add(Duration::from_secs_f64(allowance_secs))
 }
 
 /// Why a transcription request or reachability check failed.
@@ -141,7 +138,7 @@ pub enum AsrError {
         attempts: u32,
     },
 
-    /// Any other non-success status. `body` is the sanitized response body, truncated.
+    /// Any other non-success status. `body` is a fixed diagnostic, never provider text.
     #[error("ASR server returned HTTP {status} from `{url}`{}: {body}", attempts_note(*attempts))]
     HttpStatus {
         status: u16,
@@ -178,47 +175,15 @@ pub struct AsrClient {
     min_deadline: Duration,
 }
 
-/// Build a shared HTTP client with a short TCP connect timeout so ASR and LLM requests
-/// reuse TLS sessions and keep-alive connections across the pipeline. Transcription and chat
-/// requests set their own overall deadline, which replaces `timeout_secs` for them.
-///
-/// Redirects are allowed only within the same host (preserving scheme+port, or upgrading `http`
-/// to `https` on that same host), so audio, transcripts, and prompts are never redirected to a
-/// different host.
-pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
-        }
-        let Some(prev) = attempt.previous().last() else {
-            return attempt.follow();
-        };
-        let next = attempt.url();
-        let same_host = prev.host() == next.host();
-        let same_origin = same_host
-            && prev.scheme() == next.scheme()
-            && prev.port_or_known_default() == next.port_or_known_default();
-        let safe_upgrade = same_host && prev.scheme() == "http" && next.scheme() == "https";
-        if same_origin || safe_upgrade {
-            attempt.follow()
-        } else {
-            attempt.error("refusing cross-host or scheme-downgrading HTTP redirect")
-        }
-    });
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(Duration::from_secs(timeout_secs.max(5)))
-        .redirect(policy)
-        .build()
-}
+pub use crate::http::build_http_client;
 
 impl AsrClient {
     pub fn new(config: AsrConfig) -> Result<Self, AsrError> {
         let http =
-            build_http_client(config.timeout_secs).map_err(|e| AsrError::ConnectionFailed {
-                url: config.base_url.clone(),
+            build_http_client(config.timeout_secs).map_err(|_| AsrError::ConnectionFailed {
+                url: diagnostic_origin(&config.base_url),
                 failure: ConnectFailure::Other,
-                details: format!("could not set up the HTTP client: {e}"),
+                details: "could not set up the HTTP client".into(),
                 attempts: 1,
             })?;
         Ok(Self::with_http_client(config, http))
@@ -251,6 +216,10 @@ impl AsrClient {
 
     pub fn models_url(&self) -> String {
         format!("{}/models", self.config.base_url.trim_end_matches('/'))
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        &self.config.model
     }
 
     /// Format merged global + per-repo vocabulary into an ASR biasing prompt.
@@ -342,166 +311,116 @@ impl AsrClient {
             .filter(|s| !s.is_empty());
         let prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
         let api_key = self.config.resolve_api_key();
-        let (audio_bytes, url, api_key) = (&audio_bytes, &url, &api_key);
-
-        send_with_retries(self.retry, deadline, |attempt, remaining| async move {
-            // A multipart body is consumed by sending it, so every attempt builds its own.
-            let file_part = match Part::bytes(audio_bytes.clone())
-                .file_name(filename.to_string())
-                .mime_str(mime)
-            {
-                Ok(part) => part,
-                Err(e) => return Attempt::Finished(Err(AsrError::InvalidResponse(e.to_string()))),
-            };
-            let mut form = Form::new()
-                .part("file", file_part)
-                .text("model", self.config.model.clone());
-            if let Some(lang) = language {
-                form = form.text("language", lang.to_string());
-            }
-            if let Some(prompt) = prompt {
-                form = form.text("prompt", prompt.to_string());
-            }
-
-            let mut req = self.http.post(url).timeout(remaining).multipart(form);
-            if let Some(key) = api_key {
-                req = req.bearer_auth(key);
-            }
-            let timeout = || AsrError::Timeout {
-                url: url.clone(),
-                timeout_secs: deadline.as_secs_f64().ceil() as u64,
-                basis: audio.deadline_basis(),
-            };
-
-            let resp = match req.send().await {
-                Ok(resp) => resp,
-                Err(e) if e.is_timeout() && !e.is_connect() => {
-                    return Attempt::Finished(Err(timeout()));
+        let response = request(
+            &url,
+            LOCAL_ASR_SERVERS,
+            api_key.as_deref(),
+            self.retry,
+            deadline,
+            || {
+                // Multipart bodies are consumed by sending. Rebuild the form on every attempt.
+                let file = Part::bytes(audio_bytes.clone())
+                    .file_name(filename.to_owned())
+                    .mime_str(mime)?;
+                let mut form = Form::new()
+                    .part("file", file)
+                    .text("model", self.model().to_owned());
+                if let Some(lang) = language {
+                    form = form.text("language", lang.to_string());
                 }
-                Err(e) => {
-                    let (failure, details) = describe_connect_error(&e, url, LOCAL_ASR_SERVERS);
-                    let error = AsrError::ConnectionFailed {
-                        url: url.clone(),
-                        failure,
-                        details,
-                        attempts: attempt,
-                    };
-                    return if is_transient_send_error(&e, failure) {
-                        Attempt::Transient {
-                            error,
-                            retry_after: None,
-                        }
-                    } else {
-                        Attempt::Finished(Err(error))
-                    };
+                if let Some(prompt) = prompt {
+                    form = form.text("prompt", prompt.to_string());
                 }
-            };
-
-            let status = resp.status();
-            let wait = retry_after(resp.headers(), SystemTime::now());
-            let content_type = resp
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let body = match resp.text().await {
-                Ok(body) => body,
-                Err(e) if e.is_timeout() => return Attempt::Finished(Err(timeout())),
-                Err(e) => {
-                    return Attempt::Finished(Err(AsrError::InvalidResponse(format!(
-                        "failed reading ASR response body: {e}"
-                    ))));
-                }
-            };
-
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Attempt::Finished(Err(AsrError::Unauthorized {
-                    hint: self.config.api_key_hint(),
-                }));
-            }
-            if status.as_u16() == 404 {
-                return Attempt::Finished(Err(AsrError::NotFound {
-                    url: url.clone(),
-                    model: self.config.model.clone(),
-                }));
-            }
-            if !status.is_success() {
-                let error = AsrError::HttpStatus {
-                    status: status.as_u16(),
-                    url: url.clone(),
-                    body: error_body_excerpt(&body, 240),
-                    attempts: attempt,
-                };
-                return if is_transient_status(status) {
-                    Attempt::Transient {
-                        error,
-                        retry_after: wait,
-                    }
-                } else {
-                    Attempt::Finished(Err(error))
-                };
-            }
-
-            Attempt::Finished(parse_asr_body(&body, &content_type).and_then(|transcript| {
-                let cleaned = transcript.trim().to_string();
-                if cleaned.is_empty() {
-                    Err(AsrError::EmptyTranscript)
-                } else {
-                    Ok(cleaned)
-                }
-            }))
-        })
+                Ok(self.http.post(&url).multipart(form))
+            },
+        )
         .await
+        .map_err(|err| self.request_error(err, &url, deadline, Some(audio)))?;
+        let transcript = parse_asr_body(&response.text, &response.content_type)?;
+        let cleaned = transcript.trim();
+        if cleaned.is_empty() {
+            Err(AsrError::EmptyTranscript)
+        } else {
+            Ok(cleaned.to_owned())
+        }
     }
 
-    /// Lightweight reachability check for `taskvoice doctor` (checks `/models`).
+    /// Probe the optional models endpoint without retrying. Some ASR servers omit it.
     pub async fn health_check(&self) -> Result<String, AsrError> {
-        let models_url = self.models_url();
-        let mut req = self.http.get(&models_url).timeout(Duration::from_secs(5));
-        if let Some(key) = self.config.resolve_api_key() {
-            req = req.bearer_auth(key);
+        let url = self.models_url();
+        let origin = diagnostic_origin(&url);
+        let deadline = Duration::from_secs(5);
+        let retry = RetryPolicy {
+            max_attempts: 1,
+            ..self.retry
+        };
+        match request(
+            &url,
+            LOCAL_ASR_SERVERS,
+            self.config.resolve_api_key().as_deref(),
+            retry,
+            deadline,
+            || Ok(self.http.get(&url)),
+        )
+        .await
+        {
+            Ok(_) => Ok(format!("reachable ({origin})")),
+            Err(RequestError::Status {
+                status: code @ (404 | 405),
+                ..
+            }) => Ok(format!(
+                "server reachable at {origin} (/models returned HTTP {code})"
+            )),
+            Err(err) => Err(self.request_error(err, &url, deadline, None)),
         }
+    }
 
-        match req.send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                if code == 401 || code == 403 {
-                    return Err(AsrError::Unauthorized {
-                        hint: self.config.api_key_hint(),
-                    });
-                }
-                if resp.status().is_success() {
-                    Ok(format!("reachable ({models_url})"))
-                } else if code == 404 || code == 405 {
-                    Ok(format!(
-                        "server reachable at {} (/models returned HTTP {code})",
-                        self.config.base_url
-                    ))
-                } else {
-                    let body = resp.text().await.unwrap_or_default();
-                    Err(AsrError::HttpStatus {
-                        status: code,
-                        url: models_url,
-                        body: error_body_excerpt(&body, 160),
-                        attempts: 1,
-                    })
-                }
-            }
-            Err(e) if e.is_timeout() && !e.is_connect() => Err(AsrError::Timeout {
-                url: models_url,
-                timeout_secs: 5,
-                basis: "the reachability probe waits 5s".to_string(),
-            }),
-            Err(e) => {
-                let (failure, details) = describe_connect_error(&e, &models_url, LOCAL_ASR_SERVERS);
-                Err(AsrError::ConnectionFailed {
-                    url: models_url,
-                    failure,
-                    details,
-                    attempts: 1,
-                })
-            }
+    fn request_error(
+        &self,
+        err: RequestError,
+        url: &str,
+        deadline: Duration,
+        audio: Option<AudioLength>,
+    ) -> AsrError {
+        let url = diagnostic_origin(url);
+        match err {
+            RequestError::Timeout => AsrError::Timeout {
+                url,
+                timeout_secs: deadline.as_secs_f64().ceil() as u64,
+                basis: audio
+                    .map(AudioLength::deadline_basis)
+                    .unwrap_or_else(|| "the reachability probe waits 5s".into()),
+            },
+            RequestError::Connection {
+                failure,
+                details,
+                attempts,
+            } => AsrError::ConnectionFailed {
+                url,
+                failure,
+                details,
+                attempts,
+            },
+            RequestError::Status {
+                status: 401 | 403, ..
+            } => AsrError::Unauthorized {
+                hint: self.config.api_key_hint(),
+            },
+            RequestError::Status { status: 404, .. } => AsrError::NotFound {
+                url,
+                model: self.config.model.clone(),
+            },
+            RequestError::Status {
+                status,
+                diagnostic,
+                attempts,
+            } => AsrError::HttpStatus {
+                url,
+                status,
+                body: diagnostic,
+                attempts,
+            },
+            RequestError::Invalid(reason) => AsrError::InvalidResponse(reason.into()),
         }
     }
 }
@@ -529,10 +448,9 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<String, AsrError> {
         || lower_head.starts_with("<!doctype html")
         || lower_head.starts_with("<html")
     {
-        return Err(AsrError::InvalidResponse(format!(
-            "server returned HTML instead of a transcript (check asr.base_url): {}",
-            error_body_excerpt(trimmed, 120)
-        )));
+        return Err(AsrError::InvalidResponse(
+            "server returned HTML instead of a transcript (check asr.base_url)".into(),
+        ));
     }
 
     // If declared as JSON, or if the body actually parses as a JSON object/array without `text`,
@@ -541,10 +459,9 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<String, AsrError> {
         || ((trimmed.starts_with('{') || trimmed.starts_with('['))
             && serde_json::from_str::<serde_json::Value>(trimmed).is_ok())
     {
-        return Err(AsrError::InvalidResponse(format!(
-            "unexpected JSON payload without `text`: {}",
-            error_body_excerpt(trimmed, 160)
-        )));
+        return Err(AsrError::InvalidResponse(
+            "unexpected JSON payload without `text`".into(),
+        ));
     }
 
     // Accept plain-text transcription responses (`text/plain` or untyped plain body, including
@@ -553,10 +470,9 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<String, AsrError> {
         return Ok(trimmed.to_string());
     }
 
-    Err(AsrError::InvalidResponse(format!(
-        "unsupported ASR content-type `{content_type}`: {}",
-        error_body_excerpt(trimmed, 120)
-    )))
+    Err(AsrError::InvalidResponse(
+        "unsupported ASR content-type".into(),
+    ))
 }
 
 fn mime_for_filename(filename: &str) -> &'static str {
@@ -579,6 +495,18 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn invalid_transcript_diagnostics_do_not_repeat_content_or_headers() {
+        for (body, content_type) in [
+            ("<html>PRIVATE</html>", "text/html"),
+            (r#"{"transcript":"PRIVATE"}"#, "application/json"),
+            ("PRIVATE", "text/PRIVATE"),
+        ] {
+            let err = parse_asr_body(body, content_type).unwrap_err();
+            assert!(!err.to_string().contains("PRIVATE"), "{err}");
+        }
+    }
 
     #[tokio::test]
     async fn transcribe_sends_multipart_and_glossary_prompt() {
@@ -899,7 +827,7 @@ mod tests {
         );
         assert!(
             err.to_string()
-                .contains("(after 3 attempts): model loading"),
+                .contains("(after 3 attempts): response body omitted"),
             "{err}"
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 3);

@@ -2,6 +2,10 @@
 
 For anyone changing taskvoice's code or docs: build and test it, try changes without touching your real tasks, and keep the docs accurate.
 
+The [architecture guide](docs/architecture.md) traces a command through the application and explains who owns each file. The [implementation plan](docs/architecture-plan.md) covers the migration order and regression checks.
+
+The [performance and test plan](docs/performance-and-test-plan.md) covers query costs, regression cases, and how to measure improvements.
+
 ## Build and test
 
 You need:
@@ -19,7 +23,9 @@ cargo test --locked
 ```
 
 - **Tests need Taskwarrior.** Without it, the tests that need `task` print `SKIPPED (task not installed): …` and pass. When the `CI` variable is set they fail instead, so CI never skips them. Run `CI=1 cargo test --locked` to get the same behavior locally.
-- **Tests never touch your real data.** The integration tests (`tests/integration.rs`) run the binary in a temporary directory with its own Git repository, config file, state directory and Taskwarrior database, selected through `TASKVOICE_CONFIG`, `TASKVOICE_STATE_DIR`, `TASKRC` and `TASKDATA`, with every inherited `TASKVOICE_*` variable removed. Speech-to-text and LLM servers are mocked, and no test opens the microphone. New tests must keep it that way.
+- **Tests never touch your real data.** The integration tests (under `tests/`, sharing `tests/support/`) run the binary in a temporary directory with its own Git repository, config file, state directory and Taskwarrior database, selected through `TASKVOICE_CONFIG`, `TASKVOICE_STATE_DIR`, `TASKRC` and `TASKDATA`, with every inherited `TASKVOICE_*` variable removed. Speech-to-text and LLM servers are mocked, and no test opens the microphone. New tests must keep it that way.
+
+For faster local feedback, [Nextest](https://nexte.st/) can schedule tests across binaries. If you have it installed, run `CI=1 cargo nextest run --locked`. Keep the regular Cargo test command above for documentation tests and CI parity.
 
 CI also checks the minimum Rust version, runs `cargo deny`, and checks the links in the docs (see [Documentation](#documentation)). Every CI job runs on pushes to the main branch, on pull requests, and once a week:
 
@@ -73,7 +79,7 @@ Each kind of fact has one home:
 | How to do something, how it works, reference | One page in [docs/](docs/README.md); `docs/README.md` is the index |
 | Every setting and its default | [config.example.toml](config.example.toml). A test checks it against the built-in defaults and that it names every setting |
 | A command's flags and examples | `taskvoice COMMAND --help`, from `src/cli.rs` |
-| MCP tool arguments | The server's `tools/list` reply, from `tool_definitions` in `src/mcp.rs` |
+| MCP tool arguments | The server's `tools/list` reply, from `tool_definitions` in `src/mcp/arguments.rs` |
 | Kitty, shell, hotkey and Antigravity snippets | `taskvoice install TARGET`, from `src/install.rs` |
 
 Writing rules for `docs/` pages:

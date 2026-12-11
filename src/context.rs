@@ -6,27 +6,28 @@
 //! owns `last_repo` in the state directory (the repository the global hotkey falls back to) and
 //! writes the optional `sync_markdown` mirror of the brief.
 //!
-//! It does not run Taskwarrior commands itself; task data comes through [`TaskwarriorClient`].
+//! It does not run Taskwarrior commands itself; task data comes through [`crate::taskwarrior::TaskwarriorClient`].
 //! Invariants: paths taken from `.taskvoice.toml` are confined to the repository root (no absolute
 //! paths, `..`, `.git/` or symlinked components, see [`resolve_safe_repo_path`]); `git` calls run
 //! under `GIT_METADATA_TIMEOUT`; a `-p` override for another project never writes that
 //! project's tasks into this repository's `sync_markdown` file.
+
+mod brief;
+pub use brief::*;
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{
-    Config, sanitize_toml_parse_error, unknown_keys, unknown_settings_warning,
-    write_file_atomic_preserving_mode, write_private_file_atomic,
+use crate::config::{Config, sanitize_toml_parse_error, unknown_keys, unknown_settings_warning};
+use crate::state::{
+    ensure_private_dir, write_file_atomic_preserving_mode, write_private_file_atomic,
 };
-use crate::taskwarrior::{
-    TaskwarriorClient, TwTask, output_with_deadline, sanitize_project, sanitize_tag, short_id,
-};
+use crate::taskwarrior::{output_with_deadline, sanitize_project, sanitize_tag};
 
 /// Deadline for each `git rev-parse` metadata call. A repository on a hung network filesystem
 /// then degrades to "no git metadata" instead of freezing the CLI or MCP server.
@@ -169,7 +170,43 @@ pub struct ResolvedContext {
     pub source: ContextSource,
 }
 
+/// Scope authorized for a read. Only an intentional global read maps to a
+/// missing Taskwarrior project filter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueryScope<'a> {
+    Project(&'a str),
+    AllProjects,
+}
+
+impl<'a> QueryScope<'a> {
+    pub(crate) fn project(self) -> Option<&'a str> {
+        match self {
+            Self::Project(project) => Some(project),
+            Self::AllProjects => None,
+        }
+    }
+}
+
 impl ResolvedContext {
+    pub(crate) fn query_scope(&self, all: bool) -> anyhow::Result<QueryScope<'_>> {
+        if all {
+            return Ok(QueryScope::AllProjects);
+        }
+        if self.repo_project_unresolved {
+            anyhow::bail!(
+                "cannot auto-derive a Taskwarrior project name from this repository path. Configure a project in .taskvoice.toml, pass -p PROJECT, or explicitly request all projects"
+            );
+        }
+        Ok(self
+            .project
+            .as_deref()
+            .map_or(QueryScope::AllProjects, QueryScope::Project))
+    }
+
+    pub(crate) fn ensure_query_scope(&self, all: bool) -> anyhow::Result<()> {
+        self.query_scope(all).map(|_| ())
+    }
+
     pub fn badge_label(&self) -> Option<String> {
         self.project.clone().or_else(|| self.repo_name.clone())
     }
@@ -227,7 +264,7 @@ pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
         let toplevel = PathBuf::from(*lines.first()?);
         let common_repo_name = lines
             .get(1)
-            .and_then(|c| resolve_common_repo_name(&toplevel, c))
+            .and_then(|c| resolve_common_repo_name(cwd, &toplevel, c))
             .or_else(|| path_basename(&toplevel));
         return Some(GitMetadata {
             toplevel,
@@ -245,7 +282,7 @@ pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
     let toplevel = PathBuf::from(*lines.first()?);
     let common_repo_name = lines
         .get(1)
-        .and_then(|c| resolve_common_repo_name(&toplevel, c))
+        .and_then(|c| resolve_common_repo_name(cwd, &toplevel, c))
         .or_else(|| path_basename(&toplevel));
     let branch = lines.get(2).copied().filter(|b| !b.is_empty());
 
@@ -282,10 +319,10 @@ pub fn detect_git_root(cwd: &Path) -> Option<PathBuf> {
     detect_git_metadata(cwd).map(|m| m.toplevel)
 }
 
-fn resolve_common_repo_name(toplevel: &Path, git_common_dir: &str) -> Option<String> {
+fn resolve_common_repo_name(cwd: &Path, toplevel: &Path, git_common_dir: &str) -> Option<String> {
     let common_path = {
         let p = PathBuf::from(git_common_dir);
-        if p.is_absolute() { p } else { toplevel.join(p) }
+        if p.is_absolute() { p } else { cwd.join(p) }
     };
     let canonical = common_path.canonicalize().unwrap_or(common_path);
     if canonical.file_name().and_then(|s| s.to_str()) == Some(".git") {
@@ -312,6 +349,7 @@ pub fn write_last_repo(state_dir: &Path, repo_root: &Path, project: Option<&str>
         return;
     };
     let target = state_dir.join("last_repo");
+    let _ = ensure_private_dir(state_dir);
     let _ = write_private_file_atomic(&target, serialized.as_bytes(), true);
 }
 
@@ -459,15 +497,22 @@ pub fn resolve_safe_repo_path(
     for part in clean_rel.components() {
         if let Component::Normal(seg) = part {
             probe.push(seg);
-            if let Ok(meta) = fs::symlink_metadata(&probe) {
-                if meta.file_type().is_symlink() {
+            match fs::symlink_metadata(&probe) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "ignoring repo {field_name} `{trimmed}`: symlinked path component `{}` is disallowed",
+                            probe.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => {
                     return Err(format!(
-                        "ignoring repo {field_name} `{trimmed}`: symlinked path component `{}` is disallowed",
+                        "ignoring repo {field_name} `{trimmed}`: could not inspect `{}`: {err}",
                         probe.display()
                     ));
                 }
-            } else {
-                break;
             }
         }
     }
@@ -475,13 +520,22 @@ pub fn resolve_safe_repo_path(
     // Verify existing ancestor stays strictly inside canonical_root.
     if let Some(parent) = candidate.parent() {
         let mut ancestor = parent;
-        while !ancestor.exists() {
-            match ancestor.parent() {
-                Some(p) => ancestor = p,
-                None => break,
+        let ancestor_exists = loop {
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => break true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => match ancestor.parent() {
+                    Some(p) => ancestor = p,
+                    None => break false,
+                },
+                Err(err) => {
+                    return Err(format!(
+                        "ignoring repo {field_name} `{trimmed}`: could not inspect `{}`: {err}",
+                        ancestor.display()
+                    ));
+                }
             }
-        }
-        if ancestor.exists() {
+        };
+        if ancestor_exists {
             let canon_anc = ancestor
                 .canonicalize()
                 .map_err(|e| format!("could not canonicalize {field_name} parent: {e}"))?;
@@ -628,10 +682,7 @@ pub fn resolve_context(
         (None, ContextSource::Global)
     };
 
-    let repo_project_unresolved = effective_root.is_some()
-        && !used_last_repo
-        && project.is_none()
-        && explicit_project.is_none();
+    let repo_project_unresolved = effective_root.is_some() && project.is_none();
     if repo_project_unresolved && warning.is_none() {
         warning = Some(
             "repository name contains no letters or digits usable as a Taskwarrior project — set `project = \"...\"` in `.taskvoice.toml` or pass `-p <project>`"
@@ -664,759 +715,9 @@ pub fn resolve_context(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectBrief {
-    pub generated_at: DateTime<Local>,
-    pub project: Option<String>,
-    pub finding_tag: String,
-    pub todos: Vec<BriefTask>,
-    pub findings: Vec<BriefFinding>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BriefTask {
-    pub id: Option<u64>,
-    pub uuid: String,
-    pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    pub project: Option<String>,
-    pub due: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wait: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<String>,
-    pub priority: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub urgency: Option<f64>,
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub annotations: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BriefFinding {
-    pub uuid: String,
-    pub description: String,
-    pub project: Option<String>,
-    pub logged_at: Option<String>,
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub annotations: Vec<String>,
-}
-
-impl From<&TwTask> for BriefTask {
-    fn from(t: &TwTask) -> Self {
-        Self {
-            id: t.id.filter(|id| *id > 0),
-            uuid: t.uuid.clone(),
-            description: t.description.clone(),
-            status: Some(t.status.clone()),
-            project: t.project.clone(),
-            due: t.due_iso(),
-            wait: t.wait_iso(),
-            start: t.start_iso(),
-            entry: t.entry_iso(),
-            priority: t.priority.clone(),
-            urgency: t.urgency,
-            tags: t.tags.clone(),
-            annotations: t
-                .annotations
-                .iter()
-                .map(|a| a.description.clone())
-                .collect(),
-        }
-    }
-}
-
-impl From<&TwTask> for BriefFinding {
-    fn from(t: &TwTask) -> Self {
-        Self {
-            uuid: t.uuid.clone(),
-            description: t.description.clone(),
-            project: t.project.clone(),
-            logged_at: t.end_iso().or_else(|| t.entry_iso()),
-            tags: t.tags.clone(),
-            annotations: t
-                .annotations
-                .iter()
-                .map(|a| a.description.clone())
-                .collect(),
-        }
-    }
-}
-
-/// How far back, in days, "recent" findings reach: the project brief and the findings a capture
-/// compares new items against leave out findings completed longer ago. A year keeps a paused
-/// project's findings in its brief, while `task export` stays small on stores that collect
-/// findings over many years.
-pub const RECENT_FINDINGS_WINDOW_DAYS: i64 = 365;
-
-/// The earliest completion time of a finding that counts as recent at `now`.
-pub fn recent_findings_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
-    now - chrono::Duration::days(RECENT_FINDINGS_WINDOW_DAYS)
-}
-
-/// Open (non-waiting) todos of `project`, most urgent first, and up to `findings_limit` findings
-/// completed within [`RECENT_FINDINGS_WINDOW_DAYS`], newest first.
-pub fn build_project_brief(
-    tw: &TaskwarriorClient,
-    project: Option<&str>,
-    finding_tag: &str,
-    include_findings: bool,
-    findings_limit: usize,
-) -> anyhow::Result<ProjectBrief> {
-    let mut todos = tw.export_tasks(project, Some("pending"), None)?;
-    // Exclude waiting tasks from the active open TODO list.
-    todos.retain(|t| t.status != "waiting" && !t.is_waiting_now());
-    todos.sort_by(|a, b| {
-        b.urgency
-            .unwrap_or(0.0)
-            .total_cmp(&a.urgency.unwrap_or(0.0))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    let findings = if include_findings {
-        // Newest first, within the recent-findings window.
-        let mut logged = tw.export_completed_since(
-            project,
-            Some(finding_tag),
-            recent_findings_cutoff(Utc::now()),
-        )?;
-        logged.truncate(findings_limit);
-        logged.iter().map(BriefFinding::from).collect()
-    } else {
-        Vec::new()
-    };
-
-    Ok(ProjectBrief {
-        generated_at: Local::now(),
-        project: project.map(ToString::to_string),
-        finding_tag: finding_tag.to_string(),
-        todos: todos.iter().map(BriefTask::from).collect(),
-        findings,
-    })
-}
-
-/// Strip ANSI escape sequences and C0/C1 control characters from untrusted text
-/// so Markdown briefs remain strictly ANSI-free and clean.
-pub fn sanitize_plain_text(raw: &str) -> String {
-    let stripped = crate::ui::renderer::strip_ansi(raw);
-    stripped
-        .chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\t' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Render an ANSI-free Markdown brief suitable for coding agents, `taskvoice context`,
-/// MCP `taskvoice://context/current`, and `sync_markdown`.
-/// Uses explicit ISO dates and a `Generated:` header so cached mirrors never go misleadingly stale.
-pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
-    let mut out = String::new();
-    let scope = brief.project.as_deref().unwrap_or("all projects");
-    out.push_str(&format!("# Taskvoice Context ({scope})\n"));
-    out.push_str(&format!(
-        "_Generated: {}_\n\n",
-        brief.generated_at.format("%Y-%m-%d %H:%M %Z")
-    ));
-
-    out.push_str(&format!("## Open TODOs ({})\n", brief.todos.len()));
-    if brief.todos.is_empty() {
-        out.push_str("_No open TODOs._\n");
-    } else {
-        for task in &brief.todos {
-            let id_prefix = task.id.map(|id| format!("#{id} ")).unwrap_or_default();
-            let active_mark = if task.start.is_some() { "▶ " } else { "" };
-            let mut meta = Vec::new();
-            let short_uuid = short_id(&task.uuid);
-            meta.push(format!("uuid:{short_uuid}"));
-            if brief.project.is_none()
-                && let Some(p) = &task.project
-            {
-                meta.push(format!("proj:{p}"));
-            }
-            if let Some(due) = &task.due {
-                let due_display = due.get(..10).unwrap_or(due);
-                meta.push(format!("due:{due_display}"));
-            }
-            if let Some(prio) = &task.priority {
-                meta.push(format!("P:{prio}"));
-            }
-            for tag in &task.tags {
-                meta.push(format!("#{tag}"));
-            }
-            let desc = sanitize_plain_text(&task.description);
-            out.push_str(&format!(
-                "- [ ] {active_mark}{id_prefix}{desc} ({})\n",
-                meta.join(" · ")
-            ));
-            for note in &task.annotations {
-                out.push_str(&format!("  - {}\n", sanitize_plain_text(note)));
-            }
-        }
-    }
-
-    if !brief.findings.is_empty() {
-        out.push_str(&format!(
-            "\n## Recent Findings (+{}, {})\n",
-            brief.finding_tag,
-            brief.findings.len()
-        ));
-        for finding in &brief.findings {
-            let date = finding
-                .logged_at
-                .as_deref()
-                .map(|s| s.get(..10).unwrap_or(s))
-                .unwrap_or("unknown");
-            let extra_tags: Vec<String> = finding
-                .tags
-                .iter()
-                .filter(|t| t.as_str() != brief.finding_tag)
-                .map(|t| format!("#{t}"))
-                .collect();
-            let mut prefix = format!("- [{date}]");
-            if brief.project.is_none()
-                && let Some(p) = &finding.project
-            {
-                prefix.push_str(&format!(" [{p}]"));
-            }
-            let desc = sanitize_plain_text(&finding.description);
-            if extra_tags.is_empty() {
-                out.push_str(&format!("{prefix} {desc}\n"));
-            } else {
-                out.push_str(&format!("{prefix} {desc} ({})\n", extra_tags.join(" ")));
-            }
-            for note in &finding.annotations {
-                out.push_str(&format!("  - {}\n", sanitize_plain_text(note)));
-            }
-        }
-    }
-
-    out
-}
-
-/// Most findings written to the `sync_markdown` mirror.
-const SYNC_MARKDOWN_FINDINGS_LIMIT: usize = 25;
-
-/// Atomically write the Markdown brief to `ctx.sync_markdown` if configured in `.taskvoice.toml`.
-/// - Skips cross-project sync when an explicit `-p` override targets a different project than the repo.
-/// - Refuses to overwrite a pre-existing file that was not generated by taskvoice.
-/// - Re-verifies containment & symlink safety immediately before writing.
-pub fn sync_markdown_if_configured(
-    ctx: &ResolvedContext,
-    tw: &TaskwarriorClient,
-) -> anyhow::Result<Option<PathBuf>> {
-    let Some(target) = &ctx.sync_markdown else {
-        return Ok(None);
-    };
-    // Never leak another project's tasks into this repository's Markdown mirror when `-p` overrides scope.
-    if ctx.source == ContextSource::Explicit && ctx.project != ctx.repo_default_project {
-        return Ok(None);
-    }
-
-    let brief = build_project_brief(
-        tw,
-        ctx.project.as_deref(),
-        &ctx.finding_tag,
-        true,
-        SYNC_MARKDOWN_FINDINGS_LIMIT,
-    )?;
-    let markdown = render_brief_markdown(&brief);
-
-    // Re-verify containment, symlink safety, and ownership right before atomic replacement.
-    if let Some(root) = &ctx.repo_root {
-        let canon_root = root.canonicalize()?;
-        if let Ok(meta) = fs::symlink_metadata(target) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "refusing to write sync_markdown through symlink {}",
-                    target.display()
-                );
-            }
-            if meta.is_file() {
-                let existing = fs::read_to_string(target).map_err(|e| {
-                    anyhow::anyhow!(
-                        "refusing to overwrite {}: could not verify taskvoice header ({e})",
-                        target.display()
-                    )
-                })?;
-                let trimmed = existing.trim_start();
-                if !trimmed.is_empty() && !trimmed.starts_with("# Taskvoice Context (") {
-                    anyhow::bail!(
-                        "refusing to overwrite non-taskvoice file {} (delete or point sync_markdown at a dedicated .md file)",
-                        target.display()
-                    );
-                }
-            }
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-            let canon_parent = parent.canonicalize()?;
-            if !canon_parent.starts_with(&canon_root) {
-                anyhow::bail!(
-                    "refusing to write sync_markdown outside repository root: {}",
-                    target.display()
-                );
-            }
-        }
-    }
-
-    write_file_atomic_preserving_mode(target, markdown.as_bytes(), false)?;
-    Ok(Some(target.clone()))
-}
-
 pub fn write_file_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
     write_file_atomic_preserving_mode(target, content, false)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn repo_config_names_unknown_keys_and_knows_every_field() {
-        let tmp = TempDir::new().unwrap();
-        let every_field = RepoConfig::all_fields_exemplar();
-        let path = tmp.path().join(".taskvoice.toml");
-        fs::write(&path, toml::to_string(&every_field).unwrap()).unwrap();
-        let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
-        assert_eq!(warning, None);
-        assert_eq!(loaded, Some(every_field));
-
-        fs::write(
-            &path,
-            "project = \"paper\"\nprojct = \"x\"\n[llm]\nmodel = \"y\"\n",
-        )
-        .unwrap();
-        let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
-        let warning = warning.expect("unknown keys are reported");
-        assert!(
-            warning.contains("key `projct` (did you mean `project`?)"),
-            "{warning}"
-        );
-        assert!(warning.contains("table `[llm]`"), "{warning}");
-        assert!(warning.contains(".taskvoice.toml"), "{warning}");
-        assert!(
-            warning.ends_with(" are not taskvoice settings and are ignored"),
-            "{warning}"
-        );
-        assert_eq!(loaded.unwrap().project.as_deref(), Some("paper"));
-
-        fs::write(&path, "project = \"paper\"\nprojct = \"x\"\n").unwrap();
-        let (_, warning) = RepoConfig::load_from_repo(tmp.path());
-        assert_eq!(
-            warning.as_deref(),
-            Some(
-                format!(
-                    "key `projct` (did you mean `project`?) in {} is not a taskvoice setting and is ignored",
-                    path.display()
-                )
-                .as_str()
-            )
-        );
-
-        // Suggestions still work when the optional key itself is unset.
-        fs::write(
-            &path,
-            "projct = \"x\"\nsync_markdwn = \"TASKS.md\"\nmeetings_dr = \"notes\"\n",
-        )
-        .unwrap();
-        let (_, warning) = RepoConfig::load_from_repo(tmp.path());
-        let warning = warning.expect("unset optional repo keys should still suggest");
-        assert!(
-            warning.contains("key `projct` (did you mean `project`?)"),
-            "{warning}"
-        );
-        assert!(
-            warning.contains("key `sync_markdwn` (did you mean `sync_markdown`?)"),
-            "{warning}"
-        );
-        assert!(
-            warning.contains("key `meetings_dr` (did you mean `meetings_dir`?)"),
-            "{warning}"
-        );
-
-        // Malformed .taskvoice.toml warnings must not quote raw source lines.
-        fs::write(&path, "instructions = \"private-secret-note\n").unwrap();
-        let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
-        assert!(loaded.is_none());
-        let warning = warning.expect("malformed repo config emits warning");
-        assert!(
-            !warning.contains("private-secret-note"),
-            "repo config parse warning must not leak raw line: {warning}"
-        );
-    }
-
-    fn init_git_repo(dir: &Path) {
-        let status = Command::new("git")
-            .arg("init")
-            .arg("-q")
-            .current_dir(dir)
-            .status()
-            .expect("git init");
-        assert!(status.success());
-    }
-
-    #[test]
-    fn git_repo_detection_and_repo_toml_overrides() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("my-cool-paper");
-        let nested = repo.join("src").join("experiments");
-        let state = tmp.path().join("state");
-        fs::create_dir_all(&nested).unwrap();
-        init_git_repo(&repo);
-
-        fs::write(
-            repo.join(".taskvoice.toml"),
-            r#"
-project = "paper.icml26"
-tags = ["research", "GPU"]
-vocabulary = ["FlashAttention", "RoPE"]
-finding_tag = "note"
-sync_markdown = ".taskvoice/TASKS.md"
-meetings_dir = ".taskvoice/meetings"
-"#,
-        )
-        .unwrap();
-
-        let cfg = Config {
-            vocabulary: vec!["Taskwarrior".into(), "flashattention".into()],
-            ..Default::default()
-        };
-
-        let ctx = resolve_context(&cfg, &nested, &state, None, false, true);
-        assert_eq!(ctx.source, ContextSource::GitRepo);
-        assert_eq!(ctx.project.as_deref(), Some("paper.icml26"));
-        assert_eq!(ctx.default_tags, vec!["research", "gpu"]);
-        assert_eq!(ctx.finding_tag, "note");
-        assert_eq!(
-            ctx.vocabulary,
-            vec!["Taskwarrior", "flashattention", "RoPE"]
-        );
-        let expected_mirror = repo.canonicalize().unwrap().join(".taskvoice/TASKS.md");
-        assert_eq!(
-            ctx.sync_markdown.as_deref(),
-            Some(expected_mirror.as_path())
-        );
-        let expected_meetings = repo.canonicalize().unwrap().join(".taskvoice/meetings");
-        assert_eq!(
-            ctx.meetings_dir.as_deref(),
-            Some(expected_meetings.as_path())
-        );
-        assert!(resolve_safe_repo_path(&repo, "../escape", "meetings_dir").is_err());
-
-        // Verify last_repo was persisted and works from a non-git directory.
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        let fallback_ctx = resolve_context(&cfg, &outside, &state, None, true, false);
-        assert_eq!(fallback_ctx.source, ContextSource::LastRepo);
-        assert_eq!(fallback_ctx.project.as_deref(), Some("paper.icml26"));
-
-        // Verify auto_detect_repo = false disables last_repo fallback as well.
-        let mut no_auto = cfg.clone();
-        no_auto.behavior.auto_detect_repo = false;
-        let global_ctx = resolve_context(&no_auto, &outside, &state, None, true, false);
-        assert_eq!(global_ctx.source, ContextSource::Global);
-        assert_eq!(global_ctx.project, None);
-    }
-
-    #[test]
-    fn sync_markdown_rejects_absolute_traversal_and_symlinks() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        init_git_repo(&repo);
-
-        assert!(resolve_safe_sync_markdown(&repo, "/tmp/pwned.md").is_err());
-        assert!(resolve_safe_sync_markdown(&repo, "../../.zshrc").is_err());
-        assert!(resolve_safe_sync_markdown(&repo, ".taskvoice/../../escape.md").is_err());
-        assert!(resolve_safe_sync_markdown(&repo, ".taskvoice/TASKS.md").is_ok());
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, repo.join("linked")).unwrap();
-            assert!(resolve_safe_sync_markdown(&repo, "linked/TASKS.md").is_err());
-        }
-    }
-
-    #[test]
-    fn last_repo_supports_plain_path_written_by_shell_hook() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("demo-repo");
-        let state = tmp.path().join("state");
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&state).unwrap();
-        init_git_repo(&repo);
-
-        fs::write(state.join("last_repo"), format!("{}\n", repo.display())).unwrap();
-        let loaded = read_last_repo(&state).expect("should read plain path");
-        assert_eq!(
-            loaded.repo_root.canonicalize().unwrap(),
-            repo.canonicalize().unwrap()
-        );
-        assert_eq!(loaded.project.as_deref(), Some("demo-repo"));
-    }
-
-    #[test]
-    fn markdown_brief_is_clean_and_ansi_free() {
-        let brief = ProjectBrief {
-            generated_at: Local::now(),
-            project: Some("my-paper".into()),
-            finding_tag: "finding".into(),
-            todos: vec![BriefTask {
-                id: Some(12),
-                uuid: "11111111-1111-4111-8111-111111111111".into(),
-                description: "Benchmark \x1b[31mcosine\x1b[0m warmup schedule".into(),
-                status: Some("pending".into()),
-                project: Some("my-paper".into()),
-                due: Some("2026-12-11T23:59:59".into()),
-                wait: None,
-                start: None,
-                entry: None,
-                priority: Some("H".into()),
-                urgency: Some(5.0),
-                tags: vec!["ablation".into()],
-                annotations: vec!["transcript: benchmark cosine warmup schedule on 8xH100".into()],
-            }],
-            findings: vec![BriefFinding {
-                uuid: "22222222-2222-4222-8222-222222222222".into(),
-                description: "AdamW lr=3e-4 diverged after 1.2k steps".into(),
-                project: Some("my-paper".into()),
-                logged_at: Some("2026-12-06T09:00:00".into()),
-                tags: vec!["finding".into(), "opt".into()],
-                annotations: vec![],
-            }],
-        };
-
-        let md = render_brief_markdown(&brief);
-        assert!(!md.contains('\x1b'));
-        assert!(md.contains("# Taskvoice Context (my-paper)"));
-        assert!(md.contains("_Generated:"));
-        assert!(md.contains("- [ ] #12 Benchmark cosine warmup schedule"));
-        assert!(md.contains("due:2026-12-11"));
-        assert!(md.contains("P:H"));
-        assert!(md.contains("#ablation"));
-        assert!(md.contains("## Recent Findings (+finding, 1)"));
-        assert!(md.contains("- [2026-12-06] AdamW lr=3e-4 diverged after 1.2k steps (#opt)"));
-    }
-
-    #[test]
-    fn sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project() {
-        if !crate::taskwarrior::task_available_for_tests(
-            "sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project",
-        ) {
-            return;
-        }
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("guard-repo");
-        let state = tmp.path().join("state");
-        let data = tmp.path().join("tw-data");
-        let taskrc = tmp.path().join("taskrc");
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&data).unwrap();
-        fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
-        init_git_repo(&repo);
-
-        // `.git/config` and non-`.md` targets are rejected by `resolve_safe_repo_path`.
-        assert!(resolve_safe_repo_path(&repo, ".git/config", "sync_markdown").is_err());
-        assert!(resolve_safe_repo_path(&repo, "Cargo.toml", "sync_markdown").is_err());
-        assert!(resolve_safe_repo_path(&repo, ".taskvoice/TASKS.md", "sync_markdown").is_ok());
-
-        // A handwritten README.md is not overwritten.
-        fs::write(repo.join("README.md"), "# My Handwritten Readme\n").unwrap();
-        fs::write(
-            repo.join(".taskvoice.toml"),
-            "project = \"guard.proj\"\nsync_markdown = \"README.md\"\n",
-        )
-        .unwrap();
-        let cfg = Config::default();
-        let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
-
-        let ctx = resolve_context(&cfg, &repo, &state, None, false, false);
-        let err = sync_markdown_if_configured(&ctx, &tw).unwrap_err();
-        assert!(
-            err.to_string().contains("refusing to overwrite"),
-            "unexpected err: {err}"
-        );
-        assert_eq!(
-            fs::read_to_string(repo.join("README.md")).unwrap(),
-            "# My Handwritten Readme\n"
-        );
-
-        // Cross-project `-p other` does not overwrite the repository's `sync_markdown` file.
-        fs::write(
-            repo.join(".taskvoice.toml"),
-            "project = \"guard.proj\"\nsync_markdown = \".taskvoice/TASKS.md\"\n",
-        )
-        .unwrap();
-        let cross_ctx = resolve_context(&cfg, &repo, &state, Some("other.proj"), false, false);
-        assert_eq!(
-            cross_ctx.repo_default_project.as_deref(),
-            Some("guard.proj")
-        );
-        let res = sync_markdown_if_configured(&cross_ctx, &tw).unwrap();
-        assert!(res.is_none(), "cross-project sync should be skipped");
-        assert!(!repo.join(".taskvoice/TASKS.md").exists());
-    }
-
-    #[test]
-    fn unicode_repo_resolves_symbol_only_repo_is_unresolved_and_last_repo_uses_worktree_common_name()
-     {
-        let tmp = TempDir::new().unwrap();
-        let state = tmp.path().join("state");
-        fs::create_dir_all(&state).unwrap();
-        let cfg = Config::default();
-
-        // Non-ASCII letters are valid Taskwarrior project characters.
-        let unicode_repo = tmp.path().join("研究");
-        fs::create_dir_all(&unicode_repo).unwrap();
-        init_git_repo(&unicode_repo);
-        let ctx = resolve_context(&cfg, &unicode_repo, &state, None, false, false);
-        assert_eq!(ctx.project.as_deref(), Some("研究"));
-        assert!(!ctx.repo_project_unresolved);
-
-        // A name with no letters or digits at all still cannot become a project.
-        let symbol_repo = tmp.path().join("+++");
-        fs::create_dir_all(&symbol_repo).unwrap();
-        init_git_repo(&symbol_repo);
-        let ctx = resolve_context(&cfg, &symbol_repo, &state, None, false, false);
-        assert!(ctx.project.is_none());
-        assert!(ctx.repo_project_unresolved);
-        assert!(
-            ctx.config_warning
-                .as_deref()
-                .is_some_and(|w| w.contains("no letters or digits")),
-            "{:?}",
-            ctx.config_warning
-        );
-
-        // Worktree plain-path `last_repo` resolves the main repository name (not the worktree folder).
-        let main_repo = tmp.path().join("shared-paper");
-        fs::create_dir_all(&main_repo).unwrap();
-        init_git_repo(&main_repo);
-        fs::write(main_repo.join("README.md"), "# init\n").unwrap();
-        assert!(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=T",
-                    "-c",
-                    "user.email=t@e",
-                    "add",
-                    "README.md"
-                ])
-                .current_dir(&main_repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=T",
-                    "-c",
-                    "user.email=t@e",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "init"
-                ])
-                .current_dir(&main_repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let wt_dir = tmp.path().join("wt-feature-branch");
-        assert!(
-            Command::new("git")
-                .args([
-                    "worktree",
-                    "add",
-                    "-q",
-                    "-b",
-                    "feat",
-                    wt_dir.to_str().unwrap()
-                ])
-                .current_dir(&main_repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        fs::write(state.join("last_repo"), format!("{}\n", wt_dir.display())).unwrap();
-        let loaded = read_last_repo(&state).expect("read worktree last_repo");
-        assert_eq!(loaded.project.as_deref(), Some("shared-paper"));
-    }
-
-    #[test]
-    fn merge_instructions_combines_layers_and_deduplicates() {
-        assert_eq!(merge_instructions(&[None, Some("   ")]), None);
-        assert_eq!(
-            merge_instructions(&[
-                Some("  Global rule  "),
-                Some("Repo rule"),
-                Some("Global rule"),
-                Some("Focus on latency"),
-            ]),
-            Some("Global rule\nRepo rule\nFocus on latency".to_string())
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        let target = repo.join("TASKS.md");
-        let original = vec![0xff, 0xfe, b'n', b'o', b't', b'e'];
-        fs::write(&target, &original).unwrap();
-
-        let stub_task = tmp.path().join("task");
-        fs::write(&stub_task, "#!/bin/sh\necho '[]'\n").unwrap();
-        fs::set_permissions(&stub_task, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let ctx = ResolvedContext {
-            project: Some("demo".into()),
-            repo_root: Some(repo.clone()),
-            repo_name: Some("repo".into()),
-            repo_default_project: Some("demo".into()),
-            repo_project_unresolved: false,
-            git_ref: None,
-            default_tags: Vec::new(),
-            vocabulary: Vec::new(),
-            finding_tag: "finding".into(),
-            sync_markdown: Some(target.clone()),
-            meetings_dir: None,
-            instructions: None,
-            source: ContextSource::GitRepo,
-            config_warning: None,
-        };
-        let tw = TaskwarriorClient::with_isolated_store(
-            &stub_task,
-            &tmp.path().join("taskrc"),
-            &tmp.path().join("taskdata"),
-        );
-        let err = sync_markdown_if_configured(&ctx, &tw).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("could not verify taskvoice header"),
-            "unexpected error: {msg}"
-        );
-        assert_eq!(fs::read(&target).unwrap(), original);
-    }
-}
+mod tests;

@@ -7,9 +7,11 @@
 
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde::Serialize;
+use std::time::Instant;
 
-use crate::llm::{LlmClient, TokenUsage, tokenize_lower};
+use crate::llm::{LlmClient, TokenUsage};
 use crate::taskwarrior::{TaskwarriorClient, TwTask, parse_tw_utc};
+use crate::text::tokenize_lower;
 
 /// Maximum number of pending tasks sent to the LLM, after keyword ranking.
 const MAX_PENDING_TASKS: usize = 120;
@@ -34,6 +36,8 @@ struct QaTaskView {
     #[serde(skip_serializing_if = "Option::is_none")]
     due: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    wait: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     logged_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     priority: Option<String>,
@@ -51,6 +55,8 @@ struct QaContextPayload {
     finding_tag: String,
     total_pending: usize,
     shown_pending: usize,
+    total_recent_completed: usize,
+    shown_recent_completed: usize,
     total_findings: usize,
     shown_findings: usize,
     pending_todos: Vec<QaTaskView>,
@@ -90,24 +96,66 @@ pub async fn run_qa(
     project: Option<&str>,
     finding_tag: &str,
 ) -> anyhow::Result<QaAnswer> {
+    run_qa_timed(
+        tw,
+        llm,
+        question,
+        project,
+        finding_tag,
+        &mut Default::default(),
+    )
+    .await
+}
+
+pub(crate) async fn run_qa_timed(
+    tw: &TaskwarriorClient,
+    llm: &LlmClient,
+    question: &str,
+    project: Option<&str>,
+    finding_tag: &str,
+    timings: &mut crate::perf::StageTimingsMs,
+) -> anyhow::Result<QaAnswer> {
+    let started = Instant::now();
     let tw_clone = tw.clone();
     let project_owned = project.map(ToString::to_string);
-    let (mut pending, all_completed) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let pending = tw_clone.export_tasks(project_owned.as_deref(), Some("pending"), None)?;
+    let (pending, all_completed) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let pending = tw_clone.export_open_tasks(project_owned.as_deref())?;
         let all_completed =
             tw_clone.export_tasks(project_owned.as_deref(), Some("completed"), None)?;
         Ok((pending, all_completed))
     })
     .await??;
 
-    let total_todos = pending.len();
-    pending.sort_by(|a, b| {
-        b.urgency
-            .unwrap_or(0.0)
-            .total_cmp(&a.urgency.unwrap_or(0.0))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let payload = question_context(pending, all_completed, question, project, finding_tag);
+    // Compact rather than pretty-printed JSON, to keep the prompt small.
+    let context_json = serde_json::to_string(&payload)?;
+    timings.snapshot = Some(started.elapsed().as_millis() as u64);
 
+    let started = Instant::now();
+    let (answer_markdown, usage) = llm
+        .answer_question(question, &context_json, &payload.scope, Local::now())
+        .await?;
+    timings.llm = Some(started.elapsed().as_millis() as u64);
+
+    Ok(QaAnswer {
+        question: question.trim().to_string(),
+        scope: payload.scope,
+        answer_markdown,
+        todo_count: payload.shown_pending,
+        total_todos: payload.total_pending,
+        finding_count: payload.shown_findings,
+        total_findings: payload.total_findings,
+        usage: Some(usage),
+    })
+}
+
+fn question_context(
+    pending: Vec<TwTask>,
+    all_completed: Vec<TwTask>,
+    question: &str,
+    project: Option<&str>,
+    finding_tag: &str,
+) -> QaContextPayload {
     let cutoff_30d = Utc::now() - ChronoDuration::days(COMPLETED_TODO_WINDOW_DAYS);
 
     let mut findings: Vec<TwTask> = Vec::new();
@@ -128,40 +176,28 @@ pub async fn run_qa(
         }
     }
 
-    let total_findings = findings.len();
     let q_tokens = tokenize_lower(question);
-
-    // Rank findings: keyword matches across description + tags + annotations come FIRST,
-    // then newest timestamp.
-    findings.sort_by(|a, b| {
-        let sa = match_score(a, &q_tokens);
-        let sb = match_score(b, &q_tokens);
+    let newest_first = |a: &TwTask, b: &TwTask| {
         let ta = a.end.as_deref().or(a.entry.as_deref()).unwrap_or("");
         let tb = b.end.as_deref().or(b.entry.as_deref()).unwrap_or("");
-        sb.cmp(&sa).then_with(|| tb.cmp(ta))
+        tb.cmp(ta)
+    };
+    let total_todos = pending.len();
+    let total_recent_completed = completed_todos.len();
+    let total_findings = findings.len();
+    let findings = select_tasks(&findings, &q_tokens, MAX_FINDINGS, newest_first);
+    let completed_todos = select_tasks(
+        &completed_todos,
+        &q_tokens,
+        MAX_COMPLETED_TODOS,
+        newest_first,
+    );
+    let pending = select_tasks(&pending, &q_tokens, MAX_PENDING_TASKS, |a, b| {
+        b.urgency
+            .unwrap_or(0.0)
+            .total_cmp(&a.urgency.unwrap_or(0.0))
+            .then_with(|| a.id.cmp(&b.id))
     });
-    findings.truncate(MAX_FINDINGS);
-
-    completed_todos.sort_by(|a, b| {
-        let sa = match_score(a, &q_tokens);
-        let sb = match_score(b, &q_tokens);
-        let ta = a.end.as_deref().or(a.entry.as_deref()).unwrap_or("");
-        let tb = b.end.as_deref().or(b.entry.as_deref()).unwrap_or("");
-        sb.cmp(&sa).then_with(|| tb.cmp(ta))
-    });
-    completed_todos.truncate(MAX_COMPLETED_TODOS);
-
-    // Keyword matches first, then urgency.
-    pending.sort_by(|a, b| {
-        let sa = match_score(a, &q_tokens);
-        let sb = match_score(b, &q_tokens);
-        sb.cmp(&sa).then_with(|| {
-            b.urgency
-                .unwrap_or(0.0)
-                .total_cmp(&a.urgency.unwrap_or(0.0))
-        })
-    });
-    pending.truncate(MAX_PENDING_TASKS);
 
     let scope = project.unwrap_or("all projects").to_string();
     let to_view = |t: &TwTask, is_finding: bool| QaTaskView {
@@ -175,6 +211,7 @@ pub async fn run_qa(
         description: t.description.clone(),
         project: t.project.clone(),
         due: if is_finding { None } else { t.due_iso() },
+        wait: if is_finding { None } else { t.wait_iso() },
         logged_at: t.end_iso().or_else(|| t.entry_iso()),
         priority: if is_finding { None } else { t.priority.clone() },
         tags: t.tags.clone(),
@@ -185,37 +222,39 @@ pub async fn run_qa(
             .collect(),
     };
 
-    let payload = QaContextPayload {
-        scope: scope.clone(),
+    QaContextPayload {
+        scope,
         finding_tag: finding_tag.to_string(),
         total_pending: total_todos,
         shown_pending: pending.len(),
+        total_recent_completed,
+        shown_recent_completed: completed_todos.len(),
         total_findings,
         shown_findings: findings.len(),
         pending_todos: pending.iter().map(|t| to_view(t, false)).collect(),
         recent_completed_todos: completed_todos.iter().map(|t| to_view(t, false)).collect(),
         logged_findings: findings.iter().map(|t| to_view(t, true)).collect(),
-    };
+    }
+}
 
-    let todo_count = payload.pending_todos.len();
-    let finding_count = payload.logged_findings.len();
-    // Compact rather than pretty-printed JSON, to keep the prompt small.
-    let context_json = serde_json::to_string(&payload)?;
-
-    let (answer_markdown, usage) = llm
-        .answer_question(question, &context_json, &scope, Local::now())
-        .await?;
-
-    Ok(QaAnswer {
-        question: question.trim().to_string(),
-        scope,
-        answer_markdown,
-        todo_count,
-        total_todos,
-        finding_count,
-        total_findings,
-        usage: Some(usage),
-    })
+/// Compute each match score once before ranking, including tags and annotations.
+/// The question is often unrelated to most of the export, so tie-breaking matters.
+fn select_tasks<'a>(
+    tasks: &'a [TwTask],
+    query_tokens: &[String],
+    limit: usize,
+    break_tie: impl Fn(&TwTask, &TwTask) -> std::cmp::Ordering,
+) -> Vec<&'a TwTask> {
+    let mut ranked: Vec<_> = tasks
+        .iter()
+        .map(|task| (match_score(task, query_tokens), task))
+        .collect();
+    ranked.sort_by(|(sa, a), (sb, b)| sb.cmp(sa).then_with(|| break_tie(a, b)));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, task)| task)
+        .collect()
 }
 
 fn match_score(task: &TwTask, query_tokens: &[String]) -> usize {
@@ -223,6 +262,10 @@ fn match_score(task: &TwTask, query_tokens: &[String]) -> usize {
         return 0;
     }
     let mut hay = task.description.to_ascii_lowercase();
+    if let Some(project) = &task.project {
+        hay.push(' ');
+        hay.push_str(&project.to_ascii_lowercase());
+    }
     for tag in &task.tags {
         hay.push(' ');
         hay.push_str(&tag.to_ascii_lowercase());
@@ -247,6 +290,32 @@ mod tests {
     use tempfile::TempDir;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn question_context_marks_completed_todo_limits_and_ranks_annotations_first() {
+        let mut completed: Vec<TwTask> = (0..=MAX_COMPLETED_TODOS)
+            .map(|index| {
+                serde_json::from_value(json!({
+                    "uuid": format!("11111111-1111-4111-8111-{index:012}"),
+                    "description":format!("todo {index}"),
+                    "status":"completed",
+                    "end": Utc::now().format("%Y%m%dT%H%M%SZ").to_string(),
+                }))
+                .unwrap()
+            })
+            .collect();
+        let last = completed.last_mut().unwrap();
+        last.description = "matching task".into();
+        last.annotations
+            .push(serde_json::from_value(json!({"description": "RoPE"})).unwrap());
+        let payload = question_context(Vec::new(), completed, "RoPE", None, "finding");
+        assert_eq!(payload.shown_recent_completed, MAX_COMPLETED_TODOS);
+        assert_eq!(payload.total_recent_completed, MAX_COMPLETED_TODOS + 1);
+        assert_eq!(
+            payload.recent_completed_todos[0].description,
+            "matching task"
+        );
+    }
 
     #[tokio::test]
     async fn run_qa_exports_scoped_todos_completed_and_findings_without_sibling_leak() {
@@ -337,6 +406,9 @@ mod tests {
         )
         .await
         .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!String::from_utf8_lossy(&requests[0].body).contains("paper-private"));
         assert_eq!(ans.scope, "paper");
         assert_eq!(ans.todo_count, 1);
         assert_eq!(ans.finding_count, 1);

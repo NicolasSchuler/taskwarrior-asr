@@ -9,11 +9,15 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use anyhow::bail;
+use chrono::{DateTime, Days, Local, Utc};
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
-use crate::commands::{parse_cooldown_flag, parse_date_flag};
+use crate::taskwarrior::{
+    Priority, TaskwarriorError, normalize_due, sanitize_project, sanitize_tag,
+};
 
 /// Heading under which every subcommand's help lists the options shared by all commands, so they
 /// are not interleaved with the subcommand's own options.
@@ -125,6 +129,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "PROJECT",
+        value_parser = parse_project,
         conflicts_with = "no_project",
         help_heading = GLOBAL
     )]
@@ -444,11 +449,11 @@ pub struct QuickAddArgs {
     pub wait: Option<String>,
 
     /// Priority (`H`, `M`, or `L`).
-    #[arg(long, value_name = "H|M|L")]
+    #[arg(long, value_name = "H|M|L", value_parser = parse_priority_flag)]
     pub priority: Option<String>,
 
     /// Additional tag(s) to attach (repeatable).
-    #[arg(short = 't', long = "tag", value_name = "TAG")]
+    #[arg(short = 't', long = "tag", value_name = "TAG", value_parser = parse_tag_flag)]
     pub tags: Vec<String>,
 
     /// Create as a global task (no project) even when inside a Git repository.
@@ -463,7 +468,7 @@ pub struct QuickNoteArgs {
     pub text: Vec<String>,
 
     /// Additional tag(s) to attach (repeatable).
-    #[arg(short = 't', long = "tag", value_name = "TAG")]
+    #[arg(short = 't', long = "tag", value_name = "TAG", value_parser = parse_tag_flag)]
     pub tags: Vec<String>,
 
     /// Log as a global finding (no project) even when inside a Git repository.
@@ -485,7 +490,7 @@ pub struct TriageArgs {
     pub all: bool,
 
     /// Minimum untouched age in days before a task enters triage.
-    #[arg(long, default_value_t = 14)]
+    #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
     pub stale_days: u64,
 }
 
@@ -534,7 +539,7 @@ pub struct AskArgs {
     pub all: bool,
 
     /// Use an existing audio file for the spoken question.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "question")]
     pub file: Option<PathBuf>,
 }
 
@@ -545,7 +550,7 @@ pub struct FindingsArgs {
     pub query: Vec<String>,
 
     /// Filter by an additional tag (e.g. `--tag lora`).
-    #[arg(short = 't', long, value_name = "TAG")]
+    #[arg(short = 't', long, value_name = "TAG", value_parser = parse_tag_flag)]
     pub tag: Option<String>,
 
     /// Display attached annotations (`git:`, `transcript:`, etc.) beneath each finding.
@@ -576,7 +581,7 @@ pub struct StatusArgs {
 #[derive(Debug, Args)]
 pub struct DigestArgs {
     /// Lookback window in days.
-    #[arg(long, default_value_t = 7)]
+    #[arg(long, default_value_t = 7, value_parser = parse_lookback)]
     pub since: u64,
 
     /// Include all projects instead of only the active repository.
@@ -591,12 +596,12 @@ pub struct DigestArgs {
 
 #[derive(Debug, Args)]
 pub struct PerfArgs {
-    /// Maximum number of recent records to analyze.
+    /// Maximum records after applying --since (0 means no limit).
     #[arg(long, default_value_t = 50)]
     pub last: usize,
 
-    /// Only include records from the last N days.
-    #[arg(long, value_name = "DAYS")]
+    /// Only include records from the last N days (0 starts at the current instant).
+    #[arg(long, value_name = "DAYS", value_parser = parse_lookback)]
     pub since: Option<u64>,
 }
 
@@ -672,6 +677,149 @@ pub enum InstallTarget {
     Shell,
     Hotkey,
     Agy,
+}
+
+/// The date forms `--due` / `--wait` accept, for error messages.
+pub const CLI_DATE_FORMS: &str = "`today`, `tomorrow`, `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`";
+
+/// Clap value parser for `--due` / `--wait`: rejects a value [`resolve_cli_date`] cannot read
+/// while parsing arguments, naming the flag and the accepted forms. The value is resolved again
+/// when the command runs, with the configured default time of day.
+pub fn parse_date_flag(raw: &str) -> Result<String, String> {
+    // Midday cannot fall into a daylight-saving gap, so only the form is checked here.
+    resolve_cli_date_or_reason(raw, "12:00:00").map(|_| raw.trim().to_string())
+}
+
+/// Resolve shorthand dates (`today`, `tomorrow`, `+7d`, `+2w`) or ISO dates for CLI flags.
+pub fn resolve_cli_date(raw: &str, default_due_time: &str) -> anyhow::Result<String> {
+    resolve_cli_date_or_reason(raw, default_due_time)
+        .map_err(|reason| anyhow::anyhow!("invalid date `{}`: {reason}", raw.trim()))
+}
+
+/// [`resolve_cli_date`], with the reason a value is rejected.
+fn resolve_cli_date_or_reason(raw: &str, default_due_time: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let today = Local::now().date_naive();
+
+    let days = match lower.as_str() {
+        "today" => Some(0),
+        "tomorrow" => Some(1),
+        _ if lower.starts_with('+') => {
+            let offset = &lower[1..];
+            let (n, factor) = if let Some(n) = offset.strip_suffix('d') {
+                (n, 1)
+            } else if let Some(n) = offset.strip_suffix('w') {
+                (n, 7)
+            } else {
+                return Err(format!("expected {CLI_DATE_FORMS}"));
+            };
+            if n.is_empty() || !n.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(format!("expected {CLI_DATE_FORMS}"));
+            }
+            Some(
+                n.parse::<u64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(factor))
+                    .ok_or_else(|| {
+                        format!("expected {CLI_DATE_FORMS} within the supported date range")
+                    })?,
+            )
+        }
+        _ => None,
+    };
+    let candidate = match days {
+        Some(days) => today
+            .checked_add_days(Days::new(days))
+            .ok_or_else(|| "relative date is outside the supported range".to_string())?
+            .format("%Y-%m-%d")
+            .to_string(),
+        None => trimmed.to_string(),
+    };
+
+    normalize_due(&candidate, default_due_time).map_err(|err| match err {
+        // `normalize_due` reports a value it cannot read as the value itself, and a date-time
+        // that does not exist locally (a daylight-saving gap) with the reason appended.
+        TaskwarriorError::InvalidDue { raw: detail } if detail != candidate => detail,
+        _ => format!("expected {CLI_DATE_FORMS}"),
+    })
+}
+
+/// Parse cooldown durations such as `60m`, `2h`, `30s`, or bare minutes (`60`).
+pub fn parse_cooldown_secs(raw: &str) -> anyhow::Result<u64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "0" {
+        return Ok(0);
+    }
+    let (number, unit_secs) = if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1)
+    } else if let Some(m) = trimmed.strip_suffix('m') {
+        (m, 60)
+    } else if let Some(h) = trimmed.strip_suffix('h') {
+        (h, 3600)
+    } else {
+        (trimmed.as_str(), 60)
+    };
+    match number.trim().parse::<u64>() {
+        Ok(n) => n
+            .checked_mul(unit_secs)
+            .ok_or_else(|| anyhow::anyhow!("duration exceeds the supported range")),
+        Err(_) => bail!("invalid duration `{}`: {COOLDOWN_FORMS}", raw.trim()),
+    }
+}
+
+const COOLDOWN_FORMS: &str =
+    "expected `30s`, `60m`, `2h`, or a bare number of minutes (`30` = 30 minutes)";
+
+/// Clap value parser for `status --cooldown`, in seconds.
+pub fn parse_cooldown_flag(raw: &str) -> Result<u64, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("invalid duration ``: {COOLDOWN_FORMS}"));
+    }
+    parse_cooldown_secs(raw).map_err(|err| err.to_string())
+}
+
+fn parse_priority_flag(raw: &str) -> Result<String, String> {
+    Priority::parse_loose(raw)
+        .map(|p| p.as_str().to_string())
+        .ok_or_else(|| format!("invalid priority `{}` (expected H, M, or L)", raw.trim()))
+}
+
+fn parse_tag_flag(raw: &str) -> Result<String, String> {
+    sanitize_tag(raw).ok_or_else(|| format!("invalid or reserved Taskwarrior tag `{raw}`"))
+}
+
+/// Digest and performance windows share the same UTC cutoff. Recheck at execution
+/// because callers can construct argument structs without going through clap.
+pub(crate) fn lookback_cutoff(days: u64) -> anyhow::Result<DateTime<Utc>> {
+    Utc::now()
+        .checked_sub_days(Days::new(days))
+        .ok_or_else(|| anyhow::anyhow!("lookback exceeds the supported date range"))
+}
+
+fn parse_lookback(raw: &str) -> Result<u64, String> {
+    let days = raw
+        .parse::<u64>()
+        .map_err(|_| "expected a nonnegative number of days")?;
+    lookback_cutoff(days).map_err(|err| err.to_string())?;
+    Ok(days)
+}
+
+fn parse_project(raw: &str) -> Result<String, String> {
+    sanitize_project(raw).ok_or_else(|| "expected a valid Taskwarrior project name".to_string())
+}
+
+/// Why `--apply` cannot be used with `target`, for targets that only print a snippet.
+pub fn print_only_note(target: InstallTarget) -> Option<&'static str> {
+    match target {
+        InstallTarget::Shell => Some(
+            "`install shell` only prints a snippet, so there is nothing to `--apply`: run `taskvoice install shell` and paste its output into ~/.zshrc or ~/.bashrc",
+        ),
+        InstallTarget::Hotkey => Some(
+            "`install hotkey` only prints examples, so there is nothing to `--apply`: run `taskvoice install hotkey` and copy the binding for your tool into its config (~/.skhdrc, ~/.hammerspoon/init.lua, hyprland.conf or the Sway/i3 config)",
+        ),
+        InstallTarget::Kitty | InstallTarget::Agy => None,
+    }
 }
 
 impl Cli {
@@ -802,7 +950,7 @@ impl Cli {
 
         if let Some(Command::Install(args)) = &self.command
             && args.apply
-            && let Some(note) = crate::install::print_only_note(args.target)
+            && let Some(note) = print_only_note(args.target)
         {
             return Some(note.to_string());
         }
@@ -1042,6 +1190,40 @@ mod tests {
                 panic!("{args:?} must keep parsing: {err}");
             }
         }
+    }
+
+    #[test]
+    fn invalid_scope_conflicting_question_and_out_of_range_numbers_are_usage_errors() {
+        let cases: &[&[&str]] = &[
+            &["-p", "+++", "context"],
+            &["ask", "--file", "question.wav", "typed question"],
+            &["add", "x", "--due", "+999999999d"],
+            &["add", "x", "--wait", "+18446744073709551615w"],
+            &["add", "x", "--due", "+-3d"],
+            &["status", "--cooldown", "18446744073709551615h"],
+            &["digest", "--since", "999999999"],
+            &["perf", "--since", "18446744073709551615"],
+            &["triage", "--stale-days", "9223372036854775808"],
+        ];
+        for args in cases {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_cooldown_durations_and_relative_dates() {
+        assert_eq!(parse_cooldown_secs("60m").unwrap(), 3600);
+        assert_eq!(parse_cooldown_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_cooldown_secs("45s").unwrap(), 45);
+        assert_eq!(parse_cooldown_secs("30").unwrap(), 1800);
+        assert_eq!(parse_cooldown_secs("0").unwrap(), 0);
+
+        let d = resolve_cli_date("tomorrow", "23:59:59").unwrap();
+        assert!(d.ends_with("T23:59:59"));
+        let w = resolve_cli_date("+7d", "09:00:00").unwrap();
+        assert!(w.ends_with("T09:00:00"));
+        let wk = resolve_cli_date("+2w", "09:00:00").unwrap();
+        assert!(wk.ends_with("T09:00:00"));
     }
 
     #[test]

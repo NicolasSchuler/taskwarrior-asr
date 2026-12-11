@@ -1,0 +1,721 @@
+//! Live microphone controls and independent disk-spooling and transcription workers.
+
+use anyhow::Context;
+use chrono::Utc;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+use super::session::SessionLock;
+use super::{
+    ChunkStatus, MeetingChunkRecord, MeetingRecord, assemble_chunks_transcript,
+    format_human_duration, format_offset_ts,
+};
+use crate::asr::AsrClient;
+use crate::audio::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary};
+use crate::context::ResolvedContext;
+use crate::llm::MeetingBookmark;
+use crate::state::{ensure_private_dir, write_private_file_atomic};
+use crate::ui::renderer::InlineRenderer;
+use crate::ui::views::{
+    MeetingRecordingStatus, render_meeting_recording_frame, responsive_waveform_width,
+};
+use crate::ui::waveform::WaveformMeter;
+use crate::ui::{UiContext, usable_size};
+use crate::{
+    LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, is_separate_press,
+    termination_requested,
+};
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LiveProgress {
+    pub(crate) chunks_saved: usize,
+    pub(crate) chunks_transcribed: usize,
+    pub(crate) chunks_silent: usize,
+    pub(crate) chunks_failed: usize,
+    pub(crate) in_flight: bool,
+    pub(crate) word_count: usize,
+    pub(crate) last_snippet: Option<String>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) total_asr_ms: u64,
+}
+
+/// Handle to the live meeting pipeline behind the audio callback:
+/// - Disk spooler, a closure on Tokio's blocking thread pool (`spawn_blocking`): encodes each
+///   chunk, writes its WAV and records it in `session.json` right away, hands the emptied sample
+///   buffer back to the audio callback, and queues the chunk's index and file name for ASR. The
+///   ASR queue is unbounded and holds no audio, so the spooler never waits on transcription
+///   however slow it is.
+/// - Live ASR, an async Tokio task: reads each queued WAV back from disk and transcribes it while
+///   recording continues. Chunks it does not reach stay `Pending` on disk, for the
+///   post-recording pass or `meeting reprocess`.
+///
+/// Both update `shared_record` and save it after each chunk.
+pub(crate) struct LivePipelineHandles {
+    pub(crate) shared_record: Arc<Mutex<MeetingRecord>>,
+    pub(crate) progress: Arc<Mutex<LiveProgress>>,
+    pub(crate) skip_asr: Arc<AtomicBool>,
+    pub(crate) spool_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+    pub(crate) asr_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl LivePipelineHandles {
+    /// Cancel live transcription and wait for every disk write before the
+    /// caller returns an error or removes a discarded session.
+    pub(super) async fn stop(self) -> anyhow::Result<()> {
+        self.skip_asr.store(true, Ordering::Relaxed);
+        self.asr_handle.abort();
+        let _ = self.asr_handle.await;
+        self.spool_handle.await?
+    }
+
+    /// Flush audio first. Cancelling during transcription leaves the saved
+    /// chunks pending for reprocess. Both workers must exit before we return.
+    pub(super) async fn finish(
+        self,
+        session: &SessionLock,
+        capture: ChunkedCaptureSummary,
+        bookmarks: Vec<MeetingBookmark>,
+        max_duration_secs: u64,
+        mut cancel_or_render: impl FnMut(LiveProgress) -> bool,
+    ) -> anyhow::Result<(MeetingRecord, bool)> {
+        let spool_result = self.spool_handle.await;
+        let warnings = live_capture_warnings(&capture, max_duration_secs);
+        let save_result = (|| -> anyhow::Result<()> {
+            let mut record = self
+                .shared_record
+                .lock()
+                .ok()
+                .context("meeting worker lost its session")?;
+            record.duration_secs = Some(capture.active_secs);
+            record.bookmarks = bookmarks;
+            if !warnings.is_empty() {
+                record.progress.recording_warning = Some(warnings.join(". "));
+                record.warning = record.progress.recording_warning.clone();
+            }
+            record.updated_at = Utc::now();
+            session.save(&record)
+        })();
+
+        let mut interval = tokio::time::interval(Duration::from_millis(80));
+        interval.tick().await;
+        let mut asr = self.asr_handle;
+        let cancelled = loop {
+            tokio::select! {
+                result = &mut asr => { result??; break false; },
+                _ = interval.tick() => {
+                    let progress = self.progress.lock().map(|g| g.clone()).unwrap_or_default();
+                    if cancel_or_render(progress) {
+                        self.skip_asr.store(true, Ordering::Relaxed);
+                        asr.abort();
+                        match asr.await {
+                            Err(err) if err.is_cancelled() => {}
+                            result => result??,
+                        }
+                        break true;
+                    }
+                }
+            }
+        };
+        spool_result
+            .context("meeting disk worker failed")?
+            .context(
+                "meeting storage failed. Some audio may be missing. Check the session directory",
+            )?;
+        save_result?;
+        let mut record = self
+            .shared_record
+            .lock()
+            .ok()
+            .context("meeting worker lost its session")?
+            .clone();
+        record.transcript = assemble_chunks_transcript(&record.chunks);
+        record.updated_at = Utc::now();
+        session.save(&record)?;
+        Ok((record, cancelled))
+    }
+}
+
+/// Spawn the disk spooler and live ASR task over a chunked capture's receiver. With
+/// `live_transcribe` off, chunks are only written and stay `Pending`.
+pub(crate) fn spawn_live_chunk_pipeline(
+    mut chunks: ChunkReceiver,
+    asr: AsrClient,
+    session: SessionLock,
+    initial_record: MeetingRecord,
+    vocabulary: Vec<String>,
+    live_transcribe: bool,
+) -> LivePipelineHandles {
+    let progress = Arc::new(Mutex::new(LiveProgress::default()));
+    let skip_asr = Arc::new(AtomicBool::new(false));
+
+    let shared_record = Arc::new(Mutex::new(initial_record));
+    // `(chunk index, WAV file name)` of each chunk written to disk and waiting for live ASR.
+    let (asr_tx, mut asr_rx) = mpsc::unbounded_channel::<(usize, String)>();
+
+    // Disk spooler (Tokio blocking thread pool; never waits on ASR).
+    let rec_spool = Arc::clone(&shared_record);
+    let prog_spool = Arc::clone(&progress);
+    let spool_session = session.clone();
+    let spool_handle = tokio::task::spawn_blocking(move || {
+        let chunks_dir = spool_session.chunks_dir()?;
+        ensure_private_dir(&chunks_dir)?;
+        while let Some(raw_chunk) = chunks.blocking_recv() {
+            let idx = raw_chunk.index;
+            let start_secs = raw_chunk.start_secs;
+            let end_secs = raw_chunk.end_secs;
+            let peak_rms = raw_chunk.peak_rms;
+
+            spool_session.chunks_dir()?;
+            let wav_name = format!("chunk_{idx:04}.wav");
+
+            let encoded_res = raw_chunk.encode_wav();
+            chunks.recycle(raw_chunk.mono_samples);
+            let (chunk_rec, queue_for_asr) = match encoded_res {
+                Ok(encoded) => {
+                    match write_private_file_atomic(
+                        &chunks_dir.join(&wav_name),
+                        &encoded.wav_bytes,
+                        true,
+                    ) {
+                        Ok(()) => {
+                            if let Ok(mut p) = prog_spool.lock() {
+                                p.chunks_saved += 1;
+                            }
+                            let is_silent = encoded.duration
+                                < Duration::from_millis(MIN_SPEECH_DURATION_MS)
+                                || peak_rms < MIN_SPEECH_PEAK_RMS;
+                            if is_silent {
+                                if let Ok(mut p) = prog_spool.lock() {
+                                    p.chunks_silent += 1;
+                                }
+                                (
+                                    MeetingChunkRecord {
+                                        index: idx,
+                                        start_secs,
+                                        end_secs,
+                                        audio_filename: Some(wav_name),
+                                        status: ChunkStatus::Silent,
+                                        transcript: None,
+                                        error: None,
+                                    },
+                                    false,
+                                )
+                            } else {
+                                (
+                                    MeetingChunkRecord {
+                                        index: idx,
+                                        start_secs,
+                                        end_secs,
+                                        audio_filename: Some(wav_name.clone()),
+                                        status: ChunkStatus::Pending,
+                                        transcript: None,
+                                        error: None,
+                                    },
+                                    true,
+                                )
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("failed writing audio chunk: {e}");
+                            if let Ok(mut p) = prog_spool.lock() {
+                                p.chunks_failed += 1;
+                                p.last_error = Some(msg.clone());
+                            }
+                            (
+                                MeetingChunkRecord {
+                                    index: idx,
+                                    start_secs,
+                                    end_secs,
+                                    audio_filename: None,
+                                    status: ChunkStatus::Failed,
+                                    transcript: None,
+                                    error: Some(msg),
+                                },
+                                false,
+                            )
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("failed encoding audio chunk: {e}");
+                    if let Ok(mut p) = prog_spool.lock() {
+                        p.chunks_failed += 1;
+                        p.last_error = Some(msg.clone());
+                    }
+                    (
+                        MeetingChunkRecord {
+                            index: idx,
+                            start_secs,
+                            end_secs,
+                            audio_filename: None,
+                            status: ChunkStatus::Failed,
+                            transcript: None,
+                            error: Some(msg),
+                        },
+                        false,
+                    )
+                }
+            };
+
+            let asr_job = queue_for_asr
+                .then(|| chunk_rec.audio_filename.clone())
+                .flatten();
+
+            // Record the chunk in session.json before it is queued for ASR, so it survives a
+            // crash or cancel during transcription.
+            {
+                let mut rec = rec_spool
+                    .lock()
+                    .ok()
+                    .context("meeting spooler lost its session")?;
+                rec.chunks.push(chunk_rec);
+                rec.updated_at = Utc::now();
+                spool_session
+                    .save(&rec)
+                    .context("could not save the chunk index")?;
+            }
+
+            if live_transcribe && let Some(wav_name) = asr_job {
+                // The ASR worker is gone only after a cancel; the chunk is on disk either way.
+                let _ = asr_tx.send((idx, wav_name));
+            }
+        }
+        Ok(())
+    });
+
+    // Live ASR task (updates chunk records in place inside shared_record).
+    let rec_asr = Arc::clone(&shared_record);
+    let prog_asr = Arc::clone(&progress);
+    let skip_flag = Arc::clone(&skip_asr);
+    let asr_handle = tokio::spawn(async move {
+        let mut previous_tail: Option<String> = None;
+        while let Some((idx, wav_name)) = asr_rx.recv().await {
+            if skip_flag.load(Ordering::Relaxed) {
+                // Leave remaining queued chunks durable as `Pending` on disk for `reprocess`.
+                continue;
+            }
+            let attendees = rec_asr
+                .lock()
+                .map(|r| r.attendees.clone())
+                .unwrap_or_default();
+            if let Ok(mut p) = prog_asr.lock() {
+                p.in_flight = true;
+            }
+            let prompt =
+                AsrClient::format_meeting_prompt(&vocabulary, &attendees, previous_tail.as_deref());
+            let t0 = Instant::now();
+            let path = session.chunks_dir()?.join(&wav_name);
+            let audio = fs::symlink_metadata(&path).and_then(|meta| {
+                if !meta.is_file() {
+                    return Err(std::io::Error::other(
+                        "refusing symlinked or invalid chunk file",
+                    ));
+                }
+                fs::read(&path)
+            });
+            let res = match audio {
+                Ok(wav_bytes) => asr
+                    .transcribe_with_prompt(wav_bytes, &wav_name, prompt.as_deref())
+                    .await
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(format!("could not read audio chunk {wav_name}: {err}")),
+            };
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+
+            match res {
+                Ok(text) => {
+                    previous_tail = Some(text.clone());
+                    let words = text.split_whitespace().count();
+                    let snippet = last_chars(&text, 72);
+                    if let Ok(mut p) = prog_asr.lock() {
+                        p.in_flight = false;
+                        p.chunks_transcribed += 1;
+                        p.word_count += words;
+                        p.last_snippet = Some(snippet);
+                        p.last_error = None;
+                        p.total_asr_ms = p.total_asr_ms.saturating_add(elapsed_ms);
+                    }
+                    {
+                        let mut rec = rec_asr
+                            .lock()
+                            .ok()
+                            .context("meeting ASR lost its session")?;
+                        if let Some(slot) = rec.chunks.iter_mut().find(|c| c.index == idx) {
+                            slot.status = ChunkStatus::Transcribed;
+                            slot.transcript = Some(text);
+                            slot.error = None;
+                        }
+                        rec.transcript = assemble_chunks_transcript(&rec.chunks);
+                        rec.updated_at = Utc::now();
+                        session.save(&rec)?;
+                    }
+                }
+                Err(msg) => {
+                    if let Ok(mut p) = prog_asr.lock() {
+                        p.in_flight = false;
+                        p.chunks_failed += 1;
+                        p.last_error = Some(msg.clone());
+                        p.total_asr_ms = p.total_asr_ms.saturating_add(elapsed_ms);
+                    }
+                    {
+                        let mut rec = rec_asr
+                            .lock()
+                            .ok()
+                            .context("meeting ASR lost its session")?;
+                        if let Some(slot) = rec.chunks.iter_mut().find(|c| c.index == idx) {
+                            slot.status = ChunkStatus::Failed;
+                            slot.error = Some(msg);
+                        }
+                        rec.updated_at = Utc::now();
+                        session.save(&rec)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    LivePipelineHandles {
+        shared_record,
+        progress,
+        skip_asr,
+        spool_handle,
+        asr_handle,
+    }
+}
+
+fn last_chars(text: &str, max: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() <= max {
+        cleaned
+    } else {
+        format!("…{}", chars[chars.len() - max..].iter().collect::<String>())
+    }
+}
+
+pub(super) enum LiveRecordingResult {
+    Finished {
+        capture: ChunkedCaptureSummary,
+        bookmarks: Vec<MeetingBookmark>,
+    },
+    Discarded,
+}
+
+/// Whether a meeting recording must end without the user asking: a termination signal, the length
+/// cap, or a microphone that stopped working.
+fn meeting_capture_must_stop(capture: &ChunkedAudioCapture) -> bool {
+    termination_requested()
+        || capture.is_limit_hit()
+        || capture.microphone_lost()
+        || capture.buffer_limit_hit()
+}
+
+/// Warnings about how a live meeting recording went, for the meeting record.
+pub(super) fn live_capture_warnings(
+    capture: &ChunkedCaptureSummary,
+    max_duration_secs: u64,
+) -> Vec<String> {
+    let mut warns = Vec::new();
+    if capture.truncated_by_limit {
+        warns.push(format!(
+            "recording stopped at {max_duration_secs}s meeting safety limit"
+        ));
+    }
+    match (&capture.stream_error, capture.microphone_lost) {
+        (Some(se), true) => warns.push(format!(
+            "recording stopped early because the microphone stopped working ({se}); the {} recorded until then were kept",
+            format_human_duration(capture.active_secs)
+        )),
+        (Some(se), false) => warns.push(format!("mic warning: {se}")),
+        (None, _) => {}
+    }
+    if capture.buffer_limit_hit {
+        warns.push("recording stopped early because the disk writer could not keep up".into());
+    }
+    if capture.lost_secs > 0.0 {
+        warns.push(format!(
+            "{:.1}s of audio could not be saved because the chunk writer had stopped",
+            capture.lost_secs
+        ));
+    } else if capture.handoff_overrun && !capture.buffer_limit_hit {
+        warns.push(
+            "writing audio chunks to disk fell behind during the recording; the audio was held in memory until it caught up, and none was lost".to_string(),
+        );
+    }
+    warns
+}
+
+/// Esc or Ctrl-C, the keys that ask before discarding a meeting recording, other than a release.
+pub(super) fn is_meeting_cancel_key(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && matches!(
+            (key.code, key.modifiers),
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+        )
+}
+
+/// What a key press does while the "Press Esc again to discard recording" notice shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfirmDiscardKey {
+    Discard,
+    Finish,
+    /// A cancel key inside [`HELD_KEY_GAP`](crate::application::input::HELD_KEY_GAP) of the previous one: the same key held down, so the
+    /// notice stays and nothing is discarded.
+    StillHeld,
+    Dismiss,
+}
+
+/// Decide a key press while the discard notice shows. Esc or Ctrl-C discards only as a separate
+/// press, more than [`HELD_KEY_GAP`](crate::application::input::HELD_KEY_GAP) after the previous Esc / Ctrl-C event
+/// (`since_previous_cancel_key`), so holding the key that showed the notice does not discard.
+/// Enter finishes and saves; any other key dismisses the notice.
+pub(super) fn confirm_discard_key(
+    key: &KeyEvent,
+    since_previous_cancel_key: Option<Duration>,
+) -> ConfirmDiscardKey {
+    if is_meeting_cancel_key(key) {
+        if is_separate_press(since_previous_cancel_key) {
+            ConfirmDiscardKey::Discard
+        } else {
+            ConfirmDiscardKey::StillHeld
+        }
+    } else if key.code == KeyCode::Enter {
+        ConfirmDiscardKey::Finish
+    } else {
+        ConfirmDiscardKey::Dismiss
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_live_meeting_recording_loop(
+    renderer: &mut InlineRenderer,
+    capture: ChunkedAudioCapture,
+    level_rx: &mut mpsc::UnboundedReceiver<crate::audio::AudioLevel>,
+    ctx: &ResolvedContext,
+    title: &str,
+    live_transcribe: bool,
+    progress: &Arc<Mutex<LiveProgress>>,
+    ui: UiContext,
+) -> anyhow::Result<LiveRecordingResult> {
+    let wave_width = responsive_waveform_width(ui.current_width());
+    let mut meter = WaveformMeter::new(wave_width);
+    let repo_badge = ctx.badge_label();
+    let started_at = Instant::now();
+    let mut paused_duration = Duration::ZERO;
+    let mut pause_started: Option<Instant> = None;
+    let mut bookmarks: Vec<MeetingBookmark> = Vec::new();
+    // `(offset_secs, draft_text)`: the offset is taken when note entry opens, not when it ends.
+    let mut bookmark_input: Option<(f64, String)> = None;
+    let mut confirm_discard = false;
+    let mut last_cancel_key = LastCancelKey::default();
+    let mut status_flash: Option<(String, Instant)> = None;
+
+    if !ui.is_tty {
+        eprintln!("Recording meeting… press Enter to finish or send SIGTERM/Ctrl+C.");
+        level_rx.close();
+        while !meeting_capture_must_stop(&capture) {
+            if crate::poll_prompt_line()? {
+                let _ = crate::read_prompt_line()?;
+                break;
+            }
+        }
+        let capture = capture.stop();
+        if capture.microphone_lost {
+            eprintln!("Recording stopped because the microphone stopped working.");
+        }
+        return Ok(LiveRecordingResult::Finished { capture, bookmarks });
+    }
+
+    let mut rendered_static = false;
+    loop {
+        if meeting_capture_must_stop(&capture) {
+            return Ok(LiveRecordingResult::Finished {
+                capture: capture.stop(),
+                bookmarks,
+            });
+        }
+
+        while let Ok(level) = level_rx.try_recv() {
+            meter.push(level.rms, level.paused);
+        }
+
+        let paused = capture.is_paused();
+        let active_elapsed = if let Some(ps) = pause_started {
+            ps.saturating_duration_since(started_at)
+                .saturating_sub(paused_duration)
+        } else {
+            started_at.elapsed().saturating_sub(paused_duration)
+        };
+
+        if let Some((_, ts)) = &status_flash
+            && ts.elapsed() > Duration::from_secs(4)
+        {
+            status_flash = None;
+        }
+
+        let stream_warn = capture.stream_error();
+        let p = progress.lock().map(|g| g.clone()).unwrap_or_default();
+
+        if ui.animations || !rendered_static {
+            let status_view = MeetingRecordingStatus {
+                title,
+                elapsed: active_elapsed,
+                paused,
+                live_transcribe,
+                chunks_saved: p.chunks_saved,
+                chunks_transcribed: p.chunks_transcribed,
+                chunks_failed: p.chunks_failed,
+                in_flight: p.in_flight,
+                word_count: p.word_count,
+                bookmark_count: bookmarks.len(),
+                last_snippet: p.last_snippet.as_deref(),
+                last_error: p.last_error.as_deref(),
+                stream_warning: stream_warn.as_deref(),
+                disk_writer_behind: capture.handoff_overrun(),
+                bookmark_input: bookmark_input.as_ref().map(|(_, s)| s.as_str()),
+                confirm_discard,
+                flash_message: status_flash.as_ref().map(|(m, _)| m.as_str()),
+            };
+            let frame = render_meeting_recording_frame(
+                &meter,
+                &status_view,
+                repo_badge.as_deref(),
+                ui.color,
+            );
+            renderer.render(&frame)?;
+            rendered_static = true;
+        }
+
+        if event::poll(Duration::from_millis(33))? {
+            let key = match event::read()? {
+                Event::Key(key) => key,
+                Event::Resize(cols, rows) => {
+                    meter.set_width(responsive_waveform_width(usable_size(cols, rows).0));
+                    rendered_static = false;
+                    continue;
+                }
+                _ => continue,
+            };
+            let since_previous_cancel_key =
+                last_cancel_key.since_previous(is_meeting_cancel_key(&key), Instant::now());
+            // Bookmark note entry; recording continues meanwhile.
+            if let Some((captured_offset, ref mut draft)) = bookmark_input {
+                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    continue;
+                }
+                match (key.code, key.modifiers) {
+                    (KeyCode::Enter, _) if key.kind == KeyEventKind::Press => {
+                        let note = draft.trim().to_string();
+                        bookmarks.push(MeetingBookmark {
+                            offset_secs: captured_offset,
+                            note: (!note.is_empty()).then_some(note.clone()),
+                        });
+                        let ts = format_offset_ts(captured_offset);
+                        let label = if note.is_empty() {
+                            format!("★ Bookmarked {ts}")
+                        } else {
+                            format!("★ Bookmarked {ts}: {note}")
+                        };
+                        status_flash = Some((label, Instant::now()));
+                        bookmark_input = None;
+                        rendered_static = false;
+                    }
+                    (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                        bookmark_input = None;
+                        rendered_static = false;
+                    }
+                    (KeyCode::Backspace, _) => {
+                        draft.pop();
+                        rendered_static = false;
+                    }
+                    (KeyCode::Char(c), mods)
+                        if !mods.contains(KeyModifiers::CONTROL)
+                            && !mods.contains(KeyModifiers::ALT)
+                            && draft.chars().count() < 120 =>
+                    {
+                        draft.push(c);
+                        rendered_static = false;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // Controls and discarding act on presses only. Most terminals report a held key's
+            // auto-repeats as presses too; the confirmation below tells those apart by timing.
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+
+            // Recordings of 10 s or more need a second, separate Esc / Ctrl-C to discard.
+            if confirm_discard {
+                match confirm_discard_key(&key, since_previous_cancel_key) {
+                    ConfirmDiscardKey::Discard => {
+                        capture.cancel();
+                        return Ok(LiveRecordingResult::Discarded);
+                    }
+                    ConfirmDiscardKey::Finish => {
+                        return Ok(LiveRecordingResult::Finished {
+                            capture: capture.stop(),
+                            bookmarks,
+                        });
+                    }
+                    ConfirmDiscardKey::StillHeld => {}
+                    ConfirmDiscardKey::Dismiss => {
+                        confirm_discard = false;
+                        rendered_static = false;
+                    }
+                }
+                continue;
+            }
+
+            match (key.code, key.modifiers) {
+                (KeyCode::Enter, _) => {
+                    return Ok(LiveRecordingResult::Finished {
+                        capture: capture.stop(),
+                        bookmarks,
+                    });
+                }
+                (KeyCode::Char(' '), _) => {
+                    let now_paused = capture.toggle_pause();
+                    rendered_static = false;
+                    if now_paused {
+                        pause_started = Some(Instant::now());
+                    } else if let Some(ps) = pause_started.take() {
+                        paused_duration += ps.elapsed();
+                    }
+                }
+                (KeyCode::Char('m'), KeyModifiers::NONE) => {
+                    let offset = active_elapsed.as_secs_f64();
+                    bookmarks.push(MeetingBookmark {
+                        offset_secs: offset,
+                        note: None,
+                    });
+                    status_flash = Some((
+                        format!("★ Bookmarked {}", format_offset_ts(offset)),
+                        Instant::now(),
+                    ));
+                    rendered_static = false;
+                }
+                (KeyCode::Char('M'), _) | (KeyCode::Char('b'), _) | (KeyCode::Char('B'), _) => {
+                    bookmark_input = Some((active_elapsed.as_secs_f64(), String::new()));
+                    rendered_static = false;
+                }
+                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                    if active_elapsed < Duration::from_secs(10) {
+                        capture.cancel();
+                        return Ok(LiveRecordingResult::Discarded);
+                    }
+                    confirm_discard = true;
+                    rendered_static = false;
+                }
+                _ => {}
+            }
+        }
+    }
+}

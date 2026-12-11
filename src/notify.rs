@@ -187,6 +187,7 @@ mod tests {
                 annotation: None,
                 warning: None,
                 prior_state: None,
+                undo: None,
             },
             CommittedItem {
                 kind: CommittedKind::Finding,
@@ -201,6 +202,7 @@ mod tests {
                 annotation: None,
                 warning: None,
                 prior_state: None,
+                undo: None,
             },
             CommittedItem {
                 kind: CommittedKind::Complete,
@@ -215,6 +217,7 @@ mod tests {
                 annotation: None,
                 warning: None,
                 prior_state: None,
+                undo: None,
             },
         ];
 

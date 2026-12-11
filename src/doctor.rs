@@ -11,6 +11,7 @@
 
 use std::ffi::OsString;
 use std::future::Future;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,17 +19,19 @@ use serde::Serialize;
 
 use crate::asr::{AsrClient, AsrError};
 use crate::audio::{MicProbe, encode_mono_wav_i16, probe_microphone};
-use crate::commands::failed_captures_hint;
-use crate::config::{AsrConfig, Config, ConfigSource, LlmConfig, is_valid_env_var_name};
-use crate::http::ConnectFailure;
+use crate::config::{
+    AsrConfig, Config, ConfigSource, LlmConfig, is_valid_env_var_name, looks_like_literal_secret,
+};
+use crate::http::{ConnectFailure, diagnostic_origin};
 use crate::install::detect_integrations;
 use crate::kitty;
 use crate::llm::{LlmClient, LlmError};
 use crate::poll_cancel_key;
+use crate::recovery::failed_captures_hint;
+use crate::recovery::store::count_failed_captures;
 use crate::taskwarrior::{FALLBACK_TASK_DIRS, TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
-use crate::toggle::count_failed_captures;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{CheckStatus, DoctorRow, render_doctor_frame};
+use crate::ui::views::render_doctor_checks;
 use crate::ui::{TerminalGuard, UiContext};
 use crate::worker_log::{last_run_error, worker_log_path};
 
@@ -69,13 +72,24 @@ pub struct DoctorOptions {
     pub state_dir: PathBuf,
 }
 
+/// The state of a diagnostic check. Only final statuses appear in a completed report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Pending,
+    Running,
+    Pass,
+    Warn,
+    Fail,
+}
+
 /// One row of the report, as printed by `doctor --json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheckResult {
     /// The row name (one of the `*_ROW` constants).
     pub name: String,
     /// `pass`, `warn` or `fail`.
-    pub status: String,
+    pub status: CheckStatus,
     pub detail: String,
 }
 
@@ -88,21 +102,53 @@ pub struct DoctorReport {
 }
 
 impl DoctorReport {
+    fn finish(checks: Vec<DoctorCheckResult>) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            checks
+                .iter()
+                .all(|c| !matches!(c.status, CheckStatus::Pending | CheckStatus::Running)),
+            "doctor did not complete all checks"
+        );
+        Ok(Self {
+            all_passed: checks.iter().all(|c| c.status != CheckStatus::Fail),
+            checks,
+        })
+    }
+
+    /// The number of failed checks, independent of presentation and JSON spelling.
+    pub fn failure_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Fail)
+            .count()
+    }
+
     /// The check named `name` (one of the `*_ROW` constants).
     pub fn check(&self, name: &str) -> Option<&DoctorCheckResult> {
         self.checks.iter().find(|c| c.name == name)
     }
 }
 
-/// Names (never values) of the set, non-blank `TASKVOICE_*` variables among `vars`, sorted.
+/// Names (never values) of active `TASKVOICE_*` overrides among `vars`, sorted.
+/// Includes the three variables whose blank value deliberately clears a config setting.
 pub fn taskvoice_env_overrides(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<String> {
+    const CLEAR_ON_BLANK: &[&str] = &[
+        "TASKVOICE_INBOX_TAG",
+        "TASKVOICE_LLM_INSTRUCTIONS",
+        "TASKVOICE_MEETING_DIR",
+    ];
     let mut names: Vec<String> = vars
         .into_iter()
-        .filter(|(_, value)| !value.to_string_lossy().trim().is_empty())
-        .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| name.starts_with("TASKVOICE_"))
+        .filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            if !name.starts_with("TASKVOICE_") {
+                return None;
+            }
+            let non_blank = !value.to_string_lossy().trim().is_empty();
+            (non_blank || CLEAR_ON_BLANK.contains(&name.as_str())).then_some(name)
+        })
         .collect();
     names.sort();
     names.dedup();
@@ -118,23 +164,32 @@ fn check_missing_api_key_env(
     }
     let env_name = api_key_env.map(str::trim).filter(|s| !s.is_empty())?;
     if !is_valid_env_var_name(env_name) {
-        return None;
+        return Some(
+            "api_key_env is not a valid environment variable name — move a literal key to api_key or run `taskvoice init`"
+                .into(),
+        );
+    }
+    if looks_like_literal_secret(env_name) {
+        return Some(
+            "the configured API key variable is unset. Check api_key_env or run `taskvoice init`"
+                .into(),
+        );
     }
     Some(format!(
         "env var `{env_name}` is not set (export {env_name}=... or run `taskvoice init`)"
     ))
 }
 
-fn new_row(rows: &mut Vec<DoctorRow>, label: &str) -> usize {
-    rows.push(DoctorRow {
-        label: label.into(),
+fn new_row(rows: &mut Vec<DoctorCheckResult>, label: &str) -> usize {
+    rows.push(DoctorCheckResult {
+        name: label.into(),
         status: CheckStatus::Pending,
         detail: "waiting…".into(),
     });
     rows.len() - 1
 }
 
-fn set_row(row: &mut DoctorRow, (status, detail): (CheckStatus, String)) {
+fn set_row(row: &mut DoctorCheckResult, (status, detail): (CheckStatus, String)) {
     row.status = status;
     row.detail = detail;
 }
@@ -230,7 +285,10 @@ pub async fn run_doctor_with_options(
 
     // ASR: transcribe a short clip with the configured model, as a capture would.
     rows[asr_row].status = CheckStatus::Running;
-    rows[asr_row].detail = format!("transcribing a test clip via {}…", cfg.asr.base_url);
+    rows[asr_row].detail = format!(
+        "transcribing a test clip via {}…",
+        diagnostic_origin(&cfg.asr.base_url)
+    );
     if let Some(env_err) =
         check_missing_api_key_env(cfg.asr.resolve_api_key(), cfg.asr.api_key_env.as_deref())
     {
@@ -308,30 +366,19 @@ pub async fn run_doctor_with_options(
 
     cleanup_doctor(&mut renderer, &mut guard);
 
-    let report = DoctorReport {
-        all_passed: rows.iter().all(|r| r.status != CheckStatus::Fail),
-        checks: rows
-            .iter()
-            .map(|r| DoctorCheckResult {
-                name: r.label.clone(),
-                status: match r.status {
-                    CheckStatus::Pass => "pass",
-                    CheckStatus::Warn => "warn",
-                    CheckStatus::Fail => "fail",
-                    CheckStatus::Pending => "pending",
-                    CheckStatus::Running => "running",
-                }
-                .to_string(),
-                detail: r.detail.clone(),
-            })
-            .collect(),
-    };
-
+    let report = DoctorReport::finish(rows)?;
+    let mut out = io::stdout().lock();
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
     } else {
-        for line in render_doctor_frame(&rows, 0, ui.stdout_color, false, ui.current_width()) {
-            println!("{line}");
+        for line in render_doctor_checks(
+            &report.checks,
+            0,
+            ui.stdout_color,
+            false,
+            ui.current_width(),
+        ) {
+            writeln!(out, "{line}")?;
         }
     }
 
@@ -463,7 +510,7 @@ fn microphone_verdict(probe: &MicProbe, macos: bool) -> (CheckStatus, String) {
 /// Send a short silent WAV through the real transcription endpoint with the configured model.
 /// Any transcript passes, an empty one included.
 async fn check_asr(client: &AsrClient, cfg: &AsrConfig) -> (CheckStatus, String) {
-    let url = client.transcriptions_url();
+    let url = diagnostic_origin(&client.transcriptions_url());
     let silence = vec![0.0_f32; (ASR_PROBE_SECS * ASR_PROBE_SAMPLE_RATE) as usize];
     let wav = match encode_mono_wav_i16(&silence, ASR_PROBE_SAMPLE_RATE) {
         Ok(wav) => wav,
@@ -522,7 +569,7 @@ async fn check_llm(client: &LlmClient, cfg: &LlmConfig) -> (CheckStatus, String)
     match client.doctor_check().await {
         Ok(msg) => (
             CheckStatus::Pass,
-            format!("{msg} via {}", client.chat_url()),
+            format!("{msg} via {}", diagnostic_origin(&client.chat_url())),
         ),
         Err(e) => (
             CheckStatus::Fail,
@@ -675,7 +722,7 @@ fn cleanup_doctor(renderer: &mut Option<InlineRenderer>, guard: &mut Option<Term
 
 async fn run_with_spinner<T, F>(
     renderer: &mut Option<InlineRenderer>,
-    rows: &[DoctorRow],
+    rows: &[DoctorCheckResult],
     tick: &mut usize,
     ui: UiContext,
     fut: F,
@@ -684,11 +731,11 @@ where
     F: Future<Output = T>,
 {
     if let Some(r) = renderer.as_mut() {
-        let frame = render_doctor_frame(rows, *tick, ui.color, ui.animations, ui.current_width());
+        let frame = render_doctor_checks(rows, *tick, ui.color, ui.animations, ui.current_width());
         let _ = r.render(&frame);
     }
-    if !ui.is_tty || renderer.is_none() {
-        return Some(fut.await);
+    if crate::termination_requested() {
+        return None;
     }
 
     let mut pinned = Box::pin(fut);
@@ -706,7 +753,7 @@ where
                 if ui.animations {
                     *tick = tick.wrapping_add(1);
                     if let Some(r) = renderer.as_mut() {
-                        let frame = render_doctor_frame(rows, *tick, ui.color, true, ui.current_width());
+                        let frame = render_doctor_checks(rows, *tick, ui.color, true, ui.current_width());
                         let _ = r.render(&frame);
                     }
                 }
@@ -736,8 +783,8 @@ mod tests {
         }
     }
 
-    fn status<'a>(report: &'a DoctorReport, name: &str) -> &'a str {
-        &report
+    fn status(report: &DoctorReport, name: &str) -> CheckStatus {
+        report
             .check(name)
             .unwrap_or_else(|| panic!("no {name} row"))
             .status
@@ -799,6 +846,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_also_stops_a_probe_without_a_terminal() {
+        let mut tick = 0;
+        crate::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(true));
+        let result = run_with_spinner(
+            &mut None,
+            &[],
+            &mut tick,
+            UiContext::plain_for_tests(80),
+            async { true },
+        )
+        .await;
+        crate::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(false));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn report_status_and_serialization_are_independent_of_display() {
+        let row = |status| DoctorCheckResult {
+            name: "Synthetic".into(),
+            status,
+            detail: "unrelated text saying fail".into(),
+        };
+        let report =
+            DoctorReport::finish(vec![row(CheckStatus::Warn), row(CheckStatus::Pass)]).unwrap();
+        assert_eq!(report.failure_count(), 0);
+        assert!(report.all_passed);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["checks"][0]["status"],
+            "warn"
+        );
+        let report =
+            DoctorReport::finish(vec![row(CheckStatus::Fail), row(CheckStatus::Fail)]).unwrap();
+        assert_eq!(report.failure_count(), 2);
+        assert!(!report.all_passed);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["checks"][1]["status"],
+            "fail"
+        );
+        assert!(DoctorReport::finish(vec![row(CheckStatus::Running)]).is_err());
+    }
+
+    #[tokio::test]
     async fn doctor_reports_pass_fail_and_missing_api_key_env() {
         let asr = healthy_asr().await;
         let llm = healthy_llm().await;
@@ -828,16 +917,17 @@ mod tests {
 
         if tw_installed {
             assert!(report.all_passed, "report={report:?}");
-            assert_eq!(status(&report, TASKWARRIOR_ROW), "pass");
+            assert_eq!(status(&report, TASKWARRIOR_ROW), CheckStatus::Pass);
             assert!(
                 detail(&report, TASKWARRIOR_ROW).contains('/'),
                 "the resolved binary path is shown: {report:?}"
             );
         }
-        assert_eq!(status(&report, MICROPHONE_ROW), "warn"); // skipped mic
-        assert_eq!(status(&report, ASR_ROW), "pass", "{report:?}");
-        assert!(detail(&report, ASR_ROW).contains("/v1/audio/transcriptions"));
-        assert_eq!(status(&report, LLM_ROW), "pass");
+        assert_eq!(status(&report, MICROPHONE_ROW), CheckStatus::Warn); // skipped mic
+        assert_eq!(status(&report, ASR_ROW), CheckStatus::Pass, "{report:?}");
+        assert!(detail(&report, ASR_ROW).contains(&asr.uri()));
+        assert!(!detail(&report, ASR_ROW).contains("/v1/audio/transcriptions"));
+        assert_eq!(status(&report, LLM_ROW), CheckStatus::Pass);
 
         // Missing api_key_env must explicitly fail even when mock server is reachable.
         let unset_env_cfg = Config {
@@ -865,9 +955,9 @@ mod tests {
         .await
         .unwrap();
         assert!(!env_fail.all_passed);
-        assert_eq!(status(&env_fail, ASR_ROW), "fail");
+        assert_eq!(status(&env_fail, ASR_ROW), CheckStatus::Fail);
         assert!(detail(&env_fail, ASR_ROW).contains("not set"));
-        assert_eq!(status(&env_fail, LLM_ROW), "fail");
+        assert_eq!(status(&env_fail, LLM_ROW), CheckStatus::Fail);
         assert!(detail(&env_fail, LLM_ROW).contains("not set"));
 
         // Failing endpoints surface clean failure statuses.
@@ -895,12 +985,12 @@ mod tests {
         .unwrap();
 
         assert!(!fail_report.all_passed);
-        assert_eq!(status(&fail_report, ASR_ROW), "fail");
+        assert_eq!(status(&fail_report, ASR_ROW), CheckStatus::Fail);
         assert!(
             detail(&fail_report, ASR_ROW).contains("asr.base_url"),
             "{fail_report:?}"
         );
-        assert_eq!(status(&fail_report, LLM_ROW), "fail");
+        assert_eq!(status(&fail_report, LLM_ROW), CheckStatus::Fail);
     }
 
     #[tokio::test]
@@ -927,13 +1017,13 @@ mod tests {
         .unwrap();
 
         // A missing or broken Taskwarrior fails (not warns), with the install pointer.
-        assert_eq!(status(&report, TASKWARRIOR_ROW), "fail");
+        assert_eq!(status(&report, TASKWARRIOR_ROW), CheckStatus::Fail);
         assert!(detail(&report, TASKWARRIOR_ROW).contains("brew install task"));
         assert!(detail(&report, TASKWARRIOR_ROW).contains(TASK_BIN_ENV));
         assert!(!report.all_passed);
         // The ASR and LLM checks pass because the resolved API key is present.
-        assert_eq!(status(&report, ASR_ROW), "pass");
-        assert_eq!(status(&report, LLM_ROW), "pass");
+        assert_eq!(status(&report, ASR_ROW), CheckStatus::Pass);
+        assert_eq!(status(&report, LLM_ROW), CheckStatus::Pass);
     }
 
     #[tokio::test]
@@ -961,7 +1051,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(status(&report, ASR_ROW), "fail", "{report:?}");
+        assert_eq!(status(&report, ASR_ROW), CheckStatus::Fail, "{report:?}");
         let asr_detail = detail(&report, ASR_ROW);
         assert!(
             asr_detail.contains("silent WAV with model `whisper-large-v3`"),
@@ -973,7 +1063,7 @@ mod tests {
             "{asr_detail}"
         );
         assert!(asr_detail.contains("`asr.model`"), "{asr_detail}");
-        assert_eq!(status(&report, LLM_ROW), "pass");
+        assert_eq!(status(&report, LLM_ROW), CheckStatus::Pass);
         assert!(!report.all_passed);
 
         // The request really went to the transcription endpoint, as a multipart upload of a WAV.
@@ -1025,12 +1115,12 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(status(&report, ASR_ROW), "fail");
+        assert_eq!(status(&report, ASR_ROW), CheckStatus::Fail);
         assert!(
             detail(&report, ASR_ROW).contains("rejected model `whisper-large-v3`"),
             "{report:?}"
         );
-        assert_eq!(status(&report, LLM_ROW), "fail");
+        assert_eq!(status(&report, LLM_ROW), CheckStatus::Fail);
         let llm_detail = detail(&report, LLM_ROW);
         assert!(
             llm_detail.contains("chat request with model `qwen3`"),
@@ -1175,17 +1265,17 @@ mod tests {
                 INTEGRATIONS_ROW
             ]
         );
-        assert_eq!(status(&fresh, CONFIG_ROW), "warn");
+        assert_eq!(status(&fresh, CONFIG_ROW), CheckStatus::Warn);
         assert!(detail(&fresh, CONFIG_ROW).contains("`.taskvoice.toml` in /repo"));
         assert!(detail(&fresh, CONFIG_ROW).contains("TASKVOICE_ASR_BASE_URL"));
-        assert_eq!(status(&fresh, RETRY_ROW), "pass");
+        assert_eq!(status(&fresh, RETRY_ROW), CheckStatus::Pass);
         assert_eq!(detail(&fresh, RETRY_ROW), "none waiting");
-        assert_eq!(status(&fresh, WORKER_ROW), "pass");
+        assert_eq!(status(&fresh, WORKER_ROW), CheckStatus::Pass);
         assert!(detail(&fresh, WORKER_ROW).contains("no hotkey captures yet"));
 
         // Two failed captures and a worker run that logged an error.
-        crate::toggle::save_failed_audio(tmp.path(), b"RIFF-one").unwrap();
-        crate::toggle::save_failed_audio(tmp.path(), b"RIFF-two").unwrap();
+        crate::recovery::store::save_failed_audio(tmp.path(), b"RIFF-one").unwrap();
+        crate::recovery::store::save_failed_audio(tmp.path(), b"RIFF-two").unwrap();
         let log = worker_log_path(tmp.path());
         fs::write(
             &log,
@@ -1201,12 +1291,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(status(&after, RETRY_ROW), "warn");
+        assert_eq!(status(&after, RETRY_ROW), CheckStatus::Warn);
         assert_eq!(
             detail(&after, RETRY_ROW),
             "2 failed captures waiting — run `taskvoice retry`"
         );
-        assert_eq!(status(&after, WORKER_ROW), "warn");
+        assert_eq!(status(&after, WORKER_ROW), CheckStatus::Warn);
         let worker = detail(&after, WORKER_ROW);
         assert!(
             worker.contains("taskwarrior binary `task` not found"),
@@ -1214,5 +1304,21 @@ mod tests {
         );
         assert!(worker.contains("2026-12-03T08:00:02"), "{worker}");
         assert!(worker.contains(&log.display().to_string()), "{worker}");
+    }
+
+    #[test]
+    fn doctor_flags_pasted_secret_in_api_key_env_and_lists_blank_clearing_overrides() {
+        let diag = check_missing_api_key_env(None, Some("sk-proj-secret123")).unwrap();
+        assert!(!diag.contains("sk-proj-secret123"));
+        assert!(diag.contains("api_key_env"));
+
+        let vars = vec![
+            (OsString::from("TASKVOICE_INBOX_TAG"), OsString::from("")),
+            (OsString::from("TASKVOICE_ASR_MODEL"), OsString::from("")),
+        ];
+        assert_eq!(
+            taskvoice_env_overrides(vars),
+            vec!["TASKVOICE_INBOX_TAG".to_string()]
+        );
     }
 }

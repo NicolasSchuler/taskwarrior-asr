@@ -15,7 +15,8 @@ use std::process::{Command, Stdio};
 
 use chrono::Utc;
 use serde_json::{Value, json};
-use tempfile::TempDir;
+mod support;
+use support::{IsolatedEnv, task_installed};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
@@ -33,161 +34,6 @@ impl Match for BodyBytesContains {
             .body
             .windows(self.0.len())
             .any(|window| window == self.0.as_slice())
-    }
-}
-
-fn taskvoice_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_taskvoice"))
-}
-
-fn task_installed() -> bool {
-    let ok = Command::new("task")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok && std::env::var_os("CI").is_some() {
-        panic!("Taskwarrior (`task`) is required in CI; refusing to skip integration tests");
-    }
-    if !ok {
-        // Written straight to the stderr handle so the test harness does not capture it.
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED (task not installed): integration test needs Taskwarrior"
-        );
-    }
-    ok
-}
-
-struct IsolatedEnv {
-    _tmp: TempDir,
-    repo: PathBuf,
-    state_dir: PathBuf,
-    config_path: PathBuf,
-    taskrc: PathBuf,
-    taskdata: PathBuf,
-}
-
-impl IsolatedEnv {
-    fn new(asr_url: &str, llm_url: &str) -> Self {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("paper-ablation");
-        let state_dir = tmp.path().join("state");
-        let taskdata = tmp.path().join("taskdata");
-        let taskrc = tmp.path().join("taskrc");
-        let config_path = tmp.path().join("config.toml");
-
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&taskdata).unwrap();
-        fs::write(&taskrc, format!("data.location={}\n", taskdata.display())).unwrap();
-
-        let status = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .expect("git init");
-        assert!(status.success());
-
-        // Create an initial commit so `git rev-parse --short HEAD` yields branch@sha provenance.
-        fs::write(repo.join("README.md"), "# paper-ablation\n").unwrap();
-        assert!(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "add",
-                    "README.md",
-                ])
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "init",
-                ])
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        fs::write(
-            repo.join(".taskvoice.toml"),
-            r#"
-project = "paper.ablation"
-tags = ["research"]
-vocabulary = ["RoPE", "FlashAttention-3"]
-sync_markdown = ".taskvoice/TASKS.md"
-"#,
-        )
-        .unwrap();
-
-        fs::write(
-            &config_path,
-            format!(
-                r#"
-vocabulary = ["Taskwarrior"]
-
-[asr]
-base_url = "{asr_url}"
-model = "whisper-large-v3"
-timeout_secs = 15
-
-[llm]
-base_url = "{llm_url}"
-model = "qwen3"
-timeout_secs = 15
-
-[behavior]
-default_due_time = "23:59:59"
-auto_detect_repo = true
-notify = false
-finding_tag = "finding"
-attach_git_context = true
-record_metrics = true
-"#
-            ),
-        )
-        .unwrap();
-
-        Self {
-            _tmp: tmp,
-            repo,
-            state_dir,
-            config_path,
-            taskrc,
-            taskdata,
-        }
-    }
-
-    fn cmd(&self) -> Command {
-        let mut c = Command::new(taskvoice_bin());
-        // Scrub any inherited TASKVOICE_* environment variables from the developer shell.
-        for (k, _) in std::env::vars() {
-            if k.starts_with("TASKVOICE_") {
-                c.env_remove(k);
-            }
-        }
-        c.current_dir(&self.repo)
-            .env("TASKVOICE_CONFIG", &self.config_path)
-            .env("TASKVOICE_STATE_DIR", &self.state_dir)
-            .env("TASKRC", &self.taskrc)
-            .env("TASKDATA", &self.taskdata)
-            .env("NO_COLOR", "1");
-        c
     }
 }
 
@@ -908,6 +754,12 @@ meetings_dir = ".taskvoice/meetings"
     let tx_res: Value = serde_json::from_slice(&tx_out.stdout).unwrap();
     let design_id = tx_res["meeting"]["id"].as_str().unwrap().to_string();
     assert!(tx_res["committed_batch"].is_null());
+    let runs = taskvoice::perf::load_perf_records(&env.state_dir);
+    assert_eq!(
+        runs.last().unwrap().task_calls,
+        3,
+        "pending, projects and tags"
+    );
 
     // `taskvoice meeting list --json` lists both meetings newest-first.
     let list_out = env
@@ -1302,14 +1154,25 @@ fn today_plain_renders_15_tasks_and_counts_native_waiting_tasks() {
     }
 
     let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
-    for n in 1..=15 {
-        let out = env
-            .cmd()
-            .args(["add", &format!("Ready task #{n:02}"), "--json"])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-    }
+    // Keep a CLI addition for each status. The other rows only exercise list length.
+    let rows: Vec<_> = (1..=14)
+        .map(|n| {
+            json!({
+                "uuid": format!("00000000-0000-4000-8000-{n:012}"),
+                "project": "paper.ablation",
+                "description": format!("Ready task #{n:02}"),
+                "entry": "20250101T000000Z",
+                "status": "pending"
+            })
+        })
+        .collect();
+    env.import_tasks(&rows);
+    let ready_out = env
+        .cmd()
+        .args(["add", "Ready task #15", "--json"])
+        .output()
+        .unwrap();
+    assert!(ready_out.status.success(), "{ready_out:?}");
     let wait_out = env
         .cmd()
         .args([
@@ -2558,6 +2421,71 @@ fn task_substitute(env: &IsolatedEnv, script: &str) -> PathBuf {
     fs::write(&task, script).unwrap();
     fs::set_permissions(&task, fs::Permissions::from_mode(0o755)).unwrap();
     task
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn metrics_match_native_calls_for_automatic_capture_items_retry_and_ask() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    let items = r#"{"items":[{"kind":"todo","description":"Verify the timing report"}]}"#;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message":{"content":items}}]
+        })))
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let task = task_substitute(
+        &env,
+        r#"#!/bin/sh
+echo "$*" >> "$TASKVOICE_STATE_DIR/native-calls"
+exec task "$@"
+"#,
+    );
+    let queue = env.state_dir.join("failed");
+    fs::create_dir_all(&queue).unwrap();
+    fs::write(queue.join("saved.items.json"), items).unwrap();
+    for args in [
+        &["text", "Verify the timing report", "--plain", "--yes"][..],
+        &["retry", "--yes", "--json"],
+        &["ask", "What needs checking?", "--plain", "--timings"],
+    ] {
+        let log = env.state_dir.join("native-calls");
+        fs::write(&log, "").unwrap();
+        let out = env
+            .cmd()
+            .args(args)
+            .env("TASKVOICE_TASK_BIN", &task)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        let calls = fs::read_to_string(log).unwrap();
+        let records = taskvoice::perf::load_perf_records(&env.state_dir);
+        let rec = records.last().unwrap();
+        assert_eq!(rec.task_calls, calls.lines().count(), "{args:?} {calls}");
+        assert!(rec.ms.snapshot.is_some());
+        assert_eq!(rec.ms.llm.is_some(), args[0] != "retry");
+        if args[0] == "ask" {
+            assert_eq!(rec.task_calls, 2);
+            assert!(rec.ms.commit.is_none());
+            let timing = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                timing.contains("snapshot ")
+                    && timing.contains("llm ")
+                    && timing.contains("2 task calls"),
+                "{timing}"
+            );
+        } else {
+            // Only Markdown sync needs completed findings on these paths.
+            assert_eq!(calls.matches("status:completed").count(), 1, "{calls}");
+            assert_eq!(calls.matches("status:pending").count(), 2, "{calls}");
+            assert!(rec.ms.sync_md.is_some() && rec.ms.commit.is_some());
+        }
+    }
 }
 
 #[cfg(unix)]

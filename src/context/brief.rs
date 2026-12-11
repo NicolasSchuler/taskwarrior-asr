@@ -1,0 +1,372 @@
+//! Project-level task queries, Markdown rendering and optional repository mirror.
+use super::ResolvedContext;
+use crate::state::write_file_atomic_preserving_mode;
+use crate::taskwarrior::{TaskwarriorClient, TwTask, short_id};
+use chrono::{DateTime, Local, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Component, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectBrief {
+    pub generated_at: DateTime<Local>,
+    pub project: Option<String>,
+    pub finding_tag: String,
+    pub todos: Vec<BriefTask>,
+    pub findings: Vec<BriefFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefTask {
+    pub id: Option<u64>,
+    pub uuid: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub project: Option<String>,
+    pub due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgency: Option<f64>,
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefFinding {
+    pub uuid: String,
+    pub description: String,
+    pub project: Option<String>,
+    pub logged_at: Option<String>,
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<String>,
+}
+
+impl From<&TwTask> for BriefTask {
+    fn from(t: &TwTask) -> Self {
+        Self {
+            id: t.id.filter(|id| *id > 0),
+            uuid: t.uuid.clone(),
+            description: t.description.clone(),
+            status: Some(t.status.clone()),
+            project: t.project.clone(),
+            due: t.due_iso(),
+            wait: t.wait_iso(),
+            start: t.start_iso(),
+            entry: t.entry_iso(),
+            priority: t.priority.clone(),
+            urgency: t.urgency,
+            tags: t.tags.clone(),
+            annotations: t
+                .annotations
+                .iter()
+                .map(|a| a.description.clone())
+                .collect(),
+        }
+    }
+}
+
+impl From<&TwTask> for BriefFinding {
+    fn from(t: &TwTask) -> Self {
+        Self {
+            uuid: t.uuid.clone(),
+            description: t.description.clone(),
+            project: t.project.clone(),
+            logged_at: t.end_iso().or_else(|| t.entry_iso()),
+            tags: t.tags.clone(),
+            annotations: t
+                .annotations
+                .iter()
+                .map(|a| a.description.clone())
+                .collect(),
+        }
+    }
+}
+
+/// How far back, in days, "recent" findings reach: the project brief and the findings a capture
+/// compares new items against leave out findings completed longer ago. A year keeps a paused
+/// project's findings in its brief, while `task export` stays small on stores that collect
+/// findings over many years.
+pub const RECENT_FINDINGS_WINDOW_DAYS: i64 = 365;
+
+/// The earliest completion time of a finding that counts as recent at `now`.
+pub fn recent_findings_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::days(RECENT_FINDINGS_WINDOW_DAYS)
+}
+
+/// Open (non-waiting) todos of `project`, most urgent first, and up to `findings_limit` findings
+/// completed within [`RECENT_FINDINGS_WINDOW_DAYS`], newest first.
+pub fn build_project_brief(
+    tw: &TaskwarriorClient,
+    project: Option<&str>,
+    finding_tag: &str,
+    include_findings: bool,
+    findings_limit: usize,
+) -> anyhow::Result<ProjectBrief> {
+    let mut todos = tw.export_tasks(project, Some("pending"), None)?;
+    // Exclude waiting tasks from the active open TODO list.
+    todos.retain(|t| t.status != "waiting" && !t.is_waiting_now());
+    todos.sort_by(|a, b| {
+        b.urgency
+            .unwrap_or(0.0)
+            .total_cmp(&a.urgency.unwrap_or(0.0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let findings = if include_findings {
+        // Newest first, within the recent-findings window.
+        let mut logged = tw.export_completed_since(
+            project,
+            Some(finding_tag),
+            recent_findings_cutoff(Utc::now()),
+        )?;
+        logged.truncate(findings_limit);
+        logged.iter().map(BriefFinding::from).collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(ProjectBrief {
+        generated_at: Local::now(),
+        project: project.map(ToString::to_string),
+        finding_tag: finding_tag.to_string(),
+        todos: todos.iter().map(BriefTask::from).collect(),
+        findings,
+    })
+}
+
+/// Strip ANSI escape sequences and C0/C1 control characters from untrusted text
+/// so Markdown briefs remain strictly ANSI-free and clean.
+pub fn sanitize_plain_text(raw: &str) -> String {
+    let stripped = crate::text::strip_ansi(raw);
+    stripped
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Render an ANSI-free Markdown brief suitable for coding agents, `taskvoice context`,
+/// MCP `taskvoice://context/current`, and `sync_markdown`.
+/// Uses explicit ISO dates and a `Generated:` header so cached mirrors never go misleadingly stale.
+pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
+    let mut out = String::new();
+    let scope = sanitize_plain_text(brief.project.as_deref().unwrap_or("all projects"));
+    let finding_tag = sanitize_plain_text(&brief.finding_tag);
+    out.push_str(&format!("# Taskvoice Context ({scope})\n"));
+    out.push_str(&format!(
+        "_Generated: {}_\n\n",
+        brief.generated_at.format("%Y-%m-%d %H:%M %Z")
+    ));
+
+    out.push_str(&format!("## Open TODOs ({})\n", brief.todos.len()));
+    if brief.todos.is_empty() {
+        out.push_str("_No open TODOs._\n");
+    } else {
+        for task in &brief.todos {
+            let id_prefix = task.id.map(|id| format!("#{id} ")).unwrap_or_default();
+            let active_mark = if task.start.is_some() { "▶ " } else { "" };
+            let mut meta = Vec::new();
+            let short_uuid = sanitize_plain_text(short_id(&task.uuid));
+            meta.push(format!("uuid:{short_uuid}"));
+            if brief.project.is_none()
+                && let Some(p) = &task.project
+            {
+                meta.push(format!("proj:{}", sanitize_plain_text(p)));
+            }
+            if let Some(due) = &task.due {
+                let clean_due = sanitize_plain_text(due);
+                let due_display = clean_due.get(..10).unwrap_or(&clean_due);
+                meta.push(format!("due:{due_display}"));
+            }
+            if let Some(prio) = &task.priority {
+                meta.push(format!("P:{}", sanitize_plain_text(prio)));
+            }
+            for tag in &task.tags {
+                meta.push(format!("#{}", sanitize_plain_text(tag)));
+            }
+            let desc = sanitize_plain_text(&task.description);
+            out.push_str(&format!(
+                "- [ ] {active_mark}{id_prefix}{desc} ({})\n",
+                meta.join(" · ")
+            ));
+            for note in &task.annotations {
+                out.push_str(&format!("  - {}\n", sanitize_plain_text(note)));
+            }
+        }
+    }
+
+    if !brief.findings.is_empty() {
+        out.push_str(&format!(
+            "\n## Recent Findings (+{}, {})\n",
+            finding_tag,
+            brief.findings.len()
+        ));
+        for finding in &brief.findings {
+            let clean_date = finding
+                .logged_at
+                .as_deref()
+                .map(sanitize_plain_text)
+                .unwrap_or_else(|| "unknown".into());
+            let date = clean_date.get(..10).unwrap_or(&clean_date);
+            let extra_tags: Vec<String> = finding
+                .tags
+                .iter()
+                .filter(|t| t.as_str() != brief.finding_tag)
+                .map(|t| format!("#{}", sanitize_plain_text(t)))
+                .collect();
+            let mut prefix = format!("- [{date}]");
+            if brief.project.is_none()
+                && let Some(p) = &finding.project
+            {
+                prefix.push_str(&format!(" [{}]", sanitize_plain_text(p)));
+            }
+            let desc = sanitize_plain_text(&finding.description);
+            if extra_tags.is_empty() {
+                out.push_str(&format!("{prefix} {desc}\n"));
+            } else {
+                out.push_str(&format!("{prefix} {desc} ({})\n", extra_tags.join(" ")));
+            }
+            for note in &finding.annotations {
+                out.push_str(&format!("  - {}\n", sanitize_plain_text(note)));
+            }
+        }
+    }
+
+    out
+}
+
+/// Most findings written to the `sync_markdown` mirror.
+const SYNC_MARKDOWN_FINDINGS_LIMIT: usize = 25;
+
+/// Atomically write the Markdown brief to `ctx.sync_markdown` if configured in `.taskvoice.toml`.
+/// - Skips cross-project sync when an explicit `-p` override targets a different project than the repo.
+/// - Refuses to overwrite a pre-existing file that was not generated by taskvoice.
+/// - Re-verifies containment & symlink safety immediately before writing.
+pub fn sync_markdown_if_configured(
+    ctx: &ResolvedContext,
+    tw: &TaskwarriorClient,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(target) = &ctx.sync_markdown else {
+        return Ok(None);
+    };
+    // A repository mirror always needs a concrete, matching project. Two
+    // missing names would otherwise match and export the entire workspace.
+    if ctx.project.is_none() || ctx.project != ctx.repo_default_project {
+        return Ok(None);
+    }
+
+    let brief = build_project_brief(
+        tw,
+        ctx.project.as_deref(),
+        &ctx.finding_tag,
+        true,
+        SYNC_MARKDOWN_FINDINGS_LIMIT,
+    )?;
+    let markdown = render_brief_markdown(&brief);
+
+    // Re-verify containment, symlink safety, and ownership before reading or creating directories.
+    let write_target = if let Some(root) = &ctx.repo_root {
+        let canon_root = root.canonicalize()?;
+        let rel = target
+            .strip_prefix(&canon_root)
+            .or_else(|_| target.strip_prefix(root))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "refusing to write sync_markdown outside repository root: {}",
+                    target.display()
+                )
+            })?;
+        let rel_str = rel.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing to write sync_markdown with non-UTF-8 path: {}",
+                target.display()
+            )
+        })?;
+        let safe_target = super::resolve_safe_sync_markdown(&canon_root, rel_str)
+            .map_err(|reason| anyhow::anyhow!("refusing to write sync_markdown: {reason}"))?;
+
+        match fs::symlink_metadata(&safe_target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "refusing to write sync_markdown through symlink {}",
+                        safe_target.display()
+                    );
+                }
+                if meta.is_file() {
+                    let existing = fs::read_to_string(&safe_target).map_err(|e| {
+                        anyhow::anyhow!(
+                            "refusing to overwrite {}: could not verify taskvoice header ({e})",
+                            safe_target.display()
+                        )
+                    })?;
+                    let trimmed = existing.trim_start();
+                    if !trimmed.is_empty() && !trimmed.starts_with("# Taskvoice Context (") {
+                        anyhow::bail!(
+                            "refusing to overwrite non-taskvoice file {} (delete or point sync_markdown at a dedicated .md file)",
+                            safe_target.display()
+                        );
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        if let Some(rel_parent) = rel.parent() {
+            let mut dir = canon_root.clone();
+            for comp in rel_parent.components() {
+                if let Component::Normal(seg) = comp {
+                    dir.push(seg);
+                    match fs::symlink_metadata(&dir) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            anyhow::bail!(
+                                "refusing to write sync_markdown through symlinked directory {}",
+                                dir.display()
+                            );
+                        }
+                        Ok(meta) if !meta.is_dir() => {
+                            anyhow::bail!(
+                                "sync_markdown parent {} is not a directory",
+                                dir.display()
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            fs::create_dir(&dir)?;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            let canon_parent = dir.canonicalize()?;
+            if !canon_parent.starts_with(&canon_root) {
+                anyhow::bail!(
+                    "refusing to write sync_markdown outside repository root: {}",
+                    safe_target.display()
+                );
+            }
+        }
+        safe_target
+    } else {
+        target.clone()
+    };
+
+    write_file_atomic_preserving_mode(&write_target, markdown.as_bytes(), false)?;
+    Ok(Some(write_target))
+}

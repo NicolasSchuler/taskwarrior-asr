@@ -1,0 +1,326 @@
+//! Native read-only queries. All exports disable garbage collection and recurrence.
+use super::ExportedTask;
+use super::{
+    ProjectSummaryRow, TW_UTC_FORMAT, TaskwarriorClient, TaskwarriorError, TwTask,
+    project_matches_scope, sanitize_project, sanitize_tag, validate_task_identifier,
+};
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
+
+impl TaskwarriorClient {
+    /// Export tasks matching optional project (exact + subprojects, never sibling prefix),
+    /// status (`pending` | `completed` | `waiting` | `all`), and tag.
+    /// Read-only safe: disables GC and recurrence synthesis and pins `rc.json.array=on`.
+    pub fn export_tasks(
+        &self,
+        project: Option<&str>,
+        status: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Vec<TwTask>, TaskwarriorError> {
+        self.export_tasks_filtered(project, status, tag, None)
+    }
+
+    /// Completed tasks (carrying `tag`, when given) completed at or after `since`, newest first
+    /// (see [`TwTask::completed_at`]).
+    ///
+    /// `task export` lists tasks in the order they were added, and a store collects years of
+    /// them, so the cutoff is also passed to Taskwarrior to keep the export small. That filter
+    /// starts a day early, so that no time-zone or rounding difference in Taskwarrior's date
+    /// handling can leave a task out; the cutoff applied here afterwards decides.
+    pub fn export_completed_since(
+        &self,
+        project: Option<&str>,
+        tag: Option<&str>,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TwTask>, TaskwarriorError> {
+        // Native date parsing can run for every stored task. Unix seconds avoid
+        // that cost. For very old lookbacks omit the hint rather than asking
+        // Taskwarrior to interpret a short or negative number as a date.
+        let prefilter = since
+            .checked_sub_days(chrono::Days::new(1))
+            .map(|from| from.timestamp())
+            .filter(|seconds| *seconds >= 1_000_000_000)
+            .map(|seconds| format!("(end.after:{seconds} or entry.after:{seconds})"));
+        let mut tasks =
+            self.export_tasks_filtered(project, Some("completed"), tag, prefilter.as_deref())?;
+        let cutoff = since.format(TW_UTC_FORMAT).to_string();
+        tasks.retain(|t| t.completed_at() >= cutoff.as_str());
+        tasks.sort_by(|a, b| b.completed_at().cmp(a.completed_at()));
+        Ok(tasks)
+    }
+
+    /// [`Self::export_tasks`] with an extra raw Taskwarrior filter expression (one argument).
+    pub(super) fn export_tasks_filtered(
+        &self,
+        project: Option<&str>,
+        status: Option<&str>,
+        tag: Option<&str>,
+        extra_filter: Option<&str>,
+    ) -> Result<Vec<TwTask>, TaskwarriorError> {
+        let mut args = vec![
+            "rc.verbose=nothing".to_string(),
+            "rc.json.array=on".to_string(),
+            "rc.gc=0".to_string(),
+            "rc.recurrence=no".to_string(),
+        ];
+        let mut scope_project: Option<String> = None;
+        if let Some(raw_proj) = project {
+            let trimmed = raw_proj.trim();
+            if !trimmed.is_empty() {
+                let p =
+                    sanitize_project(trimmed).ok_or_else(|| TaskwarriorError::InvalidFilter {
+                        field: "project",
+                        raw: raw_proj.to_string(),
+                    })?;
+                // Push down `project:<p>` to narrow Taskwarrior's query, then enforce exact
+                // `p` or dot-delimited subproject `p.*` isolation in Rust (Taskwarrior's
+                // `project:` and `project.startswith:` treat `.` as regex/prefix wildcards).
+                args.push(format!("project:{p}"));
+                scope_project = Some(p);
+            }
+        }
+        if let Some(st) = status {
+            match st {
+                "pending" | "completed" | "deleted" | "waiting" => {
+                    args.push(format!("status:{st}"));
+                }
+                "all" => {}
+                other => {
+                    return Err(TaskwarriorError::InvalidFilter {
+                        field: "status",
+                        raw: other.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(raw_tag) = tag {
+            let trimmed = raw_tag.trim();
+            if !trimmed.is_empty() {
+                let t = sanitize_tag(trimmed).ok_or_else(|| TaskwarriorError::InvalidFilter {
+                    field: "tag",
+                    raw: raw_tag.to_string(),
+                })?;
+                args.push(format!("+{t}"));
+            }
+        }
+        if let Some(filter) = extra_filter {
+            args.push(filter.to_string());
+        }
+        args.push("export".to_string());
+
+        let out = self.run_raw(&args)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(TaskwarriorError::CommandFailed {
+                code: out.status.code(),
+                stderr,
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tasks: Vec<TwTask> = serde_json::from_str(trimmed)?;
+        if let Some(ref scope) = scope_project {
+            tasks.retain(|t| project_matches_scope(t.project.as_deref(), scope));
+        }
+        Ok(tasks)
+    }
+
+    /// Fetch a single task by numeric ID or UUID without running GC.
+    pub fn fetch_task(&self, id_or_uuid: &str) -> Result<Option<TwTask>, TaskwarriorError> {
+        Ok(self.fetch_export(id_or_uuid)?.map(|row| row.task))
+    }
+
+    pub(crate) fn fetch_export(
+        &self,
+        id_or_uuid: &str,
+    ) -> Result<Option<ExportedTask>, TaskwarriorError> {
+        let validated = validate_task_identifier(id_or_uuid)?;
+        let args = vec![
+            "rc.verbose=nothing".to_string(),
+            "rc.json.array=on".to_string(),
+            "rc.gc=0".to_string(),
+            "rc.recurrence=no".to_string(),
+            validated.clone(),
+            "export".to_string(),
+        ];
+        let out = self.run_raw(&args)?;
+        if !out.status.success() {
+            return Err(TaskwarriorError::CommandFailed {
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let tasks: Vec<ExportedTask> = serde_json::from_str(&trimmed)?;
+        let numeric = validated.parse::<u64>().ok();
+        Ok(tasks.into_iter().find(|row| {
+            let task = &row.task;
+            if let Some(id) = numeric {
+                task.id == Some(id)
+            } else {
+                task.uuid.eq_ignore_ascii_case(&validated)
+            }
+        }))
+    }
+
+    /// Resolve a numeric ID or UUID to `(canonical_uuid, id, description)`.
+    pub fn resolve_task_identity(
+        &self,
+        id_or_uuid: &str,
+    ) -> Result<(String, Option<u64>, String), TaskwarriorError> {
+        let validated = validate_task_identifier(id_or_uuid)?;
+        if let Some(task) = self.fetch_task(&validated)? {
+            return Ok((task.uuid, task.id.filter(|&v| v > 0), task.description));
+        }
+        Err(TaskwarriorError::CommandFailed {
+            code: Some(1),
+            stderr: format!("task `{validated}` not found"),
+        })
+    }
+
+    /// List existing projects from Taskwarrior.
+    pub fn list_projects(&self) -> Result<Vec<String>, TaskwarriorError> {
+        Ok(self
+            .run_read_query("_projects")?
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect())
+    }
+
+    /// List existing tags from Taskwarrior (excluding virtual tags).
+    pub fn list_tags(&self) -> Result<Vec<String>, TaskwarriorError> {
+        Ok(self
+            .run_read_query("_tags")?
+            .lines()
+            .filter_map(sanitize_tag)
+            .collect())
+    }
+
+    /// Run a read-only helper command such as `_projects` and return its standard output.
+    fn run_read_query(&self, command: &str) -> Result<String, TaskwarriorError> {
+        let args = vec![
+            "rc.verbose=nothing".to_string(),
+            "rc.gc=0".to_string(),
+            "rc.recurrence=no".to_string(),
+            command.to_string(),
+        ];
+        let out = self.run_raw(&args)?;
+        if !out.status.success() {
+            return Err(TaskwarriorError::CommandFailed {
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Fetch both open statuses in a single snapshot. A waiting task can be
+    /// reported as pending with a future wait date, or with status waiting.
+    pub(crate) fn export_open_tasks(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Vec<TwTask>, TaskwarriorError> {
+        let mut tasks = self.export_tasks_filtered(
+            project,
+            None,
+            None,
+            Some("(status:pending or status:waiting)"),
+        )?;
+        let mut seen = HashSet::with_capacity(tasks.len());
+        tasks.retain(|t| seen.insert(t.uuid.clone()));
+        Ok(tasks)
+    }
+
+    /// Summarize pending/active/overdue/waiting/stale counts grouped by project across all projects.
+    pub fn project_summaries(&self) -> Result<Vec<ProjectSummaryRow>, TaskwarriorError> {
+        let tasks = self.export_open_tasks(None)?;
+        let now = Utc::now();
+        let mut map: HashMap<String, ProjectSummaryRow> = HashMap::new();
+
+        for t in tasks {
+            let key = t.project.clone().unwrap_or_else(|| "(global)".to_string());
+            let row = map.entry(key.clone()).or_insert(ProjectSummaryRow {
+                project: key,
+                open: 0,
+                active: 0,
+                overdue: 0,
+                waiting: 0,
+                stale: 0,
+            });
+            if t.status == "waiting" || t.is_waiting_at(now) {
+                row.waiting += 1;
+            } else {
+                row.open += 1;
+                if t.is_active() {
+                    row.active += 1;
+                }
+                if t.is_overdue_at(now) {
+                    row.overdue += 1;
+                }
+                if !t.is_active() && t.untouched_days(now).unwrap_or(0) >= 14 {
+                    row.stale += 1;
+                }
+            }
+        }
+
+        let mut rows: Vec<ProjectSummaryRow> = map.into_values().collect();
+        rows.sort_by(|a, b| {
+            b.overdue
+                .cmp(&a.overdue)
+                .then_with(|| b.active.cmp(&a.active))
+                .then_with(|| b.open.cmp(&a.open))
+                .then_with(|| a.project.cmp(&b.project))
+        });
+        Ok(rows)
+    }
+
+    /// Batch-resolve working numeric IDs for multiple UUIDs in a single `task export` call.
+    ///
+    /// Each UUID is its own filter argument: Taskwarrior 3.x rejects or misparses a single
+    /// comma-joined UUID list (`Cannot subtract strings`). A UUID missing from the result simply
+    /// has no working ID (e.g. it was already completed); a failed export is an error.
+    pub(crate) fn fetch_by_uuids(
+        &self,
+        uuids: &[String],
+    ) -> Result<HashMap<String, ExportedTask>, TaskwarriorError> {
+        if uuids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut args = vec![
+            "rc.verbose=nothing".to_string(),
+            "rc.json.array=on".to_string(),
+            "rc.gc=0".to_string(),
+            "rc.recurrence=no".to_string(),
+        ];
+        for uuid in uuids {
+            args.push(validate_task_identifier(uuid)?);
+        }
+        args.push("export".to_string());
+        let out = self.run_raw(&args)?;
+        if !out.status.success() {
+            return Err(TaskwarriorError::CommandFailed {
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let tasks: Vec<ExportedTask> = serde_json::from_str(trimmed)?;
+        Ok(tasks
+            .into_iter()
+            .map(|task| (task.task.uuid.to_ascii_lowercase(), task))
+            .collect())
+    }
+}

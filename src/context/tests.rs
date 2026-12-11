@@ -1,0 +1,501 @@
+use super::*;
+use crate::taskwarrior::TaskwarriorClient;
+use chrono::Local;
+use tempfile::TempDir;
+
+#[test]
+fn repo_config_names_unknown_keys_and_knows_every_field() {
+    let tmp = TempDir::new().unwrap();
+    let every_field = RepoConfig::all_fields_exemplar();
+    let path = tmp.path().join(".taskvoice.toml");
+    fs::write(&path, toml::to_string(&every_field).unwrap()).unwrap();
+    let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
+    assert_eq!(warning, None);
+    assert_eq!(loaded, Some(every_field));
+
+    fs::write(
+        &path,
+        "project = \"paper\"\nprojct = \"x\"\n[llm]\nmodel = \"y\"\n",
+    )
+    .unwrap();
+    let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
+    let warning = warning.expect("unknown keys are reported");
+    assert!(
+        warning.contains("key `projct` (did you mean `project`?)"),
+        "{warning}"
+    );
+    assert!(warning.contains("table `[llm]`"), "{warning}");
+    assert!(warning.contains(".taskvoice.toml"), "{warning}");
+    assert!(
+        warning.ends_with(" are not taskvoice settings and are ignored"),
+        "{warning}"
+    );
+    assert_eq!(loaded.unwrap().project.as_deref(), Some("paper"));
+
+    fs::write(&path, "project = \"paper\"\nprojct = \"x\"\n").unwrap();
+    let (_, warning) = RepoConfig::load_from_repo(tmp.path());
+    assert_eq!(
+            warning.as_deref(),
+            Some(
+                format!(
+                    "key `projct` (did you mean `project`?) in {} is not a taskvoice setting and is ignored",
+                    path.display()
+                )
+                .as_str()
+            )
+        );
+
+    // Suggestions still work when the optional key itself is unset.
+    fs::write(
+        &path,
+        "projct = \"x\"\nsync_markdwn = \"TASKS.md\"\nmeetings_dr = \"notes\"\n",
+    )
+    .unwrap();
+    let (_, warning) = RepoConfig::load_from_repo(tmp.path());
+    let warning = warning.expect("unset optional repo keys should still suggest");
+    assert!(
+        warning.contains("key `projct` (did you mean `project`?)"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("key `sync_markdwn` (did you mean `sync_markdown`?)"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("key `meetings_dr` (did you mean `meetings_dir`?)"),
+        "{warning}"
+    );
+
+    // Malformed .taskvoice.toml warnings must not quote raw source lines.
+    fs::write(&path, "instructions = \"private-secret-note\n").unwrap();
+    let (loaded, warning) = RepoConfig::load_from_repo(tmp.path());
+    assert!(loaded.is_none());
+    let warning = warning.expect("malformed repo config emits warning");
+    assert!(
+        !warning.contains("private-secret-note"),
+        "repo config parse warning must not leak raw line: {warning}"
+    );
+}
+
+fn init_git_repo(dir: &Path) {
+    let status = Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .current_dir(dir)
+        .status()
+        .expect("git init");
+    assert!(status.success());
+}
+
+#[test]
+fn git_repo_detection_and_repo_toml_overrides() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("my-cool-paper");
+    let nested = repo.join("src").join("experiments");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&nested).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(
+        repo.join(".taskvoice.toml"),
+        r#"
+project = "paper.icml26"
+tags = ["research", "GPU"]
+vocabulary = ["FlashAttention", "RoPE"]
+finding_tag = "note"
+sync_markdown = ".taskvoice/TASKS.md"
+meetings_dir = ".taskvoice/meetings"
+"#,
+    )
+    .unwrap();
+
+    let cfg = Config {
+        vocabulary: vec!["Taskwarrior".into(), "flashattention".into()],
+        ..Default::default()
+    };
+
+    let ctx = resolve_context(&cfg, &nested, &state, None, false, true);
+    assert_eq!(ctx.source, ContextSource::GitRepo);
+    assert_eq!(ctx.project.as_deref(), Some("paper.icml26"));
+    assert_eq!(ctx.default_tags, vec!["research", "gpu"]);
+    assert_eq!(ctx.finding_tag, "note");
+    assert_eq!(
+        ctx.vocabulary,
+        vec!["Taskwarrior", "flashattention", "RoPE"]
+    );
+    let expected_mirror = repo.canonicalize().unwrap().join(".taskvoice/TASKS.md");
+    assert_eq!(
+        ctx.sync_markdown.as_deref(),
+        Some(expected_mirror.as_path())
+    );
+    let expected_meetings = repo.canonicalize().unwrap().join(".taskvoice/meetings");
+    assert_eq!(
+        ctx.meetings_dir.as_deref(),
+        Some(expected_meetings.as_path())
+    );
+    assert!(resolve_safe_repo_path(&repo, "../escape", "meetings_dir").is_err());
+
+    // Verify last_repo was persisted and works from a non-git directory.
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let fallback_ctx = resolve_context(&cfg, &outside, &state, None, true, false);
+    assert_eq!(fallback_ctx.source, ContextSource::LastRepo);
+    assert_eq!(fallback_ctx.project.as_deref(), Some("paper.icml26"));
+
+    // Verify auto_detect_repo = false disables last_repo fallback as well.
+    let mut no_auto = cfg.clone();
+    no_auto.behavior.auto_detect_repo = false;
+    let global_ctx = resolve_context(&no_auto, &outside, &state, None, true, false);
+    assert_eq!(global_ctx.source, ContextSource::Global);
+    assert_eq!(global_ctx.project, None);
+}
+
+#[test]
+fn sync_markdown_rejects_absolute_traversal_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    init_git_repo(&repo);
+
+    assert!(resolve_safe_sync_markdown(&repo, "/tmp/pwned.md").is_err());
+    assert!(resolve_safe_sync_markdown(&repo, "../../.zshrc").is_err());
+    assert!(resolve_safe_sync_markdown(&repo, ".taskvoice/../../escape.md").is_err());
+    assert!(resolve_safe_sync_markdown(&repo, ".taskvoice/TASKS.md").is_ok());
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, repo.join("linked")).unwrap();
+        assert!(resolve_safe_sync_markdown(&repo, "linked/TASKS.md").is_err());
+    }
+}
+
+#[test]
+fn last_repo_supports_plain_path_written_by_shell_hook() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("demo-repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(state.join("last_repo"), format!("{}\n", repo.display())).unwrap();
+    let loaded = read_last_repo(&state).expect("should read plain path");
+    assert_eq!(
+        loaded.repo_root.canonicalize().unwrap(),
+        repo.canonicalize().unwrap()
+    );
+    assert_eq!(loaded.project.as_deref(), Some("demo-repo"));
+}
+
+#[test]
+fn markdown_brief_is_clean_and_ansi_free() {
+    let brief = ProjectBrief {
+        generated_at: Local::now(),
+        project: Some("my-paper".into()),
+        finding_tag: "finding".into(),
+        todos: vec![BriefTask {
+            id: Some(12),
+            uuid: "11111111-1111-4111-8111-111111111111".into(),
+            description: "Benchmark \x1b[31mcosine\x1b[0m warmup schedule".into(),
+            status: Some("pending".into()),
+            project: Some("my-paper".into()),
+            due: Some("2026-12-11T23:59:59".into()),
+            wait: None,
+            start: None,
+            entry: None,
+            priority: Some("H".into()),
+            urgency: Some(5.0),
+            tags: vec!["ablation".into()],
+            annotations: vec!["transcript: benchmark cosine warmup schedule on 8xH100".into()],
+        }],
+        findings: vec![BriefFinding {
+            uuid: "22222222-2222-4222-8222-222222222222".into(),
+            description: "AdamW lr=3e-4 diverged after 1.2k steps".into(),
+            project: Some("my-paper".into()),
+            logged_at: Some("2026-12-06T09:00:00".into()),
+            tags: vec!["finding".into(), "opt".into()],
+            annotations: vec![],
+        }],
+    };
+
+    let md = render_brief_markdown(&brief);
+    assert!(!md.contains('\x1b'));
+    assert!(md.contains("# Taskvoice Context (my-paper)"));
+    assert!(md.contains("_Generated:"));
+    assert!(md.contains("- [ ] #12 Benchmark cosine warmup schedule"));
+    assert!(md.contains("due:2026-12-11"));
+    assert!(md.contains("P:H"));
+    assert!(md.contains("#ablation"));
+    assert!(md.contains("## Recent Findings (+finding, 1)"));
+    assert!(md.contains("- [2026-12-06] AdamW lr=3e-4 diverged after 1.2k steps (#opt)"));
+}
+
+#[test]
+fn sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project() {
+    if !crate::taskwarrior::task_available_for_tests(
+        "sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project",
+    ) {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("guard-repo");
+    let state = tmp.path().join("state");
+    let data = tmp.path().join("tw-data");
+    let taskrc = tmp.path().join("taskrc");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    init_git_repo(&repo);
+
+    // `.git/config` and non-`.md` targets are rejected by `resolve_safe_repo_path`.
+    assert!(resolve_safe_repo_path(&repo, ".git/config", "sync_markdown").is_err());
+    assert!(resolve_safe_repo_path(&repo, "Cargo.toml", "sync_markdown").is_err());
+    assert!(resolve_safe_repo_path(&repo, ".taskvoice/TASKS.md", "sync_markdown").is_ok());
+
+    // A handwritten README.md is not overwritten.
+    fs::write(repo.join("README.md"), "# My Handwritten Readme\n").unwrap();
+    fs::write(
+        repo.join(".taskvoice.toml"),
+        "project = \"guard.proj\"\nsync_markdown = \"README.md\"\n",
+    )
+    .unwrap();
+    let cfg = Config::default();
+    let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+
+    let ctx = resolve_context(&cfg, &repo, &state, None, false, false);
+    let err = sync_markdown_if_configured(&ctx, &tw).unwrap_err();
+    assert!(
+        err.to_string().contains("refusing to overwrite"),
+        "unexpected err: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# My Handwritten Readme\n"
+    );
+
+    // Cross-project `-p other` does not overwrite the repository's `sync_markdown` file.
+    fs::write(
+        repo.join(".taskvoice.toml"),
+        "project = \"guard.proj\"\nsync_markdown = \".taskvoice/TASKS.md\"\n",
+    )
+    .unwrap();
+    let cross_ctx = resolve_context(&cfg, &repo, &state, Some("other.proj"), false, false);
+    assert_eq!(
+        cross_ctx.repo_default_project.as_deref(),
+        Some("guard.proj")
+    );
+    let res = sync_markdown_if_configured(&cross_ctx, &tw).unwrap();
+    assert!(res.is_none(), "cross-project sync should be skipped");
+    assert!(!repo.join(".taskvoice/TASKS.md").exists());
+}
+
+#[test]
+fn unicode_repo_resolves_symbol_only_repo_is_unresolved_and_last_repo_uses_worktree_common_name() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let cfg = Config::default();
+
+    // Non-ASCII letters are valid Taskwarrior project characters.
+    let unicode_repo = tmp.path().join("研究");
+    fs::create_dir_all(&unicode_repo).unwrap();
+    init_git_repo(&unicode_repo);
+    let ctx = resolve_context(&cfg, &unicode_repo, &state, None, false, false);
+    assert_eq!(ctx.project.as_deref(), Some("研究"));
+    assert!(!ctx.repo_project_unresolved);
+
+    // A name with no letters or digits at all still cannot become a project.
+    let symbol_repo = tmp.path().join("+++");
+    fs::create_dir_all(&symbol_repo).unwrap();
+    init_git_repo(&symbol_repo);
+    let ctx = resolve_context(&cfg, &symbol_repo, &state, None, false, false);
+    assert!(ctx.project.is_none());
+    assert!(ctx.repo_project_unresolved);
+    assert!(
+        ctx.config_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("no letters or digits")),
+        "{:?}",
+        ctx.config_warning
+    );
+
+    // Worktree plain-path `last_repo` resolves the main repository name (not the worktree folder).
+    let main_repo = tmp.path().join("shared-paper");
+    fs::create_dir_all(&main_repo).unwrap();
+    init_git_repo(&main_repo);
+    fs::write(main_repo.join("README.md"), "# init\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "add",
+                "README.md"
+            ])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "init"
+            ])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt_dir = tmp.path().join("wt-feature-branch");
+    assert!(
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                wt_dir.to_str().unwrap()
+            ])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(state.join("last_repo"), format!("{}\n", wt_dir.display())).unwrap();
+    let loaded = read_last_repo(&state).expect("read worktree last_repo");
+    assert_eq!(loaded.project.as_deref(), Some("shared-paper"));
+}
+
+#[test]
+fn merge_instructions_combines_layers_and_deduplicates() {
+    assert_eq!(merge_instructions(&[None, Some("   ")]), None);
+    assert_eq!(
+        merge_instructions(&[
+            Some("  Global rule  "),
+            Some("Repo rule"),
+            Some("Global rule"),
+            Some("Focus on latency"),
+        ]),
+        Some("Global rule\nRepo rule\nFocus on latency".to_string())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let target = repo.join("TASKS.md");
+    let original = vec![0xff, 0xfe, b'n', b'o', b't', b'e'];
+    fs::write(&target, &original).unwrap();
+
+    let stub_task = tmp.path().join("task");
+    fs::write(&stub_task, "#!/bin/sh\necho '[]'\n").unwrap();
+    fs::set_permissions(&stub_task, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ctx = ResolvedContext {
+        project: Some("demo".into()),
+        repo_root: Some(repo.clone()),
+        repo_name: Some("repo".into()),
+        repo_default_project: Some("demo".into()),
+        repo_project_unresolved: false,
+        git_ref: None,
+        default_tags: Vec::new(),
+        vocabulary: Vec::new(),
+        finding_tag: "finding".into(),
+        sync_markdown: Some(target.clone()),
+        meetings_dir: None,
+        instructions: None,
+        source: ContextSource::GitRepo,
+        config_warning: None,
+    };
+    let tw = TaskwarriorClient::with_isolated_store(
+        &stub_task,
+        &tmp.path().join("taskrc"),
+        &tmp.path().join("taskdata"),
+    );
+    let err = sync_markdown_if_configured(&ctx, &tw).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("could not verify taskvoice header"),
+        "unexpected error: {msg}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), original);
+}
+
+#[test]
+fn nested_repo_subdirectory_resolves_its_own_common_dir_not_a_parent_repo() {
+    let tmp = TempDir::new().unwrap();
+    let parent = tmp.path().join("home");
+    let child = parent.join("repos").join("myapp");
+    let sub = child.join("src").join("nested");
+    fs::create_dir_all(&sub).unwrap();
+    for repo in [&parent, &child] {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let meta = detect_git_metadata(&sub).expect("git metadata");
+    assert_eq!(meta.common_repo_name.as_deref(), Some("myapp"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_markdown_rejects_swapped_intermediate_symlink_without_creating_dirs_outside() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, repo.join("docs")).unwrap();
+
+    let stub_task = tmp.path().join("task");
+    fs::write(&stub_task, "#!/bin/sh\necho '[]'\n").unwrap();
+    fs::set_permissions(&stub_task, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ctx = ResolvedContext {
+        project: Some("demo".into()),
+        repo_root: Some(repo.clone()),
+        repo_name: Some("repo".into()),
+        repo_default_project: Some("demo".into()),
+        repo_project_unresolved: false,
+        git_ref: None,
+        default_tags: Vec::new(),
+        vocabulary: Vec::new(),
+        finding_tag: "finding".into(),
+        sync_markdown: Some(repo.join("docs/sub/TASKS.md")),
+        meetings_dir: None,
+        instructions: None,
+        source: ContextSource::GitRepo,
+        config_warning: None,
+    };
+    let tw = TaskwarriorClient::with_isolated_store(
+        &stub_task,
+        &tmp.path().join("taskrc"),
+        &tmp.path().join("taskdata"),
+    );
+    assert!(sync_markdown_if_configured(&ctx, &tw).is_err());
+    assert!(!outside.join("sub").exists());
+}

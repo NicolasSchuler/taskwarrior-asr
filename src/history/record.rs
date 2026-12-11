@@ -1,0 +1,436 @@
+//! One recorded mutation path for captures, direct actions and MCP.
+//! The lock covers identity checks through journal persistence. Nothing after
+//! an acknowledged primary write may turn that write into retryable work.
+use chrono::Utc;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use uuid::Uuid;
+
+use super::{
+    AnnotationOutcome, CommittedItem, CreationSnapshot, PriorTaskState, UndoBatch, UndoEffect,
+    UndoStep, effects, journal, plan::plan_direct, plan_batch,
+};
+use crate::domain::{
+    CommitOptions, CommittedKind, DirectChange, Operation, PatchField, StructuredItem,
+};
+use crate::taskwarrior::{
+    TaskwarriorClient, TaskwarriorError as Error, TwTask, project_matches_scope,
+};
+
+fn check_before_write() -> Result<(), Error> {
+    if crate::termination_requested() {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+impl TaskwarriorClient {
+    pub fn commit_batch(
+        &self,
+        items: &[StructuredItem],
+        opts: &CommitOptions,
+        state_dir: &Path,
+    ) -> Result<UndoBatch, Error> {
+        self.commit_batch_with_source(items, opts, state_dir, None)
+    }
+
+    pub fn commit_batch_with_source(
+        &self,
+        items: &[StructuredItem],
+        opts: &CommitOptions,
+        state_dir: &Path,
+        source: Option<&str>,
+    ) -> Result<UndoBatch, Error> {
+        self.commit_batch_scoped(items, opts, state_dir, source, None)
+    }
+
+    /// When a capture was resolved against a repository, check its targets still
+    /// belong to that project or a subproject. Explicit global queries pass None.
+    pub fn commit_batch_scoped(
+        &self,
+        items: &[StructuredItem],
+        opts: &CommitOptions,
+        state_dir: &Path,
+        source: Option<&str>,
+        expected_project: Option<&str>,
+    ) -> Result<UndoBatch, Error> {
+        let mut plan = plan_batch(items, opts)?;
+        let _lock = journal::acquire_history_lock(state_dir)?;
+        let mut first = self.pin_targets(&mut plan.operations, expected_project)?;
+        for (item, op) in plan.items.iter_mut().zip(&plan.operations) {
+            item.target = op.target().map(str::to_owned);
+        }
+        // The lock and target exports can take time after confirmation.
+        // Once the first write starts, finish recording its actual outcome.
+        check_before_write()?;
+        let mut committed = Vec::new();
+        // Track tasks intentionally moved to a new project earlier in this same batch so
+        // follow-up items on the same UUID verify the updated project instead of failing scope.
+        let mut moved_projects: HashMap<String, Option<String>> = HashMap::new();
+        for (index, operation) in plan.operations.iter().enumerate() {
+            let result = if index == 0 {
+                self.write_item(operation, first.take())
+            } else {
+                // Earlier writes may have changed this same task or its working ID.
+                self.prior_with_moves(operation, expected_project, &moved_projects)
+                    .and_then(|task| self.write_item(operation, task))
+            };
+            match result {
+                Ok(item) => {
+                    if let Operation::Update { target, patch, .. } = operation
+                        && patch.project.changed()
+                    {
+                        let next_project = match &patch.project {
+                            PatchField::Set(name) => Some(name.clone()),
+                            PatchField::Clear => None,
+                            PatchField::Unchanged => unreachable!(),
+                        };
+                        moved_projects.insert(target.to_ascii_lowercase(), next_project);
+                    }
+                    committed.push(item);
+                }
+                Err(error) => {
+                    let (batch, history_warning) =
+                        self.record(committed, &plan.options, state_dir, source);
+                    let committed_batch = (!batch.items.is_empty()).then(|| Box::new(batch));
+                    return Err(match error {
+                        Error::UnknownWrite { reason } => Error::MutationUnknown {
+                            committed_batch,
+                            history_warning,
+                            reason,
+                            uncertain: Box::new(plan.items[index].clone()),
+                            remaining: plan.items[index + 1..].to_vec(),
+                        },
+                        error => match committed_batch {
+                            Some(committed_batch) => Error::PartialBatch {
+                                committed_batch,
+                                history_warning,
+                                reason: error.to_string(),
+                                remaining: plan.items[index..].to_vec(),
+                            },
+                            None => error,
+                        },
+                    });
+                }
+            }
+        }
+        Ok(self.record(committed, &plan.options, state_dir, source).0)
+    }
+
+    pub fn apply_recorded_change(
+        &self,
+        target: &str,
+        change: &DirectChange,
+        opts: &CommitOptions,
+        state_dir: &Path,
+        source: &str,
+    ) -> Result<UndoBatch, Error> {
+        self.apply_recorded_change_scoped(target, change, opts, state_dir, source, None)
+    }
+
+    /// Check direct actions against the same project boundary as a captured change.
+    pub fn apply_recorded_change_scoped(
+        &self,
+        target: &str,
+        change: &DirectChange,
+        opts: &CommitOptions,
+        state_dir: &Path,
+        source: &str,
+        expected_project: Option<&str>,
+    ) -> Result<UndoBatch, Error> {
+        let mut op = plan_direct(target, change, opts)?;
+        let _lock = journal::acquire_history_lock(state_dir)?;
+        let prior = self.pin_targets(std::slice::from_mut(&mut op), expected_project)?;
+        check_before_write()?;
+        let item = self.write_item(&op, prior)?;
+        Ok(self.record(vec![item], opts, state_dir, Some(source)).0)
+    }
+
+    fn prior(&self, op: &Operation, scope: Option<&str>) -> Result<Option<TwTask>, Error> {
+        let Some(target) = op.target() else {
+            return Ok(None);
+        };
+        Self::checked_prior(target, self.fetch_task(target)?, scope, None).map(Some)
+    }
+
+    fn prior_with_moves(
+        &self,
+        op: &Operation,
+        scope: Option<&str>,
+        moved_projects: &HashMap<String, Option<String>>,
+    ) -> Result<Option<TwTask>, Error> {
+        let Some(target) = op.target() else {
+            return Ok(None);
+        };
+        let moved = moved_projects.get(&target.to_ascii_lowercase());
+        Self::checked_prior(target, self.fetch_task(target)?, scope, moved).map(Some)
+    }
+
+    fn checked_prior(
+        target: &str,
+        task: Option<TwTask>,
+        scope: Option<&str>,
+        moved_project: Option<&Option<String>>,
+    ) -> Result<TwTask, Error> {
+        let task = task.ok_or_else(|| Error::CommandFailed {
+            code: Some(1),
+            stderr: format!("task `{target}` not found"),
+        })?;
+        if Uuid::parse_str(&task.uuid).is_err() {
+            return Err(Error::InvalidIdentifier { raw: task.uuid });
+        }
+        let scope_ok = match moved_project {
+            Some(expected) => task.project == *expected,
+            None => scope.is_none_or(|scope| project_matches_scope(task.project.as_deref(), scope)),
+        };
+        if !matches!(task.status.as_str(), "pending" | "waiting") || !scope_ok {
+            return Err(Error::CommandFailed {
+                code: Some(1),
+                stderr: format!("task `{target}` is no longer open in the selected scope"),
+            });
+        }
+        Ok(task)
+    }
+
+    /// Validate the complete plan before the first write. Only this initial
+    /// snapshot is shared. Later writes still re-read their pinned task.
+    fn pin_targets(
+        &self,
+        ops: &mut [Operation],
+        scope: Option<&str>,
+    ) -> Result<Option<TwTask>, Error> {
+        // Planning canonicalizes UUIDs. Working IDs must be resolved separately.
+        let mut uuids: Vec<_> = ops
+            .iter()
+            .filter_map(Operation::target)
+            .filter(|target| Uuid::parse_str(target).is_ok())
+            .map(str::to_owned)
+            .collect();
+        let snapshot = if uuids.len() > 1 {
+            uuids.sort_unstable();
+            uuids.dedup();
+            Some(self.fetch_by_uuids(&uuids)?)
+        } else {
+            None
+        };
+        let mut first = None;
+        let mut closed = HashSet::new();
+        for (i, operation) in ops.iter_mut().enumerate() {
+            let prior = match (operation.target(), &snapshot) {
+                (Some(target), Some(rows)) if Uuid::parse_str(target).is_ok() => {
+                    let task = rows
+                        .get(&target.to_ascii_lowercase())
+                        .map(|row| row.task.clone());
+                    Some(Self::checked_prior(target, task, scope, None)?)
+                }
+                _ => self.prior(operation, scope)?,
+            };
+            if let Some(task) = prior {
+                if closed.contains(&task.uuid) {
+                    return Err(Error::CommandFailed {
+                        code: Some(1),
+                        stderr: "a later item targets a task closed earlier in this batch".into(),
+                    });
+                }
+                if matches!(
+                    operation,
+                    Operation::Complete { .. } | Operation::Delete { .. }
+                ) {
+                    closed.insert(task.uuid.clone());
+                }
+                operation.pin(task.uuid.clone());
+                if i == 0 {
+                    first = Some(task);
+                }
+            }
+        }
+        Ok(first)
+    }
+
+    fn write_item(&self, op: &Operation, prior: Option<TwTask>) -> Result<CommittedItem, Error> {
+        let receipt = self.apply_operation(op)?;
+        let command = receipt.command;
+        let mut item = CommittedItem {
+            kind: op.kind(),
+            id: prior
+                .as_ref()
+                .and_then(|task| task.id)
+                .or(receipt.id)
+                .filter(|id| *id > 0),
+            uuid: receipt.uuid,
+            description: match op {
+                Operation::Create { task, .. } | Operation::Log(task) => task.description.clone(),
+                _ => prior
+                    .as_ref()
+                    .map(|t| t.description.clone())
+                    .unwrap_or_default(),
+            },
+            project: if matches!(op, Operation::Delete { .. }) {
+                prior.as_ref().and_then(|t| t.project.clone())
+            } else {
+                command.project
+            },
+            due: command.due,
+            wait: command.wait,
+            priority: command.priority,
+            tags: command.tags,
+            annotation: match op {
+                Operation::Annotate { note, .. } => Some(note.clone()),
+                _ => None,
+            },
+            warning: None,
+            prior_state: prior.as_ref().map(PriorTaskState::from),
+            undo: Some(Box::new(UndoEffect {
+                recorded: true,
+                steps: Vec::new(),
+                follow_up_notes: Vec::new(),
+            })),
+        };
+        let Some(uuid) = item.uuid.clone() else {
+            item.undo.as_mut().unwrap().follow_up_notes =
+                vec![AnnotationOutcome::MissingUuid; op.follow_up_notes().len()];
+            item.unavailable(
+                "Taskwarrior did not report a UUID. Undo and follow-up annotations are unavailable",
+            );
+            return Ok(item);
+        };
+        let mut unknown_follow_up_notes = Vec::new();
+        for note in op.follow_up_notes() {
+            let outcome = match self.attach_note(&uuid, note) {
+                Ok(()) => {
+                    item.annotation.get_or_insert_with(|| note.clone());
+                    AnnotationOutcome::Applied
+                }
+                Err(Error::UnknownWrite { .. }) => {
+                    unknown_follow_up_notes.push(note.as_str());
+                    item.warn(
+                        "Change applied. Check whether Taskwarrior saved the additional annotation",
+                    );
+                    AnnotationOutcome::Unknown
+                }
+                Err(_) => {
+                    item.warn(
+                        "Change applied but Taskwarrior could not save an additional annotation",
+                    );
+                    AnnotationOutcome::Rejected
+                }
+            };
+            item.undo.as_mut().unwrap().follow_up_notes.push(outcome);
+        }
+        if let Some(prior) = prior {
+            if let Ok(Some(after)) = self.fetch_task(&uuid) {
+                item.description.clone_from(&after.description);
+                let mut steps = effects::changes(op, &prior, &after, item.annotation.as_deref());
+                let had_unavailable = steps.contains(&UndoStep::Unavailable);
+                for note_text in unknown_follow_up_notes {
+                    match effects::find_added_annotation(&prior, &after, note_text) {
+                        Some(note) => steps.push(UndoStep::Annotation { note }),
+                        None => steps.push(UndoStep::Unavailable),
+                    }
+                }
+                if had_unavailable {
+                    item.warn("Could not uniquely identify all recorded changes for undo");
+                }
+                item.undo.as_mut().unwrap().steps = steps;
+            } else {
+                item.unavailable("Could not verify the resulting task. Undo is unavailable");
+            }
+        }
+        Ok(item)
+    }
+
+    /// Resolve working IDs and snapshot new tasks together, including on partial failures.
+    fn finalize_creations(&self, items: &mut [CommittedItem]) {
+        let is_create = |item: &&mut CommittedItem| {
+            matches!(item.kind, CommittedKind::Todo | CommittedKind::Finding)
+        };
+        let uuids: Vec<_> = items
+            .iter_mut()
+            .filter(is_create)
+            .filter_map(|i| i.uuid.clone())
+            .collect();
+        if uuids.is_empty() {
+            return;
+        }
+        let rows = self.fetch_by_uuids(&uuids).unwrap_or_default();
+        for item in items.iter_mut().filter(is_create) {
+            let Some(uuid) = &item.uuid else { continue };
+            if let Some(row) = rows.get(&uuid.to_ascii_lowercase()) {
+                let task = &row.task;
+                item.id = task.id.filter(|id| *id > 0).or(item.id);
+                if row.has_extra_fields() {
+                    item.unavailable("Created task has additional native attributes. Automatic deletion is unavailable");
+                    continue;
+                }
+                item.undo.as_mut().unwrap().steps.push(UndoStep::Created {
+                    task: Box::new(CreationSnapshot::from(task)),
+                });
+            } else {
+                item.unavailable(
+                    "Could not verify the created task or look up its ID. Undo is unavailable",
+                );
+            }
+        }
+    }
+
+    fn record(
+        &self,
+        mut items: Vec<CommittedItem>,
+        opts: &CommitOptions,
+        state_dir: &Path,
+        source: Option<&str>,
+    ) -> (UndoBatch, Option<String>) {
+        self.finalize_creations(&mut items);
+        let mut batch = UndoBatch {
+            batch_id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            source: source.map(str::to_owned),
+            project: opts.default_project.clone(),
+            finding_tag: opts.finding_tag.clone(),
+            items,
+        };
+        let mut warning = None;
+        if !batch.items.is_empty()
+            && let Err(error) = journal::append_unlocked(state_dir, &batch)
+        {
+            for item in &mut batch.items {
+                item.undo.as_mut().unwrap().recorded = false;
+            }
+            let message =
+                format!("Committed to Taskwarrior but the undo history write failed ({error})");
+            batch.items[0].warn(&message);
+            warning = Some(message);
+        }
+        (batch, warning)
+    }
+}
+
+impl CommittedItem {
+    fn warn(&mut self, message: &str) {
+        let warning = self.warning.get_or_insert_with(String::new);
+        if !warning.is_empty() {
+            warning.push_str(". ");
+        }
+        warning.push_str(message);
+    }
+
+    fn unavailable(&mut self, warning: &str) {
+        self.warn(warning);
+        self.undo
+            .as_mut()
+            .unwrap()
+            .steps
+            .push(UndoStep::Unavailable);
+    }
+}
+
+impl TaskwarriorClient {
+    /// For compatibility with callers supplying their own journal.
+    pub(super) fn unrecorded(&self, mut operation: Operation) -> Result<CommittedItem, Error> {
+        let prior = self.pin_targets(std::slice::from_mut(&mut operation), None)?;
+        let mut result = self.write_item(&operation, prior)?;
+        self.finalize_creations(std::slice::from_mut(&mut result));
+        result.undo.as_mut().unwrap().recorded = false;
+        Ok(result)
+    }
+}

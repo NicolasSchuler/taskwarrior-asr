@@ -1,10 +1,5 @@
-//! Request behaviour shared by the ASR and LLM clients: bounded retries of failures that can
-//! plausibly succeed when sent again, all within one overall deadline per request, naming what a
-//! failed connection actually ran into, and quoting a server's response body in an error
-//! message without letting it control the terminal.
-//!
-//! It does not build HTTP clients ([`crate::asr::build_http_client`] does) or interpret
-//! response bodies; each client decides which of its outcomes are [`Attempt::Transient`].
+//! Shared HTTP client construction, request deadlines, retry policy and safe diagnostics.
+//! Endpoints own the request body and the interpretation of successful responses.
 
 use std::collections::hash_map::RandomState;
 use std::error::Error as StdError;
@@ -15,6 +10,48 @@ use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
+
+/// Build a shared HTTP client with a short TCP connect timeout so ASR and LLM requests
+/// reuse TLS sessions and keep-alive connections across the pipeline. Transcription and chat
+/// requests set their own overall deadline, which replaces `timeout_secs` for them.
+///
+/// Redirects are allowed only within the same host (preserving scheme+port, or upgrading `http`
+/// to `https` on that same host), so audio, transcripts, and prompts are never redirected to a
+/// different host.
+pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let Some(prev) = attempt.previous().last() else {
+            return attempt.follow();
+        };
+        let next = attempt.url();
+        let same_host = prev.host() == next.host();
+        let same_userinfo =
+            prev.username() == next.username() && prev.password() == next.password();
+        let same_origin = same_host
+            && same_userinfo
+            && prev.scheme() == next.scheme()
+            && prev.port_or_known_default() == next.port_or_known_default();
+        let safe_upgrade = same_host
+            && same_userinfo
+            && prev.scheme() == "http"
+            && next.scheme() == "https"
+            && prev.port_or_known_default() == Some(80)
+            && next.port_or_known_default() == Some(443);
+        if same_origin || safe_upgrade {
+            attempt.follow()
+        } else {
+            attempt.error("refusing cross-host, cross-port, or scheme-downgrading HTTP redirect")
+        }
+    });
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(timeout_secs.max(5)))
+        .redirect(policy)
+        .build()
+}
 
 /// At most this many sends per request: the first attempt plus two retries.
 pub const MAX_ATTEMPTS: u32 = 3;
@@ -167,8 +204,8 @@ impl ConnectFailure {
     }
 }
 
-/// Classify a send error that is not the request's own deadline and describe it, keeping the
-/// underlying cause. `server` names the local server to suggest starting (e.g.
+/// Classify the cause without printing arbitrary error text from the resolver or provider.
+/// `server` names the local server to suggest starting (e.g.
 /// "Whisper/Parakeet") when a local address refused the connection.
 pub fn describe_connect_error(
     err: &reqwest::Error,
@@ -186,22 +223,19 @@ pub fn describe_connect_error(
         None => host.clone(),
     };
     let https = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
-    let root = root_cause(err);
 
     if err.is_dns() {
         return (
             ConnectFailure::NameResolution,
-            format!("could not resolve host `{host}`: {root}"),
+            format!("could not resolve host `{host}`"),
         );
     }
     if has_io_error(err, |kind| kind == std::io::ErrorKind::ConnectionRefused) {
         let local = is_local_url(url);
         let details = if local {
-            format!(
-                "connection refused by {authority} (is your local {server} server running?): {root}"
-            )
+            format!("connection refused by {authority} (is your local {server} server running?)")
         } else {
-            format!("connection refused by {authority}: {root}")
+            format!("connection refused by {authority}")
         };
         return (ConnectFailure::Refused { local }, details);
     }
@@ -209,7 +243,7 @@ pub fn describe_connect_error(
         return (
             ConnectFailure::TimedOut,
             format!(
-                "no connection to {authority} within {}s: {root}",
+                "no connection to {authority} within {}s",
                 CONNECT_TIMEOUT.as_secs()
             ),
         );
@@ -221,10 +255,17 @@ pub fn describe_connect_error(
     {
         return (
             ConnectFailure::Tls,
-            format!("TLS handshake with {authority} failed: {root}"),
+            format!("TLS handshake with {authority} failed"),
         );
     }
-    (ConnectFailure::Other, root)
+    let detail = if err.is_redirect() {
+        "HTTP redirect rejected"
+    } else if err.is_builder() {
+        "invalid request configuration"
+    } else {
+        "could not send the HTTP request"
+    };
+    (ConnectFailure::Other, detail.to_string())
 }
 
 /// Whether a send error should be retried: connection failures other than TLS, and requests
@@ -248,15 +289,6 @@ pub fn is_local_url(url: &str) -> bool {
     }
 }
 
-/// The innermost error in `err`'s source chain, which names the actual cause.
-fn root_cause(err: &reqwest::Error) -> String {
-    let mut cause: &dyn StdError = err;
-    while let Some(next) = cause.source() {
-        cause = next;
-    }
-    cause.to_string()
-}
-
 /// Whether an I/O error of a matching kind is in `err`'s source chain, including I/O errors
 /// carried as another I/O error's payload (which `source()` skips; rustls's TLS errors arrive
 /// that way).
@@ -277,18 +309,158 @@ fn has_io_error(err: &reqwest::Error, matches: impl Fn(std::io::ErrorKind) -> bo
     false
 }
 
-/// A server's response `body` as quoted in an error message: escape sequences and control
-/// characters removed (line breaks and tabs become spaces), since the message can reach the
-/// terminal, then trimmed and cut to `max_chars` characters with `…` marking the cut.
+/// Keep credentials, deployment paths and query parameters out of diagnostics.
+pub(crate) fn diagnostic_origin(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "configured endpoint".to_string())
+}
+
+/// Compatibility wrapper for callers that previously printed excerpts of provider errors.
+/// A server may repeat arbitrary input, so only fixed diagnostic categories can be shown.
 pub fn error_body_excerpt(body: &str, max_chars: usize) -> String {
-    let cleaned = crate::ui::sanitize_display_text(body);
-    let trimmed = cleaned.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
+    let label = if body.to_ascii_lowercase().contains("model") {
+        "model request rejected"
     } else {
-        let prefix: String = trimmed.chars().take(max_chars).collect();
-        format!("{prefix}…")
+        "response body omitted"
+    };
+    label.chars().take(max_chars).collect()
+}
+
+/// Successful transcription or chat envelope. The content type is for decoding only.
+pub(crate) struct ResponseBody {
+    pub text: String,
+    pub content_type: String,
+}
+
+/// Endpoint-independent failures. No variant retains the request, bearer token or error body.
+pub(crate) enum RequestError {
+    Timeout,
+    Connection {
+        failure: ConnectFailure,
+        details: String,
+        attempts: u32,
+    },
+    Status {
+        status: u16,
+        diagnostic: String,
+        attempts: u32,
+    },
+    Invalid(&'static str),
+}
+
+// Bound both a declared response length and a streamed response without Content-Length.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 4096;
+
+async fn read_text(mut response: reqwest::Response, limit: usize) -> Result<String, RequestError> {
+    const TOO_LARGE: &str = "provider response exceeds the size limit";
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(RequestError::Invalid(TOO_LARGE));
     }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            RequestError::Timeout
+        } else {
+            RequestError::Invalid("failed to read the provider response")
+        }
+    })? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(RequestError::Invalid(TOO_LARGE));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| RequestError::Invalid("provider response is not UTF-8"))
+}
+
+/// Build a fresh request, including a new multipart body where applicable, for each send.
+/// One deadline covers sending, receiving the response and all waits between attempts.
+pub(crate) async fn request(
+    url: &str,
+    local_server: &str,
+    api_key: Option<&str>,
+    retry: RetryPolicy,
+    deadline: Duration,
+    build: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
+) -> Result<ResponseBody, RequestError> {
+    send_with_retries(retry, deadline, |attempts, remaining| {
+        let builder = build();
+        async move {
+            let Ok(mut req) = builder else {
+                return Attempt::Finished(Err(RequestError::Invalid(
+                    "could not construct request",
+                )));
+            };
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let response = match req.timeout(remaining).send().await {
+                Ok(response) => response,
+                Err(err) if err.is_timeout() && !err.is_connect() => {
+                    return Attempt::Finished(Err(RequestError::Timeout));
+                }
+                Err(err) => {
+                    let (failure, details) = describe_connect_error(&err, url, local_server);
+                    let error = RequestError::Connection {
+                        failure,
+                        details,
+                        attempts,
+                    };
+                    return if is_transient_send_error(&err, failure) {
+                        Attempt::Transient {
+                            error,
+                            retry_after: None,
+                        }
+                    } else {
+                        Attempt::Finished(Err(error))
+                    };
+                }
+            };
+
+            let status = response.status();
+            if !status.is_success() {
+                let retry_after = retry_after(response.headers(), SystemTime::now());
+                // Only doctor needs to distinguish a rejected model from a bad request.
+                // Preserve the status if its optional diagnostic body is oversized or broken.
+                let body = if matches!(status.as_u16(), 400 | 422) {
+                    read_text(response, MAX_ERROR_BYTES)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let error = RequestError::Status {
+                    status: status.as_u16(),
+                    diagnostic: error_body_excerpt(&body, MAX_ERROR_BYTES),
+                    attempts,
+                };
+                return if is_transient_status(status) {
+                    Attempt::Transient { error, retry_after }
+                } else {
+                    Attempt::Finished(Err(error))
+                };
+            }
+
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            Attempt::Finished(
+                read_text(response, MAX_RESPONSE_BYTES)
+                    .await
+                    .map(|text| ResponseBody { text, content_type }),
+            )
+        }
+    })
+    .await
 }
 
 /// " (after N attempts)" for an error message when a request was sent more than once.
@@ -319,6 +491,41 @@ pub(crate) mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn diagnostics_only_use_the_endpoint_origin_and_known_error_categories() {
+        assert_eq!(
+            diagnostic_origin("https://user:PRIVATE@example.com:8000/PRIVATE?auth=PRIVATE"),
+            "https://example.com:8000"
+        );
+        assert_eq!(diagnostic_origin("PRIVATE"), "configured endpoint");
+        assert_eq!(error_body_excerpt("PRIVATE", 80), "response body omitted");
+        assert_eq!(
+            error_body_excerpt("invalid MODEL PRIVATE", 80),
+            "model request rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_response_over_the_budget_is_rejected_without_printing_it() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("PRIVATE"))
+            .mount(&server)
+            .await;
+        let response = build_http_client(5)
+            .unwrap()
+            .get(server.uri())
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_text(response, 4).await,
+            Err(RequestError::Invalid(
+                "provider response exceeds the size limit"
+            ))
+        ));
     }
 
     #[test]
@@ -496,14 +703,11 @@ pub(crate) mod tests {
         let err = no_dns.get(unresolvable).send().await.unwrap_err();
         let (failure, details) = describe_connect_error(&err, unresolvable, "Whisper");
         assert_eq!(failure, ConnectFailure::NameResolution);
-        assert!(
-            details.starts_with("could not resolve host `taskvoice-endpoint.invalid`: "),
-            "{details}"
+        assert_eq!(
+            details,
+            "could not resolve host `taskvoice-endpoint.invalid`"
         );
-        assert!(
-            details.contains("no such host: taskvoice-endpoint.invalid"),
-            "the resolver's own message is kept: {details}"
-        );
+        assert!(!details.contains("no such host"));
         assert!(!details.contains("running?"), "{details}");
 
         // `https://` against a plain-HTTP server fails the TLS handshake.

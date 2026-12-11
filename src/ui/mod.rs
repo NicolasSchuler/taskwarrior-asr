@@ -8,6 +8,7 @@
 //! result. Each stream is coloured only when it is itself a terminal. Text that came from speech,
 //! the LLM or Taskwarrior must pass through [`sanitize_display_text`] before it is drawn.
 
+mod layout;
 pub mod renderer;
 pub mod views;
 pub mod waveform;
@@ -177,7 +178,7 @@ pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
 /// by stripping ANSI CSI/OSC sequences and C0/C1 control characters so external text can never
 /// inject escape codes, fake frames, or extra line breaks into inline terminal rendering.
 pub fn sanitize_display_text(raw: &str) -> String {
-    let stripped = renderer::strip_ansi(raw);
+    let stripped = layout::strip_ansi(raw);
     let mut out = String::with_capacity(stripped.len());
     for c in stripped.chars() {
         match c {

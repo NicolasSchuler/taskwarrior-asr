@@ -14,9 +14,13 @@ use crossterm::queue;
 use crossterm::terminal::{
     BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, size as terminal_size,
 };
-use unicode_width::UnicodeWidthChar;
 
 use crate::ui::UiContext;
+
+use super::layout::{Layout, layout};
+pub use super::layout::{
+    SelectionFrame, clip_frame_to_height, sanitize_frame_line, strip_ansi, visual_rows,
+};
 
 /// Inline renderer for frames of any height. Each redraw rewinds over the previous frame, clears
 /// to the end of the screen and writes the new frame, wrapped in synchronized output (DEC private
@@ -32,6 +36,8 @@ pub struct InlineRenderer {
     last_frame: Vec<String>,
     last_size: Option<(u16, u16)>,
     last_plain_line: Option<String>,
+    can_act: bool,
+    selection_visible: bool,
 }
 
 impl InlineRenderer {
@@ -42,6 +48,8 @@ impl InlineRenderer {
             last_frame: Vec::new(),
             last_size: None,
             last_plain_line: None,
+            can_act: false,
+            selection_visible: false,
         }
     }
 
@@ -68,6 +76,31 @@ impl InlineRenderer {
         self.draw(&mut io::stderr().lock(), lines, size)
     }
 
+    /// Render a selection and its controls in the same measured viewport.
+    pub fn render_selection(&mut self, frame: &SelectionFrame) -> io::Result<()> {
+        self.can_act = false;
+        self.selection_visible = false;
+        if !self.ui.is_tty || self.ui.quiet {
+            return self.render(&frame.lines);
+        }
+        let size = terminal_size().unwrap_or((self.ui.width as u16, 24));
+        self.draw_layout(&mut io::stderr().lock(), frame.layout(size), size)
+    }
+
+    /// Check this again after reading input. A resize may have invalidated the displayed
+    /// selection before its resize event reached the application.
+    pub fn can_act(&self) -> bool {
+        self.can_act
+            && self.last_size == Some(terminal_size().unwrap_or((self.ui.width as u16, 24)))
+    }
+
+    /// Whether the selected card is currently visible on screen (even if the batch cannot
+    /// commit yet due to an invalid item that must be skipped or edited).
+    pub fn selection_visible(&self) -> bool {
+        self.selection_visible
+            && self.last_size == Some(terminal_size().unwrap_or((self.ui.width as u16, 24)))
+    }
+
     /// Draw `lines` to `out` for a terminal of `size` (columns, rows), replacing the previous frame.
     fn draw<W: Write>(
         &mut self,
@@ -75,15 +108,31 @@ impl InlineRenderer {
         lines: &[String],
         size: (u16, u16),
     ) -> io::Result<()> {
-        let (term_cols, term_rows) = size;
-        let cols = usize::from(term_cols).max(20);
-        let max_rows = usize::from(term_rows).saturating_sub(1).max(3);
+        let cols = usize::from(size.0).max(1);
+        let max_rows = usize::from(size.1).saturating_sub(1);
+        self.draw_layout(out, layout(lines, None, cols, max_rows), size)
+    }
 
-        let sanitized: Vec<String> = lines.iter().map(|l| sanitize_frame_line(l)).collect();
-        let clipped = clip_frame_to_height(&sanitized, cols, max_rows);
+    fn draw_layout<W: Write>(
+        &mut self,
+        out: &mut W,
+        layout: Layout,
+        size: (u16, u16),
+    ) -> io::Result<()> {
+        let Layout {
+            lines: clipped,
+            rows,
+            can_act,
+            selection_visible,
+        } = layout;
+        let max_rows = usize::from(size.1).saturating_sub(1);
+        self.can_act = false;
+        self.selection_visible = false;
 
         let resized = self.last_size.is_some_and(|last| last != size);
         if !resized && !self.last_frame.is_empty() && clipped == self.last_frame {
+            self.can_act = can_act;
+            self.selection_visible = selection_visible;
             return Ok(());
         }
         let rewind = self.rows_on_screen(size);
@@ -96,15 +145,15 @@ impl InlineRenderer {
         }
         queue!(out, Clear(ClearType::FromCursorDown))?;
 
-        let mut rendered_rows = 0usize;
         for line in &clipped {
             write!(out, "{line}\r\n")?;
-            rendered_rows += visual_rows(line, cols);
         }
 
         queue!(out, EndSynchronizedUpdate)?;
         out.flush()?;
-        self.last_rows = rendered_rows;
+        self.can_act = can_act;
+        self.selection_visible = selection_visible;
+        self.last_rows = rows;
         self.last_frame = clipped;
         self.last_size = Some(size);
         Ok(())
@@ -112,6 +161,8 @@ impl InlineRenderer {
 
     /// Completely erase the transient interactive chrome from the cursor position downward.
     pub fn clear(&mut self) -> io::Result<()> {
+        self.can_act = false;
+        self.selection_visible = false;
         if !self.ui.is_tty {
             self.last_rows = 0;
             self.last_frame.clear();
@@ -147,157 +198,12 @@ impl InlineRenderer {
     /// frame's lines take at the new width.
     fn rows_on_screen(&self, size: (u16, u16)) -> usize {
         if self.last_size.is_some_and(|last| last != size) {
-            let cols = usize::from(size.0).max(20);
+            let cols = usize::from(size.0).max(1);
             self.last_frame.iter().map(|l| visual_rows(l, cols)).sum()
         } else {
             self.last_rows
         }
     }
-}
-
-/// Sanitize a single styled frame line: preserve valid SGR (`\x1b[...m`) color codes while
-/// stripping OSC sequences, non-SGR CSI cursor controls, and raw control chars (`\r`, `\n`, BEL)
-/// so no single line can ever break `visual_rows` accounting or hijack the terminal.
-pub fn sanitize_frame_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    let mut seq = String::new();
-                    let mut final_ch = None;
-                    for ch in chars.by_ref() {
-                        if ('@'..='~').contains(&ch) {
-                            final_ch = Some(ch);
-                            break;
-                        }
-                        seq.push(ch);
-                    }
-                    // Keep only SGR (`m`) sequences with numeric/semicolon parameters.
-                    if final_ch == Some('m') && seq.chars().all(|p| p.is_ascii_digit() || p == ';')
-                    {
-                        out.push('\x1b');
-                        out.push('[');
-                        out.push_str(&seq);
-                        out.push('m');
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(ch) = chars.next() {
-                        if ch == '\x07' {
-                            break;
-                        }
-                        if ch == '\x1b' && matches!(chars.peek(), Some('\\')) {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if matches!(c, '\r' | '\n' | '\t') {
-            out.push(' ');
-        } else if !c.is_control() {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Clip frames that exceed the terminal height so `InlineRenderer` never pushes transient
-/// lines into scrollback history. Preserves the bottom control bar whenever possible.
-pub fn clip_frame_to_height(lines: &[String], cols: usize, max_rows: usize) -> Vec<String> {
-    let total_rows: usize = lines.iter().map(|l| visual_rows(l, cols)).sum();
-    if total_rows <= max_rows || lines.len() <= 2 {
-        return lines.to_vec();
-    }
-
-    let last_line = lines.last().cloned().unwrap_or_default();
-    let footer_rows = visual_rows(&last_line, cols) + 1; // +1 for clipping notice
-    let body_budget = max_rows.saturating_sub(footer_rows);
-
-    let mut out = Vec::new();
-    let mut used = 0usize;
-    let mut shown = 0usize;
-    for line in &lines[..lines.len() - 1] {
-        let rows = visual_rows(line, cols);
-        if used + rows > body_budget {
-            break;
-        }
-        out.push(line.clone());
-        used += rows;
-        shown += 1;
-    }
-    let omitted = (lines.len() - 1).saturating_sub(shown);
-    if omitted > 0 {
-        out.push(format!(
-            "  … ({omitted} more lines clipped to fit terminal)"
-        ));
-    }
-    out.push(last_line);
-    out
-}
-
-/// Strip ANSI CSI and OSC escape sequences so display width calculations are exact.
-pub fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    for ch in chars.by_ref() {
-                        if ('@'..='~').contains(&ch) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(ch) = chars.next() {
-                        if ch == '\x07' {
-                            break;
-                        }
-                        if ch == '\x1b' && matches!(chars.peek(), Some('\\')) {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Calculate how many visual terminal rows `line` occupies when wrapped to `cols` columns,
-/// accurately simulating early wrap when a 2-cell wide character lands on the last column.
-pub fn visual_rows(line: &str, cols: usize) -> usize {
-    let cols = cols.max(1);
-    let plain = strip_ansi(line);
-    let mut rows = 1usize;
-    let mut col = 0usize;
-
-    for ch in plain.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if w == 0 {
-            continue;
-        }
-        if col + w > cols {
-            rows += 1;
-            col = w.min(cols);
-        } else {
-            col += w;
-        }
-    }
-    rows
 }
 
 #[cfg(test)]

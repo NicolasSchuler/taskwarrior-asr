@@ -1,5 +1,5 @@
 //! The global-hotkey flow (`taskvoice toggle`) and its detached capture worker
-//! (`taskvoice _capture-worker`), plus the `failed/` store that `taskvoice retry` reads.
+//! (`taskvoice _capture-worker`).
 //!
 //! The first press spawns a worker in its own session; the worker records until it receives
 //! SIGTERM (the next press), SIGINT, the length cap or a lost microphone, then transcribes,
@@ -13,15 +13,12 @@
 //! - `capture.pid`: the worker's [`CapturePidRecord`], written by the lock holder right after it
 //!   takes the lock and removed by it (while still holding the lock) when recording ends.
 //! - `toggle.lock`: serializes concurrent presses.
-//! - `retry.lock`: serializes `taskvoice retry` runs.
-//! - `failed/`: captures that could not be finished, each `<UTC stamp>-<suffix>.{wav,txt,items.json}`
-//!   with an optional `<name>.meta.json` sidecar ([`FailedCaptureMeta`]). Written by the
-//!   interactive, hotkey and meeting flows; consumed only by `retry`.
 //!
 //! This module does not decide what is committed: that goes through
 //! [`crate::capture_commit::commit_capture`] like every other flow.
 
-use std::fs::{self, File, OpenOptions};
+use crate::state::{LockGuard, acquire_blocking_lock, try_acquire_exclusive_lock};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,20 +26,21 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-use crate::asr::{AsrClient, build_http_client};
+use crate::asr::AsrClient;
 use crate::audio::{AudioCapture, AudioCaptureResult};
 use crate::capture_commit::{CaptureOrigin, CaptureReview, commit_capture};
-use crate::config::{Config, ensure_private_dir, write_private_file_atomic};
+use crate::config::Config;
 use crate::context::{
     ResolvedContext, merge_instructions, resolve_context, sync_markdown_if_configured,
 };
+use crate::http::build_http_client;
 use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, StructureOutcome};
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
-use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
+use crate::state::{ensure_private_dir, write_private_file_atomic};
+use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::worker_log::{WorkerLog, last_logged_error, worker_log_path};
 use crate::{
     NOTHING_HEARD_TITLE, capture_origin, heard_nothing, nothing_heard_message,
@@ -107,77 +105,9 @@ pub struct ToggleOutcome {
     pub project: Option<String>,
 }
 
-/// A capture saved in `failed/` for `taskvoice retry`, by how far processing got.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FailedCapture {
-    /// `.wav`: the recording; retry starts with transcription.
-    AudioWav(PathBuf),
-    /// `.txt`: the transcript; retry starts with structuring.
-    Transcript(PathBuf),
-    /// `.items.json` ([`FailedItemsPayload`]): the items a partially committed batch did not
-    /// commit; retry goes straight to Review with only those.
-    Items(PathBuf),
-}
-
-impl FailedCapture {
-    pub fn path(&self) -> &Path {
-        match self {
-            Self::AudioWav(p) | Self::Transcript(p) | Self::Items(p) => p,
-        }
-    }
-
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            Self::AudioWav(_) => "audio",
-            Self::Transcript(_) => "transcript",
-            Self::Items(_) => "items",
-        }
-    }
-}
-
-/// Contents of a `failed/*.items.json` file (pretty JSON). Unlike the metadata sidecar, a file
-/// that does not parse makes `retry` fail with the parse error rather than being skipped.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FailedItemsPayload {
-    pub items: Vec<StructuredItem>,
-}
-
-/// [`FailedCaptureMeta::stage`] of a spoken `taskvoice ask` question whose transcription failed:
-/// `retry` asks it again rather than structuring it into tasks.
-pub const ASK_ASR_STAGE: &str = "ask_asr";
-
-/// The `<capture>.meta.json` sidecar of a capture in `failed/`, and the `meta.json` of an
-/// in-flight capture in `processing/<id>/` (see [`crate::in_flight`]). Pretty JSON.
-///
-/// `retry` reads it to run in the same project, directory and instructions. A sidecar that is
-/// missing or does not parse is ignored (`retry` then uses the current directory and flags), so
-/// fields added later must keep `#[serde(default)]`; the optional ones are also omitted when
-/// empty so older binaries can read new files.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FailedCaptureMeta {
-    /// Project the capture resolved to (`None`: no project); `--project` on `retry` overrides it.
-    pub project: Option<String>,
-    /// Directory `retry` resolves context in (the repository root when there was one); ignored
-    /// when it no longer exists.
-    pub cwd: PathBuf,
-    /// Where processing stopped, for `retry --list`: `processing` while in flight, then `asr`,
-    /// `review`, `commit`, `commit_partial`, [`ASK_ASR_STAGE`], `error` or
-    /// [`crate::in_flight::INTERRUPTED_STAGE`]. The capture's file extension decides how `retry`
-    /// resumes, except that a recording at [`ASK_ASR_STAGE`] is answered as a question again
-    /// instead of being turned into tasks.
-    pub stage: String,
-    pub created_at: DateTime<Utc>,
-    /// Instructions given for this capture only; config and repository instructions are
-    /// resolved again on retry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
-    /// The meeting session the capture came from, so `retry` records committed tasks there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meeting_id: Option<String>,
-    /// Annotation the original commit added to every task (e.g. `meeting: <title> (<file>)`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_annotation: Option<String>,
-}
+// Compatibility for callers that used the storage API before recovery
+// became independent of the hotkey worker.
+pub use crate::recovery::store::*;
 
 pub fn default_pid_file(state_dir: &Path) -> PathBuf {
     state_dir.join("capture.pid")
@@ -189,183 +119,6 @@ pub fn default_lock_file(state_dir: &Path) -> PathBuf {
 
 fn toggle_mutex_file(state_dir: &Path) -> PathBuf {
     state_dir.join("toggle.lock")
-}
-
-pub fn failed_dir(state_dir: &Path) -> PathBuf {
-    state_dir.join("failed")
-}
-
-pub fn meta_path_for(capture_path: &Path) -> PathBuf {
-    let mut name = capture_path
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_default();
-    name.push(".meta.json");
-    capture_path.with_file_name(name)
-}
-
-/// Persist raw WAV audio (mode `0600`) when ASR fails so offline captures are never lost.
-pub fn save_failed_audio(state_dir: &Path, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
-    save_failed_audio_with_meta(state_dir, wav_bytes, None)
-}
-
-pub fn save_failed_audio_with_meta(
-    state_dir: &Path,
-    wav_bytes: &[u8],
-    meta: Option<&FailedCaptureMeta>,
-) -> std::io::Result<PathBuf> {
-    save_failed_capture(state_dir, "wav", wav_bytes, meta)
-}
-
-/// Persist raw transcript text (mode `0600`) when Taskwarrior or structuring fails.
-pub fn save_failed_transcript(state_dir: &Path, transcript: &str) -> std::io::Result<PathBuf> {
-    save_failed_transcript_with_meta(state_dir, transcript, None)
-}
-
-pub fn save_failed_transcript_with_meta(
-    state_dir: &Path,
-    transcript: &str,
-    meta: Option<&FailedCaptureMeta>,
-) -> std::io::Result<PathBuf> {
-    save_failed_capture(state_dir, "txt", transcript.as_bytes(), meta)
-}
-
-/// Persist remaining uncommitted structured items (mode `0600`) after a partial batch failure
-/// so `taskvoice retry` commits only the outstanding items and never repeats committed ones.
-pub fn save_failed_items_with_meta(
-    state_dir: &Path,
-    items: &[StructuredItem],
-    meta: Option<&FailedCaptureMeta>,
-) -> std::io::Result<PathBuf> {
-    let payload = FailedItemsPayload {
-        items: items.to_vec(),
-    };
-    let body = serde_json::to_vec_pretty(&payload)?;
-    save_failed_capture(state_dir, "items.json", &body, meta)
-}
-
-/// Write `body` as a new capture under `failed/`, preceded by its `.meta.json` sidecar so a
-/// capture listed by `list_failed_captures` always carries the project and directory it belongs
-/// to. Any failure is returned; a sidecar left without its capture is ignored by the listing.
-fn save_failed_capture(
-    state_dir: &Path,
-    extension: &str,
-    body: &[u8],
-    meta: Option<&FailedCaptureMeta>,
-) -> std::io::Result<PathBuf> {
-    let meta_bytes = meta.map(serde_json::to_vec_pretty).transpose()?;
-    let path = new_failed_capture_path(state_dir, Utc::now(), extension)?;
-    if let Some(meta_bytes) = meta_bytes {
-        write_private_file_atomic(&meta_path_for(&path), &meta_bytes, true)?;
-    }
-    if let Err(err) = write_private_file_atomic(&path, body, true) {
-        let _ = fs::remove_file(meta_path_for(&path));
-        return Err(err);
-    }
-    Ok(path)
-}
-
-/// A fresh path under `failed/` (created private if missing) for a capture made at `stamp`.
-/// Names sort by time, so `list_failed_captures` lists the newest capture first.
-pub(crate) fn new_failed_capture_path(
-    state_dir: &Path,
-    stamp: DateTime<Utc>,
-    extension: &str,
-) -> std::io::Result<PathBuf> {
-    let dir = failed_dir(state_dir);
-    ensure_private_dir(&dir)?;
-    let stamp = stamp.format("%Y%m%d-%H%M%S-%3f");
-    let suffix = &Uuid::new_v4().simple().to_string()[..6];
-    Ok(dir.join(format!("{stamp}-{suffix}.{extension}")))
-}
-
-pub fn read_failed_items(capture_path: &Path) -> anyhow::Result<Vec<StructuredItem>> {
-    let raw = fs::read_to_string(capture_path)?;
-    let payload: FailedItemsPayload = serde_json::from_str(&raw)?;
-    Ok(payload.items)
-}
-
-pub fn read_failed_meta(capture_path: &Path) -> Option<FailedCaptureMeta> {
-    let raw = fs::read_to_string(meta_path_for(capture_path)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-pub fn remove_failed_capture(capture_path: &Path) {
-    let _ = fs::remove_file(capture_path);
-    let _ = fs::remove_file(meta_path_for(capture_path));
-}
-
-/// Remove a saved capture and its optional metadata sidecar, reporting an error if the capture
-/// file itself cannot be deleted.
-pub fn delete_failed_capture(capture_path: &Path) -> std::io::Result<()> {
-    fs::remove_file(capture_path)?;
-    match fs::remove_file(meta_path_for(capture_path)) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-/// Whether a file name in `failed/` is a capture (not a metadata sidecar or a stray file).
-fn is_failed_capture_name(name: &str) -> bool {
-    !name.ends_with(".meta.json")
-        && (name.ends_with(".wav") || name.ends_with(".txt") || name.ends_with(".items.json"))
-}
-
-/// How many captures wait in `failed/` for `taskvoice retry`. Cheap enough for `status`: one
-/// directory listing, and unlike `retry` it never moves orphaned in-flight captures.
-pub fn count_failed_captures(state_dir: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(failed_dir(state_dir)) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter(|e| e.file_name().to_str().is_some_and(is_failed_capture_name))
-        .count()
-}
-
-/// List all saved failed captures sorted newest-first.
-pub fn list_failed_captures(state_dir: &Path) -> Vec<FailedCapture> {
-    let dir = failed_dir(state_dir);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut candidates: Vec<(String, PathBuf)> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(is_failed_capture_name)
-        })
-        .filter_map(|p| {
-            let name = p.file_name()?.to_str()?.to_string();
-            Some((name, p))
-        })
-        .collect();
-
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates
-        .into_iter()
-        .filter_map(|(name, path)| {
-            if name.ends_with(".wav") {
-                Some(FailedCapture::AudioWav(path))
-            } else if name.ends_with(".txt") {
-                Some(FailedCapture::Transcript(path))
-            } else if name.ends_with(".items.json") {
-                Some(FailedCapture::Items(path))
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// The newest capture in `failed/` (`.wav`, `.txt` or `.items.json`) for `taskvoice retry`.
-pub fn find_latest_failed_capture(state_dir: &Path) -> Option<FailedCapture> {
-    list_failed_captures(state_dir).into_iter().next()
 }
 
 /// Inspect a PID file using an injectable liveness predicate (for deterministic tests).
@@ -452,97 +205,24 @@ pub fn send_stop_signal(_pid: u32) -> std::io::Result<()> {
     ))
 }
 
-fn open_lock_file(path: &Path) -> std::io::Result<File> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-}
-
-/// An exclusive `flock` held until dropped. On non-Unix builds no lock is taken.
-pub(crate) struct LockGuard {
-    file: File,
-}
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // Explicitly unlock before closing so any concurrent fork() in another thread
-            // cannot briefly keep the flock held until exec() closes O_CLOEXEC descriptors.
-            // SAFETY: file descriptor is valid and owned by this guard.
-            unsafe {
-                let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
-    }
+/// Read an active worker's PID record directly from `capture.lock` when present.
+fn inspect_lock_payload(
+    lock_file: &Path,
+    is_alive: impl Fn(u32) -> bool,
+) -> Option<CapturePidRecord> {
+    let raw = fs::read_to_string(lock_file).ok()?;
+    let rec = serde_json::from_str::<CapturePidRecord>(raw.trim()).ok()?;
+    (is_valid_signal_pid(rec.pid) && is_alive(rec.pid)).then_some(rec)
 }
 
 #[cfg(unix)]
-fn try_lock(file: File) -> std::io::Result<Option<LockGuard>> {
-    use std::os::unix::io::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Ok(Some(LockGuard { file }))
-    } else {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
-        {
-            Ok(None)
-        } else {
-            Err(err)
-        }
-    }
+fn is_esrch(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ESRCH)
 }
 
 #[cfg(not(unix))]
-fn try_lock(file: File) -> std::io::Result<Option<LockGuard>> {
-    Ok(Some(LockGuard { file }))
-}
-
-fn try_acquire_exclusive_lock(path: &Path) -> std::io::Result<Option<LockGuard>> {
-    try_lock(open_lock_file(path)?)
-}
-
-/// Try to lock an existing lock file without creating it (or its directory). `Ok(None)` means
-/// another holder has it; a missing file is an error of kind `NotFound`.
-pub(crate) fn try_lock_existing(path: &Path) -> std::io::Result<Option<LockGuard>> {
-    try_lock(OpenOptions::new().read(true).write(true).open(path)?)
-}
-
-#[cfg(unix)]
-pub(crate) fn acquire_blocking_lock(path: &Path) -> std::io::Result<LockGuard> {
-    use std::os::unix::io::AsRawFd;
-    let file = open_lock_file(path)?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc == 0 {
-        Ok(LockGuard { file })
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn acquire_blocking_lock(path: &Path) -> std::io::Result<LockGuard> {
-    open_lock_file(path).map(|file| LockGuard { file })
-}
-
-pub struct RetryLockGuard {
-    _lock: LockGuard,
-}
-
-/// Serialize concurrent `taskvoice retry` invocations so two processes cannot double-commit the same capture.
-pub fn acquire_retry_lock(state_dir: &Path) -> std::io::Result<RetryLockGuard> {
-    let lock = acquire_blocking_lock(&state_dir.join("retry.lock"))?;
-    Ok(RetryLockGuard { _lock: lock })
+fn is_esrch(_err: &std::io::Error) -> bool {
+    false
 }
 
 /// Returns true iff an active capture worker currently holds `capture.lock`.
@@ -575,15 +255,34 @@ pub fn run_toggle(
     let mut recovered_stale_pid = None;
 
     // A worker is active if and only if it holds `capture.lock`; a PID file without the lock is
-    // stale even when some process now has that PID.
+    // stale even when some process now has that PID. Prefer the payload stored inside
+    // `capture.lock` itself so a stale `capture.pid` from an earlier killed worker cannot be
+    // mistaken for a newly started lock holder.
     let lock_held = is_capture_lock_held(&lock_file);
-    let pid_state = inspect_pid_file(&pid_file, |pid| lock_held && process_is_alive(pid));
-    if let PidState::Running(rec) = pid_state {
-        return stop_worker(rec, notify_enabled);
+    let active_rec = if lock_held {
+        inspect_lock_payload(&lock_file, process_is_alive).or_else(|| {
+            match inspect_pid_file(&pid_file, process_is_alive) {
+                PidState::Running(rec) => Some(rec),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
+    if let Some(rec) = active_rec {
+        match stop_worker_or_esrch(rec, notify_enabled)? {
+            Some(outcome) => return Ok(outcome),
+            None if !is_capture_lock_held(&lock_file) => {
+                // Worker exited cleanly just before SIGTERM arrived: start a new capture below.
+            }
+            None => {}
+        }
     }
-    if lock_held {
-        if let Some(rec) = wait_for_published_pid(&pid_file, &lock_file, PID_PUBLICATION_WAIT) {
-            return stop_worker(rec, notify_enabled);
+    if is_capture_lock_held(&lock_file) {
+        if let Some(rec) = wait_for_published_pid(&pid_file, &lock_file, PID_PUBLICATION_WAIT)
+            && let Some(outcome) = stop_worker_or_esrch(rec, notify_enabled)?
+        {
+            return Ok(outcome);
         }
         if is_capture_lock_held(&lock_file) {
             anyhow::bail!(
@@ -596,9 +295,23 @@ pub fn run_toggle(
         }
         // The holder finished meanwhile: this press starts a new capture.
     }
-    if let PidState::Stale(stale) = pid_state {
+    if lock_file.exists()
+        && let Ok(Some(stale_lock)) = try_acquire_exclusive_lock(&lock_file)
+    {
+        stale_lock.clear_payload();
+    }
+    if let PidState::Stale(stale) = inspect_pid_file(&pid_file, |_| false) {
         recovered_stale_pid = Some(stale.pid);
-        let _ = fs::remove_file(&pid_file);
+        if let Err(err) = fs::remove_file(&pid_file)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err).with_context(|| {
+                format!(
+                    "could not remove stale capture PID file {}",
+                    pid_file.display()
+                )
+            });
+        }
     }
 
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, true, true);
@@ -615,42 +328,7 @@ pub fn run_toggle(
     );
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
-
-    // Wait briefly until the worker reports its microphone open, or exits early on a startup or
-    // microphone error. A worker that has published its PID but is still opening the microphone
-    // counts as started: the next press stops it.
-    let wait_deadline = Instant::now() + MIC_READY_WAIT;
-    let mut published = false;
-    while Instant::now() < wait_deadline {
-        if let PidState::Running(rec) = inspect_pid_file(&pid_file, process_is_alive)
-            && rec.pid == child_pid
-        {
-            published = true;
-            if rec.mic_open {
-                break;
-            }
-        }
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(worker_exited_early_error(state_dir, child_pid, &status));
-            }
-            anyhow::bail!("another background capture worker is already running");
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-
-    if !published {
-        if let Some(status) = child.try_wait()? {
-            return Err(worker_exited_early_error(state_dir, child_pid, &status));
-        }
-        if !is_capture_lock_held(&lock_file) {
-            anyhow::bail!(
-                "background capture worker did not become ready within {:.1}s; see {}",
-                MIC_READY_WAIT.as_secs_f64(),
-                worker_log_path(state_dir).display()
-            );
-        }
-    }
+    wait_for_startup(&mut child, state_dir, MIC_READY_WAIT)?;
 
     let body = match &ctx.project {
         Some(p) => format!("Listening for [{p}] — press hotkey again to stop."),
@@ -666,19 +344,94 @@ pub fn run_toggle(
     })
 }
 
-fn stop_worker(rec: CapturePidRecord, notify_enabled: bool) -> anyhow::Result<ToggleOutcome> {
-    send_stop_signal(rec.pid)?;
-    send_notification(
-        notify_enabled,
-        "taskvoice · processing",
-        "Stopped recording — transcribing and saving to Taskwarrior…",
-    );
-    Ok(ToggleOutcome {
-        action: "stopped".to_string(),
-        pid: rec.pid,
-        recovered_stale_pid: None,
-        project: rec.project,
-    })
+/// Keep ownership until this child is identified as the lock holder. A child
+/// that has not published by the deadline must never begin recording later.
+fn wait_for_startup(
+    child: &mut std::process::Child,
+    state_dir: &Path,
+    wait: Duration,
+) -> anyhow::Result<()> {
+    let pid = child.id();
+    let pid_file = default_pid_file(state_dir);
+    let lock_file = default_lock_file(state_dir);
+    let deadline = Instant::now() + wait;
+    let mut published = false;
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                if !published && is_capture_lock_held(&lock_file) {
+                    anyhow::bail!("another background capture worker is already running")
+                }
+                anyhow::bail!(
+                    "background capture worker exited before recording started; see {}",
+                    worker_log_path(state_dir).display()
+                )
+            }
+            Ok(Some(status)) => return Err(worker_exited_early_error(state_dir, pid, &status)),
+            Err(error) => break anyhow::Error::from(error),
+            Ok(None) => {}
+        }
+        if let PidState::Running(rec) = inspect_pid_file(&pid_file, process_is_alive)
+            && rec.pid == pid
+            && is_capture_lock_held(&lock_file)
+        {
+            published = true;
+            if rec.mic_open {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            // A slow microphone is fine once the next press can stop this worker.
+            if published {
+                return Ok(());
+            }
+            break anyhow::anyhow!(
+                "background capture worker did not publish its PID within {:.1}s; see {}",
+                wait.as_secs_f64(),
+                worker_log_path(state_dir).display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    // SIGTERM is the normal "stop AND commit" command, not startup cancellation.
+    // Kill only our own unreaped child and wait before dropping toggle.lock.
+    if let Err(kill_error) = child.kill()
+        && child.try_wait()?.is_none()
+    {
+        return Err(error.context(format!("could not cancel worker {pid}: {kill_error}")));
+    }
+    child
+        .wait()
+        .with_context(|| format!("could not reap worker {pid}"))?;
+    if let Some(slot) = try_acquire_exclusive_lock(&lock_file)? {
+        slot.clear_payload();
+        remove_pid_file_if_matches(&pid_file, pid);
+    }
+    Err(error)
+}
+
+fn stop_worker_or_esrch(
+    rec: CapturePidRecord,
+    notify_enabled: bool,
+) -> anyhow::Result<Option<ToggleOutcome>> {
+    match send_stop_signal(rec.pid) {
+        Ok(()) => {
+            send_notification(
+                notify_enabled,
+                "taskvoice · processing",
+                "Stopped recording — transcribing and saving to Taskwarrior…",
+            );
+            Ok(Some(ToggleOutcome {
+                action: "stopped".to_string(),
+                pid: rec.pid,
+                recovered_stale_pid: None,
+                project: rec.project,
+            }))
+        }
+        Err(err) if is_esrch(&err) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Wait up to `wait` for the holder of `lock_file` to publish a live PID; `None` when the lock is
@@ -690,7 +443,14 @@ fn wait_for_published_pid(
 ) -> Option<CapturePidRecord> {
     let deadline = Instant::now() + wait;
     loop {
-        if let PidState::Running(rec) = inspect_pid_file(pid_file, process_is_alive) {
+        if let Some(rec) = inspect_lock_payload(lock_file, process_is_alive)
+            && is_capture_lock_held(lock_file)
+        {
+            return Some(rec);
+        }
+        if let PidState::Running(rec) = inspect_pid_file(pid_file, process_is_alive)
+            && is_capture_lock_held(lock_file)
+        {
             return Some(rec);
         }
         if Instant::now() >= deadline || !is_capture_lock_held(lock_file) {
@@ -788,19 +548,22 @@ pub(crate) struct CaptureSlot {
 impl CaptureSlot {
     /// Rewrite the published record (project resolved, microphone open).
     pub(crate) fn update(&self, rec: &CapturePidRecord) -> std::io::Result<()> {
+        let payload = serde_json::to_vec_pretty(rec)?;
+        let _ = self._lock.write_payload(&payload);
         write_pid_file(&self.pid_path, rec)
     }
 }
 
 impl Drop for CaptureSlot {
     fn drop(&mut self) {
+        self._lock.clear_payload();
         remove_pid_file_if_matches(&self.pid_path, self.pid);
     }
 }
 
-/// Take `capture.lock` and publish `rec` in `pid_path`. `Ok(None)` when another worker holds the
-/// lock. A PID that cannot be published is an error and the lock is released: a worker nobody
-/// can stop must not start recording.
+/// Take `capture.lock` and publish `rec` in both `capture.lock` and `pid_path`. `Ok(None)` when
+/// another worker holds the lock. A PID that cannot be published is an error and the lock is
+/// released: a worker nobody can stop must not start recording.
 pub(crate) fn claim_capture_slot(
     lock_path: &Path,
     pid_path: &Path,
@@ -811,12 +574,22 @@ pub(crate) fn claim_capture_slot(
     else {
         return Ok(None);
     };
-    write_pid_file(pid_path, rec).with_context(|| {
+    let payload = serde_json::to_vec_pretty(rec)?;
+    lock.write_payload(&payload).with_context(|| {
         format!(
-            "could not publish the worker PID in {}, so `taskvoice toggle` could not stop the recording",
-            pid_path.display()
+            "could not publish the worker PID in {}",
+            lock_path.display()
         )
     })?;
+    if let Err(err) = write_pid_file(pid_path, rec) {
+        lock.clear_payload();
+        return Err(err).with_context(|| {
+            format!(
+                "could not publish the worker PID in {}, so `taskvoice toggle` could not stop the recording",
+                pid_path.display()
+            )
+        });
+    }
     Ok(Some(CaptureSlot {
         pid_path: pid_path.to_path_buf(),
         pid: rec.pid,
@@ -834,6 +607,42 @@ pub async fn run_capture_worker(
     explicit_instructions: Option<&str>,
     pid_file: Option<&Path>,
     notify_enabled: bool,
+) -> anyhow::Result<()> {
+    run_capture_worker_with(
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        explicit_instructions,
+        pid_file,
+        notify_enabled,
+        || {
+            let max_duration = (cfg.audio.max_duration_secs > 0)
+                .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
+            let (capture, levels) = AudioCapture::start_with_limit(
+                cfg.audio.device.as_deref(),
+                cfg.audio.sample_rate,
+                max_duration,
+            )?;
+            // The worker has no meter. Discard the receiver before levels queue up.
+            drop(levels);
+            Ok(capture)
+        },
+    )
+    .await
+}
+
+/// Keep the device boundary after signal registration and PID publication.
+#[allow(clippy::too_many_arguments)]
+async fn run_capture_worker_with(
+    cfg: &Config,
+    state_dir: &Path,
+    cwd: &Path,
+    explicit_project: Option<&str>,
+    explicit_instructions: Option<&str>,
+    pid_file: Option<&Path>,
+    notify_enabled: bool,
+    open_microphone: impl FnOnce() -> Result<AudioCapture, crate::audio::AudioError>,
 ) -> anyhow::Result<()> {
     let process_start = Instant::now();
     let mut metrics = RunMetrics::new("toggle", process_start);
@@ -909,24 +718,15 @@ pub async fn run_capture_worker(
     };
     log.info(&format!("PID published in {}", pid_path.display()));
 
-    let max_duration =
-        (cfg.audio.max_duration_secs > 0).then(|| Duration::from_secs(cfg.audio.max_duration_secs));
     let mic_t0 = Instant::now();
-    let (capture, level_rx) = match AudioCapture::start_with_limit(
-        cfg.audio.device.as_deref(),
-        cfg.audio.sample_rate,
-        max_duration,
-    ) {
-        Ok(pair) => pair,
+    let capture = match open_microphone() {
+        Ok(capture) => capture,
         Err(err) => {
             log.error(&format!("microphone error: {err}"));
             send_notification(notify_enabled, "taskvoice · mic error", &err.to_string());
             return Err(err.into());
         }
     };
-    // Nothing here shows levels. With the receiver gone each send from the audio callback fails
-    // at once instead of queueing levels in the unbounded channel for the whole recording.
-    drop(level_rx);
     let device_name = capture.device_name.clone();
     metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
     log.info(&format!(
@@ -936,6 +736,12 @@ pub async fn run_capture_worker(
 
     // Resolve repository context while already recording.
     let ctx_t0 = Instant::now();
+    if let Some(text) = &cfg.llm.instructions {
+        log.redact(text);
+    }
+    if let Some(text) = explicit_instructions {
+        log.redact(text);
+    }
     let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, true, true);
     if let Some(text) = &ctx.instructions {
         log.redact(text);
@@ -1144,6 +950,7 @@ pub(crate) async fn process_worker_capture(
         tw.clone(),
         ctx.clone(),
         cfg.behavior.default_due_time.clone(),
+        false,
     );
 
     let asr_t0 = Instant::now();
@@ -1182,6 +989,7 @@ pub(crate) async fn process_worker_capture(
         extra_warnings.push(warning);
     }
 
+    let wait_started = Instant::now();
     let prefetched = match prefetch.await {
         Ok(prefetched) => prefetched,
         Err(err) => {
@@ -1193,7 +1001,11 @@ pub(crate) async fn process_worker_capture(
             );
         }
     };
-    metrics.ms.snapshot = Some(prefetched.elapsed_ms);
+    metrics.ms.snapshot = Some(
+        prefetched
+            .elapsed_ms
+            .min(wait_started.elapsed().as_millis() as u64),
+    );
     metrics.task_calls += prefetched.task_calls;
     if let Some(warning) = prefetched.warning {
         log.error(&warning);
@@ -1239,6 +1051,23 @@ pub(crate) async fn process_worker_capture(
     let commit_opts =
         CommitOptions::for_capture(cfg, ctx, CaptureReview::Unreviewed, Some(&transcript));
 
+    if let Some(ref capture) = in_flight
+        && let Err(err) = capture.begin_commit()
+    {
+        let message = format!(
+            "Could not mark the recording for commit ({err}). No tasks were written. Check `taskvoice retry`."
+        );
+        log.error(&message);
+        record_perf(
+            state_dir,
+            cfg.behavior.record_metrics,
+            &metrics.into_record("commit_error"),
+        );
+        return (
+            WorkerNotice::new("taskvoice · recording error", message.clone()),
+            Err(anyhow::Error::new(err).context(message)),
+        );
+    }
     tw.reset_call_count();
     let commit_t0 = Instant::now();
     let committed = commit_capture(
@@ -1250,21 +1079,22 @@ pub(crate) async fn process_worker_capture(
         origin,
         Some(&transcript),
     );
-    // The in-flight capture is superseded once the items are committed or what was not committed
-    // is saved for `retry`; otherwise it moves to `failed/` so the capture is not lost.
-    let superseded = committed
-        .as_ref()
-        .err()
-        .is_none_or(|failure| failure.saved_path().is_some());
     let batch = match committed {
         Ok(b) => b,
         Err(failure) => {
-            let note = if superseded {
-                if let Some(capture) = in_flight {
-                    let _ = capture.remove();
-                }
-                None
+            // An uncertain or partially applied transcript cannot be replayed as a unit.
+            // Dropping the marked capture keeps it available for reconciliation only.
+            let note = if failure.needs_reconciliation() {
+                drop(in_flight);
+                Some("Check Taskwarrior before manually recovering the original recording.".into())
+            } else if failure.saved_path().is_some() {
+                crate::remove_in_flight(in_flight)
             } else {
+                if failure.committed.is_none()
+                    && let Some(ref recording) = in_flight
+                {
+                    recording.clear_commit_marker();
+                }
                 Some(preserve_for_retry(
                     in_flight,
                     "commit",
@@ -1297,19 +1127,27 @@ pub(crate) async fn process_worker_capture(
             );
         }
     };
-    if let Some(capture) = in_flight {
-        let dir = capture.path().to_path_buf();
-        if let Err(err) = capture.remove() {
-            let warning = format!(
-                "could not delete the processed copy at {} ({err}); `taskvoice retry` may offer it again",
-                dir.display()
-            );
-            log.error(&warning);
-            extra_warnings.push(warning);
-        }
+    for warning in
+        crate::remove_in_flight(in_flight)
+            .into_iter()
+            .chain(if !batch.undo_available() {
+                Some(
+                    "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior."
+                        .into(),
+                )
+            } else if batch.items.iter().any(|item| item.warning.is_some()) {
+                Some(
+                    "Taskwarrior saved the changes with a warning. Check the task annotations."
+                        .into(),
+                )
+            } else {
+                None
+            })
+    {
+        log.error(&warning);
+        extra_warnings.push(warning);
     }
     metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
-    metrics.task_calls += tw.call_count();
     metrics.items = batch.items.len();
     let ids: Vec<String> = batch
         .items
@@ -1338,6 +1176,7 @@ pub(crate) async fn process_worker_capture(
         log.error(&format!("markdown brief sync failed: {err}"));
     }
     metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
+    metrics.task_calls += tw.call_count();
 
     record_perf(
         state_dir,
@@ -1673,6 +1512,123 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
+        // Run the real Unix signal handlers in their own process. Neither the
+        // test runner nor another concurrent test may receive this SIGTERM.
+        const CHILD: &str = "TASKVOICE_TEST_WORKER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "toggle::tests::worker_handles_a_stop_during_startup_and_releases_the_slot",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path();
+        let pid = default_pid_file(state);
+        let lock = default_lock_file(state);
+        let mut cfg = Config::default();
+        cfg.behavior.record_metrics = true;
+        cfg.behavior.auto_detect_repo = false;
+        for fail_open in [true, false] {
+            let run = run_capture_worker_with(
+                &cfg,
+                state,
+                state,
+                Some("paper"),
+                None,
+                None,
+                false,
+                || {
+                    let PidState::Running(record) =
+                        inspect_pid_file(&pid, |p| p == std::process::id())
+                    else {
+                        panic!("worker must publish its own PID before starting audio");
+                    };
+                    assert!(!record.mic_open && is_capture_lock_held(&lock));
+                    if fail_open {
+                        return Err(crate::audio::AudioError::NoInputDevice);
+                    }
+                    send_stop_signal(std::process::id()).unwrap();
+                    // Too short to enter transcription or touch Taskwarrior.
+                    Ok(AudioCapture::without_device_for_tests(
+                        vec![0.0; 160],
+                        16_000,
+                    ))
+                },
+            );
+            let result = tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .unwrap();
+            assert_eq!(result.is_err(), fail_open, "{result:?}");
+            assert!(!pid.exists());
+            assert!(!is_capture_lock_held(&lock));
+        }
+        let log = fs::read_to_string(worker_log_path(state)).unwrap();
+        assert!(
+            log.contains("microphone error") && log.contains("recording stopped (stop signal)"),
+            "{log}"
+        );
+        let records = crate::perf::load_perf_records(state);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, "silent");
+        assert_eq!(records[0].task_calls, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpublished_workers_are_cancelled_and_reaped_even_if_another_process_holds_the_lock() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path();
+        for occupied in [false, true] {
+            let _slot = occupied.then(|| {
+                claim_capture_slot(
+                    &default_lock_file(state),
+                    &default_pid_file(state),
+                    &pid_record(std::process::id()),
+                )
+                .unwrap()
+                .unwrap()
+            });
+            let mut child = spawn_stand_in_worker();
+            let error = wait_for_startup(&mut child, state, Duration::ZERO).unwrap_err();
+            assert!(error.to_string().contains("did not publish"), "{error}");
+            assert!(child.try_wait().unwrap().is_some());
+            assert_eq!(default_pid_file(state).exists(), occupied);
+            assert_eq!(is_capture_lock_held(&default_lock_file(state)), occupied);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_workers_can_finish_opening_a_slow_microphone_after_the_deadline() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path();
+        let mut child = spawn_stand_in_worker();
+        let _slot = claim_capture_slot(
+            &default_lock_file(state),
+            &default_pid_file(state),
+            &pid_record(child.id()),
+        )
+        .unwrap()
+        .unwrap();
+        wait_for_startup(&mut child, state, Duration::ZERO).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_second_toggle_stops_a_worker_that_claimed_the_slot_before_its_microphone_opened() {
         let tmp = TempDir::new().unwrap();
@@ -1965,6 +1921,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_warns_when_a_saved_task_has_no_undo_history() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "worker_warns_when_a_saved_task_has_no_undo_history",
+        ) {
+            return;
+        }
+        let asr = wiremock::MockServer::start().await;
+        let llm = wiremock::MockServer::start().await;
+        mount_transcript(&asr, "email the reviewers").await;
+        mount_one_todo(&llm).await;
+        let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.use_isolated_taskwarrior();
+        fs::create_dir(harness.state().join("history.jsonl")).unwrap();
+
+        let (notice, result) = harness.run().await;
+        result.unwrap();
+        assert!(notice.body.contains("undo"), "{}", notice.body);
+        assert!(harness.log().contains("undo"));
+        assert!(harness.in_flight_dirs().is_empty());
+        assert!(list_failed_captures(harness.state()).is_empty());
+        assert_eq!(
+            harness
+                .tw
+                .export_tasks(Some("paper"), Some("pending"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn worker_commits_a_capture_and_leaves_nothing_behind() {
         if !crate::taskwarrior::task_available_for_tests(
             "worker_commits_a_capture_and_leaves_nothing_behind",
@@ -1977,9 +1964,13 @@ mod tests {
         mount_one_todo(&llm).await;
         let mut harness = WorkerHarness::new(&asr, &llm);
         harness.use_isolated_taskwarrior();
+        harness.cfg.behavior.record_metrics = true;
 
         let (notice, result) = harness.run().await;
         result.unwrap();
+        let metrics = crate::perf::load_perf_records(harness.state());
+        // The worker has no Review cards. Only pending, projects and tags precede commit.
+        assert_eq!(metrics[0].task_calls, 3 + harness.tw.call_count());
         assert!(
             notice.title.starts_with("taskvoice · saved 1 (paper)"),
             "{}",
@@ -2130,9 +2121,7 @@ mod tests {
         );
         let log = harness.log();
         assert!(
-            log.contains(
-                "ERROR could not read your Taskwarrior open tasks, findings, projects, tags"
-            ),
+            log.contains("ERROR could not read your Taskwarrior open tasks, projects, tags"),
             "{log}"
         );
         assert!(log.contains("simulated export failure"), "{log}");

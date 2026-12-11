@@ -34,33 +34,33 @@ For daily users: take back recent changes with `taskvoice undo`, and finish capt
      - Submit camera-ready by Friday
    ```
 
-3. Optional: run `taskvoice undo` again to go one more step back.
+3. Optional: after a successful undo, run `taskvoice undo` again to go one step further back.
 
-How undo works:
+Undo uses the newest recorded batch across all projects. A batch includes everything one command committed, including captures from the hotkey, `retry` and meetings. It can also be one `add`, `note` or `done` command, one action in `today` or `triage`, or one coding-agent tool call. Undo runs without a confirmation prompt. File operations such as `meeting delete`, `retry --drop` and `install --apply` fall outside its scope.
 
-- It reverts the newest change first, across all projects, not only the repository you are in. Each run goes one step further back.
-- One step is everything one command committed: all items of a capture, one `add`, `note` or `done`, one action in `today` or `triage`, or one coding-agent tool call.
-- It covers the task changes made by captures (including hotkey captures, `retry` and meeting tasks), `add`, `note`, `done`, `today`, `triage` and the coding-agent (MCP) tools.
-- It does not cover file operations: `meeting delete`, `retry --drop` and `install --apply` cannot be undone.
-- It does not ask for confirmation, so use `--dry-run` when unsure.
-- The undo history keeps a long but limited list of recent changes ([Privacy and your data](privacy.md)).
+Use `taskvoice undo --dry-run` to check the current task values before deciding. The preview names conflicts and skipped items without changing the tasks or the journal. Both preview and undo accept `--json`. Their `reversals` lists follow the original item order. The [history](privacy.md) has a size limit.
 
 ## What undo reverses
 
 | Committed change | How undo reverses it |
 | --- | --- |
-| New task | Deleted |
-| New finding | Deleted |
-| Completed task | Back to pending, any closing note removed, and restarted if it was active |
-| Deleted task (from `today` or `triage`) | Back to pending, and restarted if it was active |
-| Start or stop | Reversed |
-| Annotation | Removed |
-| Snooze (from `today`, `triage` or a coding agent) | Previous wait date restored |
-| Update | Previous description, project, dates, priority and tags restored, and any note it added removed |
+| New task or finding | Deletes it if its recorded details still match |
+| Completed task | Restores its previous status and start time and removes its closing note |
+| Deleted task from `today` or `triage` | Restores its previous status and start time |
+| Start or stop | Restores the previous start time, or clears it |
+| Annotation | Removes the matching note if Taskwarrior can identify it uniquely |
+| Snooze | Restores the previous wait date |
+| Update | Reverses only the fields and tags that changed and removes any note it added |
+
+For example, undoing a priority change preserves a title or tag you edited later in Taskwarrior. If you changed that priority again, undo reports a conflict. If you already restored its original value, undo leaves it alone.
 
 ### If undo partly fails
 
-Undo tries every item of the step, even when one fails (for example, because a task was purged). It then reports an error and keeps only the items that failed, so running `taskvoice undo` again retries just those.
+Taskvoice reverses the items in reverse order. A conflict or failed command stops earlier changes to that same task. Other tasks can still be reverted. The journal keeps unfinished work. For example, if Taskvoice reopens a task but fails to remove the closing note, the next undo retries the note removal alone.
+
+Run `taskvoice undo --dry-run` to inspect the remaining changes. Check the affected tasks in Taskwarrior before retrying. Taskvoice coordinates its own writes, but other programs can edit the database between the check and the reversal.
+
+Older journal entries may lack the expected result of a change. Taskvoice reads them without a migration and skips changes it cannot verify. It also skips entries without a stable UUID. Running undo consumes skipped entries and reports them. If a commit reports that writing history failed, the change may already be in Taskwarrior and the next undo may belong to a different batch. Check the tasks and the preview before taking further action.
 
 ## Retry a saved capture
 
@@ -111,9 +111,22 @@ taskvoice retry NAME --yes
 | Question (a spoken `ask` question) | Transcribing and answering the question |
 
 - Retry uses the project (including no project, when the original capture was global), directory and `-i` instructions saved with the capture. `-p PROJECT`, `--no-project` and `-i TEXT` override them for this run; instructions from the config file and the repository apply as usual (unless `--no-project` or a global capture turns repository detection off).
-- Before it lists or retries anything, `retry` recovers captures left behind by a crash and prints "Recovered interrupted capture".
-- If you discard Review during a retry, or the retry fails, the capture stays saved. When Taskwarrior writes fail during a retry, what was not committed replaces the old copy, for example a transcript replaces the audio.
+- Before it lists or retries anything, `retry` recovers microphone captures interrupted before the first task write. It reports recordings and saved inputs that require [a manual check](#if-a-write-might-have-succeeded) separately.
+- Discarding Review keeps the saved input. After a confirmed failure, a more useful copy can replace the original. For example, a successful transcription can replace the audio. After a partial commit only outstanding items go back into the queue.
+- A damaged metadata file blocks replay because it can change which project gets the tasks or whether a recording was a question. Older saves with no metadata file still use the current context.
 - Re-recording (<kbd>r</kbd>) is not available when retrying.
+
+### If a write might have succeeded
+
+A timeout can occur after Taskwarrior has already changed a task. Run `taskvoice retry --list` and check stderr even when the list is empty. Taskvoice keeps the following evidence outside the queue.
+
+| File or directory | What to check |
+| --- | --- |
+| `failed/*.items.json.uncertain` | One operation lacked a definitive response. Check the target UUID or look for a matching new task in the original project. |
+| `failed/*.committing` | A saved input was taken out of the queue before a write. The process stopped, the outcome is uncertain, or cleanup failed. Some or all of it may have succeeded. |
+| `processing/<id>/commit-started` | The recording's owner stopped after reaching the commit step. Its recording or transcript may cover changes already made. |
+
+Compare the evidence with the actual tasks, completed tasks and annotations. Retry only the outstanding items listed in the queue. Apply any other confirmed missing change individually. Keep the evidence until you can account for the whole capture. Replaying a whole recording or moving a file back into the queue can duplicate work.
 
 ### Drop a saved capture
 
@@ -125,7 +138,7 @@ Without `NAME`, `retry --drop` shows the newest saved capture and asks for confi
 
 ### Failed spoken questions
 
-A spoken `ask` question whose transcription failed is saved as `[question]`. `taskvoice retry` asks it again and prints the answer; it never turns it into tasks and needs no `--yes`. It is removed once answered. The question is asked in the project saved with it: whether you used `--all` is not saved.
+A spoken `ask` question whose transcription failed is saved as `[question]`. `taskvoice retry` asks it again and prints the answer; it never turns it into tasks and needs no `--yes`. It stays saved until a nonempty answer has been printed. A reasoning-only response leaves it available for retry. The question is asked in the project saved with it: whether you used `--all` is not saved.
 
 ## When something fails
 
@@ -138,14 +151,15 @@ What `taskvoice retry` gets when a capture fails:
 | Transcription (speech-to-text server error) | The recording | `asr` |
 | The LLM request fails, or its reply stays unusable | Nothing: the transcript becomes one task with a warning ([Capture and review](capture.md)) | none |
 | Structuring or Review hits an error (for example, the terminal fails) | The transcript | `review` |
-| Every Taskwarrior write fails | The transcript, or the typed text | `commit` |
-| Some Taskwarrior writes fail | Only the items that were not committed | `commit_partial` |
-| SIGTERM or SIGHUP, for example the terminal was closed | The transcript if transcription had finished, else the recording | `interrupted` |
-| taskvoice crashed or was killed after saving the recording | The same; the next `taskvoice retry` recovers it | `interrupted` |
+| Taskwarrior rejects the batch before anything is applied | The transcript, or the typed text | `commit` |
+| Taskwarrior rejects a write after earlier changes succeeded | Only the items that were not committed | `commit_partial` |
+| A write times out with an unknown outcome | Only later, unattempted items. [Check the uncertain write](#if-a-write-might-have-succeeded) separately. | `commit_partial` if items remain |
+| SIGTERM or SIGHUP before commit, for example the terminal was closed | The transcript if transcription had finished, else the recording | `interrupted` |
+| taskvoice crashed or was killed after saving the recording and before commit | The same; the next `taskvoice retry` recovers it | `interrupted` |
 | An unexpected internal error before the commit | The transcript if there is one, else the recording | `error` |
 | Transcribing a spoken `ask` question | The question's recording | `ask_asr` |
 
-**Audio files and typed text are not copied.** With `--file` or `taskvoice text`, only failed Taskwarrior writes save something: the transcript or text, or the remaining items. After any other failure, including a signal, run the command again with the same file or text.
+**Audio files and typed text are not copied.** With `--file` or `taskvoice text`, only failed Taskwarrior writes save something: the transcript or text, or the remaining items. If the command stopped before commit, you can run it again with the same input. If you lost the receipt or the process stopped during a write, check Taskwarrior first.
 
 More safeguards:
 

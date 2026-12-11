@@ -100,6 +100,8 @@ cd your-project     # any Git repository
 taskvoice           # speak, press Enter, review, press Enter to save
 ```
 
+When switching servers with `taskvoice init`, enter the key again for the new server. [API key settings](docs/configuration.md#api-keys) explain how environment overrides work.
+
 Changed your mind? Run `taskvoice undo`. The [getting started guide](docs/getting-started.md) walks through each step and shows what you'll see.
 
 ## Use it from your coding agent

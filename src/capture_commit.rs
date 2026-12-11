@@ -11,11 +11,11 @@ use chrono::Utc;
 
 use crate::config::Config;
 use crate::context::ResolvedContext;
+use crate::recovery::store::{
+    FailedCaptureMeta, save_failed_items_with_meta, save_failed_transcript_with_meta,
+};
 use crate::taskwarrior::{
     CommitOptions, CommittedItem, StructuredItem, TaskwarriorClient, TaskwarriorError, UndoBatch,
-};
-use crate::toggle::{
-    FailedCaptureMeta, save_failed_items_with_meta, save_failed_transcript_with_meta,
 };
 
 /// Whether a person confirmed a capture's items before they were committed. Unreviewed captures
@@ -106,6 +106,8 @@ pub enum SavedRemainder {
 /// A capture commit that did not complete: what reached Taskwarrior and where the rest went.
 #[derive(Debug)]
 pub struct CaptureCommitFailure {
+    /// An external write may already have taken effect. Never replay it automatically.
+    pub uncertain: bool,
     /// The items committed before the failure, exactly as recorded in undo history. `None` when
     /// nothing was committed.
     pub committed: Option<Box<UndoBatch>>,
@@ -119,6 +121,12 @@ pub struct CaptureCommitFailure {
 }
 
 impl CaptureCommitFailure {
+    /// A replay of the original could duplicate a completed task. Keep that
+    /// input outside the queue if we cannot account for every operation.
+    pub(crate) fn needs_reconciliation(&self) -> bool {
+        self.uncertain || (self.committed.is_some() && self.saved_path().is_none())
+    }
+
     pub fn committed_items(&self) -> &[CommittedItem] {
         self.committed
             .as_deref()
@@ -136,7 +144,25 @@ impl CaptureCommitFailure {
 impl fmt::Display for CaptureCommitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = self.uncommitted;
-        if self.committed.is_some() {
+        if self.uncertain {
+            write!(
+                f,
+                "{} confirmed, one Taskwarrior write has an unknown outcome ({}). Check Taskwarrior before repeating it",
+                self.committed_items().len(),
+                self.reason
+            )?;
+            match &self.remainder {
+                SavedRemainder::Saved(path) => write!(
+                    f,
+                    ". Only the {n} unattempted item(s) are available for retry at {}",
+                    path.display()
+                )?,
+                SavedRemainder::SaveFailed(err) => {
+                    write!(f, ". Could not preserve {n} unattempted item(s): {err}")?
+                }
+                SavedRemainder::NotRequested => {}
+            }
+        } else if self.committed.is_some() {
             write!(
                 f,
                 "committed {} item(s), {n} remaining failed: {}",
@@ -191,23 +217,48 @@ pub fn commit_capture(
     origin: &CaptureOrigin,
     transcript_on_total_failure: Option<&str>,
 ) -> Result<UndoBatch, CaptureCommitFailure> {
-    match tw.commit_batch_with_source(items, opts, state_dir, Some(source)) {
+    match tw.commit_batch_scoped(
+        items,
+        opts,
+        state_dir,
+        Some(source),
+        origin.project.as_deref(),
+    ) {
         Ok(batch) => Ok(batch),
+        Err(TaskwarriorError::MutationUnknown {
+            committed_batch,
+            uncertain,
+            remaining,
+            history_warning,
+            reason,
+        }) => {
+            let evidence = match crate::recovery::save_uncertain(state_dir, *uncertain) {
+                Ok(path) => format!("check {}", path.display()),
+                Err(err) => format!("could not save the uncertain item: {err}"),
+            };
+            let remainder = if remaining.is_empty() {
+                SavedRemainder::NotRequested
+            } else {
+                save_remaining(state_dir, &remaining, opts, origin)
+            };
+            Err(CaptureCommitFailure {
+                uncertain: true,
+                committed: committed_batch,
+                uncommitted: remaining.len(),
+                history_warning,
+                reason: format!("{reason}, {evidence}"),
+                remainder,
+            })
+        }
         Err(TaskwarriorError::PartialBatch {
             committed_batch,
             remaining,
             history_warning,
             reason,
         }) => {
-            let meta = FailedCaptureMeta {
-                source_annotation: opts.source_annotation.clone(),
-                ..origin.failed_meta("commit_partial")
-            };
-            let remainder = match save_failed_items_with_meta(state_dir, &remaining, Some(&meta)) {
-                Ok(path) => SavedRemainder::Saved(path),
-                Err(err) => SavedRemainder::SaveFailed(err),
-            };
+            let remainder = save_remaining(state_dir, &remaining, opts, origin);
             Err(CaptureCommitFailure {
+                uncertain: false,
                 committed: Some(committed_batch),
                 uncommitted: remaining.len(),
                 history_warning,
@@ -230,6 +281,7 @@ pub fn commit_capture(
                 None => SavedRemainder::NotRequested,
             };
             Err(CaptureCommitFailure {
+                uncertain: false,
                 committed: None,
                 uncommitted: items.len(),
                 history_warning: None,
@@ -237,6 +289,22 @@ pub fn commit_capture(
                 remainder,
             })
         }
+    }
+}
+
+fn save_remaining(
+    state_dir: &Path,
+    items: &[StructuredItem],
+    opts: &CommitOptions,
+    origin: &CaptureOrigin,
+) -> SavedRemainder {
+    let meta = FailedCaptureMeta {
+        source_annotation: opts.source_annotation.clone(),
+        ..origin.failed_meta("commit_partial")
+    };
+    match save_failed_items_with_meta(state_dir, items, Some(&meta)) {
+        Ok(path) => SavedRemainder::Saved(path),
+        Err(err) => SavedRemainder::SaveFailed(err),
     }
 }
 
@@ -248,8 +316,10 @@ mod tests {
 
     use super::*;
     use crate::context::ContextSource;
+    use crate::recovery::store::{
+        FailedCapture, list_failed_captures, read_failed_items, read_failed_meta,
+    };
     use crate::taskwarrior::ItemKind;
-    use crate::toggle::{FailedCapture, list_failed_captures, read_failed_items, read_failed_meta};
 
     fn todo(description: &str) -> StructuredItem {
         StructuredItem {

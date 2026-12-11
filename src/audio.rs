@@ -100,6 +100,10 @@ pub fn is_fatal_stream_error(err: &cpal::StreamError) -> bool {
     }
 }
 
+/// Highest plausible input sample rate (768 kHz studio DXD PCM). Rejecting bogus header rates
+/// prevents tiny malformed WAV files from allocating gigabytes for a sinc filter LUT.
+const MAX_INPUT_SAMPLE_RATE: u32 = 768_000;
+
 /// Errors reported by a running input stream: the message to show, and whether any of them meant
 /// the microphone is gone (see [`is_fatal_stream_error`]).
 #[derive(Default)]
@@ -113,14 +117,14 @@ impl StreamErrorState {
     /// not replace the message that explains why.
     fn record(&self, err: &cpal::StreamError) {
         let fatal = is_fatal_stream_error(err);
-        if !fatal && self.microphone_lost.load(Ordering::Relaxed) {
+        if !fatal && self.microphone_lost.load(Ordering::Acquire) {
             return;
         }
         if let Ok(mut guard) = self.message.lock() {
             *guard = Some(err.to_string());
         }
         if fatal {
-            self.microphone_lost.store(true, Ordering::Relaxed);
+            self.microphone_lost.store(true, Ordering::Release);
         }
     }
 
@@ -129,7 +133,7 @@ impl StreamErrorState {
     }
 
     fn microphone_lost(&self) -> bool {
-        self.microphone_lost.load(Ordering::Relaxed)
+        self.microphone_lost.load(Ordering::Acquire)
     }
 }
 
@@ -183,11 +187,11 @@ impl RawCapturedAudio {
             return Err(AudioError::EmptyCapture);
         }
 
-        let resampled = resample_linear(
+        let resampled = resample_for_wav(
             &self.mono_samples,
             self.source_sample_rate,
             self.target_sample_rate,
-        );
+        )?;
         let duration =
             Duration::from_secs_f64((resampled.len() as f64) / (self.target_sample_rate as f64));
         let wav_bytes = encode_mono_wav_i16(&resampled, self.target_sample_rate)?;
@@ -224,11 +228,11 @@ impl RawAudioChunk {
         if self.mono_samples.is_empty() {
             return Err(AudioError::EmptyCapture);
         }
-        let resampled = resample_linear(
+        let resampled = resample_for_wav(
             &self.mono_samples,
             self.source_sample_rate,
             self.target_sample_rate,
-        );
+        )?;
         let duration =
             Duration::from_secs_f64((resampled.len() as f64) / (self.target_sample_rate as f64));
         let wav_bytes = encode_mono_wav_i16(&resampled, self.target_sample_rate)?;
@@ -255,12 +259,38 @@ pub struct EncodedAudioChunk {
     pub wav_bytes: Vec<u8>,
 }
 
-/// Completed meeting chunks the audio callback can queue for the disk spooler; each normally holds
-/// at most `chunk_secs + 15` s of audio. The spooler only encodes and writes WAV files and never
-/// waits on transcription, so this queue is normally empty. When it is full the callback keeps the
-/// samples and hands them over, as one longer chunk, at its next flush point instead of dropping
-/// them.
+/// Maximum queue depth. Large chunks use fewer slots to stay within the PCM budget.
 const CHUNK_HANDOFF_SLOTS: usize = 16;
+
+/// At most 512 MiB of live mono f32 samples across the active buffer, queued chunks and
+/// the chunk being written by the spooler. Encoding and transcription have separate buffers.
+const MAX_OUTSTANDING_SAMPLES: usize = 512 * 1024 * 1024 / size_of::<f32>();
+
+struct ChunkLimits {
+    soft: usize,
+    hard: usize,
+    handoff_slots: usize,
+}
+
+impl ChunkLimits {
+    fn new(rate: u32, output_rate: u32, chunk_secs: u64) -> Self {
+        // A temporary stall may double any chunk. Leave space for at least two such
+        // chunks in the queue, one in the spooler and one being filled, even at high rates.
+        let rate = u64::from(rate.max(1));
+        // Upsampling also needs a bounded working buffer in the spooler.
+        let cap =
+            ((MAX_OUTSTANDING_SAMPLES / 8) as u64 * rate / rate.max(u64::from(output_rate))).max(1);
+        let samples = |seconds: u64| rate.saturating_mul(seconds).min(cap) as usize;
+        let seconds = chunk_secs.max(15);
+        let hard = samples(seconds.saturating_add(15));
+        let handoff_slots = CHUNK_HANDOFF_SLOTS.min(MAX_OUTSTANDING_SAMPLES / (2 * hard) - 2);
+        Self {
+            soft: samples(seconds),
+            hard,
+            handoff_slots,
+        }
+    }
+}
 
 /// Emptied chunk buffers the spooler can hand back to the audio callback for reuse. Two cover the
 /// steady state (one being filled while the previous one is written); more would only keep
@@ -272,6 +302,7 @@ const SPENT_BUFFER_SLOTS: usize = 2;
 pub struct ChunkReceiver {
     chunks: mpsc::Receiver<RawAudioChunk>,
     spent_buffers: std::sync::mpsc::SyncSender<Vec<f32>>,
+    max_recycled_capacity: Option<usize>,
 }
 
 impl ChunkReceiver {
@@ -285,14 +316,31 @@ impl ChunkReceiver {
     /// enough spare buffers, or the capture is gone, the buffer is freed here, off the audio thread.
     pub fn recycle(&self, mut buffer: Vec<f32>) {
         buffer.clear();
+        if let Some(cap) = self.max_recycled_capacity
+            && buffer.capacity() > cap
+        {
+            buffer.shrink_to(cap);
+        }
         let _ = self.spent_buffers.try_send(buffer);
     }
 }
 
 /// The two paths between the audio callback and the spooler: the chunk sender (callback side),
 /// the spooler's [`ChunkReceiver`], and the receiving end for spent buffers (callback side).
+#[cfg(test)]
 pub(crate) fn chunk_channel(
     slots: usize,
+) -> (
+    mpsc::Sender<RawAudioChunk>,
+    ChunkReceiver,
+    std::sync::mpsc::Receiver<Vec<f32>>,
+) {
+    chunk_channel_with_capacity(slots, None)
+}
+
+pub(crate) fn chunk_channel_with_capacity(
+    slots: usize,
+    max_recycled_capacity: Option<usize>,
 ) -> (
     mpsc::Sender<RawAudioChunk>,
     ChunkReceiver,
@@ -305,6 +353,7 @@ pub(crate) fn chunk_channel(
         ChunkReceiver {
             chunks,
             spent_buffers: spent_tx,
+            max_recycled_capacity,
         },
         spent_rx,
     )
@@ -317,6 +366,10 @@ struct HandoffStatus {
     /// A completed chunk found the spooler's queue full at least once; its samples stayed in the
     /// active buffer and went out with a later chunk.
     overrun: AtomicBool,
+    /// Recording stopped before it could exceed the buffer budget, or the spooler exited.
+    buffer_limit_hit: AtomicBool,
+    /// Let the recording view inspect progress without locking out an audio callback.
+    recorded_samples: AtomicU64,
     /// Samples discarded because the spooler was gone, so nothing could ever have written them.
     lost_samples: AtomicU64,
 }
@@ -331,6 +384,8 @@ pub struct ChunkedCaptureSummary {
     pub microphone_lost: bool,
     /// The spooler fell behind at least once; audio was held in memory until it caught up.
     pub handoff_overrun: bool,
+    /// Recording stopped early because the disk spooler could not accept more audio.
+    pub buffer_limit_hit: bool,
     /// Seconds of audio that could not be handed to the spooler at all.
     pub lost_secs: f64,
 }
@@ -338,7 +393,8 @@ pub struct ChunkedCaptureSummary {
 /// Bounded-memory streaming microphone capture for long meetings.
 ///
 /// A chunk is handed over once it is at least `chunk_secs` (minimum 15) long and the input has
-/// been quiet for 0.35 s, or unconditionally at `chunk_secs + 15` s. An [`AudioLevel`] is sent for
+/// been quiet for 0.35 s, or at `chunk_secs + 15` s, subject to the live PCM budget.
+/// A temporary disk stall may extend a chunk up to twice that length. An [`AudioLevel`] is sent for
 /// every 1/30 s of input frames (at most one per callback).
 pub struct ChunkedAudioCapture {
     stream: Option<Stream>,
@@ -395,43 +451,13 @@ impl ChunkedAudioCapture {
             max_duration,
         );
 
-        let err_state = Arc::clone(&capture.stream_errors);
-        let err_fn = move |err: cpal::StreamError| err_state.record(&err);
-
-        macro_rules! build_chunk_stream {
-            ($sample_ty:ty, $conv:expr) => {{
-                let callback = callback.clone();
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[$sample_ty], _| callback.ingest(data, $conv),
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::StreamError(e.to_string()))?
-            }};
-        }
-
-        let stream = match sample_format {
-            SampleFormat::F32 => build_chunk_stream!(f32, |s| s),
-            SampleFormat::F64 => build_chunk_stream!(f64, |s| s as f32),
-            SampleFormat::I16 => build_chunk_stream!(i16, |s| (s as f32) / (i16::MAX as f32)),
-            SampleFormat::U16 => {
-                build_chunk_stream!(u16, |s| ((s as f32) - 32768.0) / 32768.0)
-            }
-            SampleFormat::U8 => build_chunk_stream!(u8, |s| ((s as f32) - 128.0) / 128.0),
-            SampleFormat::I24 => build_chunk_stream!(I24, |s: I24| s.to_sample::<f32>()),
-            SampleFormat::I32 => build_chunk_stream!(i32, |s| (s as f32) / (i32::MAX as f32)),
-            other => {
-                return Err(AudioError::ConfigError(format!(
-                    "unsupported sample format: {other:?}"
-                )));
-            }
-        };
-
-        stream
-            .play()
-            .map_err(|e| AudioError::StreamError(e.to_string()))?;
+        let stream = start_input_stream(
+            &device,
+            &stream_config,
+            sample_format,
+            Arc::clone(&capture.stream_errors),
+            callback,
+        )?;
         capture.stream = Some(stream);
 
         Ok((capture, level_rx, chunks))
@@ -457,19 +483,17 @@ impl ChunkedAudioCapture {
         } else {
             target_sample_rate.max(MIN_AUDIO_SAMPLE_RATE)
         };
-        let clamped_chunk_secs = chunk_secs.max(15);
-        let soft_chunk_samples =
-            (source_sample_rate as usize).saturating_mul(clamped_chunk_secs as usize);
-        let hard_chunk_samples =
-            (source_sample_rate as usize).saturating_mul((clamped_chunk_secs + 15) as usize);
+        let limits = ChunkLimits::new(source_sample_rate, effective_target_sr, chunk_secs);
         let quiet_trigger_frames = ((source_sample_rate as f32) * 0.35).max(1.0) as usize;
         let max_total_samples = max_duration
             .map(|d| (source_sample_rate as u64).saturating_mul(d.as_secs().max(1)))
             .unwrap_or(u64::MAX);
-        let buffer_capacity =
-            hard_chunk_samples.min((source_sample_rate as usize).saturating_mul(195));
+        let buffer_capacity = limits.hard;
 
-        let (chunk_tx, chunks, spent_rx) = chunk_channel(CHUNK_HANDOFF_SLOTS);
+        // Only stop() may use the last slot. It moves the active buffer there without
+        // waiting for a stalled writer to take another chunk.
+        let (chunk_tx, chunks, spent_rx) =
+            chunk_channel_with_capacity(limits.handoff_slots + 1, Some(buffer_capacity));
         // Allocate the active buffer and one spare up front, so the first hand-over reuses
         // capacity before the spooler has returned any buffer.
         chunks.recycle(Vec::with_capacity(buffer_capacity));
@@ -495,8 +519,8 @@ impl ChunkedAudioCapture {
                 channels,
                 source_sample_rate,
                 target_sample_rate: effective_target_sr,
-                soft_chunk_samples,
-                hard_chunk_samples,
+                soft_chunk_samples: limits.soft,
+                hard_chunk_samples: limits.hard,
                 buffer_capacity,
                 quiet_trigger_frames,
                 max_total_samples,
@@ -552,6 +576,11 @@ impl ChunkedAudioCapture {
         self.handoff.overrun.load(Ordering::Relaxed)
     }
 
+    /// No more input is accepted. Call [`Self::stop`] to flush the retained prefix.
+    pub fn buffer_limit_hit(&self) -> bool {
+        self.handoff.buffer_limit_hit.load(Ordering::Relaxed)
+    }
+
     /// Report `err` as `cpal`'s error callback would.
     #[cfg(test)]
     pub(crate) fn report_stream_error_for_tests(&self, err: cpal::StreamError) {
@@ -559,17 +588,12 @@ impl ChunkedAudioCapture {
     }
 
     pub fn active_recorded_secs(&self) -> f64 {
-        let samples = self
-            .state
-            .lock()
-            .map(|s| s.total_active_samples)
-            .unwrap_or(0);
+        let samples = self.handoff.recorded_samples.load(Ordering::Relaxed);
         (samples as f64) / (self.source_sample_rate.max(1) as f64)
     }
 
     /// Stop recording, hand the remaining samples to the spooler as the last chunk, and close the
-    /// chunk channel. This waits at most for the spooler to take that chunk, which it does as
-    /// soon as it has written the previous one; it never waits on transcription.
+    /// chunk channel. The last slot is reserved so stopping never waits for disk space.
     pub fn stop(mut self) -> ChunkedCaptureSummary {
         self.stream.take();
         let sr = self.source_sample_rate.max(1) as f64;
@@ -595,11 +619,12 @@ impl ChunkedAudioCapture {
         // Dropping the sender (after the last chunk) lets the spooler drain and exit.
         if let Some(tx) = self.chunk_tx.take()
             && let Some(chunk) = last_chunk
-            && let Err(unsent) = tx.blocking_send(chunk)
+            && let Err(unsent) = tx.try_send(chunk)
         {
-            self.handoff
-                .lost_samples
-                .fetch_add(unsent.0.mono_samples.len() as u64, Ordering::Relaxed);
+            self.handoff.lost_samples.fetch_add(
+                unsent.into_inner().mono_samples.len() as u64,
+                Ordering::Relaxed,
+            );
         }
         ChunkedCaptureSummary {
             active_secs,
@@ -607,6 +632,7 @@ impl ChunkedAudioCapture {
             stream_error: self.stream_errors.message(),
             microphone_lost: self.stream_errors.microphone_lost(),
             handoff_overrun: self.handoff.overrun.load(Ordering::Relaxed),
+            buffer_limit_hit: self.buffer_limit_hit(),
             lost_secs: (self.handoff.lost_samples.load(Ordering::Relaxed) as f64) / sr,
         }
     }
@@ -648,6 +674,25 @@ pub(crate) struct ChunkCallback {
 impl ChunkCallback {
     /// Take one block of interleaved samples from the input stream.
     pub(crate) fn ingest<T: Copy>(&self, interleaved: &[T], to_f32: impl Fn(T) -> f32) {
+        // A backend may deliver more than a chunk in a single callback. Process bounded
+        // slices so a large input block cannot bypass the handoff limit.
+        let block = self
+            .params
+            .hard_chunk_samples
+            .saturating_mul(self.params.channels.max(1));
+        for data in interleaved.chunks(block) {
+            if self.chunk_tx.is_closed() {
+                self.handoff.buffer_limit_hit.store(true, Ordering::Relaxed);
+                return;
+            }
+            if self.handoff.buffer_limit_hit.load(Ordering::Relaxed) {
+                return;
+            }
+            self.ingest_block(data, &to_f32);
+        }
+    }
+
+    fn ingest_block<T: Copy>(&self, interleaved: &[T], to_f32: impl Fn(T) -> f32) {
         let params = &self.params;
         let ch = params.channels.max(1);
         let frames = interleaved.len() / ch;
@@ -664,28 +709,26 @@ impl ChunkCallback {
         let mut peak = 0.0_f32;
 
         if !is_paused && !self.limit_hit.load(Ordering::Relaxed) {
-            let remaining = params
-                .max_total_samples
-                .saturating_sub(st.total_active_samples) as usize;
-            let to_take = frames.min(remaining);
-            if to_take < frames {
+            let remaining = usize::try_from(
+                params
+                    .max_total_samples
+                    .saturating_sub(st.total_active_samples),
+            )
+            .unwrap_or(usize::MAX);
+            let space = 2 * params.hard_chunk_samples - st.buffer.len();
+            let to_take = frames.min(remaining).min(space);
+            if to_take == remaining {
                 self.limit_hit.store(true, Ordering::Relaxed);
+            } else if to_take < frames {
+                // We can only keep a prefix of this block. Finish at that point even if
+                // the writer frees a slot during this callback to avoid a hidden gap.
+                self.handoff.buffer_limit_hit.store(true, Ordering::Relaxed);
             }
-            st.buffer.reserve(to_take);
-            for frame in interleaved.chunks_exact(ch).take(to_take) {
-                let mut sum = 0.0_f32;
-                for &sample in frame {
-                    sum += to_f32(sample);
-                }
-                let clamped = (sum / (ch as f32)).clamp(-1.0, 1.0);
-                st.buffer.push(clamped);
-                sum_sq += (clamped as f64) * (clamped as f64);
-                let a = clamped.abs();
-                if a > peak {
-                    peak = a;
-                }
-            }
+            (sum_sq, peak) = append_mono(&mut st.buffer, interleaved, ch, to_take, to_f32);
             st.total_active_samples = st.total_active_samples.saturating_add(to_take as u64);
+            self.handoff
+                .recorded_samples
+                .store(st.total_active_samples, Ordering::Relaxed);
         }
 
         st.accum_sum_sq += sum_sq;
@@ -739,7 +782,13 @@ impl ChunkCallback {
     fn hand_over_chunk(&self, st: &mut ChunkIngestState) {
         let params = &self.params;
         let sr = params.source_sample_rate.max(1) as f64;
-        match self.chunk_tx.try_reserve() {
+        // The callback is the sole producer until the stream is dropped by stop().
+        let permit = if self.chunk_tx.capacity() <= 1 && !self.chunk_tx.is_closed() {
+            Err(mpsc::error::TrySendError::Full(()))
+        } else {
+            self.chunk_tx.try_reserve()
+        };
+        match permit {
             Ok(permit) => {
                 // Continue in a buffer the spooler handed back. Only when it has none to return
                 // yet (it is still writing earlier chunks) is one allocated here, and then at full
@@ -759,10 +808,10 @@ impl ChunkCallback {
                 });
             }
             Err(mpsc::error::TrySendError::Full(())) => {
-                // The spooler is behind. Keep every sample in the active buffer; the whole run
-                // goes out as one chunk at the next flush point (the next callback, while the
-                // buffer stays over the chunk limit).
                 self.handoff.overrun.store(true, Ordering::Relaxed);
+                if st.buffer.len() == 2 * params.hard_chunk_samples {
+                    self.handoff.buffer_limit_hit.store(true, Ordering::Relaxed);
+                }
                 return;
             }
             Err(mpsc::error::TrySendError::Closed(())) => {
@@ -771,6 +820,7 @@ impl ChunkCallback {
                 self.handoff
                     .lost_samples
                     .fetch_add(st.buffer.len() as u64, Ordering::Relaxed);
+                self.handoff.buffer_limit_hit.store(true, Ordering::Relaxed);
                 st.buffer.clear();
             }
         }
@@ -811,7 +861,12 @@ where
 {
     let spec = reader.spec();
     let channels = (spec.channels as usize).max(1);
-    let src_rate = spec.sample_rate.max(1);
+    let src_rate = spec.sample_rate;
+    if src_rate == 0 || src_rate > MAX_INPUT_SAMPLE_RATE {
+        return Err(AudioError::EncodeError(format!(
+            "WAV input sample rate ({src_rate} Hz) is outside the supported range"
+        )));
+    }
     let dst_rate = if target_sample_rate == 0 {
         16_000
     } else {
@@ -828,20 +883,20 @@ where
         }
     }
 
-    let chunk_secs = target_chunk_secs.max(15) as usize;
-    let src_soft_len = (src_rate as usize).saturating_mul(chunk_secs);
-    let src_window_len = (src_rate as usize).saturating_mul(15);
-    let src_flush_threshold = src_soft_len.saturating_add(src_window_len);
+    let limits = ChunkLimits::new(src_rate, dst_rate, target_chunk_secs);
+    let src_soft_len = limits.soft;
+    let src_flush_threshold = limits.hard;
+    let src_window_len = src_flush_threshold - src_soft_len;
     let src_step = ((src_rate as usize) / 5).max(1);
 
     let mut mono_buf: Vec<f32> =
-        Vec::with_capacity(src_flush_threshold.min((src_rate as usize) * 200));
+        Vec::with_capacity(src_flush_threshold.min(reader.duration() as usize));
     let mut total_src_frames: u64 = 0;
     let mut chunk_start_frame: u64 = 0;
     let mut chunk_index: usize = 0;
 
     let mut flush_chunk = |slice: &[f32], start_frame: u64, idx: usize| -> Result<(), AudioError> {
-        let resampled = resample_linear(slice, src_rate, dst_rate);
+        let resampled = resample_for_wav(slice, src_rate, dst_rate)?;
         let peak_rms = slice_peak_rms(&resampled, ((dst_rate as usize) / 10).max(1));
         let wav_bytes = encode_mono_wav_i16(&resampled, dst_rate)?;
         let start_secs = (start_frame as f64) / (src_rate as f64);
@@ -959,7 +1014,7 @@ where
 
 /// Decode a WAV byte buffer, resample to `target_sample_rate` mono, and split into
 /// silence-aligned chunks. With `c = max(target_chunk_secs, 15)`, each chunk but the last is cut
-/// at the quietest point between `c - 5` and `c + 15` seconds.
+/// at the quietest point between `c - 5` and `c + 15` seconds, subject to the PCM buffer cap.
 pub fn split_wav_bytes_into_chunks(
     wav_bytes: &[u8],
     target_chunk_secs: u64,
@@ -1072,7 +1127,10 @@ impl AudioCapture {
         // Preallocate 30 seconds of mono audio so typical notes never reallocate in the callback.
         let initial_cap = (source_sample_rate as usize).saturating_mul(30);
         let max_samples = max_duration
-            .map(|d| (source_sample_rate as u64).saturating_mul(d.as_secs().max(1)) as usize)
+            .map(|d| {
+                usize::try_from((source_sample_rate as u64).saturating_mul(d.as_secs().max(1)))
+                    .unwrap_or(usize::MAX)
+            })
             .unwrap_or(usize::MAX);
 
         let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(
@@ -1086,219 +1144,28 @@ impl AudioCapture {
         let started_at = Instant::now();
         let (level_tx, level_rx) = mpsc::unbounded_channel();
 
-        let err_state = Arc::clone(&stream_errors);
-        let err_fn = move |err: cpal::StreamError| err_state.record(&err);
-
-        let samples_cb = Arc::clone(&samples);
-        let paused_cb = Arc::clone(&paused);
-        let limit_cb = Arc::clone(&limit_hit);
-        let first_cb = Arc::clone(&first_audio_ms);
-        let peak_cb = Arc::clone(&peak_rms);
-
-        // One level update per 1/30 s of input frames, at most one per callback.
-        let emit_interval_frames = ((source_sample_rate as f32) / 30.0).max(1.0) as usize;
-        let accum = Arc::new(Mutex::new((0.0_f64, 0.0_f32, 0usize)));
-
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                let accum_cb = Arc::clone(&accum);
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[f32], _| {
-                            ingest_interleaved(
-                                data,
-                                |s| s,
-                                channels,
-                                max_samples,
-                                &samples_cb,
-                                &paused_cb,
-                                &limit_cb,
-                                &first_cb,
-                                &peak_cb,
-                                &accum_cb,
-                                emit_interval_frames,
-                                started_at,
-                                &level_tx,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::StreamError(e.to_string()))?
-            }
-            SampleFormat::F64 => {
-                let accum_cb = Arc::clone(&accum);
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[f64], _| {
-                            ingest_interleaved(
-                                data,
-                                |s| s as f32,
-                                channels,
-                                max_samples,
-                                &samples_cb,
-                                &paused_cb,
-                                &limit_cb,
-                                &first_cb,
-                                &peak_cb,
-                                &accum_cb,
-                                emit_interval_frames,
-                                started_at,
-                                &level_tx,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::StreamError(e.to_string()))?
-            }
-            SampleFormat::I16 => {
-                let accum_cb = Arc::clone(&accum);
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[i16], _| {
-                            ingest_interleaved(
-                                data,
-                                |s| (s as f32) / (i16::MAX as f32),
-                                channels,
-                                max_samples,
-                                &samples_cb,
-                                &paused_cb,
-                                &limit_cb,
-                                &first_cb,
-                                &peak_cb,
-                                &accum_cb,
-                                emit_interval_frames,
-                                started_at,
-                                &level_tx,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::StreamError(e.to_string()))?
-            }
-            SampleFormat::U16 => {
-                let accum_cb = Arc::clone(&accum);
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[u16], _| {
-                            ingest_interleaved(
-                                data,
-                                |s| ((s as f32) - 32768.0) / 32768.0,
-                                channels,
-                                max_samples,
-                                &samples_cb,
-                                &paused_cb,
-                                &limit_cb,
-                                &first_cb,
-                                &peak_cb,
-                                &accum_cb,
-                                emit_interval_frames,
-                                started_at,
-                                &level_tx,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::StreamError(e.to_string()))?
-            }
-            SampleFormat::U8 => {
-                let accum_cb = Arc::clone(&accum);
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[u8], _| {
-                            ingest_interleaved(
-                                data,
-                                |s| ((s as f32) - 128.0) / 128.0,
-                                channels,
-                                max_samples,
-                                &samples_cb,
-                                &paused_cb,
-                                &limit_cb,
-                                &first_cb,
-                                &peak_cb,
-                                &accum_cb,
-                                emit_interval_frames,
-                                started_at,
-                                &level_tx,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::StreamError(e.to_string()))?
-            }
-            SampleFormat::I24 => {
-                let accum_cb = Arc::clone(&accum);
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[I24], _| {
-                            ingest_interleaved(
-                                data,
-                                |s: I24| s.to_sample::<f32>(),
-                                channels,
-                                max_samples,
-                                &samples_cb,
-                                &paused_cb,
-                                &limit_cb,
-                                &first_cb,
-                                &peak_cb,
-                                &accum_cb,
-                                emit_interval_frames,
-                                started_at,
-                                &level_tx,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::StreamError(e.to_string()))?
-            }
-            SampleFormat::I32 => {
-                let accum_cb = Arc::clone(&accum);
-                device
-                    .build_input_stream(
-                        &stream_config,
-                        move |data: &[i32], _| {
-                            ingest_interleaved(
-                                data,
-                                |s| (s as f32) / (i32::MAX as f32),
-                                channels,
-                                max_samples,
-                                &samples_cb,
-                                &paused_cb,
-                                &limit_cb,
-                                &first_cb,
-                                &peak_cb,
-                                &accum_cb,
-                                emit_interval_frames,
-                                started_at,
-                                &level_tx,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::StreamError(e.to_string()))?
-            }
-            other => {
-                return Err(AudioError::ConfigError(format!(
-                    "unsupported sample format: {other:?}"
-                )));
-            }
+        let callback = NoteCallback {
+            channels,
+            max_samples,
+            samples: Arc::clone(&samples),
+            paused: Arc::clone(&paused),
+            limit_hit: Arc::clone(&limit_hit),
+            first_audio_ms: Arc::clone(&first_audio_ms),
+            peak_rms: Arc::clone(&peak_rms),
+            emit_interval_frames: ((source_sample_rate as f32) / 30.0).max(1.0) as usize,
+            started_at,
+            level_tx,
+            accum_sum_sq: 0.0,
+            accum_peak: 0.0,
+            accum_frames: 0,
         };
-
-        stream
-            .play()
-            .map_err(|e| AudioError::StreamError(e.to_string()))?;
+        let stream = start_input_stream(
+            &device,
+            &stream_config,
+            sample_format,
+            Arc::clone(&stream_errors),
+            callback,
+        )?;
 
         Ok((
             Self {
@@ -1375,6 +1242,9 @@ impl AudioCapture {
         // Drop stream first so callback stops mutating buffer cleanly.
         self.stream.take();
 
+        // Read `microphone_lost` (Acquire) before `stream_error` so a fatal error message stored
+        // before Release is guaranteed visible.
+        let microphone_lost = self.stream_errors.microphone_lost();
         let err_msg = self.stream_error();
         let mono_samples = {
             let mut guard = self
@@ -1395,7 +1265,7 @@ impl AudioCapture {
             peak_rms,
             first_audio_ms,
             stream_error: err_msg,
-            microphone_lost: self.stream_errors.microphone_lost(),
+            microphone_lost,
             truncated_by_limit: self.limit_hit.load(Ordering::Relaxed),
         })
     }
@@ -1411,97 +1281,151 @@ impl AudioCapture {
     }
 }
 
-/// Convert, downmix, and append interleaved samples directly without intermediate Vec allocation.
-#[allow(clippy::too_many_arguments)]
-fn ingest_interleaved<T: Copy>(
-    interleaved: &[T],
-    to_f32: impl Fn(T) -> f32,
+/// A stream invokes exactly one callback. The callback owns its metering state.
+trait InputSink: Send + 'static {
+    fn on_input<T: Copy>(&mut self, data: &[T], to_f32: impl Fn(T) -> f32);
+}
+
+impl InputSink for ChunkCallback {
+    fn on_input<T: Copy>(&mut self, data: &[T], to_f32: impl Fn(T) -> f32) {
+        self.ingest(data, to_f32);
+    }
+}
+
+/// Both recording modes accept the same native formats and conversion scales.
+fn start_input_stream(
+    device: &cpal::Device,
+    stream_config: &cpal::StreamConfig,
+    sample_format: SampleFormat,
+    err_state: Arc<StreamErrorState>,
+    mut callback: impl InputSink,
+) -> Result<Stream, AudioError> {
+    let err_fn = move |err: cpal::StreamError| err_state.record(&err);
+
+    macro_rules! for_sample {
+        ($sample_ty:ty, $conv:expr) => {{
+            device
+                .build_input_stream(
+                    stream_config,
+                    move |data: &[$sample_ty], _| callback.on_input(data, $conv),
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| AudioError::StreamError(e.to_string()))?
+        }};
+    }
+
+    let stream = match sample_format {
+        SampleFormat::F32 => for_sample!(f32, |s| s),
+        SampleFormat::F64 => for_sample!(f64, |s| s as f32),
+        SampleFormat::I16 => for_sample!(i16, |s| (s as f32) / (i16::MAX as f32)),
+        SampleFormat::U16 => {
+            for_sample!(u16, |s| ((s as f32) - 32768.0) / 32768.0)
+        }
+        SampleFormat::U8 => for_sample!(u8, |s| ((s as f32) - 128.0) / 128.0),
+        SampleFormat::I24 => for_sample!(I24, |s: I24| s.to_sample::<f32>()),
+        SampleFormat::I32 => for_sample!(i32, |s| (s as f32) / (i32::MAX as f32)),
+        other => {
+            return Err(AudioError::ConfigError(format!(
+                "unsupported sample format: {other:?}"
+            )));
+        }
+    };
+
+    stream
+        .play()
+        .map_err(|e| AudioError::StreamError(e.to_string()))?;
+    Ok(stream)
+}
+
+/// Append complete frames without creating a temporary channel buffer. Return the sum of
+/// squares and peak for metering over the same samples that were accepted for recording.
+fn append_mono<T: Copy>(
+    output: &mut Vec<f32>,
+    input: &[T],
     channels: usize,
-    max_samples: usize,
-    samples_buf: &Arc<Mutex<Vec<f32>>>,
-    paused: &Arc<AtomicBool>,
-    limit_hit: &Arc<AtomicBool>,
-    first_audio_ms: &Arc<AtomicU64>,
-    peak_rms_global: &Arc<Mutex<f32>>,
-    accum: &Arc<Mutex<(f64, f32, usize)>>,
-    emit_interval_frames: usize,
-    started_at: Instant,
-    level_tx: &mpsc::UnboundedSender<AudioLevel>,
-) {
-    let ch = channels.max(1);
-    let frames = interleaved.len() / ch;
-    if frames == 0 {
-        return;
-    }
-
-    if first_audio_ms.load(Ordering::Relaxed) == u64::MAX {
-        let elapsed_ms = started_at.elapsed().as_millis() as u64;
-        let _ = first_audio_ms.compare_exchange(
-            u64::MAX,
-            elapsed_ms,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-    }
-
-    let is_paused = paused.load(Ordering::Relaxed);
+    frames: usize,
+    to_f32: impl Fn(T) -> f32,
+) -> (f64, f32) {
     let mut sum_sq = 0.0_f64;
     let mut peak = 0.0_f32;
-
-    if !is_paused
-        && !limit_hit.load(Ordering::Relaxed)
-        && let Ok(mut guard) = samples_buf.lock()
-    {
-        let remaining = max_samples.saturating_sub(guard.len());
-        let to_take = frames.min(remaining);
-        if to_take < frames {
-            limit_hit.store(true, Ordering::Relaxed);
-        }
-        guard.reserve(to_take);
-        for frame in interleaved.chunks_exact(ch).take(to_take) {
-            let mut sum = 0.0_f32;
-            for &sample in frame {
-                sum += to_f32(sample);
-            }
-            let clamped = (sum / (ch as f32)).clamp(-1.0, 1.0);
-            guard.push(clamped);
-            sum_sq += (clamped as f64) * (clamped as f64);
-            let a = clamped.abs();
-            if a > peak {
-                peak = a;
-            }
-        }
+    output.reserve(frames);
+    for frame in input.chunks_exact(channels).take(frames) {
+        let sum: f32 = frame.iter().copied().map(&to_f32).sum();
+        let mono = (sum / channels as f32).clamp(-1.0, 1.0);
+        output.push(mono);
+        sum_sq += f64::from(mono) * f64::from(mono);
+        peak = peak.max(mono.abs());
     }
+    (sum_sq, peak)
+}
 
-    if let Ok(mut acc) = accum.lock() {
-        acc.0 += sum_sq;
-        if peak > acc.1 {
-            acc.1 = peak;
+struct NoteCallback {
+    channels: usize,
+    max_samples: usize,
+    samples: Arc<Mutex<Vec<f32>>>,
+    paused: Arc<AtomicBool>,
+    limit_hit: Arc<AtomicBool>,
+    first_audio_ms: Arc<AtomicU64>,
+    peak_rms: Arc<Mutex<f32>>,
+    emit_interval_frames: usize,
+    started_at: Instant,
+    level_tx: mpsc::UnboundedSender<AudioLevel>,
+    accum_sum_sq: f64,
+    accum_peak: f32,
+    accum_frames: usize,
+}
+
+impl InputSink for NoteCallback {
+    fn on_input<T: Copy>(&mut self, data: &[T], to_f32: impl Fn(T) -> f32) {
+        let channels = self.channels.max(1);
+        let frames = data.len() / channels;
+        if frames == 0 || self.limit_hit.load(Ordering::Relaxed) {
+            return;
         }
-        acc.2 += frames;
-        if acc.2 >= emit_interval_frames {
-            let rms = if is_paused || acc.2 == 0 {
+
+        if self.first_audio_ms.load(Ordering::Relaxed) == u64::MAX {
+            self.first_audio_ms.store(
+                self.started_at.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
+        }
+
+        let paused = self.paused.load(Ordering::Relaxed);
+        if paused {
+            self.accum_frames += frames;
+        } else if let Ok(mut samples) = self.samples.try_lock() {
+            let remaining = self.max_samples.saturating_sub(samples.len());
+            let accepted = frames.min(remaining);
+            let (sum_sq, peak) = append_mono(&mut samples, data, channels, accepted, to_f32);
+            self.accum_sum_sq += sum_sq;
+            self.accum_peak = self.accum_peak.max(peak);
+            self.accum_frames += accepted;
+            if accepted == remaining {
+                self.limit_hit.store(true, Ordering::Relaxed);
+            }
+        }
+
+        if self.accum_frames >= self.emit_interval_frames {
+            let rms = if paused {
                 0.0
             } else {
-                (acc.0 / (acc.2 as f64)).sqrt() as f32
+                (self.accum_sum_sq / self.accum_frames as f64).sqrt() as f32
             };
-            let chunk_peak = if is_paused { 0.0 } else { acc.1 };
-            acc.0 = 0.0;
-            acc.1 = 0.0;
-            acc.2 = 0;
+            let peak = if paused { 0.0 } else { self.accum_peak };
+            self.accum_sum_sq = 0.0;
+            self.accum_peak = 0.0;
+            self.accum_frames = 0;
 
-            if let Ok(mut global_peak) = peak_rms_global.lock()
-                && rms > *global_peak
-            {
-                *global_peak = rms;
+            if let Ok(mut global_peak) = self.peak_rms.try_lock() {
+                *global_peak = global_peak.max(rms);
             }
 
-            // If the receiver was dropped (headless toggle mode), send() is an instant no-op.
-            let _ = level_tx.send(AudioLevel {
+            let _ = self.level_tx.send(AudioLevel {
                 rms,
-                peak: chunk_peak,
-                paused: is_paused,
-                elapsed: started_at.elapsed(),
+                peak,
+                paused,
+                elapsed: self.started_at.elapsed(),
             });
         }
     }
@@ -1664,6 +1588,33 @@ pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+/// A mono 16-bit WAV must fit both the PCM byte rate and the RIFF size into 32 bits.
+/// Check before allocating an output vector or converting a zero rate to a duration.
+fn validate_wav_size(sample_rate: u32, frames: u64) -> Result<(), AudioError> {
+    if sample_rate == 0 || sample_rate.checked_mul(2).is_none() {
+        return Err(AudioError::EncodeError("invalid WAV sample rate".into()));
+    }
+    if frames > u64::from((u32::MAX - 44) / 2) {
+        return Err(AudioError::EncodeError(
+            "recording exceeds the WAV size limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resample_for_wav(samples: &[f32], source: u32, target: u32) -> Result<Vec<f32>, AudioError> {
+    if source == 0 || source > MAX_INPUT_SAMPLE_RATE {
+        return Err(AudioError::EncodeError(format!(
+            "input sample rate ({source} Hz) is outside the supported range"
+        )));
+    }
+    let frames = (samples.len() as u64)
+        .saturating_mul(u64::from(target))
+        .div_ceil(u64::from(source));
+    validate_wav_size(target, frames)?;
+    Ok(resample_linear(samples, source, target))
+}
+
 /// Resample mono `f32` audio from `src_rate` to `dst_rate`.
 ///
 /// Only upsampling interpolates linearly. Downsampling, the usual case (device rate to 16 kHz),
@@ -1679,6 +1630,20 @@ pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> 
     let ratio = (src_rate as f64) / (dst_rate as f64);
     let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
     let mut out = Vec::with_capacity(out_len);
+
+    if src_rate > dst_rate && ratio > 64.0 {
+        // Extreme downsampling ratios (e.g. direct caller with unusual rates) use a box-average
+        // decimator so kernel construction stays O(1) memory instead of allocating huge LUTs.
+        let len = input.len();
+        for i in 0..out_len {
+            let start = (((i as f64) * ratio).floor() as usize).min(len - 1);
+            let end = ((((i + 1) as f64) * ratio).ceil() as usize).clamp(start + 1, len);
+            let sum: f64 = input[start..end].iter().map(|&s| f64::from(s)).sum();
+            let avg = (sum / ((end - start) as f64)) as f32;
+            out.push(avg.clamp(-1.0, 1.0));
+        }
+        return out;
+    }
 
     if src_rate > dst_rate {
         let lobes = 3.0_f64;
@@ -1791,6 +1756,7 @@ fn build_sinc_hann_kernel(frac: f64, half_taps: isize, ratio: f64, radius: f64) 
 
 /// Encode mono `f32` samples ([-1.0, 1.0]) into an in-memory 16-bit PCM WAV byte buffer.
 pub fn encode_mono_wav_i16(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, AudioError> {
+    validate_wav_size(sample_rate, samples.len() as u64)?;
     let spec = WavSpec {
         channels: 1,
         sample_rate,
@@ -2030,10 +1996,11 @@ mod tests {
         assert_eq!(chunk_len, 30_000);
         assert!(!capture.handoff_overrun());
 
-        // Many chunks' worth of sound while nobody drains the queue.
-        let fed = 40 * chunk_len;
+        // A temporary stall holds the next full chunk without stopping the stream.
+        let fed = (CHUNK_HANDOFF_SLOTS + 1) * chunk_len;
         feed_sound(&callback, fed);
         assert!(capture.handoff_overrun());
+        assert!(!capture.buffer_limit_hit());
 
         let mut emitted = Vec::new();
         while let Ok(chunk) = chunks.chunks.try_recv() {
@@ -2060,7 +2027,124 @@ mod tests {
         drop(callback);
         let summary = capture.stop();
         assert!(summary.handoff_overrun);
+        assert!(!summary.buffer_limit_hit);
         assert_eq!(summary.lost_secs, 0.0);
+    }
+
+    #[test]
+    fn note_input_downmixes_active_frames_and_stops_at_the_exact_sample_limit() {
+        let (level_tx, mut levels) = mpsc::unbounded_channel();
+        let mut callback = NoteCallback {
+            channels: 2,
+            max_samples: 3,
+            samples: Arc::new(Mutex::new(Vec::new())),
+            paused: Arc::new(AtomicBool::new(true)),
+            limit_hit: Arc::new(AtomicBool::new(false)),
+            first_audio_ms: Arc::new(AtomicU64::new(u64::MAX)),
+            peak_rms: Arc::new(Mutex::new(0.0)),
+            emit_interval_frames: 2,
+            started_at: Instant::now(),
+            level_tx,
+            accum_sum_sq: 0.0,
+            accum_peak: 0.0,
+            accum_frames: 0,
+        };
+        callback.on_input(&[1., 1., 1., 1.], |s| s);
+        assert!(levels.try_recv().unwrap().paused);
+        assert!(callback.samples.lock().unwrap().is_empty());
+        callback.paused.store(false, Ordering::Relaxed);
+        callback.on_input(&[1., 0., -1., 1., 2., 2.], |s| s);
+        assert!(callback.limit_hit.load(Ordering::Relaxed));
+        callback.on_input(&[1., 1.], |s| s);
+        assert_eq!(*callback.samples.lock().unwrap(), [0.5, 0.0, 1.0]);
+        let level = levels.try_recv().unwrap();
+        assert!(!level.paused);
+        assert_eq!(level.peak, 1.0);
+        assert!((*callback.peak_rms.lock().unwrap() - (1.25_f32 / 3.0).sqrt()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stalled_spooler_stops_capture_and_flushes_the_exact_prefix_without_blocking() {
+        let (capture, callback, _levels, mut chunks) = test_chunked_capture();
+        let chunk = callback.params.hard_chunk_samples;
+        feed_sound(&callback, chunk);
+        let in_progress = chunks.chunks.try_recv().unwrap();
+        feed_sound(&callback, chunk * 40);
+        assert!(capture.buffer_limit_hit());
+        let expected = (1 + CHUNK_HANDOFF_SLOTS + 2) * chunk;
+        assert_eq!(capture.active_recorded_secs(), expected as f64 / 1000.0);
+        assert_eq!(callback.state.lock().unwrap().buffer.len(), 2 * chunk);
+        feed_sound(&callback, chunk);
+        drop(callback);
+        // No consumer will run until stop returns.
+        let summary = capture.stop();
+        assert!(summary.buffer_limit_hit && summary.handoff_overrun);
+        assert!(!summary.truncated_by_limit);
+        assert_eq!(summary.lost_secs, 0.0);
+        let mut received = in_progress.mono_samples.len();
+        while let Some(next) = chunks.blocking_recv() {
+            assert_eq!(next.start_secs, received as f64 / 1000.0);
+            assert!(next.mono_samples.len() <= 2 * chunk);
+            received += next.mono_samples.len();
+        }
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn every_live_buffer_including_the_spooler_fits_the_sample_budget() {
+        for (rate, output, seconds) in [
+            (1_000, 8_000, 15),
+            (48_000, 16_000, 120),
+            (192_000, 16_000, 180),
+            (8_000, 192_000, 180),
+            (u32::MAX, 16_000, u64::MAX),
+        ] {
+            let limits = ChunkLimits::new(rate, output, seconds);
+            assert!(limits.handoff_slots > 0 && limits.handoff_slots <= CHUNK_HANDOFF_SLOTS);
+            assert!((limits.handoff_slots + 2) * 2 * limits.hard <= MAX_OUTSTANDING_SAMPLES);
+            let resampled = 2 * limits.hard as u64 * u64::from(output) / u64::from(rate);
+            assert!(resampled <= (MAX_OUTSTANDING_SAMPLES / 4) as u64);
+            assert!(limits.soft <= limits.hard);
+        }
+    }
+
+    #[test]
+    fn impossible_wav_rates_fail_before_resampling_or_duration_conversion() {
+        let chunk = RawAudioChunk {
+            index: 0,
+            start_secs: 0.0,
+            end_secs: 1.0,
+            mono_samples: vec![0.1; 1000],
+            source_sample_rate: 1000,
+            target_sample_rate: 0,
+            peak_rms: 0.1,
+        };
+        assert!(matches!(
+            chunk.encode_wav(),
+            Err(AudioError::EncodeError(_))
+        ));
+        let huge_rate = RawAudioChunk {
+            target_sample_rate: u32::MAX,
+            ..chunk
+        };
+        assert!(matches!(
+            huge_rate.encode_wav(),
+            Err(AudioError::EncodeError(_))
+        ));
+        assert!(encode_mono_wav_i16(&[0.0], u32::MAX).is_err());
+    }
+
+    #[test]
+    fn disconnected_spooler_stops_capture_and_reports_unwritten_audio() {
+        let (capture, callback, _levels, chunks) = test_chunked_capture();
+        feed_sound(&callback, 1_000);
+        drop(chunks);
+        feed_sound(&callback, 2 * callback.params.hard_chunk_samples);
+        assert!(capture.buffer_limit_hit());
+        drop(callback);
+        let summary = capture.stop();
+        assert_eq!(summary.active_secs, 1.0);
+        assert_eq!(summary.lost_secs, 1.0);
     }
 
     #[test]
@@ -2107,5 +2191,12 @@ mod tests {
         let samples = vec![0.1_f32; 64];
         let idx = find_quietest_split(&samples, 10, 50, 1);
         assert!((10..=50).contains(&idx));
+    }
+
+    #[test]
+    fn extreme_sample_rates_are_rejected_for_wav_and_bounded_in_resampler() {
+        assert!(resample_for_wav(&[0.0; 8], u32::MAX, 16_000).is_err());
+        let out = resample_linear(&[0.25_f32; 4], u32::MAX, 1);
+        assert_eq!(out.len(), 1);
     }
 }

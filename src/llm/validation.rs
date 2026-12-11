@@ -1,0 +1,685 @@
+//! Decode permissive model JSON and enforce field and target invariants.
+//! Diagnostics may reach a terminal or persistent worker log. Never repeat model values.
+
+use serde_json::Value;
+
+use crate::domain::{ItemKind, Priority, StructuredItem};
+use crate::taskwarrior::{
+    DEFAULT_WAIT_TIME, TwTask, normalize_due, sanitize_project, sanitize_tag,
+    validate_task_identifier,
+};
+
+use super::prompt::AllowedTargets;
+use super::{LlmError, MeetingAnalysis, MeetingTopic};
+
+/// One item as the model wrote it, before its values are validated. Built by
+/// [`RawStructuredItem::from_json`], which accepts the harmless type variations small models
+/// produce and names the item index and field of anything else.
+#[derive(Debug)]
+struct RawStructuredItem {
+    kind: String,
+    description: String,
+    target: Option<String>,
+    project: Option<String>,
+    due: Option<String>,
+    wait: Option<String>,
+    priority: Option<String>,
+    tags: Vec<String>,
+}
+
+impl RawStructuredItem {
+    /// Read item `idx` of the model's `items` list. Accepted variations: `null` for a field
+    /// with a default (empty description, no tags, ...), a JSON number as `target` (the prompt
+    /// shows open-task ids as numbers), and a single string where the tag list is expected.
+    /// Whether the values themselves are valid (kind, dates, priority, target in scope) is
+    /// checked afterwards by `validate_raw_items`.
+    fn from_json(idx: usize, value: Value) -> Result<Self, LlmError> {
+        let path = format!("item[{idx}]");
+        let Value::Object(mut obj) = value else {
+            return Err(schema_type_error(&path, "a JSON object", &value));
+        };
+        let kind = match obj.remove("kind") {
+            Some(Value::String(kind)) => kind,
+            None | Some(Value::Null) => {
+                return Err(LlmError::InvalidSchema(format!("{path}.kind is missing")));
+            }
+            Some(other) => {
+                return Err(schema_type_error(
+                    &format!("{path}.kind"),
+                    "a string",
+                    &other,
+                ));
+            }
+        };
+        let target = match obj.remove("target") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(target)) => Some(target),
+            Some(Value::Number(n)) if n.is_u64() || n.is_i64() => Some(n.to_string()),
+            Some(other) => {
+                return Err(schema_type_error(
+                    &format!("{path}.target"),
+                    "a task id or UUID string, or null",
+                    &other,
+                ));
+            }
+        };
+        let field = |name: &str| format!("{path}.{name}");
+        Ok(Self {
+            kind,
+            description: optional_string(
+                obj.remove("description"),
+                &field("description"),
+                "a string or null",
+            )?
+            .unwrap_or_default(),
+            target,
+            project: optional_string(obj.remove("project"), &field("project"), "a string or null")?,
+            due: optional_string(obj.remove("due"), &field("due"), "a date string or null")?,
+            wait: optional_string(obj.remove("wait"), &field("wait"), "a date string or null")?,
+            priority: optional_string(
+                obj.remove("priority"),
+                &field("priority"),
+                "\"H\", \"M\", \"L\" or null",
+            )?,
+            tags: string_list(obj.remove("tags"), &field("tags"))?,
+        })
+    }
+}
+
+fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn schema_type_error(path: &str, expected: &str, got: &Value) -> LlmError {
+    LlmError::InvalidSchema(format!(
+        "{path} must be {expected}, got {}",
+        json_value_kind(got)
+    ))
+}
+
+/// A string field where a missing field and `null` both mean "not set".
+fn optional_string(
+    value: Option<Value>,
+    path: &str,
+    expected: &str,
+) -> Result<Option<String>, LlmError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => Err(schema_type_error(path, expected, &other)),
+    }
+}
+
+/// The elements of a list field: a missing field or `null` is empty, and a single non-list
+/// value counts as a one-element list.
+fn list_values(value: Option<Value>) -> Vec<Value> {
+    match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) => values,
+        Some(single) => vec![single],
+    }
+}
+
+/// A list of strings, read leniently as described in [`list_values`].
+fn string_list(value: Option<Value>, path: &str) -> Result<Vec<String>, LlmError> {
+    list_values(value)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            Value::String(s) => Ok(s),
+            other => Err(schema_type_error(
+                &format!("{path}[{i}]"),
+                "a string",
+                &other,
+            )),
+        })
+        .collect()
+}
+
+fn raw_items_from_list(value: Option<Value>) -> Result<Vec<RawStructuredItem>, LlmError> {
+    list_values(value)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| RawStructuredItem::from_json(idx, item))
+        .collect()
+}
+
+/// Parse a JSON text the model returned; `what` names it in the error.
+fn parse_json_value(json_text: &str, what: &str) -> Result<Value, LlmError> {
+    serde_json::from_str(json_text).map_err(|e| {
+        LlmError::InvalidSchema(format!(
+            "{what} JSON error at line {}, column {}",
+            e.line(),
+            e.column()
+        ))
+    })
+}
+
+/// Read a top-level JSON value as an object, naming `what` in the error.
+fn json_object(value: Value, what: &str) -> Result<serde_json::Map<String, Value>, LlmError> {
+    match value {
+        Value::Object(obj) => Ok(obj),
+        other => Err(schema_type_error(what, "a JSON object", &other)),
+    }
+}
+
+/// Remove `<think>...</think>` reasoning blocks emitted by local reasoning models.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut visible = String::new();
+    let mut remaining = raw;
+    while let Some((before, reasoning)) = remaining.split_once("<think>") {
+        visible.push_str(before);
+        let Some((_, rest)) = reasoning.split_once("</think>") else {
+            return visible;
+        };
+        remaining = rest;
+    }
+    visible.push_str(remaining);
+    visible
+}
+
+fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..]).unwrap_or(rest);
+        after_lang
+            .trim_end()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Strip Markdown code fences and locate the outermost balanced `{ ... }` or `[ ... ]` JSON value.
+/// The unfenced response is tried as JSON before `<think>` blocks are stripped, so a valid reply
+/// whose text contains a literal `<think>` is not corrupted.
+pub fn extract_json_object(raw: &str) -> Option<String> {
+    let unfenced_raw = strip_code_fences(raw);
+    if serde_json::from_str::<serde_json::Value>(unfenced_raw)
+        .is_ok_and(|v| v.is_object() || v.is_array())
+    {
+        return Some(unfenced_raw.to_string());
+    }
+
+    let without_think = strip_think_blocks(raw);
+    let unfenced = strip_code_fences(&without_think);
+    if serde_json::from_str::<serde_json::Value>(unfenced)
+        .is_ok_and(|v| v.is_object() || v.is_array())
+    {
+        return Some(unfenced.to_string());
+    }
+
+    // Scan for balanced JSON objects/arrays respecting string escapes.
+    let bytes = unfenced.as_bytes();
+    let mut pos = 0usize;
+    let mut candidates = Vec::new();
+    while pos < bytes.len() {
+        let Some(rel_start) = unfenced[pos..].find(['{', '[']) else {
+            break;
+        };
+        let start = pos + rel_start;
+        let open = bytes[start];
+        let close = if open == b'{' { b'}' } else { b']' };
+
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escape = false;
+        let mut found_end = None;
+
+        for (offset, &b) in bytes[start..].iter().enumerate() {
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+            } else if b == open {
+                depth += 1;
+            } else if b == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    found_end = Some(start + offset + 1);
+                    break;
+                }
+            }
+        }
+
+        if let Some(end) = found_end {
+            let slice = &unfenced[start..end];
+            if serde_json::from_str::<serde_json::Value>(slice).is_ok() {
+                candidates.push(slice.to_string());
+            }
+            pos = end;
+        } else {
+            // An unmatched `{` or `[` in prose must not abort scanning past a real JSON object.
+            pos = start + 1;
+        }
+    }
+
+    // Several JSON values in prose: prefer the last one containing `"items"`, then the last
+    // JSON object (`{...}`) over incidental arrays like `[1]`, else the first candidate.
+    candidates
+        .iter()
+        .rev()
+        .find(|c| c.contains("\"items\""))
+        .or_else(|| candidates.iter().rev().find(|c| c.starts_with('{')))
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+/// Parse, clean, and strictly validate LLM JSON into `Vec<StructuredItem>`.
+pub fn parse_and_validate_items(
+    raw_output: &str,
+    default_due_time: &str,
+) -> Result<Vec<StructuredItem>, LlmError> {
+    parse_and_validate_items_opt(raw_output, default_due_time, None)
+}
+
+/// Parse, clean, and validate LLM JSON against the exact scoped `open_tasks` snapshot,
+/// pinning every mutation target ID to its canonical UUID and rejecting targets outside scope.
+pub fn parse_and_validate_items_in_snapshot(
+    raw_output: &str,
+    default_due_time: &str,
+    open_tasks: &[TwTask],
+) -> Result<Vec<StructuredItem>, LlmError> {
+    parse_and_validate_items_opt(
+        raw_output,
+        default_due_time,
+        Some(&AllowedTargets::from_tasks(open_tasks)),
+    )
+}
+
+pub(super) fn parse_and_validate_items_opt(
+    raw_output: &str,
+    default_due_time: &str,
+    open_tasks: Option<&AllowedTargets<'_>>,
+) -> Result<Vec<StructuredItem>, LlmError> {
+    let json_text = extract_json_object(raw_output)
+        .ok_or_else(|| LlmError::InvalidSchema("no JSON object found in model response".into()))?;
+
+    let raw_items = match parse_json_value(&json_text, "response")? {
+        list @ Value::Array(_) => raw_items_from_list(Some(list))?,
+        Value::Object(mut obj) => match obj.remove("items") {
+            Some(items) => raw_items_from_list(Some(items))?,
+            None => {
+                return Err(LlmError::InvalidSchema(
+                    "expected a JSON object with an `items` array".into(),
+                ));
+            }
+        },
+        other => return Err(schema_type_error("the response", "a JSON object", &other)),
+    };
+
+    if raw_items.is_empty() {
+        return Err(LlmError::InvalidSchema(
+            "`items` array must contain at least one item".into(),
+        ));
+    }
+
+    validate_raw_items(raw_items, default_due_time, open_tasks)
+}
+
+/// Check a map-stage segment summary (read with the same leniency as the meeting payload) and
+/// return its JSON text for the reduce prompt.
+pub(super) fn validate_map_segment_reply(raw_output: &str) -> Result<String, LlmError> {
+    let json_text = extract_json_object(raw_output).ok_or_else(|| {
+        LlmError::InvalidSchema("no JSON object found in map segment reply".into())
+    })?;
+    let mut seg = json_object(
+        parse_json_value(&json_text, "map segment")?,
+        "the map segment reply",
+    )?;
+    let segment_summary = optional_string(
+        seg.remove("segment_summary"),
+        "segment_summary",
+        "a string or null",
+    )?
+    .unwrap_or_default();
+    let key_decisions = string_list(seg.remove("key_decisions"), "key_decisions")?;
+    let discussion_topics = meeting_topics(seg.remove("discussion_topics"))?;
+    let open_questions = string_list(seg.remove("open_questions"), "open_questions")?;
+    let candidate_actions = string_list(seg.remove("candidate_actions"), "candidate_actions")?;
+    let has_content = !segment_summary.trim().is_empty()
+        || !key_decisions.is_empty()
+        || !discussion_topics.is_empty()
+        || !open_questions.is_empty()
+        || !candidate_actions.is_empty();
+    if !has_content {
+        return Err(LlmError::InvalidSchema(
+            "map segment summary contained no content".into(),
+        ));
+    }
+    Ok(json_text)
+}
+
+#[derive(Debug)]
+struct RawMeetingTopic {
+    topic: String,
+    bullets: Vec<String>,
+}
+
+/// The `discussion_topics` list: each entry an object whose `topic` may be `null` and whose
+/// `bullets` are read like any other string list.
+fn meeting_topics(value: Option<Value>) -> Result<Vec<RawMeetingTopic>, LlmError> {
+    list_values(value)
+        .into_iter()
+        .enumerate()
+        .map(|(i, topic)| {
+            let path = format!("discussion_topics[{i}]");
+            let Value::Object(mut obj) = topic else {
+                return Err(schema_type_error(
+                    &path,
+                    "an object with `topic` and `bullets`",
+                    &topic,
+                ));
+            };
+            Ok(RawMeetingTopic {
+                topic: optional_string(
+                    obj.remove("topic"),
+                    &format!("{path}.topic"),
+                    "a string or null",
+                )?
+                .unwrap_or_default(),
+                bullets: string_list(obj.remove("bullets"), &format!("{path}.bullets"))?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct RawMeetingPayload {
+    title: Option<String>,
+    summary: Option<String>,
+    key_decisions: Vec<String>,
+    discussion_topics: Vec<RawMeetingTopic>,
+    open_questions: Vec<String>,
+    items: Vec<RawStructuredItem>,
+}
+
+impl RawMeetingPayload {
+    /// Read the meeting payload with the same leniency as structuring items: `null` for any
+    /// field with a default and a single string where a list is expected.
+    fn from_json(value: Value) -> Result<Self, LlmError> {
+        let mut obj = json_object(value, "the meeting response")?;
+        Ok(Self {
+            title: optional_string(obj.remove("title"), "title", "a string or null")?,
+            summary: optional_string(obj.remove("summary"), "summary", "a non-empty string")?,
+            key_decisions: string_list(obj.remove("key_decisions"), "key_decisions")?,
+            discussion_topics: meeting_topics(obj.remove("discussion_topics"))?,
+            open_questions: string_list(obj.remove("open_questions"), "open_questions")?,
+            items: raw_items_from_list(obj.remove("items"))?,
+        })
+    }
+}
+
+/// Parse, clean, and strictly validate LLM JSON for a full meeting summary & extracted items.
+pub fn parse_and_validate_meeting_analysis(
+    raw_output: &str,
+    default_due_time: &str,
+    title_hint: Option<&str>,
+) -> Result<MeetingAnalysis, LlmError> {
+    parse_and_validate_meeting_analysis_opt(raw_output, default_due_time, title_hint, None)
+}
+
+/// Parse, clean, and validate meeting LLM JSON while pinning mutation targets to `open_tasks` UUIDs.
+pub fn parse_and_validate_meeting_analysis_in_snapshot(
+    raw_output: &str,
+    default_due_time: &str,
+    title_hint: Option<&str>,
+    open_tasks: &[TwTask],
+) -> Result<MeetingAnalysis, LlmError> {
+    parse_and_validate_meeting_analysis_opt(
+        raw_output,
+        default_due_time,
+        title_hint,
+        Some(&AllowedTargets::from_tasks(open_tasks)),
+    )
+}
+
+pub(super) fn parse_and_validate_meeting_analysis_opt(
+    raw_output: &str,
+    default_due_time: &str,
+    title_hint: Option<&str>,
+    open_tasks: Option<&AllowedTargets<'_>>,
+) -> Result<MeetingAnalysis, LlmError> {
+    let json_text = extract_json_object(raw_output)
+        .ok_or_else(|| LlmError::InvalidSchema("no JSON object found in model response".into()))?;
+
+    let raw = RawMeetingPayload::from_json(parse_json_value(&json_text, "meeting")?)?;
+
+    let summary = raw
+        .summary
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LlmError::InvalidSchema("`summary` must be a non-empty string".into()))?;
+
+    let title = title_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            raw.title
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "Meeting Notes".to_string());
+
+    let clean_list = |xs: Vec<String>| -> Vec<String> {
+        xs.into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let discussion_topics = raw
+        .discussion_topics
+        .into_iter()
+        .filter_map(|t| {
+            let topic = t.topic.trim().to_string();
+            let bullets = clean_list(t.bullets);
+            if topic.is_empty() && bullets.is_empty() {
+                None
+            } else {
+                Some(MeetingTopic {
+                    topic: if topic.is_empty() {
+                        "Discussion".to_string()
+                    } else {
+                        topic
+                    },
+                    bullets,
+                })
+            }
+        })
+        .collect();
+
+    let items = validate_raw_items(raw.items, default_due_time, open_tasks)?;
+
+    Ok(MeetingAnalysis {
+        title,
+        summary,
+        key_decisions: clean_list(raw.key_decisions),
+        discussion_topics,
+        open_questions: clean_list(raw.open_questions),
+        items,
+    })
+}
+
+fn validate_raw_items(
+    raw_items: Vec<RawStructuredItem>,
+    default_due_time: &str,
+    open_tasks: Option<&AllowedTargets<'_>>,
+) -> Result<Vec<StructuredItem>, LlmError> {
+    let mut validated = Vec::with_capacity(raw_items.len());
+    for (idx, raw) in raw_items.into_iter().enumerate() {
+        let kind = match raw.kind.trim().to_ascii_lowercase().as_str() {
+            "todo" | "task" => ItemKind::Todo,
+            "finding" | "note" | "log" => ItemKind::Finding,
+            "done" | "complete" => ItemKind::Complete,
+            "update" | "modify" | "edit" => ItemKind::Update,
+            "annotate" => ItemKind::Annotate,
+            "start" => ItemKind::Start,
+            "stop" => ItemKind::Stop,
+            _ => {
+                return Err(LlmError::InvalidSchema(format!(
+                    "item[{idx}].kind is invalid (expected todo, finding, done, update, annotate, start, or stop)"
+                )));
+            }
+        };
+
+        let description = raw.description.trim().to_string();
+        if matches!(
+            kind,
+            ItemKind::Todo | ItemKind::Finding | ItemKind::Annotate
+        ) && description.is_empty()
+        {
+            return Err(LlmError::InvalidSchema(format!(
+                "item[{idx}].description cannot be empty"
+            )));
+        }
+
+        let target = match raw
+            .target
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("null"))
+        {
+            Some(t) => Some(validate_task_identifier(&t).map_err(|_| {
+                LlmError::InvalidSchema(format!(
+                    "item[{idx}].target must be a positive task ID or UUID"
+                ))
+            })?),
+            None => None,
+        };
+        let is_mutation = matches!(
+            kind,
+            ItemKind::Complete
+                | ItemKind::Update
+                | ItemKind::Annotate
+                | ItemKind::Start
+                | ItemKind::Stop
+        );
+        // With a snapshot, pin the target to the UUID of the snapshot task it names, so an id
+        // from another project or one renumbered since the snapshot cannot hit the wrong task.
+        let target = if is_mutation {
+            let raw_t = target.ok_or_else(|| {
+                LlmError::InvalidSchema(format!("item[{idx}].target is required for `{kind:?}`"))
+            })?;
+            if let Some(tasks) = open_tasks {
+                let uuid = tasks.resolve(&raw_t).ok_or_else(|| {
+                    LlmError::InvalidSchema(format!(
+                        "item[{idx}].target is not in workspace.open_tasks"
+                    ))
+                })?;
+                Some(uuid.to_owned())
+            } else {
+                Some(raw_t)
+            }
+        } else {
+            None
+        };
+
+        // Preserve explicit `""` as global/no-project override, while `"null"` means inherit.
+        let project = match raw.project {
+            Some(p) if p.trim().eq_ignore_ascii_case("null") => None,
+            Some(p) if p.trim().is_empty() => Some(String::new()),
+            Some(p) => Some(sanitize_project(&p).ok_or_else(|| {
+                LlmError::InvalidSchema(format!("item[{idx}].project is not a usable project name"))
+            })?),
+            None => None,
+        };
+
+        let due = match raw
+            .due
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("null"))
+        {
+            Some(d) => {
+                let normalized = normalize_due(&d, default_due_time).map_err(|_| {
+                    LlmError::InvalidSchema(format!(
+                        "item[{idx}].due must be an ISO date or datetime"
+                    ))
+                })?;
+                Some(normalized)
+            }
+            None => None,
+        };
+
+        let wait = match raw
+            .wait
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("null"))
+        {
+            Some(w) => {
+                let normalized = normalize_due(&w, DEFAULT_WAIT_TIME).map_err(|_| {
+                    LlmError::InvalidSchema(format!(
+                        "item[{idx}].wait must be an ISO date or datetime"
+                    ))
+                })?;
+                Some(normalized)
+            }
+            None => None,
+        };
+
+        let priority = match raw
+            .priority
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("null"))
+        {
+            Some(p) => Some(Priority::parse_loose(&p).ok_or_else(|| {
+                LlmError::InvalidSchema(format!(
+                    "item[{idx}].priority is invalid (expected H, M, L, or null)"
+                ))
+            })?),
+            None => None,
+        };
+
+        let mut tags = Vec::new();
+        for t in raw.tags {
+            if let Some(clean) = sanitize_tag(&t)
+                && !tags.contains(&clean)
+            {
+                tags.push(clean);
+            }
+        }
+
+        if kind == ItemKind::Update
+            && description.is_empty()
+            && project.is_none()
+            && due.is_none()
+            && wait.is_none()
+            && priority.is_none()
+            && tags.is_empty()
+        {
+            return Err(LlmError::InvalidSchema(format!(
+                "item[{idx}] update has no modified fields (description, project, due, wait, priority, or tags)"
+            )));
+        }
+
+        validated.push(StructuredItem {
+            kind,
+            description,
+            target,
+            project,
+            due,
+            wait,
+            priority,
+            tags,
+        });
+    }
+
+    Ok(validated)
+}

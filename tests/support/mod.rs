@@ -1,0 +1,195 @@
+//! Each integration test binary uses a subset of these isolated test helpers.
+#![allow(dead_code)]
+
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn taskvoice_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_taskvoice"))
+}
+
+pub fn task_installed() -> bool {
+    let ok = Command::new("task")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok && std::env::var_os("CI").is_some() {
+        panic!("Taskwarrior (`task`) is required in CI; refusing to skip integration tests");
+    }
+    if !ok {
+        // Written straight to the stderr handle so the test harness does not capture it.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED (task not installed): integration test needs Taskwarrior"
+        );
+    }
+    ok
+}
+
+pub struct IsolatedEnv {
+    pub _tmp: TempDir,
+    pub repo: PathBuf,
+    pub state_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub taskrc: PathBuf,
+    pub taskdata: PathBuf,
+}
+
+impl IsolatedEnv {
+    pub fn new(asr_url: &str, llm_url: &str) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("paper-ablation");
+        let state_dir = tmp.path().join("state");
+        let taskdata = tmp.path().join("taskdata");
+        let taskrc = tmp.path().join("taskrc");
+        let config_path = tmp.path().join("config.toml");
+
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&taskdata).unwrap();
+        fs::write(&taskrc, format!("data.location={}\n", taskdata.display())).unwrap();
+
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        // Create an initial commit so `git rev-parse --short HEAD` yields branch@sha provenance.
+        fs::write(repo.join("README.md"), "# paper-ablation\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "add",
+                    "README.md",
+                ])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        fs::write(
+            repo.join(".taskvoice.toml"),
+            r#"
+project = "paper.ablation"
+tags = ["research"]
+vocabulary = ["RoPE", "FlashAttention-3"]
+sync_markdown = ".taskvoice/TASKS.md"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+vocabulary = ["Taskwarrior"]
+
+[asr]
+base_url = "{asr_url}"
+model = "whisper-large-v3"
+timeout_secs = 15
+
+[llm]
+base_url = "{llm_url}"
+model = "qwen3"
+timeout_secs = 15
+
+[behavior]
+default_due_time = "23:59:59"
+auto_detect_repo = true
+notify = false
+finding_tag = "finding"
+attach_git_context = true
+record_metrics = true
+"#
+            ),
+        )
+        .unwrap();
+
+        Self {
+            _tmp: tmp,
+            repo,
+            state_dir,
+            config_path,
+            taskrc,
+            taskdata,
+        }
+    }
+
+    pub fn cmd(&self) -> Command {
+        let mut c = Command::new(taskvoice_bin());
+        // Scrub any inherited TASKVOICE_* environment variables from the developer shell.
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("TASKVOICE_") {
+                c.env_remove(k);
+            }
+        }
+        c.current_dir(&self.repo)
+            .env("HOME", self._tmp.path())
+            .env("XDG_CONFIG_HOME", self._tmp.path().join("config"))
+            .env("TASKVOICE_CONFIG", &self.config_path)
+            .env("TASKVOICE_STATE_DIR", &self.state_dir)
+            .env("TASKRC", &self.taskrc)
+            .env("TASKDATA", &self.taskdata)
+            .env("NO_COLOR", "1");
+        c
+    }
+
+    /// Invoke native Taskwarrior in the same disposable database as the CLI.
+    pub fn task(&self, args: &[&str]) -> Output {
+        let out = Command::new("task")
+            .current_dir(&self.repo)
+            .env("TASKRC", &self.taskrc)
+            .env("TASKDATA", &self.taskdata)
+            .args(["rc.verbose=nothing", "rc.json.array=on"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "task {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    /// Seed list fixtures in one native call, outside the CLI paths under test.
+    pub fn import_tasks(&self, tasks: &[Value]) {
+        let path = self._tmp.path().join("tasks.json");
+        fs::write(&path, serde_json::to_vec(tasks).unwrap()).unwrap();
+        self.task(&["import", path.to_str().unwrap()]);
+    }
+
+    pub fn export(&self) -> Vec<Value> {
+        serde_json::from_slice(&self.task(&["export"]).stdout).unwrap()
+    }
+}

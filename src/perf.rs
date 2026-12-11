@@ -6,7 +6,7 @@
 //! name; they must never hold transcript text, task descriptions or credentials. Writers
 //! serialize on `perf.lock` (`flock`); readers take no lock and skip lines that do not parse.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -14,14 +14,15 @@ use std::time::Instant;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ensure_private_dir, open_private_append, write_private_file_atomic};
-use crate::ui::style;
-use crate::ui::waveform::level_to_bar;
+use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
+mod presentation;
+pub use presentation::{format_receipt_perf_badge, format_timings_waterfall, render_perf_report};
 
-/// Size of `perf.jsonl` above which the next append first trims it.
-const MAX_PERF_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum size of the log including the next record.
+const MAX_PERF_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Newest records kept when `perf.jsonl` is trimmed.
 const KEEP_ROTATED_LINES: usize = 5_000;
+const BADGE_HISTORY: usize = 20;
 
 /// Wall-clock time of each step of one invocation, in milliseconds; the `ms` object of a
 /// [`PerfRecord`]. A step that did not run is `None` and omitted from the JSON; every field
@@ -43,8 +44,8 @@ pub struct StageTimingsMs {
     /// Transcription, including retries; for meetings the sum over all chunks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr: Option<u64>,
-    /// Time spent waiting for the Taskwarrior workspace snapshot. It is fetched concurrently,
-    /// so this is at most its own fetch time and often much less.
+    /// Time spent waiting for the Taskwarrior snapshot, including preparing question context
+    /// for `ask`. For concurrent reads this excludes time hidden by other stages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<u64>,
     /// LLM structuring, summary or answer, including repair attempts.
@@ -62,12 +63,17 @@ impl StageTimingsMs {
     /// Sum of the steps after recording: encode, ASR, snapshot wait, LLM, commit and Markdown
     /// sync. Excludes microphone start-up, context resolution, speaking and Review time.
     pub fn total_machine_ms(&self) -> u64 {
-        self.encode.unwrap_or(0)
-            + self.asr.unwrap_or(0)
-            + self.snapshot.unwrap_or(0)
-            + self.llm.unwrap_or(0)
-            + self.commit.unwrap_or(0)
-            + self.sync_md.unwrap_or(0)
+        [
+            self.encode,
+            self.asr,
+            self.snapshot,
+            self.llm,
+            self.commit,
+            self.sync_md,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(0, u64::saturating_add)
     }
 }
 
@@ -197,199 +203,103 @@ pub fn perf_log_path(state_dir: &Path) -> PathBuf {
     state_dir.join("perf.jsonl")
 }
 
-struct PerfLockGuard {
-    file: File,
-}
-
-impl Drop for PerfLockGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: file descriptor is owned by this guard.
-            unsafe {
-                let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
-    }
-}
-
-fn acquire_perf_lock(state_dir: &Path) -> std::io::Result<PerfLockGuard> {
-    ensure_private_dir(state_dir)?;
-    let mut opts = OpenOptions::new();
-    opts.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(state_dir.join("perf.lock"))?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: valid file descriptor owned by this guard.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(PerfLockGuard { file })
-}
-
-/// Append `record` to `perf.jsonl` (mode `0600`) under `perf.lock` when `enabled`. A file larger
-/// than `MAX_PERF_FILE_BYTES` is first trimmed to its newest `KEEP_ROTATED_LINES` lines. All
-/// errors are ignored.
+/// Append a private record under `perf.lock`, making space before the file exceeds its limit.
+/// Recording is best effort. A single oversized record must not displace the entire log.
 pub fn record_perf(state_dir: &Path, enabled: bool, record: &PerfRecord) {
     if !enabled {
         return;
     }
-    let Ok(_lock) = acquire_perf_lock(state_dir) else {
-        return;
-    };
-    let path = perf_log_path(state_dir);
-    if let Ok(meta) = fs::metadata(&path)
-        && meta.len() > MAX_PERF_FILE_BYTES
-    {
-        let _ = rotate_perf_log(&path);
-    }
     let Ok(line) = serde_json::to_string(record) else {
         return;
     };
+    let Some(available) = MAX_PERF_FILE_BYTES.checked_sub(line.len() + 1) else {
+        return;
+    };
+    let Ok(_lock) = acquire_blocking_lock(&state_dir.join("perf.lock")) else {
+        return;
+    };
+    let path = perf_log_path(state_dir);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+        if meta.len() > available as u64 && rotate_perf_log(&path, available).is_err() {
+            return;
+        }
+    }
     if let Ok(mut file) = open_private_append(&path) {
         let _ = writeln!(file, "{line}");
     }
 }
 
-fn rotate_perf_log(path: &Path) -> std::io::Result<()> {
-    let raw = fs::read_to_string(path)?;
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    let keep_from = lines.len().saturating_sub(KEEP_ROTATED_LINES);
-    let mut kept = lines[keep_from..].join("\n");
+fn rotate_perf_log(path: &Path, available: usize) -> std::io::Result<()> {
+    let bytes = fs::read(path)?;
+    // Leave a quarter of the log free so large records don't trigger a
+    // rewrite on every append, even if fewer than 5,000 rows fit.
+    let mut remaining = available.min(MAX_PERF_FILE_BYTES * 3 / 4);
+    let mut lines = Vec::new();
+    for slice in bytes.split(|&b| b == b'\n').rev() {
+        let line = String::from_utf8_lossy(slice);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || serde_json::from_str::<PerfRecord>(trimmed).is_err() {
+            continue;
+        }
+        if lines.len() >= KEEP_ROTATED_LINES {
+            break;
+        }
+        let Some(left) = remaining.checked_sub(trimmed.len() + 1) else {
+            break;
+        };
+        remaining = left;
+        lines.push(trimmed.to_owned());
+    }
+    lines.reverse();
+    let mut kept = lines.join("\n");
     if !kept.is_empty() {
         kept.push('\n');
     }
     write_private_file_atomic(path, kept.as_bytes(), true)
 }
 
+/// Receipts only need the latest valid records. Reports still read the entire history.
+fn badge_history(state_dir: &Path) -> Vec<PerfRecord> {
+    let Ok(bytes) = fs::read(perf_log_path(state_dir)) else {
+        return Vec::new();
+    };
+    let mut recent: Vec<_> = bytes
+        .split(|&b| b == b'\n')
+        .rev()
+        .filter_map(|slice| {
+            let line = String::from_utf8_lossy(slice);
+            serde_json::from_str(line.trim()).ok()
+        })
+        .take(BADGE_HISTORY)
+        .collect();
+    recent.reverse();
+    recent
+}
+
+pub(crate) fn receipt_badge(state_dir: &Path, metrics: &RunMetrics, color: bool) -> String {
+    let preview = metrics.clone().into_record("ok");
+    format_receipt_perf_badge(&preview, &badge_history(state_dir), color)
+}
+
 /// All records in `perf.jsonl`, oldest first, skipping lines that do not parse.
 pub fn load_perf_records(state_dir: &Path) -> Vec<PerfRecord> {
     let path = perf_log_path(state_dir);
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(bytes) = fs::read(path) else {
         return Vec::new();
     };
-    raw.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<PerfRecord>(l).ok())
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|slice| {
+            let line = String::from_utf8_lossy(slice);
+            let trimmed = line.trim();
+            (!trimmed.is_empty())
+                .then(|| serde_json::from_str::<PerfRecord>(trimmed).ok())
+                .flatten()
+        })
         .collect()
-}
-
-/// Format the receipt's timing badge (`1.4s`). It adds an amber note for ASR or LLM time that is
-/// anomalous against the last 20 records with the same model (see `is_anomalous`), a commit over
-/// 500 ms, or an LLM repair or fallback.
-pub fn format_receipt_perf_badge(
-    current: &PerfRecord,
-    history: &[PerfRecord],
-    color: bool,
-) -> String {
-    let total_secs = (current.total_machine_ms as f64) / 1000.0;
-    let mut parts = vec![style::dim(color, &format!("{total_secs:.1}s"))];
-
-    let recent: Vec<&PerfRecord> = history.iter().rev().take(20).collect();
-
-    if let Some(asr_ms) = current.ms.asr {
-        let past: Vec<u64> = recent
-            .iter()
-            .filter(|r| r.asr_model == current.asr_model)
-            .filter_map(|r| r.ms.asr)
-            .collect();
-        if is_anomalous(asr_ms, &past) {
-            parts.push(style::amber(
-                color,
-                &format!("asr {:.1}s ▲", (asr_ms as f64) / 1000.0),
-            ));
-        }
-    }
-
-    if let Some(llm_ms) = current.ms.llm {
-        let past: Vec<u64> = recent
-            .iter()
-            .filter(|r| r.llm_model == current.llm_model)
-            .filter_map(|r| r.ms.llm)
-            .collect();
-        if is_anomalous(llm_ms, &past) {
-            parts.push(style::amber(
-                color,
-                &format!("llm {:.1}s ▲", (llm_ms as f64) / 1000.0),
-            ));
-        }
-    }
-
-    if let Some(tw_ms) = current.ms.commit
-        && tw_ms > 500
-    {
-        parts.push(style::amber(
-            color,
-            &format!("tw {:.1}s ▲", (tw_ms as f64) / 1000.0),
-        ));
-    }
-
-    if current.llm_fallback {
-        parts.push(style::amber(color, "fallback"));
-    } else if current.llm_repaired {
-        parts.push(style::amber(color, "llm 2 attempts"));
-    }
-
-    parts.join(" · ")
-}
-
-/// More than 1.5 times the median and more than 300 ms above it; with fewer than three past
-/// values, 4 s or more.
-fn is_anomalous(value_ms: u64, history_ms: &[u64]) -> bool {
-    if history_ms.len() < 3 {
-        return value_ms >= 4_000;
-    }
-    let med = percentile(history_ms, 50);
-    value_ms > med.saturating_add(300) && (value_ms as f64) > (med as f64) * 1.5
-}
-
-/// Format a detailed per-stage timing breakdown for `--timings`.
-pub fn format_timings_waterfall(rec: &PerfRecord, color: bool) -> String {
-    let mut stages = Vec::new();
-    if let Some(v) = rec.ms.mic_open {
-        stages.push(format!("mic_open {v}ms"));
-    }
-    if let Some(v) = rec.ms.encode {
-        stages.push(format!("encode {v}ms"));
-    }
-    if let Some(v) = rec.ms.asr {
-        let rtf = rec
-            .asr_rtf()
-            .map(|r| format!(" (rtf {r:.2}x)"))
-            .unwrap_or_default();
-        stages.push(format!("asr {v}ms{rtf}"));
-    }
-    if let Some(v) = rec.ms.snapshot {
-        stages.push(format!("snapshot {v}ms"));
-    }
-    if let Some(v) = rec.ms.llm {
-        let tps = rec
-            .llm_tok_per_sec()
-            .map(|t| format!(" ({t:.0} tok/s)"))
-            .unwrap_or_default();
-        stages.push(format!("llm {v}ms{tps}"));
-    }
-    if let Some(v) = rec.ms.commit {
-        stages.push(format!("commit {v}ms ({} task calls)", rec.task_calls));
-    }
-    if let Some(v) = rec.ms.sync_md {
-        stages.push(format!("sync_md {v}ms"));
-    }
-    let header = style::cyan(color, "timings:");
-    format!(
-        "{header} {}  [total {:.2}s]",
-        stages.join(" · "),
-        (rec.total_machine_ms as f64) / 1000.0
-    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -421,17 +331,34 @@ pub fn summarize_perf(
     since_days: Option<i64>,
     last_n: Option<usize>,
 ) -> PerfSummary {
-    let cutoff = since_days.map(|d| Utc::now() - ChronoDuration::days(d));
-    let mut filtered: Vec<&PerfRecord> = records
-        .iter()
-        .filter(|r| cutoff.is_none_or(|c| r.ts >= c))
-        .collect();
-    if let Some(n) = last_n
-        && filtered.len() > n
-    {
-        filtered = filtered[filtered.len() - n..].to_vec();
-    }
+    // Keep this public helper total even when a library caller bypasses CLI validation.
+    let cutoff = since_days.map(|days| {
+        ChronoDuration::try_days(days)
+            .and_then(|duration| Utc::now().checked_sub_signed(duration))
+            .unwrap_or(if days < 0 {
+                DateTime::<Utc>::MAX_UTC
+            } else {
+                DateTime::<Utc>::MIN_UTC
+            })
+    });
+    summarize_selected(&select_perf_records(records, cutoff, last_n))
+}
 
+/// Apply the time window before the count limit and return the newest matching record first.
+pub(crate) fn select_perf_records(
+    records: &[PerfRecord],
+    cutoff: Option<DateTime<Utc>>,
+    last_n: Option<usize>,
+) -> Vec<&PerfRecord> {
+    records
+        .iter()
+        .rev()
+        .filter(|record| cutoff.is_none_or(|cutoff| record.ts >= cutoff))
+        .take(last_n.unwrap_or(usize::MAX))
+        .collect()
+}
+
+pub(crate) fn summarize_selected(filtered: &[&PerfRecord]) -> PerfSummary {
     let runs = filtered.len();
     let stats_of = |vals: Vec<u64>| -> Option<StageStats> {
         if vals.is_empty() {
@@ -477,7 +404,7 @@ pub fn summarize_perf(
 
     let hint = if let (Some(t), Some(l)) = (&total, &llm)
         && t.p50_ms > 1500
-        && l.p50_ms * 100 / t.p50_ms.max(1) >= 65
+        && u128::from(l.p50_ms) * 100 >= u128::from(t.p50_ms) * 65
     {
         Some(
             "LLM dominates median latency (>65%) — consider `llm.disable_thinking = true` for local reasoning models."
@@ -515,109 +442,13 @@ pub fn summarize_perf(
     }
 }
 
-pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: bool) -> String {
-    if summary.runs == 0 {
-        return "No performance telemetry recorded yet. Run a voice or text capture first."
-            .to_string();
-    }
-
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "{} {}",
-        style::cyan_bold(color, "◆ taskvoice perf"),
-        style::dim(
-            color,
-            &format!("· {}", crate::ui::count_noun(summary.runs, "run", "runs"))
-        )
-    ));
-    lines.push(String::new());
-    lines.push(format!(
-        "  {}",
-        style::dim(
-            color,
-            &format!(
-                "{:<12} {:>8} {:>8} {:>8}  {:>5}",
-                "STAGE", "P50", "P90", "MAX", "N"
-            )
-        )
-    ));
-
-    for (name, st_opt) in [
-        ("total", &summary.total),
-        ("encode", &summary.encode),
-        ("asr", &summary.asr),
-        ("snapshot", &summary.snapshot),
-        ("llm", &summary.llm),
-        ("commit", &summary.commit),
-    ] {
-        if let Some(st) = st_opt {
-            lines.push(format!(
-                "  {:<12} {:>8} {:>8} {:>8}  {:>5}",
-                style::white_bold(color, name),
-                fmt_ms(st.p50_ms),
-                fmt_ms(st.p90_ms),
-                fmt_ms(st.max_ms),
-                st.count
-            ));
-        }
-    }
-
-    let mut extras = Vec::new();
-    if let Some(rtf) = summary.avg_asr_rtf {
-        extras.push(format!("ASR RTF {rtf:.2}x"));
-    }
-    if let Some(tps) = summary.avg_llm_tok_per_sec {
-        extras.push(format!("LLM {tps:.0} tok/s"));
-    }
-    extras.push(format!("repair {:.0}%", summary.repair_rate_pct));
-    extras.push(format!("fallback {:.0}%", summary.fallback_rate_pct));
-    lines.push(String::new());
-    lines.push(format!("  {}", style::muted(color, &extras.join(" · "))));
-
-    if !recent_totals.is_empty() {
-        let spark = render_sparkline(recent_totals);
-        lines.push(format!(
-            "  {} {}",
-            style::dim(color, "recent trend:"),
-            style::cyan(color, &spark)
-        ));
-    }
-
-    if let Some(hint) = &summary.hint {
-        lines.push(format!("  {} {}", style::amber(color, "hint:"), hint));
-    }
-
-    lines.join("\n")
-}
-
-fn render_sparkline(values: &[u64]) -> String {
-    let slice = if values.len() > 24 {
-        &values[values.len() - 24..]
-    } else {
-        values
-    };
-    let max = slice.iter().copied().max().unwrap_or(1).max(1) as f32;
-    slice
-        .iter()
-        .map(|&v| level_to_bar((v as f32) / max))
-        .collect()
-}
-
-fn fmt_ms(ms: u64) -> String {
-    if ms >= 1000 {
-        format!("{:.2}s", (ms as f64) / 1000.0)
-    } else {
-        format!("{ms}ms")
-    }
-}
-
 pub fn percentile(values: &[u64], pct: usize) -> u64 {
     if values.is_empty() {
         return 0;
     }
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
-    let idx = ((sorted.len() - 1) * pct) / 100;
+    let idx = ((sorted.len() - 1) * pct.min(100)) / 100;
     sorted[idx]
 }
 
@@ -625,6 +456,18 @@ pub fn percentile(values: &[u64], pct: usize) -> u64 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn extreme_telemetry_and_lookbacks_dont_wrap() {
+        let mut metrics = RunMetrics::new("record", Instant::now());
+        metrics.ms.asr = Some(100);
+        metrics.ms.llm = Some(u64::MAX);
+        let record = metrics.into_record("ok");
+        assert_eq!(record.total_machine_ms, u64::MAX);
+        let summary = summarize_perf(&[record], Some(i64::MAX), None);
+        assert_eq!(summary.total.unwrap().p50_ms, u64::MAX);
+        assert!(summary.hint.unwrap().contains("LLM"));
+    }
 
     #[test]
     fn perf_record_roundtrip_summary_and_anomaly_badge() {
@@ -663,6 +506,55 @@ mod tests {
         let report = render_perf_report(&summary, &[680, 700, 730, 690], false);
         assert!(report.contains("◆ taskvoice perf"));
         assert!(report.contains("ASR RTF"));
+    }
+
+    #[test]
+    fn badge_uses_the_last_valid_records_and_reports_keep_older_runs() {
+        let tmp = TempDir::new().unwrap();
+        let path = perf_log_path(tmp.path());
+        let record = RunMetrics::new("ask", Instant::now()).into_record("ok");
+        record_perf(tmp.path(), false, &record);
+        assert!(!path.exists());
+        let mut lines = String::new();
+        for i in 0..25 {
+            lines.push_str(&format!(r#"{{"ts":"2026-01-01T00:00:00Z","cmd":"ask","outcome":"ok","ms":{{}},"total_machine_ms":{i}}}"#));
+            lines.push_str("\n\nbroken line\n");
+        }
+        fs::write(&path, lines).unwrap();
+        let recent = badge_history(tmp.path());
+        assert_eq!(recent.len(), BADGE_HISTORY);
+        assert_eq!(recent.first().unwrap().total_machine_ms, 5);
+        assert_eq!(recent.last().unwrap().total_machine_ms, 24);
+        assert_eq!(load_perf_records(tmp.path()).len(), 25);
+    }
+
+    #[test]
+    fn rotation_bounds_bytes_and_rows_and_leaves_room_for_appends() {
+        let tmp = TempDir::new().unwrap();
+        let path = perf_log_path(tmp.path());
+        let mut record = RunMetrics::new("ask", Instant::now()).into_record("ok");
+        for width in [0, 500] {
+            record.project = Some("x".repeat(width));
+            let line = format!("{}\n", serde_json::to_string(&record).unwrap());
+            fs::write(&path, line.repeat(MAX_PERF_FILE_BYTES / line.len())).unwrap();
+            record_perf(tmp.path(), true, &record);
+            let bytes = fs::metadata(&path).unwrap().len() as usize;
+            assert!(bytes <= MAX_PERF_FILE_BYTES * 3 / 4 + line.len());
+            let rows = load_perf_records(tmp.path()).len();
+            assert!(rows > 1 && rows <= KEEP_ROTATED_LINES + 1);
+            if width == 0 {
+                assert_eq!(rows, KEEP_ROTATED_LINES + 1);
+            }
+            record_perf(tmp.path(), true, &record);
+            assert_eq!(
+                fs::metadata(&path).unwrap().len() as usize,
+                bytes + line.len()
+            );
+        }
+        let before = fs::read(&path).unwrap();
+        record.project = Some("x".repeat(MAX_PERF_FILE_BYTES));
+        record_perf(tmp.path(), true, &record);
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 
     #[test]

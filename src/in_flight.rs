@@ -3,16 +3,18 @@
 //! Each one is a directory `processing/<id>/` in the state directory holding:
 //! - `owner.lock`: locked (`flock`) by the process handling the capture for as long as it runs;
 //! - `meta.json`: the [`FailedCaptureMeta`] it will be saved with if processing fails (its
-//!   `stage` replaced by the stage that failed). A `meta.json` that is missing or does not parse
-//!   is not an error: the artefact is then moved into `failed/` without a metadata sidecar;
+//!   `stage` replaced by the stage that failed). Older captures may lack metadata. A damaged
+//!   file stops promotion so the original project and capture type are not lost.
 //! - `audio.wav`: the recording;
 //! - `transcript.txt`: the transcript, once transcription succeeded.
+//! - `commit-started`: the owner may have issued an external write.
 //!
 //! The owner deletes the directory when the capture is committed or the user discards it, and
 //! moves the furthest-along artefact (the transcript if there is one, else the recording) into
 //! `failed/` when processing fails. `taskvoice retry` only ever looks at `failed/`, so it cannot
 //! pick up a capture that is still in flight. A capture whose lock is free has lost its owner
-//! (crash, SIGKILL, power loss); [`promote_orphaned_captures`] moves those into `failed/`.
+//! (crash, SIGKILL, power loss). [`promote_orphaned_captures`] moves unmarked orphans
+//! into `failed/` and reports marked ones for manual inspection.
 //!
 //! The owner takes the lock before writing any artefact, so a capture that has an artefact and a
 //! free lock is always orphaned. A directory without an artefact is left alone: its owner may
@@ -29,12 +31,13 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::config::{ensure_private_dir, write_private_file_atomic};
-use crate::toggle::{
-    FailedCapture, FailedCaptureMeta, LockGuard, acquire_blocking_lock, meta_path_for,
-    new_failed_capture_path, try_lock_existing,
+use crate::recovery::store::{
+    FailedCapture, FailedCaptureMeta, load_metadata, meta_path_for, new_failed_capture_path,
 };
+use crate::state::{LockGuard, acquire_blocking_lock, try_lock_existing};
+use crate::state::{ensure_private_dir, write_private_file_atomic};
 
+const COMMIT_MARKER: &str = "commit-started";
 const LOCK_FILE: &str = "owner.lock";
 const META_FILE: &str = "meta.json";
 const AUDIO_FILE: &str = "audio.wav";
@@ -51,7 +54,8 @@ pub fn processing_dir(state_dir: &Path) -> PathBuf {
 
 /// A capture owned by this process while it is being processed. Resolve it with
 /// [`InFlightCapture::remove`] or [`InFlightCapture::move_to_failed`]; if it is dropped
-/// unresolved (an unexpected error or a panic), it is moved into `failed/` with stage `error`.
+/// unresolved before a write, it is moved into `failed/` with stage `error`. After a write
+/// may have started, the copy is kept for inspection.
 pub struct InFlightCapture {
     state_dir: PathBuf,
     dir: PathBuf,
@@ -101,11 +105,29 @@ impl InFlightCapture {
         write_private_file_atomic(&self.dir.join(TRANSCRIPT_FILE), transcript.as_bytes(), true)
     }
 
+    /// Once the first external write can have started, a crash must not put
+    /// the original transcript back into the ordinary retry queue.
+    pub(crate) fn begin_commit(&self) -> io::Result<()> {
+        write_private_file_atomic(&self.dir.join(COMMIT_MARKER), b"", true)
+    }
+
     /// Delete the capture: it was committed, or the user discarded it.
     pub fn remove(mut self) -> io::Result<()> {
-        let result = fs::remove_dir_all(&self.dir);
+        // Move the whole directory out of the scan first. A partially failed
+        // removal must never leave a recording eligible for replay.
+        let result = (|| {
+            let retired = self.dir.with_extension("consumed");
+            fs::rename(&self.dir, &retired)?;
+            fs::remove_dir_all(retired)
+        })();
         self.lock = None;
         result
+    }
+
+    /// Remove `commit-started` after a write failure that is proven to have committed nothing,
+    /// so falling back to `failed/` or later orphan promotion does not warn of an uncertain write.
+    pub fn clear_commit_marker(&self) {
+        let _ = fs::remove_file(self.dir.join(COMMIT_MARKER));
     }
 
     /// Move the furthest-along artefact into `failed/` with its metadata, recording `stage`.
@@ -137,7 +159,7 @@ impl InFlightCapture {
 
 impl Drop for InFlightCapture {
     fn drop(&mut self) {
-        if self.lock.is_some() {
+        if self.lock.is_some() && matches!(self.dir.join(COMMIT_MARKER).try_exists(), Ok(false)) {
             let _ = self.resolve_failed("error");
         }
     }
@@ -153,7 +175,9 @@ pub fn promote_orphaned_captures(state_dir: &Path) -> Vec<io::Result<FailedCaptu
     let mut results = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let dir = entry.path();
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if dir.extension().is_some_and(|ext| ext == "consumed")
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
             continue;
         }
         // A missing lock file means the owner has not set the capture up yet (or never will);
@@ -161,6 +185,18 @@ pub fn promote_orphaned_captures(state_dir: &Path) -> Vec<io::Result<FailedCaptu
         let Ok(Some(_lock)) = try_lock_existing(&dir.join(LOCK_FILE)) else {
             continue;
         };
+        let has_artefact = dir.join(TRANSCRIPT_FILE).try_exists().unwrap_or(true)
+            || dir.join(AUDIO_FILE).try_exists().unwrap_or(true);
+        if !has_artefact {
+            continue;
+        }
+        if !matches!(dir.join(COMMIT_MARKER).try_exists(), Ok(false)) {
+            results.push(Err(io::Error::other(format!(
+                "a task write may have started. Check Taskwarrior before recovering {} manually",
+                dir.display()
+            ))));
+            continue;
+        }
         match move_capture_to_failed(state_dir, &dir, INTERRUPTED_STAGE) {
             Ok(Some(moved)) => results.push(Ok(moved)),
             Ok(None) => {}
@@ -186,20 +222,22 @@ fn move_capture_to_failed(
 ) -> io::Result<Option<FailedCapture>> {
     let transcript = dir.join(TRANSCRIPT_FILE);
     let audio = dir.join(AUDIO_FILE);
-    let (source, extension) = if transcript.is_file() {
+    let (source, extension) = if transcript.try_exists()? {
+        // If a process dies after publishing the transcript but before
+        // directory cleanup, its superseded audio must not become a second retry.
+        if audio.try_exists()? {
+            fs::rename(&audio, dir.join("audio.wav.superseded"))?;
+        }
         (transcript, "txt")
-    } else if audio.is_file() {
+    } else if audio.try_exists()? {
         (audio, "wav")
     } else {
         return Ok(None);
     };
-    let meta = fs::read_to_string(dir.join(META_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<FailedCaptureMeta>(&raw).ok())
-        .map(|meta| FailedCaptureMeta {
-            stage: stage.to_string(),
-            ..meta
-        });
+    let meta = load_metadata(&dir.join(META_FILE))?.map(|meta| FailedCaptureMeta {
+        stage: stage.to_string(),
+        ..meta
+    });
     let created_at = meta.as_ref().map_or_else(Utc::now, |m| m.created_at);
     let target = new_failed_capture_path(state_dir, created_at, extension)?;
     if let Some(meta) = &meta {
@@ -209,9 +247,7 @@ fn move_capture_to_failed(
             true,
         )?;
     }
-    if let Err(err) = fs::rename(&source, &target)
-        .or_else(|_| fs::read(&source).and_then(|b| write_private_file_atomic(&target, &b, true)))
-    {
+    if let Err(err) = fs::rename(&source, &target) {
         let _ = fs::remove_file(meta_path_for(&target));
         return Err(err);
     }
@@ -230,7 +266,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::toggle::{list_failed_captures, read_failed_meta};
+    use crate::recovery::store::{list_failed_captures, read_failed_meta};
 
     fn meta() -> FailedCaptureMeta {
         FailedCaptureMeta {
@@ -339,6 +375,21 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_write_cannot_be_promoted_or_replayed() {
+        let tmp = TempDir::new().unwrap();
+        let recording = InFlightCapture::begin_with_audio(tmp.path(), b"wav", &meta()).unwrap();
+        recording.save_transcript("check manually").unwrap();
+        recording.begin_commit().unwrap();
+        let dir = recording.path().to_owned();
+        drop(recording);
+        let reports = promote_orphaned_captures(tmp.path());
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].is_err());
+        assert!(dir.join(TRANSCRIPT_FILE).exists());
+        assert!(list_failed_captures(tmp.path()).is_empty());
+    }
+
+    #[test]
     fn a_failed_move_keeps_the_capture_for_a_later_promotion() {
         let tmp = TempDir::new().unwrap();
         let state = tmp.path();
@@ -358,5 +409,23 @@ mod tests {
         assert_eq!(promoted.len(), 1);
         assert!(promoted[0].is_ok());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn damaged_origin_stops_promotion_without_exposing_a_second_recording() {
+        let tmp = TempDir::new().unwrap();
+        let recording = InFlightCapture::begin_with_audio(tmp.path(), b"wav", &meta()).unwrap();
+        recording.save_transcript("only once").unwrap();
+        let dir = recording.path().to_owned();
+        fs::write(dir.join(META_FILE), b"{").unwrap();
+        recording.abandon();
+        assert!(promote_orphaned_captures(tmp.path())[0].is_err());
+        assert!(list_failed_captures(tmp.path()).is_empty());
+        assert!(dir.join(TRANSCRIPT_FILE).exists());
+        fs::write(dir.join(META_FILE), serde_json::to_vec(&meta()).unwrap()).unwrap();
+        // Simulate process death after the transcript rename and before cleanup.
+        fs::rename(dir.join(TRANSCRIPT_FILE), tmp.path().join("published.txt")).unwrap();
+        assert!(promote_orphaned_captures(tmp.path()).is_empty());
+        assert!(list_failed_captures(tmp.path()).is_empty());
     }
 }

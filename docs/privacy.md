@@ -49,13 +49,17 @@ Two settings in a repository's `.taskvoice.toml` write files inside that reposit
 - `sync_markdown`: a Markdown copy of the project's open tasks and recent findings, including their annotations (and so the `transcript:` annotations). It is rewritten after every change made while working in that repository, including changes made through MCP (note that `taskvoice undo` only refreshes the current directory's `sync_markdown`).
 - `meetings_dir`: meeting summaries, each including the full transcript.
 
-These are ordinary files with normal permissions, and Git will commit them like any other file. If you do not want them in your history, ignore them. For example, if both paths are inside `.taskvoice/`:
+New files follow your process umask. Replacing an existing file preserves its Unix permission bits. Git can commit these files like any other file. If you do not want them in your history, ignore them. For example, if both paths are inside `.taskvoice/`:
 
 ```bash
 echo ".taskvoice/" >> .gitignore
 ```
 
 See [Per-repository settings](projects.md#per-repository-settings).
+
+## Diagnostics
+
+Server failure messages use the endpoint origin, status and a short error category. Taskvoice omits raw error bodies and model replies from those messages because a provider may repeat credentials, task content or transcripts. The receipts, editor drafts, meeting notes and saved inputs below can still contain that information.
 
 ## Notifications
 
@@ -76,8 +80,9 @@ A desktop notification after a capture, `add`, `note`, `done` or a meeting lists
 | `history.jsonl` | Undo history: each change and the earlier state of the tasks it touched | Trimmed automatically, oldest first |
 | `perf.jsonl` | Timings, counts, model names and project names, never transcripts or task text. Off with `behavior.record_metrics = false` | Trimmed automatically |
 | `last_repo` | Path and project of the last repository you used | Overwritten each time |
-| `processing/` | Captures in progress: the recording, then its transcript | Removed after the capture is saved or canceled. Moved to `failed/` if something fails, or by the next `taskvoice retry` after a crash |
+| `processing/` | Recordings and transcripts in progress, including captures with a `commit-started` marker | Removed after success or cancellation. The next retry picks up an interrupted recording only when no write could have started. Cleanup failures can leave a `.consumed` directory. |
 | `failed/` | Captures waiting for `taskvoice retry`: a recording, a transcript or unsaved items, with their project and any instructions given for that capture | Never. Kept until a successful retry or `taskvoice retry NAME --drop` |
+| `failed/*.committing` and `failed/*.uncertain` | Original saved input or details of an operation whose result needs checking | Retained for [manual reconciliation](undo-and-retry.md#if-a-write-might-have-succeeded), excluded from the retry queue |
 | `meeting_sessions/` | Meeting records: transcript, summary, bookmarks, and chunk audio while `meeting.keep_audio` is on, if any chunk failed, or if all chunks were silent | Never. Kept until `taskvoice meeting delete` |
 | `meetings/` | Meeting summaries in Markdown, including the transcript, when no other folder is configured | Never. `meeting delete --delete-markdown` removes a summary |
 | `worker.log` | What the hotkey worker did. Never transcripts, task text, instructions or keys | Trimmed automatically |
@@ -86,7 +91,7 @@ A desktop notification after a capture, `add`, `note`, `done` or a meeting lists
 | `capture.pid` | Exists only while a hotkey recording runs | Removed when the recording ends; a leftover one is removed by the next `toggle` |
 | `*.lock` | Small files that keep parallel runs from clashing | Never |
 
-Each leaf directory taskvoice creates inside its state directory is private to your user (`0700`) and its files are readable only by you (`0600`), except the `status_cooldown/` stamps, which rely on their private folder. Files written outside it (`sync_markdown`, a repository's `meetings_dir`, a custom `meeting.dir`, or an explicit `-o PATH`) use normal permissions.
+Each leaf directory taskvoice creates inside its state directory is private to your user (`0700`) and its files are readable only by you (`0600`), except the `status_cooldown/` stamps, which rely on their private folder. Files written outside it (`sync_markdown`, a repository's `meetings_dir`, a custom `meeting.dir`, or an explicit `-o PATH`) follow your process umask when new and preserve existing Unix permission bits on replacement.
 
 ## Delete your data
 

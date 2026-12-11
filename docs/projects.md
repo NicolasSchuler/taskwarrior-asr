@@ -20,7 +20,7 @@ The first rule that applies wins:
 Good to know:
 
 - `-p` changes only the project. Inside a repository, that repository's `.taskvoice.toml` still applies its tags, vocabulary, instructions, finding tag and meetings folder. Its `sync_markdown` file is not updated when `-p` names a different project.
-- If a repository's directory name has no letters or digits, taskvoice cannot make a project name from it. It warns you, and new items get no project. Set `project` in `.taskvoice.toml` or pass `-p`.
+- If a repository's directory name has no letters or digits, taskvoice cannot make a project name from it. It warns you, and new items get no project. Captures omit existing tasks, projects, and tags from the model request. Automatic Markdown sync is skipped. To read across projects, use an explicit all-projects option or `--no-project`. Set `project` in `.taskvoice.toml` or pass `-p`.
 
 ## Turn it off
 

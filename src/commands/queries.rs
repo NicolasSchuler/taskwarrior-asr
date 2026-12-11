@@ -1,0 +1,586 @@
+//! Read commands and noninteractive output. Terminal actions are handled in `views`.
+
+use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use anyhow::bail;
+use chrono::{Local, Utc};
+use serde_json::json;
+
+use super::{
+    emit_context_warning, export_open_tasks_split, failed_captures_hint, load_today_tasks,
+    sync_markdown_warn, views,
+};
+use crate::cli::{
+    Cli, ContextArgs, ContextFormat, DigestArgs, FindingsArgs, PerfArgs, StatusArgs, TodayArgs,
+    TriageArgs, lookback_cutoff,
+};
+use crate::config::Config;
+use crate::context::{build_project_brief, render_brief_markdown, resolve_context};
+use crate::llm::LlmClient;
+use crate::perf::{load_perf_records, render_perf_report, select_perf_records, summarize_selected};
+use crate::recovery::store::count_failed_captures;
+use crate::state::ensure_private_dir;
+use crate::taskwarrior::{CommitOptions, TaskwarriorClient, sanitize_tag, short_id};
+use crate::text::tokenize_lower;
+use crate::ui::views::{render_digest_markdown, render_findings_table, render_today_frame};
+use crate::ui::{UiContext, sanitize_display_text, style};
+use views::View;
+
+pub fn run_today_flow(
+    cfg: &Config,
+    state_dir: &Path,
+    cwd: &Path,
+    args: &TodayArgs,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let scope_project = ctx.query_scope(args.all)?.project();
+    emit_context_warning(&ctx, cli, ui);
+    let scope_label = scope_project.unwrap_or("all projects");
+    let tw = TaskwarriorClient::default();
+
+    let (tasks, waiting_count) = load_today_tasks(&tw, scope_project)?;
+    if cli.json {
+        let active_count = tasks.iter().filter(|t| t.is_active()).count();
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "scope": scope_label,
+                "active_count": active_count,
+                "waiting_count": waiting_count,
+                "ready": tasks,
+                "failed_captures": count_failed_captures(state_dir),
+            }))?
+        )?;
+        return Ok(());
+    }
+
+    // The list is this command's output: with stdout redirected it is printed, not shown in
+    // the interactive view.
+    if !ui.interactive_lists || tasks.is_empty() {
+        let mut lines = render_today_frame(
+            &tasks,
+            waiting_count,
+            scope_label,
+            None,
+            scope_project.is_none(),
+            None,
+            Local::now(),
+            tasks.len(),
+            ui.width,
+            ui.stdout_color,
+        );
+        // Drop the trailing blank line and key-hint bar: without the interactive view no key
+        // does anything.
+        if lines.len() >= 2 {
+            lines.truncate(lines.len() - 2);
+        }
+        writeln!(io::stdout().lock(), "{}", lines.join("\n"))?;
+        if let Some(hint) = failed_captures_hint(count_failed_captures(state_dir)) {
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                style::amber(ui.stdout_color, &format!("⚠ {hint}"))
+            )?;
+        }
+        return Ok(());
+    }
+
+    let view_opts = CommitOptions {
+        default_project: scope_project.map(str::to_owned),
+        default_due_time: cfg.behavior.default_due_time.clone(),
+        finding_tag: ctx.finding_tag.clone(),
+        ..Default::default()
+    };
+    let view = View::Today {
+        all: scope_project.is_none(),
+        waiting: waiting_count,
+    };
+    let session = views::interact(tasks, view, scope_project, &tw, state_dir, &view_opts, ui)?;
+    if session.modified {
+        sync_markdown_warn(&ctx, &tw, cli, ui);
+    }
+    session.finish(view, ui)?;
+    Ok(())
+}
+
+pub fn run_triage_flow(
+    cfg: &Config,
+    state_dir: &Path,
+    cwd: &Path,
+    args: &TriageArgs,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let scope_project = ctx.query_scope(args.all)?.project();
+    emit_context_warning(&ctx, cli, ui);
+    let scope_label = scope_project.unwrap_or("all projects");
+    let tw = TaskwarriorClient::default();
+
+    let now = Utc::now();
+    let stale_threshold = i64::try_from(args.stale_days)?;
+    let pending = tw.export_tasks(scope_project, Some("pending"), None)?;
+    let mut stale: Vec<_> = pending
+        .into_iter()
+        .filter(|t| !t.is_waiting_at(now) && !t.is_active())
+        .filter_map(|t| {
+            let days = t.untouched_days(now)?;
+            (days >= stale_threshold).then_some((days, t))
+        })
+        .collect();
+    stale.sort_by_key(|(days, _)| std::cmp::Reverse(*days));
+
+    if cli.json {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "scope": scope_label,
+                "stale_days": args.stale_days,
+                "count": stale.len(),
+                "tasks": stale.iter().map(|(_, t)| t).collect::<Vec<_>>(),
+            }))?
+        )?;
+        return Ok(());
+    }
+
+    if stale.is_empty() {
+        writeln!(
+            io::stdout().lock(),
+            "No stale tasks (untouched ≥{}d) in {scope_label}.",
+            args.stale_days
+        )?;
+        return Ok(());
+    }
+
+    // The list is this command's output: with stdout redirected it is printed, not shown in
+    // the interactive view.
+    if !ui.interactive_lists {
+        writeln!(
+            io::stdout().lock(),
+            "Stale tasks (≥{}d untouched) in [{scope_label}] ({} total):",
+            args.stale_days,
+            stale.len()
+        )?;
+        for (days, t) in &stale {
+            let id_str =
+                t.id.map(|n| format!("#{n}"))
+                    .unwrap_or_else(|| format!("[{}]", short_id(&t.uuid)));
+            writeln!(
+                io::stdout().lock(),
+                "  {id_str:<5} ({days}d) {}",
+                sanitize_display_text(&t.description)
+            )?;
+        }
+        return Ok(());
+    }
+
+    let view_opts = CommitOptions {
+        default_project: scope_project.map(str::to_owned),
+        default_due_time: cfg.behavior.default_due_time.clone(),
+        finding_tag: ctx.finding_tag.clone(),
+        ..Default::default()
+    };
+    let view = View::Triage;
+    let stale = stale.into_iter().map(|(_, t)| t).collect();
+    let session = views::interact(stale, view, scope_project, &tw, state_dir, &view_opts, ui)?;
+    if session.modified {
+        sync_markdown_warn(&ctx, &tw, cli, ui);
+    }
+    session.finish(view, ui)?;
+    Ok(())
+}
+
+pub fn run_findings_flow(
+    cfg: &Config,
+    state_dir: &Path,
+    cwd: &Path,
+    args: &FindingsArgs,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let scope_project = ctx.query_scope(args.all)?.project();
+    emit_context_warning(&ctx, cli, ui);
+    let scope_label = scope_project.unwrap_or("all projects");
+
+    let tw = TaskwarriorClient::default();
+    let mut findings = tw.export_tasks(scope_project, Some("completed"), Some(&ctx.finding_tag))?;
+
+    if let Some(ref extra_tag) = args.tag {
+        let Some(clean_tag) = sanitize_tag(extra_tag) else {
+            bail!("invalid tag `{extra_tag}`");
+        };
+        findings.retain(|f| f.tags.iter().any(|t| t.eq_ignore_ascii_case(&clean_tag)));
+    }
+
+    if !args.query.is_empty() {
+        let q = args.query.join(" ");
+        let tokens = tokenize_lower(&q);
+        if !tokens.is_empty() {
+            findings.retain(|f| {
+                let mut hay = format!("{} {}", f.description, f.tags.join(" "));
+                for a in &f.annotations {
+                    hay.push(' ');
+                    hay.push_str(&a.description);
+                }
+                let lower = hay.to_ascii_lowercase();
+                tokens.iter().all(|tok| lower.contains(tok.as_str()))
+            });
+        }
+    }
+
+    findings.sort_by(|a, b| {
+        let ta = a.end.as_deref().or(a.entry.as_deref()).unwrap_or("");
+        let tb = b.end.as_deref().or(b.entry.as_deref()).unwrap_or("");
+        tb.cmp(ta)
+    });
+    findings.truncate(args.limit);
+
+    if cli.json {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&findings)?
+        )?;
+    } else {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            render_findings_table(
+                &findings,
+                scope_label,
+                &ctx.finding_tag,
+                scope_project.is_none(),
+                args.verbose,
+                ui.stdout_color
+            )
+        )?;
+    }
+    Ok(())
+}
+
+pub fn run_status_flow(
+    cfg: &Config,
+    state_dir: &Path,
+    cwd: &Path,
+    args: &StatusArgs,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let cooldown_secs = args.cooldown.unwrap_or(0);
+
+    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let scope_project = ctx.query_scope(false)?.project();
+    if !args.oneline {
+        emit_context_warning(&ctx, cli, ui);
+    }
+    let scope_label = scope_project.unwrap_or("global");
+
+    // Fast path for shell chpwd hooks: skip spawning `task` entirely while within cooldown window.
+    let stamp_path = if cooldown_secs > 0 {
+        let dir = state_dir.join("status_cooldown");
+        // Include the complete optional scope even on case-insensitive filesystems.
+        // A compiler change can invalidate this short-lived cache harmlessly.
+        let mut key = DefaultHasher::new();
+        scope_project.hash(&mut key);
+        let path = dir.join(format!("scope-{:016x}.stamp", key.finish()));
+        if let Ok(meta) = fs::metadata(&path)
+            && let Ok(mtime) = meta.modified()
+            && let Ok(elapsed) = SystemTime::now().duration_since(mtime)
+            && elapsed < Duration::from_secs(cooldown_secs)
+        {
+            return Ok(());
+        }
+        Some(path)
+    } else {
+        None
+    };
+
+    let tw = TaskwarriorClient::default();
+    let now = Utc::now();
+    let (ready_tasks, waiting) = export_open_tasks_split(&tw, scope_project, now)?;
+    let failed_captures = count_failed_captures(state_dir);
+
+    let mut active = 0usize;
+    let mut overdue = 0usize;
+    let ready = ready_tasks.len();
+    let mut stale = 0usize;
+
+    for t in &ready_tasks {
+        if t.is_active() {
+            active += 1;
+        }
+        if t.is_overdue_at(now) {
+            overdue += 1;
+        }
+        if !t.is_active() && t.untouched_days(now).is_some_and(|d| d >= 14) {
+            stale += 1;
+        }
+    }
+
+    if let Some(ref path) = stamp_path {
+        if let Some(parent) = path.parent() {
+            let _ = ensure_private_dir(parent);
+        }
+        let _ = fs::write(path, Utc::now().to_rfc3339());
+    }
+
+    if cli.json {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "scope": scope_label,
+                "active": active,
+                "overdue": overdue,
+                "ready": ready,
+                "stale": stale,
+                "waiting": waiting,
+                "failed_captures": failed_captures,
+            }))?
+        )?;
+        return Ok(());
+    }
+
+    if args.oneline {
+        if cooldown_secs > 0 && active == 0 && overdue == 0 && ready == 0 && failed_captures == 0 {
+            return Ok(());
+        }
+        let mut parts = Vec::new();
+        if active > 0 {
+            parts.push(style::green(ui.stdout_color, &format!("▶ {active} active")));
+        }
+        if overdue > 0 {
+            parts.push(style::red(ui.stdout_color, &format!("{overdue} overdue")));
+        }
+        parts.push(style::cyan(ui.stdout_color, &format!("{ready} ready")));
+        if stale > 0 {
+            parts.push(style::amber(ui.stdout_color, &format!("{stale} stale")));
+        }
+        if waiting > 0 {
+            parts.push(style::dim(ui.stdout_color, &format!("{waiting} waiting")));
+        }
+        if failed_captures > 0 {
+            parts.push(style::amber(
+                ui.stdout_color,
+                &format!("⚠ {failed_captures} failed (taskvoice retry)"),
+            ));
+        }
+        writeln!(
+            io::stdout().lock(),
+            "{} {}",
+            style::purple(ui.stdout_color, &format!("[{scope_label}]")),
+            parts.join(" · ")
+        )?;
+        return Ok(());
+    }
+
+    writeln!(
+        io::stdout().lock(),
+        "{} {}",
+        style::cyan_bold(ui.stdout_color, "◆ taskvoice status"),
+        style::purple(ui.stdout_color, &format!("[{scope_label}]"))
+    )?;
+    writeln!(io::stdout().lock(), "  active:  {active}")?;
+    writeln!(io::stdout().lock(), "  overdue: {overdue}")?;
+    writeln!(io::stdout().lock(), "  ready:   {ready}")?;
+    writeln!(io::stdout().lock(), "  stale:   {stale} (≥14d untouched)")?;
+    writeln!(io::stdout().lock(), "  waiting: {waiting}")?;
+    if let Some(hint) = failed_captures_hint(failed_captures) {
+        writeln!(
+            io::stdout().lock(),
+            "  {}",
+            style::amber(ui.stdout_color, &format!("⚠ {hint}"))
+        )?;
+    }
+    Ok(())
+}
+
+pub async fn run_digest_flow(
+    cfg: &Config,
+    state_dir: &Path,
+    cwd: &Path,
+    args: &DigestArgs,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let scope_project = ctx.query_scope(args.all)?.project();
+    emit_context_warning(&ctx, cli, ui);
+    let scope_label = scope_project.unwrap_or("all projects");
+    let tw = TaskwarriorClient::default();
+
+    let cutoff = lookback_cutoff(args.since)?;
+
+    // Completed since the cutoff, newest first.
+    let since_cutoff = tw.export_completed_since(scope_project, None, cutoff)?;
+    let (findings, completed): (Vec<_>, Vec<_>) = since_cutoff
+        .into_iter()
+        .partition(|task| task.tags.iter().any(|t| t == &ctx.finding_tag));
+
+    let now = Utc::now();
+    let pending = tw.export_tasks(scope_project, Some("pending"), None)?;
+    let active_count = pending.iter().filter(|t| t.is_active()).count();
+    let ready_count = pending.iter().filter(|t| !t.is_waiting_at(now)).count();
+    let stale_count = pending
+        .iter()
+        .filter(|t| {
+            !t.is_waiting_at(now)
+                && !t.is_active()
+                && t.untouched_days(now).is_some_and(|d| d >= 14)
+        })
+        .count();
+
+    // The digest is useful without its summary: an unavailable LLM costs only the summary.
+    let (summary, summary_warning) = if args.summarize
+        && (!completed.is_empty() || !findings.is_empty())
+    {
+        let payload = serde_json::to_string(&json!({
+            "scope": scope_label,
+            "since_days": args.since,
+            "completed": completed.iter().take(40).map(|t| &t.description).collect::<Vec<_>>(),
+            "findings": findings.iter().take(40).map(|t| &t.description).collect::<Vec<_>>(),
+            "open_ready": ready_count,
+            "stale": stale_count,
+        }))?;
+        match summarize_digest(cfg, &payload, scope_label).await {
+            Ok(text) => (Some(text), None),
+            Err(err) => (
+                None,
+                Some(format!(
+                    "no summary: the LLM could not be reached or failed ({}); showing the digest without it",
+                    sanitize_display_text(&format!("{err:#}"))
+                )),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+
+    if cli.json {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "scope": scope_label,
+                "since_days": args.since,
+                "summary": summary,
+                "summary_warning": summary_warning,
+                "active_count": active_count,
+                "ready_count": ready_count,
+                "stale_count": stale_count,
+                "completed": completed,
+                "findings": findings,
+            }))?
+        )?;
+    } else {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            render_digest_markdown(
+                &completed,
+                &findings,
+                active_count,
+                ready_count,
+                stale_count,
+                scope_label,
+                args.since,
+                &ctx.finding_tag,
+                summary.as_deref()
+            )
+        )?;
+        if let Some(warning) = &summary_warning {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "{} {warning}",
+                style::amber(ui.color, "⚠")
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn summarize_digest(
+    cfg: &Config,
+    payload: &str,
+    scope_label: &str,
+) -> anyhow::Result<String> {
+    let llm = LlmClient::new(cfg.llm.clone())?;
+    let (text, _) = llm
+        .answer_question(
+            "Synthesize a crisp 3-5 bullet weekly lab-meeting summary highlighting shipped work, key experimental findings/dead ends, and any stalled open items.",
+            payload,
+            scope_label,
+            Local::now(),
+        )
+        .await?;
+    Ok(text)
+}
+
+pub fn run_perf_flow(
+    state_dir: &Path,
+    args: &PerfArgs,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let cutoff = args.since.map(lookback_cutoff).transpose()?;
+    let records = load_perf_records(state_dir);
+    let selected = select_perf_records(&records, cutoff, (args.last > 0).then_some(args.last));
+    let summary = summarize_selected(&selected);
+    let text = if cli.json {
+        serde_json::to_string_pretty(&json!({
+            "summary": summary,
+            "records": selected,
+        }))?
+    } else {
+        let recent_totals: Vec<_> = selected
+            .iter()
+            .take(24)
+            .rev()
+            .map(|r| r.total_machine_ms)
+            .collect();
+        render_perf_report(&summary, &recent_totals, ui.stdout_color)
+    };
+    writeln!(io::stdout().lock(), "{text}")?;
+    Ok(())
+}
+
+pub fn run_context_flow(
+    cfg: &Config,
+    state_dir: &Path,
+    cwd: &Path,
+    args: &ContextArgs,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let scope_project = ctx.query_scope(args.all)?.project();
+    emit_context_warning(&ctx, cli, ui);
+    let tw = TaskwarriorClient::default();
+    let brief = build_project_brief(
+        &tw,
+        scope_project,
+        &ctx.finding_tag,
+        !args.no_findings,
+        args.findings_limit,
+    )?;
+
+    if cli.json || args.format == ContextFormat::Json {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&brief)?
+        )?;
+    } else {
+        write!(io::stdout().lock(), "{}", render_brief_markdown(&brief))?;
+    }
+    Ok(())
+}

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Local, SecondsFormat};
 
-use crate::config::{open_private_append, write_private_file_atomic};
+use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
 
 /// Size above which the log is cut down to its newest half.
 pub const MAX_LOG_BYTES: u64 = 256 * 1024;
@@ -56,11 +56,18 @@ impl WorkerLog {
     /// Never write `secret` to the log, even when an error message quotes it. Values shorter
     /// than four characters are ignored: replacing them would mangle ordinary words.
     pub fn redact(&mut self, secret: &str) {
-        let secret = secret.trim();
-        if secret.chars().count() < 4 || self.redactions.iter().any(|r| r == secret) {
-            return;
-        }
-        self.redactions.push(secret.to_string());
+        let mut push_variant = |candidate: String| {
+            if candidate.chars().count() < 4 || self.redactions.iter().any(|r| r == &candidate) {
+                return;
+            }
+            self.redactions.push(candidate);
+        };
+        let trimmed = secret.trim();
+        push_variant(trimmed.to_string());
+        // Also register the whitespace-collapsed form (matching `format_transcript_annotation`)
+        // so errors quoting a collapsed transcript or multi-line instruction are still scrubbed.
+        let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        push_variant(collapsed);
         // Longest first, so a value containing another is replaced whole.
         self.redactions.sort_by_key(|r| std::cmp::Reverse(r.len()));
     }
@@ -101,28 +108,30 @@ impl WorkerLog {
 }
 
 /// Append `line` to the private file at `path`, first keeping only the newest half of the file
-/// when the line would take it past `max_bytes`.
+/// when the line would take it past `max_bytes`. Serialized across concurrent workers with a
+/// sidecar lock so rotation cannot drop concurrent entries.
 fn append_bounded(path: &Path, line: &[u8], max_bytes: u64) -> io::Result<()> {
-    if let Ok(meta) = fs::metadata(path)
-        && meta.len() + line.len() as u64 > max_bytes
-    {
-        let data = fs::read(path)?;
-        let cut = data.len().saturating_sub((max_bytes / 2) as usize);
-        // Start the kept part at a line boundary.
-        let start = data[cut..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(data.len(), |p| cut + p + 1);
-        write_private_file_atomic(path, &data[start..], true)?;
+    let lock_path = path.with_extension("lock");
+    let _lock = acquire_blocking_lock(&lock_path)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write worker log through symlink",
+            ));
+        }
+        if meta.len() + line.len() as u64 > max_bytes {
+            let data = fs::read(path)?;
+            let cut = data.len().saturating_sub((max_bytes / 2) as usize);
+            // Start the kept part at a line boundary.
+            let start = data[cut..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(data.len(), |p| cut + p + 1);
+            write_private_file_atomic(path, &data[start..], true)?;
+        }
     }
     let mut file = open_private_append(path)?;
-    #[cfg(unix)]
-    {
-        // `open_private_append` sets the mode only when it creates the file; an existing log
-        // created some other way may be readable by others.
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
     file.write_all(line)
 }
 

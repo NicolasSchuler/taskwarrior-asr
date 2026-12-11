@@ -1,0 +1,1324 @@
+use crate::audio::{AudioCapture, AudioCaptureResult};
+use crate::capture_commit::CaptureOrigin;
+use crate::cli::Cli;
+use crate::config::Config;
+use crate::context::{ResolvedContext, resolve_context};
+use crate::http::build_http_client;
+use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::perf::RunMetrics;
+use crate::recovery::store::{FailedCapture, list_failed_captures, read_failed_meta};
+use crate::taskwarrior::{ItemKind, Priority, StructuredItem, TaskwarriorClient, TwTask};
+use crate::ui::renderer::InlineRenderer;
+use crate::ui::{TerminalGuard, UiContext};
+use crate::{
+    ConfigWarningDestination, TEST_TERMINATION_REQUESTED, audio, config_warning_destination,
+    in_flight, installs_termination_watcher, report_config_warnings, require_confirmation_possible,
+    worker_log,
+};
+use clap::Parser;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use serde_json::json;
+use std::fs;
+use std::io::{self};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::capture::*;
+use super::commit::*;
+use super::editor::*;
+use super::input::*;
+use super::review::*;
+use super::workspace::*;
+use super::*;
+
+#[test]
+fn every_command_that_enters_raw_mode_or_holds_a_capture_gets_the_signal_watcher() {
+    let command = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+    for args in [
+        &["taskvoice"][..],
+        &["taskvoice", "record"],
+        &["taskvoice", "text", "buy milk"],
+        &["taskvoice", "retry"],
+        &["taskvoice", "retry", "--list"],
+        &["taskvoice", "meeting"],
+        &["taskvoice", "ask", "what is open"],
+        &["taskvoice", "today"],
+        &["taskvoice", "done", "1"],
+        &["taskvoice", "add", "buy milk"],
+        &["taskvoice", "note", "result"],
+        &["taskvoice", "undo"],
+        &["taskvoice", "triage"],
+        &["taskvoice", "doctor"],
+        &["taskvoice", "mcp"],
+    ] {
+        assert!(
+            installs_termination_watcher(command(args).as_ref()),
+            "{args:?} must install the watcher"
+        );
+    }
+    // Short commands keep the default signal behaviour; the hotkey worker has its own.
+    for args in [
+        &["taskvoice", "status"][..],
+        &["taskvoice", "toggle"],
+        &["taskvoice", "_capture-worker"],
+    ] {
+        assert!(
+            !installs_termination_watcher(command(args).as_ref()),
+            "{args:?} must not install the watcher"
+        );
+    }
+}
+
+/// Clears the simulated termination signal when a test ends, however it ends.
+struct SimulatedSignalReset;
+
+impl Drop for SimulatedSignalReset {
+    fn drop(&mut self) {
+        TEST_TERMINATION_REQUESTED.with(|c| c.set(false));
+    }
+}
+
+fn simulate_termination_signal() {
+    TEST_TERMINATION_REQUESTED.with(|c| c.set(true));
+}
+
+/// A microphone recording that has been encoded and written to the in-flight spool, ready
+/// for `process_recording`, in a fresh state directory with mock ASR and LLM endpoints.
+struct RecordingHarness {
+    tmp: tempfile::TempDir,
+    cfg: Config,
+    ctx: ResolvedContext,
+    origin: CaptureOrigin,
+    /// Never available: the workspace snapshot comes back empty and every commit fails.
+    tw: TaskwarriorClient,
+}
+
+impl RecordingHarness {
+    fn new(asr: &wiremock::MockServer, llm: &wiremock::MockServer) -> Self {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.asr.base_url = format!("{}/v1", asr.uri());
+        cfg.llm.base_url = format!("{}/v1", llm.uri());
+        cfg.behavior.notify = false;
+        let ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
+        let origin = capture_origin(&ctx, tmp.path(), Some("focus on deadlines"));
+        let mut tw = TaskwarriorClient::default();
+        tw.task_bin = tmp.path().join("no-such-task");
+        Self {
+            tmp,
+            cfg,
+            ctx,
+            origin,
+            tw,
+        }
+    }
+
+    fn state(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn in_flight_dirs(&self) -> Vec<PathBuf> {
+        fs::read_dir(in_flight::processing_dir(self.state()))
+            .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default()
+    }
+
+    async fn run(&self, cli_args: &[&str]) -> anyhow::Result<RecordingOutcome> {
+        let cli = Cli::try_parse_from(cli_args).unwrap();
+        let ui = UiContext {
+            quiet: true,
+            ..UiContext::plain_for_tests(80)
+        };
+        let wav = audio::encode_mono_wav_i16(&[0.1_f32; 1600], 16_000).unwrap();
+        let in_flight = InFlightCapture::begin_with_audio(
+            self.state(),
+            &wav,
+            &self.origin.failed_meta("processing"),
+        )
+        .unwrap();
+        let prefetch = spawn_workspace_prefetch(
+            self.tw.clone(),
+            self.ctx.clone(),
+            self.cfg.behavior.default_due_time.clone(),
+            false,
+        );
+        let mut renderer = InlineRenderer::new(ui);
+        let mut guard = TerminalGuard::enter(ui).unwrap();
+        process_recording(
+            &mut renderer,
+            &mut guard,
+            CaptureExecution {
+                cfg: &self.cfg,
+                ctx: &self.ctx,
+                state_dir: self.state(),
+                origin: &self.origin,
+                tw: &self.tw,
+                source: CaptureSource::Voice,
+            },
+            RecordingInput {
+                shared_http: &build_http_client(15).unwrap(),
+                prefetch_handle: prefetch,
+                allow_rerecord: true,
+                recording: Recording {
+                    bytes: wav,
+                    filename: "audio.wav".into(),
+                    in_flight: Some(in_flight),
+                    no_safety_copy: None,
+                    warning: None,
+                    input: ProcessingInput::Microphone(Duration::from_millis(100)),
+                },
+            },
+            RunMetrics::new("voice", Instant::now()),
+            CaptureOutput {
+                cli: &cli,
+                ui,
+                notify_enabled: false,
+            },
+        )
+        .await
+    }
+}
+
+async fn mount_asr(server: &wiremock::MockServer, response: wiremock::ResponseTemplate) {
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/audio/transcriptions"))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+async fn mount_llm(server: &wiremock::MockServer, response: wiremock::ResponseTemplate) {
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+fn transcript_response(text: &str) -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200).set_body_json(json!({ "text": text }))
+}
+
+fn one_todo_response() -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200).set_body_json(json!({
+        "choices": [{"message": {"content":
+            r#"{"items":[{"kind":"todo","description":"Email the reviewers","tags":[]}]}"#
+        }}]
+    }))
+}
+
+#[tokio::test]
+async fn signal_during_transcription_moves_the_recording_into_failed_and_ends_promptly() {
+    let _reset = SimulatedSignalReset;
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_asr(
+        &asr,
+        transcript_response("never arrives").set_delay(Duration::from_secs(30)),
+    )
+    .await;
+    let harness = RecordingHarness::new(&asr, &llm);
+
+    simulate_termination_signal();
+    let started = Instant::now();
+    let failure = harness.run(&["taskvoice", "--plain"]).await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "must not wait for ASR"
+    );
+
+    let failed = list_failed_captures(harness.state());
+    assert_eq!(failed.len(), 1);
+    assert!(matches!(failed[0], FailedCapture::AudioWav(_)));
+    let meta = read_failed_meta(failed[0].path()).unwrap();
+    assert_eq!(meta.stage, INTERRUPTED_STAGE);
+    assert_eq!(meta.project.as_deref(), Some("paper"));
+    assert_eq!(meta.instructions.as_deref(), Some("focus on deadlines"));
+    assert!(harness.in_flight_dirs().is_empty());
+    let msg = format!("{:#}", failure);
+    assert!(msg.contains("stopped by"), "{msg}");
+    assert!(
+        msg.contains(&failed[0].path().display().to_string()),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn signal_after_transcription_moves_the_transcript_not_the_recording_into_failed() {
+    let _reset = SimulatedSignalReset;
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_asr(&asr, transcript_response("email the reviewers")).await;
+    mount_llm(&llm, one_todo_response().set_delay(Duration::from_secs(30))).await;
+    let harness = RecordingHarness::new(&asr, &llm);
+
+    // The signal arrives once the transcript is safe on disk, while structuring runs.
+    let processing = in_flight::processing_dir(harness.state());
+    tokio::spawn(async move {
+        loop {
+            let transcribed = fs::read_dir(&processing).is_ok_and(|rd| {
+                rd.filter_map(Result::ok)
+                    .any(|e| e.path().join("transcript.txt").exists())
+            });
+            if transcribed {
+                simulate_termination_signal();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let started = Instant::now();
+    let failure = harness.run(&["taskvoice", "--plain"]).await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "must not wait for the LLM"
+    );
+
+    let failed = list_failed_captures(harness.state());
+    assert_eq!(failed.len(), 1, "only the furthest-along artefact is kept");
+    assert!(matches!(failed[0], FailedCapture::Transcript(_)));
+    assert_eq!(
+        fs::read_to_string(failed[0].path()).unwrap(),
+        "email the reviewers"
+    );
+    assert_eq!(
+        read_failed_meta(failed[0].path()).unwrap().stage,
+        INTERRUPTED_STAGE
+    );
+    assert!(harness.in_flight_dirs().is_empty());
+    assert!(format!("{:#}", failure).contains("stopped by"));
+}
+
+#[tokio::test]
+async fn asr_failure_moves_the_recording_into_failed() {
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_asr(&asr, wiremock::ResponseTemplate::new(400)).await;
+    let harness = RecordingHarness::new(&asr, &llm);
+
+    let failure = harness.run(&["taskvoice", "--plain"]).await.unwrap_err();
+    let failed = list_failed_captures(harness.state());
+    assert_eq!(failed.len(), 1);
+    assert!(matches!(failed[0], FailedCapture::AudioWav(_)));
+    assert_eq!(read_failed_meta(failed[0].path()).unwrap().stage, "asr");
+    assert!(harness.in_flight_dirs().is_empty());
+    let msg = format!("{:#}", failure);
+    assert!(msg.contains("audio preserved at"), "{msg}");
+}
+
+#[test]
+fn doctor_shows_config_warnings_in_its_row_instead_of_printing_them_again() {
+    let dest = |args: &[&str]| config_warning_destination(&Cli::try_parse_from(args).unwrap());
+    assert_eq!(
+        dest(&["taskvoice", "doctor"]),
+        ConfigWarningDestination::NotPrinted
+    );
+    assert_eq!(
+        dest(&["taskvoice", "today"]),
+        ConfigWarningDestination::Stderr
+    );
+    assert_eq!(
+        dest(&["taskvoice", "--json", "today"]),
+        ConfigWarningDestination::NotPrinted
+    );
+}
+
+#[test]
+fn the_hotkey_worker_writes_config_warnings_to_its_log() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let warnings = vec!["table `[llmm]` in config.toml is not a taskvoice setting".to_string()];
+    let worker = Cli::try_parse_from(["taskvoice", "_capture-worker", "--cwd", "/tmp"]).unwrap();
+    report_config_warnings(
+        &warnings,
+        &worker,
+        tmp.path(),
+        UiContext::plain_for_tests(80),
+    );
+    let log = fs::read_to_string(worker_log::worker_log_path(tmp.path())).unwrap();
+    assert!(log.contains("INFO config warning: table `[llmm]`"), "{log}");
+
+    // Other commands do not write the worker log (they print to stderr, or stay silent).
+    let quiet = tempfile::TempDir::new().unwrap();
+    let hook = Cli::try_parse_from(["taskvoice", "status", "--oneline"]).unwrap();
+    report_config_warnings(
+        &warnings,
+        &hook,
+        quiet.path(),
+        UiContext::plain_for_tests(80),
+    );
+    assert!(!worker_log::worker_log_path(quiet.path()).exists());
+}
+
+#[test]
+fn a_capture_that_could_not_be_confirmed_is_refused_before_it_starts() {
+    let ui_for = |can_prompt: bool| UiContext {
+        can_prompt,
+        ..UiContext::plain_for_tests(80)
+    };
+    let check = |args: &[&str], can_prompt: bool| {
+        let cli = Cli::try_parse_from(args).unwrap();
+        require_confirmation_possible(&cli, ui_for(can_prompt), "structure the text")
+    };
+
+    let err = check(&["taskvoice", "text", "x", "--json"], true).unwrap_err();
+    assert!(err.0.contains("`--json`"), "{}", err.0);
+    assert!(err.0.contains("pass --yes"), "{}", err.0);
+    let err = check(&["taskvoice", "text", "x", "--plain"], false).unwrap_err();
+    assert!(err.0.contains("no terminal"), "{}", err.0);
+
+    assert!(check(&["taskvoice", "text", "x"], true).is_ok());
+    assert!(check(&["taskvoice", "text", "x", "--plain"], true).is_ok());
+    assert!(check(&["taskvoice", "text", "x", "--json", "--yes"], true).is_ok());
+    assert!(check(&["taskvoice", "text", "x", "--yes"], false).is_ok());
+}
+
+#[tokio::test]
+async fn review_refused_without_confirmation_moves_the_transcript_into_failed() {
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_asr(&asr, transcript_response("email the reviewers")).await;
+    mount_llm(&llm, one_todo_response()).await;
+    let harness = RecordingHarness::new(&asr, &llm);
+
+    // Non-interactive without `--yes`: Review refuses to commit, and the capture must survive.
+    let failure = harness.run(&["taskvoice", "--plain"]).await.unwrap_err();
+    assert!(format!("{:#}", failure).contains("pass --yes"));
+    let failed = list_failed_captures(harness.state());
+    assert_eq!(failed.len(), 1);
+    assert!(matches!(failed[0], FailedCapture::Transcript(_)));
+    assert_eq!(read_failed_meta(failed[0].path()).unwrap().stage, "review");
+    assert!(harness.in_flight_dirs().is_empty());
+}
+
+#[tokio::test]
+async fn failed_commit_keeps_one_copy_of_the_capture_for_retry() {
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_asr(&asr, transcript_response("email the reviewers")).await;
+    mount_llm(&llm, one_todo_response()).await;
+    let harness = RecordingHarness::new(&asr, &llm);
+
+    // `task` cannot run: nothing is committed and the transcript is saved for `retry`; the
+    // in-flight copy is then redundant and deleted.
+    let failure = harness
+        .run(&["taskvoice", "--plain", "--yes", "--json"])
+        .await
+        .unwrap_err();
+    let failed = list_failed_captures(harness.state());
+    assert_eq!(failed.len(), 1);
+    assert!(matches!(failed[0], FailedCapture::Transcript(_)));
+    assert_eq!(read_failed_meta(failed[0].path()).unwrap().stage, "commit");
+    assert!(
+        failure
+            .to_string()
+            .contains(&failed[0].path().display().to_string())
+    );
+    assert!(harness.in_flight_dirs().is_empty());
+}
+
+#[tokio::test]
+async fn committed_capture_leaves_nothing_behind() {
+    if !crate::taskwarrior::task_available_for_tests("committed_capture_leaves_nothing_behind") {
+        return;
+    }
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_asr(&asr, transcript_response("email the reviewers")).await;
+    mount_llm(&llm, one_todo_response()).await;
+    let mut harness = RecordingHarness::new(&asr, &llm);
+    let taskrc = harness.state().join("taskrc");
+    let data = harness.state().join("taskdata");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    harness.tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+
+    let outcome = harness
+        .run(&["taskvoice", "--plain", "--yes", "--json"])
+        .await
+        .unwrap_or_else(|f| panic!("{f:#}"));
+    assert_eq!(outcome, RecordingOutcome::Committed);
+    assert!(harness.in_flight_dirs().is_empty());
+    assert!(list_failed_captures(harness.state()).is_empty());
+}
+
+#[test]
+fn silence_thresholds_and_the_nothing_heard_message_name_the_device() {
+    assert!(heard_nothing(Duration::from_millis(249), 0.5));
+    assert!(heard_nothing(Duration::from_secs(3), 0.001));
+    assert!(!heard_nothing(Duration::from_millis(250), 0.0015));
+
+    let macos = nothing_heard_message_for("MacBook Pro Microphone", true);
+    assert!(
+        macos.starts_with("Nothing heard from \"MacBook Pro Microphone\""),
+        "{macos}"
+    );
+    assert!(macos.contains("0.25s"), "{macos}");
+    assert!(macos.contains("nothing was saved"), "{macos}");
+    assert!(
+        macos.contains("System Settings → Privacy & Security → Microphone"),
+        "{macos}"
+    );
+    let other = nothing_heard_message_for("USB Audio", false);
+    assert!(other.contains("\"USB Audio\""), "{other}");
+    assert!(!other.contains("System Settings"), "{other}");
+    // Short enough for a desktop notification body.
+    assert!(macos.chars().count() < 240, "{}", macos.chars().count());
+}
+
+#[tokio::test]
+async fn workspace_prefetch_reports_a_taskwarrior_it_cannot_read() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = Config::default();
+    let ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
+    let mut tw = TaskwarriorClient::default();
+    tw.task_bin = tmp.path().join("no-such-task");
+
+    let automatic = spawn_workspace_prefetch(
+        tw.clone(),
+        ctx.clone(),
+        cfg.behavior.default_due_time.clone(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(automatic.task_calls, 3);
+    assert!(automatic.recent_findings.is_empty());
+    assert!(
+        automatic
+            .warning
+            .unwrap()
+            .starts_with("could not read your Taskwarrior open tasks, projects, tags")
+    );
+    let prefetched = spawn_workspace_prefetch(tw, ctx, cfg.behavior.default_due_time.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(prefetched.task_calls, 4);
+    assert!(prefetched.snapshot.open_tasks.is_empty());
+    let warning = prefetched.warning.expect("the failure is kept");
+    assert!(
+        warning.starts_with("could not read your Taskwarrior open tasks, findings, projects, tags"),
+        "{warning}"
+    );
+    assert!(warning.contains("not found"), "{warning}");
+}
+
+#[test]
+fn a_lost_microphone_ends_the_recording_and_keeps_what_was_captured() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = Config::default();
+    let ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
+    let ui = UiContext::plain_for_tests(80);
+    let mut renderer = InlineRenderer::new(ui);
+    let capture = AudioCapture::without_device_for_tests(vec![0.2; 16_000], 16_000);
+    capture.report_stream_error_for_tests(cpal::StreamError::DeviceNotAvailable);
+    let (_level_tx, mut level_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let t0 = Instant::now();
+    let out = capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui).unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    let CaptureStageOutput::RawMic {
+        raw,
+        stopped_by_signal,
+    } = out
+    else {
+        panic!("a lost microphone must not cancel the capture");
+    };
+    assert!(!stopped_by_signal);
+    assert!(raw.microphone_lost);
+    assert_eq!(raw.mono_samples.len(), 16_000);
+
+    let warning = mic_warning(
+        raw.stream_error.as_deref(),
+        raw.microphone_lost,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(
+        warning.contains("stopped early") && warning.contains("1.0s recorded"),
+        "{warning}"
+    );
+    assert_eq!(
+        mic_warning(
+            Some("Buffer underrun/overrun occurred."),
+            false,
+            Duration::ZERO
+        )
+        .unwrap(),
+        "mic warning: Buffer underrun/overrun occurred."
+    );
+    assert_eq!(mic_warning(None, false, Duration::ZERO), None);
+
+    // Voice `ask` on a terminal shows the reason from the encoded recording.
+    let encoded = raw.into_wav_result().unwrap();
+    assert!(encoded.microphone_lost);
+    let note = microphone_lost_note(&encoded).unwrap();
+    assert!(
+        note.contains("the microphone stopped working") && note.contains("1.0s recorded"),
+        "{note}"
+    );
+    let healthy = AudioCaptureResult {
+        microphone_lost: false,
+        ..encoded
+    };
+    assert_eq!(microphone_lost_note(&healthy), None);
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn repeat(code: KeyCode) -> KeyEvent {
+    KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat)
+}
+
+fn ctrl_c() -> KeyEvent {
+    KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+}
+
+fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+#[test]
+fn a_long_recording_asks_for_a_second_cancel_key_before_it_is_discarded() {
+    let long = RECORDING_DISCARD_CONFIRM_AFTER + Duration::from_secs(1);
+    for cancel in [KeyCode::Esc, KeyCode::Char('q')] {
+        // First press arms, second press (either cancel key) discards.
+        assert_eq!(
+            recording_discard_key(&press(cancel), false, long, None),
+            DiscardKey::AskAgain
+        );
+        assert_eq!(
+            recording_discard_key(&press(KeyCode::Esc), true, long, None),
+            DiscardKey::Discard
+        );
+        assert_eq!(
+            recording_discard_key(&press(KeyCode::Char('q')), true, long, None),
+            DiscardKey::Discard
+        );
+    }
+    // Any other key dismisses the notice; Enter still sends the recording.
+    assert_eq!(
+        recording_discard_key(&press(KeyCode::Char(' ')), true, long, None),
+        DiscardKey::Dismiss
+    );
+    assert_eq!(
+        recording_discard_key(&press(KeyCode::Char('x')), true, long, None),
+        DiscardKey::Dismiss
+    );
+    assert_eq!(
+        recording_discard_key(&press(KeyCode::Enter), true, long, None),
+        DiscardKey::Other
+    );
+    // Without the notice, other keys are the view's own.
+    assert_eq!(
+        recording_discard_key(&press(KeyCode::Char(' ')), false, long, None),
+        DiscardKey::Other
+    );
+    // Holding Esc down cannot confirm: its auto-repeat neither arms nor discards.
+    assert_eq!(
+        recording_discard_key(&repeat(KeyCode::Esc), true, long, None),
+        DiscardKey::Other
+    );
+    assert_eq!(
+        recording_discard_key(&repeat(KeyCode::Esc), false, long, None),
+        DiscardKey::Other
+    );
+}
+
+#[test]
+fn a_short_recording_is_discarded_at_once_and_ctrl_c_always_is() {
+    let short = RECORDING_DISCARD_CONFIRM_AFTER;
+    assert_eq!(
+        recording_discard_key(&press(KeyCode::Esc), false, Duration::from_secs(1), None),
+        DiscardKey::Discard
+    );
+    assert_eq!(
+        recording_discard_key(&press(KeyCode::Char('q')), false, short, None),
+        DiscardKey::Discard
+    );
+    let long = RECORDING_DISCARD_CONFIRM_AFTER * 10;
+    assert_eq!(
+        recording_discard_key(&ctrl_c(), false, long, None),
+        DiscardKey::Discard
+    );
+    assert_eq!(
+        recording_discard_key(&ctrl_c(), true, long, None),
+        DiscardKey::Discard
+    );
+}
+
+/// Feed Esc or q presses at `times` (from the first) through `decide`, as a key loop does,
+/// starting with the notice hidden; returns each decision.
+fn press_cancel_key_at(
+    times: &[Duration],
+    mut decide: impl FnMut(bool, Option<Duration>) -> DiscardKey,
+) -> Vec<DiscardKey> {
+    let start = Instant::now();
+    let mut last = LastCancelKey::default();
+    let mut notice = false;
+    let mut steps = Vec::new();
+    for &at in times {
+        let since = last.since_previous(true, start + at);
+        let step = decide(notice, since);
+        notice = matches!(step, DiscardKey::AskAgain);
+        steps.push(step);
+    }
+    steps
+}
+
+fn held_key_bursts() -> Vec<Vec<Duration>> {
+    HELD_KEY_TIMINGS
+        .iter()
+        .map(|&(initial, interval)| {
+            held_key_press_times(
+                Duration::from_millis(initial),
+                Duration::from_millis(interval),
+                Duration::from_secs(5),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn holding_esc_or_q_never_discards_a_long_recording_or_a_reviewed_capture() {
+    let long = RECORDING_DISCARD_CONFIRM_AFTER * 4;
+    for code in [KeyCode::Esc, KeyCode::Char('q')] {
+        for burst in held_key_bursts() {
+            let recording = press_cancel_key_at(&burst, |notice, since| {
+                recording_discard_key(&press(code), notice, long, since)
+            });
+            assert!(
+                recording.iter().all(|s| *s == DiscardKey::AskAgain),
+                "{code:?} {recording:?}"
+            );
+            let review = press_cancel_key_at(&burst, |notice, since| {
+                match review_key(&press(code), 2, true, notice, since) {
+                    ReviewKey::AskDiscard => DiscardKey::AskAgain,
+                    ReviewKey::Discard => DiscardKey::Discard,
+                    other => panic!("{other:?}"),
+                }
+            });
+            assert!(
+                review.iter().all(|s| *s == DiscardKey::AskAgain),
+                "{code:?} {review:?}"
+            );
+
+            // Released, and pressed again after a pause: that press discards.
+            let mut then = burst.clone();
+            then.push(*burst.last().unwrap() + HELD_KEY_GAP + Duration::from_millis(200));
+            let steps = press_cancel_key_at(&then, |notice, since| {
+                recording_discard_key(&press(code), notice, long, since)
+            });
+            assert_eq!(steps.last(), Some(&DiscardKey::Discard));
+        }
+    }
+}
+
+#[test]
+fn a_second_cancel_press_discards_only_after_the_held_key_gap() {
+    let long = RECORDING_DISCARD_CONFIRM_AFTER * 4;
+    let recording = |times: &[Duration]| {
+        press_cancel_key_at(times, |notice, since| {
+            recording_discard_key(&press(KeyCode::Esc), notice, long, since)
+        })
+    };
+    let review = |times: &[Duration]| {
+        press_cancel_key_at(times, |notice, since| {
+            match review_key(&press(KeyCode::Char('q')), 3, false, notice, since) {
+                ReviewKey::AskDiscard => DiscardKey::AskAgain,
+                ReviewKey::Discard => DiscardKey::Discard,
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    let ms = Duration::from_millis;
+    let after_gap = HELD_KEY_GAP + ms(100);
+    for decide in [
+        &recording as &dyn Fn(&[Duration]) -> Vec<DiscardKey>,
+        &review,
+    ] {
+        // A separate press after the gap discards.
+        assert_eq!(
+            decide(&[Duration::ZERO, after_gap]),
+            [DiscardKey::AskAgain, DiscardKey::Discard]
+        );
+        // A quick second tap inside the gap keeps the notice, and restarts the gap: a third
+        // press one gap after the first but not after the second still does not discard.
+        assert_eq!(
+            decide(&[Duration::ZERO, ms(200), after_gap]),
+            [
+                DiscardKey::AskAgain,
+                DiscardKey::AskAgain,
+                DiscardKey::AskAgain
+            ]
+        );
+        assert_eq!(
+            decide(&[Duration::ZERO, ms(200), ms(200) + after_gap]),
+            [
+                DiscardKey::AskAgain,
+                DiscardKey::AskAgain,
+                DiscardKey::Discard
+            ]
+        );
+    }
+    // Short recordings and Ctrl-C are unaffected by the gap.
+    assert_eq!(
+        recording_discard_key(
+            &press(KeyCode::Esc),
+            false,
+            RECORDING_DISCARD_CONFIRM_AFTER,
+            Some(ms(10))
+        ),
+        DiscardKey::Discard
+    );
+    assert_eq!(
+        recording_discard_key(&ctrl_c(), true, long, Some(ms(10))),
+        DiscardKey::Discard
+    );
+    assert_eq!(
+        review_key(&ctrl_c(), 2, true, true, Some(ms(10))),
+        ReviewKey::Discard
+    );
+    // Other keys still dismiss the notice whatever the timing.
+    assert_eq!(
+        recording_discard_key(&press(KeyCode::Char(' ')), true, long, Some(ms(10))),
+        DiscardKey::Dismiss
+    );
+    assert_eq!(
+        review_key(&press(KeyCode::Enter), 2, true, true, Some(ms(10))),
+        ReviewKey::DismissDiscard
+    );
+}
+
+#[test]
+fn processing_a_long_recording_asks_for_a_second_separate_esc() {
+    let long = ProcessingInput::Microphone(RECORDING_DISCARD_CONFIRM_AFTER + ms(1));
+    let after_gap = Some(HELD_KEY_GAP + ms(100));
+    // The first Esc only shows the notice; a separate second one discards.
+    assert_eq!(
+        processing_discard_key(&press(KeyCode::Esc), false, long, None),
+        DiscardKey::AskAgain
+    );
+    assert_eq!(
+        processing_discard_key(&press(KeyCode::Esc), true, long, after_gap),
+        DiscardKey::Discard
+    );
+    // Any other key dismisses the notice, q and Enter included.
+    for other in [KeyCode::Char('x'), KeyCode::Char('q'), KeyCode::Enter] {
+        assert_eq!(
+            processing_discard_key(&press(other), true, long, after_gap),
+            DiscardKey::Dismiss,
+            "{other:?}"
+        );
+        assert_eq!(
+            processing_discard_key(&press(other), false, long, None),
+            DiscardKey::Other,
+            "{other:?}"
+        );
+    }
+    // Ctrl-C discards at once, notice or not.
+    assert_eq!(
+        processing_discard_key(&ctrl_c(), false, long, None),
+        DiscardKey::Discard
+    );
+    assert_eq!(
+        processing_discard_key(&ctrl_c(), true, long, Some(ms(10))),
+        DiscardKey::Discard
+    );
+}
+
+#[test]
+fn holding_or_double_tapping_esc_never_discards_a_long_recording_being_processed() {
+    let long = ProcessingInput::Microphone(RECORDING_DISCARD_CONFIRM_AFTER * 4);
+    let decide = |times: &[Duration]| {
+        press_cancel_key_at(times, |notice, since| {
+            processing_discard_key(&press(KeyCode::Esc), notice, long, since)
+        })
+    };
+    for burst in held_key_bursts() {
+        let steps = decide(&burst);
+        assert!(
+            steps.iter().all(|s| *s == DiscardKey::AskAgain),
+            "{steps:?}"
+        );
+        // Released, and pressed again after a pause: that press discards.
+        let mut then = burst.clone();
+        then.push(*burst.last().unwrap() + HELD_KEY_GAP + ms(200));
+        assert_eq!(decide(&then).last(), Some(&DiscardKey::Discard));
+    }
+    // A quick double tap inside the gap keeps asking.
+    assert_eq!(
+        decide(&[Duration::ZERO, ms(150)]),
+        [DiscardKey::AskAgain, DiscardKey::AskAgain]
+    );
+    // Auto-repeats reported as such neither show nor confirm the notice.
+    assert_eq!(
+        processing_discard_key(&repeat(KeyCode::Esc), true, long, None),
+        DiscardKey::Other
+    );
+}
+
+#[test]
+fn processing_a_short_recording_a_file_or_text_cancels_on_one_esc() {
+    for input in [
+        ProcessingInput::Microphone(RECORDING_DISCARD_CONFIRM_AFTER),
+        ProcessingInput::Microphone(ms(800)),
+        ProcessingInput::File,
+        ProcessingInput::Text,
+        ProcessingInput::Question,
+    ] {
+        for esc in [press(KeyCode::Esc), repeat(KeyCode::Esc)] {
+            assert_eq!(
+                processing_discard_key(&esc, false, input, None),
+                DiscardKey::Discard,
+                "{input:?} {esc:?}"
+            );
+            // Even right after a previous Esc.
+            assert_eq!(
+                processing_discard_key(&esc, false, input, Some(ms(10))),
+                DiscardKey::Discard,
+                "{input:?} {esc:?}"
+            );
+        }
+        assert_eq!(
+            processing_discard_key(&ctrl_c(), false, input, None),
+            DiscardKey::Discard,
+            "{input:?}"
+        );
+        // q is not a cancel key while processing.
+        assert_eq!(
+            processing_discard_key(&press(KeyCode::Char('q')), false, input, None),
+            DiscardKey::Other,
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn the_processing_notice_carries_its_state_between_key_events() {
+    let start = Instant::now();
+    let mut cancel = ProcessingCancel::new(ProcessingInput::Microphone(
+        RECORDING_DISCARD_CONFIRM_AFTER * 2,
+    ));
+    let esc = press(KeyCode::Esc);
+    assert_eq!(cancel.on_key(&esc, start), DiscardKey::AskAgain);
+    assert!(cancel.notice_showing);
+    assert_eq!(
+        cancel.on_key(&press(KeyCode::Char('x')), start + ms(300)),
+        DiscardKey::Dismiss
+    );
+    assert!(!cancel.notice_showing);
+    // The next Esc asks again, even more than a gap after the first one.
+    let again = start + HELD_KEY_GAP * 2;
+    assert_eq!(cancel.on_key(&esc, again), DiscardKey::AskAgain);
+    assert!(cancel.notice_showing);
+    // Inside the gap it keeps asking; after it, it discards.
+    assert_eq!(cancel.on_key(&esc, again + ms(500)), DiscardKey::AskAgain);
+    assert_eq!(
+        cancel.on_key(&esc, again + ms(500) + HELD_KEY_GAP + ms(1)),
+        DiscardKey::Discard
+    );
+
+    let mut short = ProcessingCancel::new(ProcessingInput::File);
+    assert_eq!(short.on_key(&esc, start), DiscardKey::Discard);
+    assert!(!short.notice_showing);
+}
+
+#[test]
+fn review_asks_for_a_second_cancel_key_and_keeps_every_other_key() {
+    // First Esc or q arms; a second one discards.
+    assert_eq!(
+        review_key(&press(KeyCode::Esc), 2, true, false, None),
+        ReviewKey::AskDiscard
+    );
+    assert_eq!(
+        review_key(&press(KeyCode::Char('q')), 2, true, false, None),
+        ReviewKey::AskDiscard
+    );
+    assert_eq!(
+        review_key(&press(KeyCode::Char('q')), 2, true, true, None),
+        ReviewKey::Discard
+    );
+    assert_eq!(
+        review_key(&press(KeyCode::Esc), 2, true, true, None),
+        ReviewKey::Discard
+    );
+    // Any other key, Enter included, only dismisses the notice.
+    for code in [KeyCode::Enter, KeyCode::Char('x'), KeyCode::Down] {
+        assert_eq!(
+            review_key(&press(code), 2, true, true, None),
+            ReviewKey::DismissDiscard
+        );
+    }
+    // Ctrl-C discards at once, notice or not.
+    assert_eq!(
+        review_key(&ctrl_c(), 2, true, false, None),
+        ReviewKey::Discard
+    );
+    assert_eq!(
+        review_key(&ctrl_c(), 2, true, true, None),
+        ReviewKey::Discard
+    );
+    // A held Esc does not confirm.
+    assert_eq!(
+        review_key(&repeat(KeyCode::Esc), 2, true, true, None),
+        ReviewKey::Nothing
+    );
+
+    // The other keys keep their meaning.
+    let cases = [
+        (press(KeyCode::Enter), ReviewKey::Commit),
+        (press(KeyCode::Up), ReviewKey::SelectPrevious),
+        (press(KeyCode::Char('k')), ReviewKey::SelectPrevious),
+        (repeat(KeyCode::Down), ReviewKey::SelectNext),
+        (press(KeyCode::Char('j')), ReviewKey::SelectNext),
+        (press(KeyCode::Char('x')), ReviewKey::ToggleSkip),
+        (press(KeyCode::Char(' ')), ReviewKey::ToggleSkip),
+        (press(KeyCode::Char('t')), ReviewKey::ToggleType),
+        (press(KeyCode::Char('g')), ReviewKey::ToggleGlobal),
+        (press(KeyCode::Char('P')), ReviewKey::CyclePriority),
+        (press(KeyCode::Char('d')), ReviewKey::ToggleCommands),
+        (press(KeyCode::Char('e')), ReviewKey::Edit),
+        (press(KeyCode::Char('r')), ReviewKey::ReRecord),
+        (repeat(KeyCode::Enter), ReviewKey::Nothing),
+        (press(KeyCode::Char('z')), ReviewKey::Nothing),
+    ];
+    for (key, expected) in cases {
+        assert_eq!(review_key(&key, 2, true, false, None), expected, "{key:?}");
+    }
+    // Selection and skipping need several items; re-recording needs a recording.
+    assert_eq!(
+        review_key(&press(KeyCode::Down), 1, true, false, None),
+        ReviewKey::Nothing
+    );
+    assert_eq!(
+        review_key(&press(KeyCode::Char('x')), 1, true, false, None),
+        ReviewKey::Nothing
+    );
+    assert_eq!(
+        review_key(&press(KeyCode::Char('r')), 2, false, false, None),
+        ReviewKey::Nothing
+    );
+}
+
+#[test]
+fn kept_editor_drafts_older_than_a_week_are_removed() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let week_and_a_day_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    let write = |name: &str, aged: bool| {
+        let path = tmp.path().join(name);
+        fs::write(&path, "transcript = \"secret\"").unwrap();
+        if aged {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(week_and_a_day_ago)
+                .unwrap();
+        }
+        path
+    };
+    let stale = write("edit-stale.toml", true);
+    let recent = write("edit-recent.toml", false);
+    let unrelated = write("other-stale.toml", true);
+
+    remove_stale_editor_drafts(tmp.path(), KEPT_EDITOR_DRAFT_MAX_AGE);
+    assert!(!stale.exists());
+    assert!(recent.exists());
+    assert!(unrelated.exists(), "only editor drafts are removed");
+    // A missing directory is not an error.
+    remove_stale_editor_drafts(&tmp.path().join("missing"), KEPT_EDITOR_DRAFT_MAX_AGE);
+}
+
+#[test]
+fn unreadable_editor_draft_is_an_error_not_an_empty_edit() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let missing = tmp.path().join("edit-gone.toml");
+    let err = read_edited_draft(&missing).unwrap_err();
+    assert!(
+        err.to_string().contains("could not read the edited draft"),
+        "{err}"
+    );
+
+    let draft = tmp.path().join("edit-ok.toml");
+    fs::write(&draft, "[[items]]\n").unwrap();
+    assert_eq!(read_edited_draft(&draft).unwrap(), "[[items]]\n");
+}
+
+#[test]
+fn safety_copy_note_reports_a_failed_save() {
+    let saved: io::Result<PathBuf> = Ok(PathBuf::from("/state/failed/a.wav"));
+    assert_eq!(
+        safety_copy_note("audio", &saved, " (recover with `taskvoice retry`)"),
+        "audio preserved at /state/failed/a.wav (recover with `taskvoice retry`)"
+    );
+    let failed: io::Result<PathBuf> = Err(io::Error::other("disk full"));
+    assert_eq!(
+        safety_copy_note("audio", &failed, " (recover with `taskvoice retry`)"),
+        "audio could NOT be saved: disk full"
+    );
+}
+
+#[test]
+fn capture_origin_keeps_only_this_captures_instructions() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = Config::default();
+    let mut ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
+    ctx.instructions = Some("merged config and repo instructions".into());
+    let origin = capture_origin(&ctx, tmp.path(), Some("  focus on deadlines  "));
+    assert_eq!(origin.instructions.as_deref(), Some("focus on deadlines"));
+    assert_eq!(origin.project.as_deref(), Some("paper"));
+    assert_eq!(
+        capture_origin(&ctx, tmp.path(), Some("  ")).instructions,
+        None
+    );
+}
+
+#[test]
+fn edited_working_id_is_pinned_before_confirmation() {
+    let mut items = parse_edited_items(
+        r#"{"items":[{"kind":"complete","description":"","target":"42"}]}"#,
+        "23:59:59",
+    )
+    .unwrap();
+    let task:TwTask = serde_json::from_value(json!({
+            "uuid":"11111111-1111-4111-8111-111111111111", "id":42, "status":"pending","description":"Example"
+        })).unwrap();
+    assert!(pin_review_targets(&mut items, &[]).is_err());
+    pin_review_targets(&mut items, std::slice::from_ref(&task)).unwrap();
+    assert_eq!(items[0].target.as_deref(), Some(task.uuid.as_str()));
+    let mut other = task;
+    other.uuid = "22222222-2222-4222-8222-222222222222".into();
+    assert!(pin_review_targets(&mut items, &[other]).is_err());
+}
+
+#[test]
+fn editor_parser_accepts_toml_json_wait_and_action_kinds() {
+    let toml_doc = r#"
+[[items]]
+kind = "todo"
+description = "Run final eval"
+due = "2026-12-12"
+wait = "2026-12-08"
+priority = "H"
+tags = ["eval"]
+
+[[items]]
+kind = "complete"
+target = "42"
+description = ""
+"#;
+    let items = parse_edited_items(toml_doc, "23:59:59").unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].kind, ItemKind::Todo);
+    assert_eq!(items[0].due.as_deref(), Some("2026-12-12T23:59:59"));
+    assert_eq!(items[0].wait.as_deref(), Some("2026-12-08T09:00:00"));
+    assert_eq!(items[0].priority, Some(Priority::H));
+    assert_eq!(items[1].kind, ItemKind::Complete);
+    assert_eq!(items[1].target.as_deref(), Some("42"));
+
+    let json_doc = r#"{"transcript":"LoRA rank 16 matched full finetuning","items":[{"kind":"finding","description":"LoRA r=16 matched full FT","tags":["lora"]}]}"#;
+    let draft = parse_edited_document(json_doc, "23:59:59").unwrap();
+    assert_eq!(
+        draft.transcript.as_deref(),
+        Some("LoRA rank 16 matched full finetuning")
+    );
+    assert_eq!(draft.items.len(), 1);
+    assert_eq!(draft.items[0].kind, ItemKind::Finding);
+}
+
+#[test]
+fn editable_draft_includes_and_roundtrips_raw_transcript() {
+    let items = vec![StructuredItem {
+        kind: ItemKind::Todo,
+        description: "Run final eval".into(),
+        target: None,
+        project: None,
+        due: Some("2026-12-12T23:59:59".into()),
+        wait: None,
+        priority: Some(Priority::H),
+        tags: vec!["eval".into()],
+    }];
+
+    let rendered = format_editable_draft(
+        &items,
+        Some("Remember to run the final eval by Saturday"),
+        true,
+    )
+    .unwrap();
+    assert!(rendered.contains("transcript = \"Remember to run the final eval by Saturday\""));
+    assert!(rendered.contains("[[items]]"));
+
+    let parsed = parse_edited_document(&rendered, "23:59:59").unwrap();
+    assert_eq!(
+        parsed.transcript.as_deref(),
+        Some("Remember to run the final eval by Saturday")
+    );
+    assert_eq!(parsed.items.len(), 1);
+
+    // Clearing transcript to "" suppresses it cleanly.
+    let cleared = rendered.replace(
+        "transcript = \"Remember to run the final eval by Saturday\"",
+        "transcript = \"\"",
+    );
+    let parsed_cleared = parse_edited_document(&cleared, "23:59:59").unwrap();
+    assert_eq!(parsed_cleared.transcript, None);
+
+    // When no transcript exists (e.g. meeting review), `transcript` is omitted.
+    let no_tx = format_editable_draft(&items, None, true).unwrap();
+    assert!(!no_tx.contains("transcript ="));
+}
+
+#[test]
+fn split_editor_command_handles_quotes_and_spaces() {
+    assert_eq!(
+        split_editor_command("\"/Applications/Visual Studio Code.app/code\" --wait"),
+        vec![
+            "/Applications/Visual Studio Code.app/code".to_string(),
+            "--wait".to_string()
+        ]
+    );
+    assert_eq!(
+        split_editor_command("nvim -c 'set ft=toml'"),
+        vec!["nvim", "-c", "set ft=toml"]
+    );
+}
+
+#[test]
+fn related_hints_compare_against_the_newest_findings_not_the_oldest() {
+    // `task export` lists findings in the order they were added: oldest first.
+    let findings: Vec<TwTask> = (0..60)
+        .map(|day| {
+            serde_json::from_value(serde_json::json!({
+                "uuid": format!("00000000-0000-4000-8000-{day:012}"),
+                "description": format!("finding number {day} about tokenizer drift"),
+                "status": "completed",
+                "tags": ["finding"],
+                "entry": format!("202601{:02}T080000Z", day / 2 + 1),
+                "end": format!("202601{:02}T{:02}0000Z", day / 2 + 1, 10 + day % 2),
+            }))
+            .unwrap()
+        })
+        .collect();
+    let candidates = related_hint_candidates(&[], &findings);
+    assert_eq!(candidates.len(), RELATED_HINT_FINDINGS);
+    let has = |n: usize| candidates.iter().any(|t| t.uuid == findings[n].uuid);
+    assert!(has(59), "the most recent finding must be compared");
+    assert!(has(10));
+    assert!(!has(9) && !has(0), "the oldest findings are left out");
+
+    let item = |description: &str| StructuredItem {
+        kind: ItemKind::Finding,
+        description: description.into(),
+        target: None,
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    };
+    let hints = compute_related_hints(
+        &[
+            item("finding number 59 about tokenizer drift"),
+            item("finding number 0 about tokenizer drift"),
+        ],
+        &[],
+        &findings,
+    );
+    assert!(
+        hints[0].as_deref().is_some_and(|h| h.contains("number 59")),
+        "{hints:?}"
+    );
+    assert!(
+        hints[1].as_deref().is_none_or(|h| !h.contains("number 0 ")),
+        "{hints:?}"
+    );
+}
+
+#[test]
+fn related_hints_detect_duplicate_open_tasks_and_findings() {
+    let open = vec![TwTask {
+        id: Some(11),
+        uuid: "11111111-1111-4111-8111-111111111111".into(),
+        description: "Benchmark RoPE attention kernels".into(),
+        status: "pending".into(),
+        project: Some("paper".into()),
+        due: None,
+        wait: None,
+        scheduled: None,
+        start: None,
+        entry: None,
+        end: None,
+        modified: None,
+        priority: None,
+        tags: vec![],
+        annotations: vec![],
+        depends: vec![],
+        urgency: None,
+    }];
+    let items = vec![
+        StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Benchmark RoPE kernels on H100".into(),
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Buy coffee beans".into(),
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+    ];
+    let hints = compute_related_hints(&items, &open, &[]);
+    assert!(hints[0].as_deref().is_some_and(|h| h.contains("open #11")));
+    assert!(hints[1].is_none());
+
+    let mut later = open[0].clone();
+    later.id = Some(12);
+    later.description = "Benchmark RoPE attention kernels kernels".into();
+    let mut logged = open[0].clone();
+    logged.status = "completed".into();
+    logged.description = "Buy coffee beans\ncoffee".into();
+    let mut items = items;
+    items[1].kind = ItemKind::Finding;
+    items.push(StructuredItem::complete(
+        "11",
+        Some("Benchmark RoPE kernels"),
+    ));
+    items.push(StructuredItem {
+        description: "coffee coffee".into(),
+        ..items[0].clone()
+    });
+    items.push(StructuredItem {
+        description: "Benchmark RoPE example result dataset figure".into(),
+        ..items[0].clone()
+    });
+    let hints = compute_related_hints(&items, &[open[0].clone(), later], &[logged]);
+    assert_eq!(
+        hints[0].as_deref(),
+        Some("similar to open #11: \"Benchmark RoPE attention kernels\"")
+    );
+    let finding = hints[1].as_deref().unwrap();
+    assert!(finding.contains("logged finding") && !finding.contains('\n'));
+    assert_eq!(hints[2..], [None, None, None]);
+}
+
+#[test]
+fn editor_rejects_unusable_projects_and_distinguishes_cleared_dates() {
+    let bad = r#"{"items":[{"kind":"todo","description":"Example","project":"+++"}]}"#;
+    assert!(parse_edited_items(bad, "23:59:59").is_err());
+    let patch = r#"{"items":[{"kind":"update","target":"2","due":""}]}"#;
+    let items = parse_edited_items(patch, "23:59:59").unwrap();
+    assert_eq!(items[0].due.as_deref(), Some(""));
+    assert_eq!(items[0].wait, None);
+}

@@ -92,8 +92,8 @@ Not sure which servers to use? See [Connect your servers](connect-servers.md) be
    | Microphone | A device number or name from the list it shows, or `default` |
    | Workflow | The tag that marks findings (default `finding`) |
 
-   - For an API key, type the name of an environment variable that holds the key (recommended), paste the key itself, or leave it blank for a server that needs none (on a rerun, pressing <kbd>Enter</kbd> keeps the shown default; type `none` to clear a saved key). What you type is hidden.
-   - When the LLM uses the same base URL as speech-to-text and has no key of its own yet, the wizard offers the speech-to-text key as the default.
+   - For an API key, type an environment variable name (recommended) or paste the key. What you type is hidden. Press <kbd>Enter</kbd> to accept the displayed default or type `none` to save no key.
+   - If you change servers, enter the key again for the new server. For a shared endpoint, the wizard tells you when it offers the speech-to-text key as the LLM default. See [API keys](configuration.md#api-keys) for runtime overrides.
    - Inside the Kitty terminal it also asks how overlays close and offers to add Kitty shortcuts; see [Hotkey, Kitty and shell](integrations.md).
 
 3. If you gave an environment variable name, export the key in your shell profile (for example `~/.zshrc` or `~/.bashrc`). Replace `SERVER_API_KEY` with the name you gave and `YOUR_KEY` with the key. The wizard warns you when the variable is not set in the current shell.
@@ -133,8 +133,8 @@ This passing run used the tested server setup from [Connect your servers](connec
   ✓ Configuration       using ~/.config/taskvoice/config.toml · …
   ✓ Taskwarrior         task 3.6.0 (ready) · /opt/homebrew/bin/task
   ⚠ Microphone          skipped (--skip-mic)
-  ✓ ASR endpoint        transcribed a 1s test clip via https://YOUR_SERVER/v1/audio/transcriptions · model cohere-transcribe-2.0
-  ✓ LLM + JSON          reachable & JSON-compliant (nanbeige4.3-3b) via https://YOUR_SERVER/v1/chat/completions
+  ✓ ASR endpoint        transcribed a 1s test clip via https://YOUR_SERVER · model cohere-transcribe-2.0
+  ✓ LLM + JSON          reachable & JSON-compliant (nanbeige4.3-3b) via https://YOUR_SERVER
   ✓ Captures to retry   none waiting
   ✓ Hotkey worker       no hotkey captures yet (`taskvoice install hotkey` shows how to set one up)
   …

@@ -14,11 +14,12 @@ use std::path::Path;
 use crate::audio::list_input_devices;
 use crate::config::{
     Config, OverlayExit, default_config_path, is_valid_env_var_name, looks_like_literal_secret,
+    replace_provider_url,
 };
 use crate::install;
 use crate::kitty;
 use crate::taskwarrior::{TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
-use crate::ui::style;
+use crate::ui::{sanitize_display_text, style};
 
 /// What `init` needs from its surroundings, so tests can stand in for them.
 pub struct InitEnvironment {
@@ -41,7 +42,7 @@ pub fn run_init(explicit_config: Option<&Path>, color: bool) -> anyhow::Result<(
     };
     let stdin = io::stdin();
     let secret_from_terminal = stdin.is_terminal();
-    let mut input = stdin.lock();
+    let mut input = io::BufReader::new(stdin);
     let mut output = io::stdout();
     let mut prompter = Prompter {
         input: &mut input,
@@ -119,22 +120,19 @@ pub fn run_init_with(
         "{}",
         style::white_bold(color, "1. Speech-to-Text (OpenAI-compatible ASR)")
     )?;
-    cfg.asr.base_url = p.ask_valid("   ASR base URL", &cfg.asr.base_url, parse_endpoint_url)?;
-    cfg.asr.model = p.ask_valid("   ASR model", &cfg.asr.model, parse_non_empty)?;
-    let asr_auth_default =
-        auth_prompt_default(cfg.asr.api_key_env.as_deref(), cfg.asr.api_key.as_deref());
-    let asr_auth = p.ask_secret(
-        "   ASR API key env var (e.g. OPENAI_API_KEY) or paste key directly (blank/'none' for unauthenticated)",
-        &asr_auth_default,
+    p.ask_endpoint(
+        "ASR",
+        &mut cfg.asr.base_url,
+        &mut cfg.asr.api_key,
+        &mut cfg.asr.api_key_env,
     )?;
-    let (asr_key, asr_env) = classify_auth_input(
-        &asr_auth,
+    cfg.asr.model = p.ask_valid("   ASR model", &cfg.asr.model, parse_non_empty)?;
+    (cfg.asr.api_key, cfg.asr.api_key_env) = p.ask_auth(
+        "asr",
         cfg.asr.api_key.as_deref(),
         cfg.asr.api_key_env.as_deref(),
-    );
-    p.describe_auth("asr", &asr_auth, asr_key.as_deref(), asr_env.as_deref())?;
-    cfg.asr.api_key = asr_key;
-    cfg.asr.api_key_env = asr_env;
+        false,
+    )?;
 
     let lang_default = cfg.asr.language.as_deref().unwrap_or("");
     let lang = p.ask(
@@ -150,36 +148,26 @@ pub fn run_init_with(
         "{}",
         style::white_bold(color, "2. Structuring & Q&A LLM (OpenAI-compatible Chat)")
     )?;
-    cfg.llm.base_url = p.ask_valid("   LLM base URL", &cfg.llm.base_url, parse_endpoint_url)?;
-    cfg.llm.model = p.ask_valid("   LLM model", &cfg.llm.model, parse_non_empty)?;
-    // An LLM on the same base URL as the ASR, with no key of its own yet, offers the ASR's key as
-    // the default answer.
-    let same_endpoint =
-        cfg.llm.base_url.trim_end_matches('/') == cfg.asr.base_url.trim_end_matches('/');
-    let inherit = same_endpoint && cfg.llm.api_key.is_none() && cfg.llm.api_key_env.is_none();
-    let inherited_key = if inherit {
-        cfg.asr.api_key.clone()
-    } else {
-        cfg.llm.api_key.clone()
-    };
-    let inherited_env = if inherit {
-        cfg.asr.api_key_env.clone()
-    } else {
-        cfg.llm.api_key_env.clone()
-    };
-    let llm_auth_default = auth_prompt_default(inherited_env.as_deref(), inherited_key.as_deref());
-    let llm_auth = p.ask_secret(
-        "   LLM API key env var (e.g. OPENAI_API_KEY) or paste key directly (blank/'none' for unauthenticated)",
-        &llm_auth_default,
+    let changed = p.ask_endpoint(
+        "LLM",
+        &mut cfg.llm.base_url,
+        &mut cfg.llm.api_key,
+        &mut cfg.llm.api_key_env,
     )?;
-    let (llm_key, llm_env) = classify_auth_input(
-        &llm_auth,
-        inherited_key.as_deref(),
-        inherited_env.as_deref(),
-    );
-    p.describe_auth("llm", &llm_auth, llm_key.as_deref(), llm_env.as_deref())?;
-    cfg.llm.api_key = llm_key;
-    cfg.llm.api_key_env = llm_env;
+    cfg.llm.model = p.ask_valid("   LLM model", &cfg.llm.model, parse_non_empty)?;
+    // Offer the ASR credential only for the same endpoint. Moving an existing LLM
+    // configuration to that server still requires a deliberate credential choice.
+    let inherit = !(existing_file && changed)
+        && cfg.llm.api_key.is_none()
+        && cfg.llm.api_key_env.is_none()
+        && (cfg.asr.api_key.is_some() || cfg.asr.api_key_env.is_some())
+        && cfg.llm.base_url.trim_end_matches('/') == cfg.asr.base_url.trim_end_matches('/');
+    let (key, env_name) = if inherit {
+        (cfg.asr.api_key.as_deref(), cfg.asr.api_key_env.as_deref())
+    } else {
+        (cfg.llm.api_key.as_deref(), cfg.llm.api_key_env.as_deref())
+    };
+    (cfg.llm.api_key, cfg.llm.api_key_env) = p.ask_auth("llm", key, env_name, inherit)?;
     writeln!(p.out)?;
 
     // Microphone.
@@ -233,6 +221,14 @@ pub fn run_init_with(
         )?;
     }
 
+    let install_kitty = env.in_kitty
+        && p.confirm(
+            "Append Kitty overlay keybindings (ctrl+shift+v / ctrl+shift+a) to ~/.config/kitty/kitty.conf? [y/N]",
+            false,
+        )?;
+    if crate::termination_requested() {
+        return Err(aborted().into());
+    }
     cfg.save_to_file(config_path)?;
     writeln!(
         p.out,
@@ -241,12 +237,7 @@ pub fn run_init_with(
         config_path.display()
     )?;
 
-    let install_kitty = env.in_kitty
-        && p.confirm(
-            "Append Kitty overlay keybindings (ctrl+shift+v / ctrl+shift+a) to ~/.config/kitty/kitty.conf? [y/N]",
-            false,
-        )?;
-    if install_kitty {
+    if install_kitty && !crate::termination_requested() {
         let msg = install::install_kitty(true)?;
         writeln!(p.out, "{msg}")?;
     } else {
@@ -314,9 +305,10 @@ fn parse_endpoint_url(answer: &str) -> Result<String, String> {
         Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
             Ok(trimmed.to_string())
         }
-        _ => Err(format!(
-            "`{trimmed}` is not an http:// or https:// URL (for example http://127.0.0.1:8081/v1)"
-        )),
+        _ => Err(
+            "That is not an http:// or https:// URL (for example http://127.0.0.1:8081/v1)"
+                .to_string(),
+        ),
     }
 }
 
@@ -359,7 +351,11 @@ fn parse_device_choice(answer: &str, devices: &[String]) -> Result<Option<String
 fn auth_prompt_default(existing_env: Option<&str>, existing_key: Option<&str>) -> String {
     if let Some(env_name) = existing_env.filter(|s| !s.trim().is_empty()) {
         if looks_like_literal_secret(env_name) {
-            return "<saved inline key>".to_string();
+            return if is_valid_env_var_name(env_name) {
+                "<saved variable name>".to_string()
+            } else {
+                "<saved inline key>".to_string()
+            };
         }
         return env_name.to_string();
     }
@@ -418,7 +414,7 @@ impl Prompter<'_> {
         if default.is_empty() {
             write!(self.out, "{label}: ")?;
         } else {
-            write!(self.out, "{label} [{default}]: ")?;
+            write!(self.out, "{label} [{}]: ", sanitize_display_text(default))?;
         }
         self.out.flush()
     }
@@ -427,7 +423,12 @@ impl Prompter<'_> {
     pub fn ask(&mut self, label: &str, default: &str) -> io::Result<String> {
         self.show_label(label, default)?;
         let mut line = String::new();
-        if self.input.read_line(&mut line)? == 0 {
+        if self.secret_from_terminal {
+            line = crate::read_prompt_line()?;
+        } else {
+            self.input.read_line(&mut line)?;
+        }
+        if line.is_empty() || crate::termination_requested() {
             return Err(aborted());
         }
         Ok(answer_or_default(&line, default))
@@ -473,6 +474,78 @@ impl Prompter<'_> {
         })
     }
 
+    /// Clear both possible saved sources before presenting the new provider's prompt.
+    fn ask_endpoint(
+        &mut self,
+        service: &str,
+        url: &mut String,
+        key: &mut Option<String>,
+        env_name: &mut Option<String>,
+    ) -> io::Result<bool> {
+        // Keep credentials embedded in old URLs out of wizard output and diagnostics.
+        let origin = crate::http::diagnostic_origin(url);
+        let default = if ["/v1", "/v1/", "/", ""]
+            .iter()
+            .any(|suffix| *url == format!("{origin}{suffix}"))
+        {
+            url.clone()
+        } else {
+            format!("saved endpoint at {origin}")
+        };
+        let next = self.ask_valid(&format!("   {service} base URL"), &default, |answer| {
+            parse_endpoint_url(if answer == default { url } else { answer })
+        })?;
+        let had_key = key.is_some() || env_name.is_some();
+        let changed = replace_provider_url(url, next, key, env_name);
+        if changed && had_key {
+            writeln!(
+                self.out,
+                "   The server changed. Enter a key for this server or leave it blank for no saved key."
+            )?;
+        }
+        Ok(changed)
+    }
+
+    fn ask_auth(
+        &mut self,
+        section: &str,
+        key: Option<&str>,
+        env_name: Option<&str>,
+        inherit: bool,
+    ) -> io::Result<(Option<String>, Option<String>)> {
+        let default = auth_prompt_default(env_name, key);
+        let blank = if default.is_empty() {
+            "blank saves no key"
+        } else if inherit {
+            "blank uses the ASR key for this same endpoint"
+        } else {
+            "blank keeps the saved key"
+        };
+        let service = section.to_ascii_uppercase();
+        let answer = self.ask_secret(
+            &format!("   {service} API key variable (e.g. OPENAI_API_KEY) or pasted key ({blank}, 'none' clears it)"),
+            &default,
+        )?;
+        let (key, env_name) = if answer == default && env_name.is_some_and(is_valid_env_var_name) {
+            // A config may use both a variable and an inline fallback. Preserve both on
+            // rerun, including valid lower-case variable names that happen to be unset.
+            (key.map(str::to_owned), env_name.map(str::to_owned))
+        } else {
+            classify_auth_input(&answer, key, env_name)
+        };
+        self.describe_auth(section, &answer, key.as_deref(), env_name.as_deref())?;
+        for suffix in ["API_KEY", "API_KEY_ENV", "BASE_URL"] {
+            let name = format!("TASKVOICE_{service}_{suffix}");
+            if std::env::var(&name).is_ok_and(|v| !v.trim().is_empty()) {
+                writeln!(
+                    self.out,
+                    "   {name} is set and overrides file settings at runtime."
+                )?;
+            }
+        }
+        Ok((key, env_name))
+    }
+
     /// Say what an API key answer was taken as, without showing a pasted key.
     fn describe_auth(
         &mut self,
@@ -481,7 +554,10 @@ impl Prompter<'_> {
         key: Option<&str>,
         env_name: Option<&str>,
     ) -> io::Result<()> {
-        let note = if key.is_some() && answer.trim() != "<saved inline key>" {
+        let note = if env_name.is_some_and(looks_like_literal_secret) {
+            "The saved key variable is unset. Check the variable before using taskvoice."
+                .to_string()
+        } else if key.is_some() && env_name.is_none() && answer.trim() != "<saved inline key>" {
             format!("Detected literal API key — saving as `{section}.api_key` with chmod 600.")
         } else if let Some(name) = env_name {
             let unset = is_valid_env_var_name(name)
@@ -512,7 +588,7 @@ fn answer_or_default(line: &str, default: &str) -> String {
 fn aborted() -> io::Error {
     io::Error::new(
         io::ErrorKind::UnexpectedEof,
-        "aborted onboarding on EOF (no changes written)",
+        "setup cancelled (no changes written)",
     )
 }
 
@@ -533,6 +609,12 @@ fn read_hidden_line(out: &mut dyn Write) -> io::Result<String> {
     let raw_mode = RawMode;
     let mut line = String::new();
     let outcome = loop {
+        if crate::termination_requested() {
+            break Err(aborted());
+        }
+        if !event::poll(std::time::Duration::from_millis(50))? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -607,6 +689,79 @@ mod tests {
     const DEFAULTS_SCRIPT: &str = "\n\nsk-pasted-test-key\n\n\n\n\n\n";
 
     #[test]
+    fn changing_origin_clears_credentials_before_a_blank_answer() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.toml");
+        let mut original = Config::default();
+        original.asr.base_url = "https://asr.example/v1".into();
+        original.asr.api_key = Some("sk-synthetic-old-provider".into());
+        original.llm.base_url = "https://llm.example/v1".into();
+        original.llm.api_key_env = Some("OLD_PROVIDER_KEY".into());
+        for (asr, llm) in [
+            ("https://other.example/v1", "https://other.example/v1"),
+            ("http://asr.example/v1", "https://llm.example:8443/v1"),
+        ] {
+            original.save_to_file(&config).unwrap();
+            let script = format!("y\n{asr}\n\n\n\n{llm}\n\n\n\n");
+            let (result, out) = run_scripted(&config, &environment(&tmp, false), &script);
+            result.unwrap();
+            let saved = Config::load_from_file(&config).unwrap();
+            assert!(saved.asr.resolve_api_key_with(|_| None).is_none());
+            assert!(saved.llm.api_key_env.is_none());
+            assert!(!out.contains("sk-synthetic-old-provider"));
+            assert!(!out.contains("OLD_PROVIDER_KEY"));
+        }
+    }
+
+    #[test]
+    fn blank_keeps_same_origin_credentials_and_none_clears_them() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.toml");
+        let mut original = Config::default();
+        original.asr.base_url = "https://asr.example/v1".into();
+        original.asr.api_key = Some("sk-synthetic-same-origin".into());
+        original.llm.base_url = "http://llm.example:80/v1".into();
+        original.llm.api_key_env = Some("OLD_PROVIDER_KEY".into());
+        original.save_to_file(&config).unwrap();
+        let script = "y\nhttps://ASR.example:443/api\n\n\n\nhttp://llm.example/local\n\n\n\n";
+        let (result, out) = run_scripted(&config, &environment(&tmp, false), script);
+        result.unwrap();
+        let saved = Config::load_from_file(&config).unwrap();
+        assert_eq!(saved.asr.api_key, original.asr.api_key);
+        assert_eq!(saved.llm.api_key_env, original.llm.api_key_env);
+        assert!(!out.contains("sk-synthetic-same-origin"));
+        let script = "y\n\n\nnone\n\n\n\nnone\n\n";
+        run_scripted(&config, &environment(&tmp, false), script)
+            .0
+            .unwrap();
+        let saved = Config::load_from_file(&config).unwrap();
+        assert!(saved.asr.api_key.is_none());
+        assert!(saved.llm.api_key_env.is_none());
+    }
+
+    #[test]
+    fn same_endpoint_inheritance_is_explicit_and_never_follows_a_provider_change() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.toml");
+        let script = "\n\nsk-synthetic-shared\n\nhttp://127.0.0.1:8081/v1/\n\n\n\n";
+        let (result, out) = run_scripted(&config, &environment(&tmp, false), script);
+        result.unwrap();
+        let saved = Config::load_from_file(&config).unwrap();
+        assert_eq!(saved.asr.api_key, saved.llm.api_key);
+        assert!(out.contains("ASR key"));
+        assert!(!out.contains("sk-synthetic-shared"));
+
+        let script =
+            "y\nhttps://other.example/v1\n\nNEW_ASR_KEY\n\nhttps://other.example/v1\n\n\n\n";
+        run_scripted(&config, &environment(&tmp, false), script)
+            .0
+            .unwrap();
+        let saved = Config::load_from_file(&config).unwrap();
+        assert_eq!(saved.asr.api_key_env.as_deref(), Some("NEW_ASR_KEY"));
+        assert!(saved.llm.api_key.is_none() && saved.llm.api_key_env.is_none());
+    }
+
+    #[test]
     fn classify_auth_routes_env_vars_and_literal_keys_cleanly() {
         assert_eq!(
             classify_auth_input("OPENAI_API_KEY", None, None),
@@ -628,6 +783,45 @@ mod tests {
             classify_auth_input("<saved inline key>", None, Some("sk-migrated")),
             (Some("sk-migrated".into()), None)
         );
+    }
+
+    #[test]
+    fn a_blank_answer_preserves_saved_urls_and_fallbacks_without_echoing_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.toml");
+        let mut original = Config::default();
+        original.asr.base_url =
+            "https://user:example-password@asr.example/private-path?token=example-token".into();
+        original.asr.api_key = Some("sk-synthetic-fallback".into());
+        original.asr.api_key_env = Some("SYNTHETIC_API_KEY".into());
+        original.save_to_file(&config).unwrap();
+        let (result, out) = run_scripted(&config, &environment(&tmp, false), "y\n\n\n\n\n\n\n\n\n");
+        result.unwrap();
+        assert_eq!(Config::load_from_file(&config).unwrap().asr, original.asr);
+        assert!(out.contains("https://asr.example"));
+        for sensitive in [
+            "example-password",
+            "private-path",
+            "example-token",
+            "sk-synthetic-fallback",
+        ] {
+            assert!(!out.contains(sensitive));
+        }
+    }
+
+    #[test]
+    fn eof_at_the_last_kitty_prompt_cannot_publish_half_the_setup() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.toml");
+        let script = format!("{DEFAULTS_SCRIPT}pause\n");
+        let (result, _) = run_scripted(&config, &environment(&tmp, true), &script);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("no changes written")
+        );
+        assert!(!config.exists());
     }
 
     #[test]
