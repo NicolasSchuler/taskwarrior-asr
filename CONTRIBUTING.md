@@ -1,6 +1,6 @@
 # Contributing
 
-For anyone changing taskvoice's code or docs: build and test it, try changes without touching your real tasks, and keep the docs accurate.
+If you’re changing taskvoice, use this guide to build it, try it without touching your real tasks and [check the docs](#documentation).
 
 The [architecture guide](docs/architecture.md) traces a command through the application and explains who owns each file. The [implementation plan](docs/architecture-plan.md) covers the migration order and regression checks.
 
@@ -12,15 +12,19 @@ You need:
 
 - Rust 1.89 or newer (the crate uses edition 2024).
 - Taskwarrior (`task`), because many tests run it.
-- On Linux, a C compiler and the ALSA headers: `sudo apt-get install build-essential libasound2-dev pkg-config`.
+- On Linux, a C compiler and the ALSA headers. Install them on Ubuntu with `sudo apt-get install build-essential libasound2-dev pkg-config`.
+- For `just check`, the [documentation tools](#build-and-preview-the-guides) and `cargo machete`.
 
-CI runs these three commands on Ubuntu and macOS. Run them before you push:
+CI runs these four commands on Ubuntu and macOS. Run them before you push:
 
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 cargo test --locked
 ```
+
+If you have [just](https://just.systems/) installed, `just check` runs the full local gate (formatting, Clippy, Rustdoc, tests with `CI=1`, offline doc links, and unused-dependency checks). Use `just deps`, `just msrv`, and `just cov` for dependency audits, Rust 1.89 verification, and coverage.
 
 - **Tests need Taskwarrior.** Without it, the tests that need `task` print `SKIPPED (task not installed): …` and pass. When the `CI` variable is set they fail instead, so CI never skips them. Run `CI=1 cargo test --locked` to get the same behavior locally.
 - **Tests never touch your real data.** The integration tests (under `tests/`, sharing `tests/support/`) run the binary in a temporary directory with its own Git repository, config file, state directory and Taskwarrior database, selected through `TASKVOICE_CONFIG`, `TASKVOICE_STATE_DIR`, `TASKRC` and `TASKDATA`, with every inherited `TASKVOICE_*` variable removed. Speech-to-text and LLM servers are mocked, and no test opens the microphone. New tests must keep it that way.
@@ -71,20 +75,50 @@ The sandbox still uses your normal config file, so captures reach your real serv
 
 ## Documentation
 
-Each kind of fact has one home:
+### Build and preview the guides
+
+The same Markdown files serve readers on GitHub and in a searchable [mdBook](https://rust-lang.github.io/mdBook/). Use Python 3.9 or newer, mdBook and [lychee](https://lychee.cli.rs/). The versions below match the [CI workflow](.github/workflows/ci.yml).
+
+1. Install any missing documentation tools.
+
+   ```bash
+   cargo install --locked mdbook --version 0.5.4
+   cargo install --locked lychee --version 0.24.2
+   ```
+
+2. From the root of your clone, build the local site and check links and anchors. Without `just`, run `bash scripts/check-docs.sh` as CI does.
+
+   ```bash
+   just docs
+   ```
+
+3. Optional: serve only the finished site on your machine.
+
+   ```bash
+   python3 -m http.server 3000 --bind 127.0.0.1 --directory target/book/html
+   ```
+
+4. Open `http://127.0.0.1:3000/`. Check the changed pages at desktop and phone widths, in light and dark themes. Press <kbd>/</kbd> to search. Rebuild after edits and refresh the browser. Stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd>.
+
+[The link preprocessor](scripts/book_links.py) adjusts links for each format. The [build script](scripts/check-docs.sh) packages the Markdown chapters under `docs/` alongside the HTML and copies [llm.txt](llm.txt) to `llms.txt`. Both guide files are checked as Markdown. Checks run offline, so verify changed external destinations separately. Files under `target/` are generated locally.
+
+### Where to put changes
+
+Give each kind of fact one home.
 
 | Fact | Where it lives |
 | --- | --- |
 | What taskvoice is, install and quick start | [README.md](README.md), a short landing page |
-| How to do something, how it works, reference | One page in [docs/](docs/README.md); `docs/README.md` is the index |
+| How to do something, how it works, reference | One page in [docs/](docs/README.md). `docs/README.md` is the index |
+| Product orientation and links for language models | [llm.txt](llm.txt). Keep it short and point to the guides for procedures |
 | Every setting and its default | [config.example.toml](config.example.toml). A test checks it against the built-in defaults and that it names every setting |
 | A command's flags and examples | `taskvoice COMMAND --help`, from `src/cli.rs` |
 | MCP tool arguments | The server's `tools/list` reply, from `tool_definitions` in `src/mcp/arguments.rs` |
 | Kitty, shell, hotkey and Antigravity snippets | `taskvoice install TARGET`, from `src/install.rs` |
 
-Writing rules for `docs/` pages:
+### Writing a guide
 
-- One topic, one page. Other pages give one sentence and a link to it.
+- One topic, one page. Other pages give one sentence and a link to it. Add new chapters directly under `docs/` and link them in the [index](docs/README.md) and [book navigation](docs/SUMMARY.md).
 - Start each page with one sentence saying who it is for and what they will be able to do, and end it with a short "Next:" line of one to three links.
 - Describe behavior, not tuning constants: no seconds, counts, sizes, retry numbers or protocol codes, unless users type them or they are configurable defaults. The "Current limits" section of `docs/privacy.md` is the one exception.
 - Point to `taskvoice COMMAND --help`, `taskvoice install TARGET` and the MCP `tools/list` reply instead of copying flags, snippets or schemas.
@@ -92,45 +126,45 @@ Writing rules for `docs/` pages:
 - Use the glossary terms in `docs/README.md` (capture, task, finding, project, Review), American spelling, sentence-case headings and `<kbd>` for keys. Do not hard-wrap prose.
 - Link between pages with relative `.md` links, and to files at the repository root with `../`. Do not use mdBook preprocessor syntax such as `{{#include}}`, because GitHub shows it as plain text.
 
-Checklist: User-visible change? Update its docs page in the same commit; if it changes setup or the first capture, also README.md and docs/getting-started.md.
-
-CI checks relative links and `#anchors` between the Markdown files offline (a unit test checks that doc paths mentioned in `config.example.toml` exist). Run the same link check with [lychee](https://lychee.cli.rs/) before you push a docs change:
-
-```bash
-lychee --offline --include-fragments README.md CONTRIBUTING.md docs
-```
+Document a user-visible change in the same commit. For changes to setup or the first capture, also update [README.md](README.md) and [Getting started](docs/getting-started.md). A test checks that paths in `config.example.toml` exist.
 
 ## Re-recording the README demo
 
-You need [asciinema](https://asciinema.org/) and [agg](https://github.com/asciinema/agg).
+The example shows one new task, one finding and one completion. The current [demo](docs/assets/demo.gif) uses the real taskvoice UI and Taskwarrior in a sandbox, with simulated model responses. The stills in `docs/assets/` show the same project. Keep the text equivalents in the guides useful on their own.
 
-1. In a terminal at the root of your clone, remember its path:
-
-   ```bash
-   REPO=$PWD
-   ```
-
-2. Enter the sandbox, so the recording shows only demo tasks:
+1. Install [asciinema](https://asciinema.org/) and [agg](https://github.com/asciinema/agg). In a fresh shell, follow [Trying changes safely](#trying-changes-safely) to build your binary and enter the sandbox.
+2. Point both endpoints at test servers with synthetic responses and no personal credentials. The sandbox alone still uses your usual servers. Keep real recordings, tasks, secrets and names out of the recording.
+3. Add the open task that the capture will complete.
 
    ```bash
-   source demo/sandbox.sh
+   taskvoice add "Prepare figures"
    ```
 
-3. Start recording. The sandbox's `demo.bashrc` gives the recorded shell a plain `$` prompt, so your own prompt (which may show your user or host name) stays out, and it ends the recording as soon as your first command finishes. The 19-row window is just tall enough for three Review cards. The recording stays in the throwaway sandbox folder, outside the repository:
+4. Put a short synthetic WAV named `memo.wav` in the temporary `paper` repository. Use the [README](README.md) sentence for the transcription and its three suggestions for the model response.
+5. Start recording with the sandbox’s plain prompt. Its shell exits after one command so the recording ends on the receipt.
 
    ```bash
-   asciinema rec -f asciicast-v2 --window-size 100x19 --idle-time-limit 1 --command "bash --rcfile $TASKVOICE_SANDBOX/demo.bashrc" "$TASKVOICE_SANDBOX/demo.cast"
+   asciinema rec -f asciicast-v2 --window-size 78x19 \
+     --command "bash --rcfile $TASKVOICE_SANDBOX/demo.bashrc" \
+     "$TASKVOICE_SANDBOX/demo.cast"
    ```
 
-4. Run `taskvoice`, speak, press <kbd>Enter</kbd> to stop, review, and press <kbd>Enter</kbd> to save. The recording stops on the receipt.
-5. Render the GIF. Use a font that has the ✓ glyph (Menlo on macOS; on Linux, for example, DejaVu Sans Mono):
+6. Run the capture inside the recording.
 
    ```bash
-   agg --font-family Menlo --font-size 20 --idle-time-limit 1 --speed 1.25 --last-frame-duration 4 "$TASKVOICE_SANDBOX/demo.cast" "$REPO/docs/assets/demo.gif"
+   taskvoice record --file memo.wav
    ```
 
-6. Open the GIF at the size the README shows it (800 pixels wide). Check that it lasts about 20 seconds or less, that the file is small, and that it contains no personal data: no names, paths, server addresses or real tasks. The `.cast` file is plain text, so you can search it too.
-7. Update the "What you say, what you get" block in README.md so the quote and the receipt match the new recording.
-8. Close the sandbox shell.
+7. Leave all three cards visible long enough to read. Press <kbd>p</kbd> to raise the draft’s priority, then <kbd>Enter</kbd> to save. Check the receipt.
+8. Inspect the plain-text `.cast` for personal information and render it in the sandbox. On Linux, substitute a font such as DejaVu Sans Mono for Menlo.
+
+   ```bash
+   agg --font-family Menlo --font-size 25 --line-height 1.28 \
+     --theme github-dark --last-frame-duration 3.2 \
+     "$TASKVOICE_SANDBOX/demo.cast" "$TASKVOICE_SANDBOX/demo.gif"
+   ```
+
+9. Check legibility at 760 pixels wide, file size and timing. Copy only the reviewed GIF to `docs/assets/demo.gif`. If the example changed, update the README, image descriptions and corresponding guide screenshots together.
+10. Close the sandbox shell.
 
 Next: [docs/README.md](docs/README.md) · [config.example.toml](config.example.toml)

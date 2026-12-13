@@ -1,6 +1,28 @@
 # Scripting, JSON output and exit codes
 
-For scripters and automation authors: run taskvoice without a terminal, read its JSON output, and handle its exit codes.
+Use this guide to run taskvoice in a script, read its receipts and handle errors without duplicating a write.
+
+[Noninteractive use](#running-without-a-terminal) · [JSON](#json-output) · [Receipts](#the-committed-batch) · [Exit codes](#exit-codes)
+
+Start with a read-only command in your target repository.
+
+```bash
+taskvoice today --json
+```
+
+Check `scope` and the `ready` array. For example, an empty project called `unused` returns the following.
+
+```json
+{
+  "active_count": 0,
+  "failed_captures": 0,
+  "ready": [],
+  "scope": "unused",
+  "waiting_count": 0
+}
+```
+
+> **`--json` controls output.** Direct writes such as `add` still happen immediately. `--yes` skips Review for captures. If a command stops before delivering a receipt, [inspect Taskwarrior before retrying](undo-and-retry.md#if-a-write-might-have-succeeded).
 
 ## Output modes
 
@@ -14,26 +36,27 @@ For scripters and automation authors: run taskvoice without a terminal, read its
 - `taskvoice text` reads its input from stdin when you give no text and stdin is piped. `add` and `note` do the same ([Daily commands](daily-use.md)).
 - `taskvoice meeting --transcript -` reads a meeting transcript from stdin ([Record and summarize meetings](meetings.md)).
 
+To process piped text with a language model, use `--yes` only when you intend to write the proposed changes automatically.
+
 ```bash
-echo "fix the flaky test" | taskvoice text --yes
+printf '%s\n' "Send the draft tomorrow." | taskvoice text --yes --json
 ```
 
 ## Running without a terminal
 
-Review needs a terminal on both stdin and stderr; stdout may be redirected. Without one (pipes, cron, CI, scripts), or with `--json`:
+Review needs a terminal on both stdin and stderr. You can redirect stdout. Without an interactive terminal, or with `--json`, the following rules apply.
 
 - `taskvoice`, `record`, `text` and `retry` refuse to run unless you pass `--yes`. They refuse before recording or contacting a server, so nothing is wasted. Retrying a saved spoken question needs no `--yes`, because it commits nothing.
 - `retry --drop` without a `NAME` asks for confirmation, so without a terminal or with `--json` it needs `--yes` (or a `NAME` from `retry --list`).
-- `meeting` does not check up front. It records or transcribes, saves the summary, and then refuses to commit the tasks. Pass `--yes`, or `--no-tasks` to skip the tasks.
+- `meeting` checks after saving its summary. If proposals still need Review, it refuses to commit them. For [meeting scripts](meetings.md#from-scripts), choose `--no-tasks` for notes alone or `--yes` for automatic writes.
 - `meeting delete` asks for confirmation, so it needs `--yes` when it cannot prompt.
 - `done` with a query that matches several tasks fails unless you pass `--first`.
 
-`--yes` means "never ask". It commits proposed items without review ([Captures without review](capture.md#captures-without-review)), drops the newest saved capture or deletes a meeting without confirmation, and makes an ambiguous `done` fail instead of prompting.
-
-Without `--yes`, a capture refuses like this:
+<details>
+<summary>See the error for a capture without a terminal</summary>
 
 ```bash
-taskvoice text "email the reviewers by Friday" </dev/null
+taskvoice text "Email the reviewers" </dev/null
 ```
 
 ```text
@@ -41,81 +64,77 @@ error: refusing to structure the text: there is no terminal to review on (stdin 
   hint: pass `-y` / `--yes` when invoking taskvoice non-interactively
 ```
 
+</details>
+
 ## Output streams and errors
 
-- Results go to stdout: lists, receipts, answers and JSON.
+- Lists, receipts, answers and JSON go to stdout.
 - Errors, warnings, progress and the interactive screens go to stderr, so redirecting stdout captures only the results. A capture stays interactive with its stdout redirected.
 - An error prints as an `error:` line, then any number of `caused by:` lines, then at most one `hint:` line, and the command exits with code 1. A usage error (a wrong flag) prints the command's usage instead and exits with code 2.
-- With `--json`, taskvoice leaves its progress output and most warnings off stderr; errors still go there.
+- With `--json`, taskvoice leaves its progress output and most warnings off stderr. Errors still go there.
 - Under `--overlay`, an error also sends a notification and keeps the Kitty overlay open until you press a key ([Hotkey, Kitty and shell](integrations.md)).
 
 ## JSON output
 
-`--json` prints JSON on stdout for these commands:
+The JSON shape depends on the command. Check the exit code and whether stdout is empty before parsing.
 
 | Commands | What the JSON holds |
 | --- | --- |
 | `taskvoice`, `record`, `text`, `retry` (all with `--yes`), `add`, `note`, `done` | The committed batch (see below). A silent recording writes nothing to stdout (exit code 0). On `retry`, an empty queue prints `{"retried": null}`, and retrying a saved spoken question prints the `ask` shape |
 | `undo` | The reverted batch with a `reversals` array. The preview places the batch under `batch` and includes `dry_run: true` |
-| `retry --list`, `retry NAME --drop` (or `retry --drop --yes`) | The saved captures with their stage and project; the dropped capture |
+| `retry --list`, `retry NAME --drop` (or `retry --drop --yes`) | The saved captures with their stage and project, or the dropped capture |
 | `today`, `triage`, `findings`, `status`, `digest`, `context` | The same information as the normal output |
 | `perf` | A `summary` and matching `records`, newest first. An empty selection has zero runs and an empty array |
 | `ask` | The question, its scope, the answer as Markdown, and counts |
 | `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its name, status (`pass`, `warn` or `fail`) and detail |
 | `toggle` | Whether the press started or stopped a recording, and the worker's process ID |
-| `meeting`, `meeting reprocess` | The meeting, the path of its Markdown file and any committed batch |
-| `meeting list`, `meeting show`, `meeting delete` | The meetings; one meeting; what was deleted |
+| `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success |
+| `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
 
 `--json` changes nothing for `init`, `install` and `mcp`.
 
 ### The committed batch
 
-Captures, `add`, `note` and `done` print the batch they committed. Rely on these fields; treat any others as informational:
+Captures, `add`, `note` and `done` print the batch they committed. Use the fields below and treat any others as informational.
 
 | Field | Meaning |
 | --- | --- |
-| `batch_id` | Identifies the batch; `undo` shows its beginning |
-| `project` | The batch's default project, or `null` for global; single items can name their own |
+| `batch_id` | Identifies the batch. `undo` shows its beginning |
+| `project` | The batch's default project, or `null` for global. Single items can name their own |
 | `items` | The committed items, in commit order |
 | `items[].kind` | `todo`, `finding`, `complete`, `update`, `annotate`, `start` or `stop` |
-| `items[].id` | The task's working ID at commit time; `null` for findings or when unknown. IDs change later |
-| `items[].uuid` | The task's UUID, or `null` if Taskwarrior did not report one (with an item-level `warning`); use it to refer to the task later |
-| `items[].description` | The new task's or finding's text; for a change, the target task's description |
+| `items[].id` | The task's working ID at commit time, or `null` for findings or when unknown. IDs change later |
+| `items[].uuid` | The task's UUID, or `null` if Taskwarrior did not report one (with an item-level `warning`). Use it to refer to the task later |
+| `items[].description` | The new task's or finding’s text, or for a change, the target task's description |
 | `undo_available` | Whether the entire batch has recorded undo information. If false, inspect the item warnings before taking further action |
 | `warnings` | A list of messages (such as recording, Taskwarrior read, LLM fallback or cleanup warnings), present only when there is something to report |
 
-```bash
-taskvoice text --yes --json "the tokenizer test is fixed. LoRA rank 16 matched full fine-tuning. remind me to submit the camera-ready by Friday"
-```
+<details>
+<summary>Example receipt for a direct write</summary>
 
-Example output, trimmed to the fields above:
+The following command creates a task immediately. This example output from the `paper` sandbox includes the fields used above.
+
+```bash
+taskvoice add "Send draft" --due tomorrow --json
+```
 
 ```json
 {
-  "batch_id": "1b32fe4c-13b5-4ba3-b070-7fcbc9a367ee",
+  "batch_id": "ace566e1-4c5c-461e-a65f-0a95f6a45296",
   "project": "paper",
   "items": [
     {
-      "kind": "complete",
-      "id": 1,
-      "uuid": "da5eb90f-9251-4db1-baa5-a1aba43916d6",
-      "description": "Fix the tokenizer test"
-    },
-    {
-      "kind": "finding",
-      "id": null,
-      "uuid": "7fc91e4e-b004-41dd-b630-165bfb41c94e",
-      "description": "LoRA rank 16 matched full fine-tuning"
-    },
-    {
       "kind": "todo",
       "id": 5,
-      "uuid": "29780ba2-4d67-47d1-a11c-befb5f0687d7",
-      "description": "Submit camera-ready by Friday"
+      "uuid": "247fe279-d91d-464c-914c-09f122834e7e",
+      "description": "Send draft"
     }
-  ]
+  ],
+  "undo_available": true
 }
 ```
+
+</details>
 
 ### Undo results
 
@@ -133,7 +152,7 @@ A successful `undo --json` returns `items` and `reversals` at the top level, or 
 
 ### Signals
 
-- SIGTERM, SIGHUP (for example, closing the terminal), and SIGINT (<kbd>Ctrl</kbd>+<kbd>C</kbd>) stop watched commands cleanly, including `taskvoice`, `record`, `text`, `retry`, `meeting`, `ask`, `add`, `note`, `done`, `undo`, `today`, `triage`, `doctor`, and `init`. If stopped before completing, the command exits with code 1; a late signal after a commit or answer has already been delivered does not turn success into an error. Before commit, an interrupted microphone capture is saved for `taskvoice retry`. If a write may already have started, [check Taskwarrior before replay](undo-and-retry.md#if-a-write-might-have-succeeded). This also applies if stdout closes before a receipt is delivered.
+- SIGTERM, SIGHUP (for example, closing the terminal), and SIGINT (<kbd>Ctrl</kbd>+<kbd>C</kbd>) stop watched commands cleanly, including `taskvoice`, `record`, `text`, `retry`, `meeting`, `ask`, `add`, `note`, `done`, `undo`, `today`, `triage`, `doctor`, and `init`. If stopped before completing, the command exits with code 1. A late signal after a commit or answer has already been delivered does not turn success into an error. Before commit, an interrupted microphone capture is saved for `taskvoice retry`. If a write may already have started, [check Taskwarrior before replay](undo-and-retry.md#if-a-write-might-have-succeeded). This also applies if stdout closes before a receipt is delivered.
 - `taskvoice mcp` treats SIGTERM, SIGHUP, and SIGINT as a normal shutdown and exits with code 0.
 - Other read-only and snippet commands, such as `status`, `findings`, `context`, or `install`, are simply terminated by the signal.
 

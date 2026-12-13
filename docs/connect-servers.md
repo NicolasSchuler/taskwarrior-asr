@@ -1,19 +1,47 @@
 # Connect your servers
 
-For anyone setting up taskvoice or switching models: choose a speech-to-text server and an LLM server, point taskvoice at them, and check the connection with `taskvoice doctor`.
+For typed captures, connect a language model. To speak instead, add a speech-to-text server.
+
+[Text only](#text-only-setup) · [Tested setup](#the-tested-setup) · [Local servers](#separate-local-servers) · [OpenAI](#openai) · [API keys](#where-api-keys-go)
 
 ## What each server does
 
-- **Speech-to-text (ASR) server:** turns your recording into text. taskvoice sends the audio to `BASE_URL/audio/transcriptions`, the OpenAI-compatible transcription endpoint.
-- **LLM server:** turns that text into proposed tasks, findings and changes to existing tasks. It also answers `ask`, summarizes meetings and writes `digest --summarize`. taskvoice sends requests to `BASE_URL/chat/completions`, the OpenAI-compatible chat endpoint.
+| Server | What it receives | OpenAI-compatible endpoint |
+| --- | --- | --- |
+| Speech-to-text (ASR) | Your audio and any language or vocabulary hints | `/audio/transcriptions` |
+| Language model (LLM) | Text and relevant project context to suggest changes, answer questions or summarize | `/chat/completions` |
 
-Both can live on one server, in a cloud API, or on two separate local servers. `taskvoice text` skips the speech-to-text server, and commands such as `add`, `note`, `done` and `today` need neither (see [Daily commands](daily-use.md)).
+You can use one server for both roles or choose different providers. [Check what leaves your machine](privacy.md#what-leaves-your-machine) before sending a capture. [Direct commands](daily-use.md#quick-commands-no-ai-needed) need neither server.
 
-You enter the values below in `taskvoice init`, or write them into the config file yourself (see [Configuration](configuration.md)).
+## Text-only setup
+
+> **If you’re changing servers**, editing `base_url` alone keeps existing credentials. Before making a request, remove or replace `api_key` and `api_key_env` for that server and [check environment overrides](configuration.md#api-keys).
+
+1. Open or [create your config file](configuration.md#create-or-edit-the-file). If it already has an `[llm]` section, edit that section in place.
+
+2. Set the server’s [base URL](#what-base_url-means) and model. Replace `YOUR_SERVER` with the host and optional port, and `LLM_MODEL` with the model ID your server lists.
+
+   ```toml
+   [llm]
+   base_url = "https://YOUR_SERVER/v1"
+   model = "LLM_MODEL"
+   ```
+
+3. Optional: if the server needs a key, [configure the credential](#where-api-keys-go) before testing.
+
+4. In a terminal, try a short sentence in a project you can share with the server.
+
+   ```bash
+   taskvoice text "Email the reviewers by Friday."
+   ```
+
+5. Look for a task with a due date in [Review](capture.md#the-review-screen). To leave without saving, press <kbd>Esc</kbd>, wait for the discard prompt and press <kbd>Esc</kbd> again. If taskvoice shows a warning and uses your original sentence, [check the model’s JSON](#reasoning-models-and-json).
+
+For voice capture, use the [setup wizard](getting-started.md#run-the-setup-wizard) with one of the configurations below. `taskvoice doctor --skip-mic` tests both endpoints even when you only use text.
 
 ## The tested setup
 
-One self-hosted OpenAI-compatible server hosts both models on the same base URL and requires an API key. `taskvoice doctor` passes against it.
+The project has tested `taskvoice doctor` with both models on a single self-hosted endpoint that requires an API key.
 
 | Role | Model |
 | --- | --- |
@@ -32,53 +60,13 @@ api_key_env = "SERVER_API_KEY"
 model = "nanbeige4.3-3b"
 ```
 
-- `YOUR_SERVER` is your server's host name, plus `:PORT` if it does not use the default port.
-- `SERVER_API_KEY` is the name of an environment variable you choose; export your key in it (see [Where API keys go](#where-api-keys-go)).
-- Use the model IDs exactly as your server lists them.
+Replace `YOUR_SERVER` with your host and optional port. Set [`SERVER_API_KEY`](#where-api-keys-go) in your environment. Use the model IDs exactly as your server lists them.
 
-In `taskvoice init`, give the same base URL for both servers: the wizard then offers the speech-to-text key as the LLM's default (when the LLM has no key yet). On a rerun, pressing <kbd>Enter</kbd> keeps the shown key, and typing `none` clears it.
-
-## OpenAI
-
-This uses OpenAI's cloud API for both servers. It is not the tested setup.
-
-1. Put this in your config file, or give the same answers in `taskvoice init`.
-
-   ```toml
-   [asr]
-   base_url = "https://api.openai.com/v1"
-   api_key_env = "OPENAI_API_KEY"
-   model = "gpt-4o-mini-transcribe"
-
-   [llm]
-   base_url = "https://api.openai.com/v1"
-   api_key_env = "OPENAI_API_KEY"
-   model = "gpt-4o-mini"
-   ```
-
-2. Export your key in your shell profile. Replace `YOUR_OPENAI_KEY` with your key.
-
-   ```bash
-   export OPENAI_API_KEY="YOUR_OPENAI_KEY"
-   ```
-
-3. Check the connection.
-
-   ```bash
-   taskvoice doctor
-   ```
-
-Before you rely on this recipe:
-
-- As of December 2026, OpenAI lists both models as deprecated: `gpt-4o-mini` shuts down on January 14, 2027, and `gpt-4o-mini-transcribe` on February 26, 2027. OpenAI's [deprecations page](https://developers.openai.com/api/docs/deprecations) names the replacements; put their IDs in `model`.
-- taskvoice sends a `temperature` parameter with every chat request. For newer OpenAI reasoning models that reject `temperature` when reasoning is enabled, set `llm.reasoning_effort = "none"` (or pick a model that accepts `temperature`).
-- OpenAI's recommended transcription model, `gpt-transcribe`, takes a `languages` field instead of the `language` field taskvoice sends. If you use it, leave `asr.language` unset.
-- None of these models has been tested with taskvoice.
-- With a cloud API, your audio and transcripts leave your computer; see [Privacy and your data](privacy.md).
+In `taskvoice init`, entering the same URL for both servers lets you reuse the speech-to-text credential when the LLM has no key yet. On a rerun, <kbd>Enter</kbd> keeps the shown key and `none` clears it.
 
 ## Separate local servers
 
-Any software that serves the two endpoints should work. These are examples whose official documentation lists the endpoints; neither is the tested setup:
+Check the endpoints and model support in your server’s documentation. For example, these projects document compatible endpoints, but the project has not tested these configurations.
 
 - [vLLM](https://docs.vllm.ai/en/latest/serving/online_serving/) serves `/v1/chat/completions` and, for speech-recognition models, `/v1/audio/transcriptions`.
 - [llama.cpp's `llama-server`](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) serves `/v1/chat/completions`, so it covers the LLM only.
@@ -93,10 +81,38 @@ base_url = "http://127.0.0.1:LLM_PORT/v1"
 model = "LLM_MODEL"
 ```
 
-- `ASR_PORT` and `LLM_PORT` are the ports your servers listen on; `ASR_MODEL` and `LLM_MODEL` are the model names they serve.
-- Without `api_key_env`, `api_key`, or `TASKVOICE_ASR_API_KEY` / `TASKVOICE_LLM_API_KEY` in your environment, requests are sent without authentication. Unset those environment variables if you previously exported them for a cloud provider.
+- Replace `ASR_PORT` and `LLM_PORT` with the ports your servers listen on. Use the model names they serve for `ASR_MODEL` and `LLM_MODEL`.
+- If the local server needs no key, remove any old [credentials and environment overrides](configuration.md#api-keys) before sending a request.
 - Use `http://` for a server that does not use TLS.
 - Without a config file, taskvoice expects local servers at `http://127.0.0.1:8081/v1` (speech-to-text) and `http://127.0.0.1:8080/v1` (LLM). All defaults are in [config.example.toml](../config.example.toml).
+
+## OpenAI
+
+> **Cloud service.** This configuration sends audio, text and task context to OpenAI. The project has not tested it. Check the [current models](https://developers.openai.com/api/docs/models) and [deprecations](https://developers.openai.com/api/docs/deprecations) before choosing IDs.
+
+1. Choose `ASR_MODEL` for [file transcription](https://developers.openai.com/api/docs/guides/speech-to-text) and `LLM_MODEL` for [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). The chat model must accept `temperature` and return JSON when prompted. Leave `asr.language` unset for models such as `gpt-transcribe` that take `languages` instead.
+
+2. Edit the corresponding sections of your config. Replace both model IDs and [clear any credentials from other servers](configuration.md#api-keys).
+
+   ```toml
+   [asr]
+   base_url = "https://api.openai.com/v1"
+   api_key_env = "OPENAI_API_KEY"
+   model = "ASR_MODEL"
+
+   [llm]
+   base_url = "https://api.openai.com/v1"
+   api_key_env = "OPENAI_API_KEY"
+   model = "LLM_MODEL"
+   ```
+
+3. Set `OPENAI_API_KEY` in the environment where you run taskvoice. [Keep keys out of the config file](#where-api-keys-go).
+
+4. Check both endpoints without starting the microphone.
+
+   ```bash
+   taskvoice doctor --skip-mic
+   ```
 
 ## What base_url means
 
@@ -112,7 +128,20 @@ model = "LLM_MODEL"
 
 ## Where API keys go
 
-Prefer `api_key_env`: it names an environment variable that holds the key, so the key stays out of the config file. With no key configured, requests are sent without authentication, which suits most local servers. The full lookup order, what `taskvoice init` stores and what hotkey daemons need are in [API keys](configuration.md#api-keys).
+Set `api_key_env` in the relevant server section to the **name** of an environment variable that holds the key. For example, to use `SERVER_API_KEY` with a language model, add the following line under `[llm]`.
+
+```toml
+api_key_env = "SERVER_API_KEY"
+```
+
+Export the key in the shell that will run taskvoice or load it from your secret manager. In Bash, you can enter it at a hidden prompt to keep it out of shell history.
+
+```bash
+read -r -s -p "Server key: " SERVER_API_KEY
+export SERVER_API_KEY
+```
+
+For an unauthenticated local server, leave the key unset and check for overrides. See [API key lookup and hotkeys](configuration.md#api-keys).
 
 ## Reasoning models and JSON
 
@@ -121,16 +150,16 @@ Prefer `api_key_env`: it names an environment variable that holds the key, so th
 - The `LLM + JSON` row of `taskvoice doctor` checks that the model follows the instruction.
 - If a reply is still unusable after taskvoice asks the model to fix it, the capture keeps your words as a single task, with a warning ([Capture and review](capture.md)).
 
-If the JSON check fails or captures are slow:
+If the JSON check fails or captures are slow, try one of these changes in the existing `[llm]` section.
 
-1. Turn thinking off. taskvoice then sends `chat_template_kwargs` with `enable_thinking` set to false, which llama.cpp's server, for example, passes to the model's chat template:
+1. Turn thinking off. taskvoice then sends `chat_template_kwargs` with `enable_thinking` set to false, which llama.cpp's server, for example, passes to the model’s chat template.
 
    ```toml
    [llm]
    disable_thinking = true
    ```
 
-2. Or send a reasoning effort, for servers and models that accept the `reasoning_effort` field:
+2. Or send a reasoning effort, if the server and model support the `reasoning_effort` field.
 
    ```toml
    [llm]
@@ -139,31 +168,32 @@ If the JSON check fails or captures are slow:
 
 3. If neither helps, try a different `llm.model`.
 
-A slow model can also run into `llm.timeout_secs`; see [Troubleshooting](troubleshooting.md) for timeouts and slow captures.
+A slow model can also run into `llm.timeout_secs`. See [Troubleshooting](troubleshooting.md) for timeouts and slow captures.
 
 ## Language and vocabulary
 
 - `asr.language` is a language hint such as `"en"` or `"de"`. Leave it unset to let the server detect the language. `taskvoice init` asks for it.
-- `vocabulary` (at the top of the config file) lists names and jargon, for example `vocabulary = ["Taskwarrior", "LoRA"]`. taskvoice sends the terms to the speech-to-text server as a prompt and to the LLM; whether the speech-to-text model uses the prompt depends on the model.
-- A repository can add its own terms; see [Per-repository settings](projects.md#per-repository-settings).
-- Longer recordings automatically get more time; `asr.timeout_secs` sets the base timeout.
+- `vocabulary` (at the top of the config file) lists names and jargon, for example `vocabulary = ["Taskwarrior", "LoRA"]`. taskvoice sends the terms to the speech-to-text server as a prompt and to the LLM. Some speech-to-text models ignore the prompt.
+- A repository can add its own terms. See [Per-repository settings](projects.md#per-repository-settings).
+- Longer recordings automatically get more time. `asr.timeout_secs` sets the base timeout.
 
 ## Switch servers or models
 
-1. Edit the config file, or run `taskvoice init` again (it asks before rewriting the file and drops its comments).
-2. Check the connection.
+1. Run `taskvoice init` again, or edit the file directly. The wizard asks before rewriting the file and drops its comments.
+2. [Check the credentials](configuration.md#api-keys) before testing. A manual URL change keeps the old key settings. Environment overrides can also supply a key after the wizard clears one.
+3. For voice, test both servers. For text only, [try a short sentence](#text-only-setup).
 
    ```bash
    taskvoice doctor
    ```
 
-To try another model for a single run, set its environment variable. Replace `OTHER_MODEL` with a model your server serves:
+To try another model for a single run, set its environment variable. Replace `OTHER_MODEL` with a model your server serves.
 
 ```bash
 TASKVOICE_LLM_MODEL=OTHER_MODEL taskvoice text "email the reviewers"
 ```
 
-Other settings have matching variables too; the naming rule is in [Environment variables](configuration.md#environment-variables).
+Other settings have matching variables too. The naming rule is in [Environment variables](configuration.md#environment-variables).
 
 ## If doctor fails
 

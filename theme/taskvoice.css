@@ -1,0 +1,239 @@
+/* Keep mdBook's theme picker, typography, keyboard controls and responsive layout. */
+:root {
+    --sidebar-target-width: 260px;
+    --content-max-width: 74rem;
+    --menu-bar-height: 54px;
+}
+
+.light {
+    --fg: #183541;
+    --bg: #fff;
+    --links: #006965;
+    --sidebar-fg: #34515e;
+    --sidebar-active: #005c57;
+    --sidebar-bg: #f3f8f8;
+    --icons: #526974;
+    --icons-hover: #006965;
+    --table-border-color: #d3e2e4;
+    --table-header-bg: #ecf4f4;
+    --table-alternate-bg: #f8fbfb;
+    --quote-bg: #eff8f6;
+    --inline-code-color: #155773;
+}
+
+.navy {
+    --fg: #e0ecf1;
+    --bg: #101e28;
+    --links: #70dfc2;
+    --sidebar-fg: #c1d5de;
+    --sidebar-active: #85eed0;
+    --sidebar-bg: #0c1820;
+    --icons: #a4bbc4;
+    --icons-hover: #85eed0;
+    --table-border-color: #314957;
+    --table-header-bg: #203a45;
+    --table-alternate-bg: #142630;
+    --quote-bg: #16323a;
+    --inline-code-color: #97d8fc;
+    --searchbar-bg: #1d3441;
+    --searchbar-fg: var(--fg);
+    --searchbar-border-color: var(--icons);
+    --searchresults-header-fg: var(--fg);
+    --searchresults-li-bg: var(--table-header-bg);
+}
+
+/* Improve the contrast of highlighted values in mdBook's dark code blocks. */
+:is(.navy, .coal) :is(.hljs-attr, .hljs-variable) {
+    color: #fc9997;
+}
+
+.menu-title {
+    color: var(--fg);
+    font-size: 1.8rem;
+    font-weight: 700;
+}
+.menu-title::before {
+    content: "";
+    display: inline-block;
+    width: 28px;
+    height: 28px;
+    margin-inline-end: .5em;
+    vertical-align: middle;
+    background: url('{{ resource "favicon.svg" }}') center / contain no-repeat;
+}
+#mdbook-menu-bar {
+    border-block-end-color: var(--table-border-color);
+}
+.sidebar .sidebar-scrollbox {
+    padding: 1rem 1.5rem;
+    border-inline-end: 1px solid var(--table-border-color);
+}
+.chapter li.part-title {
+    margin: 1.5rem 1.2rem .3rem;
+    font-size: 1.2rem;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+}
+.chapter li.chapter-item {
+    margin: 0;
+}
+.chapter li a {
+    flex-grow: 1;
+    padding: .55rem 1.2rem;
+    border-radius: .5rem;
+}
+.chapter li a.active, .chapter li a:hover {
+    background: color-mix(in srgb, var(--sidebar-active) 10%, transparent);
+}
+.chapter li a.active {
+    font-weight: 700;
+    box-shadow: inset 3px 0 var(--sidebar-active);
+}
+
+.content main {
+    padding-block-start: 1rem;
+    overflow-wrap: anywhere;
+}
+.content main :is(p, ol, ul) {
+    line-height: 1.65;
+}
+.content main :is(h1, h2, h3) {
+    line-height: 1.22;
+    text-wrap: balance;
+    margin-block-end: .6em;
+}
+main h1 {
+    font-size: clamp(2.9rem, 4vw, 3.8rem);
+}
+main h1 + p {
+    font-size: 1.12em;
+    color: var(--sidebar-fg);
+}
+main h2 {
+    margin-block-start: 1.8em;
+    font-size: 1.45em;
+}
+main h3 {
+    margin-block-start: 1.65em;
+    font-size: 1.16em;
+}
+.content main :is(ul, ol) {
+    padding-inline-start: 1.5em;
+}
+main li + li {
+    margin-block-start: .45em;
+}
+main li::marker {
+    color: var(--links);
+    font-weight: bold;
+}
+.content main a:not(.header) {
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
+    text-underline-offset: .17em;
+}
+.content main a:not(.header):hover {
+    text-decoration-color: currentColor;
+}
+:focus-visible {
+    outline: 2px solid var(--links);
+    outline-offset: 3px;
+}
+
+main table {
+    width: 100%;
+    line-height: 1.5;
+    font-size: .96em;
+}
+main table thead th, main table td {
+    border: 0;
+    border-block-end: 1px solid var(--table-border-color);
+    padding: .75em .95em;
+    vertical-align: top;
+    text-align: start;
+}
+main blockquote {
+    padding: .1em 1.2em;
+    border: 0;
+    border-inline-start: 3px solid var(--links);
+}
+main details {
+    margin: 1.2em 0;
+    padding: .75em 0;
+    border-block: 1px solid var(--table-border-color);
+}
+main summary {
+    color: var(--links);
+    cursor: pointer;
+    font-weight: 700;
+    line-height: 1.6;
+}
+main img {
+    display: block;
+    margin: 1.25em auto;
+    border-radius: .55em;
+}
+main p:has(img[src="assets/taskvoice.svg"]) {
+    float: right;
+    margin: 0 0 .5em 1em;
+}
+main img[src="assets/taskvoice.svg"] {
+    width: min(16vw, 112px);
+    margin: 0;
+}
+main kbd {
+    padding: .16em .4em;
+    background: var(--table-alternate-bg);
+    border-color: var(--table-border-color);
+    border-bottom-width: 2px;
+    line-height: 1.15;
+}
+
+/* Wrap long commands without adding characters to copied input. */
+main pre > code {
+    display: block;
+    padding: 1em;
+    border-radius: .5em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.55;
+}
+main pre:has(.buttons) > code {
+    padding-inline-end: 3.25em;
+}
+main pre > .buttons {
+    visibility: visible;
+    opacity: 1;
+}
+
+@media (max-width: 600px) {
+    main p:has(img[src="assets/taskvoice.svg"]) {
+        margin: 1.25em 0 .5em .75em;
+    }
+    main pre > code {
+        font-size: 1.3rem;
+        padding: .8em;
+    }
+    main pre:has(.buttons) > code {
+        padding-inline-end: 2.85em;
+    }
+    /* Allow horizontal panning when a terminal screenshot is enlarged. */
+    .content .checkbox-img:checked ~ .img-wrapper {
+        justify-content: flex-start;
+        overflow-x: auto;
+    }
+    .content .checkbox-img:checked ~ .img-wrapper > img {
+        width: var(--content-max-width);
+        max-width: none;
+        flex-shrink: 0;
+    }
+    main table thead th, main table td {
+        padding: .65em .5em;
+    }
+    .content main :is(ul, ol) {
+        padding-inline-start: 1.2em;
+    }
+    .chapter li a {
+        padding-block: .9rem;
+    }
+}

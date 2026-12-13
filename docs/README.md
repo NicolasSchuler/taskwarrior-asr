@@ -1,46 +1,64 @@
+[![The taskvoice magpie carrying a golden diamond with a checkmark](assets/taskvoice.svg)](assets/taskvoice.png)
+
 # taskvoice documentation
 
-For everyone using taskvoice: find the page for what you want to do, or look up a term in the glossary.
+[Install taskvoice and check your project](getting-started.md), then choose how to work. You can start without connecting any models.
 
 ## Start here
 
-- [Getting started](getting-started.md): install taskvoice, connect your servers and make your first capture. Go here first.
-- [Connect your servers](connect-servers.md): choose and set up the speech-to-text and LLM servers, or switch to other ones.
+| I want to… | What I need |
+| --- | --- |
+| [Add a task or save a note](daily-use.md#quick-commands-no-ai-needed) | Taskwarrior alone |
+| [Turn a sentence into tasks](getting-started.md#no-microphone) | A language model |
+| [Speak and review a capture](getting-started.md#run-the-setup-wizard) | A microphone, speech-to-text and a language model |
+| [Connect a coding agent](coding-agents.md#connect-your-agent) | An MCP client with stdio support |
+
+[Choose your servers](connect-servers.md) · [Check what gets sent](privacy.md#what-leaves-your-machine)
 
 ## Everyday use
 
-- [Capture and review](capture.md): speak, type or pipe a capture, and approve what it proposes on the Review screen.
-- [Daily commands](daily-use.md): add tasks and findings without AI, plan your day, search findings, ask questions, and see your status and a digest of recent work.
-- [Record and summarize meetings](meetings.md): record a meeting or summarize a recording or transcript, and turn it into tasks.
-- [Undo changes and recover failed captures](undo-and-retry.md): take back a change, or retry a capture that failed.
-- [Hotkey, Kitty and shell](integrations.md): capture from a global hotkey, a Kitty overlay or shell aliases.
-- [Share tasks with your coding agent](coding-agents.md): let Claude Code or another MCP client read and update your tasks.
+- [Review a capture](capture.md#the-review-screen) or [use an audio file](capture.md#capture-from-an-audio-file).
+- [Plan your day](daily-use.md#plan-your-day), [find a saved note](daily-use.md#search-findings) or [ask about past work](daily-use.md#ask-questions).
+- [Record a meeting](meetings.md) or [summarize existing notes](meetings.md#summarize-a-recording-or-a-transcript).
+- [Set up a hotkey or shell shortcut](integrations.md) or [give an agent a project brief](coding-agents.md#agents-without-mcp).
+
+## Get help
+
+- [Where did my task go?](projects.md#how-the-project-is-chosen)
+- [How do I undo a change?](undo-and-retry.md#preview-and-undo)
+- [Can I recover a failed capture?](undo-and-retry.md#retry-a-saved-capture)
+- [Did a write succeed before the command stopped?](undo-and-retry.md#if-a-write-might-have-succeeded)
+- [Fix setup and capture errors](troubleshooting.md) or check the [known limitations](troubleshooting.md#known-limitations).
 
 ## Look it up
 
-- [Configuration](configuration.md): the config file, API keys, custom instructions and environment variables.
-- [Keyboard reference](keys.md): the keys on each screen.
-- [Scripting, JSON output and exit codes](scripting.md): plain output, JSON and exit codes for scripts.
-- [Troubleshooting](troubleshooting.md): fixes by symptom, and the known limitations.
-- `taskvoice COMMAND --help`: every option of a command. The main capture commands also show examples. Global options, such as `--plain`, `--json`, `--yes` or `-p`, go before or after the command name.
+- [Keyboard shortcuts](keys.md) · [Settings and API keys](configuration.md) · [Configuration example](../config.example.toml)
+- [JSON and exit codes](scripting.md) · [MCP tools](coding-agents.md#tools) · [LLM guide](../llm.txt)
+
+For the options of a specific command, replace `COMMAND` in `taskvoice COMMAND --help` with its name. For example, `taskvoice add --help` shows the date formats you can use. Global options such as `--plain`, `--json` and `-p` can go before or after the command name.
 
 ## Understand
 
-- [How taskvoice picks a project](projects.md): where your tasks go, and the settings a repository can add.
-- [Privacy and your data](privacy.md): what leaves your machine, what is stored, and how to delete it.
-
-## Proposed features
-
-- [Proposed improvements to taskvoice](feature-proposals.md) ranks ideas for future work and shows how each would fit into everyday use.
+[How projects are chosen](projects.md) · [Privacy and stored data](privacy.md) · [Undo and recovery](undo-and-retry.md)
 
 ## Glossary
 
-- **Capture:** one voice or text input. taskvoice transcribes it if needed and proposes items from it.
-- **Task:** a Taskwarrior task. The Review screen labels a proposed new task "todo".
-- **Finding:** a note worth keeping. It is stored as a completed Taskwarrior task tagged `+finding` (change the tag with `behavior.finding_tag`), so it never shows up among your open tasks. `taskvoice note` adds one, and `taskvoice findings` lists them.
-- **Project:** the Taskwarrior project a task is filed under. By default it is named after the Git repository you are in.
-- **Review:** the screen where you approve, change or discard proposed items before they are saved.
+| Term | Meaning |
+| --- | --- |
+| **Capture** | One voice or text input. taskvoice transcribes audio and proposes changes for you to review. |
+| **Task** | Something to do in Taskwarrior. Review labels a proposed new task `+ TODO`. |
+| **Finding** | A searchable note stored as a completed Taskwarrior task. Its tag defaults to `+finding`. Add one with `taskvoice note` and look it up with `taskvoice findings`. |
+| **Project** | The Taskwarrior project a task belongs to. By default it takes its name from the current Git repository. |
+| **Review** | The screen where you check, change or discard proposals before saving them. |
 
-Back to the [taskvoice README](../README.md).
+## Development
 
-Next: [Getting started](getting-started.md)
+[Contributing](../CONTRIBUTING.md) · [Build the searchable guides](../CONTRIBUTING.md#build-and-preview-the-guides) · [Architecture](architecture.md) · [Performance and tests](performance-and-test-plan.md)
+
+Download the taskvoice magpie as an [SVG](assets/taskvoice.svg), a [transparent PNG](assets/taskvoice-transparent.png) or a [PNG on navy](assets/taskvoice.png).
+
+### Proposed features
+
+[Feature proposals](feature-proposals.md) describe ideas for future work. The commands and shortcuts there are illustrative.
+
+Next: [Getting started](getting-started.md) · [Back to the README](../README.md)

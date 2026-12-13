@@ -1,96 +1,58 @@
 # Share tasks with your coding agent
 
-For anyone who works with a coding agent such as Claude Code: connect taskvoice over MCP so the agent can read and update the same repo-scoped tasks and findings you capture.
+Give a coding agent a project brief, or connect it over the Model Context Protocol (MCP) to read and update Taskwarrior.
+
+[Connect](#connect-your-agent) · [Check access](#check-the-connection) · [Tools](#tools) · [Project scope](#how-tool-calls-behave) · [Use a brief instead](#agents-without-mcp)
 
 ## Try it without any speech or LLM server
 
-The MCP server needs only Taskwarrior. It never records audio and never calls your speech-to-text or LLM server, so you can try it before you run `taskvoice init`. You need taskvoice and Taskwarrior installed (see [Getting started](getting-started.md)) and Claude Code.
+[Install taskvoice and Taskwarrior](getting-started.md), then run this in the repository you want to share.
 
-1. Go to a Git repository. `YOUR_REPO` is the path to any repository you work in:
+```bash
+taskvoice context
+```
 
-   ```bash
-   cd YOUR_REPO
-   ```
+Check the heading, ready tasks and recent findings. You can [share a smaller brief](#agents-without-mcp) without connecting anything. Both the brief and the MCP server work without `taskvoice init`, a microphone or a model server in taskvoice.
 
-2. Add a task for the agent to find:
-
-   ```bash
-   taskvoice add "Fix the flaky tokenizer test" --due tomorrow
-   ```
-
-   Example output (the ID and project depend on your repository):
-
-   ```text
-   ✓ #5  Fix the flaky tokenizer test  proj:paper · due:Tomorrow
-     undo: taskvoice undo
-   ```
-
-3. Register taskvoice with Claude Code for all your repositories:
-
-   ```bash
-   claude mcp add --scope user taskvoice -- taskvoice mcp
-   ```
-
-4. Start Claude Code in the same repository and ask it something like this:
-
-   ```text
-   Use taskvoice to show the open tasks for this repo. Mark the flaky tokenizer test as done and add a task to write a regression test for it, due Friday.
-   ```
-
-5. See the result in your daily view. The new task is listed and the completed one is gone. Press <kbd>q</kbd> to leave:
-
-   ```bash
-   taskvoice today
-   ```
-
-6. Preview what undo would take back:
-
-   ```bash
-   taskvoice undo --dry-run
-   ```
-
-   Example output:
-
-   ```text
-   ⚠ dry-run: Would revert 1 item(s) from batch 61968017 via mcp:
-     - Write a regression test for the tokenizer
-   ```
-
-7. Undo the agent's changes. Each recorded tool call is one undo step. Check that the preview matches the expected change before each undo.
-
-   ```bash
-   taskvoice undo
-   ```
-
-How undo works:
-
-- It reverts the newest change first, across all projects, and each run goes one step further back. If you captured something in another repository in the meantime, that is undone first.
-- It covers task changes from captures, `add`, `note`, `done`, `today`, `triage` and MCP tools.
-- It does not cover file operations such as `meeting delete`, `retry --drop` or `install --apply`.
-
-See [Undo changes and recover failed captures](undo-and-retry.md).
+> **Before connecting**, check your client’s tool permissions. Agents can see returned data, including annotations and requested meeting transcripts. A cloud agent may send it to its provider. Write tools change Taskwarrior directly, without Review. Choosing a default project still allows requests for other projects. See [agent privacy](privacy.md#coding-agents).
 
 ## Connect your agent
 
-The server speaks MCP over stdin and stdout. Any MCP client that can launch a local (stdio) server can use it: the command is `taskvoice` and the only argument is `mcp`.
+Choose one method. Each starts `taskvoice mcp` as a local process communicating over standard input and output (stdio).
 
-**Claude Code:**
+### Claude Code
 
-```bash
-claude mcp add --scope user taskvoice -- taskvoice mcp
-```
+1. From your repository, register the server with the default [local scope](https://code.claude.com/docs/en/mcp#local-scope).
 
-`--scope user` makes the server available in every repository. Without it, Claude Code registers the server only for the directory you ran the command in. Run `claude mcp list` to check that it is registered.
+   ```bash
+   claude mcp add taskvoice -- taskvoice mcp
+   ```
 
-**Antigravity CLI:**
+   This makes the server available to you in this project. For all your repositories, add `--scope user` immediately after `add`.
 
-```bash
-taskvoice install agy --apply
-```
+2. Check that taskvoice appears in the list.
 
-This runs `agy mcp add taskvoice taskvoice mcp` for you. Without `--apply`, `taskvoice install agy` only prints that command. Both forms also print an optional allowlist that lets the main read-only tools run without prompts, and a short `AGENTS.md` snippet that tells the agent when to use the tools. The snippet works in other agents' instruction files too, such as `CLAUDE.md`.
+   ```bash
+   claude mcp list
+   ```
 
-**Other MCP clients:** clients that keep their servers in a JSON file usually take an entry like this (the file name and location depend on the client):
+### Antigravity CLI
+
+1. Preview the registration command, optional read-tool allowlist and instructions for `AGENTS.md`.
+
+   ```bash
+   taskvoice install agy
+   ```
+
+2. To register the server, run the command below. It runs the registration command shown in the preview. You choose whether to add the allowlist and instructions separately.
+
+   ```bash
+   taskvoice install agy --apply
+   ```
+
+### Other MCP clients
+
+Set the command to `taskvoice` and give it one argument, `mcp`. If your client uses a JSON configuration like the one below, merge the `taskvoice` entry into its existing `mcpServers` object.
 
 ```json
 {
@@ -103,27 +65,38 @@ This runs `agy mcp add taskvoice taskvoice mcp` for you. Without `--apply`, `tas
 }
 ```
 
-Tip: desktop apps often do not see your shell's `PATH`. If the client cannot find `taskvoice`, use the absolute path that `command -v taskvoice` prints as the command.
+If a desktop client cannot find `taskvoice` on its `PATH`, use the absolute path printed by `command -v taskvoice`. To set a default project such as `paper`, use `"args": ["-p", "paper", "mcp"]`.
 
-**Pin a project:** add `-p PROJECT` to the command, where `PROJECT` is a Taskwarrior project name, for example `"args": ["-p", "PROJECT", "mcp"]`. Calls that name no project then use `PROJECT` instead of the repository the server was started in. A pinned project is a default, not a limit: a call can still name another project.
+## Check the connection
 
-Optional: check that the server starts. It answers on one line and needs no speech or LLM server:
+1. Open the agent in the same repository and start with a read.
+
+   > Use taskvoice’s get_project_context with this repository’s absolute path as cwd. Tell me the project name and the first ready task, if any. Leave everything unchanged.
+
+2. Compare the answer with `taskvoice context`. If projects differ, [check the working directory and project settings](#how-tool-calls-behave).
+
+3. Optional: to test a write, ask for a single task you want to keep. For example, “Add one task called ‘Send draft’ to this project and show me the receipt.” Confirm it with `taskvoice today --plain`.
+
+4. Optional: [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run`. Each recorded write is a separate step, newest first **across all projects**. Inspect the preview before each undo.
+
+<details>
+<summary>Check server startup without a client</summary>
+
+This shell command passes one JSON-RPC request to the server.
 
 ```bash
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | taskvoice mcp
 ```
 
-```text
-{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"resources":{},"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"taskvoice","version":"0.1.0"}}}
-```
+Look for a one-line response with `serverInfo.name` set to `taskvoice` and entries for `tools` and `resources` in `capabilities`. The server accepts one JSON-RPC message per line, including batch requests.
 
-Protocol details for client authors: MCP over stdio, JSON-RPC 2.0 with one message per line, protocol versions `2025-03-26` and `2024-11-05`, and batch requests are accepted.
+</details>
 
 ## Tools
 
 Your MCP client shows each tool's full argument schema, which comes from the server's `tools/list` reply. The tables say what each tool is for.
 
-**Read tools:**
+### Read project data
 
 | Tool | What it returns |
 | --- | --- |
@@ -134,7 +107,7 @@ Your MCP client shows each tool's full argument schema, which comes from the ser
 | `list_meetings` | Recorded meetings with date, duration and attendees, optionally searched by keyword |
 | `get_meeting` | One meeting's summary, decisions, open questions, bookmarks and tasks. The full transcript only when asked for |
 
-**Write tools:**
+### Change Taskwarrior
 
 | Tool | What it does |
 | --- | --- |
@@ -154,12 +127,12 @@ The server also offers one resource, `taskvoice://context/current`. It is the sa
 
 ## How tool calls behave
 
-- **Project.** A call that names no `cwd` or `project` uses the project pinned with `-p`, else the repository the server was started in. [How the project is chosen](projects.md#how-the-project-is-chosen) has the full order.
+- **Project.** Without a directory or project argument, a call can use a pinned project, the server’s starting repository or the last repository used. [How the project is chosen](projects.md#how-the-project-is-chosen) has the full order.
 - **Arguments.** Use the fields and types in `tools/list`. Unknown fields, `null`, unsupported enum values and limits outside the published range fail before a write. Omit optional fields to use their defaults.
 - **Choosing a repository or project.** Every tool except `list_projects_summary` accepts `cwd`, a folder inside a repository. The other read tools, `add_todo` and `log_finding` also accept `project`. In `update_todo`, `project` sets the task's new project instead. `complete_todo`, `start_todo`, `stop_todo` and `snooze_todo` do not accept `project` (pass `cwd` or `any_project: true`).
-- **Unresolved scope.** An explicit `cwd` must be an existing directory. If a repository name cannot provide a project, scoped reads, the context resource and changes to existing tasks fail. Set a project in `.taskvoice.toml`, pin one with `-p`, or explicitly request access across projects where the tool supports it.
-- **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (in global scope, with no active project, any task can be changed). Reading and adding are not limited: a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`.
-- **Dates.** Dates must be ISO dates or times: `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. Words such as `tomorrow` or `+3d` work on the command line but are refused here. A due date without a time gets `behavior.default_due_time`.
+- **Unresolved scope.** An explicit `cwd` must be an existing directory and bypasses the server’s `-p` default. If a repository name cannot supply a project, scoped operations fail. Set `project` in `.taskvoice.toml`, omit `cwd` to use a pinned project, or request access across projects where supported.
+- **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (in global scope, with no active project, any task can be changed). For reads and new items, a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`.
+- **Dates.** Use `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. Words such as `tomorrow` or `+3d` work on the command line but are refused here. A due date without a time gets `behavior.default_due_time`.
 - **Clearing a field.** In `update_todo`, an empty string (`""`) clears the project, due date, wait date or priority. In `add_todo` and `log_finding`, `project: ""` saves the item without a project.
 - **Errors.** A tool error has `isError: true` and a message the agent can act on. Malformed requests and unknown tool names receive a JSON-RPC error. Here is an example of a tool error.
 
@@ -167,7 +140,7 @@ The server also offers one resource, `taskvoice://context/current`. It is the sa
   invalid due/wait date `tomorrow`: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS
   ```
 
-- **Repository files.** If the repository's `.taskvoice.toml` sets `sync_markdown`, every change through MCP tries to rewrite that file, as other taskvoice commands do. If rewriting fails, the Taskwarrior change still succeeds and `synced_markdown` is `null`.
+- **Repository files.** [Markdown sync](projects.md#file-and-path-rules) requires a matching repository project. Explicitly global additions skip it. A `null` value for `synced_markdown` can mean sync was off, skipped or failed. Check the write receipt before taking further action.
 - **No inbox tag.** `behavior.inbox_tag` is never added to tasks or findings created through MCP.
 
 ## Agents without MCP
@@ -178,7 +151,9 @@ The server also offers one resource, `taskvoice://context/current`. It is the sa
 taskvoice context
 ```
 
-Example output (from a sandbox repository):
+<details>
+<summary>See a brief from the paper repository</summary>
+
 
 ```text
 # Taskvoice Context (paper)
@@ -196,6 +171,8 @@ _Generated: 2026-12-10 22:04 +01:00_
   - git: master@7df6a74
 ```
 
+</details>
+
 - `--format json` (or `--json`) prints the brief as JSON.
 - `--all` covers every project.
 - `--no-findings` leaves findings out, and `--findings-limit N` sets how many recent findings to include.
@@ -205,6 +182,6 @@ An agent with a shell can also run `taskvoice add`, `taskvoice note` and `taskvo
 
 ## Privacy
 
-A connected agent sees everything the tools return, including annotations and meeting transcripts, and a cloud-hosted agent sends that to its provider. See [Privacy: coding agents](privacy.md#coding-agents).
+Read [what a connected agent can access](privacy.md#coding-agents), including how to limit the data you share when using a brief.
 
 Next: [Undo changes and recover failed captures](undo-and-retry.md) · [How the project is chosen](projects.md#how-the-project-is-chosen) · [Privacy and your data](privacy.md)

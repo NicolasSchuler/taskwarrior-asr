@@ -1,40 +1,68 @@
 # Taskvoice architecture
 
-Contributors can use this guide to trace a command from input through Taskwarrior and find the code responsible for each decision, durable file and recovery path.
+Contributors can use this guide to trace a command from input through Taskwarrior, see allowed module dependencies, and know which seams are meant to extend versus stay concrete.
+
+## Module map and dependency direction
+
+Taskvoice is a single Rust crate. Dependencies point downward only: lower layers never import workflows, CLI, or UI.
+
+| Layer | Modules | Allowed dependencies |
+| --- | --- | --- |
+| Foundation | [domain](../src/domain.rs), [state](../src/state.rs), [http](../src/http.rs) | Standard library and external crates only; no internal crate imports. |
+| Core rules & config | [config](../src/config.rs), [planning](../src/planning.rs), [text](../src/text.rs) | Foundation, plus [taskwarrior](../src/taskwarrior.rs) data/validation helpers for planning and ranking. |
+| Adapters & stores | [taskwarrior](../src/taskwarrior.rs), [history](../src/history.rs), [recovery](../src/recovery.rs), [in_flight](../src/in_flight.rs), [capture_commit](../src/capture_commit.rs), [asr](../src/asr.rs), [llm](../src/llm.rs), [audio](../src/audio.rs), [context](../src/context.rs), [perf](../src/perf.rs) (storage), [worker_log](../src/worker_log.rs), [notify](../src/notify.rs), [kitty](../src/kitty.rs) | Foundation and core rules; never import Review, CLI, or hotkey orchestration. Re-exports in `taskwarrior.rs` of `domain`, `history`, and `planning` exist strictly for backwards-compatible library paths. |
+| Workflows & surfaces | [application](../src/application.rs), [meeting](../src/meeting.rs), [toggle](../src/toggle.rs), [commands](../src/commands.rs), [qa](../src/qa.rs), [mcp](../src/mcp.rs), [cli](../src/cli.rs), [ui](../src/ui/mod.rs), [perf/presentation](../src/perf/presentation.rs), [prompt](../src/prompt.rs), [doctor](../src/doctor.rs), [init](../src/init.rs), [install](../src/install.rs) | Lower layers; share recorded mutations and context resolution rather than duplicating policy. |
+| Composition root | [lib.rs](../src/lib.rs), [main.rs](../src/main.rs) | Wires config, terminal detection, signal handling, dispatch, and typed error hints. |
 
 ## From input to a task
 
-1. [The binary](../src/main.rs) parses validated CLI arguments and maps the result to an exit code. [Library dispatch](../src/lib.rs) loads configuration, detects terminal capabilities, installs the signal watcher when needed and selects a workflow.
-2. [Context resolution](../src/context.rs) chooses the project and repository settings. The query scope distinguishes an unresolved repository from an intentional all-project read. [Workspace collection](../src/application/workspace.rs) fetches open tasks, findings, projects and tags. [Project briefs](../src/context/brief.rs) own the Markdown mirror and require a matching concrete repository project.
-3. [Capture](../src/application/capture.rs) combines recording or file input, transcription, structuring and Review. Typed text starts at structuring. [Questions](../src/application/questions.rs) use a separate read-only path. The hotkey [worker](../src/toggle.rs) commits without interactive Review. [Meetings](../src/meeting.rs) save a session and summary before offering task changes.
-4. [Prompt construction](../src/llm/prompt.rs) selects the tasks the model can address. [Response validation](../src/llm/validation.rs) uses that selection on the initial attempt and repair. [Review](../src/application/review.rs) and [the editor](../src/application/editor.rs) may use the wider local snapshot. They bind selected task IDs to UUIDs before confirmation.
-5. [Planning](../src/planning.rs) translates the compatible `StructuredItem` input into [domain operations](../src/domain.rs). An omitted assignment inherits the default, an empty project requests a global creation, and an empty patch field requests a supported clear. The planner applies annotation policy to the selected batch. The [argument builder](../src/taskwarrior/arguments.rs) translates the same operations for preview and execution.
-6. [Recorded mutations](../src/history/record.rs) validate all targets before the first write, recheck later targets as the batch progresses and record actual effects. The [native adapter](../src/taskwarrior.rs) owns subprocess deadlines, exports, arguments and Taskwarrior results. [Capture commit](../src/capture_commit.rs) separates confirmed changes, failed work and uncertain writes. [Finalization](../src/application/commit.rs) resolves saved inputs before presenting a receipt.
+1. [The binary](../src/main.rs) parses validated CLI arguments and maps typed errors to exit codes and hints. [Library dispatch](../src/lib.rs) loads configuration, detects terminal capabilities, installs the signal watcher when needed, and selects a workflow.
+2. [Context resolution](../src/context.rs) chooses the project and repository settings, distinguishing an unresolved repository from an intentional all-project read. [Workspace collection](../src/application/workspace.rs) fetches open tasks, findings, projects, and tags. [Project briefs](../src/context/brief.rs) own the Markdown mirror and require a matching concrete repository project.
+3. [Capture](../src/application/capture.rs) combines recording or file input, transcription, structuring, and Review. Typed text starts at structuring; [questions](../src/application/questions.rs) use a read-only path; the hotkey [worker](../src/toggle.rs) commits without Review; [meetings](../src/meeting.rs) persist a session and summary before offering task changes.
+4. [Prompt construction](../src/llm/prompt.rs) selects the tasks the model can address; [response validation](../src/llm/validation.rs) enforces that selection on the initial attempt and repair. [Review](../src/application/review.rs) and [the editor](../src/application/editor.rs) bind selected task IDs to UUIDs before confirmation.
+5. [Planning](../src/planning.rs) translates `StructuredItem` input into validated [domain operations](../src/domain.rs) and applies annotation policy. The [argument builder](../src/taskwarrior/arguments.rs) renders the same operations for preview and execution.
+6. [Recorded mutations](../src/history/record.rs) validate all targets before the first write, recheck later targets as the batch progresses, and record actual effects. [Capture commit](../src/capture_commit.rs) separates confirmed changes, failed work, and uncertain writes; [finalization](../src/application/commit.rs) resolves saved inputs before printing a receipt.
 
-Direct additions, completions, screen actions and MCP writes use the same recorded mutation methods. The entry points are `commit_batch_scoped` for batches and `apply_recorded_change_scoped` for direct changes such as snooze and delete. Use the unscoped methods only when the caller intentionally has no project restriction. Keep deletion out of parsed model input. See [direct commands](../src/commands/direct.rs), [screen actions](../src/commands/views.rs) and [MCP operations](../src/mcp.rs).
+Direct additions, completions, screen actions, and MCP writes use the same recorded mutation entry points (`commit_batch_scoped` for batches, `apply_recorded_change_scoped` for direct changes like snooze and delete). Use unscoped methods only when no project restriction is intended. Keep deletion out of parsed model input (`ItemKind`).
 
-## Persistent state and failure handling
+## Axes of change
+
+Add new variants along these seams without modifying core domain or history code:
+
+- **CLI commands, flags, and interactive views:** Add flags and validation in [cli](../src/cli.rs), workflow handlers in [commands](../src/commands.rs) or [application](../src/application.rs), and single-pass row measurement in [layout](../src/ui/layout.rs) / [views](../src/ui/views.rs).
+- **MCP tools and schemas:** Change each tool's schema and typed decoder together in [arguments](../src/mcp/arguments.rs), keeping JSON-RPC framing isolated in [transport](../src/mcp/transport.rs).
+- **OpenAI-compatible ASR and LLM behavior:** Keep HTTP client policy, deadlines, retries, and safe diagnostics in [http](../src/http.rs); extend provider decoding, prompts, or validation in [asr](../src/asr.rs) and [llm](../src/llm.rs), and local keyword ranking in [text](../src/text.rs).
+- **Integration targets and audio sinks:** Add desktop/shell/agent snippets in [install](../src/install.rs) and new live-capture consumers behind `InputSink` in [audio](../src/audio.rs).
+
+## Non-extension points
+
+Keep these concrete; do not wrap them in speculative traits or crates:
+
+- **Single crate and concrete Taskwarrior adapter:** Do not split into a multi-crate workspace or introduce a generic `TaskStore` trait around [TaskwarriorClient](../src/taskwarrior.rs).
+- **Direct HTTP client:** Keep [asr](../src/asr.rs) and [llm](../src/llm.rs) on shared `reqwest` via [http](../src/http.rs) rather than a multi-SDK provider abstraction hierarchy.
+- **Subsystem-owned local files:** [state](../src/state.rs) provides private directories, atomic writes, and `flock` guards; each owning module owns its own file format directly.
+- **Closed domain operations:** Keep `Operation`, `ItemKind`, `CommittedKind`, `DirectChange`, and `PatchField` in [domain](../src/domain.rs) as closed enums, not trait objects.
+
+## Core invariants
+
+### Persistent state ownership and lock order
 
 | Owner | Files and responsibilities |
 | --- | --- |
-| [State primitives](../src/state.rs) | Private directories, lock files, permission handling, append and atomic replacement. The owning subsystem chooses the file format. |
-| [Journal](../src/history/journal.rs) and [undo](../src/history/undo.rs) | `history.jsonl`, expected values, inverse steps and partial reversals. Dry runs simulate reversals in reverse order. Actual undo checks the latest native row before acting. |
-| [In-flight recordings](../src/in_flight.rs) | `processing/<id>/`, owner lock, audio, transcript and the marker that a write may have begun. |
-| [Recovery](../src/recovery.rs) and [saved inputs](../src/recovery/store.rs) | `failed/`, metadata and claim transitions. A claimed input leaves the queue before any external write. A timeout preserves evidence separately from unattempted operations. |
-| [Sessions](../src/meeting/session.rs) and [notes](../src/meeting/notes.rs) | Session JSON, chunk metadata, pending task work and ownership of exported Markdown. Reprocessing uses the saved origin. |
-| [Hotkey](../src/toggle.rs) and [worker log](../src/worker_log.rs) | Worker launch, PID publication, stop, startup timeout and private diagnostics. |
-| [Performance](../src/perf.rs) | Timing records, filtering and aggregation. [Presentation](../src/perf/presentation.rs) formats the selected data. |
+| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement, and `flock` guards; format-agnostic. |
+| [journal](../src/history/journal.rs) and [undo](../src/history/undo.rs) | `history.jsonl`, expected values, inverse steps, and conflict-aware partial reversals. |
+| [in_flight](../src/in_flight.rs) | `processing/<id>/`, owner lock, audio, transcript, and the write-started marker. |
+| [recovery](../src/recovery.rs) and [store](../src/recovery/store.rs) | `failed/`, `.meta.json` sidecars, and `.committing` claim transitions before external writes. |
+| [session](../src/meeting/session.rs) and [notes](../src/meeting/notes.rs) | `meeting_sessions/`, chunk metadata, pending task work, and exported Markdown ownership. |
+| [toggle](../src/toggle.rs) and [worker_log](../src/worker_log.rs) | Hotkey worker launch, PID/lock coordination, startup timeout, and private diagnostics. |
+| [perf](../src/perf.rs) and [presentation](../src/perf/presentation.rs) | `perf.jsonl` timing records, bounded rotation, filtering, and report formatting. |
 
-On Unix, a retry takes the queue lock before a meeting lock, if any. A meeting takes its own lock before writing its note or entering the history lock. Note publication releases its lock before committing tasks. The history lock covers target checks, native writes and the journal update. Keep model requests and user confirmation outside that lock. An independent native Taskwarrior process can still change a task between a check and a write.
+On Unix, lock acquisition order is strictly `retry.lock` → meeting session lock (if any) → `history.lock`. Note publication releases its lock before committing tasks. Keep model requests and interactive Review outside `history.lock`. Use `receipt_json()` for caller receipts and reserve inverse-step serialization for the journal; consult [recovery guidance](undo-and-retry.md#if-a-write-might-have-succeeded) for uncertain writes.
 
-A successful primary change, a follow-up annotation, undo availability and delivery of a receipt can have different outcomes. Use `receipt_json()` for callers and reserve full serialization of inverse steps for the journal. A lost receipt cannot determine whether a task was written. Consult [recovery guidance](undo-and-retry.md#if-a-write-might-have-succeeded) before attempting a replay.
+### Sync/async, validation, and compatibility boundaries
 
-## Where to extend the interfaces
-
-- Add flags and range checks in [the CLI](../src/cli.rs). Keep event handling in [terminal workflows](../src/commands/views.rs). [Layout](../src/ui/layout.rs) measures visible rows and the renderer reports whether the selected action is available.
-- Change an MCP tool's schema and typed decoder together in [arguments](../src/mcp/arguments.rs). [Transport](../src/mcp/transport.rs) owns JSON-RPC. Keep stdout reserved for protocol messages.
-- Put HTTP policy, deadlines and safe diagnostics in [shared transport](../src/http.rs). Provider-specific decoding belongs to [speech recognition](../src/asr.rs) or [chat completions](../src/llm.rs). Keep local ranking and text utilities in [text](../src/text.rs).
-- Preserve serialized field names. Add defaults for older records. Re-exports in `taskwarrior`, `config`, `commands` and `toggle` keep older import paths usable. Some Rust sources need edits when constructing public structs directly. Examples include the new `CommittedItem.undo`, `UndoBatchReport.reversals` and `MeetingRecord.progress` fields. Doctor reports use `CheckStatus` in place of a string. The public `DoctorRow` renderer still accepts the original `label` field.
-- Use the [isolated harness](../tests/support/mod.rs) and assert both the receipt and native state. Separate tests cover [history](../tests/history.rs), [recovery](../tests/recovery.rs), [terminal events](../tests/terminal.rs), [scope](../tests/scope.rs), [meetings](../tests/meetings.rs), [credentials](../tests/credentials.rs) and [interface contracts](../tests/interfaces.rs).
+- **Sync vs. async:** `tokio` async applies only to network providers ([http](../src/http.rs), [asr](../src/asr.rs), [llm](../src/llm.rs), [qa](../src/qa.rs), [doctor](../src/doctor.rs)), stdio MCP ([mcp](../src/mcp.rs)), signal watchers ([lib.rs](../src/lib.rs)), and async workflow orchestration ([application](../src/application.rs), [commands/queries](../src/commands/queries.rs), [meeting](../src/meeting.rs), [toggle](../src/toggle.rs)). Taskwarrior subprocesses, `state` locks, `domain`, `planning`, `audio` callbacks, and `ui` rendering stay synchronous.
+- **Streams, safety, and unwinding:** Stdout carries results, JSON, and MCP protocol messages; stderr carries interactive UI and warnings. Pass untrusted text through `ui::sanitize_display_text`, confine `.taskvoice.toml` paths to the repository root, keep secrets/transcripts/raw provider bodies out of diagnostics and `perf.jsonl`, and keep unwinding panics enabled (`TerminalGuard` and `LockGuard` rely on `Drop`).
+- **Backwards compatibility and tests:** Preserve serialized field names and add `#[serde(default)]` for older records. Keep compatibility re-exports intact. Test changes through [tests/support/mod.rs](../tests/support/mod.rs) and assert both returned receipts and native Taskwarrior state.
 
 Next: [Contributing](../CONTRIBUTING.md) · [Architecture plan](architecture-plan.md) · [Performance and test plan](performance-and-test-plan.md) · [Undo and retry](undo-and-retry.md)

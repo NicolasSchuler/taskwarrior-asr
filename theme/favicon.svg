@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>taskvoice</title>
+  <defs>
+    <linearGradient id="gold" x2="0" y2="1">
+      <stop stop-color="#ffb400"/>
+      <stop offset=".48" stop-color="#ffe267"/>
+      <stop offset="1" stop-color="#ff9700"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#gold)" d="M29 3 Q32 0 35 3 L61 29 Q64 32 61 35 L35 61 Q32 64 29 61 L3 35 Q0 32 3 29Z"/>
+  <path fill="#fff399" d="M1.5 32 Q1.5 30.5 3 29 L29 3 Q30.5 1.5 32 1.5 L21 24Z"/>
+  <path fill="#ffa000" d="M1.5 32 L21 24 L12 42 L32 48 V62.5 Q30.5 62.5 29 61 L3 35 Q1.5 33.5 1.5 32Z"/>
+  <path fill="#ed7900" d="M32 48 L62.5 32 Q62.5 33.5 61 35 L35 61 Q33.5 62.5 32 62.5Z"/>
+  <path fill="#010824" d="M16 33 L23 26 L31 34 L48 16 L55 23 L33 46 Q31 48 29 46Z"/>
+</svg>

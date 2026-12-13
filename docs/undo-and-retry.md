@@ -1,16 +1,26 @@
 # Undo changes and recover failed captures
 
-For daily users: take back recent changes with `taskvoice undo`, and finish captures that failed with `taskvoice retry`.
+Choose a recovery step based on what you know about the last write.
+
+| What happened? | First step |
+| --- | --- |
+| The receipt shows a change I want to reverse | [Preview undo](#preview-and-undo) |
+| The command stopped or I lost the receipt | [Check Taskwarrior before repeating anything](#if-a-write-might-have-succeeded) |
+| A capture failed or only some items were saved | [List the saved inputs](#retry-a-saved-capture) |
+| I want to know what taskvoice kept | [Look up the failure stage](#when-something-fails) |
+| A meeting was interrupted | [Check the meeting session](meetings.md#when-writing-tasks-fails) |
 
 ## Preview and undo
 
-1. Optional: see what the next undo would revert:
+Undo acts on the **newest recorded batch across all projects**. It runs without a confirmation prompt. If the receipt says undo is unavailable, the next batch can belong to an earlier command.
+
+1. Preview the changes. This checks current values and reports conflicts or skipped items without modifying tasks or the journal.
 
    ```bash
    taskvoice undo --dry-run
    ```
 
-   Example output:
+   In this example the batch contains three changes.
 
    ```text
    ⚠ dry-run: Would revert 3 item(s) from batch 1b32fe4c via text:
@@ -19,26 +29,19 @@ For daily users: take back recent changes with `taskvoice undo`, and finish capt
      - Submit camera-ready by Friday
    ```
 
-2. Revert it:
+2. Only if the preview matches what you want to reverse, apply the undo.
 
    ```bash
    taskvoice undo
    ```
 
-   Example output:
+   A successful receipt starts with `✓ Reverted` and shows the batch ID. If anything failed, [check the remaining changes](#if-undo-partly-fails).
 
-   ```text
-   ✓ Reverted 3 item(s) from batch 1b32fe4c via text:
-     - Fix the tokenizer test
-     - LoRA rank 16 matched full fine-tuning
-     - Submit camera-ready by Friday
-   ```
+3. Optional: to go further back, preview again before each undo.
 
-3. Optional: after a successful undo, run `taskvoice undo` again to go one step further back.
+A batch can be all items from a capture, hotkey, retry or meeting. A single `add`, `note` or `done`, an action in Today or Triage, or a coding agent’s write is one step. Undo does not restore files removed by `meeting delete` or `retry --drop`, or undo `install --apply`.
 
-Undo uses the newest recorded batch across all projects. A batch includes everything one command committed, including captures from the hotkey, `retry` and meetings. It can also be one `add`, `note` or `done` command, one action in `today` or `triage`, or one coding-agent tool call. Undo runs without a confirmation prompt. File operations such as `meeting delete`, `retry --drop` and `install --apply` fall outside its scope.
-
-Use `taskvoice undo --dry-run` to check the current task values before deciding. The preview names conflicts and skipped items without changing the tasks or the journal. Both preview and undo accept `--json`. Their `reversals` lists follow the original item order. The [history](privacy.md) has a size limit.
+[Undo history](privacy.md#what-is-stored-on-your-machine) is limited. For scripts, [JSON results](scripting.md#undo-results) list reversals in the original item order.
 
 ## What undo reverses
 
@@ -64,15 +67,15 @@ Older journal entries may lack the expected result of a change. Taskvoice reads 
 
 ## Retry a saved capture
 
-When a capture fails, taskvoice saves what it needs to finish the capture later ([When something fails](#when-something-fails)). `taskvoice status` and `taskvoice doctor` tell you when captures are waiting.
+`taskvoice status` and `taskvoice doctor` tell you when captures are waiting. [What taskvoice saves](#when-something-fails) depends on where a capture stopped.
 
-1. List the saved captures:
+1. List saved captures. Read the warnings even if the list is empty.
 
    ```bash
    taskvoice retry --list
    ```
 
-   Example output:
+   Example output for a saved transcript follows.
 
    ```text
    ◆ Saved failed captures (1 saved)
@@ -81,25 +84,21 @@ When a capture fails, taskvoice saves what it needs to finish the capture later 
 
    Each line shows what was saved (`audio`, `transcript`, `items` or `question`), the file, the stage where it stopped, and the project.
 
-2. Retry the newest one:
+2. If the newest capture is the one you want, retry it.
 
    ```bash
    taskvoice retry
    ```
 
-   To retry a specific one instead, give its name. `NAME` is the file name from the list, or enough of its start to be unique, such as `20261210-2044`:
+   To retry a specific one instead, give its name. `NAME` is the file name from the list, or enough of its start to be unique, such as `20261210-2044`.
 
    ```bash
    taskvoice retry NAME
    ```
 
-3. On the Review screen, press <kbd>Enter</kbd> to commit.
+3. Check what’s left to save on the Review screen. Press <kbd>Enter</kbd> to save those items. Discarding keeps the saved input.
 
-Once the capture is committed, its saved copy is removed. To commit without review, add `--yes`:
-
-```bash
-taskvoice retry NAME --yes
-```
+After a successful commit, taskvoice removes the saved copy. Adding `--yes` skips Review and **applies the changes immediately**.
 
 ### What retry picks up
 
@@ -110,7 +109,7 @@ taskvoice retry NAME --yes
 | Items (the rest of a partly committed capture) | Review, with only the items that were not committed |
 | Question (a spoken `ask` question) | Transcribing and answering the question |
 
-- Retry uses the project (including no project, when the original capture was global), directory and `-i` instructions saved with the capture. `-p PROJECT`, `--no-project` and `-i TEXT` override them for this run; instructions from the config file and the repository apply as usual (unless `--no-project` or a global capture turns repository detection off).
+- Retry uses the default project (including no project, when the original capture was global), directory and `-i` instructions saved with the capture. `-p PROJECT`, `--no-project` and `-i TEXT` override the defaults for this run. An [explicit project on a saved item](projects.md#turn-it-off) still applies. Instructions from the config file and the repository apply as usual (unless `--no-project` or a global capture turns repository detection off).
 - Before it lists or retries anything, `retry` recovers microphone captures interrupted before the first task write. It reports recordings and saved inputs that require [a manual check](#if-a-write-might-have-succeeded) separately.
 - Discarding Review keeps the saved input. After a confirmed failure, a more useful copy can replace the original. For example, a successful transcription can replace the audio. After a partial commit only outstanding items go back into the queue.
 - A damaged metadata file blocks replay because it can change which project gets the tasks or whether a recording was a question. Older saves with no metadata file still use the current context.
@@ -130,44 +129,46 @@ Compare the evidence with the actual tasks, completed tasks and annotations. Ret
 
 ### Drop a saved capture
 
-```bash
-taskvoice retry NAME --drop
-```
+**Dropping a saved capture is permanent.** Check the list first. On a terminal, `taskvoice retry --drop` shows the newest saved capture and asks for confirmation. Pressing <kbd>Enter</kbd> keeps it.
 
-Without `NAME`, `retry --drop` shows the newest saved capture and asks for confirmation on a terminal (default no); in scripts or with `--json`, pass a `NAME` from `retry --list` or `--yes`. A dropped capture cannot be brought back. Saved captures are never cleaned up automatically ([Privacy and your data](privacy.md)).
+Supplying `NAME` from the list to `taskvoice retry NAME --drop` selects a specific capture without this prompt. In a script or with `--json` you must name the capture or use `--yes` to drop the newest one. [Saved captures](privacy.md#what-is-stored-on-your-machine) stay on disk until retried successfully or dropped.
 
 ### Failed spoken questions
 
-A spoken `ask` question whose transcription failed is saved as `[question]`. `taskvoice retry` asks it again and prints the answer; it never turns it into tasks and needs no `--yes`. It stays saved until a nonempty answer has been printed. A reasoning-only response leaves it available for retry. The question is asked in the project saved with it: whether you used `--all` is not saved.
+A spoken `ask` question whose transcription failed is saved as `[question]`. `taskvoice retry` asks it again and prints the answer. It never turns it into tasks and needs no `--yes`. It stays saved until a nonempty answer has been printed. A reasoning-only response leaves it available for retry. The question is asked in the project saved with it. The original `--all` option does not carry over.
 
 ## When something fails
 
-**Voice captures are saved before they are sent.** A microphone capture is written to the state directory before transcription (if writing the safety copy fails, taskvoice warns and continues). It is deleted once the capture is committed, or when you discard or re-record it. A recording dropped as silent ("Nothing heard") is not saved. Spoken `ask` questions are saved only if transcription fails, not before sending and not on a signal.
+**Microphone captures.** taskvoice tries to save a recording in the state directory before transcription. If that fails, it warns and continues. It is deleted once the capture is committed, or when you discard or re-record it. A recording dropped as silent ("Nothing heard") is not saved. Spoken `ask` questions are saved only if transcription fails, not before sending and not on a signal.
 
-What `taskvoice retry` gets when a capture fails:
+Use the stage in `taskvoice retry --list` to see what happened.
 
 | What fails | What is kept for `retry` | Stage in `retry --list` |
 | --- | --- | --- |
 | Transcription (speech-to-text server error) | The recording | `asr` |
-| The LLM request fails, or its reply stays unusable | Nothing: the transcript becomes one task with a warning ([Capture and review](capture.md)) | none |
+| The LLM request fails, or its reply stays unusable | Nothing. The transcript becomes one task with a warning ([Capture and review](capture.md)) | none |
 | Structuring or Review hits an error (for example, the terminal fails) | The transcript | `review` |
 | Taskwarrior rejects the batch before anything is applied | The transcript, or the typed text | `commit` |
 | Taskwarrior rejects a write after earlier changes succeeded | Only the items that were not committed | `commit_partial` |
 | A write times out with an unknown outcome | Only later, unattempted items. [Check the uncertain write](#if-a-write-might-have-succeeded) separately. | `commit_partial` if items remain |
-| SIGTERM or SIGHUP before commit, for example the terminal was closed | The transcript if transcription had finished, else the recording | `interrupted` |
-| taskvoice crashed or was killed after saving the recording and before commit | The same; the next `taskvoice retry` recovers it | `interrupted` |
+| An interrupt before commit, such as closing the terminal or pressing <kbd>Ctrl</kbd>+<kbd>C</kbd> during a [plain-mode](keys.md#plain-mode) capture | The transcript if transcription had finished, else the recording | `interrupted` |
+| taskvoice crashed or was killed after saving the recording and before commit | The same. The next `taskvoice retry` recovers it | `interrupted` |
 | An unexpected internal error before the commit | The transcript if there is one, else the recording | `error` |
 | Transcribing a spoken `ask` question | The question's recording | `ask_asr` |
 
-**Audio files and typed text are not copied.** With `--file` or `taskvoice text`, only failed Taskwarrior writes save something: the transcript or text, or the remaining items. If the command stopped before commit, you can run it again with the same input. If you lost the receipt or the process stopped during a write, check Taskwarrior first.
+**Audio files and typed text are not copied.** With `--file` or `taskvoice text`, a failed Taskwarrior write can save the transcript, text or remaining items. If the command stopped before commit, you can run it again with the same input. If you lost the receipt or the process stopped during a write, check Taskwarrior first.
 
-More safeguards:
+<details>
+<summary>How taskvoice handles temporary errors, locks and microphone loss</summary>
+
 
 - **Network hiccups.** Requests to the speech-to-text and LLM servers are retried a few times on temporary errors, such as a dropped connection or an overloaded server, within the configured timeout.
 - **Deadlines.** Every Taskwarrior and Git call has a deadline, so a hung hook cannot freeze taskvoice.
 - **Locks.** Undo history, timing metrics, saved captures and the hotkey worker use lock files, so parallel runs, including the MCP server, do not corrupt each other's state, and two `retry` runs never process the same capture. On non-Unix systems some of these locks are not used ([Known limitations](troubleshooting.md#known-limitations)).
 - **Microphone loss.** If the microphone stops working during a recording, the recording stops with a note, and taskvoice continues with the audio captured so far.
-- **Hotkey captures** follow the same rules; their failures wait in `taskvoice retry --list` ([Global hotkey](integrations.md#global-hotkey)).
-- **Meetings** keep their own session; see [Record and summarize meetings](meetings.md).
+- **Hotkey captures** follow the same rules. Their failures wait in `taskvoice retry --list` ([Global hotkey](integrations.md#global-hotkey)).
+- **Meetings** keep their own session. See [Record and summarize meetings](meetings.md).
+
+</details>
 
 Next: [Capture and review](capture.md) · [Troubleshooting](troubleshooting.md) · [Privacy and your data](privacy.md)

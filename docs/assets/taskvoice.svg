@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="6 0 1254 1254">
+  <title>taskvoice magpie carrying a golden diamond with a checkmark</title>
+  <defs>
+    <linearGradient id="neck" x2="0" y2="1">
+      <stop stop-color="#000b21"/>
+      <stop offset=".48" stop-color="#01152d"/>
+      <stop offset="1" stop-color="#043450"/>
+    </linearGradient>
+    <linearGradient id="crown" x1="0" y1=".5" x2="1" y2="0">
+      <stop stop-color="#003a69"/>
+      <stop offset="1" stop-color="#02284b"/>
+    </linearGradient>
+    <linearGradient id="breast" x1="0" y1="0" x2=".7" y2="1">
+      <stop stop-color="#faf5ee"/>
+      <stop offset=".6" stop-color="#fffaf4"/>
+      <stop offset="1" stop-color="#f6eee3"/>
+    </linearGradient>
+    <linearGradient id="throat" x1=".85" y1=".04" x2=".49" y2=".59">
+      <stop stop-color="#e0d1bf"/>
+      <stop offset="1" stop-color="#ede2d7" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="eye" x2="0" y2="1">
+      <stop stop-color="#a1d0ed"/>
+      <stop offset=".55" stop-color="#fff9f3"/>
+    </linearGradient>
+    <linearGradient id="bill" x1=".58" y1=".73" x2=".67" y2=".04">
+      <stop stop-color="#4786aa"/>
+      <stop offset=".65" stop-color="#7eb4cf"/>
+      <stop offset="1" stop-color="#c3e6f4"/>
+    </linearGradient>
+    <linearGradient id="shoulder" x1=".05" y1=".75" x2=".66" y2=".26">
+      <stop stop-color="#0097ff"/>
+      <stop offset=".55" stop-color="#0064b3"/>
+      <stop offset="1" stop-color="#001431"/>
+    </linearGradient>
+    <linearGradient id="plumage" x1=".01" y1=".68" x2=".65" y2=".08">
+      <stop stop-color="#0084ee"/>
+      <stop offset=".4" stop-color="#00bff6"/>
+      <stop offset=".76" stop-color="#03ede6"/>
+      <stop offset="1" stop-color="#04f5d6"/>
+    </linearGradient>
+    <linearGradient id="aqua" x1=".18" y1=".46" x2=".6" y2=".86">
+      <stop stop-color="#0074ae"/>
+      <stop offset=".48" stop-color="#00c8cb"/>
+      <stop offset="1" stop-color="#00ead0"/>
+    </linearGradient>
+    <linearGradient id="teal" x1=".36" y1=".42" x2=".76" y2=".83">
+      <stop stop-color="#025c72"/>
+      <stop offset="1" stop-color="#00b59e"/>
+    </linearGradient>
+    <linearGradient id="gold" x2="0" y2="1">
+      <stop stop-color="#ffb400"/>
+      <stop offset=".44" stop-color="#ffe267"/>
+      <stop offset="1" stop-color="#ff9700"/>
+    </linearGradient>
+    <linearGradient id="amber" x1=".8" y1=".1" x2=".45" y2=".88">
+      <stop stop-color="#ff9100"/>
+      <stop offset="1" stop-color="#ffdd42"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Head and breast -->
+  <path fill="url(#neck)" d="M191 687 Q234 607 267 534 C352 291 590 120 879 329 L845 459 C695 574 842 701 841 858 L501 788Z"/>
+  <path fill="url(#crown)" d="M157 586 C308 510 324 181 605 181 C718 181 823 248 879 329 C653 192 363 307 267 534 Q229 563 157 586Z"/>
+  <path fill="#00e8d5" d="M157 586 C301 482 304 172 598 172 C716 172 822 237 879 329 C806 246 712 206 618 206 C340 206 333 536 157 586Z"/>
+  <path fill="url(#breast)" d="M313 622 C332 506 423 415 549 415 C643 415 675 466 806 446 C760 467 693 526 696 580 C699 666 837 706 841 858 Q838 955 778 1017 Q789 987 792 957 C740 1057 614 1090 517 1091 C607 1026 706 911 671 779Z"/>
+  <path fill="url(#throat)" d="M511 616 C580 502 686 465 806 446 C760 467 693 526 696 580 C699 666 837 706 841 858 L665 730Z"/>
+
+  <!-- Wing -->
+  <path fill="url(#crown)" d="M80 930 L222 684 L693 773 Q728 844 642 969 C491 1069 221 1035 95 1092 Q82 992 125 907Z"/>
+  <path fill="url(#shoulder)" d="M80 930 C101 759 214 600 404 600 C515 600 618 640 675 710 L190 816 Q117 876 80 930Z"/>
+  <path fill="url(#plumage)" d="M95 1092 C80 985 117 892 191 815 C308 707 524 632 675 710 Q686 723 694 739 L694 770 L340 848 C265 917 155 999 95 1092Z"/>
+  <path fill="url(#aqua)" d="M218 1060 C258 849 490 684 694 739 Q700 748 704 759 L650 850 L309 1054Z"/>
+  <path fill="url(#teal)" d="M309 1054 C464 944 484 799 704 759 C742 888 607 1034 309 1054Z"/>
+
+  <!-- Eye and beak -->
+  <circle cx="721" cy="346" r="41" fill="#000818"/>
+  <path fill="url(#eye)" d="M733 309 A39 39 0 1 0 722 384 A38 38 0 0 1 733 309Z"/>
+  <ellipse cx="732" cy="322" rx="16" ry="13" fill="#fffdfb"/>
+  <path fill="#021025" d="M774 414 Q851 345 892 345 Q1014 365 1052 428 Q1053 440 1027 432 Q984 413 870 456 Q813 475 774 414Z"/>
+  <path fill="#194563" d="M774 418 Q891 405 1008 420 C947 437 920 438 874 456 Q813 475 774 418Z"/>
+  <path fill="url(#bill)" d="M774 414 Q802 380 848 356 Q864 338 879 329 C920 340 1042 372 1052 428 C1009 400 880 398 774 414Z"/>
+  <path fill="#001128" d="M877 365 Q886 355 904 362 Q921 374 877 365Z"/>
+
+  <!-- The checked diamond also appears on its own in the browser tab. -->
+  <path fill="url(#gold)" d="M832 591 L993 425 Q1007 413 1021 425 L1115 518 L1101 532 L1131 562 L1144 548 L1181 586 Q1196 603 1181 620 L1024 781 Q1006 796 989 781 L832 620 Q819 606 832 591Z"/>
+  <path fill="#fff399" d="M826 605 Q826 597 832 591 L993 425 Q998 421 1007 419 L939 555Z"/>
+  <path fill="#ffa000" d="M826 605 L939 555 L887 666 L1007 697 L1007 788 Q997 788 989 781 L832 620 Q826 613 826 605Z"/>
+  <path fill="url(#amber)" d="M887 666 L939 555 Q1016 523 1115 518 L1101 532 L1131 562 L1144 548 L1181 586 Q1188 596 1188 606 L1007 697Z"/>
+  <path fill="#ed7900" d="M1007 697 L1188 606 Q1187 614 1181 620 L1024 781 Q1017 788 1007 788Z"/>
+  <path fill="#010824" d="M933 606 L962 580 Q969 574 977 581 L1011 616 Q1017 622 1023 616 L1101 532 L1131 562 L1013 686 Q1006 693 999 686 L933 618 Q927 612 933 606Z"/>
+</svg>

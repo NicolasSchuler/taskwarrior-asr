@@ -40,3 +40,28 @@ wiremock = "0.6"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+
+# Curated zero-warning perf, ownership, and hygiene lints (CI denies warnings; MSRV 1.89).
+# Broad `pedantic` (1,741 pre-existing) and `missing_docs` (703 pre-existing) are deferred.
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+explicit_into_iter_loop = "warn"
+explicit_iter_loop = "warn"
+filter_map_next = "warn"
+flat_map_option = "warn"
+fn_params_excessive_bools = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+large_futures = "warn"
+macro_use_imports = "warn"
+manual_instant_elapsed = "warn"
+needless_for_each = "warn"
+redundant_else = "warn"
+todo = "warn"
+trivially_copy_pass_by_ref = "warn"
+unimplemented = "warn"

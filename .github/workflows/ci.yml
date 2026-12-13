@@ -52,6 +52,13 @@ jobs:
         if: ${{ !cancelled() && steps.fmt.outcome != 'skipped' }}
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Check rustdoc
+        id: rustdoc
+        if: ${{ !cancelled() && steps.fmt.outcome != 'skipped' }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
       - name: Run tests
         if: ${{ !cancelled() && steps.fmt.outcome != 'skipped' }}
         run: cargo test --locked
@@ -82,13 +89,14 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   links:
-    name: Links in docs
+    name: Build docs and check links
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # Offline: checks relative links and #anchors between the Markdown files, no network.
-      - uses: lycheeverse/lychee-action@v2
+      - uses: taiki-e/install-action@v2
         with:
-          args: --offline --include-fragments --no-progress README.md CONTRIBUTING.md docs
-          fail: true
+          tool: mdbook@0.5.4,lychee@0.24.2
+
+      - name: Check Markdown, rendered pages and LLM guide offline
+        run: bash scripts/check-docs.sh

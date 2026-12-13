@@ -1,39 +1,34 @@
 # Getting started
 
-For new users: install taskvoice, connect it to your servers, and turn your first spoken sentence into a Taskwarrior task and a finding.
+Install taskvoice on macOS or Linux, check which project it sees and choose how to capture your first task.
+
+[Install](#install-taskwarrior) · [Try it without AI](#check-your-project) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Connect an agent](coding-agents.md)
 
 ## Before you begin
 
-You need:
+You need Git, [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x and [Rust](https://rustup.rs) 1.89 or newer to follow this guide. The minimum Rust version is listed in [Cargo.toml](../Cargo.toml). We test on macOS and Ubuntu.
 
-- macOS or Linux. Both are tested (macOS and Ubuntu); other systems are untested.
-- [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x. The first section below installs it.
-- Git, and a Git repository to work in. taskvoice files what you say under that repository's project.
-- Rust, installed with [rustup](https://rustup.rs). The minimum version is `rust-version` in [Cargo.toml](../Cargo.toml).
-- On Linux: a C compiler, `pkg-config` and the ALSA headers. The build section shows the command.
-- A speech-to-text (ASR) server with an OpenAI-compatible `/audio/transcriptions` endpoint.
-- An LLM server with an OpenAI-compatible `/chat/completions` endpoint. Its model must be able to reply in JSON.
-- A microphone, for voice captures. You can skip it: `taskvoice text` takes typed text instead.
-
-Not sure which servers to use? See [Connect your servers](connect-servers.md) before you start.
+You can list tasks, save notes and use the MCP server without configuring a model or microphone.
 
 ## Install Taskwarrior
 
-1. Install Taskwarrior.
+If `task` already works in your terminal, [build taskvoice](#build-taskvoice).
 
-   On macOS:
+1. Install Taskwarrior with the command for your system.
+
+   **macOS with Homebrew**
 
    ```bash
    brew install task
    ```
 
-   On Debian or Ubuntu:
+   **Debian or Ubuntu**
 
    ```bash
    sudo apt install taskwarrior
    ```
 
-2. Run it once so it creates its configuration file, `~/.taskrc`. If it asks whether to create one, answer `yes`.
+2. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`.
 
    ```bash
    task
@@ -41,232 +36,213 @@ Not sure which servers to use? See [Connect your servers](connect-servers.md) be
 
 ## Build taskvoice
 
-1. Clone the repository.
+1. On Linux, install a C compiler, `pkg-config` and the ALSA headers. On Debian or Ubuntu, use the following command.
+
+   ```bash
+   sudo apt install build-essential \
+     pkg-config libasound2-dev
+   ```
+
+2. Clone the repository.
 
    ```bash
    git clone https://github.com/NicolasSchuler/taskwarrior-asr.git
    ```
 
-2. Go into the clone.
+3. Enter the clone.
 
    ```bash
    cd taskwarrior-asr
    ```
 
-3. Linux only: install a C compiler, `pkg-config` and the ALSA headers. On Debian or Ubuntu:
-
-   ```bash
-   sudo apt install build-essential pkg-config libasound2-dev
-   ```
-
-4. Build and install the binary. Cargo puts `taskvoice` in `~/.cargo/bin`, which rustup adds to your `PATH`.
+4. Install the binary. Cargo puts `taskvoice` in `~/.cargo/bin`, which rustup adds to your `PATH`.
 
    ```bash
    cargo install --locked --path .
    ```
 
-5. Check that it runs.
+5. Check that the command prints a version number.
 
    ```bash
    taskvoice --version
    ```
 
-   ```text
-   taskvoice 0.1.0
+## Check your project
+
+1. Open a terminal in a Git repository you work on. If you stay in the clone from the installation step, taskvoice will select the `taskwarrior-asr` project.
+
+2. List the tasks you can work on now. This command makes no task changes.
+
+   ```bash
+   taskvoice today --plain
    ```
+
+   Look for your project in brackets. For example, in the demo repository you’ll see this heading.
+
+   ```text
+   ◆ taskvoice today [paper] · 4 ready
+   ```
+
+   `0 ready` is fine. You may have no open tasks in this project, or they may all be waiting. Outside Git, the list covers all projects. You can [choose a project](projects.md#how-the-project-is-chosen) with `-p PROJECT`, replacing `PROJECT` with its Taskwarrior name.
+
+## Choose a first task
+
+| Goal | Start here |
+| --- | --- |
+| Save a task exactly as you type it | [Direct commands](#save-a-task-directly) |
+| Let a language model propose tasks from text | [Typed capture](#no-microphone) |
+| Dictate tasks and notes | [Voice setup](#run-the-setup-wizard) |
+| Let a coding agent see your tasks | [Connect an agent](coding-agents.md#connect-your-agent) |
+
+### Save a task directly
+
+1. Pick a task you want to keep. `add` writes to Taskwarrior immediately, so replace the example text as needed.
+
+   ```bash
+   taskvoice add "Send the draft" \
+     --due tomorrow
+   ```
+
+2. [Check the result](#see-the-result). You can also [save a finding](daily-use.md#quick-commands-no-ai-needed) with `taskvoice note`. Both commands work without `taskvoice init`.
+
+## No microphone?
+
+Typed capture uses a language model to interpret a sentence. It skips speech-to-text.
+
+1. [Connect just the language model](connect-servers.md#text-only-setup). If it is already configured, continue below.
+2. Run this in an interactive terminal.
+
+   ```bash
+   taskvoice text "Email the reviewers by Friday. The editor needs a PDF."
+   ```
+
+3. [Review the suggestions](#review-your-capture). If you see the whole sentence as one task with a warning, [check the model response](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
+
+> **`taskvoice doctor --skip-mic` still checks both servers.** A failed speech-to-text check does not prevent typed capture. Piped text needs `--yes`, which skips Review. See [running without a terminal](scripting.md#running-without-a-terminal).
 
 ## Run the setup wizard
 
-1. Start the setup wizard.
+For voice capture you need a microphone, speech-to-text and a language model that can return JSON. [Choose compatible servers](connect-servers.md) and [check what they receive](privacy.md#what-leaves-your-machine) before recording.
+
+1. Start the wizard.
 
    ```bash
    taskvoice init
    ```
 
-2. Answer its questions. Each question shows its current answer in brackets; press <kbd>Enter</kbd> to keep it. [Connect your servers](connect-servers.md) has the answers for the tested setup, for OpenAI and for local servers.
+2. Enter the speech-to-text server’s base URL, model and credential. For the credential you can enter the name of an environment variable that holds the key, paste the key or type `none`. Input is hidden. Leave the language hint blank on first setup for automatic detection.
+3. Enter the language model’s base URL, model and credential. Press <kbd>Enter</kbd> to keep a displayed default. If you change servers, enter the new server’s credential. See [API key settings](configuration.md#api-keys) for shared endpoints and overrides.
+4. Choose the default microphone or select a device by number or name.
+5. Choose the finding tag. Keeping `finding` makes the examples below work unchanged. In Kitty, the wizard also offers [overlay shortcuts](integrations.md#kitty-overlay).
+6. If you named an environment variable, set it in the shell that will run taskvoice. [Connect your servers](connect-servers.md#where-api-keys-go) explains how.
 
-   | Section | It asks for |
-   | --- | --- |
-   | Speech-to-Text | Base URL, model, API key, and a language hint (leave it blank to let the server detect the language) |
-   | LLM | Base URL, model and API key |
-   | Microphone | A device number or name from the list it shows, or `default` |
-   | Workflow | The tag that marks findings (default `finding`) |
-
-   - For an API key, type an environment variable name (recommended) or paste the key. What you type is hidden. Press <kbd>Enter</kbd> to accept the displayed default or type `none` to save no key.
-   - If you change servers, enter the key again for the new server. For a shared endpoint, the wizard tells you when it offers the speech-to-text key as the LLM default. See [API keys](configuration.md#api-keys) for runtime overrides.
-   - Inside the Kitty terminal it also asks how overlays close and offers to add Kitty shortcuts; see [Hotkey, Kitty and shell](integrations.md).
-
-3. If you gave an environment variable name, export the key in your shell profile (for example `~/.zshrc` or `~/.bashrc`). Replace `SERVER_API_KEY` with the name you gave and `YOUR_KEY` with the key. The wizard warns you when the variable is not set in the current shell.
-
-   ```bash
-   export SERVER_API_KEY="YOUR_KEY"
-   ```
-
-About the config file the wizard writes:
-
-- It goes to `~/.config/taskvoice/config.toml`. If `XDG_CONFIG_HOME` is set, it goes to `$XDG_CONFIG_HOME/taskvoice/config.toml` instead, and `--config PATH` or `TASKVOICE_CONFIG` picks any other file.
-- Only you can read it.
-- If the file already exists, the wizard asks before rewriting it, because rewriting drops the file's comments and any keys taskvoice does not know. It refuses to touch a file it cannot parse.
-- To edit settings by hand instead, see [Configuration](configuration.md).
+The wizard writes a private [configuration file](configuration.md#the-config-file). Before rewriting an existing file, it asks for confirmation because the rewrite removes comments and unknown settings. It refuses to rewrite an unparseable file.
 
 ## Check your setup
 
-1. Run the checklist.
+1. Run the checklist and say a few words during the microphone check. On macOS, allow your terminal to access the microphone when prompted.
 
    ```bash
    taskvoice doctor
    ```
 
-   It checks your configuration and Taskwarrior, listens to your microphone for a moment (say something during that check), sends a short silent clip to the speech-to-text server and a small prompt to the LLM, and looks at saved captures, the hotkey worker and integrations. It writes no tasks.
+2. Check any row marked ✗. Each one suggests a fix. A ⚠ marks a warning. [Troubleshooting](troubleshooting.md) covers common causes.
 
-   No microphone on this machine? Run `taskvoice doctor --skip-mic` instead.
+The microphone check measures your input locally. The server checks send a short silent clip and a small test prompt. They make no task changes.
 
-2. Fix every row marked ✗. Each one says what to change, and [Troubleshooting](troubleshooting.md) has more. Rows marked ⚠ are warnings; they do not make the check fail.
+<details>
+<summary>What does a successful check look like?</summary>
 
-On macOS, the microphone check may trigger a permission prompt for your terminal app. Allow it, or turn it on later under System Settings → Privacy & Security → Microphone.
-
-This passing run used the tested server setup from [Connect your servers](connect-servers.md) and `taskvoice doctor --skip-mic`. It is trimmed, and the server address is replaced with `YOUR_SERVER`. Without `--skip-mic`, the Microphone row names your input device and its signal level instead.
+This excerpt from a run with `--skip-mic` omits the server address and shortens the details.
 
 ```text
-◆ taskvoice doctor
-
-  ✓ Configuration       using ~/.config/taskvoice/config.toml · …
-  ✓ Taskwarrior         task 3.6.0 (ready) · /opt/homebrew/bin/task
-  ⚠ Microphone          skipped (--skip-mic)
-  ✓ ASR endpoint        transcribed a 1s test clip via https://YOUR_SERVER · model cohere-transcribe-2.0
-  ✓ LLM + JSON          reachable & JSON-compliant (nanbeige4.3-3b) via https://YOUR_SERVER
-  ✓ Captures to retry   none waiting
-  ✓ Hotkey worker       no hotkey captures yet (`taskvoice install hotkey` shows how to set one up)
-  …
+✓ Configuration       …
+✓ Taskwarrior         task 3.6.0 (ready) …
+⚠ Microphone          skipped (--skip-mic)
+✓ ASR endpoint        transcribed …
+✓ LLM + JSON          reachable & JSON-compliant …
+✓ Captures to retry   none waiting
 ```
+
+</details>
 
 ## Make your first capture
 
-A capture is one voice or text input. From it, taskvoice proposes tasks and findings (notes worth keeping, such as a result or a decision) for you to approve.
-
-1. Go to a Git repository you work in. `PATH_TO_YOUR_REPO` is any folder inside it.
-
-   ```bash
-   cd PATH_TO_YOUR_REPO
-   ```
-
-2. Start recording.
+1. [Check the project](#check-your-project) in the terminal where you want to work.
+2. Start the microphone.
 
    ```bash
    taskvoice
    ```
 
-3. Say a task and a finding, for example: "Email the reviewers by Friday. Finding: learning rate 1e-2 diverged on fp16."
-4. Press <kbd>Enter</kbd> to stop. taskvoice transcribes and structures what you said, then opens the Review screen with one card per proposed item.
-5. Optional: press <kbd>x</kbd> to skip an item, <kbd>t</kbd> to switch it between task and finding, or <kbd>e</kbd> to edit everything in your editor.
-6. Press <kbd>Enter</kbd> to commit the items to Taskwarrior.
+3. Say something like “Email the reviewers by Friday. The editor needs a PDF.”
+4. Press <kbd>Enter</kbd> to stop recording and send the audio for transcription. The language model proposes changes based on the transcript and your task context.
 
-taskvoice prints a receipt. This one comes from a `taskvoice text` run with the same words, in a test repository named `paper`, on a Thursday (your IDs, wording and timing will differ):
+### Review your capture
 
-```text
-✓ #5  Email the reviewers  proj:paper · due:Tomorrow
-◆ logged (+finding)  Learning rate 1e-2 diverged on fp16  proj:paper
-  undo: taskvoice undo · 6.0s · llm 5.9s ▲
-```
+1. Check the task, due date and project on each card. A finding is a note you can look up later.
+2. Optional: use <kbd>↑</kbd> and <kbd>↓</kbd> to select a card. With several cards, <kbd>x</kbd> skips one. Press <kbd>t</kbd> to switch a new task to a finding or back, or <kbd>e</kbd> to [edit the draft](capture.md#edit-everything-in-your-editor).
+3. Press <kbd>Enter</kbd> to save every unskipped item. To leave without saving, press <kbd>Esc</kbd> and wait for the [discard prompt](keys.md#discarding) before pressing <kbd>Esc</kbd> again.
 
-The last line shows how to undo the capture and how long processing took; ▲ flags a slow step (see [Troubleshooting](troubleshooting.md) if captures feel slow).
-
-The project (`proj:`) is named after the repository; outside a Git repository, items get no project. See [How the project is chosen](projects.md#how-the-project-is-chosen). To leave Review without saving anything, press <kbd>Esc</kbd>, then <kbd>Esc</kbd> again to confirm (see [Discarding](keys.md#discarding)). More on Review: [The Review screen](capture.md#the-review-screen).
+By default, new tasks and findings can include your original words as an [annotation](capture.md#transcript-annotations). You can edit or remove that text in the draft before saving.
 
 ## See the result
 
-1. List the project's tasks with Taskwarrior. Replace `PROJECT` with the name shown after `proj:` in the receipt.
+Check the receipt for the task ID, project and any warnings. This example output is shortened. The exact wording depends on your model.
+
+```text
+✓ #5  Email the reviewers  proj:paper · due:Fri Dec 11
+◆ logged (+finding)  The editor needs a PDF  proj:paper
+  undo: taskvoice undo
+```
+
+1. List your tasks again.
+
+   ```bash
+   taskvoice today --plain
+   ```
+
+2. Optional: check your open tasks in Taskwarrior itself. Replace `PROJECT` with the name after `proj:` on your receipt.
 
    ```bash
    task project:PROJECT list
    ```
 
-   Output from the same run (tasks 1 to 4 already existed; `[1]` counts the annotation that holds your spoken words):
-
-   ```text
-   ID Age  Project Due        Description                                  Urg
-   -- ---- ------- ---------- -------------------------------------------- ----
-    5    - paper   2026-12-11 Email the reviewers [1]                      10.1
-    1 6s   paper              Fix the tokenizer test                          1
-    2 6s   paper              Write the related-work section                  1
-    3 6s   paper              Rerun the baseline on the new data split        1
-    4 6s   paper              Email the co-authors about the deadline         1
-
-   5 tasks
-   ```
-
-2. List the project's findings.
+3. If you saved a finding, look it up separately. It is stored as a completed task with your finding tag, so it stays out of the open list.
 
    ```bash
    taskvoice findings
    ```
 
-   ```text
-   ◆ Findings (+finding) [paper] · 1 entry
-
-     2026-12-10  Learning rate 1e-2 diverged on fp16
-   ```
-
-Findings do not appear in `task list`: taskvoice stores each finding as a completed task tagged `+finding` (or the tag you chose in `init`).
-
 ## Undo it
 
-1. Preview what undo would revert.
+1. Preview the newest recorded batch **across all projects**.
 
    ```bash
    taskvoice undo --dry-run
    ```
 
-   ```text
-   ⚠ dry-run: Would revert 2 item(s) from batch a67035fe via text:
-     - Email the reviewers
-     - Learning rate 1e-2 diverged on fp16
-   ```
-
-2. Revert it.
+2. Only if the preview matches the changes you want to reverse, run the following command. It acts without asking again.
 
    ```bash
    taskvoice undo
    ```
 
-   ```text
-   ✓ Reverted 2 item(s) from batch a67035fe via text:
-     - Email the reviewers
-     - Learning rate 1e-2 diverged on fp16
-   ```
-
-Undo reverts the newest change first, across all projects, and running it again goes further back. It covers task changes from captures, `add`, `note`, `done`, `today`, `triage` and coding agents (MCP tools), but not file operations such as `meeting delete`, `retry --drop` or `install --apply`. Details: [Undo changes and recover failed captures](undo-and-retry.md).
-
-## No microphone?
-
-Type the capture instead. Review works the same way.
-
-```bash
-taskvoice text "email the reviewers by Friday"
-```
-
-Piped text has no terminal to review on, so it needs `--yes`, which commits without review. See [Captures without review](capture.md#captures-without-review).
+If you discarded the capture or the receipt says undo is unavailable, the preview may show an earlier change. See [Undo and retry](undo-and-retry.md) before proceeding.
 
 ## Update
 
-1. Go to your clone. Replace `PATH_TO_CLONE` with the folder you cloned into.
-
-   ```bash
-   cd PATH_TO_CLONE
-   ```
-
-2. Get the latest changes.
+1. Return to your taskvoice clone.
+2. Pull the latest changes.
 
    ```bash
    git pull
    ```
 
-3. Rebuild and reinstall.
+3. Rebuild and reinstall. Your settings, tasks and saved captures carry over.
 
    ```bash
    cargo install --locked --path .
    ```
-
-Your configuration, tasks and saved captures are kept.
 
 Next: [Capture and review](capture.md) · [Daily commands](daily-use.md) · [Hotkey, Kitty and shell](integrations.md)
