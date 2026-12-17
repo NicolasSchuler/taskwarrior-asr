@@ -59,11 +59,11 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             cross: false
             package_linux: false
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             cross: true
             package_linux: false
           - target: x86_64-unknown-linux-gnu
