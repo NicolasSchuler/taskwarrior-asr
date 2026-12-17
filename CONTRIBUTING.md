@@ -12,7 +12,8 @@ You need:
 
 - Rust 1.89 or newer (the crate uses edition 2024).
 - Taskwarrior (`task`), because many tests run it.
-- On Linux, a C compiler and the ALSA headers. Install them on Ubuntu with `sudo apt-get install build-essential libasound2-dev pkg-config`.
+- On Linux, a C compiler, `cmake`, `pkg-config`, and the ALSA headers. Install them on Ubuntu with `sudo apt-get install build-essential cmake libasound2-dev pkg-config`.
+- Optional: if you use Nix, `nix develop` provides the toolchain, Taskwarrior, and documentation tools via [flake.nix](flake.nix).
 - For `just check`, the [documentation tools](#build-and-preview-the-guides) and `cargo machete`.
 
 CI runs these four commands on Ubuntu and macOS. Run them before you push:
@@ -100,7 +101,7 @@ The same Markdown files serve readers on GitHub and in a searchable [mdBook](htt
 
 4. Open `http://127.0.0.1:3000/`. Check the changed pages at desktop and phone widths, in light and dark themes. Press <kbd>/</kbd> to search. Rebuild after edits and refresh the browser. Stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd>.
 
-[The link preprocessor](scripts/book_links.py) adjusts links for each format. The [build script](scripts/check-docs.sh) packages the Markdown chapters under `docs/` alongside the HTML and copies [llm.txt](llm.txt) to `llms.txt`. Both guide files are checked as Markdown. Checks run offline, so verify changed external destinations separately. Files under `target/` are generated locally.
+[The link preprocessor](scripts/book_links.py) adjusts links for each format. The [build script](scripts/check-docs.sh) packages the Markdown chapters under `docs/` alongside the HTML and copies [llm.txt](llm.txt) to `llms.txt`. Both guide files are checked as Markdown. Checks run offline, so verify changed external destinations separately. Files under `target/` are generated locally. Pushing documentation changes to `master` publishes the site to GitHub Pages via [the Pages workflow](.github/workflows/pages.yml).
 
 ### Where to put changes
 
@@ -127,6 +128,18 @@ Give each kind of fact one home.
 - Link between pages with relative `.md` links, and to files at the repository root with `../`. Do not use mdBook preprocessor syntax such as `{{#include}}`, because GitHub shows it as plain text.
 
 Document a user-visible change in the same commit. For changes to setup or the first capture, also update [README.md](README.md) and [Getting started](docs/getting-started.md). A test checks that paths in `config.example.toml` exist.
+
+## Releasing
+
+Tagged releases (`vX.Y.Z`) are built and published by [the release workflow](.github/workflows/release.yml).
+
+1. Bump `version` in [Cargo.toml](Cargo.toml), update `Cargo.lock` if needed, and run `just check`.
+2. Commit the version bump on `master`, then verify the packaged crate archive with `cargo package --locked`.
+3. Create an annotated tag matching `Cargo.toml` (for example `git tag -a v0.1.0 -m "v0.1.0"`) and push both the commit and tag.
+4. The release workflow verifies the tag and crate archive, builds `.tar.gz` binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`), builds `.deb` and `.rpm` packages on Linux, generates `SHA256SUMS`, and publishes the GitHub Release.
+5. For stable tags (no `-` prerelease suffix), it also runs two optional publish jobs when the corresponding repository secrets are configured:
+   - `HOMEBREW_TAP_TOKEN` (fine-grained PAT with `Contents: Read and write` on `NicolasSchuler/homebrew-tap`): renders `Formula/taskvoice.rb` via [scripts/render_homebrew_formula.py](scripts/render_homebrew_formula.py) and pushes it to `main`.
+   - `CARGO_REGISTRY_TOKEN` (crates.io API token): runs `cargo publish --locked`.
 
 ## Re-recording the README demo
 

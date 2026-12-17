@@ -6,8 +6,56 @@ rust-version = "1.89"
 description = "Turn speech or typed text into Taskwarrior tasks and findings, filed under the Git repo you're in"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/NicolasSchuler/taskwarrior-asr"
 keywords = ["taskwarrior", "voice", "asr", "llm", "mcp"]
 categories = ["command-line-utilities"]
+# Keep config.example.toml and docs/*.md so `cargo test` inside a packaged crate passes,
+# while omitting large media assets and repo-only tooling from the crates.io tarball.
+exclude = [
+    ".agents/",
+    ".github/",
+    "AGENTS.md",
+    "book.toml",
+    "demo/",
+    "deny.toml",
+    "docs/assets/",
+    "flake.lock",
+    "flake.nix",
+    "justfile",
+    "llm.txt",
+    "scripts/",
+    "theme/",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.deb]
+maintainer = "Nicolas Schuler"
+copyright = "2026, taskvoice contributors"
+license-file = ["LICENSE", "0"]
+section = "utils"
+priority = "optional"
+depends = "libc6 (>= 2.35), libasound2 | libasound2t64, taskwarrior"
+assets = [
+    ["target/release/taskvoice", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/taskvoice/README.md", "644"],
+    ["config.example.toml", "usr/share/doc/taskvoice/config.example.toml", "644"],
+]
+
+[package.metadata.generate-rpm]
+auto-req = "builtin"
+assets = [
+    { source = "target/release/taskvoice", dest = "/usr/bin/taskvoice", mode = "755" },
+    { source = "README.md", dest = "/usr/share/doc/taskvoice/README.md", mode = "644", doc = true },
+    { source = "config.example.toml", dest = "/usr/share/doc/taskvoice/config.example.toml", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/taskvoice/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+"/usr/bin/task" = "*"
 
 [dependencies]
 anyhow = "1"

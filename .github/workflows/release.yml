@@ -1,0 +1,283 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tag and crate package
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check tag matches Cargo.toml version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          crate_version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          if [[ "${tag}" != "v${crate_version}" ]]; then
+            echo "::error::Tag ${tag} does not match Cargo.toml version ${crate_version}"
+            exit 1
+          fi
+          prerelease="false"
+          if [[ "${crate_version}" == *-* ]]; then
+            prerelease="true"
+          fi
+          echo "version=${crate_version}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux audio headers (ALSA)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config cmake
+
+      - name: Verify crates.io package archive
+        run: cargo package --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            cross: false
+            package_linux: false
+          - target: x86_64-apple-darwin
+            os: macos-14
+            cross: true
+            package_linux: false
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cross: false
+            package_linux: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            cross: false
+            package_linux: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.cross && matrix.target || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux build dependencies
+        if: matrix.package_linux
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config cmake
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CMAKE_OSX_ARCHITECTURES: ${{ matrix.target == 'x86_64-apple-darwin' && 'x86_64' || '' }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '11.0' || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            cargo build --release --locked --target "${{ matrix.target }}"
+            bin_path="target/${{ matrix.target }}/release/taskvoice"
+          else
+            cargo build --release --locked
+            bin_path="target/release/taskvoice"
+          fi
+          version="${{ needs.verify.outputs.version }}"
+          stage="taskvoice-v${version}-${{ matrix.target }}"
+          mkdir -p "dist" "${stage}"
+          cp "${bin_path}" README.md LICENSE config.example.toml "${stage}/"
+          tar -czf "dist/${stage}.tar.gz" "${stage}"
+
+      - name: Install Linux packaging tools
+        if: matrix.package_linux
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb@3.8.0,cargo-generate-rpm@0.21.1
+
+      - name: Build .deb and .rpm packages
+        if: matrix.package_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo deb --no-build --no-strip
+          cargo generate-rpm
+          cp target/debian/*.deb dist/
+          cp target/generate-rpm/*.rpm dist/
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and Homebrew formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f dist/SHA256SUMS
+          (cd dist && LC_ALL=C sha256sum -- * | sort -k2) > SHA256SUMS
+          mv SHA256SUMS dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          python3 scripts/render_homebrew_formula.py \
+            --version "${{ needs.verify.outputs.version }}" \
+            --checksums dist/SHA256SUMS \
+            --output taskvoice.rb
+
+      - name: Upload rendered Homebrew formula
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: taskvoice.rb
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(--title "${GITHUB_REF_NAME}" --generate-notes)
+          if [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* "${args[@]}"
+          fi
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: [verify, release]
+    if: ${{ needs.verify.outputs.prerelease == 'false' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN
+        id: check
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout NicolasSchuler/homebrew-tap
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: NicolasSchuler/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Download rendered Homebrew formula
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+          path: formula
+
+      - name: Commit and push Formula/taskvoice.rb
+        if: steps.check.outputs.enabled == 'true'
+        working-directory: homebrew-tap
+        run: |
+          set -euo pipefail
+          mkdir -p Formula
+          cp ../formula/taskvoice.rb Formula/taskvoice.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/taskvoice.rb
+          if git diff --cached --quiet; then
+            echo "Formula/taskvoice.rb is already up to date."
+          else
+            git commit -m "taskvoice ${{ needs.verify.outputs.version }}"
+            git push origin main
+          fi
+
+  crates-io:
+    name: Publish to crates.io
+    needs: [verify, release]
+    if: ${{ needs.verify.outputs.prerelease == 'false' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check CARGO_REGISTRY_TOKEN
+        id: check
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -z "${CARGO_REGISTRY_TOKEN}" ]]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN secret is not set; skipping crates.io publish."
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.enabled == 'true'
+
+      - name: Install Rust toolchain
+        if: steps.check.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.enabled == 'true'
+
+      - name: Install Linux audio headers (ALSA)
+        if: steps.check.outputs.enabled == 'true'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config cmake
+
+      - name: Publish crate
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${{ needs.verify.outputs.version }}"
+          status="$(curl -sS -o /dev/null -w '%{http_code}' -A 'taskvoice-release-ci' "https://crates.io/api/v1/crates/taskvoice/${version}")"
+          if [[ "${status}" == "200" ]]; then
+            echo "::notice::taskvoice ${version} is already published on crates.io; skipping."
+            exit 0
+          fi
+          cargo publish --locked

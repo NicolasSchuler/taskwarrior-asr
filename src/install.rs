@@ -148,6 +148,9 @@ pub fn hotkey_snippet(platform: HotkeyPlatform, exe: &Path) -> String {
     out
 }
 
+/// Optional read-only MCP tool allowlist for Antigravity CLI (`settings.json`).
+/// `list_meetings` and `get_meeting` are intentionally omitted so meeting summaries and full
+/// transcripts still require user approval.
 pub const AGY_ALLOWLIST_SNIPPET: &str = r#"{
   "permissions": {
     "allow": [

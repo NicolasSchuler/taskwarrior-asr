@@ -169,10 +169,11 @@ Use the [contribution checks](../CONTRIBUTING.md) on changed targets and run the
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 CI=1 cargo test --locked
 cargo +1.89.0 check --locked --all-targets
 cargo deny check
-lychee --offline --include-fragments README.md CONTRIBUTING.md docs
+bash scripts/check-docs.sh
 ```
 
 Verify supported Ubuntu and macOS builds. Report mocked coverage separately from live provider, microphone, desktop, and hotkey testing. Keep user data and unrelated working changes intact throughout the migration.

@@ -45,11 +45,13 @@ This demo runs taskvoice against a temporary Taskwarrior database with simulated
 
 ## Install
 
-[Install on macOS or Linux](docs/getting-started.md). Already have [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x, Rust 1.89 or newer and the [build tools](docs/getting-started.md#build-taskvoice)? Run this from the root of your clone.
+On macOS or Linux with [Homebrew](https://brew.sh/), install taskvoice and Taskwarrior together:
 
 ```bash
-cargo install --locked --path .
+brew install NicolasSchuler/tap/taskvoice
 ```
+
+Or install via Cargo (`cargo install --locked taskvoice` / `cargo binstall taskvoice`), download a `.tar.gz`, `.deb`, or `.rpm` from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases), use Nix, or [build from source](docs/getting-started.md#build-taskvoice) (requires [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x and Rust 1.89+). See [Getting started](docs/getting-started.md) for details.
 
 <a name="quick-start"></a>
 

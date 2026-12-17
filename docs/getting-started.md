@@ -2,17 +2,77 @@
 
 Install taskvoice on macOS or Linux, check which project it sees and choose how to capture your first task.
 
-[Install](#install-taskwarrior) · [Try it without AI](#check-your-project) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Connect an agent](coding-agents.md)
+[Install](#install-taskvoice) · [Try it without AI](#check-your-project) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Connect an agent](coding-agents.md)
 
 ## Before you begin
 
-You need Git, [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x and [Rust](https://rustup.rs) 1.89 or newer to follow this guide. The minimum Rust version is listed in [Cargo.toml](../Cargo.toml). We test on macOS and Ubuntu.
+You need Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x (installed automatically by Homebrew, `.deb`/`.rpm` packages, and Nix). Building from source also requires [Rust](https://rustup.rs) 1.89 or newer, as listed in [Cargo.toml](../Cargo.toml). We test on macOS and Ubuntu.
 
 You can list tasks, save notes and use the MCP server without configuring a model or microphone.
 
+## Install taskvoice
+
+Choose an installation method for your system.
+
+### Homebrew (macOS and Linux)
+
+1. Install taskvoice and Taskwarrior together.
+
+   ```bash
+   brew install NicolasSchuler/tap/taskvoice
+   ```
+
+2. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`.
+
+   ```bash
+   task
+   ```
+
+3. Check that taskvoice prints a version number, then [check your project](#check-your-project).
+
+   ```bash
+   taskvoice --version
+   ```
+
+### Prebuilt binaries, `.deb` and `.rpm`
+
+Download the archive or package for your platform from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases) and verify it against `SHA256SUMS`. Replace `VERSION` with the release number (for example `0.1.0`) and `ARCH` with your package architecture (`amd64` or `arm64` for `.deb`; `x86_64` or `aarch64` for `.rpm`).
+
+- **Debian or Ubuntu (`.deb`):** `sudo apt install ./taskvoice_VERSION-1_ARCH.deb` (installs Taskwarrior and ALSA libraries automatically).
+- **Fedora, RHEL or openSUSE (`.rpm`):** `sudo dnf install ./taskvoice-VERSION-1.ARCH.rpm` (or `sudo zypper install ./taskvoice-VERSION-1.ARCH.rpm` on openSUSE).
+- **Tarballs (`.tar.gz`):** extract `taskvoice` onto your `PATH` and [install Taskwarrior](#install-taskwarrior) if needed.
+
+### Cargo or `cargo-binstall`
+
+Install [Taskwarrior](#install-taskwarrior) first. On Linux, compiling from source also needs the C/ALSA headers from [Build taskvoice](#build-taskvoice); `cargo-binstall` downloads the prebuilt release binary instead.
+
+```bash
+cargo install --locked taskvoice
+```
+
+Or with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
+
+```bash
+cargo binstall taskvoice
+```
+
+### Nix
+
+Try taskvoice without installing:
+
+```bash
+nix run github:NicolasSchuler/taskwarrior-asr -- --version
+```
+
+Or add taskvoice (with Taskwarrior included) to your profile:
+
+```bash
+nix profile install github:NicolasSchuler/taskwarrior-asr#taskvoice
+```
+
 ## Install Taskwarrior
 
-If `task` already works in your terminal, [build taskvoice](#build-taskvoice).
+If you installed taskvoice with Homebrew, `.deb`, `.rpm`, or Nix, or if `task` already works in your terminal, skip ahead to [Check your project](#check-your-project) or [Build taskvoice](#build-taskvoice).
 
 1. Install Taskwarrior with the command for your system.
 
@@ -36,11 +96,11 @@ If `task` already works in your terminal, [build taskvoice](#build-taskvoice).
 
 ## Build taskvoice
 
-1. On Linux, install a C compiler, `pkg-config` and the ALSA headers. On Debian or Ubuntu, use the following command.
+1. On Linux, install a C compiler, `cmake`, `pkg-config` and the ALSA headers. On Debian or Ubuntu, use the following command.
 
    ```bash
    sudo apt install build-essential \
-     pkg-config libasound2-dev
+     cmake pkg-config libasound2-dev
    ```
 
 2. Clone the repository.
@@ -232,17 +292,11 @@ If you discarded the capture or the receipt says undo is unavailable, the previe
 
 ## Update
 
-1. Return to your taskvoice clone.
-2. Pull the latest changes.
+Your settings, tasks and saved captures carry over between versions.
 
-   ```bash
-   git pull
-   ```
-
-3. Rebuild and reinstall. Your settings, tasks and saved captures carry over.
-
-   ```bash
-   cargo install --locked --path .
-   ```
+- **Homebrew:** `brew upgrade NicolasSchuler/tap/taskvoice`
+- **Cargo:** `cargo install --locked taskvoice` (or `cargo binstall taskvoice`)
+- **Nix:** `nix profile upgrade taskvoice`
+- **From source:** in your clone, run `git pull` followed by `cargo install --locked --path .`
 
 Next: [Capture and review](capture.md) · [Daily commands](daily-use.md) · [Hotkey, Kitty and shell](integrations.md)

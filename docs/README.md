@@ -53,7 +53,7 @@ For the options of a specific command, replace `COMMAND` in `taskvoice COMMAND -
 
 ## Development
 
-[Contributing](../CONTRIBUTING.md) · [Build the searchable guides](../CONTRIBUTING.md#build-and-preview-the-guides) · [Architecture](architecture.md) · [Performance and tests](performance-and-test-plan.md)
+[Contributing](../CONTRIBUTING.md) · [Build the searchable guides](../CONTRIBUTING.md#build-and-preview-the-guides) · [Architecture](architecture.md) · [Architecture plan](architecture-plan.md) · [Performance and tests](performance-and-test-plan.md)
 
 Download the taskvoice magpie as an [SVG](assets/taskvoice.svg), a [transparent PNG](assets/taskvoice-transparent.png) or a [PNG on navy](assets/taskvoice.png).
 

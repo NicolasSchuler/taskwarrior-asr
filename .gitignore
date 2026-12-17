@@ -2,3 +2,22 @@
 *.wav
 .DS_Store
 .taskvoice/
+
+# Local environment and secret files
+.env
+.env.*
+
+# Python tooling caches (scripts/)
+__pycache__/
+*.py[cod]
+.ruff_cache/
+
+# Coverage, profiling, Nix, and demo recording artifacts
+*.profraw
+*.profdata
+lcov.info
+flamegraph.svg
+perf.data*
+*.cast
+/result
+/result-*

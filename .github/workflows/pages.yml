@@ -1,0 +1,72 @@
+name: Docs (GitHub Pages)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "docs/**"
+      - "theme/**"
+      - "book.toml"
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "AGENTS.md"
+      - ".agents/reviews/**"
+      - "llm.txt"
+      - "scripts/book_links.py"
+      - "scripts/check-docs.sh"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build mdBook site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@0.5.4,lychee@0.24.2
+
+      - name: Build site and verify offline links
+        run: bash scripts/check-docs.sh
+
+      - name: Rebuild site with GitHub Pages base path
+        env:
+          MDBOOK_OUTPUT__HTML__SITE_URL: ${{ steps.pages.outputs.base_path }}/
+        run: |
+          set -euo pipefail
+          mdbook build
+          site=target/book/html
+          mkdir -p "$site/docs"
+          cp target/book/markdown/*.md "$site/docs/"
+          cp llm.txt "$site/llms.txt"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/book/html
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
