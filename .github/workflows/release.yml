@@ -51,28 +51,27 @@ jobs:
         run: cargo package --locked
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - name: macos
             os: macos-latest
-            cross: false
+            targets: "aarch64-apple-darwin x86_64-apple-darwin"
+            rustup_targets: "x86_64-apple-darwin"
             package_linux: false
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            cross: true
-            package_linux: false
-          - target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
             os: ubuntu-22.04
-            cross: false
+            targets: "x86_64-unknown-linux-gnu"
+            rustup_targets: ""
             package_linux: true
-          - target: aarch64-unknown-linux-gnu
+          - name: linux-aarch64
             os: ubuntu-22.04-arm
-            cross: false
+            targets: "aarch64-unknown-linux-gnu"
+            rustup_targets: ""
             package_linux: true
 
     steps:
@@ -81,35 +80,40 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.cross && matrix.target || '' }}
+          targets: ${{ matrix.rustup_targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.name }}
 
       - name: Install Linux build dependencies
         if: matrix.package_linux
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config cmake
 
-      - name: Build release binary
+      - name: Build release binaries
         shell: bash
-        env:
-          CMAKE_OSX_ARCHITECTURES: ${{ matrix.target == 'x86_64-apple-darwin' && 'x86_64' || '' }}
-          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '11.0' || '' }}
         run: |
           set -euo pipefail
-          if [[ "${{ matrix.cross }}" == "true" ]]; then
-            cargo build --release --locked --target "${{ matrix.target }}"
-            bin_path="target/${{ matrix.target }}/release/taskvoice"
-          else
-            cargo build --release --locked
-            bin_path="target/release/taskvoice"
-          fi
           version="${{ needs.verify.outputs.version }}"
-          stage="taskvoice-v${version}-${{ matrix.target }}"
-          mkdir -p "dist" "${stage}"
-          cp "${bin_path}" README.md LICENSE config.example.toml "${stage}/"
-          tar -czf "dist/${stage}.tar.gz" "${stage}"
+          mkdir -p dist
+          for target in ${{ matrix.targets }}; do
+            if [[ "${target}" == "x86_64-apple-darwin" ]]; then
+              CMAKE_OSX_ARCHITECTURES=x86_64 MACOSX_DEPLOYMENT_TARGET=11.0 \
+                cargo build --release --locked --target "${target}"
+              bin_path="target/${target}/release/taskvoice"
+            elif [[ "${RUNNER_OS}" == "macOS" ]]; then
+              MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked
+              bin_path="target/release/taskvoice"
+            else
+              cargo build --release --locked
+              bin_path="target/release/taskvoice"
+            fi
+            stage="taskvoice-v${version}-${target}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}"
+            cp "${bin_path}" README.md LICENSE config.example.toml "${stage}/"
+            tar -czf "dist/${stage}.tar.gz" "${stage}"
+          done
 
       - name: Install Linux packaging tools
         if: matrix.package_linux
@@ -130,7 +134,7 @@ jobs:
       - name: Upload target artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 

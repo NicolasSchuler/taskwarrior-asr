@@ -39,6 +39,11 @@ license-file = ["LICENSE", "0"]
 section = "utils"
 priority = "optional"
 depends = "libc6 (>= 2.35), libasound2 | libasound2t64, taskwarrior"
+extended-description = """\
+taskvoice is a terminal application and local stdio MCP server for Taskwarrior. \
+Speak or type to propose tasks, capture searchable findings, update existing tasks, \
+plan your day, ask questions about past work, and turn meetings into Markdown notes \
+and action items—automatically scoped to the Git repository you are in."""
 assets = [
     ["target/release/taskvoice", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/taskvoice/README.md", "644"],
