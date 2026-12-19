@@ -136,9 +136,9 @@ Tagged releases (`vX.Y.Z`) are built and published by [the release workflow](.gi
 1. Bump `version` in [Cargo.toml](Cargo.toml), update `Cargo.lock` if needed, and run `just check`.
 2. Commit the version bump on `master`, then verify the packaged crate archive with `cargo package --locked`.
 3. Create an annotated tag matching `Cargo.toml` (for example `git tag -a v0.1.0 -m "v0.1.0"`) and push both the commit and tag.
-4. The release workflow verifies the tag and crate archive, builds `.tar.gz` binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`), builds `.deb` and `.rpm` packages on Linux, generates `SHA256SUMS`, and publishes the GitHub Release.
+4. The release workflow verifies the tag, lints, tests, and crate archive, builds `.tar.gz` binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`), builds `.deb` and `.rpm` packages on Linux, generates `SHA256SUMS`, attests build provenance, and publishes the GitHub Release.
 5. For stable tags (no `-` prerelease suffix), it also runs two optional publish jobs when the corresponding repository secrets are configured:
-   - `HOMEBREW_TAP_TOKEN` (fine-grained PAT with `Contents: Read and write` on `NicolasSchuler/homebrew-tap`): renders `Formula/taskvoice.rb` via [scripts/render_homebrew_formula.py](scripts/render_homebrew_formula.py) and pushes it to `main`.
+   - `HOMEBREW_TAP_TOKEN` (fine-grained PAT with `Contents: Read and write` and `Pull requests: Read and write` on `NicolasSchuler/homebrew-tap`): renders `Formula/taskvoice.rb` via [scripts/render_homebrew_formula.py](scripts/render_homebrew_formula.py) and opens or updates a pull request against `main`.
    - `CARGO_REGISTRY_TOKEN` (crates.io API token): runs `cargo publish --locked`.
 
 ## Re-recording the README demo

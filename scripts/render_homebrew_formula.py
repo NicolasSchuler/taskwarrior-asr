@@ -54,8 +54,13 @@ def render_formula(version: str, checksums: dict[str, str]) -> str:
     return f'''class Taskvoice < Formula
   desc "Voice and text task capture for Taskwarrior, scoped to your Git repo"
   homepage "{REPO_URL}"
-  license "MIT"
   version "{version}"
+  license "MIT"
+
+  livecheck do
+    url :stable
+    strategy :github_latest
+  end
 
   depends_on "task"
 
@@ -72,8 +77,6 @@ def render_formula(version: str, checksums: dict[str, str]) -> str:
   end
 
   on_linux do
-    depends_on "alsa-lib"
-
     on_arm do
       url "{archive_url("aarch64-unknown-linux-gnu")}"
       sha256 "{sha_for("aarch64-unknown-linux-gnu")}"
@@ -83,6 +86,8 @@ def render_formula(version: str, checksums: dict[str, str]) -> str:
       url "{archive_url("x86_64-unknown-linux-gnu")}"
       sha256 "{sha_for("x86_64-unknown-linux-gnu")}"
     end
+
+    depends_on "alsa-lib"
   end
 
   def install
