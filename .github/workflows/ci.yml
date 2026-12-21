@@ -142,13 +142,18 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install actionlint
-        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
-        with:
-          tool: actionlint@1.7.12
-
-      - name: Run actionlint
-        run: actionlint
+      - name: Lint GitHub Actions workflows with actionlint
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/actionlint.tar.gz"
+          curl -fsSL \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            -o "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$tmp_dir" actionlint
+          "$tmp_dir/actionlint"
 
       - name: Run zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
