@@ -54,7 +54,6 @@ def render_formula(version: str, checksums: dict[str, str]) -> str:
     return f'''class Taskvoice < Formula
   desc "Voice and text task capture for Taskwarrior, scoped to your Git repo"
   homepage "{REPO_URL}"
-  version "{version}"
   license "MIT"
 
   livecheck do
