@@ -148,6 +148,7 @@ pub struct Config {
     pub behavior: BehaviorConfig,
     pub meeting: MeetingConfig,
     pub ask: AskConfig,
+    pub agents: AgentsConfig,
 }
 
 /// `[asr]`: the OpenAI-compatible speech-to-text endpoint (`POST {base_url}/audio/transcriptions`).
@@ -745,6 +746,14 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE",
     ),
     ("ask.context_chars", "TASKVOICE_ASK_CONTEXT_CHARS"),
+    (
+        "agents.harvest_sessions",
+        "TASKVOICE_AGENTS_HARVEST_SESSIONS",
+    ),
+    (
+        "agents.harvest_max_chars",
+        "TASKVOICE_AGENTS_HARVEST_MAX_CHARS",
+    ),
 ];
 
 /// Variables whose blank value deliberately clears a setting (every other blank variable counts
@@ -1060,6 +1069,48 @@ impl AskConfig {
     }
 }
 
+/// `[agents]`: what taskvoice does with coding agents' sessions (`taskvoice harvest`). Only in
+/// your own config file: a repository's `.taskvoice.toml` cannot turn it on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgentsConfig {
+    /// Let `taskvoice harvest`, run by a coding agent's session-end hook (`taskvoice install
+    /// claude-harvest`), send the end of the session's conversation to your LLM and queue the
+    /// findings and tasks it proposes in the inbox for Review. Off by default: the conversation
+    /// leaves your computer when the LLM is remote. Env: `TASKVOICE_AGENTS_HARVEST_SESSIONS`.
+    pub harvest_sessions: bool,
+    /// Characters of conversation `harvest` sends: the newest messages of you and the agent, without
+    /// tool calls, tool output or anything that looks like a key. Between
+    /// [`MIN_HARVEST_CHARS`] and [`MAX_HARVEST_CHARS`]; values outside count as the nearer one.
+    /// Default 12000. Env: `TASKVOICE_AGENTS_HARVEST_MAX_CHARS`.
+    pub harvest_max_chars: u64,
+}
+
+/// The smallest `agents.harvest_max_chars` taken into account.
+pub const MIN_HARVEST_CHARS: u64 = 1_000;
+/// The largest `agents.harvest_max_chars` taken into account.
+pub const MAX_HARVEST_CHARS: u64 = 50_000;
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            harvest_sessions: false,
+            harvest_max_chars: 12_000,
+        }
+    }
+}
+
+impl AgentsConfig {
+    /// `harvest_max_chars`, kept between [`MIN_HARVEST_CHARS`] and [`MAX_HARVEST_CHARS`].
+    pub fn harvest_budget(&self) -> usize {
+        usize::try_from(
+            self.harvest_max_chars
+                .clamp(MIN_HARVEST_CHARS, MAX_HARVEST_CHARS),
+        )
+        .unwrap_or(usize::MAX)
+    }
+}
+
 /// Resolves the XDG-consistent config directory (`~/.config/taskvoice`).
 pub fn config_dir() -> Result<PathBuf, ConfigError> {
     config_dir_with(|k| std::env::var(k).ok(), home_dir()?)
@@ -1310,6 +1361,10 @@ impl Config {
             ask: AskConfig {
                 context_chars: 8_000,
             },
+            agents: AgentsConfig {
+                harvest_sessions: true,
+                harvest_max_chars: 20_000,
+            },
         }
     }
 
@@ -1365,6 +1420,7 @@ impl Config {
         env.vocabulary(&mut self.vocabulary);
         env.meeting(&mut self.meeting);
         env.ask(&mut self.ask);
+        env.agents(&mut self.agents);
         self.normalize();
         env.warnings
     }
@@ -1641,6 +1697,21 @@ impl EnvOverrides<'_> {
         set(
             &mut meeting.system_audio_device,
             self.text("TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE").map(Some),
+        );
+    }
+
+    fn agents(&mut self, agents: &mut AgentsConfig) {
+        set(
+            &mut agents.harvest_sessions,
+            self.flag("TASKVOICE_AGENTS_HARVEST_SESSIONS"),
+        );
+        set(
+            &mut agents.harvest_max_chars,
+            self.parsed(
+                "TASKVOICE_AGENTS_HARVEST_MAX_CHARS",
+                "a whole number of characters",
+                parse_u64,
+            ),
         );
     }
 

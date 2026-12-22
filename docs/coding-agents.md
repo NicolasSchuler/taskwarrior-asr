@@ -202,6 +202,30 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 - **No inbox tag.** `behavior.inbox_tag` is never added to tasks or findings created through MCP.
 - **Order and speed.** The server answers calls one at a time, in the order they arrive, so two writes never overlap and a read sent after a write sees it. It remembers each folder's Git repository, branch and commit between calls and checks a few files to see that they are unchanged. It runs `git` again after a commit, a branch switch, a repository created or removed, or one minute. `.taskvoice.toml` is read on every call.
 
+## Keep what a session found
+
+A long agent session finds things worth keeping: why an approach failed, which setting fixed a test, what is still left to do. `taskvoice harvest` reads the end of the session when it ends and proposes those as findings and tasks in the [inbox](capture.md#review-captures-later-the-inbox). Nothing reaches Taskwarrior until you open them with `taskvoice inbox` and confirm in Review.
+
+It is off by default, because it sends the conversation to your LLM. Allow it in your own config (a repository's `.taskvoice.toml` cannot), then add the hook:
+
+```bash
+taskvoice config set agents.harvest_sessions true
+taskvoice install claude-harvest           # print the Claude Code hook
+taskvoice install claude-harvest --apply   # add it to ~/.claude/settings.json
+taskvoice install codex-harvest --apply    # or to ~/.codex/hooks.json
+```
+
+`--apply` adds a `SessionEnd` hook that runs `taskvoice harvest --agent claude` (or `codex`), keeps the rest of the file, and saves the previous version next to it as `settings.json.taskvoice.bak`. Codex runs a new hook only after you review and trust it in `/hooks`.
+
+When a session ends, the hook returns at once and a background process does the rest:
+
+- It reads at most the last 4 MB of the agent's transcript and keeps the newest messages you and the agent wrote, up to `agents.harvest_max_chars` characters (12,000 by default). Tool calls, tool output, the agent's reasoning, context the agent inserted and a subagent's messages are left out, and words that look like keys or passwords are replaced by `[redacted]`.
+- It sends that text to your LLM the way a capture is sent, with the project's open tasks, and asks only for findings and follow-up tasks worth keeping.
+- It queues new findings and tasks in the inbox as `From a Claude Code session`; a proposal to complete or change an existing task is left out. An empty or unhelpful session queues nothing.
+- Every step and problem goes to `worker.log` in the state directory, never to the agent's screen, and never with the conversation or the proposals.
+
+Neither agent promises that its transcript format stays the same, so a later version of an agent may leave `harvest` with nothing to read until taskvoice follows it.
+
 ## Agents without MCP
 
 `taskvoice context` prints the same kind of brief as plain Markdown without colors. An agent that can run shell commands can call it, or you can paste its output into a chat.

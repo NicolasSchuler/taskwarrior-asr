@@ -22,6 +22,7 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 | Voice or text capture, including the hotkey, retries from audio or a transcript, and opening a capture in the inbox whose words are not structured yet | LLM | Text, date, time, a short calendar, project, finding and repository tags, the repository's `language` if set, vocabulary, instructions, project and tag names, and relevant open tasks (ID, description, due date) |
 | `ask` | LLM | The question, plus a selection of open tasks, recently completed tasks and findings, with their annotations, up to `ask.context_chars` characters: the most urgent open tasks, then those matching the question's keywords, then the rest while there is room |
 | `ask` with `llm.embedding_model` set (off by default), when not everything fits in `ask.context_chars` | LLM server's `/embeddings` | The question and, unless already cached, the description and annotations of every open task, recently completed task and finding in scope (at most 256 per question), with the embedding model's name. See [Search by meaning](daily-use.md#search-by-meaning) |
+| `taskvoice harvest`, run by a coding agent's session-end hook, only with `agents.harvest_sessions = true` in your own config (off by default) | LLM | The newest messages you and the agent wrote in that session, up to `agents.harvest_max_chars` characters (12,000 by default), without tool calls, tool output, the agent's reasoning, context the agent inserted, or words that look like keys or passwords; with the same task snapshot, repository text and instructions a capture sends. See [Keep what a session found](coding-agents.md#keep-what-a-session-found) |
 | `digest --summarize` | LLM | Descriptions of recently completed tasks and findings, a few counts and the project name |
 | A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript (with `Speaker N` labels when the server told speakers apart), the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
 | `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models; with `llm.embedding_model` set, also the words "taskvoice doctor" to `/embeddings` |
@@ -56,6 +57,8 @@ These limits can change between versions.
 | `doctor` audio check | One second of silence |
 
 ## Coding agents
+
+A [session-end hook](coding-agents.md#keep-what-a-session-found) that runs `taskvoice harvest` reads the agent's own transcript of the session and, only once you allow it, sends its end to your LLM (see the table above). What it proposes waits in the inbox, which keeps only a label such as "From a Claude Code session" and the proposals, never the conversation; `worker.log` notes what it did without either.
 
 `taskvoice mcp` communicates with the client that launched it over standard input and output. It never records audio or contacts your model servers. A connected client sees everything its tool calls, prompts, resources and completions return and may send this information to a cloud provider.
 

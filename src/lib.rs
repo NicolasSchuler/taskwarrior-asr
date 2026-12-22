@@ -392,6 +392,9 @@ impl<'a> Session<'a> {
             Some(Command::Pause(args)) => commands::run_pause_flow(request, output, args),
             Some(Command::Resume(args)) => commands::run_resume_flow(request, output, args),
             Some(Command::Mcp(args)) => self.mcp(args, sigterm_rx).await,
+            Some(Command::HarvestWorker(args)) => {
+                commands::harvest::run_harvest_worker(request, args).await
+            }
             Some(Command::Doctor(args)) => self.doctor(args).await,
             Some(Command::Install(args)) => install_command(args),
             Some(
@@ -400,7 +403,8 @@ impl<'a> Session<'a> {
                 | Command::Trust(_)
                 | Command::Completions(_)
                 | Command::Man(_)
-                | Command::Try,
+                | Command::Try
+                | Command::Harvest(_),
             ) => {
                 unreachable!("runs before Config::load")
             }
@@ -618,6 +622,8 @@ async fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
         Some(Command::Man(args)) => generate::run_man(args.dir.as_deref()),
         // Its tour loads the practice config in a process of its own.
         Some(Command::Try) => commands::tour::run_try(cli.plain).await,
+        // Run by an agent's hook: a config that does not load is noted in worker.log only.
+        Some(Command::Harvest(args)) => commands::harvest::run_harvest(cli, args.agent),
         _ => unreachable!("Command::policy sends no other command here"),
     };
     stopped_by_signal(output_no_longer_read(result, signals), signals)

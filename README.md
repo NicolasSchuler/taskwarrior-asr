@@ -79,6 +79,7 @@ Look for the project name in brackets. An empty list is fine.
 - [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. Your language model proposes changes for Review.
 - [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. Connect speech-to-text and a language model first: `taskvoice init` lists servers running on this computer and common providers, and tests the connection before saving. You can also [summarize meetings](docs/meetings.md).
 - [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), or print a project brief with `taskvoice context`. Neither requires a model server in taskvoice.
+- [Keep what an agent session found](docs/coding-agents.md#keep-what-a-session-found): an opt-in session-end hook proposes its findings and open tasks in the inbox for Review.
 
 For typed or voice captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` skip Review.
 

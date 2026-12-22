@@ -1,5 +1,6 @@
 //! The inbox: captures that wait for a person to review them instead of being written to
-//! Taskwarrior at once (`behavior.hotkey_inbox`, `toggle --inbox`, `taskvoice import`).
+//! Taskwarrior at once (`behavior.hotkey_inbox`, `toggle --inbox`, `taskvoice import`,
+//! `taskvoice harvest`).
 //!
 //! An entry lives in the retry store's `failed/` folder as `<name>.inbox.json` with the usual
 //! `.meta.json` sidecar (stage `inbox`), so it shares its claims (`RetryClaim`), its lock
@@ -44,6 +45,8 @@ pub enum InboxSource {
     Hotkey,
     /// An audio file `taskvoice import` took from a folder.
     Import,
+    /// A coding agent's session, proposed by `taskvoice harvest`.
+    Agent,
     /// A source a newer version wrote.
     Other(String),
 }
@@ -53,6 +56,7 @@ impl InboxSource {
         match self {
             Self::Hotkey => "hotkey",
             Self::Import => "import",
+            Self::Agent => "agent",
             Self::Other(source) => source,
         }
     }
@@ -63,6 +67,7 @@ impl From<String> for InboxSource {
         match source.as_str() {
             "hotkey" => Self::Hotkey,
             "import" => Self::Import,
+            "agent" => Self::Agent,
             _ => Self::Other(source),
         }
     }

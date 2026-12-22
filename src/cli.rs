@@ -502,6 +502,20 @@ pub enum Command {
     #[command(after_help = MCP_EXAMPLES)]
     Mcp(McpArgs),
 
+    /// Propose findings from a coding agent's session (a hook runs it).
+    ///
+    /// Run by a coding agent's session-end hook (`taskvoice install claude-harvest` or
+    /// `codex-harvest`) with the hook's input on stdin. When `agents.harvest_sessions` is on, it
+    /// sends the end of the session's conversation to your LLM and queues the findings and tasks
+    /// it proposes in the inbox for Review; nothing reaches Taskwarrior before that. It returns
+    /// at once and notes in worker.log what it did.
+    #[command(after_help = HARVEST_EXAMPLES)]
+    Harvest(HarvestArgs),
+
+    /// Internal: the background worker `taskvoice harvest` starts.
+    #[command(name = "_harvest", hide = true)]
+    HarvestWorker(HarvestWorkerArgs),
+
     /// Print or install hotkey, shell, terminal and agent setups.
     ///
     /// Prints the setup for a terminal, your shell, a global hotkey or a coding agent; with
@@ -541,6 +555,16 @@ Examples:
 Spellings are kept in spellings.json in the state directory and sent only as
 vocabulary hints. `behavior.remember_spellings = false` stops using them
 without deleting them.";
+
+const HARVEST_EXAMPLES: &str = "\
+Examples:
+  taskvoice config set agents.harvest_sessions true   Allow it (off by default)
+  taskvoice install claude-harvest --apply            Add the Claude Code hook
+  taskvoice install codex-harvest                     Print the Codex hook
+  taskvoice inbox                                     Review what it proposed
+
+Only messages of you and the agent are sent, without tool calls, tool output or
+anything that looks like a key. See docs/coding-agents.md.";
 
 const COMPLETIONS_EXAMPLES: &str = "\
 Examples:
@@ -735,6 +759,20 @@ impl Command {
             },
             Self::Mcp(_) => CommandPolicy {
                 signals: Signals::Shutdown,
+                ..CommandPolicy::PLAIN
+            },
+            // Run by an agent's hook: loads the config itself, so that one which does not load
+            // is noted in worker.log, starts the worker and returns.
+            Self::Harvest(_) => CommandPolicy {
+                detached: true,
+                prints_config_warnings: false,
+                ..before_config
+            },
+            // Sends the session's end and the repository's approved text to the model, detached.
+            Self::HarvestWorker(_) => CommandPolicy {
+                sends_repository_text: true,
+                detached: true,
+                prints_config_warnings: false,
                 ..CommandPolicy::PLAIN
             },
             Self::Findings(_)
@@ -1081,6 +1119,50 @@ pub struct DoneArgs {
     /// are missing, is never completed without asking.
     #[arg(long)]
     pub first: bool,
+}
+
+/// The coding agent whose session `taskvoice harvest` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HarvestAgent {
+    /// Claude Code (`SessionEnd` hook).
+    Claude,
+    /// OpenAI Codex (`SessionEnd` hook).
+    Codex,
+}
+
+impl HarvestAgent {
+    /// The agent's name for people.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    /// The value of `--agent`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct HarvestArgs {
+    /// The agent whose hook runs this.
+    #[arg(long, value_enum, value_name = "AGENT")]
+    pub agent: HarvestAgent,
+}
+
+#[derive(Debug, Args)]
+pub struct HarvestWorkerArgs {
+    #[arg(long, value_enum)]
+    pub agent: HarvestAgent,
+
+    /// The session's transcript, as the hook named it.
+    #[arg(long, value_name = "PATH")]
+    pub transcript: PathBuf,
 }
 
 /// Limits for `taskvoice mcp`, enforced on every call (not only by hiding tools).
@@ -1760,7 +1842,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "man",
         ],
     ),
-    ("Agents & scripting", &["mcp", "context"]),
+    ("Agents & scripting", &["mcp", "context", "harvest"]),
 ];
 
 /// Every global option, by argument ID. A command's help lists only those its entry in
@@ -1881,6 +1963,7 @@ const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
     ("trust", &["yes", "plain", "json"]),
     ("install", &[]),
     ("mcp", &["project", "no_project", "config"]),
+    ("harvest", &["project", "no_project", "config"]),
     ("try", &["plain"]),
     ("completions", &[]),
     ("man", &[]),
@@ -3028,7 +3111,7 @@ mod tests {
     fn no_command_or_alias_is_hidden_except_the_internal_ones() {
         fn check(cmd: &clap::Command) {
             for sub in cmd.get_subcommands() {
-                if ["_capture-worker", "_try-tour"].contains(&sub.get_name()) {
+                if ["_capture-worker", "_try-tour", "_harvest"].contains(&sub.get_name()) {
                     assert!(sub.is_hide_set());
                     continue;
                 }

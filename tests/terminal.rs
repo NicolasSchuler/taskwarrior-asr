@@ -1283,6 +1283,78 @@ fn correcting_a_misheard_term_in_the_editor_offers_to_remember_it() {
     assert!(!env.state_dir.join("spellings.json").exists());
 }
 
+/// FEAT-13: what `taskvoice harvest` proposed from an agent session opens in Review like any
+/// inbox capture, and only confirming it writes the tasks, which name the session they came from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harvested_session_waits_in_the_inbox_until_review_confirms_it() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            support::chat_reply(
+                r#"{"items":[{"kind":"finding","description":"Pinning tokenizer v1 fixed the BPE test","project":null,"due":null,"priority":null,"tags":[]},{"kind":"todo","description":"Report the BPE change upstream","project":null,"due":null,"priority":null,"tags":[]}]}"#,
+            ),
+        ))
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&env.config_path)
+        .unwrap();
+    writeln!(config, "\n[agents]\nharvest_sessions = true").unwrap();
+    let transcript = env._tmp.path().join("rollout.jsonl");
+    write(
+        &transcript,
+        serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "Pinning tokenizer v1 fixed it."}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    // The worker `harvest` starts, run in the foreground here.
+    let worker = env
+        .cmd()
+        .args(["_harvest", "--agent", "codex", "--transcript"])
+        .arg(&transcript)
+        .output()
+        .unwrap();
+    assert!(worker.status.success(), "{worker:?}");
+    assert!(env.export().is_empty());
+
+    let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.contains("agent · 2 proposals") && listed.contains("From a Codex session"),
+        "{listed}"
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
+    let frame = term.wait_until("Commit?");
+    assert!(frame.contains("Report the BPE change upstream"), "{frame}");
+    term.master().write_all(b"y\n").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let todo = tasks
+        .iter()
+        .find(|task| task["status"] == "pending")
+        .unwrap();
+    assert_eq!(todo["description"], "Report the BPE change upstream");
+    assert_eq!(todo["project"], "paper.ablation");
+    assert!(
+        todo["annotations"].as_array().is_some_and(|notes| notes
+            .iter()
+            .any(|note| note["description"] == "transcript: From a Codex session")),
+        "{todo}"
+    );
+}
+
 /// Put an entry in the inbox as the hotkey would: `body` is the payload after `"v": 1`.
 fn queue_in_inbox(env: &IsolatedEnv, name: &str, body: &str) -> std::path::PathBuf {
     let queue = env.state_dir.join("failed");

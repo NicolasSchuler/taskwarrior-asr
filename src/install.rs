@@ -5,7 +5,8 @@
 //! `InstallTarget::apply` is the one place that decides what `--apply` does for a target:
 //! nothing for the targets that only print text (the command line refuses `--apply` for them),
 //! append the free Kitty keys to `kitty.conf`, run a coding agent's own registration command, or
-//! add one entry to an agent's JSON settings file, keeping the rest of it (see `json_edit`).
+//! add one entry to an agent's JSON settings file, keeping the rest of it (see `json_edit`):
+//! an MCP server, or the session-end hook of `taskvoice harvest` (`harvest`).
 //! Without `--apply` nothing is changed. Every change can be repeated: an entry that already
 //! runs taskvoice is left alone, and a different entry under taskvoice's name is never replaced.
 //! Older versions suggested Kitty's own paste and background-opacity keys; those mappings are
@@ -18,6 +19,7 @@ use clap::ValueEnum;
 use crate::config::home_dir;
 
 mod agents;
+mod harvest;
 mod hotkeys;
 mod json_edit;
 mod kitty_conf;
@@ -64,6 +66,12 @@ pub enum InstallTarget {
     ClaudeDesktop,
     /// The Antigravity CLI (`--apply` runs `agy mcp add`).
     Agy,
+    /// Claude Code's session-end hook for `taskvoice harvest` (`--apply` adds it to
+    /// ~/.claude/settings.json).
+    ClaudeHarvest,
+    /// Codex's session-end hook for `taskvoice harvest` (`--apply` adds it to
+    /// ~/.codex/hooks.json).
+    CodexHarvest,
 }
 
 /// What `--apply` does for a target.
@@ -102,6 +110,7 @@ impl InstallTarget {
             Self::Zed => Apply::PrintOnly(
                 "`install zed` only prints the entry, so there is nothing to `--apply`: run `taskvoice install zed` and add it to Zed's settings.json",
             ),
+            Self::ClaudeHarvest | Self::CodexHarvest => Apply::JsonEntry,
             agent => agents::agent(agent).map_or(
                 Apply::PrintOnly("nothing to apply for this target"),
                 agents::Agent::apply,
@@ -135,6 +144,18 @@ pub fn run_install(
         InstallTarget::Wezterm => terminals::wezterm_snippet(),
         InstallTarget::Shell => shell::shell_snippet(shell),
         InstallTarget::Hotkey => hotkey_snippet(HotkeyPlatform::current(), &exe),
+        InstallTarget::ClaudeHarvest => harvest::install(
+            harvest::HookAgent::Claude,
+            apply,
+            &IntegrationPaths::from_env(),
+            &exe,
+        )?,
+        InstallTarget::CodexHarvest => harvest::install(
+            harvest::HookAgent::Codex,
+            apply,
+            &IntegrationPaths::from_env(),
+            &exe,
+        )?,
         agent => agents::install(
             agent,
             apply,
