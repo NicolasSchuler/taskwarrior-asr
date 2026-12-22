@@ -1,10 +1,12 @@
 //! Present, edit and confirm operations against a stable workspace snapshot.
 //!
 //! [`review_items_interactive`] decides how a batch is confirmed: committed at once with `--yes`,
-//! asked about as text with `--plain` ([`plain`]), or reviewed card by card on a terminal
-//! ([`session`]), where each card can be changed in place ([`fields`]) and undone.
+//! printed and not committed with `--dry-run` ([`dry_run`]), asked about as text with `--plain`
+//! ([`plain`]), or reviewed card by card on a terminal ([`session`]), where each card can be
+//! changed in place ([`fields`]) and undone.
 
 mod cards;
+mod dry_run;
 mod fallback;
 mod fields;
 mod keys;
@@ -87,6 +89,12 @@ pub(crate) fn review_items_interactive(
         ui,
         ..
     } = request;
+
+    // A dry run shows what would be committed and ends like a discarded Review.
+    if mode.dry_run {
+        dry_run::print_preview(renderer, guard, items, &request)?;
+        return Ok(ReviewDecision::Cancel);
+    }
 
     if mode.yes || !ui.is_tty {
         pin_review_targets(&mut items, open_tasks)?;

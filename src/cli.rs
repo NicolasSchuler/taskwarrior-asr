@@ -524,6 +524,11 @@ pub struct RecordArgs {
     /// recording from the microphone.
     #[arg(long, value_name = "AUDIO_PATH")]
     pub file: Option<PathBuf>,
+
+    /// With `--file`: print the proposed items, checked and with the tasks they change looked up,
+    /// instead of Review, and write nothing. Ignores `--yes`; works with `--json`.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Options of `taskvoice meeting` itself. They apply to recording or processing a new meeting
@@ -680,6 +685,11 @@ pub struct TextArgs {
     /// Natural-language input to structure (reads stdin if omitted and stdin is piped).
     #[arg(value_name = "INPUT")]
     pub input: Vec<String>,
+
+    /// Print the proposed items, checked and with the tasks they change looked up, instead of
+    /// Review, and write nothing. Ignores `--yes`; works with `--json`.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -914,6 +924,12 @@ pub struct RetryArgs {
     /// Delete/discard the targeted saved capture instead of retrying it (without NAME, asks for confirmation unless --yes).
     #[arg(long)]
     pub drop: bool,
+
+    /// Print the saved capture's proposed items, checked and with the tasks they change looked
+    /// up, instead of Review, and write nothing: the capture stays queued. Ignores `--yes`;
+    /// works with `--json`.
+    #[arg(long, conflicts_with_all = ["list", "drop"])]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args, Default)]
@@ -1301,6 +1317,17 @@ impl Cli {
                     ));
                 }
             }
+        }
+
+        if let Some(Command::Record(args)) = &self.command
+            && args.dry_run
+            && args.file.is_none()
+            && self.file.is_none()
+        {
+            return Some(
+                "`record --dry-run` needs `--file <AUDIO_PATH>`: a dry run previews an audio file and never opens the microphone"
+                    .to_string(),
+            );
         }
 
         if !self.policy().runs_model_pass {

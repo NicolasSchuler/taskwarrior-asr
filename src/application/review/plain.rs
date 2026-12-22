@@ -14,7 +14,7 @@ use crate::planning::plan_batch;
 use crate::ui::input::read_prompt_line;
 use crate::ui::views::{CardField, plain_item_line};
 use crate::ui::{count_noun, sanitize_display_text};
-use chrono::Local;
+use chrono::{DateTime, Local};
 use std::io::{self, Write};
 
 /// An answer to one of the prompts.
@@ -80,7 +80,12 @@ pub(super) fn confirm_plain_commit(
             let saving = Saving {
                 total: cards.len(),
                 kept: kept.len(),
-                transcript: transcript_fate(&cards, &plan.options, request),
+                transcript: TranscriptFate::of(
+                    &plan,
+                    request.commit_opts,
+                    request.transcript_preview,
+                    cards.iter().any(|card| card.skipped),
+                ),
             };
             eprintln!("{}", saving.line());
         }
@@ -110,39 +115,28 @@ fn print_items(cards: &[ReviewCard], opts: &CommitOptions) {
     let now = Local::now();
     eprintln!("Proposed {}:", count_noun(cards.len(), "item", "items"));
     for (at, card) in cards.iter().enumerate() {
-        let original = card.comparable_original(opts);
-        let item = canonical(&card.item, opts).unwrap_or_else(|| card.item.clone());
-        let line = plain_item_line(&item, card.target.as_ref(), original.as_ref(), opts, now);
-        let skipped = if card.skipped { "(skipped) " } else { "" };
-        eprintln!("  {}. {skipped}{line}", at + 1);
-        if let Some(hint) = card.hint.as_deref().filter(|_| !card.skipped) {
-            eprintln!("     {hint}");
+        for line in card_lines(at, card, opts, now) {
+            eprintln!("{line}");
         }
     }
 }
 
-fn transcript_fate(
-    cards: &[ReviewCard],
-    planned: &CommitOptions,
-    request: &ReviewRequest<'_>,
-) -> TranscriptFate {
-    let new_tasks = cards
-        .iter()
-        .any(|card| !card.skipped && card.item.kind.creates_task());
-    let has_transcript = request
-        .transcript_preview
-        .is_some_and(|text| !text.trim().is_empty());
-    if !new_tasks || !has_transcript {
-        TranscriptFate::Silent
-    } else if planned.raw_transcript.is_some() {
-        TranscriptFate::Attached
-    } else if request.commit_opts.raw_transcript.is_none() {
-        TranscriptFate::SettingOff
-    } else if cards.iter().any(|card| card.skipped) {
-        TranscriptFate::Skipped
-    } else {
-        TranscriptFate::Projects
+/// Card `at` as numbered text: the item as on its card, then its similar-task hint.
+pub(super) fn card_lines(
+    at: usize,
+    card: &ReviewCard,
+    opts: &CommitOptions,
+    now: DateTime<Local>,
+) -> Vec<String> {
+    let original = card.comparable_original(opts);
+    let item = canonical(&card.item, opts).unwrap_or_else(|| card.item.clone());
+    let line = plain_item_line(&item, card.target.as_ref(), original.as_ref(), opts, now);
+    let skipped = if card.skipped { "(skipped) " } else { "" };
+    let mut lines = vec![format!("  {}. {skipped}{line}", at + 1)];
+    if let Some(hint) = card.hint.as_deref().filter(|_| !card.skipped) {
+        lines.push(format!("     {hint}"));
     }
+    lines
 }
 
 /// Ask about each item in turn: keep it, skip it, or change its fields. `false` when the input

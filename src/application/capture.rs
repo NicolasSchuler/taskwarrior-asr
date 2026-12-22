@@ -369,7 +369,8 @@ fn resolve_and_prefetch(
     } = *request;
     let CaptureOutput { mode, ui, .. } = output;
     let ctx_t0 = Instant::now();
-    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    // A dry run does not move the hotkey's fallback repository (`last_repo`).
+    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, !mode.dry_run);
     ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     emit_context_warning(&ctx, mode, ui);
@@ -600,7 +601,8 @@ fn end_before_commit(
     renderer.clear()?;
     guard.restore();
     warn_unless_json(removal_warning, mode, ui);
-    if !mode.json && !mode.plain {
+    // A dry run ends here after printing its preview.
+    if !mode.json && !mode.plain && !mode.dry_run {
         eprintln!("{}", style::dim(ui.color, "Cancelled."));
     }
     Ok(RecordingOutcome::Cancelled)
@@ -659,7 +661,7 @@ pub(super) async fn run_text_string_flow(
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let ctx_t0 = Instant::now();
-    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, !mode.dry_run);
     ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     metrics.project = ctx.project.clone();
@@ -745,7 +747,7 @@ pub(super) async fn run_text_string_flow(
         Ok(StructureStep::Reviewed(ReviewDecision::Cancel | ReviewDecision::ReRecord, _)) => {
             renderer.clear()?;
             guard.restore();
-            if !mode.json {
+            if !mode.json && !mode.dry_run {
                 eprintln!("{}", style::dim(ui.color, "Cancelled."));
             }
             Ok(FlowOutcome::Cancelled)

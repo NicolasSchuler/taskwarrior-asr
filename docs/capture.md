@@ -200,7 +200,7 @@ Press <kbd>Esc</kbd> or <kbd>q</kbd>, then <kbd>y</kbd> at the [discard question
 The following captures count as unreviewed.
 
 - The **global hotkey** (`taskvoice toggle`) skips Review. The second press stops the recording, and a notification lists what was saved. See [Global hotkey](integrations.md#global-hotkey).
-- **`--yes`** applies proposals without Review when capturing, [retrying](undo-and-retry.md#retry-a-saved-capture) or processing a meeting. See [Scripting](scripting.md).
+- **`--yes`** applies proposals without Review when capturing, [retrying](undo-and-retry.md#retry-a-saved-capture) or processing a meeting. See [Scripting](scripting.md). To see first what it would apply, run the same `text`, `record --file` or `retry` command with `--dry-run`, which [prints the proposals](scripting.md#preview-a-capture) and writes nothing.
 - The [single-task fallback](#when-the-llm-cannot-structure-a-capture) counts even when you confirm it in Review, and with `--allow-fallback`.
 
 To find them later, set an inbox tag in your config file (unset by default).

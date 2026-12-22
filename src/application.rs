@@ -1,6 +1,6 @@
 //! Coordination shared by capture, retry, and questions.
 use crate::capture_commit::CaptureOrigin;
-use crate::cli::Cli;
+use crate::cli::{Cli, Command};
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::in_flight::InFlightCapture;
@@ -53,16 +53,26 @@ pub(crate) struct OutputMode {
     pub(crate) overlay: bool,
     /// `--timings`: print the per-stage latency breakdown.
     pub(crate) timings: bool,
+    /// `--dry-run` on `text`, `record --file` or `retry`: Review prints the proposed items on
+    /// stdout instead of asking, and nothing is written. It turns `yes` off.
+    pub(crate) dry_run: bool,
 }
 
 impl OutputMode {
     pub(crate) fn of(cli: &Cli) -> Self {
+        let dry_run = match &cli.command {
+            Some(Command::Text(args)) => args.dry_run,
+            Some(Command::Record(args)) => args.dry_run,
+            Some(Command::Retry(args)) => args.dry_run,
+            _ => false,
+        };
         Self {
             json: cli.json,
             plain: cli.plain,
-            yes: cli.yes,
+            yes: cli.yes && !dry_run,
             overlay: cli.overlay,
             timings: cli.timings,
+            dry_run,
         }
     }
 }
@@ -82,15 +92,15 @@ pub(crate) struct CaptureOutput {
 pub struct ConfirmationRequired(pub String);
 
 /// `Err` when a capture run (`what` it would do) would end in Review without any way to confirm
-/// it: no `--yes`, and either `--json` or no terminal to ask on. Checked before the microphone,
-/// ASR or LLM are used, so nothing is spent on a result that would be refused; Review keeps
-/// the same check as a backstop.
+/// it: no `--yes` or `--dry-run`, and either `--json` or no terminal to ask on. Checked before
+/// the microphone, ASR or LLM are used, so nothing is spent on a result that would be refused;
+/// Review keeps the same check as a backstop.
 pub(crate) fn require_confirmation_possible(
     mode: OutputMode,
     ui: UiContext,
     what: &str,
 ) -> Result<(), ConfirmationRequired> {
-    if mode.yes {
+    if mode.yes || mode.dry_run {
         return Ok(());
     }
     let reason = if mode.json {

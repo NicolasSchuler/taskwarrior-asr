@@ -223,22 +223,12 @@ impl<'a> Session<'a> {
     /// What a commit would save, for the line above the keys.
     fn saving(&self, opts: &CommitOptions) -> Option<Saving> {
         let plan = plan_batch(&self.active_items(), opts).ok()?;
-        let new_tasks = plan.items().iter().any(|item| item.kind.creates_task());
-        let has_transcript = self
-            .transcript
-            .as_deref()
-            .is_some_and(|text| !text.trim().is_empty());
-        let transcript = if !new_tasks || !has_transcript {
-            TranscriptFate::Silent
-        } else if plan.options().raw_transcript.is_some() {
-            TranscriptFate::Attached
-        } else if self.base_opts.raw_transcript.is_none() {
-            TranscriptFate::SettingOff
-        } else if self.cards.iter().any(|card| card.skipped) && !self.transcript_edited {
-            TranscriptFate::Skipped
-        } else {
-            TranscriptFate::Projects
-        };
+        let transcript = TranscriptFate::of(
+            &plan,
+            &self.base_opts,
+            self.transcript.as_deref(),
+            self.cards.iter().any(|card| card.skipped) && !self.transcript_edited,
+        );
         Some(Saving {
             total: self.cards.len(),
             kept: plan.items().len(),

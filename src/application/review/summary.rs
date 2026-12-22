@@ -1,6 +1,8 @@
 //! The line above Review's keys that says what a commit saves: how many items, and whether the
 //! transcript goes with the new tasks, and why not.
 
+use crate::domain::CommitOptions;
+use crate::planning::BatchPlan;
 use crate::ui::count_noun;
 
 /// What happens to the transcript on commit.
@@ -19,6 +21,32 @@ pub(super) enum TranscriptFate {
     Projects,
 }
 
+impl TranscriptFate {
+    /// What committing `plan` does with `transcript`. `base` holds the options before Review (so
+    /// whether the setting attaches a transcript at all); `skipped` says a skipped item is the
+    /// reason it was left off.
+    pub(super) fn of(
+        plan: &BatchPlan,
+        base: &CommitOptions,
+        transcript: Option<&str>,
+        skipped: bool,
+    ) -> Self {
+        let new_tasks = plan.items().iter().any(|item| item.kind.creates_task());
+        let has_transcript = transcript.is_some_and(|text| !text.trim().is_empty());
+        if !new_tasks || !has_transcript {
+            Self::Silent
+        } else if plan.options().raw_transcript.is_some() {
+            Self::Attached
+        } else if base.raw_transcript.is_none() {
+            Self::SettingOff
+        } else if skipped {
+            Self::Skipped
+        } else {
+            Self::Projects
+        }
+    }
+}
+
 /// What a commit would save.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Saving {
@@ -30,10 +58,19 @@ pub(super) struct Saving {
 impl Saving {
     /// `Saves 2 of 3 items. The transcript is left off because an item is skipped.`
     pub(super) fn line(self) -> String {
+        self.sentence("Saves")
+    }
+
+    /// The same for a dry run, which saves nothing: `A commit would save 2 items. …`
+    pub(super) fn would_line(self) -> String {
+        self.sentence("A commit would save")
+    }
+
+    fn sentence(self, verb: &str) -> String {
         let count = if self.kept == self.total {
-            format!("Saves {}.", count_noun(self.kept, "item", "items"))
+            format!("{verb} {}.", count_noun(self.kept, "item", "items"))
         } else {
-            format!("Saves {} of {} items.", self.kept, self.total)
+            format!("{verb} {} of {} items.", self.kept, self.total)
         };
         let transcript = match self.transcript {
             TranscriptFate::Silent => return count,
