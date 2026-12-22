@@ -1,7 +1,110 @@
-//! Canonicalize task identifiers, project names, tags and dates.
+//! Canonicalize task identifiers, project names, tags, free text and dates.
 use super::TaskwarriorError;
 use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use std::borrow::Cow;
+use std::iter::Peekable;
+use std::str::Chars;
 use uuid::Uuid;
+
+/// Make free text (a description or an annotation) safe to store in Taskwarrior, which writes
+/// most control characters into `task export` unescaped and so makes the export invalid JSON.
+///
+/// - A run of whitespace that contains a line break, tab or other whitespace control character
+///   becomes one space (none at the start or end).
+/// - ANSI escape sequences are removed whole, in their 7-bit (`ESC [`, `ESC ]`, ...) and 8-bit
+///   (C1) forms: CSI sequences such as colours and cursor keys, OSC/DCS/SOS/PM/APC strings up to
+///   their terminator, SS2/SS3 and character-set selections. A lone `ESC` is dropped by itself.
+/// - Any other control character (C0, DEL, C1) is dropped.
+///
+/// Printable text, including emoji and combining marks, is returned unchanged, and so is text
+/// with no control characters at all (without allocating). NUL is dropped like any other control
+/// character; planning rejects it before this runs.
+pub fn clean_task_text(raw: &str) -> Cow<'_, str> {
+    if !raw.chars().any(char::is_control) {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut pending_space = false;
+    while let Some(c) = chars.next() {
+        if c.is_control() {
+            match c {
+                '\u{1b}' => skip_escape_sequence(&mut chars),
+                '\u{9b}' => skip_csi(&mut chars),
+                '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
+                c if c.is_whitespace() => {
+                    out.truncate(out.trim_end().len());
+                    pending_space = !out.is_empty();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if pending_space {
+            if c.is_whitespace() {
+                continue;
+            }
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+    }
+    Cow::Owned(out)
+}
+
+/// After `ESC`: skip the rest of the sequence it starts, if it is one.
+fn skip_escape_sequence(chars: &mut Peekable<Chars<'_>>) {
+    match chars.peek() {
+        Some('[') => {
+            chars.next();
+            skip_csi(chars);
+        }
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            chars.next();
+            skip_string(chars);
+        }
+        // SS2 / SS3 (application-mode cursor keys such as `ESC O A`) take one more character.
+        Some('N' | 'O') => {
+            chars.next();
+            chars.next_if(|c| ('\u{20}'..='\u{7e}').contains(c));
+        }
+        // nF sequences such as a character-set selection (`ESC ( B`).
+        Some('\u{21}'..='\u{2f}') => {
+            while chars
+                .next_if(|c| ('\u{20}'..='\u{2f}').contains(c))
+                .is_some()
+            {}
+            chars.next_if(|c| ('\u{30}'..='\u{7e}').contains(c));
+        }
+        // Anything else (an Esc key press followed by typing): drop only the ESC.
+        _ => {}
+    }
+}
+
+/// After the CSI introducer: parameter and intermediate bytes, then one final byte. Stops early
+/// at anything else, so a malformed sequence cannot swallow the text after it.
+fn skip_csi(chars: &mut Peekable<Chars<'_>>) {
+    while chars
+        .next_if(|c| ('\u{20}'..='\u{3f}').contains(c))
+        .is_some()
+    {}
+    chars.next_if(|c| ('\u{40}'..='\u{7e}').contains(c));
+}
+
+/// After an OSC, DCS, SOS, PM or APC introducer: everything up to BEL or the string terminator
+/// (`ESC \` or U+009C), or to the end of the text when it is unterminated.
+fn skip_string(chars: &mut Peekable<Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{07}' | '\u{9c}' => return,
+            '\u{1b}' => {
+                chars.next_if_eq(&'\\');
+                return;
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Unified default local wall-clock time applied to date-only `wait:` values across CLI, LLM,
 /// `$EDITOR`, and MCP paths.
@@ -10,12 +113,13 @@ pub const DEFAULT_WAIT_TIME: &str = "09:00:00";
 /// Sanitize a project name for safe Taskwarrior CLI use.
 ///
 /// Keeps Unicode letters and digits (`Büro`, `研究`) plus `.` and `_`, collapses runs of `-`, `/`
-/// and whitespace into one `-`, and drops everything else, so the result is always a single
-/// `project:<value>` argument with no whitespace or Taskwarrior operator characters.
+/// and whitespace into one `-`, and drops everything else (ANSI escape sequences whole, see
+/// [`clean_task_text`]), so the result is always a single `project:<value>` argument with no
+/// whitespace or Taskwarrior operator characters.
 pub fn sanitize_project(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut prev_sep = false;
-    for ch in raw.trim().chars() {
+    for ch in clean_task_text(raw).trim().chars() {
         if ch.is_alphanumeric() || ch == '.' || ch == '_' {
             out.push(ch);
             prev_sep = false;
@@ -33,9 +137,11 @@ pub fn sanitize_project(raw: &str) -> Option<String> {
 }
 
 /// Sanitize a Taskwarrior tag (lowercase Unicode letters and digits, `-`, `_`, no leading
-/// `+`/`#`), so the result is always a single `+tag` argument with no whitespace or operators.
+/// `+`/`#`, ANSI escape sequences removed whole), so the result is always a single `+tag`
+/// argument with no whitespace or operators.
 pub fn sanitize_tag(raw: &str) -> Option<String> {
-    let stripped = raw.trim().trim_start_matches(['+', '#']);
+    let cleaned = clean_task_text(raw);
+    let stripped = cleaned.trim().trim_start_matches(['+', '#']);
     let mut out = String::new();
     let mut prev_sep = false;
     for ch in stripped.chars() {

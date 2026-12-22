@@ -4,8 +4,18 @@
 use super::{CommittedItem, plan, plan_batch};
 use crate::domain::{CommitOptions, DirectChange, Operation, StructuredItem, TaskUpdate};
 use crate::taskwarrior::{
-    TaskActionReceipt, TaskwarriorClient, TaskwarriorError as Error, validate_task_identifier,
+    FailedExit, TaskActionReceipt, TaskwarriorClient, TaskwarriorError as Error, clean_task_text,
+    validate_task_identifier,
 };
+
+/// These unrecorded calls never read the task back, so a non-zero exit stays unknown: the change
+/// may have been saved before a hook failed.
+fn unverified(failed: Option<FailedExit>) -> Result<(), Error> {
+    match failed {
+        None => Ok(()),
+        Some(failed) => Err(failed.uncertain("this call does not check the task afterwards")),
+    }
+}
 
 #[allow(deprecated)]
 impl TaskwarriorClient {
@@ -62,12 +72,16 @@ impl TaskwarriorClient {
 
     #[cfg_attr(not(test), deprecated(note = "Use commit_batch for recorded changes"))]
     pub fn annotate_task(&self, target: &str, text: &str) -> Result<(), Error> {
+        if text.contains('\0') {
+            return Err(Error::InvalidText);
+        }
+        let text = clean_task_text(text);
         if text.trim().is_empty() {
             return Err(Error::NoOpUpdate {
                 id: target.to_owned(),
             });
         }
-        self.attach_note(&validate_task_identifier(target)?, text.trim())
+        unverified(self.attach_note(&validate_task_identifier(target)?, text.trim())?)
     }
 
     #[cfg_attr(
@@ -80,7 +94,7 @@ impl TaskwarriorClient {
                 id: target.to_owned(),
             });
         }
-        self.remove_note(&validate_task_identifier(target)?, text.trim())
+        unverified(self.remove_note(&validate_task_identifier(target)?, text.trim())?)
     }
 
     #[cfg_attr(not(test), deprecated(note = "Use commit_batch for recorded changes"))]
@@ -137,6 +151,8 @@ impl TaskwarriorClient {
         deprecated(note = "Use undo_last_batch for recorded reversals")
     )]
     pub fn revert_item(&self, item: &CommittedItem) -> Result<bool, Error> {
-        Ok(self.reverse(&mut item.clone(), None)?.reverted())
+        Ok(self
+            .reverse(&mut item.clone(), None, &mut Vec::new())?
+            .reverted())
     }
 }
