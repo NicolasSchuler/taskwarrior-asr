@@ -562,226 +562,308 @@ pub(super) fn run_live_meeting_recording_loop(
     screen: LiveScreen<'_>,
     ui: UiContext,
 ) -> anyhow::Result<LiveRecordingResult> {
-    let LiveScreen {
-        ctx,
-        title,
-        live_transcribe,
-        progress,
-    } = screen;
-    let wave_width = responsive_waveform_width(ui.current_width());
-    let mut meter = WaveformMeter::new(wave_width);
-    let repo_badge = ctx.badge_label();
-    let started_at = Instant::now();
-    let mut paused_duration = Duration::ZERO;
-    let mut pause_started: Option<Instant> = None;
-    let mut bookmarks: Vec<MeetingBookmark> = Vec::new();
-    // `(offset_secs, draft_text)`: the offset is taken when note entry opens, not when it ends.
-    let mut bookmark_input: Option<(f64, String)> = None;
-    let mut confirm_discard = false;
-    let mut last_cancel_key = LastCancelKey::default();
-    let mut status_flash: Option<(String, Instant)> = None;
-
     if !ui.is_tty {
-        eprintln!("Recording meeting… press Enter to finish or send SIGTERM/Ctrl+C.");
-        level_rx.close();
-        while !meeting_capture_must_stop(&capture) {
-            if crate::ui::input::poll_prompt_line()? {
-                let _ = crate::ui::input::read_prompt_line()?;
-                break;
-            }
-        }
-        let capture = capture.stop();
-        if capture.microphone_lost {
-            eprintln!("Recording stopped because the microphone stopped working.");
-        }
-        return Ok(LiveRecordingResult::Finished { capture, bookmarks });
+        return record_without_terminal(capture, level_rx);
     }
 
-    let mut rendered_static = false;
+    let mut live = LiveRecording::new(&screen, ui);
     loop {
         if meeting_capture_must_stop(&capture) {
             return Ok(LiveRecordingResult::Finished {
                 capture: capture.stop(),
-                bookmarks,
+                bookmarks: live.bookmarks,
             });
         }
 
         while let Ok(level) = level_rx.try_recv() {
-            meter.push(level.rms, level.paused);
+            live.meter.push(level.rms, level.paused);
         }
-
-        let paused = capture.is_paused();
-        let active_elapsed = if let Some(ps) = pause_started {
-            ps.saturating_duration_since(started_at)
-                .saturating_sub(paused_duration)
-        } else {
-            started_at.elapsed().saturating_sub(paused_duration)
-        };
-
-        if let Some((_, ts)) = &status_flash
-            && ts.elapsed() > Duration::from_secs(4)
-        {
-            status_flash = None;
-        }
-
-        let stream_warn = capture.stream_error();
-        let p = progress.lock().map(|g| g.clone()).unwrap_or_default();
-
-        if ui.animations || !rendered_static {
-            let status_view = MeetingRecordingStatus {
-                title,
-                elapsed: active_elapsed,
-                paused,
-                live_transcribe,
-                chunks_saved: p.chunks_saved,
-                chunks_transcribed: p.chunks_transcribed,
-                chunks_failed: p.chunks_failed,
-                in_flight: p.in_flight,
-                word_count: p.word_count,
-                bookmark_count: bookmarks.len(),
-                last_snippet: p.last_snippet.as_deref(),
-                last_error: p.last_error.as_deref(),
-                stream_warning: stream_warn.as_deref(),
-                disk_writer_behind: capture.handoff_overrun(),
-                bookmark_input: bookmark_input.as_ref().map(|(_, s)| s.as_str()),
-                confirm_discard,
-                flash_message: status_flash.as_ref().map(|(m, _)| m.as_str()),
-            };
-            let frame = render_meeting_recording_frame(
-                &meter,
-                &status_view,
-                repo_badge.as_deref(),
-                RenderEnv::current(ui),
-            );
-            renderer.render(&frame)?;
-            rendered_static = true;
-        }
+        live.render(renderer, &capture, &screen, ui)?;
 
         if tty::poll_event(Duration::from_millis(33))? {
             let key = match tty::read_event()? {
                 Event::Key(key) => key,
                 Event::Resize(cols, rows) => {
-                    meter.set_width(responsive_waveform_width(usable_size(cols, rows).0));
-                    rendered_static = false;
+                    live.meter
+                        .set_width(responsive_waveform_width(usable_size(cols, rows).0));
+                    live.rendered_static = false;
                     continue;
                 }
                 _ => continue,
             };
-            let since_previous_cancel_key =
-                last_cancel_key.since_previous(is_meeting_cancel_key(&key), Instant::now());
-            // Bookmark note entry; recording continues meanwhile.
-            if let Some((captured_offset, ref mut draft)) = bookmark_input {
-                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    continue;
-                }
-                match (key.code, key.modifiers) {
-                    (KeyCode::Enter, _) if key.kind == KeyEventKind::Press => {
-                        let note = draft.trim().to_string();
-                        bookmarks.push(MeetingBookmark {
-                            offset_secs: captured_offset,
-                            note: (!note.is_empty()).then_some(note.clone()),
-                        });
-                        let ts = format_offset_ts(captured_offset);
-                        let label = if note.is_empty() {
-                            format!("★ Bookmarked {ts}")
-                        } else {
-                            format!("★ Bookmarked {ts}: {note}")
-                        };
-                        status_flash = Some((label, Instant::now()));
-                        bookmark_input = None;
-                        rendered_static = false;
-                    }
-                    (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                        bookmark_input = None;
-                        rendered_static = false;
-                    }
-                    (KeyCode::Backspace, _) => {
-                        draft.pop();
-                        rendered_static = false;
-                    }
-                    (KeyCode::Char(c), mods)
-                        if !mods.contains(KeyModifiers::CONTROL)
-                            && !mods.contains(KeyModifiers::ALT)
-                            && draft.chars().count() < 120 =>
-                    {
-                        draft.push(c);
-                        rendered_static = false;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            // Controls and discarding act on presses only. Most terminals report a held key's
-            // auto-repeats as presses too; the confirmation below tells those apart by timing.
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-
-            // Recordings of 10 s or more need a second, separate Esc / Ctrl-C to discard.
-            if confirm_discard {
-                match confirm_discard_key(&key, since_previous_cancel_key) {
-                    ConfirmDiscardKey::Discard => {
-                        capture.cancel();
-                        return Ok(LiveRecordingResult::Discarded);
-                    }
-                    ConfirmDiscardKey::Finish => {
-                        return Ok(LiveRecordingResult::Finished {
-                            capture: capture.stop(),
-                            bookmarks,
-                        });
-                    }
-                    ConfirmDiscardKey::Ignore => {}
-                    ConfirmDiscardKey::Keep => {
-                        confirm_discard = false;
-                        rendered_static = false;
-                    }
-                }
-                continue;
-            }
-
-            match (key.code, key.modifiers) {
-                (KeyCode::Enter, _) => {
+            match live.on_key(&key, &capture) {
+                KeyOutcome::Continue => {}
+                KeyOutcome::Finish => {
                     return Ok(LiveRecordingResult::Finished {
                         capture: capture.stop(),
-                        bookmarks,
+                        bookmarks: live.bookmarks,
                     });
                 }
-                (KeyCode::Char(' '), _) => {
-                    let now_paused = capture.toggle_pause();
-                    rendered_static = false;
-                    if now_paused {
-                        pause_started = Some(Instant::now());
-                    } else if let Some(ps) = pause_started.take() {
-                        paused_duration += ps.elapsed();
-                    }
+                KeyOutcome::Discard => {
+                    capture.cancel();
+                    return Ok(LiveRecordingResult::Discarded);
                 }
-                (KeyCode::Char('m'), KeyModifiers::NONE) => {
-                    let offset = active_elapsed.as_secs_f64();
-                    bookmarks.push(MeetingBookmark {
-                        offset_secs: offset,
-                        note: None,
-                    });
-                    status_flash = Some((
-                        format!("★ Bookmarked {}", format_offset_ts(offset)),
-                        Instant::now(),
-                    ));
-                    rendered_static = false;
-                }
-                (KeyCode::Char('M'), _) | (KeyCode::Char('b'), _) | (KeyCode::Char('B'), _) => {
-                    bookmark_input = Some((active_elapsed.as_secs_f64(), String::new()));
-                    rendered_static = false;
-                }
-                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                    if active_elapsed < Duration::from_secs(10) {
-                        capture.cancel();
-                        return Ok(LiveRecordingResult::Discarded);
-                    }
-                    confirm_discard = true;
-                    rendered_static = false;
-                }
-                _ => {}
             }
+        }
+    }
+}
+
+/// Without a terminal: record until Enter on stdin, a stop signal or the end of the recording.
+fn record_without_terminal(
+    capture: ChunkedAudioCapture,
+    level_rx: &mut mpsc::UnboundedReceiver<crate::audio::AudioLevel>,
+) -> anyhow::Result<LiveRecordingResult> {
+    let bookmarks: Vec<MeetingBookmark> = Vec::new();
+    eprintln!("Recording meeting… press Enter to finish or send SIGTERM/Ctrl+C.");
+    level_rx.close();
+    while !meeting_capture_must_stop(&capture) {
+        if crate::ui::input::poll_prompt_line()? {
+            let _ = crate::ui::input::read_prompt_line()?;
+            break;
+        }
+    }
+    let capture = capture.stop();
+    if capture.microphone_lost {
+        eprintln!("Recording stopped because the microphone stopped working.");
+    }
+    Ok(LiveRecordingResult::Finished { capture, bookmarks })
+}
+
+/// What a key press asks of the live recording.
+enum KeyOutcome {
+    Continue,
+    /// Stop and save the recording.
+    Finish,
+    /// Throw the recording away.
+    Discard,
+}
+
+/// The live recording screen's state between frames: the waveform, the clock without pauses,
+/// bookmarks, the bookmark note being typed, the discard question and the last flash message.
+struct LiveRecording {
+    meter: WaveformMeter,
+    repo_badge: Option<String>,
+    started_at: Instant,
+    paused_duration: Duration,
+    pause_started: Option<Instant>,
+    bookmarks: Vec<MeetingBookmark>,
+    // `(offset_secs, draft_text)`: the offset is taken when note entry opens, not when it ends.
+    bookmark_input: Option<(f64, String)>,
+    confirm_discard: bool,
+    last_cancel_key: LastCancelKey,
+    status_flash: Option<(String, Instant)>,
+    rendered_static: bool,
+}
+
+impl LiveRecording {
+    fn new(screen: &LiveScreen<'_>, ui: UiContext) -> Self {
+        let wave_width = responsive_waveform_width(ui.current_width());
+        Self {
+            meter: WaveformMeter::new(wave_width),
+            repo_badge: screen.ctx.badge_label(),
+            started_at: Instant::now(),
+            paused_duration: Duration::ZERO,
+            pause_started: None,
+            bookmarks: Vec::new(),
+            bookmark_input: None,
+            confirm_discard: false,
+            last_cancel_key: LastCancelKey::default(),
+            status_flash: None,
+            rendered_static: false,
+        }
+    }
+
+    /// Recorded time so far, without pauses.
+    fn active_elapsed(&self) -> Duration {
+        let Self {
+            started_at,
+            paused_duration,
+            pause_started,
+            ..
+        } = *self;
+        if let Some(ps) = pause_started {
+            ps.saturating_duration_since(started_at)
+                .saturating_sub(paused_duration)
+        } else {
+            started_at.elapsed().saturating_sub(paused_duration)
+        }
+    }
+
+    /// Draw the next frame (every tick with animations, else only after a change).
+    fn render(
+        &mut self,
+        renderer: &mut InlineRenderer,
+        capture: &ChunkedAudioCapture,
+        screen: &LiveScreen<'_>,
+        ui: UiContext,
+    ) -> anyhow::Result<()> {
+        let paused = capture.is_paused();
+        let active_elapsed = self.active_elapsed();
+
+        if let Some((_, ts)) = &self.status_flash
+            && ts.elapsed() > Duration::from_secs(4)
+        {
+            self.status_flash = None;
+        }
+
+        let stream_warn = capture.stream_error();
+        let p = screen
+            .progress
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        if ui.animations || !self.rendered_static {
+            let status_view = MeetingRecordingStatus {
+                title: screen.title,
+                elapsed: active_elapsed,
+                paused,
+                live_transcribe: screen.live_transcribe,
+                chunks_saved: p.chunks_saved,
+                chunks_transcribed: p.chunks_transcribed,
+                chunks_failed: p.chunks_failed,
+                in_flight: p.in_flight,
+                word_count: p.word_count,
+                bookmark_count: self.bookmarks.len(),
+                last_snippet: p.last_snippet.as_deref(),
+                last_error: p.last_error.as_deref(),
+                stream_warning: stream_warn.as_deref(),
+                disk_writer_behind: capture.handoff_overrun(),
+                bookmark_input: self.bookmark_input.as_ref().map(|(_, s)| s.as_str()),
+                confirm_discard: self.confirm_discard,
+                flash_message: self.status_flash.as_ref().map(|(m, _)| m.as_str()),
+            };
+            let frame = render_meeting_recording_frame(
+                &self.meter,
+                &status_view,
+                self.repo_badge.as_deref(),
+                RenderEnv::current(ui),
+            );
+            renderer.render(&frame)?;
+            self.rendered_static = true;
+        }
+        Ok(())
+    }
+
+    /// Act on one key: bookmark note entry first, then the discard question, then the controls.
+    fn on_key(&mut self, key: &KeyEvent, capture: &ChunkedAudioCapture) -> KeyOutcome {
+        let since_previous_cancel_key = self
+            .last_cancel_key
+            .since_previous(is_meeting_cancel_key(key), Instant::now());
+        // Bookmark note entry; recording continues meanwhile.
+        if self.bookmark_input.is_some() {
+            self.on_bookmark_key(key);
+            return KeyOutcome::Continue;
+        }
+
+        // Controls and discarding act on presses only. Most terminals report a held key's
+        // auto-repeats as presses too; the confirmation below tells those apart by timing.
+        if key.kind != KeyEventKind::Press {
+            return KeyOutcome::Continue;
+        }
+
+        // Recordings of 10 s or more need a second, separate Esc / Ctrl-C to discard.
+        if self.confirm_discard {
+            match confirm_discard_key(key, since_previous_cancel_key) {
+                ConfirmDiscardKey::Discard => {
+                    return KeyOutcome::Discard;
+                }
+                ConfirmDiscardKey::Finish => {
+                    return KeyOutcome::Finish;
+                }
+                ConfirmDiscardKey::Ignore => {}
+                ConfirmDiscardKey::Keep => {
+                    self.confirm_discard = false;
+                    self.rendered_static = false;
+                }
+            }
+            return KeyOutcome::Continue;
+        }
+
+        let active_elapsed = self.active_elapsed();
+        match (key.code, key.modifiers) {
+            (KeyCode::Enter, _) => {
+                return KeyOutcome::Finish;
+            }
+            (KeyCode::Char(' '), _) => {
+                let now_paused = capture.toggle_pause();
+                self.rendered_static = false;
+                if now_paused {
+                    self.pause_started = Some(Instant::now());
+                } else if let Some(ps) = self.pause_started.take() {
+                    self.paused_duration += ps.elapsed();
+                }
+            }
+            (KeyCode::Char('m'), KeyModifiers::NONE) => {
+                let offset = active_elapsed.as_secs_f64();
+                self.bookmarks.push(MeetingBookmark {
+                    offset_secs: offset,
+                    note: None,
+                });
+                self.status_flash = Some((
+                    format!("★ Bookmarked {}", format_offset_ts(offset)),
+                    Instant::now(),
+                ));
+                self.rendered_static = false;
+            }
+            (KeyCode::Char('M'), _) | (KeyCode::Char('b'), _) | (KeyCode::Char('B'), _) => {
+                self.bookmark_input = Some((active_elapsed.as_secs_f64(), String::new()));
+                self.rendered_static = false;
+            }
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                if active_elapsed < Duration::from_secs(10) {
+                    return KeyOutcome::Discard;
+                }
+                self.confirm_discard = true;
+                self.rendered_static = false;
+            }
+            _ => {}
+        }
+        KeyOutcome::Continue
+    }
+
+    /// A key while a bookmark note is typed: Enter saves it, Esc or Ctrl-C drops it.
+    fn on_bookmark_key(&mut self, key: &KeyEvent) {
+        let Some((captured_offset, ref mut draft)) = self.bookmark_input else {
+            return;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return;
+        }
+        match (key.code, key.modifiers) {
+            (KeyCode::Enter, _) if key.kind == KeyEventKind::Press => {
+                let note = draft.trim().to_string();
+                self.bookmarks.push(MeetingBookmark {
+                    offset_secs: captured_offset,
+                    note: (!note.is_empty()).then_some(note.clone()),
+                });
+                let ts = format_offset_ts(captured_offset);
+                let label = if note.is_empty() {
+                    format!("★ Bookmarked {ts}")
+                } else {
+                    format!("★ Bookmarked {ts}: {note}")
+                };
+                self.status_flash = Some((label, Instant::now()));
+                self.bookmark_input = None;
+                self.rendered_static = false;
+            }
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                self.bookmark_input = None;
+                self.rendered_static = false;
+            }
+            (KeyCode::Backspace, _) => {
+                draft.pop();
+                self.rendered_static = false;
+            }
+            (KeyCode::Char(c), mods)
+                if !mods.contains(KeyModifiers::CONTROL)
+                    && !mods.contains(KeyModifiers::ALT)
+                    && draft.chars().count() < 120 =>
+            {
+                draft.push(c);
+                self.rendered_static = false;
+            }
+            _ => {}
         }
     }
 }
