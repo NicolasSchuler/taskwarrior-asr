@@ -372,6 +372,21 @@ pub(crate) enum Field {
     Status,
 }
 
+impl Field {
+    /// The field's name in messages ("due date", not Rust's `Due`).
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Description => "description",
+            Self::Project => "project",
+            Self::Due => "due date",
+            Self::Wait => "wait date",
+            Self::Priority => "priority",
+            Self::Start => "start time",
+            Self::Status => "status",
+        }
+    }
+}
+
 impl PatchField<String> {
     pub(crate) fn as_input(&self) -> Option<String> {
         match self {

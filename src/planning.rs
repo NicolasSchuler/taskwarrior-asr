@@ -4,7 +4,7 @@ use crate::domain::{
     TaskPatch, TaskUpdate,
 };
 use crate::taskwarrior::{
-    BuiltItemCommand, DEFAULT_WAIT_TIME, TaskwarriorError as Error, normalize_due,
+    BuiltItemCommand, DEFAULT_WAIT_TIME, TaskwarriorError as Error, clean_task_text, normalize_due,
     operation_command, preview_operation, sanitize_project, sanitize_tag, validate_task_identifier,
 };
 
@@ -42,8 +42,7 @@ pub fn plan_batch(items: &[StructuredItem], opts: &CommitOptions) -> Result<Batc
     let mut items = items.to_vec();
     let mut first_scope = None;
     for item in &mut items {
-        item.description = item.description.trim().to_owned();
-        validate_text(&item.description)?;
+        item.description = normalize_text(&item.description)?;
         if matches!(
             item.kind,
             ItemKind::Todo | ItemKind::Finding | ItemKind::Update
@@ -157,9 +156,11 @@ fn plan_one(item: &mut StructuredItem, opts: &CommitOptions) -> Result<Operation
             if finding && let Some(reference) = nonempty(opts.git_ref.as_deref()) {
                 annotations.push(format!("git: {reference}"));
             }
-            for text in &annotations {
-                validate_text(text)?;
-            }
+            let mut annotations = annotations
+                .iter()
+                .map(|text| normalize_text(text))
+                .collect::<Result<Vec<_>, _>>()?;
+            annotations.retain(|text| !text.is_empty());
             let task = Creation {
                 description: item.description.clone(),
                 project: resolve_item_project(item, opts),
@@ -209,11 +210,15 @@ fn plan_one(item: &mut StructuredItem, opts: &CommitOptions) -> Result<Operation
     }
 }
 
-fn validate_text(text: &str) -> Result<(), Error> {
+/// The single place where free text bound for Taskwarrior is checked and cleaned: NUL is
+/// rejected, then line breaks, tabs, escape sequences and other control characters are
+/// normalized by [`clean_task_text`] (Taskwarrior would store them and then export invalid
+/// JSON), and the result is trimmed.
+fn normalize_text(text: &str) -> Result<String, Error> {
     if text.contains('\0') {
         return Err(Error::InvalidText);
     }
-    Ok(())
+    Ok(clean_task_text(text).trim().to_owned())
 }
 
 fn nonempty(raw: Option<&str>) -> Option<String> {
@@ -249,11 +254,14 @@ pub(crate) fn plan_update(
     update: &TaskUpdate,
     default: &str,
 ) -> Result<Operation, Error> {
-    for text in update.description.iter().chain(&update.annotate) {
-        validate_text(text)?;
-    }
+    let description = update
+        .description
+        .as_deref()
+        .map(normalize_text)
+        .transpose()?;
+    let annotate = update.annotate.as_deref().map(normalize_text).transpose()?;
     let patch = TaskPatch {
-        description: nonempty(update.description.as_deref()),
+        description: nonempty(description.as_deref()),
         project: match normalize_project(update.project.as_deref())? {
             None => PatchField::Unchanged,
             Some(name) if name.is_empty() => PatchField::Clear,
@@ -279,7 +287,7 @@ pub(crate) fn plan_update(
             raw: tag.clone(),
         });
     }
-    let note = nonempty(update.annotate.as_deref());
+    let note = nonempty(annotate.as_deref());
     // An annotation with no accompanying field change is itself the primary write.
     if patch.is_empty() {
         return match note {

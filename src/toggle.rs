@@ -2512,7 +2512,7 @@ mod tests {
             notice.body
         );
         assert!(
-            log.contains("(Taskwarrior failed with exit code 1)"),
+            log.contains("(taskwarrior command failed (exit code 1))"),
             "{log}"
         );
         assert!(!log.contains("simulated export failure"), "{log}");

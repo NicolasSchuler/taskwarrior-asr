@@ -63,9 +63,10 @@ pub(crate) fn workspace_warning(
     describe_read_failures(failures, ToString::to_string)
 }
 
-/// [`workspace_warning`] with only the facts of the first error ([`crate::worker_log::taskwarrior_fact`]).
+/// [`workspace_warning`] with only the facts of the first error
+/// ([`taskwarrior::TaskwarriorError::log_summary`]).
 fn workspace_log_warning(failures: &[(&str, taskwarrior::TaskwarriorError)]) -> Option<String> {
-    describe_read_failures(failures, crate::worker_log::taskwarrior_fact)
+    describe_read_failures(failures, taskwarrior::TaskwarriorError::log_summary)
 }
 
 fn describe_read_failures(

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
 
-use super::{StructuredItem, UndoBatch};
+use super::{StructuredItem, UndoBatch, UndoBatchReport};
 #[derive(Debug, Error)]
 pub enum TaskwarriorError {
     #[error("cancelled before writing to Taskwarrior")]
@@ -27,9 +27,15 @@ pub enum TaskwarriorError {
     TimedOut { bin: PathBuf, timeout: Duration },
 
     /// `task` exited unsuccessfully, or a task looked up by ID or UUID does not exist (`code` 1
-    /// with a "not found" message).
-    #[error("taskwarrior command failed (exit {code:?}): {stderr}")]
+    /// with a "not found" message). For a write this is only raised once the task was re-read
+    /// and shows the change was not applied.
+    #[error("taskwarrior command failed ({}): {stderr}", describe_exit_code(*.code))]
     CommandFailed { code: Option<i32>, stderr: String },
+
+    /// `task` was stopped by a signal before it reported a result (reads only; an interrupted
+    /// write is [`Self::UnknownWrite`]).
+    #[error("taskwarrior command was stopped by signal {signal}: {stderr}")]
+    Signaled { signal: i32, stderr: String },
 
     /// A due or wait value is not one of the accepted forms, or names a local time skipped by a
     /// daylight-saving change. Raised before anything is written.
@@ -103,6 +109,12 @@ pub enum TaskwarriorError {
         reason: String,
         /// Problems with `history.jsonl` noticed while undoing (see `UndoBatchReport`).
         history_warnings: Vec<String>,
+        /// How many of the items not reverted conflict with their task's current state, which
+        /// `undo --skip-conflicts` would drop from the journal (0 once they were dropped).
+        conflicts: usize,
+        /// What happened to every item of the batch, in batch order, including those that were
+        /// reverted.
+        report: Box<UndoBatchReport>,
     },
 
     /// `task export` printed something that is not a JSON array of tasks. Also raised by
@@ -116,4 +128,85 @@ pub enum TaskwarriorError {
 }
 fn format_history_warnings(warnings: &[String]) -> String {
     warnings.iter().map(|w| format!(" ({w})")).collect()
+}
+
+/// "exit code 4" for a process that exited, "no exit code" otherwise (never Rust's `Some(4)`).
+pub(crate) fn describe_exit_code(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exit code {code}"),
+        None => "no exit code".to_owned(),
+    }
+}
+
+/// "exit code 4" or "stopped by signal 9", for messages about a finished `task` process.
+pub(crate) fn describe_exit_status(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("stopped by signal {signal}");
+        }
+    }
+    describe_exit_code(status.code())
+}
+
+impl TaskwarriorError {
+    /// This error without any text that Taskwarrior, a hook or the user supplied (task titles,
+    /// notes, raw values, hook messages): what failed plus the exit code or signal. For logs such
+    /// as the hotkey worker's `worker.log`, which must never contain task text; show
+    /// [`std::fmt::Display`] on the terminal and in results instead.
+    pub fn log_summary(&self) -> String {
+        match self {
+            Self::CommandFailed { code, .. } => {
+                format!("taskwarrior command failed ({})", describe_exit_code(*code))
+            }
+            Self::Signaled { signal, .. } => {
+                format!("taskwarrior command was stopped by signal {signal}")
+            }
+            Self::InvalidDue { .. } => "invalid due/wait date".to_owned(),
+            Self::InvalidIdentifier { .. } => "invalid task identifier".to_owned(),
+            Self::InvalidFilter { field, .. } => format!("invalid filter `{field}` value"),
+            Self::PartialBatch {
+                committed_batch, ..
+            } => format!(
+                "partial batch failure after committing {} item(s)",
+                committed_batch.items.len()
+            ),
+            Self::MutationUnknown { .. } | Self::UnknownWrite { .. } => {
+                "Taskwarrior write outcome unknown".to_owned()
+            }
+            Self::Conflict { uuid, .. } => format!("undo conflict for task {uuid}"),
+            Self::NoOpUpdate { .. } => "no update fields supplied".to_owned(),
+            Self::UndoIncomplete { .. } => "undo stopped before every item was reverted".to_owned(),
+            Self::ParseExport(err) => format!(
+                "failed to parse taskwarrior export JSON (line {}, column {})",
+                err.line(),
+                err.column()
+            ),
+            // Fixed text, paths, durations, task IDs and OS errors only.
+            Self::Cancelled
+            | Self::NotFound { .. }
+            | Self::Spawn { .. }
+            | Self::TimedOut { .. }
+            | Self::EmptyDescription
+            | Self::InvalidText
+            | Self::Io(_) => self.to_string(),
+        }
+    }
+
+    /// The error for a read (or a verified, rejected write) whose `task` process failed.
+    pub(crate) fn from_failed_output(output: &std::process::Output) -> Self {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = output.status.signal() {
+                return Self::Signaled { signal, stderr };
+            }
+        }
+        Self::CommandFailed {
+            code: output.status.code(),
+            stderr,
+        }
+    }
 }

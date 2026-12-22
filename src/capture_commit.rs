@@ -211,7 +211,7 @@ impl CaptureCommitFailure {
         let unknown = usize::from(self.uncertain_write.is_some());
         let total = committed + self.not_committed.len() + unknown;
         let cause = match &self.total_failure {
-            Some(err) => crate::worker_log::taskwarrior_fact(err),
+            Some(err) => err.log_summary(),
             None if self.uncertain() => "the outcome of a Taskwarrior write is unknown".into(),
             None => format!("Taskwarrior refused item {} of {total}", committed + 1),
         };

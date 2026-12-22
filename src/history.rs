@@ -11,6 +11,7 @@ mod undo;
 #[allow(deprecated)]
 pub use journal::{append_undo_batch, history_path, peek_last_undo_batch, pop_last_undo_batch};
 pub use plan::{BatchPlan, format_transcript_annotation, plan_batch, resolve_item_project};
+pub use undo::UndoRequest;
 
 use crate::domain::{CommittedKind, Field, Priority};
 use crate::taskwarrior::{TwAnnotation, TwTask};
@@ -150,6 +151,14 @@ impl CommittedItem {
                     && !effect.steps.contains(&UndoStep::Unavailable)
             })
     }
+
+    /// The change was recorded and left the task as it was (for example, setting a priority it
+    /// already had), so undo has nothing to revert.
+    pub fn changed_nothing(&self) -> bool {
+        self.undo
+            .as_ref()
+            .is_some_and(|effect| effect.recorded && effect.steps.is_empty())
+    }
 }
 
 impl UndoBatch {
@@ -163,14 +172,29 @@ impl UndoBatch {
 }
 
 /// A reversal has its own status, independent of warnings reported when committing.
+/// Serialized as `{"status": "<snake_case name>"}`, plus `reason` where present.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum UndoOutcome {
+    /// Preview only: this change can be reverted.
     Ready,
     Reverted,
+    /// The task already shows the values from before the change (or the change altered
+    /// nothing), so nothing was written.
     AlreadyReverted,
-    Skipped { reason: String },
-    Conflict { reason: String },
+    /// Not enough information was recorded to revert it safely; removed from the journal.
+    Skipped {
+        reason: String,
+    },
+    /// Not reverted: the task changed since, or the reversal failed. Kept in the journal.
+    Conflict {
+        reason: String,
+    },
+    /// Not reverted because it conflicts with the task's current state, and removed from the
+    /// journal because `--skip-conflicts` was given (in a preview: would be removed).
+    Dropped {
+        reason: String,
+    },
 }
 
 impl UndoOutcome {
@@ -182,7 +206,9 @@ impl UndoOutcome {
     }
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Skipped { reason } | Self::Conflict { reason } => Some(reason),
+            Self::Skipped { reason } | Self::Conflict { reason } | Self::Dropped { reason } => {
+                Some(reason)
+            }
             _ => None,
         }
     }
@@ -300,13 +326,19 @@ pub struct UndoBatch {
     pub items: Vec<CommittedItem>,
 }
 /// The batch `undo` acts on, plus any damage noticed in `history.jsonl` along the way.
-/// Serializes as the batch's own fields with an extra `history_warnings` array when non-empty.
+/// Serializes as the batch's own fields with extra `history_warnings`, `warnings` and
+/// `reversals` arrays when non-empty.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct UndoBatchReport {
     #[serde(flatten)]
     pub batch: UndoBatch,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history_warnings: Vec<String>,
+    /// Reversals Taskwarrior saved but reported an error for (for example a failing `on-exit`
+    /// hook), one line each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// One outcome per item of `batch.items`, in the same order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reversals: Vec<UndoOutcome>,
 }

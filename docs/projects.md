@@ -61,6 +61,7 @@ A project includes its subprojects. Inside a repository whose project is `paper`
 - Project names keep letters, digits, `.` and `_`. Runs of spaces, `-` and `/` become one `-`, and other characters are dropped. For example, `my / Paper 2026!` becomes `my-Paper-2026`.
 - Tags are lowercased and lose a leading `+` or `#`. Spaces and `_` become `_`, `-` stays, and other punctuation is dropped. For example, `+gpu kernel` becomes `gpu_kernel`, and `#CUDA` becomes `cuda`.
 - Taskwarrior's reserved words, such as `pending`, `due` or `today`, cannot be tags. `add` and `note` reject them. Captures drop them.
+- Task titles and notes keep their wording, emoji and accents. Tabs and line breaks become spaces, and terminal control codes, such as colors in pasted text, are removed before anything reaches Taskwarrior.
 
 ## Taskwarrior's context is ignored
 
