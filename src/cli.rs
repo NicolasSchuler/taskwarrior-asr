@@ -737,6 +737,10 @@ pub struct DoctorArgs {
     /// Skip the language-model check: send nothing to that server.
     #[arg(long)]
     pub skip_llm: bool,
+
+    /// Also send a test notification the way captures do, and say which notifier took it.
+    #[arg(long)]
+    pub notify: bool,
 }
 
 #[derive(Debug, Args, Default)]

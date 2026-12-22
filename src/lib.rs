@@ -413,6 +413,9 @@ pub async fn run_with_start_and_notify(
                     configured: loaded.configured,
                     integrations: install::detect_integrations(),
                     state_dir: state.clone(),
+                    notify: args
+                        .notify
+                        .then_some(notify::send_test_notification as doctor::NotificationSender),
                 },
             )
             .await?;
