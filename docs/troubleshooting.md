@@ -238,7 +238,7 @@ The recording stops and keeps what was captured so far. See [When something fail
 
 ### Every capture becomes one task with your raw words
 
-Check the warning in Review. The receipt shows `saved word for word`. With `--yes`, such a capture is [kept for `taskvoice retry`](capture.md#when-the-llm-cannot-structure-a-capture) and the command fails, unless you pass `--allow-fallback`. The JSON `warnings` list, `caused by:` and the worker log give the full reason. This example came from a model that referred to a task outside the supplied list.
+Check the warning above your words, or in Review if you chose to review them as one task: the receipt then shows `saved word for word`. Press <kbd>s</kbd> at that question to keep them for `taskvoice retry` instead. With `--yes`, such a capture is [kept for `taskvoice retry`](capture.md#when-the-llm-cannot-structure-a-capture) and the command fails, unless you pass `--allow-fallback`. The JSON `warnings` list, `caused by:` and the worker log give the full reason. This example came from a model that referred to a task outside the supplied list.
 
 ```text
 ⚠ LLM reply was unusable: kept your words as one task · [e] edit

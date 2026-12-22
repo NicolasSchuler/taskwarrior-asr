@@ -31,7 +31,7 @@ pub(crate) use capture::render_meter_row;
 pub use capture::{
     RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
-    responsive_waveform_width,
+    render_unstructured_choice_frame, responsive_waveform_width,
 };
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
 pub use lists::{

@@ -46,6 +46,10 @@ impl FailedCapture {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailedItemsPayload {
     pub items: Vec<StructuredItem>,
+    /// The words the items were made from, when they were saved after Review: shown as the
+    /// retry's transcript and its `retry --list` preview. Absent in files from 0.1.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 /// Where processing of a capture stopped ([`FailedCaptureMeta::stage`]), serialized as the
@@ -78,6 +82,21 @@ pub enum CaptureStage {
 }
 
 impl CaptureStage {
+    /// The step that failed, in words, for `retry --list`.
+    pub fn failed_step(&self) -> &str {
+        match self {
+            Self::Processing => "still being processed",
+            Self::Asr | Self::AskAsr => "speech-to-text failed",
+            Self::Llm => "the language model could not structure it",
+            Self::Review => "Review failed",
+            Self::Commit => "Taskwarrior refused it",
+            Self::CommitPartial => "Taskwarrior saved only part of it",
+            Self::Error => "an unexpected error",
+            Self::Interrupted => "interrupted",
+            Self::Other(stage) => stage,
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             Self::Processing => "processing",
@@ -314,8 +333,20 @@ pub fn save_failed_items_with_meta(
     items: &[StructuredItem],
     meta: Option<&FailedCaptureMeta>,
 ) -> std::io::Result<PathBuf> {
+    save_reviewed_items(state_dir, items, None, meta)
+}
+
+/// Save `items` for `taskvoice retry`, which reopens Review with them as they are, together with
+/// the `transcript` they were made from, if known.
+pub fn save_reviewed_items(
+    state_dir: &Path,
+    items: &[StructuredItem],
+    transcript: Option<&str>,
+    meta: Option<&FailedCaptureMeta>,
+) -> std::io::Result<PathBuf> {
     let payload = FailedItemsPayload {
         items: items.to_vec(),
+        transcript: transcript.map(ToString::to_string),
     };
     let body = serde_json::to_vec_pretty(&payload)?;
     save_failed_capture(state_dir, "items.json", &body, meta)
@@ -357,9 +388,46 @@ pub(crate) fn new_failed_capture_path(
 }
 
 pub fn read_failed_items(capture_path: &Path) -> anyhow::Result<Vec<StructuredItem>> {
+    Ok(read_failed_items_payload(capture_path)?.items)
+}
+
+/// The saved items and, when they were saved after Review, their transcript.
+pub fn read_failed_items_payload(capture_path: &Path) -> anyhow::Result<FailedItemsPayload> {
     let raw = fs::read_to_string(capture_path)?;
-    let payload: FailedItemsPayload = serde_json::from_str(&raw)?;
-    Ok(payload.items)
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// Characters of a saved capture's words `retry --list` shows.
+const PREVIEW_CHARS: usize = 72;
+
+/// The start of a saved capture's words for `retry --list`, flattened to one line: the transcript,
+/// or the items' descriptions. `None` for a recording or an unreadable file.
+pub fn failed_capture_preview(capture: &FailedCapture) -> Option<String> {
+    let text = match capture {
+        FailedCapture::AudioWav(_) => return None,
+        FailedCapture::Transcript(path) => fs::read_to_string(path).ok()?,
+        FailedCapture::Items(path) => {
+            let payload = read_failed_items_payload(path).ok()?;
+            payload.transcript.unwrap_or_else(|| {
+                let descriptions: Vec<&str> = payload
+                    .items
+                    .iter()
+                    .map(|item| item.description.as_str())
+                    .collect();
+                descriptions.join(" · ")
+            })
+        }
+    };
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    Some(if flat.chars().count() > PREVIEW_CHARS {
+        let cut: String = flat.chars().take(PREVIEW_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        flat
+    })
 }
 
 /// A missing sidecar is valid for old captures. A present but unreadable

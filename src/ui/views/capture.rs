@@ -242,6 +242,49 @@ pub fn render_structuring_frame(
     rows
 }
 
+/// The question asked when the language model could not structure a capture: the transcript (at
+/// most two rows, dimmed), why (`summary`, such as `LLM unreachable (host)`), and the three
+/// answers: Review the words as one task, save them for `taskvoice retry`, or discard them.
+pub fn render_unstructured_choice_frame(
+    summary: &str,
+    transcript: &str,
+    repo_badge: Option<&str>,
+    audio_stages: bool,
+    env: RenderEnv,
+) -> Vec<String> {
+    let RenderEnv { width, color, .. } = env;
+    let header = render_header(
+        PipelineStage::Structuring,
+        repo_badge,
+        false,
+        audio_stages,
+        env,
+    );
+    let mut rows = vec![header];
+    rows.extend(quote_rows(
+        &sanitize_display_text(transcript.trim()),
+        2,
+        width,
+        color,
+    ));
+    let why = format!(
+        "{}: your words are not structured",
+        sanitize_display_text(summary)
+    );
+    rows.push(format!(
+        "  {} {}",
+        style::amber(color, "⚠"),
+        fit_width(&why, width.saturating_sub(4))
+    ));
+    let hints = [
+        KeyHint::new("Enter review as one task", ESSENTIAL).or_short("Enter review"),
+        KeyHint::new("s save for later", ESSENTIAL).or_short("s save"),
+        KeyHint::new("Esc discard", ESSENTIAL),
+    ];
+    rows.push(render_key_hints(&hints, width, color));
+    rows
+}
+
 /// Compact permanent scrollback receipt printed after transient chrome is cleared. Long rows
 /// wrap under their own text at `env.width` (see [`RenderEnv::stdout`]).
 pub fn render_permanent_receipt(

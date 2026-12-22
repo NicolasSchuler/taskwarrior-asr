@@ -152,13 +152,24 @@ A line such as `↳ similar to open #12: "Fix the tokenizer test"` means a new t
 
 ### When the LLM cannot structure a capture
 
-The LLM may be unreachable, reject your API key or time out. Its reply may also stay unusable after one repair request. Then Review offers the **entire transcript as one task**, with one line saying why:
+The LLM may be unreachable, reject your API key or time out. Its reply may also stay unusable after one repair request. Then taskvoice shows your words and asks what to do with them:
 
 ```text
-⚠ LLM unreachable (127.0.0.1:8080): kept your words as one task · [e] edit
+⚠ LLM unreachable (127.0.0.1:8080): your words are not structured
+Enter review as one task · s save for later · Esc discard
 ```
 
-Press <kbd>e</kbd> to fix the draft, keep it as it is or discard it. No copy waits in `retry` for this fallback. The item counts as unreviewed for the [inbox tag](#captures-without-review), even if you confirm it. Its receipt says `saved word for word`. See [Troubleshooting](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
+- <kbd>s</kbd> keeps the words for `taskvoice retry` (stage `llm`) and exits with code 1. Retry starts again at structuring once the model answers, without recording or transcribing again. Closing the terminal at this question does the same.
+- <kbd>Esc</kbd> discards them.
+- <kbd>Enter</kbd> opens Review with the **entire transcript as one task**, with one line saying why:
+
+  ```text
+  ⚠ LLM unreachable (127.0.0.1:8080): kept your words as one task · [e] edit
+  ```
+
+  Press <kbd>e</kbd> to fix the draft, keep it as it is or discard it. No copy waits in `retry` once you discard it here.
+
+With `--plain` the question is a line: an empty answer reviews, `d` discards, `s` (or anything else) saves for later. The item counts as unreviewed for the [inbox tag](#captures-without-review), even if you confirm it. Its receipt says `saved word for word`. See [Troubleshooting](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
 
 Nobody reviews a capture made with `--yes` or the [global hotkey](integrations.md#global-hotkey), so taskvoice writes nothing to Taskwarrior then. It keeps your words for `taskvoice retry` (stage `llm`) and exits with code 1. The error names the saved file, and the hotkey sends a notification. An unusable reply is handled the same way: an unattended capture writes only items that the LLM structured or that a person confirmed. Add `--allow-fallback` to save the words as one task anyway, as earlier versions did.
 

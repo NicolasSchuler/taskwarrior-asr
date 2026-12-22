@@ -11,21 +11,22 @@ use crate::application::{ConfirmationRequired, require_confirmation_possible};
 use crate::capture_commit::{CaptureOrigin, CaptureReview};
 use crate::cli::{AskArgs, RetryArgs};
 use crate::context::resolve_context;
-use crate::domain::{CommitOptions, StructuredItem};
+use crate::domain::CommitOptions;
 use crate::in_flight::promote_orphaned_captures;
 use crate::meeting::store::lock_session_for_drop;
 use crate::perf::RunMetrics;
 use crate::recovery;
 use crate::recovery::store::{
-    CaptureKind, FailedCapture, FailedCaptureMeta, RetryLockGuard, acquire_retry_lock,
-    delete_failed_capture, find_latest_failed_capture, list_failed_captures, load_metadata,
-    meta_path_for, metadata_error, newer_format, read_failed_items, saved_capture_time,
-    try_retry_lock,
+    CaptureKind, FailedCapture, FailedCaptureMeta, FailedItemsPayload, RetryLockGuard,
+    acquire_retry_lock, delete_failed_capture, failed_capture_preview, failed_dir,
+    find_latest_failed_capture, list_failed_captures, load_metadata, meta_path_for, metadata_error,
+    newer_format, read_failed_items_payload, saved_capture_time, try_retry_lock,
 };
 use crate::state::format::NewerFormat;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
+use crate::ui::views::{display_width, fit_width};
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
 use anyhow::bail;
 use chrono::Local;
@@ -38,10 +39,11 @@ use std::time::Instant;
 fn run_items_retry_flow(
     request: CaptureRequest<'_>,
     output: CaptureOutput,
-    items: Vec<StructuredItem>,
+    saved: FailedItemsPayload,
     path: &Path,
     meta: Option<&FailedCaptureMeta>,
 ) -> anyhow::Result<FlowOutcome> {
+    let FailedItemsPayload { items, transcript } = saved;
     let CaptureRequest {
         cfg,
         state_dir,
@@ -70,8 +72,10 @@ fn run_items_retry_flow(
     metrics.task_calls += tw.call_count();
     let workspace_warning = workspace_warning(&failures);
 
-    let commit_opts = CommitOptions::for_capture(cfg, &ctx, CaptureReview::Confirmed, None)
-        .with_source_annotation(source_annotation.map(ToString::to_string));
+    // Items saved after Review carry the transcript their tasks would have been annotated with.
+    let commit_opts =
+        CommitOptions::for_capture(cfg, &ctx, CaptureReview::Confirmed, transcript.as_deref())
+            .with_source_annotation(source_annotation.map(ToString::to_string));
     let origin = CaptureOrigin {
         meeting_id: meeting_id.map(ToString::to_string),
         ..capture_origin(
@@ -95,7 +99,7 @@ fn run_items_retry_flow(
             commit_opts: &commit_opts,
             open_tasks: &open_tasks,
             recent_findings: &recent_findings,
-            transcript_preview: None,
+            transcript_preview: transcript.as_deref(),
             combined_warning: workspace_warning.as_deref(),
             mode,
             ui,
@@ -246,7 +250,7 @@ pub(crate) async fn run_retry_flow(
             } else {
                 "Retrying"
             },
-            capture.path().display(),
+            sanitize_display_text(&file_name(capture.path())),
             scope
                 .project
                 .map(|p| format!(" [proj:{p}]"))
@@ -283,9 +287,13 @@ pub(crate) async fn run_retry_flow(
             let text = fs::read_to_string(path)?;
             run_text_string_flow(saved, output, &text, CaptureSource::Retry(path)).await
         }
-        FailedCapture::Items(path) => {
-            run_items_retry_flow(saved, output, read_failed_items(path)?, path, meta.as_ref())
-        }
+        FailedCapture::Items(path) => run_items_retry_flow(
+            saved,
+            output,
+            read_failed_items_payload(path)?,
+            path,
+            meta.as_ref(),
+        ),
     };
 
     match result? {
@@ -361,18 +369,24 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
     if mode.json {
         let entries: Vec<_> = captures
             .iter()
-            .map(|c| match load_metadata(&meta_path_for(c.path())) {
-                Ok(meta) => json!({
-                    "kind": c.kind_label(),
-                    "path": c.path(),
-                    "meta": meta,
-                }),
-                Err(err) => json!({
-                    "kind": c.kind_label(),
-                    "path": c.path(),
-                    "meta": serde_json::Value::Null,
-                    "meta_error": err.to_string(),
-                }),
+            .map(|c| {
+                let mut entry = match load_metadata(&meta_path_for(c.path())) {
+                    Ok(meta) => json!({
+                        "kind": c.kind_label(),
+                        "path": c.path(),
+                        "step": meta.as_ref().map(|m| m.stage.failed_step()),
+                        "meta": meta,
+                    }),
+                    Err(err) => json!({
+                        "kind": c.kind_label(),
+                        "path": c.path(),
+                        "meta": serde_json::Value::Null,
+                        "meta_error": err.to_string(),
+                    }),
+                };
+                entry["name"] = json!(file_name(c.path()));
+                entry["preview"] = json!(failed_capture_preview(c));
+                entry
             })
             .collect();
         writeln!(out, "{}", serde_json::to_string_pretty(&entries)?)?;
@@ -384,20 +398,53 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
     }
     writeln!(
         out,
-        "{} ({} saved)",
+        "{} ({} saved in {})",
         style::cyan(ui.stdout_color, "◆ Saved failed captures"),
-        captures.len()
+        captures.len(),
+        failed_dir(state_dir).display()
     )?;
+    let width = ui.width;
     for c in captures {
         let (label, detail) = list_entry(&c);
+        let lead = format!(
+            "  [{label}] {}  ",
+            sanitize_display_text(&file_name(c.path()))
+        );
+        let room = width.saturating_sub(display_width(&lead)).max(12);
         writeln!(
             out,
-            "  [{label}] {}  {}",
-            c.path().display(),
-            style::dim(ui.stdout_color, &sanitize_display_text(&detail))
+            "{lead}{}",
+            style::dim(
+                ui.stdout_color,
+                &fit_width(&sanitize_display_text(&detail), room)
+            )
         )?;
+        if let Some(preview) = failed_capture_preview(&c) {
+            let preview = sanitize_display_text(&preview);
+            writeln!(
+                out,
+                "      {}",
+                fit_width(&preview, width.saturating_sub(6).max(12))
+            )?;
+        }
     }
+    writeln!(
+        out,
+        "{}",
+        style::dim(
+            ui.stdout_color,
+            "  `taskvoice retry` takes the newest, `taskvoice retry NAME` a given one"
+        )
+    )?;
     Ok(())
+}
+
+/// The file name of a saved capture, which `retry NAME` and `--drop` accept.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// The label and detail `retry --list` prints for one saved capture.
@@ -408,8 +455,8 @@ fn list_entry(capture: &FailedCapture) -> (&'static str, String) {
             let detail = meta
                 .map(|m| {
                     format!(
-                        "stage:{} · proj:{}",
-                        m.stage,
+                        "{} · proj:{}",
+                        m.stage.failed_step(),
                         m.project.as_deref().unwrap_or("global")
                     )
                 })

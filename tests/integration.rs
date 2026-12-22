@@ -2272,7 +2272,8 @@ async fn retrying_a_failed_spoken_question_answers_it_and_never_creates_tasks() 
     let list = env.cmd().args(["retry", "--list"]).output().unwrap();
     let listed = String::from_utf8_lossy(&list.stdout);
     assert!(listed.contains("[question]"), "{listed}");
-    assert!(listed.contains("stage:ask_asr"), "{listed}");
+    // P4b: the step that failed in words (the stage is in `--json`).
+    assert!(listed.contains("speech-to-text failed"), "{listed}");
 
     // A failed attempt keeps the question. Answering needs no confirmation: without `--yes` it
     // still reaches transcription.

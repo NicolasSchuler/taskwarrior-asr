@@ -65,7 +65,10 @@ impl<'a> RetryClaim<'a> {
 /// have a microphone safety copy (typed text or a supplied audio file).
 pub(crate) fn save_uncertain(state: &Path, item: StructuredItem) -> io::Result<PathBuf> {
     let path = new_failed_capture_path(state, chrono::Utc::now(), "items.json.uncertain")?;
-    let payload = FailedItemsPayload { items: vec![item] };
+    let payload = FailedItemsPayload {
+        items: vec![item],
+        transcript: None,
+    };
     write_private_file_atomic(&path, &serde_json::to_vec_pretty(&payload)?, true)?;
     Ok(path)
 }

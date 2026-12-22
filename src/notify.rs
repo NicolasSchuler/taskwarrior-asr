@@ -440,9 +440,10 @@ const COMMAND_FAILED: &str = "The command failed; the terminal shows why";
 /// most others can quote a task, the user's query, a tag or a hook's output; the full message
 /// stays in the terminal.
 pub fn error_notification_body(err: &anyhow::Error) -> String {
+    // Control characters are blanked when the notification is sent; escape sequences go here.
     err.chain().find_map(describe_error).map_or_else(
         || COMMAND_FAILED.to_string(),
-        |text| crate::ui::sanitize_display_text(&text),
+        |text| crate::text::strip_ansi(&text),
     )
 }
 

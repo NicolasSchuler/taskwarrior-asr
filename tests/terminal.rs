@@ -336,6 +336,7 @@ fn cancelling_after_an_invalid_edit_keeps_the_draft_and_original_queue_entry() {
 
 /// UX-17: when the LLM is down, Review still offers the raw words as one task, explained in one
 /// line that fits an 80-column terminal, and the receipt says the task holds them word for word.
+/// (P4b: Enter at the question before it chooses Review.)
 #[test]
 fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
     if !task_installed() {
@@ -343,6 +344,8 @@ fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
     }
     let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
+    term.wait_until("s save for later");
+    term.master().write_all(b"\r").unwrap();
     let notice = "LLM unreachable (127.0.0.1:9): kept your words as one task · [e] edit";
     let screen = term.wait_until(notice);
     assert!(!screen.contains("LLM structuring failed"), "{screen:?}");
@@ -354,6 +357,192 @@ fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
     let tasks = env.export();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
+    assert!(env.failed_captures().is_empty());
+}
+
+/// P4b: with the LLM down, `s` keeps the words for `taskvoice retry` (which starts again at
+/// structuring), Esc discards them, and a closed terminal keeps them too.
+#[test]
+fn unstructured_words_can_be_saved_for_later_or_discarded() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
+    let screen = term.wait_until("Esc discard");
+    assert!(
+        screen.contains("LLM unreachable (127.0.0.1:9): your words are not structured"),
+        "{screen}"
+    );
+    term.master().write_all(b"s").unwrap();
+    let status = term.wait_exit();
+    assert_eq!(status.code(), Some(1), "{status}");
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(
+        std::fs::read_to_string(&saved[0]).unwrap(),
+        "Email reviewers by Friday"
+    );
+    assert_eq!(env.failed_meta(&saved[0])["stage"], "llm");
+    assert!(env.export().is_empty());
+
+    let mut term = Terminal::launch(env.cmd().args(["text", "Book the room"]));
+    term.wait_until("Esc discard");
+    term.master().write_all(b"\x1b").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.failed_captures().len(), 1);
+
+    assert_ends_when_the_terminal_closes(&env, &["text", "Call the printer"], "s save for later");
+    // Each of the helper's three runs (two direct, one under a shell) kept the words.
+    assert_eq!(env.failed_captures().len(), 4);
+    assert!(env.export().is_empty());
+}
+
+/// P4b: when Taskwarrior refuses a capture after Review, the reviewed items are kept with their
+/// transcript; `retry --list` names the file, the failed step and the words, and `retry`
+/// reopens Review with the items and annotates them as the first attempt would have.
+#[test]
+fn a_capture_refused_after_review_is_kept_as_reviewed_items() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    if !task_installed() {
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let llm = runtime.block_on(async {
+        let llm = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": r#"{"items":[{"kind":"todo","description":"Buy oat milk","project":null,"due":null,"priority":null,"tags":[]}]}"#}}]
+            })))
+            .mount(&llm)
+            .await;
+        llm
+    });
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let refusing = env.task_rejecting(
+        "Buy oat milk",
+        "locked by policy",
+        support::RejectOn::Stderr,
+    );
+    let mut term = Terminal::launch(env.cmd().env("TASKVOICE_TASK_BIN", &refusing).args([
+        "--plain",
+        "--no-notify",
+        "text",
+        "please buy oat milk",
+    ]));
+    term.wait_until("Commit?");
+    term.master().write_all(b"y\n").unwrap();
+    assert_eq!(term.wait_exit().code(), Some(1));
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(
+        saved[0].to_string_lossy().ends_with(".items.json"),
+        "{saved:?}"
+    );
+    assert_eq!(env.failed_meta(&saved[0])["stage"], "commit");
+    let payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&saved[0]).unwrap()).unwrap();
+    assert_eq!(payload["items"][0]["description"], "Buy oat milk");
+    assert_eq!(payload["transcript"], "please buy oat milk");
+
+    let name = saved[0].file_name().unwrap().to_string_lossy().into_owned();
+    let listed = env
+        .cmd()
+        .args(["retry", "--list", "--json"])
+        .output()
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed[0]["name"], name.as_str());
+    assert_eq!(listed[0]["step"], "Taskwarrior refused it");
+    assert_eq!(listed[0]["preview"], "please buy oat milk");
+    let listed = env.cmd().args(["retry", "--list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.contains(&format!("[items] {name}  Taskwarrior refused it")),
+        "{listed}"
+    );
+    assert!(listed.contains("\n      please buy oat milk\n"), "{listed}");
+
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "retry"]));
+    let frame = term.wait_until("Commit?");
+    assert!(frame.contains("Buy oat milk"), "{frame}");
+    assert!(frame.contains(&format!("Retrying {name}")), "{frame}");
+    term.master().write_all(b"y\n").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Buy oat milk");
+    let annotations = tasks[0]["annotations"].to_string();
+    assert!(
+        annotations.contains("transcript: please buy oat milk"),
+        "{annotations}"
+    );
+    assert!(env.failed_captures().is_empty());
+}
+
+/// P4b: a retried capture that Taskwarrior refuses again after Review is kept as Review left it
+/// (edited, without the item that was unselected) in place of the original, so the next retry
+/// starts from those edits.
+#[test]
+fn a_retry_refused_after_edits_keeps_the_edited_items() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let refusing = env.task_rejecting(
+        "Edited first",
+        "locked by policy",
+        support::RejectOn::Stderr,
+    );
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let original = queue.join("review.items.json");
+    write(&original, r#"{"items":[{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"}]}"#).unwrap();
+    write(
+        env.repo.join("editor.sh"),
+        "cat > \"$1\" <<'END'\n{\"items\":[{\"kind\":\"todo\",\"description\":\"Edited first\"},{\"kind\":\"todo\",\"description\":\"Edited second\"}]}\nEND\n",
+    )
+    .unwrap();
+    let mut term = Terminal::launch(
+        env.cmd()
+            .args(["--no-notify", "retry"])
+            .env("VISUAL", "sh ./editor.sh")
+            .env("TASKVOICE_TASK_BIN", &refusing),
+    );
+    term.wait_until("Draft two");
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("Edited second");
+    term.master().write_all(b"jx\r").unwrap();
+    assert_eq!(term.wait_exit().code(), Some(1));
+    assert!(env.export().is_empty());
+    assert!(
+        !original.exists(),
+        "the original stayed next to its edited copy"
+    );
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved[0]).unwrap()).unwrap();
+    let descriptions: Vec<&str> = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(descriptions, ["Edited first"]);
+    assert_eq!(env.failed_meta(&saved[0])["stage"], "commit");
+
+    let retried = env
+        .cmd()
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(retried.status.success(), "{retried:?}");
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Edited first");
     assert!(env.failed_captures().is_empty());
 }
 

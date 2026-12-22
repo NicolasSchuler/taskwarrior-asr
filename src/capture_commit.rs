@@ -19,7 +19,7 @@ use crate::llm::LlmError;
 use crate::recovery::RetryClaim;
 use crate::recovery::store::{
     CaptureKind, CaptureStage, FailedCapture, FailedCaptureMeta, save_failed_items_with_meta,
-    save_failed_transcript_with_meta,
+    save_failed_transcript_with_meta, save_reviewed_items,
 };
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
 
@@ -668,6 +668,18 @@ impl fmt::Display for CaptureCommitFailure {
 
 impl std::error::Error for CaptureCommitFailure {}
 
+/// What [`commit_capture_saving`] keeps for `taskvoice retry` when nothing could be committed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SaveOnTotalFailure<'a> {
+    /// Nothing: the caller keeps its own copy (the capture being retried, a meeting session).
+    Nothing,
+    /// The words, which `retry` structures again.
+    Transcript(&'a str),
+    /// The items as reviewed, which `retry` reopens in Review with every edit, with the transcript
+    /// they were made from (annotated on their tasks as it would have been).
+    ReviewedItems { transcript: Option<&'a str> },
+}
+
 /// Commit `items` and record them for `taskvoice undo`. On failure, save what remains for
 /// `taskvoice retry`: the uncommitted items after a partial commit, or
 /// `transcript_on_total_failure` when nothing was committed (pass `None` when the caller keeps
@@ -681,6 +693,22 @@ pub fn commit_capture(
     source: &str,
     origin: &CaptureOrigin,
     transcript_on_total_failure: Option<&str>,
+) -> Result<UndoBatch, CaptureCommitFailure> {
+    let save = transcript_on_total_failure.map_or(SaveOnTotalFailure::Nothing, |text| {
+        SaveOnTotalFailure::Transcript(text)
+    });
+    commit_capture_saving(tw, state_dir, items, opts, source, origin, save)
+}
+
+/// [`commit_capture`], choosing what to keep when nothing could be committed (`save`).
+pub(crate) fn commit_capture_saving(
+    tw: &TaskwarriorClient,
+    state_dir: &Path,
+    items: &[StructuredItem],
+    opts: &CommitOptions,
+    source: &str,
+    origin: &CaptureOrigin,
+    save: SaveOnTotalFailure<'_>,
 ) -> Result<UndoBatch, CaptureCommitFailure> {
     match tw.commit_batch_scoped(
         items,
@@ -741,17 +769,27 @@ pub fn commit_capture(
             })
         }
         Err(err) => {
-            let remainder = match transcript_on_total_failure {
-                Some(text) => {
-                    let meta = FailedCaptureMeta {
-                        source_annotation: opts.source_annotation.clone(),
-                        ..origin.failed_meta(CaptureStage::Commit)
-                    };
-                    match save_failed_transcript_with_meta(state_dir, text, Some(&meta)) {
-                        Ok(path) => SavedRemainder::Saved(path),
-                        Err(err) => SavedRemainder::SaveFailed(err),
-                    }
-                }
+            let meta = FailedCaptureMeta {
+                source_annotation: opts.source_annotation.clone(),
+                ..origin.failed_meta(CaptureStage::Commit)
+            };
+            let saved = match save {
+                SaveOnTotalFailure::Nothing => None,
+                SaveOnTotalFailure::Transcript(text) => Some(save_failed_transcript_with_meta(
+                    state_dir,
+                    text,
+                    Some(&meta),
+                )),
+                SaveOnTotalFailure::ReviewedItems { transcript } => Some(save_reviewed_items(
+                    state_dir,
+                    items,
+                    transcript,
+                    Some(&meta),
+                )),
+            };
+            let remainder = match saved {
+                Some(Ok(path)) => SavedRemainder::Saved(path),
+                Some(Err(err)) => SavedRemainder::SaveFailed(err),
                 None => SavedRemainder::NotRequested,
             };
             Err(CaptureCommitFailure {

@@ -30,6 +30,16 @@ These screens show progress but no key bar.
 
 <kbd>q</kbd> does not cancel here.
 
+### When the model cannot structure your words
+
+[This question](capture.md#when-the-llm-cannot-structure-a-capture) comes before Review. Keys pressed while the words were being structured do not answer it.
+
+| Key | Action |
+| --- | --- |
+| <kbd>Enter</kbd> | Review the words as one task |
+| <kbd>s</kbd> | Save them for `taskvoice retry` and exit |
+| <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard them |
+
 ## Review
 
 See [an example of Review](capture.md#the-review-screen) for the item labels and how to edit the draft.
@@ -97,6 +107,7 @@ With `--plain`, prompts use lines of text.
 | Screen | What to type |
 | --- | --- |
 | Recording | <kbd>Enter</kbd> stops. There is no pause or discard key. <kbd>Ctrl</kbd>+<kbd>C</kbd> interrupts the process. A non-silent capture can be saved for retry. |
+| The model could not structure your words | <kbd>Enter</kbd> reviews them as one task, `d` discards them, `s` or any other answer saves them for retry. |
 | Review | A numbered list and a `Commit? [Y/n]` prompt. <kbd>Enter</kbd>, `y` or `yes` commits every item. Any other answer discards them. Items cannot be changed. |
 | Meeting recording | <kbd>Enter</kbd> finishes. |
 | Today, triage | They print a list without shortcuts. |

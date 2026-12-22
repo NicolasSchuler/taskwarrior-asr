@@ -32,20 +32,20 @@ use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::tty;
 use crate::ui::input::{
-    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, is_discard_key,
-    recording_discard_key,
+    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll,
+    drain_pending_key_events, is_discard_key, recording_discard_key,
 };
 use crate::ui::input::{poll_prompt_line, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     Progress, RecordingStatus, RenderEnv, render_recording_frame, render_structuring_frame,
-    render_transcribing_frame, responsive_waveform_width,
+    render_transcribing_frame, render_unstructured_choice_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
 use anyhow::bail;
 use chrono::{DateTime, FixedOffset, Local};
-use crossterm::event::{Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -755,7 +755,8 @@ pub(super) async fn run_text_string_flow(
     };
     match reviewed {
         Ok(StructureStep::ModelUnavailable(error)) => {
-            renderer.clear()?;
+            // A terminal that just closed refuses the write; the words are kept all the same.
+            let _ = renderer.clear();
             guard.restore();
             Err(keep_unstructured_capture(
                 error, None, execution, trimmed, output, metrics,
@@ -1242,6 +1243,29 @@ async fn run_structure_and_review(
             if mode.yes && !allow_fallback {
                 return Ok(StructureStep::ModelUnavailable(error));
             }
+            if !allow_fallback {
+                let choice = ask_about_unstructured_words(
+                    renderer,
+                    &error,
+                    transcript,
+                    repo_badge.as_deref(),
+                    audio_stages,
+                    mode,
+                    ui,
+                )?;
+                match choice {
+                    UnstructuredChoice::ReviewAsOneTask => {}
+                    UnstructuredChoice::SaveForLater => {
+                        return Ok(StructureStep::ModelUnavailable(error));
+                    }
+                    UnstructuredChoice::Discard => {
+                        return Ok(StructureStep::Reviewed(
+                            ReviewDecision::Cancel,
+                            workspace_warning.into_iter().collect(),
+                        ));
+                    }
+                }
+            }
             let notice = fallback_notice(&error, mode, ui);
             (items, Some(warning), Some(notice))
         }
@@ -1293,6 +1317,101 @@ async fn run_structure_and_review(
         *review = CaptureReview::Unreviewed;
     }
     Ok(StructureStep::Reviewed(decision, capture_warnings))
+}
+
+/// What to do with words the language model could not structure (P4b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnstructuredChoice {
+    /// Go on to Review with the words as one task (Enter).
+    ReviewAsOneTask,
+    /// Keep the transcript for `taskvoice retry`, which starts again at structuring (s). Also
+    /// what a closed terminal or a stop signal chooses, so the words are never lost.
+    SaveForLater,
+    /// Drop the words (Esc or q).
+    Discard,
+}
+
+/// Ask what to do with words the language model could not structure: on a terminal one key
+/// (Enter, s, Esc/q), with `--plain` a line (empty, `s` or `d`).
+fn ask_about_unstructured_words(
+    renderer: &mut InlineRenderer,
+    error: &LlmError,
+    transcript: &str,
+    repo_badge: Option<&str>,
+    audio_stages: bool,
+    mode: OutputMode,
+    ui: UiContext,
+) -> anyhow::Result<UnstructuredChoice> {
+    let summary = error.summary();
+    if mode.plain || !ui.is_tty {
+        let _ = renderer.clear();
+        eprint!(
+            "{summary}: your words are not structured. [Enter] review them as one task, [s] save them for `taskvoice retry`, [d] discard: "
+        );
+        let _ = io::Write::flush(&mut io::stderr());
+        let Ok(line) = read_prompt_line() else {
+            return Ok(UnstructuredChoice::SaveForLater);
+        };
+        eprintln!();
+        if termination_requested() {
+            return Ok(UnstructuredChoice::SaveForLater);
+        }
+        return Ok(match line.trim().to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" => UnstructuredChoice::ReviewAsOneTask,
+            "d" | "discard" | "n" | "no" => UnstructuredChoice::Discard,
+            _ => UnstructuredChoice::SaveForLater,
+        });
+    }
+    // Keys pressed while the words were being structured must not answer the question.
+    drain_pending_key_events(ui);
+    let mut rendered = false;
+    loop {
+        if termination_requested() {
+            return Ok(UnstructuredChoice::SaveForLater);
+        }
+        if !rendered {
+            let env = RenderEnv::new(ui, ui.current_size().0);
+            let frame = render_unstructured_choice_frame(
+                &summary,
+                transcript,
+                repo_badge,
+                audio_stages,
+                env,
+            );
+            if renderer.render(&frame).is_err() {
+                return Ok(UnstructuredChoice::SaveForLater);
+            }
+            rendered = true;
+        }
+        // A terminal that went away keeps the words, as a stop signal does.
+        match tty::poll_event(Duration::from_millis(100)) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => return Ok(UnstructuredChoice::SaveForLater),
+        }
+        let Ok(event) = tty::read_event() else {
+            return Ok(UnstructuredChoice::SaveForLater);
+        };
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    // Ctrl+C discards at once, as everywhere else; other chords do nothing.
+                    if key.code == KeyCode::Char('c') {
+                        return Ok(UnstructuredChoice::Discard);
+                    }
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Enter => return Ok(UnstructuredChoice::ReviewAsOneTask),
+                    KeyCode::Char('s' | 'S') => return Ok(UnstructuredChoice::SaveForLater),
+                    _ if is_discard_key(&key) => return Ok(UnstructuredChoice::Discard),
+                    _ => {}
+                }
+            }
+            Event::Resize(..) => rendered = false,
+            _ => {}
+        }
+    }
 }
 
 /// The one line shown when the LLM could not structure a capture and its words are offered as

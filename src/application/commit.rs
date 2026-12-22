@@ -4,7 +4,7 @@ use super::{CaptureOutput, OutputMode, RECOVER_WITH_RETRY, preserve_in_flight, s
 use crate::application::workspace::sync_markdown_warn;
 use crate::capture_commit::{
     AfterCommit, CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable,
-    Original, OriginalFate, commit_capture, resolve_after_commit,
+    Original, OriginalFate, SaveOnTotalFailure, commit_capture_saving, resolve_after_commit,
 };
 use crate::config::Config;
 use crate::context::ResolvedContext;
@@ -179,18 +179,26 @@ pub(super) fn commit_and_finalize(
     };
     let commit_opts = CommitOptions::for_capture(cfg, ctx, review, annotation_transcript)
         .with_source_annotation(source_annotation.map(ToString::to_string));
-    let transcript_to_save =
-        fallback_transcript.map(|original| annotation_transcript.unwrap_or(original));
+    // After Review, nothing committed keeps the items with every edit (P4b), in place of the
+    // recording or saved capture they came from; unreviewed (`--yes`) keeps the words, which
+    // `retry` structures again, or leaves a retried capture as it was.
+    let save = match fallback_transcript {
+        _ if !output.mode.yes => SaveOnTotalFailure::ReviewedItems {
+            transcript: annotation_transcript,
+        },
+        None => SaveOnTotalFailure::Nothing,
+        Some(original) => SaveOnTotalFailure::Transcript(annotation_transcript.unwrap_or(original)),
+    };
     tw.reset_call_count();
     let commit_t0 = Instant::now();
-    let committed = commit_capture(
+    let committed = commit_capture_saving(
         tw,
         state_dir,
         items,
         &commit_opts,
         source.label(),
         origin,
-        transcript_to_save,
+        save,
     );
 
     // Retire the input before any fallible presentation. On uncertainty or unsaved partial
