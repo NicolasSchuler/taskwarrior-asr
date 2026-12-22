@@ -219,18 +219,3 @@ mod imp {
         HUNG_UP.store(true, Ordering::SeqCst);
     }
 }
-
-#[cfg(not(unix))]
-mod imp {
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-
-    pub(super) static HUNG_UP: AtomicBool = AtomicBool::new(false);
-    pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(100);
-
-    pub(super) fn watch_for_hangup() {}
-
-    pub(super) fn check_hangup() -> bool {
-        false
-    }
-}

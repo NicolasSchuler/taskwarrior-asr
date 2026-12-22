@@ -135,15 +135,8 @@ pub(super) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
-    }
-    #[cfg(not(unix))]
-    {
-        String::from_utf8(decoded).ok().map(PathBuf::from)
-    }
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
 }
 
 // JSON-RPC 2.0 error codes, plus the MCP code for an unknown resource.

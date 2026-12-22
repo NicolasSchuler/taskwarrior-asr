@@ -30,7 +30,6 @@ use serde::{Deserialize, Serialize};
 use crate::application::capture::{NOTHING_HEARD_TITLE, nothing_heard_message};
 use crate::application::workspace::spawn_workspace_prefetch_at;
 use crate::application::{capture_clock, capture_origin};
-use crate::asr::AsrClient;
 use crate::audio::speech::heard_nothing;
 use crate::audio::{AudioCapture, AudioCaptureResult};
 use crate::capture_commit::{
@@ -41,11 +40,15 @@ use crate::context::{
     ResolvedContext, merge_instructions, resolve_context, sync_markdown_if_configured,
 };
 use crate::domain::CommitOptions;
-use crate::http::build_http_client;
 use crate::in_flight::InFlightCapture;
-use crate::llm::{LlmClient, LlmError, StructureOutcome};
+use crate::llm::{LlmError, StructureOutcome};
 use crate::notify::{send_notification, summarize_commit_failure, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
+use crate::process::{
+    detach_from_terminal, is_no_such_process, is_valid_signal_pid, process_is_alive,
+    send_stop_signal,
+};
+use crate::providers::{Providers, WarmUp};
 use crate::recovery::store::save_failed_transcript_with_meta;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::TaskwarriorClient;
@@ -158,53 +161,6 @@ pub fn remove_pid_file_if_matches(pid_file: &Path, expected_pid: u32) {
     let _ = fs::remove_file(pid_file);
 }
 
-fn is_valid_signal_pid(pid: u32) -> bool {
-    pid > 0 && pid <= i32::MAX as u32
-}
-
-#[cfg(unix)]
-pub fn process_is_alive(pid: u32) -> bool {
-    if !is_valid_signal_pid(pid) {
-        return false;
-    }
-    // SAFETY: kill(pid, 0) only probes process existence and delivers no signal.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-pub fn process_is_alive(_pid: u32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-pub fn send_stop_signal(pid: u32) -> std::io::Result<()> {
-    if !is_valid_signal_pid(pid) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to signal invalid PID {pid}"),
-        ));
-    }
-    // SAFETY: sending SIGTERM to our own verified capture worker PID.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-pub fn send_stop_signal(_pid: u32) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "signal-based toggle stop requires Unix",
-    ))
-}
-
 /// Read an active worker's PID record directly from `capture.lock` when present.
 fn inspect_lock_payload(
     lock_file: &Path,
@@ -213,16 +169,6 @@ fn inspect_lock_payload(
     let raw = fs::read_to_string(lock_file).ok()?;
     let rec = serde_json::from_str::<CapturePidRecord>(raw.trim()).ok()?;
     (is_valid_signal_pid(rec.pid) && is_alive(rec.pid)).then_some(rec)
-}
-
-#[cfg(unix)]
-fn is_esrch(err: &std::io::Error) -> bool {
-    err.raw_os_error() == Some(libc::ESRCH)
-}
-
-#[cfg(not(unix))]
-fn is_esrch(_err: &std::io::Error) -> bool {
-    false
 }
 
 /// Returns true iff an active capture worker currently holds `capture.lock`.
@@ -447,7 +393,7 @@ fn stop_worker_or_esrch(
                 project: rec.project,
             }))
         }
-        Err(err) if is_esrch(&err) => Ok(None),
+        Err(err) if is_no_such_process(&err) => Ok(None),
         Err(err) => Err(err.into()),
     }
 }
@@ -546,18 +492,8 @@ pub(crate) fn capture_worker_command(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid() is async-signal-safe and detaches the background worker from the
-        // launching shell's session/controlling terminal so SIGHUP cannot kill an active recording.
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = libc::setsid();
-                Ok(())
-            });
-        }
-    }
+    // A closing terminal (SIGHUP) must not end an active recording.
+    detach_from_terminal(&mut cmd);
     cmd
 }
 
@@ -698,7 +634,7 @@ async fn run_capture_worker_with(
 ) -> anyhow::Result<()> {
     let explicit_instructions = capture_flags.instructions;
     let mut metrics = RunMetrics::new("toggle");
-    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let mut log = WorkerLog::new(state_dir);
@@ -790,6 +726,12 @@ async fn run_capture_worker_with(
     };
     let device_name = capture.device_name.clone();
     metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
+    // Connections to both servers open while the user speaks; a client that cannot be built is
+    // reported after the recording, which is kept for `taskvoice retry`.
+    let providers = Providers::new(cfg).ok();
+    let warming = providers
+        .as_ref()
+        .map(|providers| providers.warm_up(WarmUp::Both));
     log.info(&format!(
         "microphone open: {device_name} ({} ms)",
         mic_t0.elapsed().as_millis()
@@ -832,10 +774,7 @@ async fn run_capture_worker_with(
     }
 
     // Record until a stop signal, the length cap, or a lost microphone stream.
-    #[cfg(unix)]
     let stop_reason = wait_for_stop_or_limit(&capture, &mut signals).await;
-    #[cfg(not(unix))]
-    let stop_reason = wait_for_stop_or_limit(&capture).await;
     log.info(&format!("recording stopped ({stop_reason})"));
 
     let raw_audio = match capture.stop_raw() {
@@ -886,6 +825,7 @@ async fn run_capture_worker_with(
         &ctx,
         &origin,
         &tw,
+        WorkerProviders { providers, warming },
         audio,
         &device_name,
         metrics,
@@ -922,6 +862,13 @@ fn with_warnings(body: String, warnings: &[String]) -> String {
     }
 }
 
+/// The clients built when the recording started, if they could be, and their connection
+/// warm-up, which ends once the transcription is done.
+pub(crate) struct WorkerProviders {
+    pub(crate) providers: Option<Providers>,
+    pub(crate) warming: Option<crate::providers::Warming>,
+}
+
 /// Everything the worker does after recording stops: skip a silent recording, keep the
 /// recording in the in-flight spool, transcribe, structure, commit, clean up and record perf.
 /// Returns the notification to send and the outcome. Separate from the microphone half so it
@@ -933,6 +880,7 @@ pub(crate) async fn process_worker_capture(
     ctx: &ResolvedContext,
     origin: &CaptureOrigin,
     tw: &TaskwarriorClient,
+    clients: WorkerProviders,
     audio: AudioCaptureResult,
     device_name: &str,
     mut metrics: RunMetrics,
@@ -1003,8 +951,10 @@ pub(crate) async fn process_worker_capture(
     }
 
     // One HTTP client for ASR and LLM; the Taskwarrior workspace is read while ASR runs.
-    let shared_http = match build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs)) {
-        Ok(client) => client,
+    let WorkerProviders { providers, warming } = clients;
+    let built = providers.map_or_else(|| Providers::new(cfg), Ok);
+    let Providers { asr, llm, .. } = match built {
+        Ok(providers) => providers,
         Err(err) => {
             let note = preserve_for_retry(in_flight, "asr", no_safety_copy.as_deref());
             log.error(&format!("could not set up the HTTP client: {err} — {note}"));
@@ -1014,8 +964,6 @@ pub(crate) async fn process_worker_capture(
             );
         }
     };
-    let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
-    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http);
     // The same clock a later `taskvoice retry` of this capture uses.
     let prefetch = spawn_workspace_prefetch_at(
         tw.clone(),
@@ -1048,6 +996,7 @@ pub(crate) async fn process_worker_capture(
         }
     };
     metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
+    drop(warming);
     log.redact(&transcript);
     log.info(&format!(
         "transcribed {} characters",
@@ -1460,20 +1409,6 @@ async fn wait_for_stop_or_limit(capture: &AudioCapture, signals: &mut StopSignal
     }
 }
 
-#[cfg(not(unix))]
-async fn wait_for_stop_or_limit(capture: &AudioCapture) -> &'static str {
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    loop {
-        if let Some(reason) = capture_end_reason(capture) {
-            return reason;
-        }
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => return "interrupt signal",
-            _ = tick.tick() => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,16 +1445,6 @@ mod tests {
         assert!(pid_file.exists());
         remove_pid_file_if_matches(&pid_file, 999_999);
         assert!(!pid_file.exists());
-    }
-
-    #[test]
-    fn rejects_zero_and_overflow_pids_before_signaling() {
-        assert!(!is_valid_signal_pid(0));
-        assert!(!is_valid_signal_pid(u32::MAX));
-        assert!(!is_valid_signal_pid((i32::MAX as u32) + 1));
-        assert!(is_valid_signal_pid(42));
-        assert!(send_stop_signal(0).is_err());
-        assert!(send_stop_signal(u32::MAX).is_err());
     }
 
     #[test]
@@ -2177,6 +2102,10 @@ mod tests {
                 &self.ctx,
                 &self.origin,
                 &self.tw,
+                WorkerProviders {
+                    providers: None,
+                    warming: None,
+                },
                 audio,
                 "Test Microphone",
                 RunMetrics::new("toggle"),

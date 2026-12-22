@@ -106,6 +106,10 @@ fn asr_hint(err: &AsrError, missing_default_config: Option<&Path>) -> Option<Str
         AsrError::ConnectionFailed { failure, .. } => {
             Some(connect_hint(*failure, "asr", missing_default_config))
         }
+        AsrError::Command { .. } => Some(
+            "run `asr.command` in a terminal with a WAV file in place of {file} to see its own messages; `taskvoice retry` re-sends a saved capture"
+                .to_string(),
+        ),
         _ => None,
     }
 }
@@ -197,6 +201,9 @@ fn audio_hint(err: &AudioError) -> Option<String> {
     match err {
         AudioError::NoInputDevice => Some(
             "connect a microphone or pass `--file <audio.wav>` / use `taskvoice text`".to_string(),
+        ),
+        AudioError::NoMicrophoneSupport => Some(
+            "pass `--file <audio.wav>` / use `taskvoice text`, or install a build with the default features to record".to_string(),
         ),
         _ => None,
     }

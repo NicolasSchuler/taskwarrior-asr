@@ -320,15 +320,15 @@ pub(crate) fn diagnostic_origin(url: &str) -> String {
         .unwrap_or_else(|| "configured endpoint".to_string())
 }
 
-/// Compatibility wrapper for callers that previously printed excerpts of provider errors.
-/// A server may repeat arbitrary input, so only fixed diagnostic categories can be shown.
-pub fn error_body_excerpt(body: &str, max_chars: usize) -> String {
-    let label = if body.to_ascii_lowercase().contains("model") {
+/// A fixed label for a provider's error body: never an excerpt of it. A server may repeat
+/// arbitrary input (the transcript, the prompt, a key), so the body only decides which of two
+/// fixed categories is shown.
+pub fn error_body_category(body: &str) -> &'static str {
+    if body.to_ascii_lowercase().contains("model") {
         "model request rejected"
     } else {
         "response body omitted"
-    };
-    label.chars().take(max_chars).collect()
+    }
 }
 
 /// Successful transcription or chat envelope. The content type is for decoding only.
@@ -439,7 +439,7 @@ pub(crate) async fn request(
                 };
                 let error = RequestError::Status {
                     status: status.as_u16(),
-                    diagnostic: error_body_excerpt(&body, MAX_ERROR_BYTES),
+                    diagnostic: error_body_category(&body).to_string(),
                     attempts,
                 };
                 return if is_transient_status(status) {
@@ -502,9 +502,9 @@ pub(crate) mod tests {
             "https://example.com:8000"
         );
         assert_eq!(diagnostic_origin("PRIVATE"), "configured endpoint");
-        assert_eq!(error_body_excerpt("PRIVATE", 80), "response body omitted");
+        assert_eq!(error_body_category("PRIVATE"), "response body omitted");
         assert_eq!(
-            error_body_excerpt("invalid MODEL PRIVATE", 80),
+            error_body_category("invalid MODEL PRIVATE"),
             "model request rejected"
         );
     }

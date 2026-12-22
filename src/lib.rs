@@ -80,6 +80,8 @@ mod meeting;
 mod notify;
 mod perf;
 mod planning;
+mod process;
+mod providers;
 mod qa;
 mod recovery;
 mod settings;

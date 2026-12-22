@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Local};
 
+use super::transport::ChatPrompt;
 use super::{LlmClient, LlmError, TokenUsage, strip_think_blocks};
 
 const ANSWER_TEMPERATURE: f32 = 0.2;
@@ -32,7 +33,12 @@ impl LlmClient {
         );
 
         let (reply, usage) = self
-            .complete(&system, &user_msg, ANSWER_TEMPERATURE)
+            .complete(ChatPrompt {
+                system: &system,
+                user: &user_msg,
+                temperature: ANSWER_TEMPERATURE,
+                shape: None,
+            })
             .await?;
         let visible = strip_think_blocks(&reply);
         let answer = visible.trim();

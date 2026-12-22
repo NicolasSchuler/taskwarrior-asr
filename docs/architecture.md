@@ -8,9 +8,9 @@ Taskvoice is a single Rust crate. A module may use modules in its own layer or a
 
 | Layer | Modules | Allowed dependencies |
 | --- | --- | --- |
-| Foundation | [domain](../src/domain.rs), [state](../src/state.rs), [http](../src/http.rs), [tty](../src/tty.rs), [shutdown](../src/shutdown.rs) | Standard library, external crates and other foundation modules (`shutdown` reads `tty`'s hang-up state). |
+| Foundation | [domain](../src/domain.rs), [state](../src/state.rs), [http](../src/http.rs), [tty](../src/tty.rs), [shutdown](../src/shutdown.rs), [process](../src/process.rs) | Standard library, external crates and other foundation modules (`shutdown` reads `tty`'s hang-up state). |
 | Core rules & config | [config](../src/config.rs), [planning](../src/planning.rs), [text](../src/text.rs) | Foundation and core. Exception: planning and text still use [taskwarrior](../src/taskwarrior.rs)'s `TwTask` and validation helpers. |
-| Adapters & stores | [taskwarrior](../src/taskwarrior.rs), [history](../src/history.rs), [recovery](../src/recovery.rs), [in_flight](../src/in_flight.rs), [capture_commit](../src/capture_commit.rs), [asr](../src/asr.rs), [llm](../src/llm.rs), [audio](../src/audio.rs), [context](../src/context.rs), [perf](../src/perf.rs) (storage), [worker_log](../src/worker_log.rs), [notify](../src/notify.rs), [kitty](../src/kitty.rs) | Foundation, core rules and other adapters; never Review, CLI, or hotkey orchestration. Import task types from `domain`, recorded mutations and undo from `history`, and planning from `planning`; `taskwarrior` re-exports none of them. |
+| Adapters & stores | [taskwarrior](../src/taskwarrior.rs), [history](../src/history.rs), [recovery](../src/recovery.rs), [in_flight](../src/in_flight.rs), [capture_commit](../src/capture_commit.rs), [asr](../src/asr.rs), [llm](../src/llm.rs), [providers](../src/providers.rs) (builds both clients from the configuration and opens their connections while the user speaks), [audio](../src/audio.rs), [context](../src/context.rs), [perf](../src/perf.rs) (storage), [worker_log](../src/worker_log.rs), [notify](../src/notify.rs), [kitty](../src/kitty.rs) | Foundation, core rules and other adapters; never Review, CLI, or hotkey orchestration. Import task types from `domain`, recorded mutations and undo from `history`, and planning from `planning`; `taskwarrior` re-exports none of them. |
 | Workflows & surfaces | [application](../src/application.rs), [meeting](../src/meeting.rs), [toggle](../src/toggle.rs), [commands](../src/commands.rs), [qa](../src/qa.rs), [mcp](../src/mcp.rs), [cli](../src/cli.rs), [ui](../src/ui/mod.rs), [perf/presentation](../src/perf/presentation.rs), [doctor](../src/doctor.rs), [init](../src/init.rs), [settings](../src/settings.rs) (`taskvoice config`), [install](../src/install.rs) | Lower layers and each other; share recorded mutations and context resolution rather than duplicating policy. |
 | Composition root | [lib.rs](../src/lib.rs), [main.rs](../src/main.rs) | Wires config, terminal detection, the signal watcher from `shutdown`, dispatch, and typed error hints. |
 
@@ -31,8 +31,8 @@ Add new variants along these seams without modifying core domain or history code
 
 - **CLI commands, flags, and interactive views:** Add flags and validation in [cli](../src/cli.rs), and give a new command its row in `Command::policy` there (runs before the config loads, signal handling, model pass, repository text, detached, config warnings): the match has no catch-all arm, so the compiler asks for it. Put workflow handlers in [commands](../src/commands.rs) or [application](../src/application.rs), and single-pass row measurement in [layout](../src/ui/layout.rs) / [views](../src/ui/views.rs). Read keys and prompt lines through [ui::input](../src/ui/input.rs), which sits on [tty](../src/tty.rs) (terminal reads that notice a hang-up); how a Kitty `--overlay` window closes is in [ui::overlay](../src/ui/overlay.rs).
 - **MCP tools and schemas:** Add or change a tool as one row of the [tool table](../src/mcp/tools.rs) (name, title, read or write hints, input and output schema, handler) with its typed decoder in [arguments](../src/mcp/arguments.rs); the row drives `tools/list`, dispatch and `--read-only`. Call scope (`cwd`, client folder, `--lock-project`) is decided in [scope](../src/mcp/scope.rs), and JSON-RPC framing and protocol versions stay isolated in [transport](../src/mcp/transport.rs). Text search for findings, tasks and `done` lives in [text::search](../src/text/search.rs).
-- **OpenAI-compatible ASR and LLM behavior:** Keep HTTP client policy, deadlines, retries, and safe diagnostics in [http](../src/http.rs); extend provider decoding, prompts, or validation in [asr](../src/asr.rs) and [llm](../src/llm.rs), and local keyword ranking in [text](../src/text.rs).
-- **Integration targets and audio sinks:** Add desktop/shell/agent snippets in [install](../src/install.rs), a coding agent `doctor` should recognize as one entry of its agent table there (name, configuration file, format), and new live-capture consumers behind `InputSink` in [audio](../src/audio.rs).
+- **OpenAI-compatible ASR and LLM behavior:** Keep HTTP client policy, deadlines, retries, and safe diagnostics in [http](../src/http.rs), and build the clients only through [providers](../src/providers.rs); extend provider decoding, prompts, or validation in [asr](../src/asr.rs) and [llm](../src/llm.rs), and local keyword ranking in [text](../src/text.rs). A local transcription program (`asr.command`) is the one alternative to the speech-to-text server and lives in [asr/command](../src/asr/command.rs), which runs it without a shell in its own process group and ends the group on timeout or cancellation; settings that run a command or change what is sent (`asr.command`, `[asr.extra_fields]`, `[llm.extra_body]`) come only from the user's config file.
+- **Integration targets and audio sinks:** Add desktop/shell/agent snippets in [install](../src/install.rs), a coding agent `doctor` should recognize as one entry of its agent table there (name, configuration file, format), and new live-capture consumers behind `InputSink` in [audio capture](../src/audio/capture.rs). Only [audio/device](../src/audio/device.rs) talks to the microphone (`cpal`, default feature `microphone`); the WAV and DSP helpers in [audio/wav](../src/audio/wav.rs) are pure, and meeting chunking lives in [audio/chunks](../src/audio/chunks.rs).
 
 ## Non-extension points
 
@@ -40,7 +40,8 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 
 - **Single crate and concrete Taskwarrior adapter:** Do not split into a multi-crate workspace or introduce a generic `TaskStore` trait around [TaskwarriorClient](../src/taskwarrior.rs).
 - **Direct HTTP client:** Keep [asr](../src/asr.rs) and [llm](../src/llm.rs) on shared `reqwest` via [http](../src/http.rs) rather than a multi-SDK provider abstraction hierarchy.
-- **Subsystem-owned local files:** [state](../src/state.rs) provides private directories, atomic writes, and `flock` guards; each owning module owns its own file format directly.
+- **Subsystem-owned local files:** [state](../src/state.rs) provides private directories, atomic writes, and exclusive file locks (`File::lock`, which is `flock` on Linux and macOS, as in older versions, so old and new versions exclude each other during an upgrade); each owning module owns its own file format directly.
+- **Unix only:** process and signal primitives (PID probes, the hotkey worker's stop signal, detaching from the terminal) live in [process](../src/process.rs), which refuses to compile for non-Unix targets instead of shipping stubs without these safeguards.
 - **Closed domain operations:** Keep `Operation`, `ItemKind`, `CommittedKind`, `DirectChange`, and `PatchField` in [domain](../src/domain.rs) as closed enums, not trait objects.
 
 ## Core invariants
@@ -49,7 +50,7 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 
 | Owner | Files and responsibilities |
 | --- | --- |
-| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement, and `flock` guards; format-agnostic. |
+| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement, and exclusive `File::lock` guards; format-agnostic. |
 | [journal](../src/history/journal.rs) and [undo](../src/history/undo.rs) | `history.jsonl`, expected values, inverse steps, and conflict-aware partial reversals. |
 | [in_flight](../src/in_flight.rs) | `processing/<id>/`, owner lock, audio, transcript, and the write-started marker. |
 | [recovery](../src/recovery.rs) and [store](../src/recovery/store.rs) | `failed/`, `.meta.json` sidecars, and `.committing` claim transitions before external writes. |
@@ -57,7 +58,7 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 | [toggle](../src/toggle.rs) and [worker_log](../src/worker_log.rs) | Hotkey worker launch, PID/lock coordination, startup timeout, and private diagnostics. |
 | [perf](../src/perf.rs) and [presentation](../src/perf/presentation.rs) | `perf.jsonl` timing records, bounded rotation, filtering, and report formatting. |
 
-On Unix, lock acquisition order is strictly `retry.lock` → meeting session lock (if any) → `history.lock`. Note publication releases its lock before committing tasks. Keep model requests and interactive Review outside `history.lock`. Use `receipt_json()` for caller receipts and reserve inverse-step serialization for the journal; consult [recovery guidance](undo-and-retry.md#if-a-write-might-have-succeeded) for uncertain writes.
+Lock acquisition order is strictly `retry.lock` → meeting session lock (if any) → `history.lock`. Note publication releases its lock before committing tasks. Keep model requests and interactive Review outside `history.lock`. Use `receipt_json()` for caller receipts and reserve inverse-step serialization for the journal; consult [recovery guidance](undo-and-retry.md#if-a-write-might-have-succeeded) for uncertain writes.
 
 ### Sync/async, validation, and compatibility boundaries
 

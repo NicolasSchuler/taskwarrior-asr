@@ -15,17 +15,17 @@ use crate::application::workspace::emit_context_warning;
 use crate::asr::AsrClient;
 use crate::audio;
 use crate::audio::speech::{MIN_SPEECH_DURATION_MS, heard_nothing};
-use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_audio_file};
+use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_speech_file};
 use crate::capture_commit::CaptureReview;
 use crate::cli::TextArgs;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
 use crate::domain::CommitOptions;
-use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
+use crate::providers::{Providers, WarmUp, Warming};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::tty;
@@ -137,13 +137,13 @@ pub(crate) async fn run_voice_flow(
         notify_enabled,
     } = output;
     let tw = TaskwarriorClient::default();
-    let shared_http = build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs))?;
+    let providers = Providers::new(cfg)?;
 
     loop {
         // A retry keeps the time the words were first spoken; a new recording starts now.
         let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
         let mut metrics = RunMetrics::new(source.label());
-        metrics.asr_model = Some(cfg.asr.model.clone());
+        metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
         metrics.llm_model = Some(cfg.llm.model.clone());
 
         let mut renderer = InlineRenderer::new(ui);
@@ -152,62 +152,68 @@ pub(crate) async fn run_voice_flow(
 
         // Recording. The microphone opens before context resolution (`git rev-parse`), and the
         // Taskwarrior workspace is fetched while the user speaks.
-        let (ctx, audio_output, prefetch_handle, device_name) = if let Some(path) = audio_file {
-            let ctx_t0 = Instant::now();
-            let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
-            ctx.instructions =
-                merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-            metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-            emit_context_warning(&ctx, mode, ui);
-            let handle = spawn_workspace_prefetch_at(
-                tw.clone(),
-                ctx.clone(),
-                cfg.behavior.default_due_time.clone(),
-                capture_clock(captured_at),
-                ui.is_tty && !mode.yes,
-            );
-            let (bytes, filename) = load_audio_file(path)?;
-            (
-                ctx,
-                CaptureStageOutput::File { bytes, filename },
-                handle,
-                None,
-            )
-        } else {
-            let max_dur = (cfg.audio.max_duration_secs > 0)
-                .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
-            let mic_t0 = Instant::now();
-            let (capture, mut level_rx) = AudioCapture::start_with_limit(
-                cfg.audio.device.as_deref(),
-                cfg.audio.sample_rate,
-                max_dur,
-            )?;
-            metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
-            let device_name = capture.device_name.clone();
+        let (ctx, audio_output, prefetch_handle, device_name, warming) =
+            if let Some(path) = audio_file {
+                // The file's transcription starts at once; the language model comes next.
+                let warming = providers.warm_up(WarmUp::LanguageModel);
+                let ctx_t0 = Instant::now();
+                let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+                ctx.instructions =
+                    merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+                metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+                emit_context_warning(&ctx, mode, ui);
+                let handle = spawn_workspace_prefetch_at(
+                    tw.clone(),
+                    ctx.clone(),
+                    cfg.behavior.default_due_time.clone(),
+                    capture_clock(captured_at),
+                    ui.is_tty && !mode.yes,
+                );
+                let (bytes, filename) = load_speech_file(path)?;
+                (
+                    ctx,
+                    CaptureStageOutput::File { bytes, filename },
+                    handle,
+                    None,
+                    warming,
+                )
+            } else {
+                let max_dur = (cfg.audio.max_duration_secs > 0)
+                    .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
+                let mic_t0 = Instant::now();
+                let (capture, mut level_rx) = AudioCapture::start_with_limit(
+                    cfg.audio.device.as_deref(),
+                    cfg.audio.sample_rate,
+                    max_dur,
+                )?;
+                metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
+                let device_name = capture.device_name.clone();
+                // Connections to both servers open while the user speaks.
+                let warming = providers.warm_up(WarmUp::Both);
 
-            let ctx_t0 = Instant::now();
-            let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
-            ctx.instructions =
-                merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-            metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-            emit_context_warning(&ctx, mode, ui);
+                let ctx_t0 = Instant::now();
+                let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+                ctx.instructions =
+                    merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+                metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+                emit_context_warning(&ctx, mode, ui);
 
-            // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
-            // outlasts the recording and transcription.
-            let handle = spawn_workspace_prefetch_at(
-                tw.clone(),
-                ctx.clone(),
-                cfg.behavior.default_due_time.clone(),
-                capture_clock(captured_at),
-                ui.is_tty && !mode.yes,
-            );
+                // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
+                // outlasts the recording and transcription.
+                let handle = spawn_workspace_prefetch_at(
+                    tw.clone(),
+                    ctx.clone(),
+                    cfg.behavior.default_due_time.clone(),
+                    capture_clock(captured_at),
+                    ui.is_tty && !mode.yes,
+                );
 
-            // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
-            let out = tokio::task::block_in_place(|| {
-                capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
-            })?;
-            (ctx, out, handle, Some(device_name))
-        };
+                // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
+                let out = tokio::task::block_in_place(|| {
+                    capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
+                })?;
+                (ctx, out, handle, Some(device_name), warming)
+            };
         metrics.project = ctx.project.clone();
         let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
 
@@ -347,7 +353,8 @@ pub(crate) async fn run_voice_flow(
                 source,
             },
             RecordingInput {
-                shared_http: &shared_http,
+                providers: &providers,
+                warming,
                 prefetch_handle,
                 recording,
                 allow_rerecord: audio_file.is_none(),
@@ -390,7 +397,9 @@ pub(super) enum RecordingOutcome {
 /// deleted when the capture is committed or the user cancels, and moved into `failed/` (with the
 /// transcript, once there is one) when anything fails or a termination signal arrives.
 pub(super) struct RecordingInput<'a> {
-    pub(super) shared_http: &'a reqwest::Client,
+    pub(super) providers: &'a Providers,
+    /// Stopped once the transcription is done.
+    pub(super) warming: Warming,
     pub(super) prefetch_handle: tokio::task::JoinHandle<PrefetchedWorkspace>,
     pub(super) recording: Recording,
     pub(super) allow_rerecord: bool,
@@ -414,7 +423,8 @@ pub(super) async fn process_recording(
     } = execution;
     let CaptureOutput { mode, ui, .. } = output;
     let RecordingInput {
-        shared_http,
+        providers,
+        warming,
         prefetch_handle,
         recording,
         allow_rerecord,
@@ -430,10 +440,18 @@ pub(super) async fn process_recording(
     } = recording;
     let mut cancel = ProcessingCancel::new(input);
 
-    let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
     let asr_t0 = Instant::now();
-    let transcribed =
-        run_transcribing_stage(renderer, &asr, bytes, &filename, ctx, ui, &mut cancel).await;
+    let transcribed = run_transcribing_stage(
+        renderer,
+        &providers.asr,
+        bytes,
+        &filename,
+        ctx,
+        ui,
+        &mut cancel,
+    )
+    .await;
+    drop(warming);
     let transcript = match transcribed {
         Ok(StageResult::Ready(text)) => {
             metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
@@ -467,13 +485,12 @@ pub(super) async fn process_recording(
         });
     }
 
-    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http.clone());
     let reviewed = run_structure_and_review(
         renderer,
         guard,
         StructureRequest {
             cfg,
-            llm: &llm,
+            llm: &providers.llm,
             prefetch_handle,
             state_dir,
             ctx,
@@ -645,7 +662,7 @@ pub(super) async fn run_text_string_flow(
         capture_clock(captured_at),
         ui.is_tty && !mode.yes,
     );
-    let llm = LlmClient::new(cfg.llm.clone())?;
+    let providers = Providers::new(cfg)?;
 
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
@@ -655,7 +672,7 @@ pub(super) async fn run_text_string_flow(
         &mut guard,
         StructureRequest {
             cfg,
-            llm: &llm,
+            llm: &providers.llm,
             prefetch_handle,
             state_dir,
             ctx: &ctx,

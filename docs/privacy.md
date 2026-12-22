@@ -14,13 +14,16 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 
 | When | Sent to | What is sent |
 | --- | --- | --- |
-| Voice capture (`taskvoice`, `record`, the hotkey, retrying a saved recording) and a spoken `ask` question | Speech-to-text | The recording and its file name (such as `audio.wav` or the `--file` name), the model name, the language hint if you set one, and your vocabulary as a spelling hint |
+| Voice capture (`taskvoice`, `record`, the hotkey, retrying a saved recording) and a spoken `ask` question | Speech-to-text | The recording (a WAV `--file` converted to 16 kHz mono) and its file name (such as `audio.wav` or the `--file` name), the model name, the language hint if you set one, and your vocabulary as a spelling hint |
 | A meeting recording or meeting audio file | Speech-to-text | The audio (live recordings and WAV files in chunks) and chunk/file name, with your vocabulary, the attendee names and the end of the previous chunk's transcript as hints |
 | Voice or text capture, including the hotkey and retries from audio or a transcript | LLM | Text, date, time, a short calendar, project, finding and repository tags, vocabulary, instructions, project and tag names, and relevant open tasks (ID, description, due date) |
 | `ask` | LLM | The question, plus a capped selection of open tasks, recently completed tasks and findings, ranked by keyword and sent with their annotations |
 | `digest --summarize` | LLM | Descriptions of recently completed tasks and findings, a few counts and the project name |
 | A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript, the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
 | `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models |
+| While you record a capture or a spoken `ask` question, including with the hotkey, and while a `--file` is transcribed | Both (only the LLM for `--file`) | A bare `GET <base_url>/models`, repeated every 45 seconds during long recordings, so the connection is open when the recording ends. It carries neither your API key nor anything you said, and the reply is ignored. Servers on this machine (`localhost`, `127.0.0.1`) and `asr.command` are skipped. The server learns that you started recording, even if you cancel |
+
+With `asr.command` set, recordings go to that program on your computer instead of the speech-to-text server. Fields you add to `[asr.extra_fields]` or `[llm.extra_body]` go with every request to that server, and `asr.send_prompt = false` leaves the vocabulary hint out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting).
 
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 

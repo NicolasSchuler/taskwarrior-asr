@@ -31,7 +31,7 @@ use crate::config::{
 };
 use crate::http::{ConnectFailure, diagnostic_origin};
 use crate::install::IntegrationStatus;
-use crate::llm::{LlmClient, LlmError};
+use crate::llm::{LlmClient, LlmError, StructuredOutput};
 use crate::recovery::failed_captures_hint;
 use crate::recovery::store::count_failed_captures;
 use crate::taskwarrior::{FALLBACK_TASK_DIRS, TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
@@ -390,7 +390,7 @@ pub async fn run_doctor_with_options(
             &mut rows[asr_row],
             format!(
                 "transcribing a test clip via {}…",
-                diagnostic_origin(&cfg.asr.base_url)
+                AsrClient::target_label(&cfg.asr)
             ),
         );
         let asr_cfg = cfg.asr.clone();
@@ -762,7 +762,14 @@ async fn check_asr_server(cfg: AsrConfig) -> Verdict {
 /// Send a short silent WAV through the real transcription endpoint with the configured model.
 /// Any transcript passes, an empty one included.
 async fn check_asr(client: &AsrClient, cfg: &AsrConfig) -> Verdict {
-    let url = diagnostic_origin(&client.transcriptions_url());
+    let (url, model) = if client.uses_command() {
+        (AsrClient::target_label(cfg), String::new())
+    } else {
+        (
+            diagnostic_origin(&client.transcriptions_url()),
+            format!(" · model {}", cfg.model),
+        )
+    };
     let silence = vec![0.0_f32; (ASR_PROBE_SECS * ASR_PROBE_SAMPLE_RATE) as usize];
     let wav = match encode_mono_wav_i16(&silence, ASR_PROBE_SAMPLE_RATE) {
         Ok(wav) => wav,
@@ -780,10 +787,7 @@ async fn check_asr(client: &AsrClient, cfg: &AsrConfig) -> Verdict {
     match client.transcribe(wav, "audio.wav", &[]).await {
         Ok(_) | Err(AsrError::EmptyTranscript) => Verdict::new(
             CheckStatus::Pass,
-            format!(
-                "transcribed a {ASR_PROBE_SECS}s test clip via {url} · model {}",
-                cfg.model
-            ),
+            format!("transcribed a {ASR_PROBE_SECS}s test clip via {url}{model}"),
         ),
         Err(e) => asr_failure(&e, cfg),
     }
@@ -799,6 +803,7 @@ fn asr_failure(e: &AsrError, cfg: &AsrConfig) -> Verdict {
             details,
             ..
         } => connection_summary(url, *failure, details),
+        AsrError::Command { .. } => format!("ran it on a {ASR_PROBE_SECS}s silent WAV: {e}"),
         _ => format!(
             "sent a {ASR_PROBE_SECS}s silent WAV with model `{}`: {e}",
             cfg.model
@@ -835,6 +840,10 @@ fn asr_failure(e: &AsrError, cfg: &AsrConfig) -> Verdict {
             Some(set_command(SECTION, "base_url", "ADDRESS")),
         ),
         AsrError::EmptyTranscript => verdict,
+        AsrError::Command { .. } => verdict.fix(
+            "run `asr.command` in a terminal with a WAV file in place of {file} to see its own messages",
+            Some("taskvoice config edit".into()),
+        ),
     }
 }
 
@@ -855,11 +864,54 @@ async fn check_llm_server(cfg: LlmConfig) -> Verdict {
 /// Send the minimal JSON-mode chat request with the configured model.
 async fn check_llm(client: &LlmClient, cfg: &LlmConfig) -> Verdict {
     match client.doctor_check().await {
-        Ok(msg) => Verdict::new(
-            CheckStatus::Pass,
-            format!("{msg} via {}", diagnostic_origin(&client.chat_url())),
-        ),
+        Ok(msg) => {
+            let verdict = Verdict::new(
+                CheckStatus::Pass,
+                format!("{msg} via {}", diagnostic_origin(&client.chat_url())),
+            );
+            with_structured_output(client, cfg, verdict).await
+        }
         Err(e) => llm_failure(&e, cfg),
+    }
+}
+
+/// `verdict` with what the server does with `llm.response_format` when it is on: follows it,
+/// ignores it, or refuses it (captures then send requests without it).
+async fn with_structured_output(client: &LlmClient, cfg: &LlmConfig, verdict: Verdict) -> Verdict {
+    let Some(found) = client.probe_structured_output().await else {
+        return verdict;
+    };
+    let format = cfg.response_format.as_str();
+    let turn_off = || Some(set_command(ProviderSection::Llm, "response_format", "off"));
+    let summary = &verdict.summary;
+    match found {
+        Ok(StructuredOutput::Followed) => Verdict::new(
+            verdict.status,
+            format!("{summary}; follows response_format {format}"),
+        ),
+        Ok(StructuredOutput::Ignored) => Verdict::new(
+            CheckStatus::Warn,
+            format!("{summary}; ignores response_format {format}"),
+        )
+        .fix(
+            "replies are still checked, but the setting gains nothing here; turn it off",
+            turn_off(),
+        ),
+        Ok(StructuredOutput::Refused) => Verdict::new(
+            CheckStatus::Warn,
+            format!("{summary}; refuses response_format {format}"),
+        )
+        .fix(
+            "each run sends the request again without it; turn it off or try json_object",
+            turn_off(),
+        ),
+        Err(e) => Verdict::new(
+            CheckStatus::Warn,
+            format!(
+                "{summary}; response_format {format} not checked: {}",
+                e.summary()
+            ),
+        ),
     }
 }
 

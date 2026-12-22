@@ -15,13 +15,18 @@
 //! - Files under the state directory are written with [`write_private_file_atomic`] (`0600`,
 //!   temporary file plus rename) and directories with [`crate::state::ensure_private_dir`] (`0700`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+mod pass_through;
+
+use pass_through::{PassThrough, parse_field_value, pass_through_warnings};
+pub(crate) use pass_through::{extra_form_fields, merge_extra_body};
 
 pub use crate::state::write_private_file_atomic;
 
@@ -166,6 +171,23 @@ pub struct AsrConfig {
     /// server detect it. Default none. Env: `TASKVOICE_ASR_LANGUAGE`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// Send the vocabulary (and, in meetings, attendees and the end of the previous chunk) as the
+    /// `prompt` form field. Turn off for a server that refuses `prompt`, such as Mistral's.
+    /// Default true. Env: `TASKVOICE_ASR_SEND_PROMPT`.
+    pub send_prompt: bool,
+    /// Extra form fields sent with every transcription request, for server options taskvoice has
+    /// no setting for; a list is sent as one field per item (`"languages[]" = ["en", "de"]`). A
+    /// field taskvoice sends itself wins, and `file`, `model` and `stream` are never replaced.
+    /// Read only from the user's config file; values are never shown. Default none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
+    /// A local program that transcribes instead of the server: the program and its arguments,
+    /// run without a shell, with the argument `{file}` replaced by the audio file's path; what it
+    /// prints is the transcript. It gets the same deadline as a server request. Read only from
+    /// the user's config file, never from a repository or the environment. Default none (use the
+    /// server).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
 }
 
 impl Default for AsrConfig {
@@ -177,6 +199,9 @@ impl Default for AsrConfig {
             model: "whisper-large-v3".to_string(),
             timeout_secs: 60,
             language: None,
+            send_prompt: true,
+            extra_fields: BTreeMap::new(),
+            command: Vec::new(),
         }
     }
 }
@@ -239,6 +264,51 @@ pub struct LlmConfig {
     /// and the command line's. Default none. Env: `TASKVOICE_LLM_INSTRUCTIONS` (blank clears it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Extra top-level fields of every chat request, for server options taskvoice has no setting
+    /// for (`top_p = 0.9`). A field taskvoice sets itself wins, and `model`, `messages` and
+    /// `stream` are never replaced. Read only from the user's config file; values are never shown.
+    /// Default none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_body: BTreeMap<String, serde_json::Value>,
+    /// See [`ResponseFormat`]. Default `off`. Env: `TASKVOICE_LLM_RESPONSE_FORMAT`.
+    pub response_format: ResponseFormat,
+}
+
+/// Whether structuring and meeting requests ask the server for JSON (`llm.response_format`).
+/// When on, those requests also carry `max_tokens`, generous for the prompt, and a reply cut
+/// off by it is requested once more without it. A server that answers 400 or 422 is asked
+/// again without `max_tokens`, then without `response_format`, and the process remembers what
+/// it refused. Every reply is validated either way.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Ask for JSON in the prompt only, as before.
+    #[default]
+    Off,
+    /// Send `response_format: {"type": "json_object"}`: any JSON object.
+    JsonObject,
+    /// Send `response_format: {"type": "json_schema", ...}` with the shape of each reply.
+    JsonSchema,
+}
+
+impl ResponseFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "json_object" => Some(Self::JsonObject),
+            "json_schema" => Some(Self::JsonSchema),
+            _ => None,
+        }
+    }
+
+    /// The setting's value as written in the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::JsonObject => "json_object",
+            Self::JsonSchema => "json_schema",
+        }
+    }
 }
 
 impl Default for LlmConfig {
@@ -252,6 +322,8 @@ impl Default for LlmConfig {
             reasoning_effort: None,
             disable_thinking: false,
             instructions: None,
+            extra_body: BTreeMap::new(),
+            response_format: ResponseFormat::Off,
         }
     }
 }
@@ -554,6 +626,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
     ("asr.model", "TASKVOICE_ASR_MODEL"),
     ("asr.timeout_secs", "TASKVOICE_ASR_TIMEOUT_SECS"),
     ("asr.language", "TASKVOICE_ASR_LANGUAGE"),
+    ("asr.send_prompt", "TASKVOICE_ASR_SEND_PROMPT"),
     ("llm.base_url", "TASKVOICE_LLM_BASE_URL"),
     ("llm.api_key", "TASKVOICE_LLM_API_KEY"),
     ("llm.api_key_env", "TASKVOICE_LLM_API_KEY_ENV"),
@@ -562,6 +635,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
     ("llm.reasoning_effort", "TASKVOICE_LLM_REASONING_EFFORT"),
     ("llm.disable_thinking", "TASKVOICE_LLM_DISABLE_THINKING"),
     ("llm.instructions", "TASKVOICE_LLM_INSTRUCTIONS"),
+    ("llm.response_format", "TASKVOICE_LLM_RESPONSE_FORMAT"),
     ("audio.device", "TASKVOICE_AUDIO_DEVICE"),
     ("audio.sample_rate", "TASKVOICE_AUDIO_SAMPLE_RATE"),
     (
@@ -988,10 +1062,14 @@ impl Config {
         };
         let table: toml::Table = toml::from_str(raw).map_err(parse_failed)?;
         let mut config: Self = toml::from_str(raw).map_err(parse_failed)?;
-        let warnings = unknown_keys(&table, &schema.table)
+        let mut warnings: Vec<String> = unknown_keys(&table, &schema.table)
             .into_iter()
             .map(|key| unknown_settings_warning(&[key], path))
             .collect();
+        warnings.extend(pass_through_warnings(&config));
+        warnings.extend(asr_command_problem(&config.asr.command).map(|problem| {
+            format!("`asr.command` {problem}, so transcription fails until it is fixed")
+        }));
         config.normalize();
         Ok(ParsedFile {
             config,
@@ -1014,6 +1092,9 @@ impl Config {
                 model: "whisper".into(),
                 timeout_secs: 30,
                 language: Some("en".into()),
+                send_prompt: false,
+                extra_fields: BTreeMap::from([("languages[]".into(), serde_json::json!(["en"]))]),
+                command: vec!["whisper-cli".into(), "-f".into(), "{file}".into()],
             },
             llm: LlmConfig {
                 base_url: "https://llm.example/v1".into(),
@@ -1024,6 +1105,8 @@ impl Config {
                 reasoning_effort: Some("low".into()),
                 disable_thinking: true,
                 instructions: Some("only deadlines".into()),
+                extra_body: BTreeMap::from([("top_p".into(), serde_json::json!(0.9))]),
+                response_format: ResponseFormat::JsonSchema,
             },
             audio: AudioConfig {
                 device: Some("USB mic".into()),
@@ -1128,6 +1211,9 @@ impl Config {
         if let Some(secs) = read_env(lookup, w, "TASKVOICE_ASR_TIMEOUT_SECS", SECONDS, parse_u64) {
             self.asr.timeout_secs = secs;
         }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_ASR_SEND_PROMPT", BOOL, parse_bool) {
+            self.asr.send_prompt = v;
+        }
 
         if let Some(v) = trimmed_env("TASKVOICE_LLM_BASE_URL") {
             replace_provider_url(
@@ -1157,6 +1243,15 @@ impl Config {
             parse_bool,
         ) {
             self.llm.disable_thinking = v;
+        }
+        if let Some(v) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_LLM_RESPONSE_FORMAT",
+            "off, json_object or json_schema",
+            ResponseFormat::parse,
+        ) {
+            self.llm.response_format = v;
         }
         if let Some(v) = env_lookup("TASKVOICE_LLM_INSTRUCTIONS") {
             let trimmed = v.trim();
@@ -1362,6 +1457,10 @@ impl ConfigDocument {
         let before = settings_table(&self.settings);
         let after = settings_table(next);
         for setting in setting_names() {
+            if let Some((table, None)) = PassThrough::parse(&setting) {
+                self.update_pass_through(table, next);
+                continue;
+            }
             let old = table_value(&before, &setting);
             let new = table_value(&after, &setting);
             if old == new {
@@ -1442,8 +1541,65 @@ impl ConfigDocument {
         *slot = toml_edit::Item::Value(new);
     }
 
+    /// Write the fields of `table` that differ in `next`, one by one, so the others keep their
+    /// place and comments.
+    fn update_pass_through(&mut self, table: PassThrough, next: &Config) {
+        let old = table.fields(&self.settings).clone();
+        let new = table.fields(next);
+        for field in old.keys().filter(|field| !new.contains_key(*field)) {
+            self.remove_pass_through(table, field);
+        }
+        let (section, name) = table.setting().split_once('.').unwrap_or_default();
+        for (field, value) in new
+            .iter()
+            .filter(|(field, value)| old.get(*field) != Some(value))
+        {
+            let Ok(value) = toml::Value::try_from(value) else {
+                continue;
+            };
+            let section = self.doc.entry(section).or_insert_with(|| {
+                let mut table = toml_edit::Table::new();
+                table.set_implicit(true);
+                toml_edit::Item::Table(table)
+            });
+            let fields = section
+                .as_table_like_mut()
+                .map(|section| section.entry(name).or_insert(toml_edit::table()))
+                .and_then(toml_edit::Item::as_table_like_mut);
+            if let Some(fields) = fields {
+                fields.insert(field, toml_edit::Item::Value(edit_value(&value)));
+            }
+        }
+    }
+
+    /// Remove one pass-through field, and its table when that leaves it empty.
+    fn remove_pass_through(&mut self, table: PassThrough, field: &str) -> bool {
+        let (section, name) = table.setting().split_once('.').unwrap_or_default();
+        let Some(section) = self
+            .doc
+            .get_mut(section)
+            .and_then(toml_edit::Item::as_table_like_mut)
+        else {
+            return false;
+        };
+        let Some(fields) = section
+            .get_mut(name)
+            .and_then(toml_edit::Item::as_table_like_mut)
+        else {
+            return false;
+        };
+        let removed = fields.remove(field).is_some();
+        if fields.is_empty() {
+            section.remove(name);
+        }
+        removed
+    }
+
     /// Remove `setting`; a table left empty goes too, unless a comment sits on its header.
     fn remove_item(&mut self, setting: &str) -> bool {
+        if let Some((table, Some(field))) = PassThrough::parse(setting) {
+            return self.remove_pass_through(table, field);
+        }
         let Some((table, key)) = setting.split_once('.') else {
             return self.doc.remove(setting).is_some();
         };
@@ -1555,6 +1711,28 @@ impl Config {
     /// The value of `setting` (a dotted key) for display, with secrets hidden and credentials
     /// in URLs masked. `None` when `setting` is not a setting.
     pub fn display_setting(&self, setting: &str) -> Option<SettingDisplay> {
+        if setting == "asr.command" {
+            let argv = &self.asr.command;
+            return Some(if argv.is_empty() {
+                SettingDisplay::Unset
+            } else {
+                SettingDisplay::Value(format!(
+                    "{} with {} arguments (not shown)",
+                    command_program_name(argv),
+                    argv.len() - 1
+                ))
+            });
+        }
+        if let Some((table, field)) = PassThrough::parse(setting) {
+            let shown = match field {
+                Some(field) if table.fields(self).contains_key(field) => SettingDisplay::Hidden,
+                Some(_) => SettingDisplay::Unset,
+                None => table
+                    .describe(self)
+                    .map_or(SettingDisplay::Unset, SettingDisplay::Value),
+            };
+            return Some(shown);
+        }
         let schema = TomlSchema::config();
         let kind = schema.value(setting)?;
         if kind.is_table() {
@@ -1597,6 +1775,21 @@ impl Config {
     /// terms. Changing a server's scheme, host or port clears its saved key settings, as the
     /// setup wizard does; the returned list names what was cleared.
     pub fn set_setting(&mut self, setting: &str, raw: &str) -> Result<Vec<String>, String> {
+        if let Some((table, field)) = PassThrough::parse(setting) {
+            return self
+                .set_pass_through(table, field, raw)
+                .map(|()| Vec::new());
+        }
+        if setting == "asr.command" {
+            let argv = parse_command(raw).ok_or_else(|| {
+                "`asr.command` must be a list of text in quotes, like [\"whisper-cli\", \"-f\", \"{file}\"], or words separated by spaces".to_string()
+            })?;
+            if let Some(problem) = asr_command_problem(&argv) {
+                return Err(format!("`asr.command` {problem}"));
+            }
+            self.asr.command = argv;
+            return Ok(Vec::new());
+        }
         let schema = TomlSchema::config();
         let kind = match schema.value(setting) {
             Some(kind) if !kind.is_table() => kind,
@@ -1630,7 +1823,9 @@ impl Config {
                     .map(|term| toml::Value::String(term.to_string()))
                     .collect(),
             ),
-            _ if setting == "ui.overlay_exit" => toml::Value::String(trimmed.to_ascii_lowercase()),
+            _ if matches!(setting, "ui.overlay_exit" | "llm.response_format") => {
+                toml::Value::String(trimmed.to_ascii_lowercase())
+            }
             _ => toml::Value::String(trimmed.to_string()),
         };
         if trimmed.is_empty() && !matches!(kind, toml::Value::Array(_)) {
@@ -1640,6 +1835,9 @@ impl Config {
         }
         match setting {
             "ui.overlay_exit" if OverlayExit::parse(trimmed).is_none() => return Err(expected()),
+            "llm.response_format" if ResponseFormat::parse(trimmed).is_none() => {
+                return Err(expected());
+            }
             "behavior.default_due_time" if parse_time_of_day(trimmed).is_none() => {
                 return Err(format!(
                     "`behavior.default_due_time` must be {TIME_OF_DAY_FORMS}"
@@ -1685,6 +1883,75 @@ impl Config {
         *self = next;
         Ok(cleared)
     }
+}
+
+impl Config {
+    /// Set one pass-through field from command-line text (see [`parse_field_value`]); the error
+    /// names the field, never the value.
+    fn set_pass_through(
+        &mut self,
+        table: PassThrough,
+        field: Option<&str>,
+        raw: &str,
+    ) -> Result<(), String> {
+        let name = table.setting();
+        let Some(field) = field else {
+            return Err(format!(
+                "`{name}` holds one value per field: use `taskvoice config set {name}.FIELD VALUE`"
+            ));
+        };
+        if raw.trim().is_empty() {
+            return Err(format!(
+                "give a value for `{name}.{field}`, or use `taskvoice config unset {name}.{field}` to remove it"
+            ));
+        }
+        let value = parse_field_value(raw);
+        if let Some(problem) = table.problem(field, &value) {
+            return Err(format!("`{name}.{field}` cannot be set: {problem}"));
+        }
+        table.fields_mut(self).insert(field.to_string(), value);
+        Ok(())
+    }
+}
+
+/// The argument of `asr.command` replaced by the audio file's path.
+pub(crate) const ASR_COMMAND_FILE: &str = "{file}";
+
+/// What is wrong with `argv` as `asr.command`, if anything (nothing when it is unset).
+pub(crate) fn asr_command_problem(argv: &[String]) -> Option<&'static str> {
+    let (program, args) = argv.split_first()?;
+    if program.trim().is_empty() {
+        return Some("needs a program first");
+    }
+    if !args.iter().any(|arg| arg.contains(ASR_COMMAND_FILE)) {
+        return Some("needs an argument {file}, which becomes the audio file's path");
+    }
+    None
+}
+
+/// The file name of `argv`'s program, for messages: never its directory or arguments.
+pub(crate) fn command_program_name(argv: &[String]) -> String {
+    argv.first()
+        .map(Path::new)
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "(none)".into())
+}
+
+/// `asr.command` typed on the command line: a TOML list of text, or words separated by spaces.
+fn parse_command(raw: &str) -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Wrapper {
+        v: Vec<String>,
+    }
+    let text = raw.trim();
+    if text.starts_with('[') {
+        let value = text.parse::<toml_edit::Value>().ok()?;
+        return toml::from_str::<Wrapper>(&format!("v = {value}"))
+            .ok()
+            .map(|wrapper| wrapper.v);
+    }
+    Some(text.split_whitespace().map(str::to_string).collect())
 }
 
 /// Clear the saved key settings (`api_key`, `api_key_env`) of every server whose address in
@@ -1735,6 +2002,11 @@ fn unknown_setting_message(setting: &str, schema: &TomlSchema) -> String {
 
 /// Check that `setting` names a setting, for `config get` and `config unset`.
 pub fn check_setting_name(setting: &str) -> Result<(), String> {
+    if let Some((_, field)) = PassThrough::parse(setting)
+        && field.is_none_or(|field| !field.is_empty())
+    {
+        return Ok(());
+    }
     let schema = TomlSchema::config();
     match schema.value(setting) {
         Some(value) if !value.is_table() => Ok(()),
@@ -1834,7 +2106,13 @@ impl TomlSchema {
     pub(crate) fn config() -> Self {
         Self::new(
             &Config::all_fields_exemplar(),
-            &[("ui.overlay_exit", "one of `notify`, `pause`, `instant`")],
+            &[
+                ("ui.overlay_exit", "one of `notify`, `pause`, `instant`"),
+                (
+                    "llm.response_format",
+                    "one of `off`, `json_object`, `json_schema`",
+                ),
+            ],
             "`taskvoice config example` shows every setting",
         )
     }
@@ -1899,6 +2177,8 @@ fn collect_unknown_keys(
     for (key, value) in raw {
         let path = format!("{prefix}{key}");
         match (value, known.get(key)) {
+            // Pass-through tables hold server fields, not settings.
+            (toml::Value::Table(_), Some(_)) if PassThrough::parse(&path).is_some() => {}
             (toml::Value::Table(raw_sub), Some(toml::Value::Table(known_sub))) => {
                 collect_unknown_keys(raw_sub, known_sub, &format!("{path}."), out);
             }

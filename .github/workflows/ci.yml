@@ -69,6 +69,10 @@ jobs:
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Run clippy without microphone support
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
       - name: Check rustdoc
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.tools.outcome == 'success' }}
         env:

@@ -69,9 +69,9 @@ use crate::audio::ChunkedAudioCapture;
 use crate::cli::{MeetingArgs, MeetingCommand, MeetingReprocessArgs};
 use crate::config::Config;
 use crate::context::resolve_context;
-use crate::http::build_http_client;
 use crate::llm::LlmClient;
 use crate::perf::RunMetrics;
+use crate::providers::Providers;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, sanitize_project};
 use crate::ui::input::poll_cancel_key;
@@ -80,15 +80,7 @@ use crate::ui::views::render_meeting_transcribing_frame;
 use crate::ui::{TerminalGuard, style};
 
 fn meeting_clients(cfg: &Config) -> anyhow::Result<(AsrClient, LlmClient)> {
-    let http_timeout = cfg
-        .asr
-        .timeout_secs
-        .max(cfg.llm.timeout_secs)
-        .max(cfg.meeting.llm_timeout_secs);
-    let shared_http = build_http_client(http_timeout)?;
-    let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
-    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http)
-        .with_timeout_secs(cfg.meeting.llm_timeout_secs);
+    let Providers { asr, llm, .. } = Providers::for_meeting(cfg)?;
     Ok((asr, llm))
 }
 
@@ -142,7 +134,7 @@ async fn run_meeting_capture_flow(
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
     let mut metrics = RunMetrics::new("meeting");
-    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let ctx_t0 = Instant::now();
@@ -447,7 +439,7 @@ async fn run_meeting_reprocess(
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
     let mut metrics = RunMetrics::new("meeting_reprocess");
-    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let lookup_ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);

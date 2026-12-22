@@ -383,7 +383,7 @@ fn start_test_pipeline(
     asr: AsrClient,
 ) -> (live::LivePipelineHandles, ChunkedCaptureSummary) {
     let (capture, callback, _levels, chunks) =
-        ChunkedAudioCapture::without_stream("Test Microphone".into(), 1, 8_000, 8_000, 15, None);
+        ChunkedAudioCapture::without_stream(1, 8_000, 8_000, 15, None);
     let pipeline = spawn_live_chunk_pipeline(chunks, asr, session.clone(), record, vec![], true);
     callback.ingest(&[0.3_f32; 8_000], |s| s);
     drop(callback);
@@ -626,7 +626,7 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
     save_meeting_session(&state, &rec).unwrap();
 
     let (capture, callback, _levels, chunks) =
-        ChunkedAudioCapture::without_stream("Test Microphone".into(), 1, RATE, RATE, 15, None);
+        ChunkedAudioCapture::without_stream(1, RATE, RATE, 15, None);
     let pipeline = spawn_live_chunk_pipeline(
         chunks,
         asr,
@@ -725,11 +725,11 @@ fn a_lost_microphone_ends_the_meeting_recording_and_keeps_what_was_recorded() {
     let mut renderer = InlineRenderer::new(ui);
 
     let (capture, callback, mut levels, mut chunks) =
-        ChunkedAudioCapture::without_stream("Test Microphone".into(), 1, 8_000, 8_000, 15, None);
+        ChunkedAudioCapture::without_stream(1, 8_000, 8_000, 15, None);
     // One second of speech, then the headset disappears.
     callback.ingest(&[0.3_f32; 8_000], |s| s);
     drop(callback);
-    capture.report_stream_error_for_tests(cpal::StreamError::DeviceNotAvailable);
+    capture.report_microphone_lost_for_tests();
 
     let progress = Arc::new(Mutex::new(LiveProgress::default()));
     let t0 = Instant::now();

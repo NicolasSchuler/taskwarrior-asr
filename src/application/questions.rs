@@ -6,16 +6,14 @@ use super::capture::{
 };
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, safety_copy_note};
 use crate::application::workspace::emit_context_warning;
-use crate::asr::AsrClient;
 use crate::audio::speech::heard_nothing;
-use crate::audio::{AudioCapture, load_audio_file};
+use crate::audio::{AudioCapture, load_speech_file};
 use crate::cli::AskArgs;
 use crate::config::OverlayExit;
 use crate::context::resolve_context;
-use crate::http::build_http_client;
-use crate::llm::LlmClient;
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::{RunMetrics, record_perf};
+use crate::providers::{Providers, WarmUp};
 use crate::qa;
 use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
@@ -49,10 +47,10 @@ pub(crate) async fn run_ask_flow(
         notify_enabled,
     } = output;
     let mut metrics = RunMetrics::new("ask");
-    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
 
-    let shared_http = build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs))?;
+    let providers = Providers::new(cfg)?;
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
 
@@ -63,13 +61,20 @@ pub(crate) async fn run_ask_flow(
         emit_context_warning(&ctx, mode, ui);
         (ctx, args.question.join(" "))
     } else {
-        let (ctx, audio_out, device_name) = if let Some(path) = args.file.as_deref() {
+        // Kept until the end of this block, after the transcription.
+        let (ctx, audio_out, device_name, _warming) = if let Some(path) = args.file.as_deref() {
+            let warming = providers.warm_up(WarmUp::LanguageModel);
             let ctx_t0 = Instant::now();
             let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
             emit_context_warning(&ctx, mode, ui);
-            let (bytes, filename) = load_audio_file(path)?;
-            (ctx, CaptureStageOutput::File { bytes, filename }, None)
+            let (bytes, filename) = load_speech_file(path)?;
+            (
+                ctx,
+                CaptureStageOutput::File { bytes, filename },
+                None,
+                warming,
+            )
         } else {
             let max_dur = (cfg.audio.max_duration_secs > 0)
                 .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
@@ -81,6 +86,7 @@ pub(crate) async fn run_ask_flow(
             )?;
             metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
             let device_name = capture.device_name.clone();
+            let warming = providers.warm_up(WarmUp::Both);
             let ctx_t0 = Instant::now();
             let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
@@ -89,7 +95,7 @@ pub(crate) async fn run_ask_flow(
             let out = tokio::task::block_in_place(|| {
                 capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
             })?;
-            (ctx, out, Some(device_name))
+            (ctx, out, Some(device_name), warming)
         };
 
         let (bytes, filename, from_mic) = match audio_out {
@@ -165,11 +171,10 @@ pub(crate) async fn run_ask_flow(
             }
         };
 
-        let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
         let asr_t0 = Instant::now();
         let text = match run_transcribing_stage(
             &mut renderer,
-            &asr,
+            &providers.asr,
             bytes.clone(),
             &filename,
             &ctx,
@@ -226,7 +231,7 @@ pub(crate) async fn run_ask_flow(
     let scope_label = scope_project.unwrap_or("all projects").to_string();
 
     let tw = TaskwarriorClient::default();
-    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http);
+    let llm = &providers.llm;
     let started = Instant::now();
     let mut tick = 0usize;
 
@@ -243,7 +248,7 @@ pub(crate) async fn run_ask_flow(
 
     let mut fut = Box::pin(qa::run_qa_timed(
         &tw,
-        &llm,
+        llm,
         &question,
         scope_project,
         &ctx.finding_tag,

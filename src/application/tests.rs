@@ -6,9 +6,9 @@ use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
 use crate::domain::{ItemKind, Priority, StructuredItem};
-use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::perf::RunMetrics;
+use crate::providers::{Providers, WarmUp};
 use crate::recovery::store::{FailedCapture, list_failed_captures, read_failed_meta};
 use crate::shutdown::TEST_TERMINATION_REQUESTED;
 use crate::taskwarrior::{TaskwarriorClient, TwTask};
@@ -138,6 +138,7 @@ impl RecordingHarness {
             ..UiContext::plain_for_tests(80)
         };
         let wav = audio::encode_mono_wav_i16(&[0.1_f32; 1600], 16_000).unwrap();
+        let providers = Providers::new(&self.cfg).unwrap();
         let in_flight = InFlightCapture::begin_with_audio(
             self.state(),
             &wav,
@@ -165,7 +166,8 @@ impl RecordingHarness {
                 source: CaptureSource::Voice,
             },
             RecordingInput {
-                shared_http: &build_http_client(15).unwrap(),
+                providers: &providers,
+                warming: providers.warm_up(WarmUp::Both),
                 prefetch_handle: prefetch,
                 allow_rerecord: true,
                 allow_fallback: cli.allow_fallback,
@@ -542,7 +544,7 @@ fn a_lost_microphone_ends_the_recording_and_keeps_what_was_captured() {
     let ui = UiContext::plain_for_tests(80);
     let mut renderer = InlineRenderer::new(ui);
     let capture = AudioCapture::without_device_for_tests(vec![0.2; 16_000], 16_000);
-    capture.report_stream_error_for_tests(cpal::StreamError::DeviceNotAvailable);
+    capture.report_microphone_lost_for_tests();
     let (_level_tx, mut level_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let t0 = Instant::now();

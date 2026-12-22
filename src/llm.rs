@@ -8,6 +8,7 @@ mod capture;
 mod meeting;
 mod prompt;
 mod question;
+mod schema;
 mod transport;
 mod validation;
 
@@ -24,7 +25,7 @@ use crate::taskwarrior::TwTask;
 
 #[cfg(test)]
 pub use meeting::split_transcript_segments;
-pub use transport::LlmClient;
+pub use transport::{LlmClient, StructuredOutput};
 pub use validation::{extract_json_object, strip_think_blocks};
 #[cfg(test)]
 pub use validation::{

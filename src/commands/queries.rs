@@ -21,7 +21,6 @@ use crate::context::{
     ResolvedContext, build_project_brief, render_brief_markdown, resolve_context,
 };
 use crate::domain::CommitOptions;
-use crate::llm::LlmClient;
 use crate::perf::presentation::render_perf_report;
 use crate::perf::{load_perf_records, select_perf_records, summarize_selected};
 use crate::recovery::store::count_failed_captures;
@@ -562,7 +561,7 @@ async fn summarize_digest(
     payload: &str,
     scope_label: &str,
 ) -> anyhow::Result<String> {
-    let llm = LlmClient::new(cfg.llm.clone())?;
+    let llm = crate::providers::Providers::new(cfg)?.llm;
     let (text, _) = llm
         .answer_question(
             "Synthesize a crisp 3-5 bullet weekly lab-meeting summary highlighting shipped work, key experimental findings/dead ends, and any stalled open items.",

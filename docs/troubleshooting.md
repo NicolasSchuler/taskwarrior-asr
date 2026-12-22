@@ -276,9 +276,9 @@ The receipt after each capture shows how long taskvoice spent processing it (rec
 - **`meeting` checks for a terminal late.** Without a terminal, it can record or transcribe and save a summary before refusing to commit proposed tasks. Use `--no-tasks` for notes alone, or `--yes` only for intentional automatic writes.
 - **A failed spoken `ask`** is retried in the project saved with it. Whether you asked with `--all` is not saved, so the retried question covers only that project.
 - **Taskwarrior's active context is ignored.** Scoping comes from the project only ([How taskvoice picks a project](projects.md)).
-- **`--file` sends the audio in one request,** except WAV files given to `meeting`, which are split. Very long compressed files depend on your speech-to-text server's limits.
+- **`--file` sends the audio in one request,** except WAV files given to `meeting`, which are split. WAV files are converted to 16 kHz mono first; very long compressed files depend on your speech-to-text server's limits.
 - **Notification failures are silent.** Notifications need Kitty, `osascript` (macOS) or `notify-send` (Linux).
-- **Other platforms are untested.** On non-Unix systems the capture locks are not used, so a `taskvoice retry` running at the same time as a capture can pick up that capture.
+- **Only macOS and Linux are supported.** A build for another system, such as Windows, stops with a compile error, because the capture locks, the hotkey's stop signal and terminal hang-up detection exist only for Unix-like systems.
 - **Some files stay until you remove them.** Saved captures remain until retry or deletion. Meeting sessions and Markdown have [separate deletion options](meetings.md#delete-a-meeting). Cooldown stamps also persist. See [Delete your data](privacy.md#delete-your-data).
 
 Next: [Connect your servers](connect-servers.md) · [Undo changes and recover failed captures](undo-and-retry.md) · [Configuration](configuration.md)
