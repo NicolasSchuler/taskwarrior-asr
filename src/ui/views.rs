@@ -1,12 +1,13 @@
 //! Pure rendering of the terminal views: the capture pipeline frames (recording,
 //! transcription, structuring, Review), receipts, `ask` answers, the `today`/`triage`/`findings`
-//! views, the `digest` report and the `doctor` checklist. Meeting mode renders its own frames in
-//! `meeting::presentation`, as `perf::presentation` does for timings.
+//! views and the `digest` report, plus the pieces other screens share: the stage stepper, the
+//! key-hint bar and rows that wrap beneath their own text. Meeting mode and `doctor` draw their
+//! own screens in `meeting::presentation` and `doctor::presentation`, as `perf::presentation`
+//! does for timings.
 //!
 //! Functions here only build lines of text from their arguments; they do not read input, run
 //! Taskwarrior or write to a stream, which is what keeps them unit-testable. Every piece of text
-//! that came from speech, the LLM or Taskwarrior is passed through
-//! [`sanitize_display_text`](crate::ui::sanitize_display_text)
+//! that came from speech, the LLM or Taskwarrior is passed through [`sanitize_display_text`]
 //! before it is placed in a line, and interactive frames are laid out to fit the `width` they
 //! are given so the [`InlineRenderer`](crate::ui::renderer::InlineRenderer) row accounting stays
 //! correct.
