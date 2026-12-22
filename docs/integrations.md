@@ -208,7 +208,7 @@ taskvoice import ~/Sync/voice-memos
 - The folder is only read: no file is moved, renamed or deleted. Remove recordings yourself once you reviewed them.
 - Each file is imported once. taskvoice knows a file by its contents, so a file synced again or renamed is not imported twice ([`imported.json`](privacy.md#what-is-stored-on-your-machine)).
 - A file that may still be syncing waits for the next import: a temporary or hidden name (`memo.m4a.part`, `.memo.m4a.icloud`), an empty file, or one changed less than 15 seconds ago. A recording the server could not transcribe is tried again next time, and the import exits with code 1.
-- Symbolic links and subfolders are not followed. Files above 25 MiB are left alone; transcribe one with `taskvoice record --file`.
+- Symbolic links, pipes and subfolders are not followed. Files above 25 MiB are left alone, and so is a WAV file longer than two hours; transcribe those with `taskvoice record --file` or `taskvoice meeting --file`.
 - The captures get the project of `-p PROJECT`, or none: never the repository of the directory you run the command in. Relative dates such as "tomorrow" count from the file's modification time, usually when you recorded it.
 - Only one import runs at a time. To import regularly, run it from cron, a launchd agent or a systemd timer. `--json` reports what was imported, skipped or failed ([scripting](scripting.md#json-output)).
 

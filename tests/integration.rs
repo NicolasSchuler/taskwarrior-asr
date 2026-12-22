@@ -3099,6 +3099,14 @@ async fn phone_recordings_are_imported_once_and_the_folder_is_left_alone() {
     drop(big);
     age(&phone.join("big.wav"));
     std::os::unix::fs::symlink(phone.join("memo-1.wav"), phone.join("link.wav")).unwrap();
+    let mkfifo = Command::new("mkfifo")
+        .arg(phone.join("stream.wav"))
+        .status()
+        .unwrap();
+    assert!(mkfifo.success());
+    // A tiny WAV whose header says 1 Hz would convert to more than two hours.
+    let one_hz = encode_mono_wav_i16(&vec![0.0_f32; 7_201], 1).unwrap();
+    let one_hz = settled_file(&phone, "header-lies.wav", &one_hz);
     let before = folder_snapshot(&phone);
     let import = |env: &IsolatedEnv| {
         let out = env
@@ -3138,11 +3146,15 @@ async fn phone_recordings_are_imported_once_and_the_folder_is_left_alone() {
             "big.wav",
             "empty.wav",
             "fresh.wav",
-            "link.wav"
+            "header-lies.wav",
+            "link.wav",
+            "stream.wav"
         ]
     );
     let reasons = report["skipped"].to_string();
     assert!(reasons.contains("symbolic link"), "{reasons}");
+    assert!(reasons.contains("not a regular file"), "{reasons}");
+    assert!(reasons.contains("taskvoice meeting --file"), "{reasons}");
     assert!(reasons.contains("larger than the 25 MiB"), "{reasons}");
     assert!(reasons.contains("still be syncing"), "{reasons}");
     assert_eq!(report["already_imported"], 0);
@@ -3197,6 +3209,20 @@ async fn phone_recordings_are_imported_once_and_the_folder_is_left_alone() {
         }
     }
     assert_eq!(after, before, "the folder is only read");
+
+    // `record --file` refuses the same file with a clear error instead of sending it as it is.
+    let out = env
+        .cmd()
+        .args(["--yes", "record", "--file"])
+        .arg(&one_hz)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("taskvoice meeting --file"),
+        "{out:?}"
+    );
+    assert_eq!(asr_server.received_requests().await.unwrap().len(), 5);
 
     // A ledger a newer taskvoice wrote stops the import before any file is sent.
     fs::write(

@@ -524,6 +524,9 @@ fn describe_error(cause: &(dyn std::error::Error + 'static)) -> Option<String> {
                 AudioError::StreamError(_) => "failed to open the audio input stream",
                 AudioError::EncodeError(_) => "failed to encode or decode WAV audio",
                 AudioError::ReadFile { .. } => "failed to read the audio file",
+                AudioError::TooLongToConvert { .. } => {
+                    "the audio file is too long to convert for speech-to-text"
+                }
                 AudioError::EmptyCapture => "no audio samples were captured",
                 AudioError::MicrophoneLost(_) => {
                     "the microphone stopped working before any audio was recorded"
@@ -816,6 +819,11 @@ mod tests {
             }
             .into(),
             AudioError::EmptyCapture.into(),
+            AudioError::TooLongToConvert {
+                secs: 9_000,
+                limit_secs: 7_200,
+            }
+            .into(),
             AudioError::MicrophoneLost(PRIVATE.into()).into(),
             AudioError::NoMicrophoneSupport.into(),
             ConfigError::NoHomeDir.into(),

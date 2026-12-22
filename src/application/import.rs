@@ -6,11 +6,14 @@
 //! no file is moved, renamed or changed. A file is imported once, known by its contents
 //! ([`crate::recovery::imported`]); one that may still be syncing (a temporary or hidden name,
 //! empty, or changed in the last [`SETTLE_TIME`]) waits for the next import, as does one the
-//! speech-to-text server could not transcribe. Symbolic links are not followed, and files above
-//! [`MAX_IMPORT_BYTES`] are left alone.
+//! speech-to-text server could not transcribe. Symbolic links and pipes are not followed, and
+//! files above [`MAX_IMPORT_BYTES`] are left alone. Each file is read through one handle that is
+//! checked again before and after the read (see [`read_recording`]), so a file that changed
+//! since the scan is caught.
 
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -65,8 +68,13 @@ enum Skipped {
     StillSyncing,
     /// A symbolic link, which import never follows.
     SymbolicLink,
+    /// A pipe, socket or device with a recording's name.
+    NotARegularFile,
     /// Above [`MAX_IMPORT_BYTES`].
     TooLarge(u64),
+    /// A WAV that would not be converted for speech-to-text (see
+    /// [`crate::audio::prepare_for_speech`]); the reason says why.
+    Unconvertible(String),
 }
 
 impl Skipped {
@@ -76,6 +84,8 @@ impl Skipped {
                 "may still be syncing; the next import takes it once it is complete".into()
             }
             Self::SymbolicLink => "a symbolic link, which import does not follow".into(),
+            Self::NotARegularFile => "not a regular file (a pipe, socket or device)".into(),
+            Self::Unconvertible(reason) => reason.clone(),
             Self::TooLarge(len) => format!(
                 "{} MiB, larger than the {} MiB import takes; transcribe it with `taskvoice record --file`",
                 len.div_ceil(1024 * 1024),
@@ -287,7 +297,11 @@ fn scan_folder(dir: &Path, now: SystemTime, report: &mut Report) -> anyhow::Resu
             report.skipped.push((name, Skipped::SymbolicLink));
             continue;
         }
+        if meta.is_dir() {
+            continue;
+        }
         if !meta.is_file() {
+            report.skipped.push((name, Skipped::NotARegularFile));
             continue;
         }
         if audio == AudioName::Syncing || meta.len() == 0 || recently_changed(&meta, now) {
@@ -365,37 +379,29 @@ enum FileOutcome {
     Heard(Heard),
 }
 
-/// Read `path` (and make sure it did not change while read), check the ledger, transcribe it.
+/// Read `path` through one handle ([`read_recording`]), check the ledger, transcribe it.
 async fn import_file(
     path: &Path,
     ledger: &ImportLedger,
     asr: &AsrClient,
     vocabulary: &[String],
 ) -> FileOutcome {
-    let Ok(before) = fs::symlink_metadata(path) else {
-        return FileOutcome::Skipped(Skipped::StillSyncing);
+    let (bytes, modified) = match read_recording(path, SystemTime::now()) {
+        Ok(recording) => recording,
+        Err(outcome) => return outcome,
     };
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => return FileOutcome::Failed(format!("could not read it ({err})")),
-    };
-    let unchanged = fs::symlink_metadata(path).is_ok_and(|after| {
-        after.len() == before.len()
-            && after.modified().ok() == before.modified().ok()
-            && bytes.len() as u64 == before.len()
-    });
-    if !unchanged {
-        return FileOutcome::Skipped(Skipped::StillSyncing);
-    }
     let len = bytes.len() as u64;
     let digest = fnv1a64(&bytes);
     if ledger.contains(len, &digest) {
         return FileOutcome::Known;
     }
-    let modified = before.modified().unwrap_or_else(|_| SystemTime::now());
+    let audio = match prepare_for_speech(bytes) {
+        Ok(audio) => audio,
+        // Never sent as it is: its header may lie about its length.
+        Err(err) => return FileOutcome::Skipped(Skipped::Unconvertible(err.to_string())),
+    };
     let filename = file_label(path);
-    let mut transcription =
-        Box::pin(asr.transcribe(prepare_for_speech(bytes), &filename, vocabulary));
+    let mut transcription = Box::pin(asr.transcribe(audio, &filename, vocabulary));
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     let result = loop {
         tokio::select! {
@@ -416,6 +422,67 @@ async fn import_file(
         }),
         Err(err) => FileOutcome::Failed(format!("speech-to-text failed: {err}")),
     }
+}
+
+/// Read the recording at `path` and its modification time, if it is a settled regular file of at
+/// most [`MAX_IMPORT_BYTES`]. Everything is checked on one open handle, which neither follows a
+/// symbolic link nor waits on a pipe, so a file swapped for a link, grown or still written since
+/// the folder was scanned is caught here: size and time before and after the read must agree.
+fn read_recording(path: &Path, now: SystemTime) -> Result<(Vec<u8>, SystemTime), FileOutcome> {
+    let skipped = |why| Err(FileOutcome::Skipped(why));
+    let failed = |what: &str, err: io::Error| {
+        Err(FileOutcome::Failed(format!("could not {what} it ({err})")))
+    };
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return skipped(Skipped::SymbolicLink);
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+            return skipped(Skipped::NotARegularFile);
+        }
+        // Moved away or renamed by the sync tool since the scan.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return skipped(Skipped::StillSyncing);
+        }
+        Err(err) => return failed("open", err),
+    };
+    let before = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => return failed("read", err),
+    };
+    if !before.is_file() {
+        return skipped(Skipped::NotARegularFile);
+    }
+    if before.len() == 0 || recently_changed(&before, now) {
+        return skipped(Skipped::StillSyncing);
+    }
+    if before.len() > MAX_IMPORT_BYTES {
+        return skipped(Skipped::TooLarge(before.len()));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
+    if let Err(err) = (&file).take(MAX_IMPORT_BYTES + 1).read_to_end(&mut bytes) {
+        return failed("read", err);
+    }
+    if bytes.len() as u64 > MAX_IMPORT_BYTES {
+        return skipped(Skipped::TooLarge(bytes.len() as u64));
+    }
+    let settled = file
+        .metadata()
+        .is_ok_and(|after| same_state(&before, &after))
+        && bytes.len() as u64 == before.len();
+    if !settled {
+        return skipped(Skipped::StillSyncing);
+    }
+    Ok((bytes, before.modified().unwrap_or(now)))
+}
+
+fn same_state(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    after.len() == before.len() && after.modified().ok() == before.modified().ok()
 }
 
 fn print_report(report: &Report, dir: &Path, output: CaptureOutput) -> anyhow::Result<()> {
@@ -527,6 +594,78 @@ mod tests {
             source_file: Some("memo.m4a".into()),
         })
         .unwrap()
+    }
+
+    fn settled(path: &Path, len: u64) {
+        let file = fs::File::create(path).unwrap();
+        file.set_len(len).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+
+    fn mkfifo(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    /// FEAT-28: a file is judged as it is when read, on the handle that reads it, not as the
+    /// scan saw it: grown past the limit, still being written, swapped for a symbolic link or for
+    /// a pipe since the scan, it is left alone, and reading a pipe never blocks.
+    #[test]
+    fn a_file_that_changed_since_the_scan_is_judged_as_it_is_when_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let memo = tmp.path().join("memo.wav");
+        settled(&memo, 1_000);
+        let mut report = Report::default();
+        let candidates = scan_folder(tmp.path(), SystemTime::now(), &mut report).unwrap();
+        assert_eq!(candidates, vec![memo.clone()]);
+        let read = |now| read_recording(&memo, now);
+        assert!(matches!(read(SystemTime::now()), Ok((bytes, _)) if bytes.len() == 1_000));
+
+        settled(&memo, MAX_IMPORT_BYTES + 1);
+        assert!(matches!(
+            read(SystemTime::now()),
+            Err(FileOutcome::Skipped(Skipped::TooLarge(len))) if len == MAX_IMPORT_BYTES + 1
+        ));
+
+        settled(&memo, 1_000);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&memo)
+            .unwrap()
+            .write_all(b"more")
+            .unwrap();
+        assert!(matches!(
+            read(SystemTime::now()),
+            Err(FileOutcome::Skipped(Skipped::StillSyncing))
+        ));
+
+        let elsewhere = tmp.path().join("elsewhere.bin");
+        settled(&elsewhere, 1_000);
+        fs::remove_file(&memo).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &memo).unwrap();
+        assert!(matches!(
+            read(SystemTime::now()),
+            Err(FileOutcome::Skipped(Skipped::SymbolicLink))
+        ));
+
+        fs::remove_file(&memo).unwrap();
+        mkfifo(&memo);
+        assert!(matches!(
+            read(SystemTime::now()),
+            Err(FileOutcome::Skipped(Skipped::NotARegularFile))
+        ));
+        let mut report = Report::default();
+        assert!(
+            scan_folder(tmp.path(), SystemTime::now(), &mut report)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            report.skipped,
+            vec![("memo.wav".to_string(), Skipped::NotARegularFile)]
+        );
     }
 
     /// An import that stopped after writing an entry publishes it next time if the ledger

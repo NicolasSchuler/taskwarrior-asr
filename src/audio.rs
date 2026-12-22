@@ -85,6 +85,15 @@ pub enum AudioError {
     #[error("the microphone stopped working before any audio was recorded: {0}")]
     MicrophoneLost(String),
 
+    /// A WAV that would convert to more than two hours of speech audio (by its header, or found
+    /// while converting): see `prepare_for_speech`.
+    #[error(
+        "the WAV file holds about {} minutes of audio by its header, more than the {} minutes taskvoice converts for speech-to-text in one piece; transcribe a long recording with `taskvoice meeting --file`",
+        secs.div_ceil(60),
+        limit_secs / 60
+    )]
+    TooLongToConvert { secs: u64, limit_secs: u64 },
+
     /// This build has no microphone support (built without the `microphone` feature).
     #[error("this taskvoice was built without microphone support")]
     NoMicrophoneSupport,
