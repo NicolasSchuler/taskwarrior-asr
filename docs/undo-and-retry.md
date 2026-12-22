@@ -113,7 +113,7 @@ taskvoice reverts what it still can, names each dropped change, and leaves those
    taskvoice retry --list
    ```
 
-   Example output for a saved transcript follows.
+   Example output for a saved transcript follows. A narrow terminal cuts long rows with `…`.
 
    ```text
    ◆ Saved failed captures (1 saved in /Users/you/.local/state/taskvoice/failed)
@@ -225,7 +225,7 @@ Use the stage in `taskvoice retry --list` to see what happened.
 
 - **Network hiccups.** Requests to the speech-to-text and LLM servers are retried a few times on temporary errors, such as a dropped connection or an overloaded server, within the configured timeout. A refused connection or a host name that does not resolve is reported at once.
 - **Deadlines.** Every Taskwarrior and Git call has a deadline, so a hung hook cannot freeze taskvoice.
-- **Locks.** Undo history, timing metrics, saved captures and the hotkey worker use lock files, so parallel runs, including the MCP server, do not corrupt each other's state, and two `retry` runs never process the same capture. On non-Unix systems some of these locks are not used ([Known limitations](troubleshooting.md#known-limitations)).
+- **Locks.** Undo history, timing metrics, saved captures and the hotkey worker use lock files, so parallel runs, including the MCP server, do not corrupt each other's state, and two `retry` runs never process the same capture.
 - **Microphone loss.** If the microphone stops working during a recording, the recording stops with a note, and taskvoice continues with the audio captured so far.
 - **Hotkey captures** follow the same rules. Their failures wait in `taskvoice retry --list` ([Global hotkey](integrations.md#global-hotkey)).
 - **Meetings** keep their own session. See [Record and summarize meetings](meetings.md).

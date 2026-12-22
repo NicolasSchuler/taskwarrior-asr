@@ -56,7 +56,7 @@ Set `audio.stop_after_silence_secs` (for example `3`) to end a recording by itse
 
 - It starts counting only after it heard speech, so thinking before you speak never ends a recording.
 - Quiet means close to your room's own background level, so a soft voice keeps the recording going. In a room about as loud as your voice it never stops by itself.
-- For the last seconds the key hints are replaced by `Stopping in 3s`; speaking again, or pausing with <kbd>Space</kbd>, starts the count over.
+- For the last seconds the key hints are replaced by a countdown such as `Stopping in 2s`; speaking again, or pausing with <kbd>Space</kbd>, starts the count over.
 - It applies to `taskvoice`, `record` and the hotkey (which then stops without a second press). Spoken `ask` questions and meetings ignore it.
 
 ## Capture typed or piped text
@@ -259,7 +259,10 @@ task +inbox list
 
 ## Review captures later: the inbox
 
-The inbox holds captures that nothing has written to Taskwarrior yet, until you review them. The [global hotkey](integrations.md#global-hotkey) puts captures there in inbox mode: set `behavior.hotkey_inbox = true` in your config file, or press `taskvoice toggle --inbox` for one capture (`--no-inbox` overrides the setting the other way). The hotkey still records, transcribes and asks the model, then queues the proposals, a spoken "done" included. The notification says how many proposals for which project wait. If the model is unavailable, the words wait unstructured, and opening them asks the model then. [`taskvoice import DIR`](integrations.md#import-recordings-from-a-synced-folder) queues recordings from a folder, such as your phone's synced voice memos, the same way: transcribed, not structured yet.
+The inbox holds captures that nothing has written to Taskwarrior yet, until you review them. Two things put captures there:
+
+- **The [global hotkey](integrations.md#global-hotkey) in inbox mode.** Set `behavior.hotkey_inbox = true` in your config file, or run `taskvoice toggle --inbox` for one capture (`--no-inbox` overrides the setting the other way). The hotkey still records, transcribes and asks the model, then queues the proposals, a spoken "done" included, and a notification says how many wait. If the model is unavailable, the words wait unstructured, and opening them asks the model then.
+- **[`taskvoice import DIR`](integrations.md#import-recordings-from-a-synced-folder)** queues recordings from a folder, such as your phone's synced voice memos: transcribed, not structured yet.
 
 List what waits, oldest first, with when it was said, the project, where it came from and the start of the words:
 
@@ -280,7 +283,12 @@ taskvoice inbox --list
 
 Here `taskvoice import -p paper` queued two phone recordings for the `paper` project. Their words are transcribed but not structured yet.
 
-`taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in, with relative dates such as "tomorrow" counted from when you spoke. The rest keep waiting. If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number. Confirming writes the capture and removes it from the inbox; discarding Review, or closing the terminal, leaves it there. `taskvoice inbox NAME --drop` discards one (without a name it asks first).
+`taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in. The rest keep waiting.
+
+- Relative dates such as "tomorrow" count from when you spoke.
+- If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number.
+- Confirming writes the capture and removes it from the inbox. Leaving Review without saving, or closing the terminal, keeps it there.
+- `taskvoice inbox NAME --drop` discards one (without a name it asks first).
 
 The inbox opens only in Review: it needs a terminal and refuses `--yes`. Only one inbox or `retry` opens a capture at a time; a second one waits. `taskvoice status` counts the captures waiting. The inbox is not the [inbox tag](#captures-without-review), which marks tasks that reached Taskwarrior without Review.
 

@@ -5,7 +5,7 @@
 # Unknown keys are ignored with a warning. Environment variables such as TASKVOICE_ASR_MODEL
 # override settings, except that TASKVOICE_VOCABULARY adds terms and the API keys have their own
 # variables (TASKVOICE_ASR_API_KEY, TASKVOICE_LLM_API_KEY); see docs/configuration.md.
-# `taskvoice init` rewrites this file from its answers and drops these comments.
+# `taskvoice init` changes only the settings you answer differently and keeps your comments.
 
 # Domain terms sent to the ASR server as a prompt and to the LLM (names, jargon, acronyms),
 # for example ["Taskwarrior", "LoRA", "FlashAttention"].

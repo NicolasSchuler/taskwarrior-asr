@@ -5,7 +5,7 @@
 //! Formats and commands were checked against each agent's documentation on 2026-12-22:
 //! Claude Code <https://code.claude.com/docs/en/mcp>, `/permissions`, `/hooks`, `/plugins`;
 //! Codex <https://learn.chatgpt.com/docs/extend/mcp>; Gemini CLI
-//! <https://geminicli.com/docs/tools/mcp-server/>; Cursor <https://docs.grok.com/build/agents-window/mcp>;
+//! <https://geminicli.com/docs/tools/mcp-server/>; Cursor <https://cursor.com/docs/mcp>;
 //! VS Code <https://code.visualstudio.com/docs/agents/reference/mcp-configuration>; Zed
 //! <https://zed.dev/docs/ai/mcp>; Claude Desktop
 //! <https://modelcontextprotocol.io/docs/develop/connect-local-servers>; Antigravity
