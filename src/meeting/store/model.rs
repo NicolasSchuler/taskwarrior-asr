@@ -6,6 +6,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Format version of a meeting's `session.json` and `meta.json` this build writes and reads
+/// (see [`crate::state::format`]).
+pub(crate) const MEETING_FORMAT: u32 = 1;
+
 /// Where a meeting session stands; stored as `status` in `session.json` and `meta.json`
 /// (snake_case). Renaming a variant makes existing sessions unreadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +147,7 @@ pub struct MeetingRecord {
     /// The LLM summary, or the fallback analysis when the LLM failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<MeetingAnalysis>,
-    /// Where the Markdown note was written. [`super::notes::write_meeting_markdown`] always stores an absolute
+    /// Where the Markdown note was written. [`crate::meeting::notes::write_meeting_markdown`] always stores an absolute
     /// path; a relative one (from older sessions) is never deleted by `meeting delete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown_path: Option<PathBuf>,
@@ -178,7 +182,7 @@ pub struct MeetingRecord {
 }
 
 impl MeetingRecord {
-    pub(super) fn add_warning(&mut self, message: impl Into<String>) {
+    pub(crate) fn add_warning(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.warning = Some(match self.warning.take() {
             Some(prev) => format!("{prev}. {message}"),
@@ -186,7 +190,7 @@ impl MeetingRecord {
         });
     }
 
-    pub(super) fn skip_commit(&self, recommit: bool) -> bool {
+    pub(crate) fn skip_commit(&self, recommit: bool) -> bool {
         self.progress.pending_retry
             || (!recommit
                 && (self.committed_task_count > 0

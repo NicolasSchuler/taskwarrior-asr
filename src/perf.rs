@@ -15,6 +15,7 @@ use chrono::Duration as ChronoDuration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::state::format::{ReadError, from_json, to_json_line};
 use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
 pub(crate) mod presentation;
 
@@ -196,6 +197,10 @@ impl RunMetrics {
     }
 }
 
+/// Format version of the `perf.jsonl` lines this build writes and reads (see
+/// [`crate::state::format`]).
+pub(crate) const PERF_FORMAT: u32 = 1;
+
 /// `perf.jsonl` in the state directory.
 pub fn perf_log_path(state_dir: &Path) -> PathBuf {
     state_dir.join("perf.jsonl")
@@ -207,7 +212,7 @@ pub fn record_perf(state_dir: &Path, enabled: bool, record: &PerfRecord) {
     if !enabled {
         return;
     }
-    let Ok(line) = serde_json::to_string(record) else {
+    let Ok(line) = to_json_line(record, PERF_FORMAT) else {
         return;
     };
     let Some(available) = MAX_PERF_FILE_BYTES.checked_sub(line.len() + 1) else {
@@ -239,7 +244,13 @@ fn rotate_perf_log(path: &Path, available: usize) -> std::io::Result<()> {
     for slice in bytes.split(|&b| b == b'\n').rev() {
         let line = String::from_utf8_lossy(slice);
         let trimmed = line.trim();
-        if trimmed.is_empty() || serde_json::from_str::<PerfRecord>(trimmed).is_err() {
+        // A newer taskvoice's records are kept for it; only damaged lines go.
+        if trimmed.is_empty()
+            || matches!(
+                from_json::<PerfRecord>(trimmed.as_bytes(), PERF_FORMAT),
+                Err(ReadError::Invalid)
+            )
+        {
             continue;
         }
         if lines.len() >= KEEP_ROTATED_LINES {
@@ -269,7 +280,7 @@ pub(super) fn badge_history(state_dir: &Path) -> Vec<PerfRecord> {
         .rev()
         .filter_map(|slice| {
             let line = String::from_utf8_lossy(slice);
-            serde_json::from_str(line.trim()).ok()
+            from_json(line.trim().as_bytes(), PERF_FORMAT).ok()
         })
         .take(BADGE_HISTORY)
         .collect();
@@ -279,20 +290,40 @@ pub(super) fn badge_history(state_dir: &Path) -> Vec<PerfRecord> {
 
 /// All records in `perf.jsonl`, oldest first, skipping lines that do not parse.
 pub fn load_perf_records(state_dir: &Path) -> Vec<PerfRecord> {
-    let path = perf_log_path(state_dir);
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
+    load_perf_log(state_dir).records
+}
+
+/// What `perf.jsonl` holds for this version.
+pub(crate) struct PerfLog {
+    /// The records this version reads, oldest first. Damaged lines are skipped.
+    pub(crate) records: Vec<PerfRecord>,
+    /// How many records a newer taskvoice wrote, which this version cannot read. The report
+    /// says so instead of leaving them out silently.
+    pub(crate) newer: usize,
+}
+
+/// Read `perf.jsonl`: the records this version reads, and how many are from a newer taskvoice.
+pub(crate) fn load_perf_log(state_dir: &Path) -> PerfLog {
+    let mut log = PerfLog {
+        records: Vec::new(),
+        newer: 0,
     };
-    bytes
-        .split(|&b| b == b'\n')
-        .filter_map(|slice| {
-            let line = String::from_utf8_lossy(slice);
-            let trimmed = line.trim();
-            (!trimmed.is_empty())
-                .then(|| serde_json::from_str::<PerfRecord>(trimmed).ok())
-                .flatten()
-        })
-        .collect()
+    let Ok(bytes) = fs::read(perf_log_path(state_dir)) else {
+        return log;
+    };
+    for slice in bytes.split(|&b| b == b'\n') {
+        let line = String::from_utf8_lossy(slice);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match from_json::<PerfRecord>(trimmed.as_bytes(), PERF_FORMAT) {
+            Ok(record) => log.records.push(record),
+            Err(ReadError::Newer(_)) => log.newer += 1,
+            Err(ReadError::Invalid) => {}
+        }
+    }
+    log
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -523,6 +554,19 @@ mod tests {
         assert_eq!(load_perf_records(tmp.path()).len(), 25);
     }
 
+    /// Rotation drops damaged lines but keeps what a newer taskvoice wrote, for that version.
+    #[test]
+    fn rotation_keeps_records_a_newer_taskvoice_wrote() {
+        let tmp = TempDir::new().unwrap();
+        let path = perf_log_path(tmp.path());
+        let newer = r#"{"v":2,"cmd":"inbox","renamed":true}"#;
+        fs::write(&path, format!("{newer}\nnot json\n")).unwrap();
+        rotate_perf_log(&path, MAX_PERF_FILE_BYTES).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{newer}\n"));
+        let log = load_perf_log(tmp.path());
+        assert_eq!((log.records.len(), log.newer), (0, 1));
+    }
+
     #[test]
     fn rotation_bounds_bytes_and_rows_and_leaves_room_for_appends() {
         let tmp = TempDir::new().unwrap();
@@ -530,7 +574,7 @@ mod tests {
         let mut record = RunMetrics::new("ask").into_record("ok");
         for width in [0, 500] {
             record.project = Some("x".repeat(width));
-            let line = format!("{}\n", serde_json::to_string(&record).unwrap());
+            let line = format!("{}\n", to_json_line(&record, PERF_FORMAT).unwrap());
             fs::write(&path, line.repeat(MAX_PERF_FILE_BYTES / line.len())).unwrap();
             record_perf(tmp.path(), true, &record);
             let bytes = fs::metadata(&path).unwrap().len() as usize;

@@ -22,7 +22,7 @@ use crate::context::{
 };
 use crate::domain::{CommitOptions, sanitize_tag};
 use crate::perf::presentation::render_perf_report;
-use crate::perf::{load_perf_records, select_perf_records, summarize_selected};
+use crate::perf::{PerfLog, load_perf_log, select_perf_records, summarize_selected};
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, short_id};
@@ -581,14 +581,24 @@ pub fn run_perf_flow(
     let CaptureRequest { state_dir, .. } = request;
     let CaptureOutput { mode, ui, .. } = output;
     let cutoff = args.since.map(lookback_cutoff).transpose()?;
-    let records = load_perf_records(state_dir);
+    let PerfLog { records, newer } = load_perf_log(state_dir);
     let selected = select_perf_records(&records, cutoff, (args.last > 0).then_some(args.last));
     let summary = summarize_selected(&selected);
+    if newer > 0 && !mode.json {
+        eprintln!(
+            "{} {newer} record(s) written by a newer taskvoice are not included",
+            style::amber(ui.color, "⚠")
+        );
+    }
     let text = if mode.json {
-        serde_json::to_string_pretty(&json!({
+        let mut doc = json!({
             "summary": summary,
             "records": selected,
-        }))?
+        });
+        if newer > 0 {
+            doc["newer_records_not_included"] = json!(newer);
+        }
+        serde_json::to_string_pretty(&doc)?
     } else {
         let recent_totals: Vec<_> = selected
             .iter()

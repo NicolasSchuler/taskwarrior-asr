@@ -109,6 +109,11 @@ pub enum TaskwarriorError {
     /// Reading, locking or writing `history.jsonl` / `history.lock` failed.
     #[error("I/O error accessing taskvoice history: {0}")]
     Io(#[from] std::io::Error),
+
+    /// `history.jsonl` holds a newer batch, in a format a newer taskvoice wrote, after the one
+    /// this version would act on.
+    #[error("undo history cannot be used by this version of taskvoice")]
+    NewerHistory(#[source] crate::state::format::NewerFormat),
 }
 fn format_history_warnings(warnings: &[String]) -> String {
     warnings.iter().map(|w| format!(" ({w})")).collect()
@@ -170,6 +175,8 @@ impl TaskwarriorError {
             | Self::Spawn { .. }
             | Self::TimedOut { .. }
             | Self::Io(_) => self.to_string(),
+            // A path and two version numbers.
+            Self::NewerHistory(newer) => format!("{self}: {newer}"),
         }
     }
 

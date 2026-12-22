@@ -118,6 +118,7 @@ pub use crate::config::{ConfigError, default_config_path};
 pub use crate::http::ConnectFailure;
 pub use crate::llm::LlmError;
 pub use crate::notify::send_notification;
+pub use crate::state::format::NewerFormat;
 pub use crate::taskwarrior::TaskwarriorError;
 pub use crate::ui::overlay::handle_overlay_error;
 pub use crate::ui::{sanitize_display_text, style};
@@ -139,7 +140,7 @@ pub mod testing {
     };
     pub use crate::in_flight::{InFlightCapture, processing_dir};
     pub use crate::init::{InitEnvironment, Prompter, run_init_with};
-    pub use crate::meeting::{load_meeting_session, session_chunks_dir};
+    pub use crate::meeting::store::{load_meeting_session, session_chunks_dir};
     pub use crate::perf::load_perf_records;
     pub use crate::recovery::store::{
         FailedCaptureMeta, list_failed_captures, meta_path_for, read_failed_items,
@@ -272,23 +273,23 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::CaptureWorker(args)) => {
             let effective_cwd = args.cwd.as_deref().unwrap_or(&cwd);
             // `toggle` forwards its `--instructions` in the environment (see
-            // `toggle::capture_worker_command`), never on the command line.
+            // `toggle::launcher::capture_worker_command`), never on the command line.
             let forwarded_instructions = env::var(toggle::WORKER_INSTRUCTIONS_ENV).ok();
-            toggle::run_capture_worker(
-                &cfg,
-                &state,
-                effective_cwd,
-                cli.project.as_deref(),
-                toggle::WorkerCapture {
+            toggle::run_capture_worker(toggle::WorkerRun {
+                cfg: &cfg,
+                state_dir: &state,
+                cwd: effective_cwd,
+                explicit_project: cli.project.as_deref(),
+                capture: toggle::WorkerCapture {
                     instructions: cli
                         .instructions
                         .as_deref()
                         .or(forwarded_instructions.as_deref()),
                     allow_fallback: cli.allow_fallback,
                 },
-                args.pid_file.as_deref(),
+                pid_file: args.pid_file.as_deref(),
                 notify_enabled,
-            )
+            })
             .await
         }
         Some(Command::Ask(args)) => run_ask_flow(request, output, args).await.map(|_| ()),

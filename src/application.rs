@@ -4,7 +4,7 @@ use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::in_flight::InFlightCapture;
-use crate::recovery::store::FailedCapture;
+use crate::recovery::store::{CaptureStage, FailedCapture};
 use crate::ui::UiContext;
 use chrono::{DateTime, FixedOffset, Local, LocalResult, TimeZone};
 use std::io;
@@ -144,8 +144,15 @@ pub(crate) fn capture_clock(captured: DateTime<FixedOffset>) -> DateTime<Local> 
     }
 }
 
+/// The recovery hint after a safety copy saved for `taskvoice retry`.
+pub(super) const RECOVER_WITH_RETRY: &str = " (recover with `taskvoice retry`)";
+
 /// Tell the user where the safety copy of `what` was saved, or why it could not be.
-fn safety_copy_note(what: &str, saved: &io::Result<PathBuf>, recovery_hint: &str) -> String {
+pub(super) fn safety_copy_note(
+    what: &str,
+    saved: &io::Result<PathBuf>,
+    recovery_hint: &str,
+) -> String {
     match saved {
         Ok(path) => format!("{what} preserved at {}{recovery_hint}", path.display()),
         Err(err) => format!("{what} could NOT be saved: {err}"),
@@ -166,7 +173,7 @@ pub(crate) enum FlowOutcome {
 /// that the recording has no copy).
 pub(super) fn preserve_in_flight(
     in_flight: Option<InFlightCapture>,
-    stage: &str,
+    stage: CaptureStage,
     no_safety_copy: Option<String>,
     err: anyhow::Error,
 ) -> anyhow::Error {
@@ -178,7 +185,7 @@ pub(super) fn preserve_in_flight(
                 _ => "audio",
             });
             let saved = moved.map(|c| c.path().to_path_buf());
-            let note = safety_copy_note(what, &saved, " (recover with `taskvoice retry`)");
+            let note = safety_copy_note(what, &saved, RECOVER_WITH_RETRY);
             err.context(note)
         }
         (None, Some(no_copy)) => err.context(no_copy),

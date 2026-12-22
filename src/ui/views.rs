@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::domain::{CommitOptions, CommittedKind, ItemKind, Priority, StructuredItem};
 use crate::history::CommittedItem;
-use crate::meeting::{MeetingListEntry, MeetingRecord, format_human_duration};
+use crate::meeting::store::{MeetingListEntry, MeetingRecord, format_human_duration};
 use crate::planning::plan_batch;
 use crate::taskwarrior::{
     TwTask, format_dated_due_pill, format_due_pill, preview_operation, short_id,
@@ -2232,9 +2232,11 @@ pub fn render_meetings_table(
             String::new()
         };
         let status_pill = match entry.status {
-            crate::meeting::MeetingStatus::Summarized => style::green(color, entry.status.label()),
-            crate::meeting::MeetingStatus::PartialAsrError
-            | crate::meeting::MeetingStatus::LlmFallback => {
+            crate::meeting::store::MeetingStatus::Summarized => {
+                style::green(color, entry.status.label())
+            }
+            crate::meeting::store::MeetingStatus::PartialAsrError
+            | crate::meeting::store::MeetingStatus::LlmFallback => {
                 style::amber(color, entry.status.label())
             }
             _ => style::dim(color, entry.status.label()),
@@ -2663,7 +2665,7 @@ mod tests {
             attendees: vec!["Alice".into()],
             duration_secs: Some(900.0),
             source: "mic".into(),
-            status: crate::meeting::MeetingStatus::Summarized,
+            status: crate::meeting::store::MeetingStatus::Summarized,
             bookmarks: vec![],
             chunks: vec![],
             transcript: "hello world".into(),
