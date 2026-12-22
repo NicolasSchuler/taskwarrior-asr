@@ -185,6 +185,30 @@ pub(super) fn peek_last_undo_batch_unlocked(
     Ok(None)
 }
 
+/// The batch `batch_id` names, wherever it is in the journal, or `None` once it is gone (undone,
+/// or trimmed away). Lines this version cannot read, damaged or newer, are passed over: none of
+/// them can be a batch this version wrote under that ID.
+pub(super) fn find_undo_batch_unlocked(
+    state_dir: &Path,
+    batch_id: &str,
+) -> Result<Option<UndoBatchReport>, TaskwarriorError> {
+    let path = history_path(state_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let found = read_history_lines(&path)?
+        .iter()
+        .rev()
+        .filter_map(|line| read_batch(line).ok())
+        .find(|batch| batch.batch_id == batch_id);
+    Ok(found.map(|batch| UndoBatchReport {
+        batch,
+        history_warnings: Vec::new(),
+        warnings: Vec::new(),
+        reversals: Vec::new(),
+    }))
+}
+
 pub(crate) fn remove_undo_batch_unlocked(
     state_dir: &Path,
     target_batch_id: &str,

@@ -75,6 +75,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `behavior.annotate_transcript` | Stop adding the raw transcript to new tasks and findings from captures |
 | `behavior.notify` | Turn desktop notifications off |
 | `behavior.remember_spellings` | Stop sending the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add`, without deleting them |
+| `behavior.single_active` | Keep one task active at a time: starting a task in [Today or Triage](keys.md#today) stops the others of the list in the same change (off by default) |
 | `meeting.dir` | Save meeting summaries in a folder of your choice |
 
 ## Warnings and errors

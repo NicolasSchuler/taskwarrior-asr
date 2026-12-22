@@ -2,7 +2,7 @@
 
 Use these commands to plan your day, finish work and look up what you learned along the way.
 
-[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest) · [Pause](#pause-and-resume-a-project)
+[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest) · [Stand-up](#stand-up) · [Pause](#pause-and-resume-a-project)
 
 ## Quick commands, no AI needed
 
@@ -98,9 +98,10 @@ taskvoice today
 
 Today (alias `focus`) shows active tasks first, then overdue tasks, then the rest by urgency. Waiting tasks count toward the total waiting, but stay out of the list.
 
-1. Select a task with <kbd>↑</kbd> or <kbd>↓</kbd>.
+1. Select a task with <kbd>↑</kbd> or <kbd>↓</kbd>. <kbd>Enter</kbd> shows its notes, tags and dates.
 2. Press <kbd>s</kbd> to start or stop it, <kbd>a</kbd> to add a note, <kbd>w</kbd> to wait a week or <kbd>d</kbd> to finish. The selection follows a task if it moves.
-3. Press <kbd>q</kbd> to leave. Changes take effect as you make them.
+3. The status line says what happened, such as `✓ completed Send draft · u undo`. Press <kbd>u</kbd> to take it back.
+4. Press <kbd>q</kbd> to leave. Changes take effect as you make them, and a summary of them stays in the terminal.
 
 ### Revisit neglected tasks
 
@@ -112,9 +113,19 @@ Triage shows one stale task at a time. By default these are open tasks that have
 
 ![Triage shows Fix the tokenizer test, the first of five tasks, with keys to finish, defer, prioritize, keep or drop it.](assets/triage.png)
 
-Press <kbd>k</kbd> to keep the task unchanged, <kbd>p</kbd> to raise its priority, <kbd>w</kbd> or <kbd>W</kbd> to defer it, or <kbd>d</kbd> to complete it. Press <kbd>q</kbd> to leave.
+Press <kbd>n</kbd> or <kbd>Enter</kbd> to keep the task unchanged, <kbd>p</kbd> to change its priority, <kbd>w</kbd> or <kbd>W</kbd> to defer it, or <kbd>d</kbd> to complete it. <kbd>k</kbd> goes back a card. After the last card, press <kbd>Enter</kbd> or <kbd>q</kbd> to leave.
 
-In both screens, <kbd>x</kbd> asks to delete and <kbd>y</kbd> confirms. Each recorded change has its own undo step. If the selection doesn’t fit, enlarge the terminal to enable task actions. Use `--plain` or redirect output for a noninteractive list. See [all keys](keys.md#today).
+Both screens take the same keys, and <kbd>?</kbd> lists them. <kbd>x</kbd> asks to delete and only <kbd>y</kbd> confirms. <kbd>u</kbd> undoes the screen's own last change, never one made elsewhere in the meantime, and each recorded change is also a step for `taskvoice undo`. If the selection doesn’t fit, enlarge the terminal to enable task actions. Use `--plain` or redirect output for a noninteractive list. See [all keys](keys.md#today).
+
+### Issues from GitHub, GitLab, Jira or Linear
+
+If [bugwarrior](https://github.com/GothenburgBitFactory/bugwarrior) turns your issues into Taskwarrior tasks, taskvoice shows the issue each task came from.
+
+1. Let bugwarrior give the issues the project of your repository (its `project_template` option), and run `bugwarrior pull`, by hand or on a schedule.
+2. In `taskvoice today` a linked task shows `↗ acme/repo#12` on its row. <kbd>Enter</kbd> shows the issue's address, which most terminals open with a click. Triage shows it on the card.
+3. `taskvoice context` lists the links under each task, and so do the MCP tools for [coding agents](coding-agents.md#read-project-data).
+
+taskvoice only reads the links bugwarrior stores (`githuburl`, `gitlaburl`, `bitbucketurl`, `jiraid` and `jiraurl`, `linearidentifier` and `linearurl`) and never changes them. An address that is not a plain `http://` or `https://` one is never shown.
 
 ## Search findings
 
@@ -194,6 +205,16 @@ taskvoice digest
 
 Use `--since 30` for the last 30 days. Add `--summarize` to send data to the LLM for a short summary. If that request fails, you still get the report with a warning. Both `status` and `digest` use 14 days for stale tasks regardless of `triage --stale-days`.
 
+### Stand-up
+
+For a daily stand-up, `standup` prints what you completed and the findings you logged since the last working day, then today's active, overdue and due tasks, and the tasks that wait on another open task (`depends`), also one in another project.
+
+```bash
+taskvoice standup
+```
+
+On a Monday it starts on Friday. After a gap, when nothing was done on the last working day, it starts on the last day you completed something, up to 30 days back. `--since 2026-12-14`, `--since yesterday` or `--since 3d` sets the first day yourself. `--json` prints the same sections (`done`, `findings`, `active`, `overdue`, `due_today`, `blocked`), with `since` and why it starts there (`since_reason`). It asks no model.
+
 ## Pause and resume a project
 
 Before you switch to other work, write down where you are and what comes next.
@@ -225,7 +246,7 @@ A new `pause` replaces the project's note, and `resume --clear` deletes it after
 
 ## Scope and servers
 
-- `--all` covers every project for `today`, `triage`, `findings`, `ask`, `digest`, `context` and `done` queries. [`context` prints a brief for coding agents](coding-agents.md#agents-without-mcp).
+- `--all` covers every project for `today`, `triage`, `findings`, `ask`, `digest`, `standup`, `context` and `done` queries. [`context` prints a brief for coding agents](coding-agents.md#agents-without-mcp).
 - Outside a Git repository, or with `--no-project`, these commands show every project anyway.
 - If taskvoice cannot derive a project from a Git repository name, choose one with `-p PROJECT` or set `project` in `.taskvoice.toml`. Scoped reads and changes to existing tasks require a resolved project or an explicit choice to work across projects.
 - You can use all the commands on this page without a model server except `ask` and `digest --summarize`.

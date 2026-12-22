@@ -1,6 +1,6 @@
 //! Project-level task queries, Markdown rendering and optional repository mirror.
 use super::ResolvedContext;
-use crate::domain::TwTask;
+use crate::domain::{IssueLink, TwTask};
 use crate::state::{Durability, FileAccess, write_file_atomic_with};
 use crate::taskwarrior::{TaskwarriorClient, retry_alone, short_id};
 use chrono::{DateTime, Local, Utc};
@@ -44,6 +44,9 @@ pub struct BriefTask {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<String>,
+    /// The issues bugwarrior linked the task to, with safe `http(s)` addresses only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<IssueLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +80,7 @@ impl From<&TwTask> for BriefTask {
                 .iter()
                 .map(|a| a.description.clone())
                 .collect(),
+            links: t.issue_links(),
         }
     }
 }
@@ -250,6 +254,9 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
             for note in &task.annotations {
                 out.push_str(&format!("  - {}\n", sanitize_plain_text(note)));
             }
+            for link in &task.links {
+                out.push_str(&format!("  - ↗ {}\n", link_markdown(link)));
+            }
         }
         let hidden = todo_count - brief.todos.len();
         if hidden > 0 {
@@ -298,6 +305,20 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
     }
 
     out
+}
+
+/// `GitHub acme/repo#4 <https://…>`: the tracker, the issue's name and its address, each
+/// cleaned again for Markdown.
+pub(crate) fn link_markdown(link: &IssueLink) -> String {
+    let mut text = sanitize_plain_text(&link.tracker);
+    if let Some(id) = &link.id {
+        text.push(' ');
+        text.push_str(&sanitize_plain_text(id));
+    }
+    if let Some(url) = &link.url {
+        text.push_str(&format!(" <{}>", sanitize_plain_text(url)));
+    }
+    text
 }
 
 /// The first line of every brief starts with this, which also marks a mirror file as

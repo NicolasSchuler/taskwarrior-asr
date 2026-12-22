@@ -49,11 +49,39 @@ impl TaskwarriorClient {
         state_dir: &Path,
         request: UndoRequest,
     ) -> Result<Option<UndoBatchReport>, Error> {
-        let preview = request.preview;
         let _lock = journal::acquire_history_lock(state_dir)?;
-        let Some(mut report) = journal::peek_last_undo_batch_unlocked(state_dir)? else {
+        let Some(report) = journal::peek_last_undo_batch_unlocked(state_dir)? else {
             return Ok(None);
         };
+        self.undo_found_batch(state_dir, report, request)
+    }
+
+    /// Revert the batch `batch_id` names, as [`Self::undo_newest_batch`] reverts the newest one
+    /// and with the same checks, even when later batches (from another terminal, the hotkey or
+    /// an agent) were recorded since: those stay in the journal untouched. A screen uses it to
+    /// undo exactly the change it made. `Ok(None)` when the batch is no longer in the journal
+    /// (already undone, or trimmed away).
+    pub(crate) fn undo_batch(
+        &self,
+        state_dir: &Path,
+        batch_id: &str,
+    ) -> Result<Option<UndoBatchReport>, Error> {
+        let _lock = journal::acquire_history_lock(state_dir)?;
+        let Some(report) = journal::find_undo_batch_unlocked(state_dir, batch_id)? else {
+            return Ok(None);
+        };
+        self.undo_found_batch(state_dir, report, UndoRequest::default())
+    }
+
+    /// Revert (or preview) `report`'s batch, read from the journal under the history lock the
+    /// caller holds.
+    fn undo_found_batch(
+        &self,
+        state_dir: &Path,
+        mut report: UndoBatchReport,
+        request: UndoRequest,
+    ) -> Result<Option<UndoBatchReport>, Error> {
+        let preview = request.preview;
         let mut remaining = Vec::new();
         // Tasks with a change that was not reverted, mapped to whether that was a conflict.
         // Earlier changes to the same task must wait for it, and share its fate.

@@ -1,15 +1,17 @@
-//! In-place drawing of the transient interactive frames (recording, transcribing, review,
-//! today/triage) on stderr, below the cursor and without an alternate screen.
+//! In-place drawing of the transient interactive frames on stderr: recording, transcribing and
+//! Review below the cursor, Today and Triage on the alternate screen
+//! ([`InlineRenderer::full_screen`]).
 //!
 //! Every line is passed through [`sanitize_frame_line`] before it is drawn, so text inside a frame
 //! cannot move the cursor or emit line breaks that would break the row accounting the renderer
 //! uses to erase its previous frame. Frames are clipped to the terminal height so transient lines
-//! never scroll into history. A caller must [`InlineRenderer::clear`] the frame before printing
+//! never scroll into history. A frame that differs from the one on screen only in some rows
+//! rewrites just those rows. A caller must [`InlineRenderer::clear`] the frame before printing
 //! permanent output.
 
 use std::io::{self, Write};
 
-use crossterm::cursor::{MoveToColumn, MoveUp};
+use crossterm::cursor::{MoveDown, MoveTo, MoveToColumn, MoveUp};
 use crossterm::queue;
 use crossterm::terminal::{
     BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, size as terminal_size,
@@ -37,6 +39,9 @@ pub struct InlineRenderer {
     last_plain_line: Option<String>,
     can_act: bool,
     selection_visible: bool,
+    /// Frames start in the top row of the screen (the alternate screen a
+    /// [`crate::ui::TerminalGuard::enter_full_screen`] entered) instead of below the cursor.
+    full_screen: bool,
 }
 
 impl InlineRenderer {
@@ -49,6 +54,16 @@ impl InlineRenderer {
             last_plain_line: None,
             can_act: false,
             selection_visible: false,
+            full_screen: false,
+        }
+    }
+
+    /// A renderer whose frames fill the screen from its top row, for a view shown on the
+    /// alternate screen. After a resize it clears the whole screen and draws the frame again.
+    pub fn full_screen(ui: UiContext) -> Self {
+        Self {
+            full_screen: true,
+            ..Self::new(ui)
         }
     }
 
@@ -134,20 +149,27 @@ impl InlineRenderer {
             self.selection_visible = selection_visible;
             return Ok(());
         }
-        let rewind = self.rows_on_screen(size);
 
         queue!(out, BeginSynchronizedUpdate)?;
-        queue!(out, MoveToColumn(0))?;
-        let up = rewind.min(max_rows) as u16;
-        if up > 0 {
-            queue!(out, MoveUp(up))?;
+        if !resized && !self.last_frame.is_empty() {
+            self.redraw_changed_rows(out, &clipped, size)?;
+        } else if self.full_screen {
+            queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+            for line in &clipped {
+                write!(out, "{line}\r\n")?;
+            }
+        } else {
+            let rewind = self.rows_on_screen(size);
+            queue!(out, MoveToColumn(0))?;
+            let up = rewind.min(max_rows) as u16;
+            if up > 0 {
+                queue!(out, MoveUp(up))?;
+            }
+            queue!(out, Clear(ClearType::FromCursorDown))?;
+            for line in &clipped {
+                write!(out, "{line}\r\n")?;
+            }
         }
-        queue!(out, Clear(ClearType::FromCursorDown))?;
-
-        for line in &clipped {
-            write!(out, "{line}\r\n")?;
-        }
-
         queue!(out, EndSynchronizedUpdate)?;
         out.flush()?;
         self.can_act = can_act;
@@ -155,6 +177,78 @@ impl InlineRenderer {
         self.last_rows = rows;
         self.last_frame = clipped;
         self.last_size = Some(size);
+        Ok(())
+    }
+
+    /// Replace the frame on screen with `new` at the same terminal `size`, writing only what
+    /// changed: a line whose rows stay where they were is rewritten only when its text differs.
+    /// From the first line that moves (a line wrapping onto more or fewer rows, or lines added or
+    /// removed), everything below is cleared and written again. Leaves the cursor in the first
+    /// column of the row below the frame, as a full redraw does.
+    fn redraw_changed_rows<W: Write>(
+        &self,
+        out: &mut W,
+        new: &[String],
+        size: (u16, u16),
+    ) -> io::Result<()> {
+        let cols = usize::from(size.0).max(1);
+        let old = &self.last_frame;
+        // The cursor's row relative to the frame's first row: below the frame after a draw.
+        let mut cursor = self.last_rows;
+        let goto = |out: &mut W, cursor: &mut usize, row: usize| -> io::Result<()> {
+            if self.full_screen {
+                queue!(out, MoveTo(0, u16::try_from(row).unwrap_or(u16::MAX)))?;
+            } else {
+                match row.cmp(cursor) {
+                    std::cmp::Ordering::Less => {
+                        queue!(
+                            out,
+                            MoveUp(u16::try_from(*cursor - row).unwrap_or(u16::MAX))
+                        )?;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        queue!(
+                            out,
+                            MoveDown(u16::try_from(row - *cursor).unwrap_or(u16::MAX))
+                        )?;
+                    }
+                    std::cmp::Ordering::Equal => {}
+                }
+                queue!(out, MoveToColumn(0))?;
+            }
+            *cursor = row;
+            Ok(())
+        };
+        let mut row = 0;
+        let mut index = 0;
+        while index < new.len() {
+            let height = visual_rows(&new[index], cols);
+            match old.get(index) {
+                Some(before) if visual_rows(before, cols) == height => {
+                    if *before != new[index] {
+                        for offset in 0..height {
+                            goto(out, &mut cursor, row + offset)?;
+                            queue!(out, Clear(ClearType::CurrentLine))?;
+                        }
+                        goto(out, &mut cursor, row)?;
+                        write!(out, "{}", new[index])?;
+                        cursor = row + height - 1;
+                    }
+                }
+                _ => break,
+            }
+            row += height;
+            index += 1;
+        }
+        if index < new.len() || old.len() > new.len() {
+            goto(out, &mut cursor, row)?;
+            queue!(out, Clear(ClearType::FromCursorDown))?;
+            for line in &new[index..] {
+                write!(out, "{line}\r\n")?;
+            }
+        } else {
+            goto(out, &mut cursor, row)?;
+        }
         Ok(())
     }
 
@@ -182,6 +276,15 @@ impl InlineRenderer {
         }
         let max_rewind = usize::from(size.1).saturating_sub(1);
         queue!(out, BeginSynchronizedUpdate)?;
+        if self.full_screen {
+            queue!(
+                out,
+                MoveTo(0, 0),
+                Clear(ClearType::All),
+                EndSynchronizedUpdate
+            )?;
+            return out.flush();
+        }
         queue!(out, MoveToColumn(0))?;
         let up = rows.min(max_rewind) as u16;
         if up > 0 {
@@ -242,15 +345,18 @@ mod tests {
         }
         assert_eq!(out.len(), first, "identical frames must not be rewritten");
 
-        // A changed frame is drawn, rewinding over the two rows of the previous one.
+        // A changed frame rewrites only the row that changed: up one row from below the frame,
+        // clear it, write it, and back below the frame.
         let changed = vec!["◆ taskvoice today".to_string(), "  [d] done".to_string()];
         let mut out = Vec::new();
         renderer.draw(&mut out, &changed, (80, 24)).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(
-            text.contains("\x1b[2A") && text.contains("[d] done"),
+            text.contains("\x1b[1A") && text.contains("\x1b[2K") && text.contains("[d] done"),
             "{text:?}"
         );
+        assert!(!text.contains("taskvoice today"), "{text:?}");
+        assert!(text.contains("\x1b[1B"), "{text:?}");
 
         // Clearing erases both rows, and afterwards the same frame is drawn again from scratch.
         let mut out = Vec::new();
@@ -289,6 +395,197 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("\x1b[2A"), "{text:?}");
         assert_eq!(renderer.last_rows, 2);
+    }
+
+    /// A terminal that applies everything a renderer wrote: printable text, `\r\n`, and the
+    /// cursor moves and erasures the renderer uses. Enough to check what ends up on screen.
+    struct Screen {
+        rows: Vec<Vec<char>>,
+        row: usize,
+        col: usize,
+        cols: usize,
+    }
+
+    impl Screen {
+        fn new(cols: usize, rows: usize) -> Self {
+            Self {
+                rows: vec![vec![' '; cols]; rows],
+                row: 0,
+                col: 0,
+                cols,
+            }
+        }
+
+        fn apply(&mut self, bytes: &[u8]) {
+            let text = crate::text::strip_ansi(&String::from_utf8_lossy(bytes).replace(
+                // Keep the moves strip_ansi would drop by spelling them out first.
+                "\x1b[", "\u{1}",
+            ));
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\u{1}' => {
+                        let mut arg = String::new();
+                        let mut fin = ' ';
+                        for ch in chars.by_ref() {
+                            if ch.is_ascii_alphabetic() {
+                                fin = ch;
+                                break;
+                            }
+                            arg.push(ch);
+                        }
+                        let n = |default: usize| arg.parse::<usize>().unwrap_or(default);
+                        match fin {
+                            'A' => self.row = self.row.saturating_sub(n(1)),
+                            'B' => self.row = (self.row + n(1)).min(self.rows.len() - 1),
+                            'G' => self.col = n(1) - 1,
+                            'H' => {
+                                let mut parts = arg.split(';').map(|p| p.parse().unwrap_or(1));
+                                self.row = parts.next().unwrap_or(1) - 1;
+                                self.col = parts.next().unwrap_or(1) - 1;
+                            }
+                            'J' => {
+                                let all = arg == "2";
+                                for (r, row) in self.rows.iter_mut().enumerate() {
+                                    if all || r > self.row {
+                                        row.fill(' ');
+                                    } else if r == self.row {
+                                        row[self.col..].fill(' ');
+                                    }
+                                }
+                            }
+                            'K' => self.rows[self.row].fill(' '),
+                            _ => {}
+                        }
+                    }
+                    '\r' => self.col = 0,
+                    '\n' => {
+                        if self.row + 1 == self.rows.len() {
+                            self.rows.remove(0);
+                            self.rows.push(vec![' '; self.cols]);
+                        } else {
+                            self.row += 1;
+                        }
+                    }
+                    c if c.is_control() => {}
+                    c => {
+                        if self.col == self.cols {
+                            self.col = 0;
+                            self.row += 1;
+                        }
+                        self.rows[self.row][self.col] = c;
+                        self.col += 1;
+                    }
+                }
+            }
+        }
+
+        fn text(&self) -> Vec<String> {
+            self.rows
+                .iter()
+                .map(|row| row.iter().collect::<String>().trim_end().to_string())
+                .collect()
+        }
+    }
+
+    fn list_frame(selected: usize) -> Vec<String> {
+        let mut lines = vec![
+            "◆ taskvoice today [paper] · 40 ready".to_string(),
+            String::new(),
+        ];
+        lines.extend((0..40).map(|i| {
+            let pointer = if i == selected { '>' } else { ' ' };
+            format!("{pointer}   #{i:<3} Task number {i} with a few words  P:H  #paper")
+        }));
+        lines.push(String::new());
+        lines.push("  [↑/↓] select · [d] done · [q] quit".to_string());
+        lines
+    }
+
+    /// PERF-14: moving the selection rewrites the two rows that changed, not the whole frame,
+    /// and the screen ends up exactly as after a full redraw.
+    #[test]
+    fn moving_the_selection_writes_only_the_rows_that_changed() {
+        for full_screen in [false, true] {
+            let ui = UiContext::styled_for_tests(80);
+            let mut renderer = if full_screen {
+                InlineRenderer::full_screen(ui)
+            } else {
+                InlineRenderer::new(ui)
+            };
+            let mut screen = Screen::new(80, 50);
+            let mut out = Vec::new();
+            renderer.draw(&mut out, &list_frame(0), (80, 50)).unwrap();
+            let full = out.len();
+            screen.apply(&out);
+            let mut out = Vec::new();
+            renderer.draw(&mut out, &list_frame(1), (80, 50)).unwrap();
+            screen.apply(&out);
+            assert!(
+                out.len() * 8 < full,
+                "full screen {full_screen}: {} of {full} bytes",
+                out.len()
+            );
+            let mut expected = Screen::new(80, 50);
+            let mut fresh = if full_screen {
+                InlineRenderer::full_screen(ui)
+            } else {
+                InlineRenderer::new(ui)
+            };
+            let mut out = Vec::new();
+            fresh.draw(&mut out, &list_frame(1), (80, 50)).unwrap();
+            expected.apply(&out);
+            assert_eq!(screen.text(), expected.text(), "full screen {full_screen}");
+            assert_eq!((screen.row, screen.col), (expected.row, expected.col));
+        }
+    }
+
+    /// A line that wraps onto another row, or a shorter frame, redraws from that line down, and
+    /// nothing of the longer frame stays on screen.
+    #[test]
+    fn a_line_that_changes_its_height_redraws_everything_below_it() {
+        let ui = UiContext::styled_for_tests(40);
+        let mut renderer = InlineRenderer::new(ui);
+        let mut screen = Screen::new(40, 20);
+        let first = vec![
+            "head".to_string(),
+            "short".into(),
+            "tail".into(),
+            "end".into(),
+        ];
+        let mut out = Vec::new();
+        renderer.draw(&mut out, &first, (40, 20)).unwrap();
+        screen.apply(&out);
+        let second = vec!["head".to_string(), "x".repeat(50), "tail".into()];
+        let mut out = Vec::new();
+        renderer.draw(&mut out, &second, (40, 20)).unwrap();
+        screen.apply(&out);
+        let mut lines = screen.text();
+        lines.retain(|l| !l.is_empty());
+        assert_eq!(
+            lines,
+            ["head", &"x".repeat(40), &"x".repeat(10), "tail"],
+            "{:?}",
+            screen.text()
+        );
+        assert_eq!(screen.row, 4);
+    }
+
+    /// UX-29: on the alternate screen a resize clears the whole screen and draws the frame from
+    /// the top, so nothing of the frame drawn at the old size stays, narrower or wider.
+    #[test]
+    fn a_full_screen_resize_clears_the_screen_and_draws_from_the_top() {
+        let ui = UiContext::styled_for_tests(80);
+        let mut renderer = InlineRenderer::full_screen(ui);
+        let frame = list_frame(3);
+        let mut out = Vec::new();
+        renderer.draw(&mut out, &frame, (80, 50)).unwrap();
+        for size in [(40, 20), (120, 30), (30, 10)] {
+            let mut out = Vec::new();
+            renderer.draw(&mut out, &frame, size).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("\x1b[1;1H\x1b[2J"), "{size:?}: {text:?}");
+        }
     }
 
     #[test]
