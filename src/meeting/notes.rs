@@ -6,7 +6,7 @@ use super::store::{
     MeetingRecord, SavedTask, SessionLock, check_directory, format_human_duration, format_offset_ts,
 };
 use crate::config::{Config, home_dir};
-use crate::context::{ResolvedContext, resolve_safe_repo_path};
+use crate::context::{ResolvedContext, approved_meetings_dir, resolve_safe_repo_path};
 use crate::domain::{CommittedKind, ItemKind, StructuredItem};
 use crate::state::{
     Links, RegularFileError, ensure_private_dir, open_regular, read_regular,
@@ -29,14 +29,15 @@ const MAX_NOTE_BYTES: u64 = 16 * 1024 * 1024;
 /// 1. Repository `.taskvoice.toml` `meetings_dir` (validated repo-local)
 /// 2. Global `config.toml` `[meeting].dir` (tilde-expanded)
 /// 3. Default `<state_dir>/meetings`
-pub fn resolve_meetings_output_dir(
-    cfg: &Config,
-    ctx: &ResolvedContext,
-    state_dir: &Path,
-) -> PathBuf {
-    if let Some(ref repo_dir) = ctx.meetings_dir {
-        return repo_dir.clone();
-    }
+fn resolve_meetings_output_dir(cfg: &Config, ctx: &ResolvedContext, state_dir: &Path) -> PathBuf {
+    ctx.meetings_dir
+        .clone()
+        .unwrap_or_else(|| own_meetings_dir(cfg, state_dir))
+}
+
+/// The meetings directory outside any repository's say: `[meeting].dir`, else the state
+/// directory's.
+fn own_meetings_dir(cfg: &Config, state_dir: &Path) -> PathBuf {
     if let Some(ref raw_dir) = cfg.meeting.dir
         && !raw_dir.trim().is_empty()
     {
@@ -64,6 +65,46 @@ pub(super) fn absolutize_path(path: &Path, cwd: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     cwd.join(path)
+}
+
+/// Where a note belongs: its directory and, when a repository's `meetings_dir` chose that, the
+/// repository it must stay in.
+pub(super) struct NotePlace {
+    pub(super) dir: PathBuf,
+    pub(super) repository: Option<PathBuf>,
+}
+
+impl NotePlace {
+    /// Where the note of a meeting recorded now in `ctx` goes.
+    pub(super) fn of_new_meeting(
+        cfg: &Config,
+        ctx: &ResolvedContext,
+        state_dir: &Path,
+        cwd: &Path,
+    ) -> Self {
+        Self {
+            dir: absolutize_path(&resolve_meetings_output_dir(cfg, ctx, state_dir), cwd),
+            repository: ctx
+                .meetings_dir
+                .as_ref()
+                .and(ctx.repo_root.as_deref())
+                .map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf())),
+        }
+    }
+}
+
+/// Whether `place`, the note of `record` or the directory it is due in, lies where a repository
+/// chose and is no longer allowed to: the approval of its `meetings_dir` was withdrawn, or it
+/// names another directory now. A repository that is gone is reported when the note is written.
+fn lost_approval(record: &MeetingRecord, place: &Path, cfg: &Config, state_dir: &Path) -> bool {
+    let Some(root) = record.progress.note_repository.as_deref() else {
+        return false;
+    };
+    let own = absolutize_path(&own_meetings_dir(cfg, state_dir), root);
+    let holds = |dir: PathBuf| {
+        place.starts_with(&dir) || dir.canonicalize().is_ok_and(|dir| place.starts_with(dir))
+    };
+    root.is_dir() && !holds(own) && !approved_meetings_dir(root, state_dir).is_some_and(holds)
 }
 
 /// Slugify a meeting title into a safe ASCII filename stem.
@@ -707,14 +748,22 @@ pub(super) fn update_saved_tasks(
     rewrite_section(session, record, path, edit)
 }
 
-/// Fail as [`rewrite_section`] would, without writing anything.
+/// Fail as [`rewrite_section`] would, without writing anything. Fails too when the note lies in a
+/// repository that may no longer keep it: a note cannot move with only one section written.
 pub(super) fn check_section(
     session: &SessionLock,
     record: &MeetingRecord,
     path: &Path,
     edit: SectionEdit,
+    cfg: &Config,
 ) -> anyhow::Result<()> {
     let _notes = session.lock_notes()?;
+    if lost_approval(record, path, cfg, &session.state_dir) {
+        let id = &record.id;
+        bail!(
+            "the note of meeting `{id}` is in a repository whose `meetings_dir` is not approved for it any more. Approve it with `taskvoice trust`, or run `taskvoice meeting reprocess {id}` without `--section` to write the whole note to another place"
+        );
+    }
     splice_note(record, path, edit).map(drop)
 }
 
@@ -756,6 +805,14 @@ fn splice_note(
     Ok((note, updated))
 }
 
+/// Where [`export_session_note`] wrote a note.
+pub(super) struct ExportedNote {
+    pub(super) path: PathBuf,
+    /// The note, or the directory for it, in a repository that may no longer keep it; `path` is
+    /// where a new meeting's note goes instead.
+    pub(super) moved_from: Option<PathBuf>,
+}
+
 /// Serialize the short ownership check and update across sessions that reuse an
 /// explicit path. This lock is only taken while holding the relevant session lock.
 pub(super) fn export_session_note(
@@ -765,22 +822,19 @@ pub(super) fn export_session_note(
     cfg: &Config,
     ctx: &ResolvedContext,
     explicit_output: Option<&Path>,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<ExportedNote> {
     let _notes = session.lock_notes()?;
     let state_dir = &session.state_dir;
     // Write the note to the directory fixed when the meeting was created (or its saved
     // markdown_path), so `reprocess` from another repository does not write into that one.
     let default_state_meetings = absolutize_path(&state_dir.join("meetings"), cwd);
-    let target_dir = record
+    let mut target_dir = record
         .source_meetings_dir
         .clone()
         .unwrap_or_else(|| resolve_meetings_output_dir(cfg, ctx, state_dir));
-    let target_dir = absolutize_path(&target_dir, record.source_cwd.as_deref().unwrap_or(cwd));
-    let private_default = explicit_output.is_none()
-        && !record.progress.explicit_note
-        && target_dir == default_state_meetings;
+    target_dir = absolutize_path(&target_dir, record.source_cwd.as_deref().unwrap_or(cwd));
     if !record.progress.explicit_note
-        && !private_default
+        && target_dir != default_state_meetings
         && record.progress.note_repository.is_none()
         && let Some(existing_note) = record.markdown_path.as_deref()
         && let Some(root) = record.source_cwd.as_deref()
@@ -794,6 +848,23 @@ pub(super) fn export_session_note(
         record.progress.note_repository =
             Some(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
     }
+    let place = record
+        .markdown_path
+        .as_deref()
+        .filter(|path| path.is_absolute())
+        .unwrap_or(&target_dir);
+    let moved_from = (explicit_output.is_none() && lost_approval(record, place, cfg, state_dir))
+        .then(|| place.to_path_buf());
+    if moved_from.is_some() {
+        let place = NotePlace::of_new_meeting(cfg, ctx, state_dir, cwd);
+        target_dir.clone_from(&place.dir);
+        record.markdown_path = None;
+        record.source_meetings_dir = Some(place.dir);
+        record.progress.note_repository = place.repository;
+    }
+    let private_default = explicit_output.is_none()
+        && !record.progress.explicit_note
+        && target_dir == default_state_meetings;
     let repo_root_guard = record.progress.note_repository.as_deref();
 
     let md_path = write_meeting_markdown(
@@ -809,7 +880,10 @@ pub(super) fn export_session_note(
         record.progress.explicit_note = true;
     }
     record.markdown_path = Some(md_path.clone());
-    Ok(md_path)
+    Ok(ExportedNote {
+        path: md_path,
+        moved_from,
+    })
 }
 
 #[cfg(test)]

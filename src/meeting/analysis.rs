@@ -16,6 +16,7 @@ use crate::capture_commit::{
     CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, Original,
     commit_capture, resolve_after_commit,
 };
+use crate::config::display_path;
 use crate::context::{ResolvedContext, merge_instructions};
 use crate::domain::{CommitOptions, ItemKind, StructuredItem};
 use crate::history::UndoBatch;
@@ -35,7 +36,7 @@ use anyhow::Context;
 use chrono::{Local, Utc};
 use serde_json::json;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn is_fallback_meeting_analysis(analysis: &MeetingAnalysis) -> bool {
@@ -62,7 +63,6 @@ pub(super) fn has_prior_good_summary(record: &MeetingRecord) -> bool {
 
 /// Options shared by the capture and reprocess commands.
 pub(super) struct SummaryOptions<'a> {
-    pub title_hint: Option<&'a str>,
     pub explicit_output: Option<&'a Path>,
     pub no_tasks: bool,
     pub log_summary: bool,
@@ -193,11 +193,7 @@ impl SummaryRun<'_> {
             merge_instructions(&[ctx.instructions.as_deref(), record.instructions.as_deref()]);
 
         let meeting_ctx = MeetingAnalysisContext {
-            title_hint: options
-                .title_hint
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            title_hint: record.progress.explicit_title.then(|| record.title.clone()),
             attendees: record.attendees.clone(),
             bookmarks: record.bookmarks.clone(),
             duration_secs: record.duration_secs,
@@ -266,7 +262,6 @@ impl SummaryRun<'_> {
         let allow_fallback = self.request.allow_fallback;
         let CaptureOutput { mode, ui, .. } = self.output;
         let SummaryOptions {
-            title_hint: _,
             explicit_output,
             log_summary,
             no_tasks,
@@ -290,10 +285,16 @@ impl SummaryRun<'_> {
                 error,
                 kept: KeptWords::Meeting(record.id.clone()),
             });
-        let md_path = self.export_note(record, explicit_output, recommit)?;
+        let note = self.export_note(record, explicit_output, recommit)?;
+        let md_path = note.path;
 
         // Clear the spinner before printing the permanent Meeting Summary card.
         renderer.clear()?;
+        if let Some(earlier) = note.moved_from {
+            let warning = moved_note_warning(&earlier, &md_path);
+            let mark = style::amber(ui.color, "⚠");
+            guard.without_raw_mode(|| eprintln!("{mark} {warning}"));
+        }
         if !mode.json {
             let card = render_meeting_summary_card(record, &md_path, RenderEnv::stdout(ui));
             guard.without_raw_mode(|| {
@@ -396,10 +397,9 @@ impl SummaryRun<'_> {
             had_content: !notes::render_section(record, section, notes::NoteView::own(true))
                 .is_empty(),
         };
-        notes::check_section(self.session, record, &path, edit)?;
+        notes::check_section(self.session, record, &path, edit, cfg)?;
 
         let options = SummaryOptions {
-            title_hint: None,
             explicit_output: None,
             no_tasks: true,
             log_summary: false,
@@ -504,7 +504,7 @@ impl SummaryRun<'_> {
         record: &mut MeetingRecord,
         explicit_output: Option<&Path>,
         recommit: bool,
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<notes::ExportedNote> {
         let CaptureRequest { cfg, cwd, .. } = self.request;
         let session = self.session;
         if record.progress.commit_pending && !recommit {
@@ -513,7 +513,7 @@ impl SummaryRun<'_> {
         if record.progress.pending_retry {
             record.add_warning("Uncommitted tasks are awaiting `taskvoice retry`");
         }
-        let md_path = match notes::export_session_note(
+        let note = match notes::export_session_note(
             session,
             record,
             cwd,
@@ -521,7 +521,7 @@ impl SummaryRun<'_> {
             self.ctx,
             explicit_output,
         ) {
-            Ok(path) => path,
+            Ok(note) => note,
             Err(error) => {
                 record.add_warning("The meeting note could not be updated. Check its location or choose another output file");
                 session.save(record)?;
@@ -532,7 +532,7 @@ impl SummaryRun<'_> {
             }
         };
         session.save(record)?;
-        Ok(md_path)
+        Ok(note)
     }
 
     /// Offer the proposed tasks in Review and commit the accepted ones.
@@ -969,6 +969,19 @@ fn apply_outcome(
     record.analysis = Some(analysis);
     record.updated_at = Utc::now();
     Ok(model_error)
+}
+
+/// Why the note is at `path` now and not at `earlier`, in the repository.
+fn moved_note_warning(earlier: &Path, path: &Path) -> String {
+    let kept = if earlier.is_file() {
+        "; the earlier one stays as it was"
+    } else {
+        ""
+    };
+    format!(
+        "The note went to {}, because the repository's `meetings_dir` is not approved for it any more{kept}.",
+        path.parent().map(display_path).unwrap_or_default()
+    )
 }
 
 /// Only a successful analysis can justify proposing any tasks, including a summary finding.

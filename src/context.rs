@@ -22,8 +22,8 @@ mod trust;
 pub use brief::*;
 pub(crate) use git_cache::GitCache;
 pub(crate) use trust::{
-    RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions, repo_trust, revoke,
-    take_withheld,
+    RepoTrust, TrustDecision, TrustStatus, acknowledge, approved_meetings_dir, decide, decisions,
+    repo_trust, revoke, take_withheld,
 };
 
 use std::fs;

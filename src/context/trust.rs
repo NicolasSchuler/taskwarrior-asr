@@ -277,6 +277,13 @@ pub fn repo_trust(repo_root: &Path, state_dir: &Path) -> Result<Option<RepoTrust
     }
 }
 
+/// Where the `.taskvoice.toml` of `repo_root` keeps meeting notes, once that is approved.
+pub fn approved_meetings_dir(repo_root: &Path, state_dir: &Path) -> Option<PathBuf> {
+    let trust = repo_trust(repo_root, state_dir).ok().flatten()?;
+    let dir = trust.settings.meetings_dir?;
+    (trust.status == TrustStatus::Approved).then(|| repo_root.join(dir.trim()))
+}
+
 /// Change `repo_trust.json` under its lock.
 fn update(state_dir: &Path, change: impl FnOnce(&mut Vec<TrustEntry>)) -> io::Result<()> {
     let _lock = acquire_blocking_lock(&state_dir.join(TRUST_LOCK))?;

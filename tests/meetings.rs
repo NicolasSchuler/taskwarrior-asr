@@ -775,6 +775,117 @@ async fn answer_meeting(llm: &MockServer, analysis: Value) {
         .await;
 }
 
+/// `meeting --transcript notes.txt --no-tasks --json` with `more` arguments.
+fn summarize_notes(env: &IsolatedEnv, more: &[&str]) -> Value {
+    let args = [
+        "meeting",
+        "--transcript",
+        "notes.txt",
+        "--no-tasks",
+        "--json",
+    ];
+    json_result(env.cmd().args(args).args(more).output().unwrap())
+}
+
+/// `meeting reprocess latest --no-tasks --json` with `more` arguments.
+fn reprocess_latest(env: &IsolatedEnv, more: &[&str]) -> Output {
+    let args = ["meeting", "reprocess", "latest", "--no-tasks", "--json"];
+    env.cmd().args(args).args(more).output().unwrap()
+}
+
+/// A title given with `--title` survives a later summary; the model's own title does not, and
+/// `--title` on the reprocess replaces either.
+#[tokio::test]
+async fn a_title_the_user_gave_survives_reprocessing_until_another_is_given() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let env = meeting_environment(&llm);
+    let title_of = |result: &Value| {
+        let meeting = &result["meeting"];
+        let note = fs::read_to_string(result["markdown_path"].as_str().unwrap()).unwrap();
+        let title = meeting["title"].as_str().unwrap().to_string();
+        assert_eq!(note.lines().next().unwrap(), format!("# {title}"));
+        assert_eq!(meeting["analysis"]["title"], title);
+        title
+    };
+    let first = summarize_notes(&env, &["--title", " Weekly sync "]);
+    assert_eq!(title_of(&first), "Weekly sync");
+    for (title, expected) in [
+        (None, "Weekly sync"),
+        (Some("Paper sync"), "Paper sync"),
+        (None, "Paper sync"),
+        // An empty title hands the choice back to the model.
+        (Some(""), "Design discussion"),
+        (None, "Design discussion"),
+    ] {
+        let more: Vec<&str> = title.map_or(Vec::new(), |title| vec!["--title", title]);
+        let result = json_result(reprocess_latest(&env, &more));
+        assert_eq!(title_of(&result), expected, "after --title {title:?}");
+    }
+}
+
+/// Once the approval of a repository's `meetings_dir` is withdrawn, a meeting whose note is there
+/// is written where a new meeting's note goes, with a warning; the note in the repository stays
+/// as it was, and `--section`, which changes a note in place, is refused.
+#[tokio::test]
+async fn a_note_leaves_the_repository_once_its_folder_is_not_approved_any_more() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let env = meeting_environment(&llm);
+    fs::write(
+        env.repo.join(".taskvoice.toml"),
+        "project = \"paper\"\nmeetings_dir = \"minutes\"\n",
+    )
+    .unwrap();
+    env.approve_settings_in(&env.repo);
+    let minutes = env.repo.canonicalize().unwrap().join("minutes");
+    let first = summarize_notes(&env, &[]);
+    let in_repo = std::path::PathBuf::from(first["markdown_path"].as_str().unwrap());
+    assert!(in_repo.starts_with(&minutes), "{in_repo:?}");
+    let before = fs::read_to_string(&in_repo).unwrap();
+
+    // While it is approved the note stays, also from outside the project.
+    let again = json_result(reprocess_latest(&env, &["--no-project"]));
+    assert_eq!(again["markdown_path"], first["markdown_path"]);
+    let before = {
+        let now = fs::read_to_string(&in_repo).unwrap();
+        assert_ne!(now, before, "the header has no project now");
+        now
+    };
+
+    let revoked = env.cmd().args(["trust", "--revoke"]).output().unwrap();
+    assert!(revoked.status.success(), "{}", stderr(&revoked));
+    let requests = llm.received_requests().await.unwrap().len();
+    let refused = reprocess_latest(&env, &["--all", "--section", "summary"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("`meetings_dir` is not approved"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let moved = reprocess_latest(&env, &["--all", "-p", "paper"]);
+    let warning = stderr(&moved);
+    let moved = json_result(moved);
+    assert_eq!(llm.received_requests().await.unwrap().len(), requests + 1);
+    let elsewhere = std::path::PathBuf::from(moved["markdown_path"].as_str().unwrap());
+    let own = env.state_dir.canonicalize().unwrap().join("meetings");
+    assert!(elsewhere.starts_with(&own), "{elsewhere:?}");
+    assert!(
+        warning.contains("The note went to") && warning.contains("the earlier one stays"),
+        "{warning}"
+    );
+    assert_eq!(fs::read_to_string(&in_repo).unwrap(), before);
+    assert_eq!(fs::read_dir(&minutes).unwrap().count(), 1);
+
+    // The note has its new place now: no second copy and no second warning.
+    let again = reprocess_latest(&env, &["--all"]);
+    assert!(!stderr(&again).contains("The note went to"));
+    let again = json_result(again);
+    assert_eq!(again["markdown_path"], moved["markdown_path"]);
+    assert_eq!(fs::read_dir(&own).unwrap().count(), 1);
+}
+
 #[tokio::test]
 async fn one_section_is_written_again_and_every_other_byte_of_the_note_stays() {
     if !task_installed() {

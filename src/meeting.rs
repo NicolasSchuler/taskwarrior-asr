@@ -46,7 +46,7 @@ use asr_queue::ChunkAsr;
 use live::{
     LiveRecordingResult, LiveScreen, run_live_meeting_recording_loop, spawn_live_chunk_pipeline,
 };
-pub use notes::{render_meeting_markdown, resolve_meetings_output_dir};
+pub use notes::render_meeting_markdown;
 use queries::{run_meeting_delete, run_meeting_list, run_meeting_share, run_meeting_show};
 use sections::NoteSection;
 use store::{
@@ -204,7 +204,6 @@ async fn run_meeting_capture_flow(
 
     // Summary, Markdown note, Review and commit.
     let options = SummaryOptions {
-        title_hint: args.title.as_deref(),
         explicit_output: args.output.as_deref(),
         no_tasks: args.no_tasks,
         log_summary: args.log_summary,
@@ -240,11 +239,12 @@ fn new_meeting_record(
     } = request;
     let now = Utc::now();
     let meeting_id = generate_meeting_id(now);
-    let initial_title = args
+    let explicit_title = args
         .title
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let initial_title = explicit_title
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("Meeting ({})", Local::now().format("%Y-%m-%d %H:%M")));
 
@@ -256,7 +256,7 @@ fn new_meeting_record(
         "mic"
     };
 
-    let target_meetings_dir = resolve_meetings_output_dir(cfg, ctx, state_dir);
+    let note = notes::NotePlace::of_new_meeting(cfg, ctx, state_dir, cwd);
     MeetingRecord {
         id: meeting_id,
         created_at: now,
@@ -274,18 +274,15 @@ fn new_meeting_record(
         markdown_path: None,
         committed_task_count: 0,
         progress: MeetingProgress {
-            note_repository: ctx
-                .meetings_dir
-                .as_ref()
-                .and(ctx.repo_root.as_deref())
-                .map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf())),
+            note_repository: note.repository,
+            explicit_title: explicit_title.is_some(),
             ..Default::default()
         },
         committed_uuids: Vec::new(),
         warning: None,
         keep_audio: Some(keep_audio),
         source_cwd: Some(ctx.repo_root.clone().unwrap_or_else(|| cwd.to_path_buf())),
-        source_meetings_dir: Some(notes::absolutize_path(&target_meetings_dir, cwd)),
+        source_meetings_dir: Some(note.dir),
         instructions: explicit_instructions
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -765,8 +762,15 @@ async fn run_meeting_reprocess(
         bail!("meeting `{}` has no transcript to summarize", record.id);
     }
 
+    if let Some(title) = &args.title {
+        // An empty one lets the model choose again.
+        record.progress.explicit_title = !title.trim().is_empty();
+        if record.progress.explicit_title {
+            record.title = title.trim().to_string();
+        }
+    }
+
     let options = SummaryOptions {
-        title_hint: args.title.as_deref(),
         explicit_output: args.output.as_deref(),
         no_tasks: args.no_tasks,
         log_summary: args.log_summary,

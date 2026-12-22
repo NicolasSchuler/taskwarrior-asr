@@ -208,6 +208,8 @@ taskvoice meeting reprocess MEETING_ID -i "focus on action items"
 
 - After task creation, reprocessing skips further task writes even if Taskwarrior returned no UUID. **`--recommit` can create duplicates.** Check [the previous outcome](#when-writing-tasks-fails) before using it.
 - Reprocessing normally keeps the original project, including a global meeting.
+- A title you gave with `--title` stays. Pass `--title` again to change it, or `--title ""` to let the LLM choose one.
+- If the repository's `meetings_dir` is not [approved](projects.md#approve-text-for-your-models) any more, the note goes where a new meeting's would and a warning names the folder. The earlier note stays in the repository as it was.
 - If the LLM fails while reprocessing a meeting that already has a summary, taskvoice keeps the existing summary and file. `-i` adds [instructions](configuration.md#custom-instructions) for the summary.
 
 ### Rewrite one section and keep your edits
@@ -218,7 +220,7 @@ taskvoice meeting reprocess MEETING_ID -i "focus on action items"
 taskvoice meeting reprocess MEETING_ID --section decisions
 ```
 
-taskvoice refuses, before it asks the LLM, when the section is no longer clear: the header no longer names the meeting, the heading appears twice, or a section that had content has lost its heading. It also refuses while audio is untranscribed, before the meeting has a summary, and with `-p` or `--no-project`, because those would change the other sections or the header. If the LLM fails, nothing changes. The JSON output adds `section`.
+taskvoice refuses, before it asks the LLM, when the section is no longer clear: the header no longer names the meeting, the heading appears twice, or a section that had content has lost its heading. It also refuses while audio is untranscribed, before the meeting has a summary, and with `-p` or `--no-project`, because those would change the other sections or the header. A note in a repository whose `meetings_dir` is no longer approved is refused too. If the LLM fails, nothing changes. The JSON output adds `section`.
 
 ### Share a meeting
 
