@@ -250,6 +250,35 @@ async fn a_key_typed_into_a_model_or_a_setting_name_is_never_repeated() {
             );
         }
     }
+    // `-` with such a name fails at once, whatever standard input holds.
+    for input in [format!("{in_name}\n"), format!("{in_name}\nsecond line\n")] {
+        for name in [typed.as_str(), "llm.modle"] {
+            let mut child = env
+                .cmd()
+                .args(["config", "set", name, "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // The command may exit before it reads anything.
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{name}: {stderr}");
+            assert!(
+                stderr.contains("is not a setting name")
+                    || stderr.contains("is not a taskvoice setting"),
+                "{stderr}"
+            );
+            assert!(
+                !stdout.contains(in_name) && !stderr.contains(in_name),
+                "{name}\nstdout: {stdout}\nstderr: {stderr}"
+            );
+            assert!(!stderr.contains("Value for"), "{stderr}");
+        }
+    }
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), file);
     for stored in ["perf.jsonl", "worker.log"] {
         let text = std::fs::read_to_string(env.state_dir.join(stored)).unwrap_or_default();

@@ -56,6 +56,8 @@ pub fn run_config_command(
         }
         ConfigCommand::Get { setting } => show_settings(&path, setting.as_deref(), mode, ui),
         ConfigCommand::Set { setting, value } if value == "-" => {
+            // An unknown name, or one with a value typed into it, fails before anything is read.
+            check_setting_name(setting).map_err(anyhow::Error::msg)?;
             let value = value_from_stdin(setting, ui)?;
             set_setting(&path, setting, &value, mode, ui)
         }
