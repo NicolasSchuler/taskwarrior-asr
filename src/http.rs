@@ -13,6 +13,10 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 // The standard clock, except in tests that pause tokio's.
 use tokio::time::Instant;
 
+/// The least deadline of any request, and so the least `asr.timeout_secs` and `llm.timeout_secs`:
+/// a server that is loading a model needs more than a moment.
+pub const MIN_TIMEOUT_SECS: u64 = 5;
+
 /// Build a shared HTTP client with a short TCP connect timeout so ASR and LLM requests
 /// reuse TLS sessions and keep-alive connections across the pipeline. Transcription and chat
 /// requests set their own overall deadline, which replaces `timeout_secs` for them.
@@ -50,7 +54,7 @@ pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::
     });
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(Duration::from_secs(timeout_secs.max(5)))
+        .timeout(Duration::from_secs(timeout_secs.max(MIN_TIMEOUT_SECS)))
         .redirect(policy)
         .build()
 }
@@ -194,6 +198,8 @@ pub enum ConnectFailure {
     Tls,
     /// No connection within [`CONNECT_TIMEOUT`].
     TimedOut,
+    /// `base_url` is not an `http://` or `https://` address with a host, so nothing was sent.
+    InvalidAddress,
     /// Anything else, such as a connection dropped while the request was being sent.
     Other,
 }
@@ -206,6 +212,12 @@ impl ConnectFailure {
     pub fn is_transient(self) -> bool {
         matches!(self, Self::TimedOut | Self::Other)
     }
+}
+
+/// Whether `url` is an `http://` or `https://` address with a host.
+pub(crate) fn is_http_address(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
 /// Classify the cause without printing arbitrary error text from the resolver or provider.
@@ -260,6 +272,12 @@ pub fn describe_connect_error(
         return (
             ConnectFailure::Tls,
             format!("TLS handshake with {authority} failed"),
+        );
+    }
+    if err.is_builder() && !is_http_address(url) {
+        return (
+            ConnectFailure::InvalidAddress,
+            "it is not an http:// or https:// address with a host, so nothing was sent".to_string(),
         );
     }
     let detail = if err.is_redirect() {

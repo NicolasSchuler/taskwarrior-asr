@@ -141,6 +141,90 @@ async fn a_failing_server_ends_with_next_steps_and_its_address_once() {
     );
 }
 
+/// `doctor` is what to run when something is wrong, so a config file that does not load is a
+/// failed row with the way to fix it, and the rest is still checked.
+#[test]
+fn a_config_file_that_does_not_load_is_a_failed_check_with_its_fix() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let missing = env._tmp.path().join("nowhere.toml");
+    fs::write(&env.config_path, "[llm]\ntimeout_secs = \"soon\"\n").unwrap();
+    for (args, problem, command) in [
+        (
+            vec!["--json", "doctor"],
+            "`llm.timeout_secs` must be a whole number",
+            "taskvoice config edit".to_string(),
+        ),
+        (
+            vec!["--json", "--config", missing.to_str().unwrap(), "doctor"],
+            "nowhere.toml",
+            "taskvoice init --config ~/nowhere.toml".to_string(),
+        ),
+    ] {
+        let out = doctor(&env).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report = report(&out);
+        let config = check(&report, "Configuration");
+        assert_eq!(config["status"], "fail", "{config}");
+        assert!(
+            config["detail"].as_str().unwrap().contains(problem),
+            "{config}"
+        );
+        assert_eq!(config["next_steps"][0]["command"], command, "{config}");
+        for name in ["ASR endpoint", "Microphone", "LLM + JSON"] {
+            assert_eq!(check(&report, name)["status"], "skip", "{report}");
+        }
+        assert_eq!(check(&report, "Taskwarrior")["status"], "pass", "{report}");
+    }
+
+    // Any other command stops, and says how to open the file.
+    let out = env.cmd().arg("status").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("fix it with `taskvoice config edit`"),
+        "{stderr}"
+    );
+    let named = env
+        .cmd()
+        .env_remove("TASKVOICE_CONFIG")
+        .args(["--config", env.config_path.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&named.stderr).replace('\n', " ");
+    assert!(
+        stderr.contains("fix it with `taskvoice --config ") && stderr.contains(" config edit`"),
+        "{stderr}"
+    );
+}
+
+/// A value in the config file is not used while a variable overrides it, so the next step names
+/// the variable instead of a `config set` that would change nothing.
+#[test]
+fn a_server_address_from_a_variable_is_fixed_in_the_variable() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let out = doctor(&env)
+        .env("TASKVOICE_LLM_BASE_URL", support::net::unreachable_url())
+        .env("TASKVOICE_ASR_BASE_URL", "asr.example")
+        .args(["--json", "doctor"])
+        .output()
+        .unwrap();
+    let report = report(&out);
+    let steps = |name: &str| check(&report, name)["next_steps"].to_string();
+    let llm = steps("LLM + JSON");
+    assert!(llm.contains("TASKVOICE_LLM_BASE_URL sets it now"), "{llm}");
+    assert!(!llm.contains("config set llm.base_url"), "{llm}");
+    // An address nothing can be sent to is called that, not a server that does not answer.
+    let asr = steps("ASR endpoint");
+    assert!(asr.contains("a whole address"), "{asr}");
+    assert!(asr.contains("TASKVOICE_ASR_BASE_URL sets it now"), "{asr}");
+}
+
 #[test]
 fn integrations_name_the_coding_agents_that_registered_taskvoice() {
     if !task_installed() {

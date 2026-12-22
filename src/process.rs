@@ -78,8 +78,9 @@ pub(crate) fn is_taskvoice_variable(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Leave every `TASKVOICE_*` variable of taskvoice's environment out of the one `cmd` inherits:
-/// for the programs taskvoice runs for the user (Taskwarrior and so its hooks, `asr.command`, the
-/// editor, the clipboard program). Variables set on `cmd` afterwards are passed as usual.
+/// for every program taskvoice runs that is not taskvoice itself (Taskwarrior and so its hooks,
+/// `asr.command`, the editor, the clipboard and notification programs, Git, a coding agent's own
+/// command). `behavior.on_event` gets the event's variables instead. Variables set on `cmd` afterwards are passed as usual.
 pub(crate) fn without_taskvoice_variables(
     cmd: &mut std::process::Command,
 ) -> &mut std::process::Command {

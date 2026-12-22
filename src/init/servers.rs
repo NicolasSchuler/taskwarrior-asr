@@ -122,6 +122,13 @@ pub(crate) const PRESETS: &[Preset] = &[
     },
 ];
 
+/// The preset whose server is at `base_url`, whoever entered the address.
+pub(crate) fn preset_at(base_url: &str) -> Option<&'static Preset> {
+    PRESETS
+        .iter()
+        .find(|preset| preset.base_url == base_url.trim_end_matches('/'))
+}
+
 /// A port on this computer where a known server usually listens.
 #[derive(Debug, Clone)]
 pub struct LocalServer {

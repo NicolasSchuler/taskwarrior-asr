@@ -197,6 +197,17 @@ pub fn sanitize_display_text(raw: &str) -> String {
     out
 }
 
+/// `message` (already sanitized) for stderr, after a label `used` columns wide: on a terminal
+/// broken between words ([`views::wrap_prose`]), elsewhere unchanged, so a log keeps one line per
+/// message.
+pub fn wrap_for_stderr(message: &str, used: usize) -> String {
+    if !io::stderr().is_terminal() {
+        return message.to_string();
+    }
+    let columns = tty::size().map_or(80, |(cols, rows)| usable_size(cols, rows).0);
+    views::wrap_prose(message, columns, used)
+}
+
 /// `raw` for a preview that must hide nothing, such as text the user approves for a model: every
 /// control or invisible character appears as a visible code (`\u{1b}`), where
 /// [`sanitize_display_text`] would drop it, terminal sequences with their contents included.

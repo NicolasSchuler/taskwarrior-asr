@@ -26,12 +26,12 @@ Undo acts on the **newest recorded batch across all projects**. It runs without 
 
    ```text
    Preview: undo would revert 3 changes from your typed capture (just now):
-     - reopen #1: Fix the tokenizer test
+     - reopen task: Fix the tokenizer test
      - remove finding: LoRA rank 16 matched full fine-tuning
      - delete task: Submit camera-ready by Friday
    ```
 
-   Each line says what undo would do to one change. A change that left its task as it was says "nothing to revert". Add `--verbose` to also see the batch ID.
+   Each line says what undo would do to one change. A number is the one the task has now; a completed task has none until it is open again. If a change is in another project than the one you are in, the first line names it, as in `1 change in paper`. A change that left its task as it was says "nothing to revert". Add `--verbose` to also see the batch ID.
 
 2. Only if the preview matches what you want to reverse, apply the undo.
 
@@ -136,9 +136,9 @@ taskvoice reverts what it still can, names each dropped change, and leaves those
    taskvoice retry NAME
    ```
 
-3. Check what’s left to save on the Review screen. Press <kbd>Enter</kbd> to save those items. Discarding keeps the saved input.
+3. Check what’s left to save on the Review screen. Press <kbd>Enter</kbd> to save those items. Leaving Review keeps the saved input; `taskvoice retry NAME --drop` deletes it.
 
-After a successful commit, taskvoice removes the saved copy. Adding `--yes` skips Review and **applies the changes immediately**. `taskvoice retry --dry-run` prints what the capture proposes instead and keeps it queued ([Preview a capture](scripting.md#preview-a-capture)).
+After a successful commit, taskvoice removes the saved copy. Adding `--yes` skips Review and **applies the changes immediately**, except for a capture saved with [clipboard text](capture.md#attach-the-clipboard), which stays queued for Review. `taskvoice retry --dry-run` prints what the capture proposes instead and keeps it queued ([Preview a capture](scripting.md#preview-a-capture)).
 
 ### What retry picks up
 
@@ -152,7 +152,7 @@ After a successful commit, taskvoice removes the saved copy. Adding `--yes` skip
 - Retry uses the default project (including no project, when the original capture was global), directory and `-i` instructions saved with the capture. `-p PROJECT`, `--no-project` and `-i TEXT` override the defaults for this run. An [explicit project on a saved item](projects.md#turn-it-off) still applies. Instructions from the config file and the repository apply as usual (unless `--no-project` or a global capture turns repository detection off).
 - Words such as “tomorrow” or “by Friday” count from when you spoke: the date and time on your clock then, even if you retry days later or in another time zone. Review shows the resulting date, so you can see a deadline that has already passed and move it. Captures saved by taskvoice 0.1.1 or earlier have no saved capture time and use the time they were saved, then the time in the file name, then the file's modification time.
 - Before it lists or retries anything, `retry` recovers microphone captures interrupted before the first task write (not with `--dry-run`). It reports recordings and saved inputs that require [a manual check](#if-a-write-might-have-succeeded) separately.
-- Discarding Review keeps the saved input. After a confirmed failure, a more useful copy can replace the original. For example, a successful transcription can replace the audio. After a partial commit only outstanding items go back into the queue.
+- Leaving Review keeps the saved input. After a confirmed failure, a more useful copy can replace the original. For example, a successful transcription can replace the audio. After a partial commit only outstanding items go back into the queue.
 - A damaged metadata file blocks replay because it can change which project gets the tasks or whether a recording was a question. Older saves with no metadata file still use the current context.
 - Re-recording (<kbd>r</kbd>) is not available when retrying.
 

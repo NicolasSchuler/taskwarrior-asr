@@ -274,6 +274,18 @@ pub fn run_findings_flow(
             "{}",
             crate::text::to_json_pretty(&findings)?
         )?;
+    } else if findings.is_empty() && (query.is_some() || filter != FindingFilter::default()) {
+        writeln!(
+            io::stdout().lock(),
+            "No +{} entry in {} matches{}.",
+            sanitize_display_text(&ctx.finding_tag),
+            sanitize_display_text(scope_label),
+            if query.is_some() {
+                format!(" \"{}\"", sanitize_display_text(&args.query.join(" ")))
+            } else {
+                " these filters".to_string()
+            }
+        )?;
     } else {
         writeln!(
             io::stdout().lock(),

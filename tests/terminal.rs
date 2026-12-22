@@ -218,6 +218,7 @@ impl Terminal {
     fn output_until_exit(&mut self) -> (ExitStatus, String) {
         let mut output = Vec::new();
         let start = Instant::now();
+        let mut exited = None;
         loop {
             let mut fd = libc::pollfd {
                 fd: self.master().as_raw_fd(),
@@ -235,9 +236,12 @@ impl Terminal {
                     _ => {}
                 }
             }
-            if let Some(status) = self.child.try_wait().unwrap() {
+            // What the child wrote just before it exited may have arrived after the last read, so
+            // the output is complete only when nothing is left once it is known to have exited.
+            if let Some(status) = exited {
                 return (status, String::from_utf8_lossy(&output).into_owned());
             }
+            exited = self.child.try_wait().unwrap();
             assert!(
                 start.elapsed() < PATIENCE,
                 "child did not exit: {:?}",
@@ -393,8 +397,18 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
         "{screen}"
     );
     term.master().write_all(b"s").unwrap();
-    let status = term.wait_exit();
+    let (status, output) = term.output_until_exit();
     assert_eq!(status.code(), Some(1), "{status}");
+    // The user's own choice is confirmed, not reported as an error with options for `--yes`.
+    let said = output.split("Saved for later: ").nth(1).unwrap_or_default();
+    assert!(
+        said.starts_with("run `taskvoice retry` once the model works.\r\n"),
+        "{output:?}"
+    );
+    assert!(said.contains("LLM unreachable"), "{output:?}");
+    for unwanted in ["error:", "caused by:", "hint:", "--allow-fallback"] {
+        assert!(!output.contains(unwanted), "{unwanted}: {output:?}");
+    }
     let saved = env.failed_captures();
     assert_eq!(saved.len(), 1, "{saved:?}");
     assert_eq!(
@@ -587,6 +601,79 @@ fn triage_raises_the_priority_reports_the_action_and_allows_undo() {
         .unwrap();
     assert!(undo.status.success(), "{undo:?}");
     assert!(env.export()[0].get("priority").is_none());
+}
+
+/// The `done` picker lists matches by their own number, and that number is the answer: it never
+/// means a row of the list. Another number, or an Esc typed before Enter, completes nothing.
+#[test]
+fn the_done_picker_takes_the_number_of_the_task_itself() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Unrelated"]);
+    for n in 2..=11 {
+        env.task(&["add", "project:paper.ablation", &format!("Send draft {n}")]);
+    }
+    let answer = |typed: &str| {
+        let mut term = Terminal::launch(env.cmd().args(["done", "draft"]));
+        let shown = term.wait_until("(Enter cancels): ");
+        assert!(shown.contains("  #2  Send draft 2"), "{shown}");
+        assert!(shown.contains("… and 2 more"), "{shown}");
+        assert!(!shown.contains("[1]"), "{shown}");
+        term.master().write_all(typed.as_bytes()).unwrap();
+        term.output_until_exit()
+    };
+    let done = || -> Vec<String> {
+        env.export()
+            .iter()
+            .filter(|t| t["status"] == "completed")
+            .map(|t| t["description"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let (status, output) = answer("1\n");
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(output.contains("nothing was completed"), "{output}");
+    for cancel in ["\n", "\u{1b}\n"] {
+        let (status, output) = answer(cancel);
+        assert!(status.success(), "{output}");
+        assert!(output.contains("Cancelled."), "{output}");
+    }
+    assert!(done().is_empty(), "{:?}", done());
+
+    let (status, output) = answer("3\n");
+    assert!(status.success(), "{output}");
+    assert_eq!(done(), ["Send draft 3"]);
+}
+
+/// A match beyond the ones listed can still be named, with `#` too.
+#[test]
+fn the_done_picker_takes_a_match_it_did_not_list() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    for n in 1..=9 {
+        env.task(&["add", "project:paper.ablation", &format!("Send draft {n}")]);
+    }
+    let mut term = Terminal::launch(env.cmd().args(["done", "draft"]));
+    let shown = term.wait_until("(Enter cancels): ");
+    let hidden = (1..=9)
+        .find(|n| !shown.contains(&format!("  #{n}  ")))
+        .unwrap();
+    term.master()
+        .write_all(format!("#{hidden}\n").as_bytes())
+        .unwrap();
+    let (status, output) = term.output_until_exit();
+    assert!(status.success(), "{output}");
+    let tasks = env.export();
+    let done: Vec<_> = tasks
+        .iter()
+        .filter(|t| t["status"] == "completed")
+        .collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["description"], format!("Send draft {hidden}"));
 }
 
 /// After an action the status line names the task and offers `u`; `u`
@@ -1180,15 +1267,22 @@ fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
         term.master().write_all(keys).unwrap();
         std::thread::sleep(Duration::from_millis(60));
     }
-    term.wait_until("Discard this capture? [y]");
+    // Leaving deletes nothing here, so the question does not say "discard".
+    let frame = term.wait_until("Leave Review? The capture stays saved. [y] yes");
+    assert!(!frame.contains("Discard"), "{frame}");
     assert!(
         term.child.try_wait().unwrap().is_none(),
         "Review ended early"
     );
-    // Keys are handled in order: once `y` has discarded the capture, every key before it has
-    // been handled too.
+    // Keys are handled in order: once `y` has left Review, every key before it has been handled
+    // too.
     term.master().write_all(b"y").unwrap();
-    assert!(term.wait_exit().success());
+    let (status, output) = term.output_until_exit();
+    assert!(status.success());
+    assert!(
+        output.contains("`taskvoice retry discard.items.json --drop`"),
+        "{output:?}"
+    );
     assert!(
         !env.repo.join("editor-opened").exists(),
         "a key reached Review"
@@ -1613,10 +1707,47 @@ fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
     let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
     term.wait_until("s save for later");
     term.master().write_all(b"s").unwrap();
-    let frame = term.wait_until("stays in the inbox");
+    let frame = term.wait_until("Kept in the inbox: run `taskvoice inbox`");
     assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
     assert!(entry.exists());
     assert!(env.failed_captures().is_empty());
+}
+
+/// Leaving Review keeps an inbox entry, so the question says where it stays, and the last line
+/// how to delete it.
+#[test]
+fn leaving_an_inbox_review_says_the_capture_stays() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let id = "20261222-093000-000-gggggg";
+    let name = format!("{id}.inbox.json");
+    let entry = queue_in_inbox(
+        &env,
+        id,
+        r#""source": "import", "transcript": "email the reviewers", "source_file": "memo.m4a",
+           "items": [{"kind": "todo", "description": "Email the reviewers"}]"#,
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
+    term.wait_until("Email the reviewers");
+    term.master().write_all(b"\x1b").unwrap();
+    let frame = term.wait_until("Leave Review? It stays in the inbox. [y] yes");
+    assert!(!frame.contains("Discard"), "{frame}");
+    term.master().write_all(b"y").unwrap();
+    let (status, output) = term.output_until_exit();
+    assert!(status.success(), "{output:?}");
+    assert!(output.contains("Kept in the inbox"), "{output:?}");
+    assert!(
+        output.contains(&format!("`taskvoice inbox {name} --drop`")),
+        "{output:?}"
+    );
+    assert!(entry.exists());
+
+    let dropped = env.cmd().args(["inbox", &name, "--drop"]).output();
+    let dropped = dropped.unwrap();
+    assert!(dropped.status.success());
+    assert!(!entry.exists());
 }
 
 /// Open Review on a saved batch of `items` (JSON array entries) through `retry`, which needs no
@@ -1751,10 +1882,10 @@ fn a_due_date_typed_into_a_card_is_checked_then_committed() {
     );
     term.master().write_all(b"\t").unwrap();
     term.wait_until("project");
-    // Tab to the due date, clear it (Ctrl+U), type a weekday and save.
-    term.master().write_all(b"\t\x15friday\r").unwrap();
+    // Tab to the due date, clear it (Ctrl+U), type something else and save.
+    term.master().write_all(b"\t\x15someday\r").unwrap();
     // The error names the forms that work, after the refused value.
-    term.wait_until_all(&["invalid date `friday`", "tomorrow"]);
+    term.wait_until_all(&["invalid date `someday`", "tomorrow"]);
     term.master().write_all(b"\x15tomorrow\r").unwrap();
     term.wait_until("· tomorrow");
     term.master().write_all(b"\r").unwrap();
@@ -1943,7 +2074,7 @@ async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_mo
 }
 
 /// Words saved for `retry` before their commit keep the `--clipboard` text: `retry` shows it in
-/// Review and attaches it; `retry --yes`, which skips Review, leaves it out and says so.
+/// Review and attaches it; `retry --yes`, which skips Review, leaves the capture queued.
 #[tokio::test(flavor = "multi_thread")]
 async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it() {
     if !task_installed() {
@@ -1965,7 +2096,7 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
         term.master().write_all(b"s").unwrap();
         let (status, output) = term.output_until_exit();
         assert_eq!(status.code(), Some(1), "{output:?}");
-        assert!(output.contains("kept for `taskvoice retry`"), "{output:?}");
+        assert!(output.contains("Saved for later"), "{output:?}");
     };
     tokio::task::block_in_place(|| save_for_later("reply to the reviewers"));
     let saved = env.failed_captures();
@@ -2009,22 +2140,34 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stderr}");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let name = saved[0].file_name().unwrap().to_str().unwrap();
     assert!(
-        stderr.contains("The clipboard text saved with this capture is left out"),
+        stderr.contains(&format!("run `taskvoice retry {name}` without `--yes`")),
         "{stderr}"
     );
     assert!(!stderr.contains("review-42"), "{stderr}");
+    assert_eq!(env.export().len(), 1, "nothing was written");
+
+    // The advice works: the text is still there for Review to attach.
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(
+            env.cmd()
+                .env("TASKVOICE_LLM_BASE_URL", &model)
+                .args(["retry", name]),
+        );
+        term.wait_until("The transcript and the clipboard text are attached");
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+    });
     let tasks = env.export();
-    assert_eq!(tasks.len(), 2, "{tasks:?}");
-    assert_eq!(
-        tasks
-            .iter()
-            .filter(|task| task["annotations"].to_string().contains("review-42"))
-            .count(),
-        1,
-        "{tasks:?}"
-    );
+    let with_text = tasks
+        .iter()
+        .filter(|task| task["annotations"].to_string().contains("review-42"));
+    assert_eq!(with_text.count(), 2, "{tasks:?}");
+    assert!(env.failed_captures().is_empty());
 }
 
 /// An LLM endpoint that proposes one task, "Reply to the reviewers".
@@ -2249,8 +2392,8 @@ fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
     term.wait_until("title [Send the plots]");
     term.master().write_all(b"\n").unwrap();
     term.wait_until("due [2026-12-28]");
-    term.master().write_all(b"friday\n").unwrap();
-    term.wait_until("invalid date `friday`");
+    term.master().write_all(b"someday\n").unwrap();
+    term.wait_until("invalid date `someday`");
     term.master().write_all(b"tomorrow\n").unwrap();
     for field in ["wait [none]", "priority [none]", "project [", "tags [none]"] {
         term.wait_until(field);
@@ -2327,6 +2470,13 @@ fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
     let (status, output) = term.output_until_exit();
     assert_eq!(status.code(), Some(2), "{output:?}");
     assert!(output.contains("Nothing was captured"), "{output:?}");
+
+    // Unquoted words that resemble a command get the question too, and it names the command.
+    let mut term = Terminal::launch(env.cmd().args(["send", "the", "draft"]));
+    let asked = term.wait_until("[Y/n]");
+    assert!(asked.contains("(the closest is `standup`)"), "{asked:?}");
+    term.master().write_all(b"n\r").unwrap();
+    assert_eq!(term.wait_exit().code(), Some(2));
 
     // A closed terminal at the question declines too.
     let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));

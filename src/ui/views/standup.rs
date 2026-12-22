@@ -59,10 +59,10 @@ pub struct StandupReport<'a> {
     pub now: DateTime<Local>,
 }
 
-/// `#7 Title`, or the title alone for a task without a working ID.
+/// `#7 Title`, or the title alone for a task without a number, such as a completed one.
 fn named(task: &TwTask) -> String {
     let title = sanitize_display_text(&task.description);
-    match task.id.filter(|id| *id > 0) {
+    match task.number() {
         Some(id) => format!("#{id} {title}"),
         None => title,
     }

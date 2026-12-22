@@ -26,11 +26,11 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::asr::{AsrClient, AsrError};
-use crate::audio::{MicProbe, encode_mono_wav_i16, probe_microphone};
+use crate::audio::{AudioError, MicProbe, encode_mono_wav_i16, probe_microphone};
 use crate::config::{
     AsrConfig, CLEAR_ON_BLANK_ENV_VARS, Config, ConfigSource, ConfiguredServers, LlmConfig,
-    ProviderSection, SETTING_ENV_VARS, display_path, is_valid_env_var_name,
-    looks_like_literal_secret, shown_model,
+    ProviderSection, SETTING_ENV_VARS, config_edit_command, display_path, is_valid_env_var_name,
+    looks_like_literal_secret, shell_arg, shown_model,
 };
 use crate::http::{ConnectFailure, diagnostic_origin};
 use crate::install::IntegrationStatus;
@@ -405,9 +405,15 @@ pub async fn run_doctor_with_options(
     };
     set_row(&mut rows[tw_row], taskwarrior_check(tw_check), true);
 
+    // The defaults that stand in for an unusable config say nothing about the user's servers.
+    let no_config = matches!(opts.config_source, ConfigSource::Unusable { .. });
+    let not_checked = || Verdict::skip("not checked: the configuration could not be read");
+
     // Speech to text before the microphone: whether voice capture works decides whether the
     // microphone matters.
-    let asr_verdict = if opts.skip_asr {
+    let asr_verdict = if no_config {
+        not_checked()
+    } else if opts.skip_asr {
         Verdict::skip("skipped (--skip-asr)")
     } else {
         set_running(
@@ -434,10 +440,13 @@ pub async fn run_doctor_with_options(
         )
     };
     let voice_set_up = opts.configured.asr || asr_verdict.status == CheckStatus::Pass;
+    let asr_verdict = name_variables(asr_verdict, &opts.env_overrides);
     set_row(&mut rows[asr_row], asr_verdict, opts.configured.asr);
 
     // Microphone capture & signal check
-    let mic_verdict = if !voice_set_up {
+    let mic_verdict = if no_config {
+        not_checked()
+    } else if !voice_set_up {
         Verdict::skip("not checked: voice capture is not set up")
     } else if opts.skip_mic {
         Verdict::skip("skipped (--skip-mic)")
@@ -457,6 +466,12 @@ pub async fn run_doctor_with_options(
         };
         match mic_res {
             Ok(Ok(probe)) => microphone_verdict(&probe, cfg!(target_os = "macos")),
+            Ok(Err(e @ AudioError::NoMicrophoneSupport)) => {
+                Verdict::new(CheckStatus::Fail, e.to_string()).fix(
+                    "install a build with the default features to record; typing with `taskvoice text` and `--file` work without it",
+                    None,
+                )
+            }
             Ok(Err(e)) => Verdict::new(CheckStatus::Fail, e.to_string()).fix(
                 "check the input device in your system settings, or type instead with `taskvoice text`",
                 None,
@@ -470,7 +485,9 @@ pub async fn run_doctor_with_options(
     set_row(&mut rows[mic_row], mic_verdict, voice_set_up);
 
     // LLM: a minimal chat request with the configured model, checked for JSON compliance.
-    let llm_verdict = if opts.skip_llm {
+    let llm_verdict = if no_config {
+        not_checked()
+    } else if opts.skip_llm {
         Verdict::skip("skipped (--skip-llm)")
     } else {
         set_running(
@@ -493,6 +510,7 @@ pub async fn run_doctor_with_options(
             &cfg.llm.base_url,
         )
     };
+    let llm_verdict = name_variables(llm_verdict, &opts.env_overrides);
     set_row(&mut rows[llm_row], llm_verdict, opts.configured.llm);
 
     set_row(
@@ -592,6 +610,22 @@ fn configuration_check(opts: &DoctorOptions) -> Verdict {
             "no config file at {}; the servers come from TASKVOICE_* variables",
             display_path(default_path)
         )),
+        ConfigSource::Unusable {
+            path,
+            missing: true,
+            problem,
+        } => {
+            return Verdict::new(CheckStatus::Fail, problem).fix(
+                "check the path given with `--config` or `TASKVOICE_CONFIG`, or create a config file there",
+                Some(format!("taskvoice init --config {}", shell_arg(path))),
+            );
+        }
+        ConfigSource::Unusable { path, problem, .. } => {
+            return Verdict::new(CheckStatus::Fail, problem).fix(
+                "fix the file, or name another one with `--config`",
+                Some(config_edit_command(path)),
+            );
+        }
     }
     if no_server {
         status = CheckStatus::Warn;
@@ -1074,6 +1108,32 @@ fn connection_summary(url: &str, failure: ConnectFailure, details: &str) -> Stri
     }
 }
 
+/// `verdict` with each step that changes a setting in the config file corrected when a variable
+/// among `overrides` sets it: the file's value would not be used.
+fn name_variables(mut verdict: Verdict, overrides: &[String]) -> Verdict {
+    for step in &mut verdict.steps {
+        let setting = step
+            .command
+            .as_deref()
+            .and_then(|command| command.strip_prefix("taskvoice config set "))
+            .and_then(|rest| rest.split_whitespace().next());
+        let variable = SETTING_ENV_VARS
+            .iter()
+            .find(|(name, variable)| {
+                setting == Some(*name) && overrides.iter().any(|set| set == variable)
+            })
+            .map(|(_, variable)| variable);
+        if let Some(variable) = variable {
+            step.text = format!(
+                "{} — {variable} sets it now and wins over the config file, so change or unset that variable",
+                step.text
+            );
+            step.command = None;
+        }
+    }
+    verdict
+}
+
 /// `taskvoice config set <section>.<setting> <PLACEHOLDER>`.
 fn set_command(section: ProviderSection, setting: &str, placeholder: &str) -> String {
     format!(
@@ -1147,6 +1207,10 @@ fn connect_fix(section: ProviderSection, failure: ConnectFailure) -> (String, Op
             format!("check `{key}.base_url`, your network or VPN, and any firewall"),
             None,
         ),
+        ConnectFailure::InvalidAddress => (
+            format!("give `{key}.base_url` a whole address, such as `http://127.0.0.1:8080/v1`"),
+            set_address,
+        ),
         ConnectFailure::Other => (
             format!("check `{key}.base_url` and that the server is up"),
             set_address,
@@ -1213,7 +1277,7 @@ fn hotkey_worker_check(state_dir: &Path) -> Verdict {
         Some(error) => Verdict::new(
             CheckStatus::Warn,
             format!(
-                "the last hotkey capture logged an error at {}: {} — log: {}",
+                "the last hotkey capture or session harvest logged an error at {}: {} — log: {}",
                 error.timestamp,
                 error.message,
                 display_path(&log)
@@ -1226,7 +1290,7 @@ fn hotkey_worker_check(state_dir: &Path) -> Verdict {
         None if log.exists() => Verdict::new(
             CheckStatus::Pass,
             format!(
-                "no error in the last hotkey capture (log: {})",
+                "no error in the last hotkey capture or session harvest (log: {})",
                 display_path(&log)
             ),
         ),

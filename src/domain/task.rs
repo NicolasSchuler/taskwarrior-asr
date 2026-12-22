@@ -112,6 +112,14 @@ impl TwTask {
         self.end.as_deref().or(self.entry.as_deref()).unwrap_or("")
     }
 
+    /// The number Taskwarrior's commands take for this task. Only an open task has one: a closed
+    /// task is exported with its old number until Taskwarrior next collects garbage, when that
+    /// number goes to another task.
+    pub(crate) fn number(&self) -> Option<u64> {
+        let open = matches!(self.status.as_str(), "pending" | "waiting");
+        self.id.filter(|&id| open && id > 0)
+    }
+
     pub fn is_active(&self) -> bool {
         self.start.is_some()
     }

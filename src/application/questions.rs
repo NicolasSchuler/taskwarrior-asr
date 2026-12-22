@@ -484,7 +484,7 @@ fn print_answer(
     }
     // A terminal gets the list of sources; piped output only when asked for.
     if args.sources || ui.interactive_lists {
-        for line in render_sources(answer, args.sources, ui.stdout_color) {
+        for line in render_sources(answer, args.sources, RenderEnv::stdout(ui)) {
             writeln!(out, "{line}")?;
         }
     }

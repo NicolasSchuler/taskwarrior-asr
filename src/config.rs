@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::parse_time_of_day;
+use crate::http::{MIN_TIMEOUT_SECS, is_http_address};
 
 mod pass_through;
 
@@ -79,6 +80,14 @@ pub enum ConfigSource {
     File(PathBuf),
     /// No file exists at the default path: built-in defaults, plus environment overrides.
     Defaults { default_path: PathBuf },
+    /// The file at `path` could not be used, for the reason in `problem` (`missing`: it does not
+    /// exist). The settings are the built-in defaults and stand for nothing the user chose; only
+    /// `doctor` goes on with them ([`LoadedConfig::unusable`]).
+    Unusable {
+        path: PathBuf,
+        missing: bool,
+        problem: String,
+    },
 }
 
 /// A configuration together with where it came from and what was wrong with it but did not stop
@@ -92,6 +101,50 @@ pub struct LoadedConfig {
     /// Which servers the file or the environment set up, as opposed to leaving the built-in
     /// local default in place.
     pub configured: ConfiguredServers,
+}
+
+impl LoadedConfig {
+    /// What `doctor` reports on when the config file cannot be used: the built-in defaults and
+    /// what is wrong with the file. `Err(err)` when `err` is not about a file.
+    pub(crate) fn unusable(err: ConfigError) -> Result<Self, ConfigError> {
+        let (path, missing) = match &err {
+            ConfigError::NoHomeDir => return Err(err),
+            ConfigError::ReadFailed { path, source } => {
+                (path, source.kind() == std::io::ErrorKind::NotFound)
+            }
+            ConfigError::ParseFailed { path, .. }
+            | ConfigError::WriteFailed { path, .. }
+            | ConfigError::InvalidValue { path, .. } => (path, false),
+        };
+        let problem = match std::error::Error::source(&err) {
+            Some(source) => format!("{err}: {source}"),
+            None => err.to_string(),
+        };
+        Ok(Self {
+            config: Config::default(),
+            source: ConfigSource::Unusable {
+                path: path.clone(),
+                missing,
+                problem,
+            },
+            warnings: Vec::new(),
+            configured: ConfiguredServers::default(),
+        })
+    }
+}
+
+/// The command that opens the config file at `path` in the user's editor. It names the file
+/// unless taskvoice finds it on its own.
+pub fn config_edit_command(path: &Path) -> String {
+    let found = std::env::var_os("TASKVOICE_CONFIG")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| default_config_path().ok());
+    if found.as_deref() == Some(path) {
+        "taskvoice config edit".to_string()
+    } else {
+        format!("taskvoice --config {} config edit", shell_arg(path))
+    }
 }
 
 /// Whether the config file has a non-empty `[asr]` / `[llm]` table, or a `TASKVOICE_ASR_*` /
@@ -542,11 +595,7 @@ fn base_url_advice(raw: &str, suggestion: Option<&str>) -> String {
 /// addresses get `http://`, others `https://`.
 pub fn check_base_url(raw: &str) -> Result<(), Option<String>> {
     let trimmed = raw.trim();
-    let valid = |candidate: &str| {
-        reqwest::Url::parse(candidate)
-            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-    };
-    if valid(trimmed) {
+    if is_http_address(trimmed) {
         return Ok(());
     }
     if trimmed.contains("://") || trimmed.contains(['@', '?', '#']) {
@@ -579,7 +628,7 @@ pub fn check_base_url(raw: &str) -> Result<(), Option<String>> {
         "https"
     };
     let candidate = format!("{scheme}://{authority}");
-    if !valid(&candidate) {
+    if !is_http_address(&candidate) {
         return Err(None);
     }
     Err(Some(if path {
@@ -661,6 +710,21 @@ pub(crate) fn replace_provider_url(
 
 /// Minimum supported sample rate (Hz) to prevent degenerate DSP/chunking math.
 pub const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000;
+
+/// A setting whose value was below the least that works and was raised to it
+/// ([`Config::normalize`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Raised {
+    pub setting: &'static str,
+    pub least: u64,
+}
+
+impl Raised {
+    fn warning(self) -> String {
+        let Self { setting, least } = self;
+        format!("`{setting}` is below {least}, the least it can be, so {least} is used")
+    }
+}
 
 /// Every setting that an environment variable overrides, as `(setting, variable)`. The two
 /// `*_API_KEY` variables hold a key that wins over `api_key_env` and `api_key`, and
@@ -1296,7 +1360,7 @@ impl Config {
         warnings.extend(asr_command_problem(&config.asr.command).map(|problem| {
             format!("`asr.command` {problem}, so transcription fails until it is fixed")
         }));
-        config.normalize();
+        warnings.extend(config.normalize().into_iter().map(Raised::warning));
         Ok(ParsedFile {
             config,
             warnings,
@@ -1383,12 +1447,31 @@ impl Config {
         }
     }
 
-    /// Clamp values that would break audio processing: a sample rate below
-    /// [`MIN_AUDIO_SAMPLE_RATE`] (other than 0) is raised to it.
-    pub fn normalize(&mut self) {
-        if self.audio.sample_rate > 0 && self.audio.sample_rate < MIN_AUDIO_SAMPLE_RATE {
-            self.audio.sample_rate = MIN_AUDIO_SAMPLE_RATE;
+    /// Raise values below the least that works to it, so that the settings say what is in effect:
+    /// a server timeout below [`MIN_TIMEOUT_SECS`], and a sample rate below
+    /// [`MIN_AUDIO_SAMPLE_RATE`] (0 means the default rate and stays). Returns what was raised.
+    pub fn normalize(&mut self) -> Vec<Raised> {
+        let mut raised = Vec::new();
+        for (setting, secs) in [
+            ("asr.timeout_secs", &mut self.asr.timeout_secs),
+            ("llm.timeout_secs", &mut self.llm.timeout_secs),
+        ] {
+            if *secs < MIN_TIMEOUT_SECS {
+                *secs = MIN_TIMEOUT_SECS;
+                raised.push(Raised {
+                    setting,
+                    least: MIN_TIMEOUT_SECS,
+                });
+            }
         }
+        if (1..MIN_AUDIO_SAMPLE_RATE).contains(&self.audio.sample_rate) {
+            self.audio.sample_rate = MIN_AUDIO_SAMPLE_RATE;
+            raised.push(Raised {
+                setting: "audio.sample_rate",
+                least: u64::from(MIN_AUDIO_SAMPLE_RATE),
+            });
+        }
+        raised
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
@@ -1405,12 +1488,12 @@ impl Config {
         })?;
         // Always write config.toml with owner-only `0600` permissions so credentials or
         // private endpoints/vocabulary are never world-readable; through a link, as `save` does.
-        write_private_file_atomic(&crate::state::resolve_link(path), body.as_bytes(), true).map_err(
-            |source| ConfigError::WriteFailed {
+        crate::state::resolve_link(path)
+            .and_then(|target| write_private_file_atomic(&target, body.as_bytes(), true))
+            .map_err(|source| ConfigError::WriteFailed {
                 path: path.to_path_buf(),
                 source,
-            },
-        )
+            })
     }
 
     /// Apply `TASKVOICE_*` environment overrides; returns a warning for each one that could not
@@ -1436,8 +1519,9 @@ impl Config {
         env.meeting(&mut self.meeting);
         env.ask(&mut self.ask);
         env.agents(&mut self.agents);
-        self.normalize();
-        env.warnings
+        let mut warnings = env.warnings;
+        warnings.extend(self.normalize().into_iter().map(Raised::warning));
+        warnings
     }
 }
 
@@ -1824,6 +1908,18 @@ impl ConfigDocument {
         self.settings = next.clone();
     }
 
+    /// [`Self::update`], and write `setting` even when `next` leaves its value as it is in effect:
+    /// a value equal to the default, or to what a too small one was raised to, then stands in the
+    /// file as the user set it.
+    pub fn update_setting(&mut self, setting: &str, next: &Config) {
+        self.update(next);
+        if PassThrough::parse(setting).is_none()
+            && let Some(value) = table_value(&settings_table(next), setting)
+        {
+            self.set_item(setting, value);
+        }
+    }
+
     /// Remove `setting` from the file, so its default applies. `None` when the file did not set
     /// it; otherwise the key settings that were removed with it: when a server's address returns
     /// to a default on another origin, its saved `api_key` and `api_key_env` go too, as with
@@ -1852,7 +1948,11 @@ impl ConfigDocument {
     pub fn save(&self) -> Result<(), ConfigError> {
         let body = self.render();
         Config::parse_file_contents(&body, &self.path)?;
-        let target = crate::state::resolve_link(&self.path);
+        let target =
+            crate::state::resolve_link(&self.path).map_err(|source| ConfigError::WriteFailed {
+                path: self.path.clone(),
+                source,
+            })?;
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -2300,7 +2400,9 @@ impl Config {
         let mut next: Config = toml::Value::Table(table)
             .try_into()
             .map_err(|_| expected())?;
-        next.normalize();
+        if let Some(raised) = next.normalize().first() {
+            return Err(format!("`{setting}` must be {} or more", raised.least));
+        }
 
         let cleared = clear_keys_of_moved_servers(self, &mut next);
         *self = next;
@@ -2497,6 +2599,19 @@ fn display_base_url(url: &str) -> String {
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("***"));
     }
+    // Some servers take their key in the path (`/v1/KEY/chat`).
+    let hidden: Vec<String> = parsed
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(
+            |segment| match crate::text::secrets::holds_secret(segment) {
+                true => "***".to_string(),
+                false => segment.to_string(),
+            },
+        )
+        .collect();
+    parsed.set_path(&hidden.join("/"));
     if parsed.query().is_some() {
         parsed.set_query(Some("***"));
     }

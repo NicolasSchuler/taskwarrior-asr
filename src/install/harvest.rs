@@ -128,7 +128,8 @@ pub(crate) fn install(
 
 /// Add `group` to the session-end hooks in the file at `path`, after a backup.
 fn add_hook(agent: HookAgent, path: &Path, group: &Value) -> anyhow::Result<String> {
-    let target = resolve_link(path);
+    let target =
+        resolve_link(path).with_context(|| format!("could not write {}", display_path(path)))?;
     let text = match fs::read_to_string(&target) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),

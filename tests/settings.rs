@@ -160,6 +160,115 @@ fn a_linked_config_stays_a_link_and_changes_reach_the_file_it_points_to() {
     assert_eq!(stdout, "60\n");
 }
 
+/// A link to a file that does not exist yet makes that file; one into a folder that does not
+/// exist (a drive that is not there) is refused. Neither is replaced by a regular file.
+#[cfg(unix)]
+#[test]
+fn a_linked_config_whose_file_is_missing_is_created_where_the_link_points() {
+    let env = env();
+    let dotfiles = env._tmp.path().join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+    let is_link = |path: &std::path::Path| fs::symlink_metadata(path).unwrap().is_symlink();
+    let linked = env._tmp.path().join("linked.toml");
+    // Two links in a row, the second relative to its own folder.
+    std::os::unix::fs::symlink(dotfiles.join("current.toml"), &linked).unwrap();
+    std::os::unix::fs::symlink("taskvoice.toml", dotfiles.join("current.toml")).unwrap();
+    let set = ["config", "set", "llm.model", "some-model"];
+    let named = |path: &std::path::Path| {
+        let mut args = vec!["--config", path.to_str().unwrap()];
+        args.extend(set);
+        run(&env, &args)
+    };
+    let (ok, _, stderr) = named(&linked);
+    assert!(ok, "{stderr}");
+    assert!(is_link(&linked) && is_link(&dotfiles.join("current.toml")));
+    assert_eq!(
+        fs::read_to_string(dotfiles.join("taskvoice.toml")).unwrap(),
+        "[llm]\nmodel = \"some-model\"\n"
+    );
+
+    let astray = env._tmp.path().join("astray.toml");
+    std::os::unix::fs::symlink("no-such-folder/taskvoice.toml", &astray).unwrap();
+    let (ok, _, stderr) = named(&astray);
+    assert!(!ok);
+    assert!(stderr.contains("whose folder does not exist"), "{stderr}");
+    assert!(is_link(&astray));
+}
+
+/// Without a config file `config get` shows the built-in defaults, which are in effect. A file
+/// the user named must exist.
+#[test]
+fn get_shows_the_defaults_without_a_config_file() {
+    let env = env();
+    let get = |args: &[&str]| {
+        env.cmd()
+            .env_remove("TASKVOICE_CONFIG")
+            .args(args)
+            .args(["config", "get", "llm.timeout_secs"])
+            .output()
+            .unwrap()
+    };
+    let out = get(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "45\n");
+
+    let missing = env._tmp.path().join("missing.toml");
+    let out = get(&["--config", missing.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("missing.toml"), "{stderr}");
+}
+
+/// A value below the least that works is refused by `config set`; in the file it is raised with a
+/// warning, and `config get` shows the value in effect.
+#[test]
+fn a_value_below_its_minimum_is_refused_or_raised_with_a_warning() {
+    let env = env();
+    for (setting, value, least) in [
+        ("asr.timeout_secs", "0", "5"),
+        ("llm.timeout_secs", "4", "5"),
+        ("audio.sample_rate", "7999", "8000"),
+    ] {
+        let before = fs::read_to_string(&env.config_path).unwrap();
+        let (ok, _, stderr) = run(&env, &["config", "set", setting, value]);
+        assert!(!ok);
+        assert!(
+            stderr.contains(&format!("`{setting}` must be {least} or more")),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_to_string(&env.config_path).unwrap(), before);
+        let (ok, _, stderr) = run(&env, &["config", "set", setting, least]);
+        assert!(ok, "{stderr}");
+    }
+    // 0 stands for the default rate.
+    let (ok, _, stderr) = run(&env, &["config", "set", "audio.sample_rate", "0"]);
+    assert!(ok, "{stderr}");
+
+    fs::write(&env.config_path, "[llm]\ntimeout_secs = 1\n").unwrap();
+    let out = env
+        .cmd()
+        .env("TASKVOICE_ASR_TIMEOUT_SECS", "2")
+        .args(["config", "get"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for setting in ["asr.timeout_secs", "llm.timeout_secs"] {
+        assert!(stdout.contains(&format!("{setting} = 5")), "{stdout}");
+        assert!(
+            stderr.contains(&format!("`{setting}` is below 5")),
+            "{stderr}"
+        );
+    }
+    // Setting the value already in effect replaces the one in the file.
+    let (ok, _, stderr) = run(&env, &["config", "set", "llm.timeout_secs", "5"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&env.config_path).unwrap(),
+        "[llm]\ntimeout_secs = 5\n"
+    );
+}
+
 /// JSON output escapes the C1 controls (U+009B acts like `ESC [` on a terminal), and the value
 /// read back is the same.
 #[test]

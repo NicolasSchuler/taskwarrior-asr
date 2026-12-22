@@ -1418,7 +1418,7 @@ fn undo_text_names_each_change_without_batch_ids_or_warning_signs() {
     assert!(done.contains("  - deleted task: Buy oat milk"), "{done}");
     assert!(!done.contains(&batch_id[..8]), "{done}");
 
-    // Completing reopens by ID; a change that altered nothing has nothing to revert.
+    // A completed task has no number to name; a change that altered nothing has nothing to revert.
     env.task(&[
         "add",
         "project:paper.ablation",
@@ -1436,7 +1436,7 @@ fn undo_text_names_each_change_without_batch_ids_or_warning_signs() {
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     let (_, preview, _) = run(&env, &["undo", "--dry-run"]);
     assert!(
-        preview.contains(&format!("  - reopen #{id}: Submit camera-ready")),
+        preview.contains("  - reopen task: Submit camera-ready\n"),
         "{preview}"
     );
     run(&env, &["undo"]);
@@ -1462,6 +1462,98 @@ fn undo_text_names_each_change_without_batch_ids_or_warning_signs() {
     assert_eq!(code, 0, "{done}");
     assert!(done.starts_with("Nothing to revert"), "{done}");
     assert!(!done.contains('✓'), "{done}");
+}
+
+/// Taskwarrior gives the number of a closed task to another one, so a receipt that repeated the
+/// number a task had when it was closed would point at a different task.
+#[test]
+fn undo_names_a_task_by_the_number_it_has_now() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let opts = CommitOptions::default();
+    for text in ["Fix the test", "Write the section", "Rerun the baseline"] {
+        env.task(&["add", "project:paper.ablation", "--", text]);
+    }
+    let uuid_of = |text: &str| {
+        let task = env.export().into_iter().find(|t| t["description"] == text);
+        task.unwrap()["uuid"].as_str().unwrap().to_owned()
+    };
+    let (test, section) = (uuid_of("Fix the test"), uuid_of("Write the section"));
+    for (uuid, change) in [
+        (&test, DirectChange::Complete),
+        (&section, DirectChange::Delete),
+    ] {
+        tw.apply_recorded_change(uuid, &change, &opts, &env.state_dir, "test")
+            .unwrap();
+    }
+    for (uuid, preview_line, verb, text) in [
+        (&section, "restore task", "restored", "Write the section"),
+        (&test, "reopen task", "reopened", "Fix the test"),
+    ] {
+        let (code, preview, _) = run(&env, &["undo", "--dry-run"]);
+        assert_eq!(code, 0);
+        assert!(
+            preview.contains(&format!("  - {preview_line}: {text}\n")),
+            "a closed task has no number: {preview}"
+        );
+        let (code, receipt, stderr) = run(&env, &["undo"]);
+        assert_eq!(code, 0, "{stderr}");
+        let id = listed_ids(&env)[uuid];
+        assert!(
+            receipt.contains(&format!("  - {verb} #{id}: {text}\n")),
+            "`task list` shows #{id}: {receipt}"
+        );
+    }
+
+    // A change to an open task that moved up is named by its present number, in JSON too.
+    let baseline = uuid_of("Rerun the baseline");
+    tw.apply_recorded_change(
+        &baseline,
+        &DirectChange::Start,
+        &opts,
+        &env.state_dir,
+        "test",
+    )
+    .unwrap();
+    env.task(&[&section, "delete", "rc.confirmation=no"]);
+    let id = listed_ids(&env)[&baseline];
+    let (_, preview, _) = run(&env, &["undo", "--dry-run"]);
+    assert!(
+        preview.contains(&format!("  - stop #{id}: Rerun the baseline\n")),
+        "{preview}"
+    );
+    let (_, json, _) = run(&env, &["undo", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["items"][0]["id"], id, "{json}");
+}
+
+/// Undo takes back the newest change of any project, so its header names a project other than
+/// the one the command runs in.
+#[test]
+fn undo_says_which_other_project_a_change_was_in() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _) = isolated();
+    run(&env, &["add", "Send draft", "-p", "thesis"]);
+    let first_line = |args: &[&str]| run(&env, args).1.lines().next().unwrap_or("").to_owned();
+    assert_eq!(
+        first_line(&["undo", "--dry-run"]),
+        "Preview: undo would revert 1 change from `taskvoice add` in thesis (just now):"
+    );
+    // The same project, or a subproject of it, needs no name.
+    assert_eq!(
+        first_line(&["undo", "--dry-run", "-p", "thesis"]),
+        "Preview: undo would revert 1 change from `taskvoice add` (just now):"
+    );
+    // For a change to an existing task, the task's project counts, not where `done` ran.
+    run(&env, &["done", "1"]);
+    assert_eq!(
+        first_line(&["undo"]),
+        "✓ Reverted 1 change from `taskvoice done` in thesis (just now):"
+    );
 }
 
 #[test]

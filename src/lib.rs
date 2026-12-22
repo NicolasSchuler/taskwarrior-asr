@@ -119,18 +119,18 @@ pub(crate) mod test_wait;
 
 /// What the binary needs: the entry point and argument parser, the error types it picks hints for,
 /// and how it prints and notifies an error.
-pub use crate::application::ConfirmationRequired;
+pub use crate::application::{ConfirmationRequired, capture::VoiceNotSetUp};
 pub use crate::asr::AsrError;
 pub use crate::audio::AudioError;
 pub use crate::cli::Cli;
-pub use crate::config::{ConfigError, default_config_path};
+pub use crate::config::{ConfigError, config_edit_command, default_config_path};
 pub use crate::http::ConnectFailure;
 pub use crate::llm::LlmError;
 pub use crate::notify::{error_notification_body, send_notification};
 pub use crate::state::format::NewerFormat;
 pub use crate::taskwarrior::{TaskwarriorError, UnavailableTarget};
 pub use crate::ui::overlay::handle_overlay_error;
-pub use crate::ui::{sanitize_display_text, style};
+pub use crate::ui::{sanitize_display_text, style, wrap_for_stderr};
 
 /// What the integration tests under `tests/` use. Hidden from the documentation and not a stable
 /// API: it changes whenever the tests need something else.
@@ -186,7 +186,7 @@ use std::path::{Path, PathBuf};
 /// output (`--help`, `--version`). Words typed where a command belongs (`taskvoice "send the
 /// draft tomorrow"`) go to `taskvoice text` once the user agrees on a terminal; without one they
 /// stay a usage error, with a tip naming that command. A mistyped command keeps clap's
-/// suggestion and is never sent to a model.
+/// suggestion and is never sent to a model without that answer.
 pub fn parse_command_line() -> Cli {
     let args: Vec<OsString> = env::args_os().collect();
     let err = match Cli::try_parse_validated_from(&args) {
@@ -196,29 +196,34 @@ pub fn parse_command_line() -> Cli {
     let Some(free) = cli::free_text(&err, &args) else {
         err.exit()
     };
-    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+    if free.may_be_a_typo || !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
         free.with_hint(err).exit()
     }
-    match ask_to_capture_free_text(&free.text) {
+    match ask_to_capture_free_text(&free) {
         Ok(true) => {
             Cli::try_parse_validated_from(&free.as_text_command).unwrap_or_else(|err| err.exit())
         }
         _ => {
-            eprintln!("Nothing was captured; `taskvoice --help` lists the commands.");
+            let message = "Nothing was captured; `taskvoice --help` lists the commands.";
+            eprintln!("{}", wrap_for_stderr(message, 0));
             std::process::exit(2)
         }
     }
 }
 
-/// Ask whether `text`, typed where a command belongs, should be captured with `taskvoice text`.
+/// Ask whether `free`, typed where a command belongs, should be captured with `taskvoice text`.
 /// Enter or yes agrees; anything else, the end of input or a closed terminal declines.
-fn ask_to_capture_free_text(text: &str) -> io::Result<bool> {
+fn ask_to_capture_free_text(free: &cli::FreeText) -> io::Result<bool> {
+    let closest = match &free.closest {
+        Some(command) => format!(" (the closest is `{command}`)"),
+        None => String::new(),
+    };
+    let question = format!(
+        "\"{}\" is not a command{closest}. Turn it into tasks with `taskvoice text`? [Y/n]",
+        sanitize_display_text(&free.text)
+    );
     let mut err = io::stderr().lock();
-    write!(
-        err,
-        "\"{}\" is not a command. Turn it into tasks with `taskvoice text`? [Y/n] ",
-        sanitize_display_text(text)
-    )?;
+    write!(err, "{} ", wrap_for_stderr(&question, 0))?;
     err.flush()?;
     drop(err);
     let answer = ui::input::read_prompt_line()?;
@@ -244,7 +249,13 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         return run_before_config(&cli, policy.signals).await;
     }
 
-    let session = Session::start(&cli, Config::load(cli.config.as_deref())?, pressed_at)?;
+    let loaded = match Config::load(cli.config.as_deref()) {
+        Ok(loaded) => loaded,
+        // The command to run when something is wrong says so itself, and checks the rest.
+        Err(err) if matches!(cli.command, Some(Command::Doctor(_))) => LoadedConfig::unusable(err)?,
+        Err(err) => return Err(err.into()),
+    };
+    let session = Session::start(&cli, loaded, pressed_at)?;
     *notify_out = session.output.notify_enabled;
     let sigterm_rx =
         installs_termination_watcher(cli.command.as_ref()).then(install_termination_watcher);
@@ -361,10 +372,7 @@ impl<'a> Session<'a> {
             Some(Command::Meeting(args)) => {
                 meeting::run_meeting_command(request, output, args).await
             }
-            Some(Command::Text(args)) => {
-                require_confirmation_possible(output.mode, output.ui, "structure the text")?;
-                run_text_flow(request, output, args).await.map(|_| ())
-            }
+            Some(Command::Text(args)) => run_text_flow(request, output, args).await.map(|_| ()),
             Some(Command::Add(args)) => commands::run_quick_add_flow(request, output, args),
             Some(Command::Note(args)) => commands::run_quick_note_flow(request, output, args),
             Some(Command::Today(args)) => commands::run_today_flow(request, output, args),
@@ -580,9 +588,12 @@ fn install_command(args: &cli::InstallArgs) -> anyhow::Result<()> {
 
 /// Whether the binary ends with `err` without a message: it comes from writing results to a
 /// standard output nobody reads any more (the end of `| head -1`), where there is nobody to tell,
-/// or it is the end of a `taskvoice try` tour, which already said why it ended.
+/// or the command already said how it ended: a `taskvoice try` tour, or a capture whose words the
+/// user chose to save for later.
 pub fn ends_quietly(err: &anyhow::Error) -> bool {
-    stdout_closed(err) || err.is::<commands::tour::TourEnded>()
+    stdout_closed(err)
+        || err.is::<commands::tour::TourEnded>()
+        || err.is::<application::commit::SavedForLater>()
 }
 
 /// Whether `err` comes from writing results to a standard output nobody reads any more.

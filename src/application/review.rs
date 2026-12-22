@@ -30,7 +30,7 @@ use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
 use crate::llm::LlmError;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::RenderEnv;
+use crate::ui::views::{LeavingReview, RenderEnv};
 use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
 use std::path::Path;
 
@@ -76,6 +76,8 @@ pub(crate) struct ReviewExtras<'a> {
     /// `--clipboard`: the clipboard text the new tasks get as a note (already in the commit
     /// options' `source_annotation`), shown above the cards.
     pub(crate) clipboard: Option<&'a str>,
+    /// What becomes of the capture when Review ends without a commit: a saved one stays saved.
+    pub(crate) leaving: LeavingReview,
 }
 
 pub(crate) fn review_items_interactive(

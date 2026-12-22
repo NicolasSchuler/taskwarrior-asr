@@ -11,7 +11,7 @@ use crate::context::resolve_context;
 use crate::domain::CommittedKind;
 use crate::history::{CommittedItem, UndoBatchReport, UndoOutcome, UndoRequest};
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, project_matches_scope};
 use crate::ui::{UiContext, sanitize_display_text, style};
 
 pub fn run_undo_flow(
@@ -56,10 +56,17 @@ pub fn run_undo_flow(
         Err(err) => return Err(err.into()),
     };
     emit_warnings(&report, mode, ui);
-    let delivery = write_undo_report(&report, incomplete.is_some(), args, mode, ui);
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
+    let view = ReportView {
+        preview: args.dry_run,
+        incomplete: incomplete.is_some(),
+        verbose: args.verbose,
+        here: ctx.project.as_deref(),
+        now: Utc::now(),
+    };
+    let delivery = write_undo_report(&report, view, mode, ui);
     // After the report, so the Markdown mirror never delays it.
     if !args.dry_run {
-        let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
         super::sync_markdown_and_report(&ctx, &tw, mode, ui);
     }
     delivery?;
@@ -75,13 +82,12 @@ pub fn run_undo_flow(
 /// Print the undo report (or preview) on stdout.
 fn write_undo_report(
     report: &UndoBatchReport,
-    incomplete: bool,
-    args: &UndoArgs,
+    view: ReportView<'_>,
     mode: OutputMode,
     ui: UiContext,
 ) -> anyhow::Result<()> {
     let map_write_err = |error: io::Error| {
-        if args.dry_run {
+        if view.preview {
             anyhow::Error::from(error)
         } else {
             anyhow::anyhow!(
@@ -91,7 +97,7 @@ fn write_undo_report(
     };
     let mut out = io::stdout().lock();
     if mode.json {
-        let value = if args.dry_run {
+        let value = if view.preview {
             let mut preview = report.batch.receipt_json()?;
             preview["undo_available"] = json!(report.reversals.iter().any(UndoOutcome::can_revert));
             let mut value = json!({
@@ -105,17 +111,11 @@ fn write_undo_report(
             value
         } else {
             let mut value = report.receipt_json()?;
-            value["complete"] = json!(!incomplete);
+            value["complete"] = json!(!view.incomplete);
             value
         };
         writeln!(out, "{}", crate::text::to_json_pretty(&value)?).map_err(map_write_err)?;
     } else {
-        let view = ReportView {
-            preview: args.dry_run,
-            incomplete,
-            verbose: args.verbose,
-            now: Utc::now(),
-        };
         let text = render_report(report, view, ui);
         out.write_all(text.as_bytes()).map_err(map_write_err)?;
     }
@@ -124,23 +124,27 @@ fn write_undo_report(
 
 /// How [`render_report`] presents a report.
 #[derive(Clone, Copy)]
-struct ReportView {
+struct ReportView<'a> {
     /// A preview (`--dry-run`) rather than a real undo.
     preview: bool,
     /// The real undo stopped before reverting everything.
     incomplete: bool,
     /// Also show the batch ID (`--verbose`).
     verbose: bool,
+    /// The project the command runs in: undo acts on the newest change of any project, so the
+    /// header names the others.
+    here: Option<&'a str>,
     now: DateTime<Utc>,
 }
 
-/// The human report: a header naming where the batch came from and when, then one line per
-/// change with a verb saying what undo does (or did) to it, and a note when it was not reverted.
-fn render_report(report: &UndoBatchReport, view: ReportView, ui: UiContext) -> String {
+/// The human report: a header naming where the batch came from, which other project it was in and
+/// when, then one line per change with a verb saying what undo does (or did) to it, and a note when it was not reverted.
+fn render_report(report: &UndoBatchReport, view: ReportView<'_>, ui: UiContext) -> String {
     let ReportView {
         preview,
         incomplete,
         verbose,
+        here,
         now,
     } = view;
     let batch = &report.batch;
@@ -166,7 +170,11 @@ fn render_report(report: &UndoBatchReport, view: ReportView, ui: UiContext) -> S
     } else {
         format!("{reverted} of {}", changes(total))
     };
-    let origin = describe_source(batch.source.as_deref());
+    let origin = format!(
+        "{}{}",
+        describe_source(batch.source.as_deref()),
+        other_projects(&batch.items, here)
+    );
     let when = time_ago(batch.timestamp, now);
     let mut text = match (preview, incomplete) {
         (true, _) => format!("Preview: undo would revert {amount}{origin} ({when})"),
@@ -222,7 +230,30 @@ fn render_report(report: &UndoBatchReport, view: ReportView, ui: UiContext) -> S
     text
 }
 
-/// What undo does to one change ("delete task", "reopen #5"), or did when `done`.
+/// " in paper" for changes to tasks of other projects than `here`, or nothing.
+fn other_projects(items: &[CommittedItem], here: Option<&str>) -> String {
+    let mut others: Vec<&str> = Vec::new();
+    for item in items {
+        // Before the change for an existing task: that is where undo puts it back.
+        let project = match &item.prior_state {
+            Some(prior) => prior.project.as_deref(),
+            None => item.project.as_deref(),
+        };
+        if let Some(project) = project
+            && !here.is_some_and(|here| project_matches_scope(Some(project), here))
+            && !others.contains(&project)
+        {
+            others.push(project);
+        }
+    }
+    if others.is_empty() {
+        return String::new();
+    }
+    format!(" in {}", sanitize_display_text(&others.join(", ")))
+}
+
+/// What undo does to one change ("delete task", "stop #5"), or did when `done`. The number is the
+/// one the task has now; a task that is closed has none, so a preview names only its title.
 fn action(item: &CommittedItem, done: bool) -> String {
     let task = item
         .id
