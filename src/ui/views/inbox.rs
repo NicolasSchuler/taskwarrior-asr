@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Local};
 
-use super::{display_width, fit_width};
+use super::{Run, fit_width, flow};
 use crate::ui::{count_noun, sanitize_display_text, style};
 
 /// One inbox entry as the list shows it. Every text field is sanitized here.
@@ -25,8 +25,9 @@ pub struct InboxRow<'a> {
     pub problem: Option<&'a str>,
 }
 
-/// The inbox list for a terminal `width` columns wide: a header, two rows per entry (what and
-/// when, then the words) and how to open one. `now` decides whether a time shows its date.
+/// The inbox list for a terminal `width` columns wide: a header, each entry (what and when, which
+/// wraps between its parts, then the words cut to one row) and how to open one. `now` decides
+/// whether a time shows its date.
 pub fn render_inbox_list(
     rows: &[InboxRow<'_>],
     now: DateTime<Local>,
@@ -44,9 +45,12 @@ pub fn render_inbox_list(
     )];
     for row in rows {
         let lead = format!("  {}  ", sanitize_display_text(row.name));
-        let room = width.saturating_sub(display_width(&lead)).max(12);
-        let detail = fit_width(&row_detail(row, now), room);
-        lines.push(format!("{lead}{}", style::dim(color, &detail)));
+        let details = row_details(row, now);
+        let runs: Vec<_> = details
+            .iter()
+            .map(|part| Run::pill(part, style::dim).gap(1))
+            .collect();
+        lines.extend(flow(&lead, &runs, 6, width, color));
         let words = match (row.problem, row.preview) {
             (Some(problem), _) => style::amber(
                 color,
@@ -73,8 +77,8 @@ pub fn render_inbox_list(
     lines
 }
 
-/// `10:15 · proj:paper · hotkey · 2 proposals`
-fn row_detail(row: &InboxRow<'_>, now: DateTime<Local>) -> String {
+/// The parts of `10:15 · proj:paper · hotkey · 2 proposals`, each with the dot after it.
+fn row_details(row: &InboxRow<'_>, now: DateTime<Local>) -> Vec<String> {
     let mut parts = Vec::new();
     if let Some(at) = row.captured_at {
         parts.push(if at.date_naive() == now.date_naive() {
@@ -99,12 +103,17 @@ fn row_detail(row: &InboxRow<'_>, now: DateTime<Local>) -> String {
         Some(count) => count_noun(count, "proposal", "proposals"),
         None => "not structured yet".to_string(),
     });
-    parts.join(" · ")
+    let last = parts.len() - 1;
+    for part in &mut parts[..last] {
+        part.push_str(" ·");
+    }
+    parts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::views::display_width;
     use chrono::TimeZone;
 
     fn row<'a>(name: &'a str, captured_at: DateTime<Local>) -> InboxRow<'a> {
@@ -162,6 +171,20 @@ mod tests {
         assert!(
             text.contains("      ⚠ written by a newer taskvoice"),
             "{text}"
+        );
+        // What a row says is wrapped, not cut: the last part tells what is left to do.
+        let phone = InboxRow {
+            source: "import",
+            source_file: Some("voice-memo-1.wav"),
+            proposals: None,
+            ..row("20261222-222550-489-f9bc31", today)
+        };
+        assert_eq!(
+            render_inbox_list(&[phone], now, 78, false)[1..3],
+            [
+                "  20261222-222550-489-f9bc31  10:15 · proj:paper · import voice-memo-1.wav ·",
+                "      not structured yet",
+            ]
         );
         for width in [40, 60, 100] {
             for line in render_inbox_list(&[row("x.inbox.json", today)], now, width, false) {

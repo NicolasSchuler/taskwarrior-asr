@@ -7,7 +7,7 @@ use crate::llm::WorkspaceSnapshot;
 use crate::taskwarrior;
 use crate::taskwarrior::{TaskwarriorClient, retry_alone};
 use crate::ui::views::ReviewTargetInfo;
-use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::ui::{UiContext, sanitize_display_text, style, wrap_for_stderr};
 use chrono::{DateTime, Local};
 use std::io::{self, Write};
 use std::time::Instant;
@@ -16,17 +16,13 @@ pub fn emit_context_warning(ctx: &ResolvedContext, mode: OutputMode, ui: UiConte
     if !mode.json
         && let Some(ref warn) = ctx.config_warning
     {
-        let eol = if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let _ = write!(
-            io::stderr().lock(),
-            "{} {}{eol}",
-            style::amber(ui.color, "⚠"),
-            sanitize_display_text(warn)
-        );
+        let mut text = wrap_for_stderr(&sanitize_display_text(warn), 2);
+        text.push('\n');
+        if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+            text = text.replace('\n', "\r\n");
+        }
+        let mark = style::amber(ui.color, "⚠");
+        let _ = write!(io::stderr().lock(), "{mark} {text}");
     }
 }
 

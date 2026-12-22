@@ -779,7 +779,15 @@ fn pills_are_separated_by_two_spaces_in_every_view() {
 
     let mut finding = stale_task(2);
     finding.tags = vec!["finding".into(), "a".into(), "b".into()];
-    let table = render_findings_table(&[finding], "paper", "finding", false, false, None, false);
+    let table = render_findings_table(
+        &[finding],
+        "paper",
+        "finding",
+        false,
+        false,
+        None,
+        RenderEnv::plain(200),
+    );
     assert!(table.contains("Task number 2  #a  #b"), "{table}");
 }
 
@@ -800,7 +808,15 @@ fn markdown_answer_handles_unmatched_delimiters_safely() {
 #[test]
 fn findings_table_today_triage_and_digest_views_render_cleanly() {
     assert_eq!(
-        render_findings_table(&[], "my-repo", "note", false, false, None, false),
+        render_findings_table(
+            &[],
+            "my-repo",
+            "note",
+            false,
+            false,
+            None,
+            RenderEnv::plain(200)
+        ),
         "No logged +note entries found in my-repo."
     );
 
@@ -827,7 +843,15 @@ fn findings_table_today_triage_and_digest_views_render_cleanly() {
         urgency: Some(5.0),
         ..Default::default()
     }];
-    let table = render_findings_table(&sample, "all projects", "finding", true, true, None, false);
+    let table = render_findings_table(
+        &sample,
+        "all projects",
+        "finding",
+        true,
+        true,
+        None,
+        RenderEnv::plain(200),
+    );
     assert!(table.contains("◆ Findings (+finding) [all projects] · 1 entry"));
     assert!(table.contains("AdamW lr=1e-2 diverged"));
     assert!(table.contains("#opt"));
@@ -836,10 +860,22 @@ fn findings_table_today_triage_and_digest_views_render_cleanly() {
     // Matches are bold and underlined only with colour, and the annotation keeps its style
     // after a highlighted word.
     let query = SearchQuery::parse("lr=1e-2 main").unwrap();
-    let plain = render_findings_table(&sample, "p", "finding", false, true, Some(&query), false);
+    let plain = render_findings_table(
+        &sample,
+        "p",
+        "finding",
+        false,
+        true,
+        Some(&query),
+        RenderEnv::plain(200),
+    );
     assert!(!plain.contains('\x1b'), "{plain:?}");
     assert!(plain.contains("AdamW lr=1e-2 diverged"));
-    let styled = render_findings_table(&sample, "p", "finding", false, true, Some(&query), true);
+    let colored = RenderEnv {
+        color: true,
+        ..RenderEnv::plain(200)
+    };
+    let styled = render_findings_table(&sample, "p", "finding", false, true, Some(&query), colored);
     let mark = |s: &str| style::paint(true, "1;4", s);
     assert!(
         styled.contains(&format!("AdamW {} diverged", mark("lr=1e-2"))),
@@ -853,6 +889,39 @@ fn findings_table_today_triage_and_digest_views_render_cleanly() {
     .concat();
     assert!(styled.contains(&annotation), "{styled:?}");
     assert_eq!(strip_ansi(&styled), plain);
+
+    // A long finding wraps under its own text, and stays on one line in a pipe.
+    let mut long = sample[0].clone();
+    long.description = "Rank 16 matches full fine-tuning  on the validation split \
+                        within two tenths of a point"
+        .into();
+    long.annotations[0].description = "The run with the larger batch diverged after two \
+                                       thousand steps, twice"
+        .into();
+    let table = |width, project| {
+        let env = RenderEnv::plain(width);
+        render_findings_table(&[long.clone()], "p", "finding", project, true, None, env)
+    };
+    assert_eq!(
+        table(60, false),
+        "◆ Findings (+finding) [p] · 1 entry\n\n\
+         \x20 2026-12-06  Rank 16 matches full fine-tuning on the\n\
+         \x20             validation split within two tenths of a point\n\
+         \x20             #opt\n\
+         \x20   ↳ The run with the larger batch diverged after two\n\
+         \x20     thousand steps, twice"
+    );
+    for width in [30, 44, 80] {
+        for row in table(width, true).lines().skip(1) {
+            assert!(display_width(row) <= width, "{row:?} at {width}");
+        }
+    }
+    let whole = table(usize::MAX, true);
+    assert!(
+        whole.contains(&format!("{}  #opt\n", long.description)),
+        "{whole}"
+    );
+    assert_eq!(whole.lines().count(), 4, "{whole}");
 
     let today = render_today_frame(
         &TodayView {

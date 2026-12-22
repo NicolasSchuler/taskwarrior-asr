@@ -113,7 +113,7 @@ taskvoice reverts what it still can, names each dropped change, and leaves those
    taskvoice retry --list
    ```
 
-   Example output for a saved transcript follows. A narrow terminal cuts long rows with `…`.
+   Example output for a saved transcript follows. In a narrow terminal, a long row continues on the next one, and the start of your words is cut with `…`.
 
    ```text
    ◆ Saved failed captures (1 saved in /Users/you/.local/state/taskvoice/failed)

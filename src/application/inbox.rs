@@ -33,7 +33,7 @@ use crate::recovery::store::{
     load_metadata, meta_path_for, metadata_error, saved_capture_time, words_preview,
 };
 use crate::taskwarrior::TaskwarriorClient;
-use crate::ui::views::{InboxRow, render_inbox_list};
+use crate::ui::views::{InboxRow, RenderEnv, render_inbox_list};
 use crate::ui::{sanitize_display_text, style, wrap_for_stderr};
 
 /// A capture to queue for Review.
@@ -299,7 +299,8 @@ fn list_inbox(state_dir: &Path, output: CaptureOutput) -> anyhow::Result<()> {
         return Ok(());
     }
     let rows: Vec<InboxRow<'_>> = entries.iter().map(Listed::row).collect();
-    for line in render_inbox_list(&rows, Local::now(), ui.width, ui.stdout_color) {
+    let env = RenderEnv::stdout(ui);
+    for line in render_inbox_list(&rows, env.now, env.width, env.color) {
         writeln!(out, "{line}")?;
     }
     Ok(())

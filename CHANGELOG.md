@@ -27,6 +27,7 @@ Not released yet. Files written by 0.1.1 (task history, saved captures, meeting 
 - **A model setting that looks like a key** (`sk-…`, for example) is reported when the config loads and shown as `(hidden: looks like a key)` by `config get`, `doctor`, errors, notifications and `perf.jsonl`. `taskvoice config set llm.api_key -` stores a key read from standard input, off the command line and out of your shell history ([Create or edit the file](docs/configuration.md#create-or-edit-the-file)).
 - **Help is grouped.** `taskvoice --help` lists the commands under Capture, Daily work, Meetings, Setup & health and Agents & scripting. A command's `-h` shows a short summary with its own options, and `--help` adds details, examples and the global options that command uses. Every option is still accepted where it was.
 - **Due dates read the same everywhere:** the day and how far away it is, such as `due:Wed Dec 23 · tomorrow`, in Today, Triage, receipts and the lists of `done` and `ask`.
+- **Long rows** in `findings`, `meeting list` and `retry --list` continue under an indent instead of breaking inside a word. Piped output keeps one line per entry.
 - **Colors** come from your terminal's own palette, so they follow light and dark themes.
 - **New tasks are written with `task import`**, one per task, together with their notes. An `on-add` hook now sees the notes of a new task ([details](docs/undo-and-retry.md#if-a-write-might-have-succeeded)).
 

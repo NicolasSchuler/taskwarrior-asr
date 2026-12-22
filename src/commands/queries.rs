@@ -297,7 +297,7 @@ pub fn run_findings_flow(
                 scope_project.is_none(),
                 args.verbose,
                 query.as_ref(),
-                ui.stdout_color
+                RenderEnv::stdout(ui)
             )
         )?;
     }

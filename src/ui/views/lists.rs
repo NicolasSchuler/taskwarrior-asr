@@ -6,7 +6,9 @@ use chrono::{DateTime, Datelike, Local, NaiveDateTime};
 use super::RenderEnv;
 use super::hints::{ESSENTIAL, KeyHint, render_key_hints};
 use super::stepper::Paint;
-use super::text::{Run, display_width, fit_width, flow, highlight_matches, plain, viewport_window};
+use super::text::{
+    Run, display_width, fit_width, flow, highlight_matches, plain, viewport_window, wrap_words,
+};
 use crate::domain::TwTask;
 use crate::taskwarrior::{format_due_pill, short_id};
 use crate::text::search::SearchQuery;
@@ -23,7 +25,8 @@ pub fn today_viewport_rows(rows: usize) -> usize {
 
 /// Table for `taskvoice findings` (alias `notes`), newest first as given, with annotations under
 /// each finding for `-v`. With a `query`, its matches in descriptions and (with `verbose`)
-/// annotations are shown bold and underlined.
+/// annotations are shown bold and underlined. Longer rows wrap under their own text at
+/// `env.width` (see [`RenderEnv::stdout`]).
 pub fn render_findings_table(
     findings: &[TwTask],
     scope: &str,
@@ -31,8 +34,9 @@ pub fn render_findings_table(
     show_project: bool,
     verbose: bool,
     query: Option<&SearchQuery>,
-    color: bool,
+    env: RenderEnv,
 ) -> String {
+    let color = env.color;
     let safe_scope = sanitize_display_text(scope);
     let safe_ftag = sanitize_display_text(finding_tag);
     if findings.is_empty() {
@@ -57,43 +61,63 @@ pub fn render_findings_table(
             .or_else(|| f.entry_iso())
             .map(|s| s.get(..10).unwrap_or(&s).to_string())
             .unwrap_or_else(|| "----------".to_string());
-        let proj_col = if show_project {
-            let p = sanitize_display_text(f.project.as_deref().unwrap_or("-"));
-            format!("  {}", style::purple(color, &format!("{p:<14}")))
-        } else {
-            String::new()
-        };
-        let extra_tags: Vec<String> = f
+        let mut lead = format!("  {}  ", style::dim(color, &date));
+        if show_project {
+            let project = sanitize_display_text(f.project.as_deref().unwrap_or("-"));
+            lead.push_str(&style::purple(color, &format!("{project:<14}  ")));
+        }
+        let mut indent = display_width(&lead);
+        if env.width < indent + 24 {
+            // Too narrow for a column beside the date.
+            lines.push(lead.trim_end().to_string());
+            indent = 4;
+            lead = " ".repeat(indent);
+        }
+        let description = sanitize_display_text(&f.description);
+        for row in rows_within(&description, env.width.saturating_sub(indent)) {
+            let row = highlight_matches(color, &row, query, plain);
+            lines.push(format!("{lead}{row}"));
+            lead = " ".repeat(indent);
+        }
+        let tags: Vec<String> = f
             .tags
             .iter()
             .filter(|t| t.as_str() != finding_tag)
-            .map(|t| style::muted(color, &format!("#{}", sanitize_display_text(t))))
+            .map(|t| format!("#{}", sanitize_display_text(t)))
             .collect();
-        let tags_str = if extra_tags.is_empty() {
-            String::new()
-        } else {
-            format!("  {}", extra_tags.join("  "))
-        };
-        lines.push(format!(
-            "  {}{proj_col}  {}{tags_str}",
-            style::dim(color, &date),
-            highlight_matches(color, &sanitize_display_text(&f.description), query, plain)
-        ));
+        if let Some(last) = lines.pop() {
+            let tags: Vec<_> = tags.iter().map(|t| Run::pill(t, style::muted)).collect();
+            let rows = flow(&format!("{last}  "), &tags, indent, env.width, color);
+            lines.extend(rows.iter().map(|row| row.trim_end().to_string()));
+        }
 
         if verbose && !f.annotations.is_empty() {
             for ann in &f.annotations {
-                let text = format!("    ↳ {}", sanitize_display_text(&ann.description));
-                let base = if text.starts_with("    ↳ git:") {
+                let note = sanitize_display_text(&ann.description);
+                let base = if note.starts_with("git:") {
                     style::cyan
                 } else {
                     style::dim
                 };
-                lines.push(highlight_matches(color, &text, query, base));
+                let rows = rows_within(&note, env.width.saturating_sub(6));
+                for (n, row) in rows.iter().enumerate() {
+                    let text = format!("{}{row}", if n == 0 { "    ↳ " } else { "      " });
+                    lines.push(highlight_matches(color, &text, query, base));
+                }
             }
         }
     }
 
     lines.join("\n")
+}
+
+/// `text` as it is when it fits `room` columns, else in rows broken between words.
+fn rows_within(text: &str, room: usize) -> Vec<String> {
+    if display_width(text) <= room {
+        vec![text.to_string()]
+    } else {
+        wrap_words(text, room)
+    }
 }
 
 /// How serious a status message in the Today and Triage views is.

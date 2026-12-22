@@ -28,7 +28,7 @@ use crate::state::format::NewerFormat;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{display_width, fit_width, quote_rows};
+use crate::ui::views::{RenderEnv, Run, fit_width, flow, quote_rows};
 use crate::ui::{TerminalGuard, sanitize_display_text, style, wrap_for_stderr};
 use anyhow::bail;
 use chrono::{DateTime, FixedOffset, Local};
@@ -433,22 +433,18 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
         captures.len(),
         failed_dir(state_dir).display()
     )?;
-    let width = ui.width;
+    let width = RenderEnv::stdout(ui).width;
     for c in captures {
         let (label, detail) = list_entry(&c);
         let lead = format!(
             "  [{label}] {}  ",
             sanitize_display_text(&file_name(c.path()))
         );
-        let room = width.saturating_sub(display_width(&lead)).max(12);
-        writeln!(
-            out,
-            "{lead}{}",
-            style::dim(
-                ui.stdout_color,
-                &fit_width(&sanitize_display_text(&detail), room)
-            )
-        )?;
+        let detail = sanitize_display_text(&detail);
+        let runs = [Run::words(&detail, style::dim).gap(0)];
+        for row in flow(&lead, &runs, 6, width, ui.stdout_color) {
+            writeln!(out, "{row}")?;
+        }
         if let Some(preview) = failed_capture_preview(&c) {
             let preview = sanitize_display_text(&preview);
             writeln!(
