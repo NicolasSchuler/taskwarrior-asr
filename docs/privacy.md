@@ -87,6 +87,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 - **Annotations** are stored with the task.
   - `transcript: …` can hold your words on new tasks and findings. Skipping a proposal suppresses the unedited transcript. See [transcript annotations](capture.md#transcript-annotations) for the other exceptions and how to switch them off.
   - `git: BRANCH@COMMIT` can mark findings logged inside a Git repository. `taskvoice note --global` skips it. Turn off `behavior.attach_git_context` to disable Git annotations.
+  - `ref: PATH:LINE@COMMIT` marks a finding with code you named (`note --ref`, `log_finding.refs`). Only the path relative to the repository, the lines and the commit are stored, never the file's contents. Without `behavior.attach_git_context` the commit is left out.
   - `meeting: TITLE (FILE)` marks tasks from a meeting.
 - **The config file** holds your server addresses, models, vocabulary and possibly API keys. `taskvoice init` writes it readable only by you. See [Configuration](configuration.md).
 - **The state directory** defaults to `$XDG_STATE_HOME/taskvoice` or `~/.local/state/taskvoice`. `TASKVOICE_STATE_DIR` overrides both.
@@ -106,7 +107,8 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `meetings/` | Meeting summaries in Markdown, including the transcript, when no other folder is configured | Never. `meeting delete --delete-markdown` removes a summary |
 | `worker.log` | What the hotkey worker did: steps, counts, exit codes and paths. Never transcripts, task text, instructions, keys or Taskwarrior's own messages | Trimmed automatically |
 | `tmp/` | Drafts from the Review screen's editor | Deleted after editing. A draft that failed to parse is kept and deleted automatically later |
-| `status_cooldown/` | Timestamps for `status --cooldown` | Never |
+| `paused/` | Notes from `taskvoice pause`: your text, when you paused, the repository path, branch and commit, and the started tasks' UUIDs and descriptions. Read only by `taskvoice resume` | Never. A new `pause` replaces the project's note; `resume --clear` deletes it |
+| `status_cooldown/` | Timestamps for `status --cooldown`, one per project and one per recently visited folder (folder stamps older than a day are removed) | Never |
 | `capture.pid` | Exists only while a hotkey recording runs | Removed when the recording ends. A leftover one is removed by the next `toggle` |
 | `*.lock` | Small files that keep parallel runs from clashing | Never |
 

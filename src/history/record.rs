@@ -327,11 +327,11 @@ impl TaskwarriorClient {
         failed: &FailedExit,
     ) -> Result<(String, Option<TwTask>), Error> {
         let Some(prior) = prior else {
-            // A creation: Taskwarrior printed the new task's receipt before it failed.
+            // A creation: Taskwarrior listed the new task as added before it failed.
             let uuid =
                 uuid.ok_or_else(|| failed.uncertain("the new task could not be identified"))?;
-            self.read_back_after(uuid, failed)?;
-            return Ok((failed.saved_warning(), None));
+            let task = self.read_back_after(uuid, failed)?;
+            return Ok((failed.saved_warning(), Some(task)));
         };
         let after = self.read_back_after(&prior.uuid, failed)?;
         let warning = match effects::verify_write(op, prior, &after) {
@@ -363,11 +363,8 @@ impl TaskwarriorClient {
         let command = receipt.command;
         let mut item = CommittedItem {
             kind: op.kind(),
-            id: prior
-                .as_ref()
-                .and_then(|task| task.id)
-                .or(receipt.id)
-                .filter(|id| *id > 0),
+            // A new task's number comes from the read after the batch (`finalize_creations`).
+            id: prior.as_ref().and_then(|task| task.id).filter(|id| *id > 0),
             uuid: receipt.uuid,
             description: match op {
                 Operation::Create { task, .. } | Operation::Log(task) => task.description.clone(),
@@ -408,6 +405,11 @@ impl TaskwarriorClient {
             );
             return Ok(item);
         };
+        if prior.is_none() {
+            // A creation: its notes were imported with it.
+            self.record_imported_notes(op, &mut item, checked_after.as_ref());
+            return Ok(item);
+        }
         let mut unknown_follow_up_notes = Vec::new();
         // Notes whose `task` exited non-zero: decided below from the task read back.
         let mut unconfirmed_notes = Vec::new();
@@ -508,22 +510,78 @@ impl TaskwarriorClient {
         Ok(item)
     }
 
+    /// The outcome of the notes imported with a new task: all saved after a clean exit, else
+    /// each as found on the task read back (`after`), since a hook may have changed them.
+    fn record_imported_notes(
+        &self,
+        op: &Operation,
+        item: &mut CommittedItem,
+        after: Option<&TwTask>,
+    ) {
+        for note in op.follow_up_notes() {
+            let saved = after.is_none_or(|after| {
+                after
+                    .annotations
+                    .iter()
+                    .any(|annotation| effects::has_text(annotation, note))
+            });
+            let outcome = if saved {
+                item.annotation.get_or_insert_with(|| note.clone());
+                AnnotationOutcome::Applied
+            } else {
+                item.warn("Change applied but Taskwarrior did not keep an additional annotation");
+                AnnotationOutcome::Rejected
+            };
+            item.undo.as_mut().unwrap().follow_up_notes.push(outcome);
+        }
+    }
+
     /// Resolve working IDs and snapshot new tasks together, including on partial failures.
+    ///
+    /// When the batch closed a task, Taskwarrior renumbers the open ones at its next report, so
+    /// the IDs shown in the receipt for new tasks and for changed tasks that stay open are read
+    /// after letting it collect garbage once ([`TaskwarriorClient::fetch_by_uuids_settled`]).
+    /// A closed task keeps the number it had when it was named.
     fn finalize_creations(&self, items: &mut [CommittedItem]) {
         let is_create = |item: &&mut CommittedItem| {
             matches!(item.kind, CommittedKind::Todo | CommittedKind::Finding)
         };
-        let uuids: Vec<_> = items
+        let closes =
+            |kind: CommittedKind| matches!(kind, CommittedKind::Complete | CommittedKind::Delete);
+        let settle = items.iter().any(|item| closes(item.kind));
+        let renumbered: Vec<String> = if settle {
+            items
+                .iter()
+                .filter(|item| {
+                    !closes(item.kind)
+                        && !matches!(item.kind, CommittedKind::Todo | CommittedKind::Finding)
+                })
+                .filter_map(|item| item.uuid.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut uuids: Vec<_> = items
             .iter_mut()
             .filter(is_create)
             .filter_map(|i| i.uuid.clone())
             .collect();
+        uuids.extend(renumbered.iter().cloned());
         if uuids.is_empty() {
             return;
         }
-        let rows = self.fetch_by_uuids(&uuids).or_else(|_| {
+        uuids.sort_unstable();
+        uuids.dedup();
+        let read = |uuids: &[String]| {
+            if settle {
+                self.fetch_by_uuids_settled(uuids)
+            } else {
+                self.fetch_by_uuids(uuids)
+            }
+        };
+        let rows = read(&uuids).or_else(|_| {
             std::thread::sleep(READ_BACK_PAUSE);
-            self.fetch_by_uuids(&uuids)
+            read(&uuids)
         });
         let rows: HashMap<String, ExportedTask> = match rows {
             Ok(rows) => rows,
@@ -541,6 +599,24 @@ impl TaskwarriorClient {
                 return;
             }
         };
+        for item in items
+            .iter_mut()
+            .filter(|item| item.uuid.as_ref().is_some_and(|u| renumbered.contains(u)))
+        {
+            let uuid = item
+                .uuid
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            // A task closed later in the batch keeps the number it had.
+            if let Some(id) = rows
+                .get(&uuid)
+                .and_then(|row| row.task.id)
+                .filter(|id| *id > 0)
+            {
+                item.id = Some(id);
+            }
+        }
         for item in items.iter_mut().filter(is_create) {
             let Some(uuid) = &item.uuid else { continue };
             if let Some(row) = rows.get(&uuid.to_ascii_lowercase()) {

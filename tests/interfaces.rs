@@ -1000,3 +1000,299 @@ fn done_never_completes_a_weak_match_without_asking() {
         "completed"
     );
 }
+
+/// FEAT-22: `note --ref` and MCP `log_finding.refs` save `ref: PATH:LINE@COMMIT` notes that
+/// plain Taskwarrior shows as they are; a reference out of the repository, to nothing, or
+/// carrying escape sequences is refused before anything is written.
+#[test]
+fn findings_carry_checked_code_references_from_the_cli_and_mcp() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    fs::create_dir_all(env.repo.join("src/llm")).unwrap();
+    fs::write(env.repo.join("src/llm/client.rs"), "fn call() {}\n").unwrap();
+    fs::write(
+        env._tmp.path().join("outside.txt"),
+        "not in the repository\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(env._tmp.path().join("outside.txt"), env.repo.join("escape"))
+        .unwrap();
+    let head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&env.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let head = head.trim();
+    let notes_of = |description: &str| -> Vec<String> {
+        env.export()
+            .into_iter()
+            .find(|task| task["description"] == description)
+            .unwrap_or_else(|| panic!("{description} was not saved"))["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note["description"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // From a subfolder: `client.rs` is found there, `README.md` from the repository root.
+    let out = env
+        .cmd()
+        .current_dir(env.repo.join("src/llm"))
+        .args([
+            "note",
+            "Retries hide the rate limit",
+            "--ref",
+            "client.rs:1-3",
+            "--ref",
+            "README.md",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        notes_of("Retries hide the rate limit"),
+        [
+            format!("git: main@{head}"),
+            format!("ref: src/llm/client.rs:1-3@{head}"),
+            format!("ref: README.md@{head}"),
+        ]
+    );
+    let shown = env.task(&["rc.color=off", "information"]);
+    assert!(
+        String::from_utf8_lossy(&shown.stdout)
+            .contains(&format!("ref: src/llm/client.rs:1-3@{head}")),
+        "{shown:?}"
+    );
+
+    let cwd = env.repo.join("src").to_str().unwrap().to_owned();
+    let results = mcp_calls(
+        &env,
+        "2025-11-25",
+        &[
+            (
+                "log_finding",
+                json!({"description": "The client keeps one connection", "cwd": cwd, "refs": ["llm/client.rs:1"]}),
+            ),
+            (
+                "log_finding",
+                json!({"description": "Refused by its reference", "cwd": cwd, "refs": ["../../outside.txt"]}),
+            ),
+        ],
+    );
+    assert!(!results[0].1, "{:?}", results[0]);
+    assert_eq!(
+        notes_of("The client keeps one connection"),
+        [
+            format!("git: main@{head}"),
+            format!("ref: src/llm/client.rs:1@{head}"),
+        ]
+    );
+    assert!(results[1].1, "{:?}", results[1]);
+    assert!(
+        results[1].0.to_string().contains("outside the repository"),
+        "{:?}",
+        results[1]
+    );
+
+    // A clean name for a file whose own name hides a direction override.
+    fs::write(
+        env.repo.join("src/llm/client\u{202e}sr.rs"),
+        "fn hidden() {}\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        env.repo.join("src/llm/client\u{202e}sr.rs"),
+        env.repo.join("clean-name"),
+    )
+    .unwrap();
+    let before = env.export().len();
+    for (bad, message) in [
+        ("clean-name", "control or invisible"),
+        ("../outside.txt", "outside the repository"),
+        ("escape", "outside the repository"),
+        ("src/gone.rs", "names nothing that exists"),
+        ("src/llm/client.rs:0", "line numbers"),
+        ("src/llm:3", "names a folder"),
+        ("src/llm/client.rs\u{1b}[2J", "control or invisible"),
+    ] {
+        let out = env
+            .cmd()
+            .args(["note", "Refused by its reference", "--ref", bad])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{bad:?}: {out:?}");
+        assert!(stderr.contains(message), "{bad:?}: {stderr}");
+        assert!(
+            !stderr.contains('\u{1b}') && !stderr.contains('\u{202e}'),
+            "{bad:?}: {stderr}"
+        );
+    }
+    assert_eq!(env.export().len(), before, "nothing refused was saved");
+}
+
+/// P6: `pause` keeps a private note per project with the task you were on; `resume` shows it
+/// with that task's settled number and what changed since, and `--clear` deletes it.
+#[test]
+fn pause_and_resume_bring_back_the_note_the_task_and_what_changed() {
+    use std::io::Write;
+    use std::process::Stdio;
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    // Two tasks from before the pause, the second one started: once the first is done, the
+    // started one's number changes.
+    let before = (Utc::now() - chrono::Duration::hours(2))
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string();
+    let seed = json!([
+        {"uuid": "6f1d2a40-0000-4000-8000-000000000002", "status": "pending",
+         "description": "Fix the tokenizer test", "project": "paper.ablation",
+         "entry": before, "modified": before},
+        {"uuid": "6f1d2a40-0000-4000-8000-000000000001", "status": "pending",
+         "description": "Compare the tokenizer outputs", "project": "paper.ablation",
+         "entry": before, "modified": before, "start": before},
+    ]);
+    let mut import = std::process::Command::new("task")
+        .env("TASKRC", &env.taskrc)
+        .env("TASKDATA", &env.taskdata)
+        .args(["rc.verbose=nothing", "import"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(seed.to_string().as_bytes())
+        .unwrap();
+    assert!(import.wait().unwrap().success());
+
+    let mut pause = env
+        .cmd()
+        .args(["pause", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pause
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"The baseline passed.\nNext: compare the two tokenizer outputs.\n")
+        .unwrap();
+    let out = pause.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let paused: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(paused["paused"]["project"], "paper.ablation");
+    assert_eq!(
+        paused["paused"]["note"],
+        "The baseline passed.\nNext: compare the two tokenizer outputs."
+    );
+    assert_eq!(
+        paused["paused"]["active"][0]["description"],
+        "Compare the tokenizer outputs"
+    );
+    assert_eq!(paused["paused"]["branch"], "main");
+
+    // The note is private; let an hour pass on its clock, then change things.
+    let files: Vec<_> = fs::read_dir(env.state_dir.join("paused"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let mut record: Value = serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
+    record["paused_at"] = json!((Utc::now() - chrono::Duration::hours(1)).to_rfc3339());
+    fs::write(&files[0], serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    env.task(&["6f1d2a40-0000-4000-8000-000000000002", "done"]);
+    for args in [
+        &["add", "Write the related work"][..],
+        &["note", "Batch 64 diverged on fp16"],
+    ] {
+        assert!(env.cmd().args(args).output().unwrap().status.success());
+    }
+    support::git::run(
+        &env.repo,
+        &["commit", "-q", "--allow-empty", "-m", "Compare outputs"],
+    );
+
+    let resumed = json_result(&env, &["resume"]);
+    assert_eq!(
+        resumed["pause"]["note"],
+        "The baseline passed.\nNext: compare the two tokenizer outputs."
+    );
+    let task = &resumed["tasks"][0];
+    assert_eq!(task["description"], "Compare the tokenizer outputs");
+    assert_eq!(task["started"], true);
+    // The number `task list` shows now that the other task is done.
+    let listed = env.task(&[
+        "rc.report.list.columns=id,description",
+        "rc.report.list.labels=ID,Description",
+        "list",
+    ]);
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let id = task["id"].as_u64().unwrap();
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.trim_start().starts_with(&format!("{id} Compare"))),
+        "{id} in {listed}"
+    );
+    let names = |key: &str| -> Vec<String> {
+        resumed["since"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["description"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names("completed"), ["Fix the tokenizer test"]);
+    assert_eq!(names("added"), ["Write the related work"]);
+    assert_eq!(names("findings"), ["Batch 64 diverged on fp16"]);
+    assert_eq!(resumed["since"]["other_changes"], 0);
+    assert_eq!(resumed["since"]["commits"], 1);
+    assert_eq!(resumed["cleared"], false);
+
+    let text = env.cmd().args(["resume", "--clear"]).output().unwrap();
+    assert!(text.status.success(), "{text:?}");
+    let text = String::from_utf8_lossy(&text.stdout);
+    for expected in [
+        "Paused 1 h ago in paper.ablation · main@",
+        "  The baseline passed.",
+        &format!("#{id} Compare the tokenizer outputs · still started"),
+        "1 completed: Fix the tokenizer test",
+        "1 commit since",
+        "The pause note is deleted.",
+    ] {
+        assert!(text.contains(expected), "{expected:?} in {text}");
+    }
+    assert_eq!(json_result(&env, &["resume"])["pause"], Value::Null);
+
+    // A note belongs to a project.
+    let global = env
+        .cmd()
+        .args(["--no-project", "pause", "Somewhere else"])
+        .output()
+        .unwrap();
+    assert!(!global.status.success());
+    assert!(String::from_utf8_lossy(&global.stderr).contains("belongs to a project"));
+    // Nothing logs the note.
+    for log in ["perf.jsonl", "worker.log"] {
+        let text = fs::read_to_string(env.state_dir.join(log)).unwrap_or_default();
+        assert!(!text.contains("baseline passed"), "{log}");
+    }
+}

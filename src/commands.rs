@@ -1,6 +1,8 @@
 //! The commands that work on existing tasks or add them without the ASR/LLM capture pipeline:
 //! `add`, `note`, `done`, `today`, `triage`, `findings`, `status`, `digest`, `standup`, `perf`,
-//! `undo` and `context`, and `spellings`, which manages the remembered spellings.
+//! `undo`, `context`, `spellings`, which manages the remembered spellings, and `pause` and
+//! `resume`, which keep a note on where you left off in a project (`paused/` in the state
+//! directory).
 //!
 //! Capture, meeting, hotkey and MCP flows live elsewhere ([`crate`], [`crate::meeting`],
 //! [`crate::toggle`], [`crate::mcp`]). Every Taskwarrior read and write goes through
@@ -10,6 +12,7 @@
 //! timestamp file per scope in `status_cooldown/` in the state directory.
 
 mod direct;
+mod pause;
 mod queries;
 mod spellings;
 mod standup;
@@ -22,6 +25,7 @@ use crate::domain::TwTask;
 use crate::taskwarrior::TaskwarriorClient;
 
 pub use direct::{run_done_flow, run_quick_add_flow, run_quick_note_flow};
+pub use pause::{run_pause_flow, run_resume_flow};
 pub use queries::{
     run_context_flow, run_digest_flow, run_findings_flow, run_perf_flow, run_status_flow,
     run_today_flow, run_triage_flow,

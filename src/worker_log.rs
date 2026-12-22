@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use chrono::{Local, SecondsFormat};
 
 use crate::domain::InputError;
-use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
+use crate::state::{
+    Durability, FileAccess, acquire_blocking_lock, open_private_append, write_file_atomic_with,
+};
 use crate::taskwarrior::TaskwarriorError;
 
 /// Size above which the log is cut down to its newest half.
@@ -134,7 +136,8 @@ fn append_bounded(path: &Path, line: &[u8], max_bytes: u64) -> io::Result<()> {
                 .iter()
                 .position(|&b| b == b'\n')
                 .map_or(data.len(), |p| cut + p + 1);
-            write_private_file_atomic(path, &data[start..], true)?;
+            // A power cut may undo the rotation, keeping the longer log: diagnostics only.
+            write_file_atomic_with(path, &data[start..], FileAccess::Private, Durability::Crash)?;
         }
     }
     let mut file = open_private_append(path)?;

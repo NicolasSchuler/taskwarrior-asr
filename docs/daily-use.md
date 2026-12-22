@@ -2,7 +2,7 @@
 
 Use these commands to plan your day, finish work and look up what you learned along the way.
 
-[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest) · [Stand-up](#stand-up)
+[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest) · [Stand-up](#stand-up) · [Pause](#pause-and-resume-a-project)
 
 ## Quick commands, no AI needed
 
@@ -35,6 +35,14 @@ taskvoice note "Editor needs a PDF"
 The receipt says `logged`. This **finding** is stored as a completed task tagged `+finding` by default. It stays out of your open tasks. [Find it again](#search-findings) by searching for `editor`.
 
 Inside a repository, `note` adds a `git: BRANCH@COMMIT` annotation by default. A [global note](projects.md#turn-it-off) skips this annotation. To change the tag or switch off the Git annotation, see `behavior.finding_tag` and `behavior.attach_git_context` in [the settings reference](configuration.md#all-settings).
+
+To point a finding to the code it is about, add `--ref` with a file or folder in the repository, optionally with a line or range. Paths are looked up from the current folder, then from the repository root. Repeat `--ref` for up to 10 references.
+
+```bash
+taskvoice note "Retries hide the rate limit" --ref src/llm/client.rs:40-52
+```
+
+Each reference becomes an annotation such as `ref: src/llm/client.rs:40-52@3f2c1ab`, which `task information` shows as it is. The commit is left out when `behavior.attach_git_context` is off. A path outside the repository (also through a symbolic link), a path that does not exist, and a path with control or invisible characters (also behind a link) are refused, and nothing is saved.
 
 Both `note` and `add` accept `-t` and `--global`. To pass text through a pipe, omit the text argument.
 
@@ -187,7 +195,7 @@ Use `status` to count active, overdue, ready, stale and waiting tasks and check 
 taskvoice status
 ```
 
-For [shell prompts and directory changes](integrations.md), `--oneline` keeps it short. Adding `--cooldown 60m` suppresses repeats for that project for an hour. Together these options also suppress output when nothing is active, overdue, ready or awaiting retry. Cooldowns accept seconds (`30s`), minutes (`60m` or `60`) or hours (`2h`).
+For [shell prompts and directory changes](integrations.md), `--oneline` keeps it short. Adding `--cooldown 60m` suppresses repeats for that project for an hour; a repeat in the same folder returns without running `git` or `task` at all. Together these options also suppress output when nothing is active, overdue, ready or awaiting retry. Cooldowns accept seconds (`30s`), minutes (`60m` or `60`) or hours (`2h`).
 
 To get a Markdown report of completed tasks, findings and counts for the past week, use the default lookback of seven days.
 
@@ -206,6 +214,35 @@ taskvoice standup
 ```
 
 On a Monday it starts on Friday. After a gap, when nothing was done on the last working day, it starts on the last day you completed something, up to 30 days back. `--since 2026-12-14`, `--since yesterday` or `--since 3d` sets the first day yourself. `--json` prints the same sections (`done`, `findings`, `active`, `overdue`, `due_today`, `blocked`), with `since` and why it starts there (`since_reason`). It asks no model.
+
+## Pause and resume a project
+
+Before you switch to other work, write down where you are and what comes next.
+
+```bash
+taskvoice pause "The baseline passed. Next: compare the two tokenizer outputs."
+```
+
+The note belongs to the [current project](projects.md#how-the-project-is-chosen). taskvoice also keeps which tasks were started and the branch and commit. Back in the repository, `resume` shows the note with the task you were on, its current number, and what changed since you paused.
+
+```bash
+taskvoice resume
+```
+
+```text
+Paused 3 days ago in paper · main@3f2c1ab
+  The baseline passed. Next: compare the two tokenizer outputs.
+
+You were on
+  #12 Compare the tokenizer outputs · still started
+
+Since then
+  2 added: Write the related work · Rerun the baseline
+  1 new finding: Batch 64 diverged on fp16
+  4 commits since 3f2c1ab
+```
+
+A new `pause` replaces the project's note, and `resume --clear` deletes it after showing it. To pass the note through a pipe, omit the text. Neither command changes a task. The note stays in your [state directory](privacy.md#what-is-stored-on-your-machine), readable only by you, and nothing but `resume` reads it: not `context`, not coding agents and not your models. With `--json`, both commands print what they show as JSON.
 
 ## Scope and servers
 

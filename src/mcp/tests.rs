@@ -1084,6 +1084,7 @@ fn sample_values(property: &str, schema: &Value) -> Vec<Value> {
         "since" | "until" => vec![json!("2026-12-01"), json!("7"), json!("yesterday")],
         "limit" | "findings_limit" => vec![json!(1), json!(MAX_LIST_LIMIT_FOR_TESTS)],
         "tags" | "add_tags" | "remove_tags" => vec![json!(["exp", "lr"])],
+        "refs" => vec![json!([]), json!(["src/main.rs:42", "src/x.rs:40-52"])],
         "cwd" => vec![json!(".")],
         "query" => vec![json!("LR \"small split\"")],
         "description" | "project" | "tag" | "branch" | "annotate" | "id" => {

@@ -86,6 +86,23 @@ The table shows medians for release builds of 0.1.1 and the change, alternated i
 
 Neither build wrote anything while idle, but 0.1.1 rebuilt the frame every 50 ms to find that out. On the large store, the list read that also returns the changed task took 60 ms against 59 ms for the list alone, and saved a separate 48 ms read. An action whose status line pushes the list down by a row still rewrites the rows below it.
 
+### Writes, Git and the shell hook
+
+A new task or finding is now written with its notes in one `task import`, a command runs `git` once and reads the commit only for a finding, the terminal size comes from the terminal driver instead of `tput`, a repeated `status --cooldown` in the same folder starts no process, and `last_repo` and similar rebuildable files skip the full disk flush. The table shows median milliseconds of two release builds, alternating in every pair, with exact process counts from logging stand-ins. The earlier build is the December 2026 improvement branch before these changes; the later one also contains that branch's newer screen and `ask` changes, which do not change the processes or files these commands use. The commands ran without a terminal, as from a hotkey daemon or an agent, in an isolated sandbox on an Apple M4 (10 cores) with Taskwarrior 3.6.0 and a loopback model returning one task and one finding. The small store held the sandbox's 4 open tasks (10 pairs). The large one added 5,000 tasks: 3,333 pending and 1,667 completed, 556 of them findings, in two projects (8 pairs). The load average stayed between 9 and 23, so single runs varied widely; on the large store `text --yes` took 342 ms against 119 ms at best.
+
+| Command | Small before | After | Large before | After | `task` runs | `git` runs | `tput` runs |
+| --- | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| `add` | 69.6 | 43.2 | 67.1 | 63.6 | 2 → 2 | 2 → 1 | 2 → 0 |
+| `note` | 54.8 | 36.2 | 233.0 | 96.2 | 3 → 2 | 2 → 2 | 2 → 0 |
+| `text --yes`, one task and one finding | 106.8 | 50.5 | 963.2 | 444.6 | 9 → 6 | 2 → 2 | 2 → 0 |
+| `status --oneline` | 24.0 | 17.4 | 49.8 | 43.0 | 1 → 1 | 2 → 1 | 2 → 0 |
+| `status --oneline --cooldown 60m`, repeated | 16.2 | 4.8 | 23.4 | 6.7 | 0 → 0 | 2 → 0 | 2 → 0 |
+| `context` | 32.4 | 17.9 | 89.9 | 51.8 | 2 → 2 | 2 → 1 | 2 → 0 |
+
+The large-store gains come mostly from the notes: in Taskwarrior 3 a change by UUID, which `annotate` is, costs far more than an import. `add` writes no note, so on the large store it gains only the `git` and `tput` runs. Waiting for `task` without 1 ms polls was not measured on its own.
+
+A cache of the open tasks for `status --oneline`, keyed by the Taskwarrior files' size and time, was considered and left out. With `--cooldown`, as the shell hook runs it, a repeat in the same folder now takes about 5 to 7 ms and starts no process, and the first call in a window costs one `task` run (about 43 ms on the large store). The cache would only save that first call, and would have to follow Taskwarrior 3's write-ahead log and Taskwarrior 2's separate files to stay correct.
+
 ## Test feedback
 
 The Today listing test now seeds 14 tasks in one native import and uses the CLI to add one ready and one waiting task. The isolated test took a median of 2.89 seconds before and 0.56 seconds after across five paired runs with warm binaries.
