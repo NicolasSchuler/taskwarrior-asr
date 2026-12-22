@@ -879,8 +879,20 @@ fn findings_carry_checked_code_references_from_the_cli_and_mcp() {
         results[1]
     );
 
+    // A clean name for a file whose own name hides a direction override.
+    fs::write(
+        env.repo.join("src/llm/client\u{202e}sr.rs"),
+        "fn hidden() {}\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        env.repo.join("src/llm/client\u{202e}sr.rs"),
+        env.repo.join("clean-name"),
+    )
+    .unwrap();
     let before = env.export().len();
     for (bad, message) in [
+        ("clean-name", "control or invisible"),
         ("../outside.txt", "outside the repository"),
         ("escape", "outside the repository"),
         ("src/gone.rs", "names nothing that exists"),
@@ -896,7 +908,10 @@ fn findings_carry_checked_code_references_from_the_cli_and_mcp() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{bad:?}: {out:?}");
         assert!(stderr.contains(message), "{bad:?}: {stderr}");
-        assert!(!stderr.contains('\u{1b}'), "{bad:?}: {stderr}");
+        assert!(
+            !stderr.contains('\u{1b}') && !stderr.contains('\u{202e}'),
+            "{bad:?}: {stderr}"
+        );
     }
     assert_eq!(env.export().len(), before, "nothing refused was saved");
 }

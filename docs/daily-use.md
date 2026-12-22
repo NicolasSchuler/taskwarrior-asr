@@ -42,7 +42,7 @@ To point a finding to the code it is about, add `--ref` with a file or folder in
 taskvoice note "Retries hide the rate limit" --ref src/llm/client.rs:40-52
 ```
 
-Each reference becomes an annotation such as `ref: src/llm/client.rs:40-52@3f2c1ab`, which `task information` shows as it is. The commit is left out when `behavior.attach_git_context` is off. A path outside the repository (also through a symbolic link), a path that does not exist, and text with control characters are refused, and nothing is saved.
+Each reference becomes an annotation such as `ref: src/llm/client.rs:40-52@3f2c1ab`, which `task information` shows as it is. The commit is left out when `behavior.attach_git_context` is off. A path outside the repository (also through a symbolic link), a path that does not exist, and a path with control or invisible characters (also behind a link) are refused, and nothing is saved.
 
 Both `note` and `add` accept `-t` and `--global`. To pass text through a pipe, omit the text argument.
 

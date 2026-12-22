@@ -5,8 +5,8 @@
 //! A reference must name an existing file or folder inside the repository once symbolic links
 //! and `..` are resolved, and the saved path is the resolved one, so a reference can neither
 //! point out of the repository nor carry terminal escape sequences or invisible characters into
-//! the annotation: text with control or formatting characters is refused before the path is
-//! touched.
+//! the annotation: text with control or invisible characters is refused before the path is
+//! touched, and so is a resolved path that has any (a clean link to an unclean name).
 use std::path::Path;
 
 use super::ResolvedContext;
@@ -96,6 +96,10 @@ pub(crate) fn parse_code_ref(raw: &str, base: &Path, root: &Path) -> Result<Code
     let relative = relative
         .to_str()
         .ok_or_else(|| CodeRefError::NotUtf8(path.to_owned()))?;
+    // A clean name can lead to one that is not (a link, a folder): the saved path is checked too.
+    if relative.chars().any(is_unprintable) {
+        return Err(CodeRefError::Unprintable);
+    }
     Ok(CodeRef {
         path: if relative.is_empty() {
             ".".to_owned()
@@ -152,20 +156,9 @@ fn split_lines(raw: &str) -> Result<(&str, Option<Lines>), CodeRefError> {
 }
 
 /// Control characters, and characters terminals draw as nothing or that reorder their
-/// neighbours (zero-width, direction and tag characters).
+/// neighbours ([`crate::text::is_invisible`]).
 fn is_unprintable(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{ad}'
-                | '\u{61c}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{e0000}'..='\u{e0fff}'
-        )
+    c.is_control() || crate::text::is_invisible(c)
 }
 
 #[cfg(test)]
@@ -240,6 +233,32 @@ mod tests {
         ];
         for (raw, expected) in cases {
             assert_eq!(parse_code_ref(raw, &root, &root), Err(expected), "{raw:?}");
+        }
+    }
+
+    /// A clean name that resolves to a name with hidden characters is refused too: the saved
+    /// path is the resolved one.
+    #[test]
+    fn a_clean_link_to_a_name_with_hidden_characters_is_refused() {
+        let (_tmp, root) = repository();
+        let docs = root.join("docs");
+        for (link, target) in [
+            ("notes", "odd\u{202e}dm.txt"),
+            ("lines", "two\nlines.md"),
+            ("folder", "escape\u{1b}[2J"),
+        ] {
+            let target = docs.join(target);
+            if link == "folder" {
+                fs::create_dir_all(&target).unwrap();
+            } else {
+                fs::write(&target, "inside\n").unwrap();
+            }
+            std::os::unix::fs::symlink(&target, root.join(link)).unwrap();
+            assert_eq!(
+                parse_code_ref(link, &root, &root),
+                Err(CodeRefError::Unprintable),
+                "{link}"
+            );
         }
     }
 
