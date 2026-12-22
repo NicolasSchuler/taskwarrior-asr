@@ -239,6 +239,7 @@ fn mcp_registry_entry_matches_the_crate_and_the_readme() {
         }])
     );
     assert_eq!(server["repository"]["url"], env!("CARGO_PKG_REPOSITORY"));
+    assert_eq!(server["websiteUrl"], env!("CARGO_PKG_HOMEPAGE"));
     let description = server["description"].as_str().unwrap();
     assert!(description.chars().count() <= 100, "the registry's limit");
 

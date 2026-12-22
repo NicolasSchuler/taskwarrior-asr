@@ -101,7 +101,7 @@ The same Markdown files serve readers on GitHub and in a searchable [mdBook](htt
 
 4. Open `http://127.0.0.1:3000/`. Check the changed pages at desktop and phone widths, in light and dark themes. Press <kbd>/</kbd> to search. Rebuild after edits and refresh the browser. Stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd>.
 
-[The link preprocessor](scripts/book_links.py) adjusts links for each format. The [build script](scripts/check-docs.sh) packages the Markdown chapters under `docs/` alongside the HTML and copies [llm.txt](llm.txt) to `llms.txt`. Both guide files are checked as Markdown. Checks run offline, so verify changed external destinations separately. Files under `target/` are generated locally. Pushing documentation changes to `master` publishes the site to GitHub Pages via [the Pages workflow](.github/workflows/pages.yml).
+[The link preprocessor](scripts/book_links.py) adjusts links for each format. The [build script](scripts/check-docs.sh) packages the Markdown chapters under `docs/` alongside the HTML and copies [llms.txt](llms.txt) next to them. Both guide files are checked as Markdown. Checks run offline, so verify changed external destinations separately. Files under `target/` are generated locally. Pushing documentation changes to `master` publishes the site at <https://nicolasschuler.github.io/taskwarrior-asr/> via [the Pages workflow](.github/workflows/pages.yml).
 
 ### Where to put changes
 
@@ -111,7 +111,7 @@ Give each kind of fact one home.
 | --- | --- |
 | What taskvoice is, install and quick start | [README.md](README.md), a short landing page |
 | How to do something, how it works, reference | One page in [docs/](docs/README.md). `docs/README.md` is the index |
-| Product orientation and links for language models | [llm.txt](llm.txt). Keep it short and point to the guides for procedures |
+| Product orientation and links for language models | [llms.txt](llms.txt) (the old name `llm.txt` stays as a pointer). Keep it short and point to the guides for procedures |
 | Every setting and its default | [config.example.toml](config.example.toml). A test checks it against the built-in defaults and that it names every setting |
 | A command's flags and examples | `taskvoice COMMAND --help`, from `src/cli.rs` |
 | MCP tool arguments | The server's `tools/list` reply, from the tool table in `src/mcp/tools.rs` |

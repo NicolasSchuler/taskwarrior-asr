@@ -11,7 +11,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="docs/getting-started.md#run-the-setup-wizard">Voice setup</a> ·
-  <a href="docs/README.md">Guides</a> ·
+  <a href="https://nicolasschuler.github.io/taskwarrior-asr/">Guides</a> ·
   <a href="docs/privacy.md">Privacy</a>
 </p>
 
@@ -88,7 +88,7 @@ To check what undo would change, run `taskvoice undo --dry-run`. It previews the
 <a name="documentation"></a>
 <a name="contributing-and-license"></a>
 
-[All guides](docs/README.md) · [Search locally](CONTRIBUTING.md#build-and-preview-the-guides) · [Troubleshooting](docs/troubleshooting.md) · [LLM guide](llm.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Guides on the web](https://nicolasschuler.github.io/taskwarrior-asr/) (searchable) · [Guides in this repository](docs/README.md) · [Troubleshooting](docs/troubleshooting.md) · [LLM guide](llms.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 MCP Registry name: `mcp-name: io.github.NicolasSchuler/taskvoice`
 
