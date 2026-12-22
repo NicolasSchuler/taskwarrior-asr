@@ -6,9 +6,9 @@ use std::io::Cursor;
 
 use serde_json::json;
 use support::{IsolatedEnv, task_installed};
-use taskvoice::config::Config;
-use taskvoice::init::{InitEnvironment, Prompter, run_init_with};
-use taskvoice::taskwarrior::TaskwarriorClient;
+use taskvoice::testing::Config;
+use taskvoice::testing::TaskwarriorClient;
+use taskvoice::testing::{InitEnvironment, Prompter, run_init_with};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

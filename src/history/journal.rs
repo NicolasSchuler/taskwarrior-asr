@@ -25,10 +25,11 @@ fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
 pub(super) fn acquire_history_lock(state_dir: &Path) -> Result<LockGuard, TaskwarriorError> {
     acquire_interruptible_lock(
         &state_dir.join("history.lock"),
-        crate::termination_requested,
+        crate::shutdown::termination_requested,
     )
     .map_err(|err| {
-        if err.kind() == std::io::ErrorKind::Interrupted && crate::termination_requested() {
+        if err.kind() == std::io::ErrorKind::Interrupted && crate::shutdown::termination_requested()
+        {
             TaskwarriorError::Cancelled
         } else {
             err.into()
@@ -54,6 +55,7 @@ pub(crate) const HISTORY_TRIM_MARGIN: usize = 200;
         note = "Use commit_batch or apply_recorded_change to record the mutation under one lock"
     )
 )]
+#[cfg(test)]
 pub fn append_undo_batch(state_dir: &Path, batch: &UndoBatch) -> Result<(), TaskwarriorError> {
     let _lock = acquire_history_lock(state_dir)?;
     let mut batch = batch.clone();
@@ -227,6 +229,7 @@ pub(super) fn replace_undo_batch_unlocked(
     not(test),
     deprecated(note = "Use undo_last_batch for a recorded reversal")
 )]
+#[cfg(test)]
 pub fn pop_last_undo_batch(state_dir: &Path) -> Result<Option<UndoBatch>, TaskwarriorError> {
     let _lock = acquire_history_lock(state_dir)?;
     let Some(last) = peek_last_undo_batch_unlocked(state_dir)? else {

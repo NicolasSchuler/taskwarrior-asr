@@ -188,7 +188,9 @@ pub(super) fn read_edited_draft(path: &Path) -> anyhow::Result<String> {
         .map_err(|e| anyhow::anyhow!("could not read the edited draft {}: {e}", path.display()))
 }
 
-pub fn parse_edited_items(
+/// [`parse_edited_document`]'s items alone.
+#[cfg(test)]
+pub(crate) fn parse_edited_items(
     raw: &str,
     default_due_time: &str,
 ) -> anyhow::Result<Vec<StructuredItem>> {

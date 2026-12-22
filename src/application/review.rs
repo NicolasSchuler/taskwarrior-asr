@@ -1,22 +1,26 @@
 //! Present, edit and confirm operations against a stable workspace snapshot.
 
 use super::editor::edit_items_in_editor;
-use super::input::{
-    DiscardKey, LastCancelKey, discard_key, drain_pending_key_events, is_discard_key,
-};
 use super::workspace::{pin_resolvable_targets, pin_review_targets};
+use crate::application::ConfirmationRequired;
+use crate::application::OutputMode;
 use crate::capture_commit::CaptureReview;
-use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::ResolvedContext;
-use crate::taskwarrior::{CommitOptions, ItemKind, Priority, StructuredItem, TwTask, short_id};
+use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
+use crate::shutdown::termination_requested;
+use crate::taskwarrior::{TwTask, short_id};
 use crate::text::tokenize_lower;
+use crate::tty;
+use crate::ui::input::read_prompt_line;
+use crate::ui::input::{
+    DiscardKey, LastCancelKey, discard_key, drain_pending_key_events, is_discard_key,
+};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     ReviewViewState, render_review_selection, resolve_review_targets, review_visible_cards,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty, usable_size};
-use crate::{ConfirmationRequired, read_prompt_line, taskwarrior, termination_requested};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
 use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
@@ -119,7 +123,7 @@ pub(crate) struct ReviewRequest<'a> {
     pub(crate) recent_findings: &'a [TwTask],
     pub(crate) transcript_preview: Option<&'a str>,
     pub(crate) combined_warning: Option<&'a str>,
-    pub(crate) cli: &'a Cli,
+    pub(crate) mode: OutputMode,
     pub(crate) ui: UiContext,
     pub(crate) allow_rerecord: bool,
     pub(crate) audio_stages: bool,
@@ -140,7 +144,7 @@ pub(crate) fn review_items_interactive(
         recent_findings,
         transcript_preview,
         combined_warning,
-        cli,
+        mode,
         ui,
         allow_rerecord,
         audio_stages,
@@ -150,15 +154,15 @@ pub(crate) fn review_items_interactive(
     let mut active_commit_opts = commit_opts.clone();
     let mut transcript_edited = false;
 
-    if cli.yes || !ui.is_tty {
+    if mode.yes || !ui.is_tty {
         pin_review_targets(&mut items, open_tasks)?;
         active_commit_opts =
             effective_review_commit_opts(&active_commit_opts, &items, &[], open_tasks, false);
     }
 
-    if cli.yes {
+    if mode.yes {
         if let Some(w) = combined_warning
-            && !cli.json
+            && !mode.json
         {
             // A permanent line, so the progress frame goes first and the line ends as usual.
             renderer.clear()?;
@@ -178,10 +182,10 @@ pub(crate) fn review_items_interactive(
 
     // How confirmation is asked for:
     // - Full TUI (`ui.is_tty`) → interactive review cards.
-    // - `--plain` on an interactive terminal (`ui.can_prompt && !cli.json`) → `[Y/n]` prompt.
+    // - `--plain` on an interactive terminal (`ui.can_prompt && !mode.json`) → `[Y/n]` prompt.
     // - No terminal, or `--json`, without `--yes` → refuse to commit, with an actionable error.
     if !ui.is_tty {
-        if ui.can_prompt && !cli.json {
+        if ui.can_prompt && !mode.json {
             return confirm_plain_commit(
                 &items,
                 open_tasks,
@@ -304,7 +308,7 @@ pub(crate) fn review_items_interactive(
                     inline_notice = Some(format!("Edit or skip the invalid item. {error}"));
                     continue;
                 }
-                let plan = match taskwarrior::plan_batch(&selected_items, &effective_opts) {
+                let plan = match crate::planning::plan_batch(&selected_items, &effective_opts) {
                     Ok(plan) => plan,
                     Err(error) => {
                         inline_notice = Some(format!("Edit or skip the invalid item. {error}"));
@@ -436,7 +440,7 @@ pub(crate) enum ReviewKey {
     ToggleCommands,
     Edit,
     ReRecord,
-    /// Esc / q: open the "Discard this capture? [y] yes · [Esc] keep reviewing" question.
+    /// Esc / q: open the "Discard this capture? \[y\] yes · \[Esc\] keep reviewing" question.
     AskDiscard,
     /// `n`, or a separate Esc / q press, while the question is open: close it and do nothing
     /// else.
@@ -509,7 +513,7 @@ fn effective_review_commit_opts(
         let mut scopes = Vec::new();
         match item.kind {
             ItemKind::Todo | ItemKind::Finding => {
-                scopes.push(taskwarrior::resolve_item_project(item, &opts));
+                scopes.push(crate::planning::resolve_item_project(item, &opts));
             }
             _ => {
                 if let Some(target) = item.target.as_deref()
@@ -526,7 +530,7 @@ fn effective_review_commit_opts(
                     scopes.push(opts.default_project.clone());
                 }
                 if item.kind == ItemKind::Update && item.project.is_some() {
-                    scopes.push(taskwarrior::resolve_item_project(item, &opts));
+                    scopes.push(crate::planning::resolve_item_project(item, &opts));
                 }
             }
         }
@@ -550,7 +554,7 @@ fn confirm_plain_commit(
     if let Some(w) = warning {
         eprintln!("warning: {}", sanitize_display_text(w));
     }
-    let plan = taskwarrior::plan_batch(items, commit_opts)?;
+    let plan = crate::planning::plan_batch(items, commit_opts)?;
     let items = plan.items();
     let commit_opts = plan.options();
     let resolved_targets = resolve_review_targets(items, open_tasks);

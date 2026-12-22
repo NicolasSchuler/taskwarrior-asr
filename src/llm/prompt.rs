@@ -242,19 +242,17 @@ pub(super) fn meeting_prompt<'a>(
 }
 
 impl LlmClient {
-    pub fn build_structuring_system_prompt(_ctx: &WorkspaceSnapshot) -> String {
-        STATIC_STRUCTURING_SYSTEM_PROMPT.to_string()
-    }
-
     /// Build the user message: a calendar lookup table for the next `CALENDAR_DAYS` days,
     /// workspace data (projects, tags, the most relevant open tasks, domain vocabulary), custom
     /// instructions if any, and the utterance.
+    #[cfg(test)]
     pub fn build_structuring_user_prompt(transcript: &str, ctx: &WorkspaceSnapshot) -> String {
         capture_prompt(transcript, ctx).user
     }
 
     /// Build the user message for meeting analysis containing calendar, workspace snapshot,
     /// meeting metadata (title hint, attendees, bookmarks), and full or reduced transcript.
+    #[cfg(test)]
     pub fn build_meeting_user_prompt(
         transcript: &str,
         meeting_ctx: &MeetingAnalysisContext,

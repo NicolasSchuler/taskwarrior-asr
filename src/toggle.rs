@@ -27,7 +27,11 @@ use anyhow::Context as _;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::application::capture::{NOTHING_HEARD_TITLE, nothing_heard_message};
+use crate::application::workspace::spawn_workspace_prefetch_at;
+use crate::application::{capture_clock, capture_origin};
 use crate::asr::AsrClient;
+use crate::audio::speech::heard_nothing;
 use crate::audio::{AudioCapture, AudioCaptureResult};
 use crate::capture_commit::{
     CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, OriginalAfterFailure, commit_capture,
@@ -36,18 +40,16 @@ use crate::config::Config;
 use crate::context::{
     ResolvedContext, merge_instructions, resolve_context, sync_markdown_if_configured,
 };
+use crate::domain::CommitOptions;
 use crate::http::build_http_client;
 use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::{send_notification, summarize_commit_failure, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
+use crate::recovery::store::save_failed_transcript_with_meta;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
-use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
-use crate::{
-    NOTHING_HEARD_TITLE, capture_clock, capture_origin, heard_nothing, nothing_heard_message,
-    spawn_workspace_prefetch_at,
-};
 
 /// Environment variable that carries the per-invocation `--instructions` / `--focus` text from
 /// `toggle` to the background worker. Not a command-line argument: those are visible to every
@@ -106,10 +108,6 @@ pub struct ToggleOutcome {
     pub recovered_stale_pid: Option<u32>,
     pub project: Option<String>,
 }
-
-// Compatibility for callers that used the storage API before recovery
-// became independent of the hotkey worker.
-pub use crate::recovery::store::*;
 
 pub fn default_pid_file(state_dir: &Path) -> PathBuf {
     state_dir.join("capture.pid")
@@ -699,8 +697,7 @@ async fn run_capture_worker_with(
     open_microphone: impl FnOnce() -> Result<AudioCapture, crate::audio::AudioError>,
 ) -> anyhow::Result<()> {
     let explicit_instructions = capture_flags.instructions;
-    let process_start = Instant::now();
-    let mut metrics = RunMetrics::new("toggle", process_start);
+    let mut metrics = RunMetrics::new("toggle");
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
@@ -974,7 +971,7 @@ pub(crate) async fn process_worker_capture(
             cfg.audio.max_duration_secs
         ));
     }
-    extra_warnings.extend(crate::mic_warning(
+    extra_warnings.extend(crate::application::capture::mic_warning(
         audio.stream_error.as_deref(),
         audio.microphone_lost,
         audio.duration,
@@ -1186,7 +1183,7 @@ pub(crate) async fn process_worker_capture(
                             .into(),
                     )
                 }
-                OriginalAfterFailure::Superseded => crate::remove_in_flight(in_flight),
+                OriginalAfterFailure::Superseded => crate::application::remove_in_flight(in_flight),
                 OriginalAfterFailure::Keep => {
                     if let Some(ref recording) = in_flight {
                         recording.clear_commit_marker();
@@ -1233,13 +1230,11 @@ pub(crate) async fn process_worker_capture(
             );
         }
     };
-    for warning in
-        crate::remove_in_flight(in_flight)
-            .into_iter()
-            .chain((!batch.undo_available()).then(|| {
-                "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior."
-                    .to_string()
-            }))
+    for warning in crate::application::remove_in_flight(in_flight)
+        .into_iter()
+        .chain((!batch.undo_available()).then(|| {
+            "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior.".to_string()
+        }))
     {
         log.error(&warning);
         extra_warnings.push(warning);
@@ -1482,6 +1477,7 @@ async fn wait_for_stop_or_limit(capture: &AudioCapture) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::store::*;
     use tempfile::TempDir;
 
     #[test]
@@ -2159,7 +2155,6 @@ mod tests {
             AudioCaptureResult {
                 wav_bytes: crate::audio::encode_mono_wav_i16(&[0.1_f32; 8000], 16_000).unwrap(),
                 duration: Duration::from_millis(500),
-                sample_rate: 16_000,
                 peak_rms,
                 first_audio_ms: Some(5),
                 stream_error: None,
@@ -2184,7 +2179,7 @@ mod tests {
                 &self.tw,
                 audio,
                 "Test Microphone",
-                RunMetrics::new("toggle", Instant::now()),
+                RunMetrics::new("toggle"),
                 &mut log,
                 self.allow_fallback,
             )

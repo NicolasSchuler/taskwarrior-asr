@@ -119,10 +119,6 @@ impl LlmClient {
         )
     }
 
-    pub fn model(&self) -> &str {
-        &self.config.model
-    }
-
     fn request_error(&self, err: RequestError, url: &str, deadline: Duration) -> LlmError {
         let url = diagnostic_origin(url);
         match err {

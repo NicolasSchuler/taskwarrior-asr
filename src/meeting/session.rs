@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{MeetingListEntry, MeetingRecord};
+use crate::history::CommittedItem;
 use crate::state::{LockGuard, acquire_blocking_lock, try_acquire_exclusive_lock};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
-use crate::taskwarrior::{CommittedItem, project_matches_scope};
+use crate::taskwarrior::project_matches_scope;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -42,6 +43,7 @@ pub fn generate_meeting_id(now: DateTime<Utc>) -> String {
 
 /// Atomically persist `session.json`, lightweight `meta.json`, and `transcript.txt` inside
 /// `<state_dir>/meeting_sessions/<id>/` with private `0700`/`0600` permissions on Unix.
+#[cfg(test)]
 pub fn save_meeting_session(state_dir: &Path, record: &MeetingRecord) -> anyhow::Result<()> {
     let lock = SessionLock::acquire(state_dir, &record.id)?;
     if session_dir(state_dir, &record.id)
@@ -263,6 +265,7 @@ pub fn load_meeting_session(state_dir: &Path, id_or_latest: &str) -> anyhow::Res
 
 /// Delete a saved meeting session directory (and optionally its exported Markdown file if absolute).
 /// Returns `(deleted_record, markdown_removed)`.
+#[cfg(test)]
 pub fn delete_meeting_session_scoped(
     state_dir: &Path,
     id_or_prefix: &str,
@@ -274,6 +277,7 @@ pub fn delete_meeting_session_scoped(
     Ok((record, removed))
 }
 
+#[cfg(test)]
 pub fn delete_meeting_session(
     state_dir: &Path,
     id_or_prefix: &str,

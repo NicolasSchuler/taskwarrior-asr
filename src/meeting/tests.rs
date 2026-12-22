@@ -1,16 +1,22 @@
 use super::analysis::has_prior_good_summary;
 use super::live::{
-    ConfirmDiscardKey, LiveProgress, confirm_discard_key, is_meeting_cancel_key,
+    ConfirmDiscardKey, LiveProgress, LiveScreen, confirm_discard_key, is_meeting_cancel_key,
     live_capture_warnings,
 };
+use super::notes::{slugify_title, write_meeting_markdown};
+use super::session::{
+    delete_meeting_session, delete_meeting_session_scoped, save_meeting_session, session_dir,
+};
 use super::*;
-use crate::LastCancelKey;
 use crate::audio::ChunkedCaptureSummary;
+use crate::domain::{ItemKind, StructuredItem};
 use crate::llm::{MeetingAnalysis, MeetingBookmark};
-use crate::taskwarrior::{ItemKind, StructuredItem};
+use crate::ui::UiContext;
+use crate::ui::input::LastCancelKey;
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -20,8 +26,8 @@ fn holding_esc_or_ctrl_c_never_discards_a_meeting_recording_and_only_y_does() {
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     for key in [esc, ctrl_c] {
-        for &(initial, interval) in &crate::HELD_KEY_TIMINGS {
-            let times = crate::held_key_press_times(
+        for &(initial, interval) in &crate::ui::input::HELD_KEY_TIMINGS {
+            let times = crate::ui::input::held_key_press_times(
                 Duration::from_millis(initial),
                 Duration::from_millis(interval),
                 Duration::from_secs(5),
@@ -40,7 +46,8 @@ fn holding_esc_or_ctrl_c_never_discards_a_meeting_recording_and_only_y_does() {
                 );
             }
             // Released, then pressed again after a pause: keeps recording.
-            let again = *times.last().unwrap() + crate::HELD_KEY_GAP + Duration::from_millis(1);
+            let again =
+                *times.last().unwrap() + crate::ui::input::HELD_KEY_GAP + Duration::from_millis(1);
             let since = last.since_previous(true, start + again);
             assert_eq!(confirm_discard_key(&key, since), ConfirmDiscardKey::Keep);
         }
@@ -53,7 +60,7 @@ fn holding_esc_or_ctrl_c_never_discards_a_meeting_recording_and_only_y_does() {
         ConfirmDiscardKey::Ignore
     );
     assert_eq!(
-        confirm_discard_key(&esc, Some(crate::HELD_KEY_GAP + ms(1))),
+        confirm_discard_key(&esc, Some(crate::ui::input::HELD_KEY_GAP + ms(1))),
         ConfirmDiscardKey::Keep
     );
     assert_eq!(confirm_discard_key(&esc, None), ConfirmDiscardKey::Keep);
@@ -84,8 +91,8 @@ fn holding_esc_or_ctrl_c_never_discards_a_meeting_recording_and_only_y_does() {
         ConfirmDiscardKey::Ignore
     );
 }
+use crate::domain::Priority;
 use crate::llm::MeetingTopic;
-use crate::taskwarrior::Priority;
 use tempfile::TempDir;
 
 #[test]
@@ -730,10 +737,12 @@ fn a_lost_microphone_ends_the_meeting_recording_and_keeps_what_was_recorded() {
         &mut renderer,
         capture,
         &mut levels,
-        &ctx,
-        "Sync",
-        true,
-        &progress,
+        LiveScreen {
+            ctx: &ctx,
+            title: "Sync",
+            live_transcribe: true,
+            progress: &progress,
+        },
         ui,
     )
     .unwrap();
@@ -826,8 +835,8 @@ fn meeting_markdown_isolation_concurrent_titles_and_scoped_lookup() {
     );
 
     // Committing records the count and the UUIDs together, without duplicating UUIDs.
-    let committed = |uuid: &str| crate::taskwarrior::CommittedItem {
-        kind: crate::taskwarrior::CommittedKind::Todo,
+    let committed = |uuid: &str| crate::history::CommittedItem {
+        kind: crate::domain::CommittedKind::Todo,
         id: None,
         uuid: Some(uuid.into()),
         description: "t".into(),

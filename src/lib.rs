@@ -7,7 +7,7 @@
 //! 1. Recording: the microphone ([`audio`]) is captured and encoded as a mono 16-bit WAV.
 //! 2. Transcription: the WAV is sent to the ASR endpoint ([`asr`]).
 //! 3. Structuring: the transcript plus a snapshot of the user's open tasks, projects and tags
-//!    goes to the LLM ([`llm`]), which proposes [`taskwarrior::StructuredItem`]s. When it
+//!    goes to the LLM ([`llm`]), which proposes [`domain::StructuredItem`]s. When it
 //!    returns nothing usable, the transcript is kept as one unreviewed todo.
 //! 4. Review: the items are shown for confirmation and editing ([`ui`]), or as a `[Y/n]`
 //!    prompt with `--plain`. In interactive flows only `--yes` skips it, and without a terminal
@@ -48,39 +48,49 @@
 //! - `status_cooldown/`: per-project stamps for `status --cooldown` ([`commands`]).
 //! - `tmp/`: `$EDITOR` drafts from Review, deleted after use, or after a week when kept because
 //!   they did not parse (application editor).
+//!
+//! # Library target
+//!
+//! The library exists for the `taskvoice` binary and its integration tests. It is not a stable
+//! API and makes no compatibility promise between versions: every module is private, and the
+//! public surface is the short list of re-exports below plus a hidden `testing` module.
 
-pub mod asr;
-pub mod audio;
-pub mod capture_commit;
-pub mod cli;
-pub mod commands;
-pub mod config;
-pub mod context;
-pub mod doctor;
-pub mod domain;
-pub mod history;
-pub mod http;
-pub mod in_flight;
-pub mod init;
-pub mod install;
-pub mod kitty;
-pub mod llm;
-pub mod mcp;
-pub mod meeting;
-pub mod notify;
-pub mod perf;
+// The modules are private on purpose, so documentation links between them point at private
+// items; broken links are still errors.
+#![allow(rustdoc::private_intra_doc_links)]
+
+mod asr;
+mod audio;
+mod capture_commit;
+mod cli;
+mod commands;
+mod config;
+mod context;
+mod doctor;
+mod domain;
+mod history;
+mod http;
+mod in_flight;
+mod init;
+mod install;
+mod kitty;
+mod llm;
+mod mcp;
+mod meeting;
+mod notify;
+mod perf;
 mod planning;
-mod prompt;
+mod qa;
 mod recovery;
-pub(crate) use prompt::{poll_prompt_line, read_prompt_line};
-pub mod qa;
 mod settings;
+mod shutdown;
 mod state;
-pub mod taskwarrior;
+mod taskwarrior;
 mod text;
-pub mod toggle;
-pub mod ui;
-pub mod worker_log;
+mod toggle;
+mod tty;
+mod ui;
+mod worker_log;
 
 mod application;
 
@@ -89,134 +99,80 @@ mod application;
 #[path = "../tests/support/git.rs"]
 pub(crate) mod test_git;
 
-pub(crate) use application::capture::{
-    MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, NOTHING_HEARD_TITLE, heard_nothing, mic_warning,
-    nothing_heard_message,
-};
-pub use application::editor::{
-    EditedReviewDraft, parse_edited_document, parse_edited_items, split_editor_command,
-};
-pub(crate) use application::input::{
-    DiscardKey, LastCancelKey, answer_discard_question, drain_pending_key_events, poll_cancel_key,
-};
-#[cfg(test)]
-pub(crate) use application::input::{HELD_KEY_GAP, HELD_KEY_TIMINGS, held_key_press_times};
-pub use application::review::compute_related_hints;
-pub(crate) use application::review::{ReviewDecision, ReviewRequest, review_items_interactive};
-pub(crate) use application::workspace::spawn_workspace_prefetch_at;
-use application::{CaptureOutput, CaptureRequest};
-pub(crate) use application::{capture_clock, capture_origin, remove_in_flight};
+// ---- Public surface -------------------------------------------------------------------------
+// The library target exists for the `taskvoice` binary (src/main.rs) and the integration tests
+// under tests/. It is not a stable API and makes no compatibility promise between versions; every
+// module is private, and only the items below are public.
 
-use crate::cli::{Cli, Command};
+/// What the binary needs: the entry point and argument parser, the error types it picks hints for,
+/// and how it prints and notifies an error.
+pub use crate::application::ConfirmationRequired;
+pub use crate::asr::AsrError;
+pub use crate::audio::AudioError;
+pub use crate::cli::Cli;
+pub use crate::config::{ConfigError, default_config_path};
+pub use crate::http::ConnectFailure;
+pub use crate::llm::LlmError;
+pub use crate::notify::send_notification;
+pub use crate::taskwarrior::TaskwarriorError;
+pub use crate::ui::overlay::handle_overlay_error;
+pub use crate::ui::{sanitize_display_text, style};
+
+/// What the integration tests under `tests/` use. Hidden from the documentation and not a stable
+/// API: it changes whenever the tests need something else.
+#[doc(hidden)]
+pub mod testing {
+    pub use crate::audio::encode_mono_wav_i16;
+    pub use crate::capture_commit::{CaptureOrigin, commit_capture};
+    pub use crate::config::Config;
+    pub use crate::domain::{
+        CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate,
+    };
+    pub use crate::history::{
+        AnnotationOutcome, UndoBatch, UndoBatchReport, UndoOutcome, history_path,
+        peek_last_undo_batch,
+    };
+    pub use crate::in_flight::{InFlightCapture, processing_dir};
+    pub use crate::init::{InitEnvironment, Prompter, run_init_with};
+    pub use crate::meeting::{load_meeting_session, session_chunks_dir};
+    pub use crate::perf::load_perf_records;
+    pub use crate::recovery::store::{
+        FailedCaptureMeta, list_failed_captures, meta_path_for, read_failed_items,
+        save_failed_audio_with_meta, save_failed_items_with_meta, save_failed_transcript_with_meta,
+    };
+    pub use crate::taskwarrior::TaskwarriorClient;
+}
+
+use application::{CaptureOutput, CaptureRequest, OutputMode};
+
+use crate::cli::{Command, CommandPolicy, Signals};
 use crate::config::{Config, state_dir};
 use crate::context::resolve_context;
 use crate::doctor::DoctorOptions;
 use crate::mcp::{McpOptions, McpServer};
+use crate::shutdown::{
+    install_termination_watcher, stopped_by_signal_error, termination_requested,
+    termination_signal, work_completed,
+};
 use crate::taskwarrior::TaskwarriorClient;
-use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::ui::UiContext;
 use anyhow::bail;
 use application::capture::{run_text_flow, run_voice_flow};
 use application::commit::CaptureSource;
 use application::questions::run_ask_flow;
+use application::require_confirmation_possible;
 use application::retry::run_retry_flow;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Instant;
 
-/// The termination signal received while a watched command ran: 0 for none, else one of the
-/// codes below. See [`install_termination_watcher`].
-static TERMINATION_SIGNAL: AtomicU8 = AtomicU8::new(0);
-const RECEIVED_SIGTERM: u8 = 1;
-const RECEIVED_SIGHUP: u8 = 2;
-const RECEIVED_SIGINT: u8 = 3;
-
-/// Set once a command has already completed its primary effect and delivered its result, so a
-/// late signal (such as closing a Kitty overlay window while reading the receipt) does not turn
-/// success into an error.
-static WORK_COMPLETED: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn mark_work_completed() {
-    WORK_COMPLETED.store(true, Ordering::Relaxed);
-}
-
-fn work_completed() -> bool {
-    WORK_COMPLETED.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Lets a test act as if a termination signal arrived, without signalling the process.
-    static TEST_TERMINATION_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A command refused to act without a confirmation it could not ask for (no terminal, or
-/// `--json`). The message says what was refused and to pass `--yes`.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct ConfirmationRequired(pub String);
-
-/// `Err` when a capture run (`what` it would do) would end in Review without any way to confirm
-/// it: no `--yes`, and either `--json` or no terminal to ask on. Checked before the microphone,
-/// ASR or LLM are used, so nothing is spent on a result that would be refused; Review keeps
-/// the same check as a backstop.
-fn require_confirmation_possible(
-    cli: &Cli,
-    ui: UiContext,
-    what: &str,
-) -> Result<(), ConfirmationRequired> {
-    if cli.yes {
-        return Ok(());
-    }
-    let reason = if cli.json {
-        "`--json` output has no interactive review"
-    } else if !ui.can_prompt {
-        "there is no terminal to review on (stdin or stderr is not a terminal)"
-    } else {
-        return Ok(());
-    };
-    Err(ConfirmationRequired(format!(
-        "refusing to {what}: {reason}, so the proposed items could not be confirmed (pass --yes to commit them without review)"
-    )))
-}
-
-pub async fn run(cli: Cli) -> anyhow::Result<()> {
-    run_with_start(cli, Instant::now()).await
-}
-
-pub async fn run_with_start(cli: Cli, process_start: Instant) -> anyhow::Result<()> {
-    let mut notify_enabled = !cli.no_notify;
-    run_with_start_and_notify(cli, process_start, &mut notify_enabled).await
-}
-
-pub async fn run_with_start_and_notify(
-    cli: Cli,
-    process_start: Instant,
-    notify_out: &mut bool,
-) -> anyhow::Result<()> {
-    WORK_COMPLETED.store(false, Ordering::Relaxed);
-    // Handle `taskvoice init` BEFORE strict `Config::load` so a broken/missing `--config`
-    // never prevents the onboarding wizard from launching.
-    if matches!(cli.command, Some(Command::Init)) {
-        let ui = UiContext::detect(cli.plain, cli.json, false);
-        let _signals = install_termination_watcher();
-        return init::run_init(cli.config.as_deref(), ui.stdout_color);
-    }
-    // `taskvoice config` also runs before loading, so it can repair a file that does not load;
-    // `taskvoice trust` does not depend on the config either.
-    if let Some(Command::Config(args)) = &cli.command {
-        let ui = UiContext::detect(cli.plain, cli.json, false);
-        return settings::run_config_command(&args.action, &cli, ui);
-    }
-    if let Some(Command::Trust(args)) = &cli.command {
-        let ui = UiContext::detect(cli.plain, cli.json, false);
-        let _signals = install_termination_watcher();
-        let result = settings::run_trust_command(args, &cli, ui);
-        return match termination_signal() {
-            Some(signal) if result.is_ok() => bail!("stopped by {signal}"),
-            _ => result,
-        };
+/// Run the command `cli` describes. `notify_out` receives whether notifications are enabled
+/// (config and `--no-notify`), so the caller can notify about an error the same way.
+pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
+    shutdown::begin_run();
+    let policy = cli.policy();
+    if policy.before_config {
+        return run_before_config(&cli, policy.signals);
     }
 
     let loaded = Config::load(cli.config.as_deref())?;
@@ -227,16 +183,16 @@ pub async fn run_with_start_and_notify(
     let state = state_dir()?;
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ui = UiContext::detect(cli.plain, cli.json, cfg.ui.animations);
+    let mode = OutputMode::of(&cli);
     report_config_warnings(&loaded.warnings, &cli, &state, ui);
     let notify_enabled = cfg.behavior.notify && !cli.no_notify;
     *notify_out = notify_enabled;
 
-    let sigterm_rx = if installs_termination_watcher(cli.command.as_ref()) {
-        Some(install_termination_watcher())
-    } else {
-        None
-    };
-    settings::confirm_repository_text(&cfg, &cli, &cwd, &state, ui)?;
+    let sigterm_rx =
+        installs_termination_watcher(cli.command.as_ref()).then(install_termination_watcher);
+    if policy.asks_about_repository_text {
+        settings::confirm_repository_text(&cfg, mode, &cwd, &state, ui)?;
+    }
     if termination_requested() {
         return Err(stopped_by_signal_error());
     }
@@ -246,19 +202,20 @@ pub async fn run_with_start_and_notify(
         state_dir: &state,
         cwd: &cwd,
         explicit_project: cli.project.as_deref(),
+        no_project: cli.no_project,
         explicit_instructions: cli.instructions.as_deref(),
-        process_start,
+        allow_fallback: cli.allow_fallback,
         captured_at: None,
     };
     let output = CaptureOutput {
-        cli: &cli,
+        mode,
         ui,
         notify_enabled,
     };
 
     let result = match &cli.command {
         None | Some(Command::Record(_)) => {
-            require_confirmation_possible(&cli, ui, "record")?;
+            require_confirmation_possible(mode, ui, "record")?;
             let file = match &cli.command {
                 Some(Command::Record(args)) => args.file.as_deref().or(cli.file.as_deref()),
                 _ => cli.file.as_deref(),
@@ -267,36 +224,16 @@ pub async fn run_with_start_and_notify(
                 .await
                 .map(|_| ())
         }
-        Some(Command::Meeting(args)) => {
-            meeting::run_meeting_command(
-                &cfg,
-                &state,
-                &cwd,
-                args,
-                &cli,
-                ui,
-                notify_enabled,
-                process_start,
-            )
-            .await
-        }
+        Some(Command::Meeting(args)) => meeting::run_meeting_command(request, output, args).await,
         Some(Command::Text(args)) => {
-            require_confirmation_possible(&cli, ui, "structure the text")?;
+            require_confirmation_possible(mode, ui, "structure the text")?;
             run_text_flow(request, output, args).await.map(|_| ())
         }
-        Some(Command::Add(args)) => {
-            commands::run_quick_add_flow(&cfg, &state, &cwd, args, &cli, ui, notify_enabled)
-        }
-        Some(Command::Note(args)) => {
-            commands::run_quick_note_flow(&cfg, &state, &cwd, args, &cli, ui, notify_enabled)
-        }
-        Some(Command::Today(args)) => commands::run_today_flow(&cfg, &state, &cwd, args, &cli, ui),
-        Some(Command::Triage(args)) => {
-            commands::run_triage_flow(&cfg, &state, &cwd, args, &cli, ui)
-        }
-        Some(Command::Done(args)) => {
-            commands::run_done_flow(&cfg, &state, &cwd, args, &cli, ui, notify_enabled)
-        }
+        Some(Command::Add(args)) => commands::run_quick_add_flow(request, output, args),
+        Some(Command::Note(args)) => commands::run_quick_note_flow(request, output, args),
+        Some(Command::Today(args)) => commands::run_today_flow(request, output, args),
+        Some(Command::Triage(args)) => commands::run_triage_flow(request, output, args),
+        Some(Command::Done(args)) => commands::run_done_flow(request, output, args),
         Some(Command::Toggle(args)) => {
             let effective_cwd = args.cwd.as_deref().unwrap_or(&cwd);
             let outcome = toggle::run_toggle(
@@ -350,21 +287,13 @@ pub async fn run_with_start_and_notify(
             .await
         }
         Some(Command::Ask(args)) => run_ask_flow(request, output, args).await.map(|_| ()),
-        Some(Command::Findings(args)) => {
-            commands::run_findings_flow(&cfg, &state, &cwd, args, &cli, ui)
-        }
-        Some(Command::Status(args)) => {
-            commands::run_status_flow(&cfg, &state, &cwd, args, &cli, ui)
-        }
-        Some(Command::Digest(args)) => {
-            commands::run_digest_flow(&cfg, &state, &cwd, args, &cli, ui).await
-        }
-        Some(Command::Perf(args)) => commands::run_perf_flow(&state, args, &cli, ui),
-        Some(Command::Undo(args)) => commands::run_undo_flow(&cfg, &state, &cwd, args, &cli, ui),
+        Some(Command::Findings(args)) => commands::run_findings_flow(request, output, args),
+        Some(Command::Status(args)) => commands::run_status_flow(request, output, args),
+        Some(Command::Digest(args)) => commands::run_digest_flow(request, output, args).await,
+        Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),
+        Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
         Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,
-        Some(Command::Context(args)) => {
-            commands::run_context_flow(&cfg, &state, &cwd, args, &cli, ui)
-        }
+        Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
         Some(Command::Mcp(args)) => {
             let tw = TaskwarriorClient::default();
             let server = McpServer::new(cfg, state.clone(), cwd, cli.project.clone(), tw)
@@ -382,7 +311,7 @@ pub async fn run_with_start_and_notify(
             }
         }
         Some(Command::Init | Command::Config(_) | Command::Trust(_)) => {
-            unreachable!("handled before Config::load")
+            unreachable!("runs before Config::load")
         }
         Some(Command::Doctor(args)) => {
             // The repository's `.taskvoice.toml` warning and the notice about its unapproved
@@ -431,20 +360,41 @@ pub async fn run_with_start_and_notify(
     };
 
     // The caller prints the error next: not to a terminal that closed meanwhile.
-    ui::tty::notice_hangup();
-    if cli.sends_repository_text() {
-        settings::report_withheld_repository_text(&cli, &state, ui);
+    tty::notice_hangup();
+    if policy.sends_repository_text {
+        settings::report_withheld_repository_text(policy.detached, &state, ui);
     }
+    stopped_by_signal(result, policy.signals)
+}
 
-    // A command stopped by a signal did not finish what it was asked to do. `mcp` is the
-    // exception (SIGTERM is normal shutdown), and commands that already completed their work and
-    // delivered output are not turned into failures if a signal arrives during overlay pause.
+/// `init`, `config` and `trust` run before the config loads: `init` must start with a missing
+/// or broken `--config`, `config` can repair a file that does not load, and `trust` does not
+/// depend on it.
+fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
+    let ui = UiContext::detect(cli.plain, cli.json, false);
+    let mode = OutputMode::of(cli);
+    let _signals = signals.watched().then(install_termination_watcher);
+    let result = match &cli.command {
+        Some(Command::Init) => init::run_init(cli.config.as_deref(), ui.stdout_color),
+        Some(Command::Config(args)) => {
+            settings::run_config_command(&args.action, cli.config.as_deref(), mode, ui)
+        }
+        Some(Command::Trust(args)) => settings::run_trust_command(args, mode, ui),
+        _ => unreachable!("only init, config and trust run before the config loads"),
+    };
+    stopped_by_signal(result, signals)
+}
+
+/// A command stopped by a signal did not finish what it was asked to do, unless it handles the
+/// signal itself (`init`) or the signal is its normal shutdown (`mcp`). Commands that already
+/// completed their work and delivered output are not turned into failures if a signal arrives
+/// during the overlay pause.
+fn stopped_by_signal(result: anyhow::Result<()>, signals: Signals) -> anyhow::Result<()> {
+    if signals == Signals::HandledByCommand {
+        return result;
+    }
     match termination_signal() {
-        Some(signal)
-            if result.is_ok()
-                && !work_completed()
-                && !matches!(cli.command, Some(Command::Mcp(_))) =>
-        {
+        Some(signal) if signals == Signals::Stop && result.is_ok() && !work_completed() => {
             bail!("stopped by {signal}")
         }
         _ => result,
@@ -511,112 +461,19 @@ enum ConfigWarningDestination {
 }
 
 fn config_warning_destination(cli: &Cli) -> ConfigWarningDestination {
-    match &cli.command {
-        Some(Command::CaptureWorker(_)) => ConfigWarningDestination::WorkerLog,
-        Some(Command::Status(args)) if args.oneline => ConfigWarningDestination::NotPrinted,
-        Some(Command::Doctor(_)) => ConfigWarningDestination::NotPrinted,
-        _ if cli.json => ConfigWarningDestination::NotPrinted,
-        _ => ConfigWarningDestination::Stderr,
+    let policy = cli.policy();
+    if policy.detached {
+        ConfigWarningDestination::WorkerLog
+    } else if !policy.prints_config_warnings || cli.json {
+        ConfigWarningDestination::NotPrinted
+    } else {
+        ConfigWarningDestination::Stderr
     }
 }
 
-/// Whether `command` gets the SIGTERM/SIGHUP watcher: every command that puts the terminal in raw
-/// mode or holds a capture, plus the stdio MCP server, so a signal ends them through their normal
-/// exit path (terminal restored, capture preserved) instead of killing the process. The hotkey
-/// worker installs its own handlers. Direct writes also need a chance to persist the receipt.
+/// Whether `command` gets the SIGTERM/SIGHUP watcher, see [`Signals`].
 fn installs_termination_watcher(command: Option<&Command>) -> bool {
-    matches!(
-        command,
-        None | Some(
-            Command::Record(_)
-                | Command::Text(_)
-                | Command::Retry(_)
-                | Command::Meeting(_)
-                | Command::Ask(_)
-                | Command::Add(_)
-                | Command::Note(_)
-                | Command::Undo(_)
-                | Command::Done(_)
-                | Command::Today(_)
-                | Command::Triage(_)
-                | Command::Doctor(_)
-                | Command::Mcp(_)
-        )
-    )
-}
-
-/// Catch SIGTERM, SIGHUP and SIGINT instead of dying: the flows poll [`termination_requested`]
-/// and end through their normal exit path (terminal restored, in-flight writes finished and
-/// recorded, unstarted captures preserved). The receiver fires on the first of them, for servers
-/// that wait instead of polling. A terminal that closes without sending SIGHUP counts as one
-/// ([`ui::tty`] watches for it).
-fn install_termination_watcher() -> tokio::sync::watch::Receiver<bool> {
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    TERMINATION_SIGNAL.store(0, Ordering::Relaxed);
-    ui::tty::watch_for_hangup();
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        for (kind, code) in [
-            (SignalKind::terminate(), RECEIVED_SIGTERM),
-            (SignalKind::hangup(), RECEIVED_SIGHUP),
-            (SignalKind::interrupt(), RECEIVED_SIGINT),
-        ] {
-            if let Ok(mut sig) = signal(kind) {
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    sig.recv().await;
-                    let _ = TERMINATION_SIGNAL.compare_exchange(
-                        0,
-                        code,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                    let _ = tx.send(true);
-                });
-            }
-        }
-    }
-    rx
-}
-
-/// The termination signal (`SIGTERM`, `SIGHUP`, or `SIGINT`) this process received, if any.
-pub fn termination_signal() -> Option<&'static str> {
-    let signal = match TERMINATION_SIGNAL.load(Ordering::Relaxed) {
-        RECEIVED_SIGTERM => Some("SIGTERM"),
-        RECEIVED_SIGHUP => Some("SIGHUP"),
-        RECEIVED_SIGINT => Some("SIGINT"),
-        _ => None,
-    };
-    match signal {
-        // A signal often comes with a closed terminal (SIGHUP always does). Notice that before
-        // the exit path writes to it.
-        Some(_) => {
-            ui::tty::notice_hangup();
-            signal
-        }
-        // A closed terminal ends the command like the SIGHUP that usually comes with it, also
-        // when it was not the controlling terminal (see `ui::tty`).
-        None if ui::tty::terminal_hung_up() => Some("SIGHUP"),
-        None => None,
-    }
-}
-
-/// True once SIGTERM or SIGHUP arrived: the running flow should stop and preserve its capture.
-pub(crate) fn termination_requested() -> bool {
-    #[cfg(test)]
-    if TEST_TERMINATION_REQUESTED.with(std::cell::Cell::get) {
-        return true;
-    }
-    termination_signal().is_some()
-}
-
-/// The error a flow ends with when a termination signal stopped it.
-fn stopped_by_signal_error() -> anyhow::Error {
-    anyhow::anyhow!(
-        "stopped by {}",
-        termination_signal().unwrap_or("a termination signal")
-    )
+    CommandPolicy::of(command).signals.watched()
 }
 
 #[cfg(test)]

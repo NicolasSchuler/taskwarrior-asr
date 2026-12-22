@@ -1,19 +1,22 @@
+use crate::application::require_confirmation_possible;
+use crate::audio::speech::heard_nothing;
 use crate::audio::{AudioCapture, AudioCaptureResult};
 use crate::capture_commit::CaptureOrigin;
 use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
+use crate::domain::{ItemKind, Priority, StructuredItem};
 use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::perf::RunMetrics;
 use crate::recovery::store::{FailedCapture, list_failed_captures, read_failed_meta};
-use crate::taskwarrior::{ItemKind, Priority, StructuredItem, TaskwarriorClient, TwTask};
+use crate::shutdown::TEST_TERMINATION_REQUESTED;
+use crate::taskwarrior::{TaskwarriorClient, TwTask};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::{TerminalGuard, UiContext};
 use crate::{
-    ConfigWarningDestination, TEST_TERMINATION_REQUESTED, audio, config_warning_destination,
-    in_flight, installs_termination_watcher, report_config_warnings, require_confirmation_possible,
-    worker_log,
+    ConfigWarningDestination, audio, config_warning_destination, in_flight,
+    installs_termination_watcher, report_config_warnings, worker_log,
 };
 use clap::Parser;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -26,10 +29,10 @@ use std::time::{Duration, Instant};
 use super::capture::*;
 use super::commit::*;
 use super::editor::*;
-use super::input::*;
 use super::review::*;
 use super::workspace::*;
 use super::*;
+use crate::ui::input::*;
 
 #[test]
 fn every_command_that_enters_raw_mode_or_holds_a_capture_gets_the_signal_watcher() {
@@ -165,6 +168,7 @@ impl RecordingHarness {
                 shared_http: &build_http_client(15).unwrap(),
                 prefetch_handle: prefetch,
                 allow_rerecord: true,
+                allow_fallback: cli.allow_fallback,
                 recording: Recording {
                     bytes: wav,
                     filename: "audio.wav".into(),
@@ -174,9 +178,9 @@ impl RecordingHarness {
                     input: ProcessingInput::Microphone(Duration::from_millis(100)),
                 },
             },
-            RunMetrics::new("voice", Instant::now()),
+            RunMetrics::new("voice"),
             CaptureOutput {
-                cli: &cli,
+                mode: OutputMode::of(&cli),
                 ui,
                 notify_enabled: false,
             },
@@ -363,7 +367,11 @@ fn a_capture_that_could_not_be_confirmed_is_refused_before_it_starts() {
     };
     let check = |args: &[&str], can_prompt: bool| {
         let cli = Cli::try_parse_from(args).unwrap();
-        require_confirmation_possible(&cli, ui_for(can_prompt), "structure the text")
+        require_confirmation_possible(
+            OutputMode::of(&cli),
+            ui_for(can_prompt),
+            "structure the text",
+        )
     };
 
     let err = check(&["taskvoice", "text", "x", "--json"], true).unwrap_err();

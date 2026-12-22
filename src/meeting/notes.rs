@@ -3,8 +3,8 @@
 use super::{MeetingRecord, SessionLock, format_human_duration, format_offset_ts};
 use crate::config::{Config, home_dir};
 use crate::context::{ResolvedContext, resolve_safe_repo_path};
+use crate::domain::ItemKind;
 use crate::state::{ensure_private_dir, write_file_atomic_preserving_mode};
-use crate::taskwarrior::ItemKind;
 use crate::ui::sanitize_display_text;
 use anyhow::{Context, bail};
 use chrono::Local;

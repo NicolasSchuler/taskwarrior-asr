@@ -2,9 +2,11 @@
 mod support;
 use std::fs;
 use support::*;
-use taskvoice::taskwarrior::{
-    CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, TaskwarriorClient,
-    TaskwarriorError, UndoOutcome, history_path, peek_last_undo_batch,
+use taskvoice::TaskwarriorError;
+use taskvoice::testing::TaskwarriorClient;
+use taskvoice::testing::{
+    CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, UndoOutcome,
+    history_path, peek_last_undo_batch,
 };
 
 fn isolated() -> (IsolatedEnv, TaskwarriorClient) {
@@ -185,7 +187,7 @@ fn uncertain_annotations_and_failed_post_reads_keep_acknowledged_writes() {
     let journal = peek_last_undo_batch(state).unwrap().unwrap().batch;
     assert_eq!(
         journal.items[0].undo.as_ref().unwrap().follow_up_notes,
-        [taskvoice::history::AnnotationOutcome::Unknown]
+        [taskvoice::testing::AnnotationOutcome::Unknown]
     );
     let rows = env.export();
     assert_eq!(rows[0]["priority"], "H");
@@ -357,7 +359,7 @@ fn optional_and_primary_annotation_failures_have_different_results() {
     assert_eq!(batch.items[0].annotation, None);
     assert_eq!(
         batch.items[0].undo.as_ref().unwrap().follow_up_notes,
-        [taskvoice::history::AnnotationOutcome::Rejected]
+        [taskvoice::testing::AnnotationOutcome::Rejected]
     );
     tw.undo_last_batch(state).unwrap().unwrap();
     assert_eq!(
@@ -767,7 +769,7 @@ fn row(env: &IsolatedEnv, uuid: &str) -> serde_json::Value {
         .unwrap()
 }
 
-fn assert_saved_with_hook_warning(batch: &taskvoice::taskwarrior::UndoBatch) {
+fn assert_saved_with_hook_warning(batch: &taskvoice::testing::UndoBatch) {
     assert!(batch.undo_available(), "{batch:?}");
     let warning = batch.items[0].warning.as_deref().unwrap_or_default();
     assert!(
@@ -820,7 +822,7 @@ fn targeted_writes_saved_before_a_failing_hook_are_recorded_once_and_undone() {
     assert_saved_with_hook_warning(&batch);
     assert_eq!(
         batch.items[0].undo.as_ref().unwrap().follow_up_notes,
-        [taskvoice::history::AnnotationOutcome::Applied]
+        [taskvoice::testing::AnnotationOutcome::Applied]
     );
     let done = row(&env, &uuid);
     assert_eq!(done["status"], "completed");
@@ -868,7 +870,7 @@ fn creations_saved_before_a_failing_hook_are_recorded_with_their_notes() {
     assert_saved_with_hook_warning(&batch);
     assert_eq!(
         batch.items[0].undo.as_ref().unwrap().follow_up_notes,
-        [taskvoice::history::AnnotationOutcome::Applied]
+        [taskvoice::testing::AnnotationOutcome::Applied]
     );
     let uuid = batch.items[0].uuid.clone().unwrap();
     assert_eq!(env.export().len(), 1);

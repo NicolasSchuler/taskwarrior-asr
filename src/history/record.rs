@@ -9,11 +9,12 @@ use uuid::Uuid;
 use super::effects::WriteVerdict;
 use super::{
     AnnotationOutcome, CommittedItem, CreationSnapshot, PriorTaskState, UndoBatch, UndoEffect,
-    UndoStep, effects, journal, plan::plan_direct, plan_batch,
+    UndoStep, effects, journal, plan::plan_direct,
 };
 use crate::domain::{
     CommitOptions, CommittedKind, DirectChange, Operation, PatchField, StructuredItem,
 };
+use crate::planning::plan_batch;
 use crate::taskwarrior::{
     ExportedTask, FailedExit, TaskwarriorClient, TaskwarriorError as Error, TwTask,
     project_matches_scope,
@@ -23,7 +24,7 @@ use crate::taskwarrior::{
 const READ_BACK_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn check_before_write() -> Result<(), Error> {
-    if crate::termination_requested() {
+    if crate::shutdown::termination_requested() {
         return Err(Error::Cancelled);
     }
     Ok(())
@@ -568,6 +569,7 @@ impl CommittedItem {
 
 impl TaskwarriorClient {
     /// For compatibility with callers supplying their own journal.
+    #[cfg(test)]
     pub(super) fn unrecorded(&self, mut operation: Operation) -> Result<CommittedItem, Error> {
         let prior = self.pin_targets(std::slice::from_mut(&mut operation), None)?;
         let mut result = self.write_item(&operation, prior)?;

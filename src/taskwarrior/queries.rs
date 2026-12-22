@@ -27,7 +27,7 @@ impl TaskwarriorClient {
     /// them, so the cutoff is also passed to Taskwarrior to keep the export small. That filter
     /// starts a day early, so that no time-zone or rounding difference in Taskwarrior's date
     /// handling can leave a task out; the cutoff applied here afterwards decides.
-    pub fn export_completed_since(
+    pub(crate) fn export_completed_since(
         &self,
         project: Option<&str>,
         tag: Option<&str>,
@@ -163,23 +163,8 @@ impl TaskwarriorClient {
         }))
     }
 
-    /// Resolve a numeric ID or UUID to `(canonical_uuid, id, description)`.
-    pub fn resolve_task_identity(
-        &self,
-        id_or_uuid: &str,
-    ) -> Result<(String, Option<u64>, String), TaskwarriorError> {
-        let validated = validate_task_identifier(id_or_uuid)?;
-        if let Some(task) = self.fetch_task(&validated)? {
-            return Ok((task.uuid, task.id.filter(|&v| v > 0), task.description));
-        }
-        Err(TaskwarriorError::CommandFailed {
-            code: Some(1),
-            stderr: format!("task `{validated}` not found"),
-        })
-    }
-
     /// List existing projects from Taskwarrior.
-    pub fn list_projects(&self) -> Result<Vec<String>, TaskwarriorError> {
+    pub(crate) fn list_projects(&self) -> Result<Vec<String>, TaskwarriorError> {
         Ok(self
             .run_read_query("_projects")?
             .lines()
@@ -190,7 +175,7 @@ impl TaskwarriorClient {
     }
 
     /// List existing tags from Taskwarrior (excluding virtual tags).
-    pub fn list_tags(&self) -> Result<Vec<String>, TaskwarriorError> {
+    pub(crate) fn list_tags(&self) -> Result<Vec<String>, TaskwarriorError> {
         Ok(self
             .run_read_query("_tags")?
             .lines()
@@ -231,7 +216,7 @@ impl TaskwarriorClient {
     }
 
     /// Summarize pending/active/overdue/waiting/stale counts grouped by project across all projects.
-    pub fn project_summaries(&self) -> Result<Vec<ProjectSummaryRow>, TaskwarriorError> {
+    pub(crate) fn project_summaries(&self) -> Result<Vec<ProjectSummaryRow>, TaskwarriorError> {
         let tasks = self.export_open_tasks(None)?;
         let now = Utc::now();
         let mut map: HashMap<String, ProjectSummaryRow> = HashMap::new();

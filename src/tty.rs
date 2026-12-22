@@ -8,7 +8,7 @@
 //! signal.
 //!
 //! A hang-up is handled once, by whichever notices it first: [`poll_event`] before it calls
-//! crossterm, the prompt reader ([`crate::prompt`]), a termination signal ([`notice_hangup`]),
+//! crossterm, the prompt reader ([`crate::ui::input`]), a termination signal ([`notice_hangup`]),
 //! or the watch thread started by [`watch_for_hangup`]. A screen spends most of its time waiting
 //! inside crossterm, so usually the watch thread notices first and frees that call within
 //! 100 ms. Handling it means:
@@ -27,7 +27,7 @@ use crossterm::event::{self, Event};
 
 /// Wait up to `timeout` for a terminal event, like `crossterm::event::poll`. Once the terminal
 /// has hung up this returns `Ok(false)` after waiting at most `timeout`, so the caller's loop
-/// sees the termination signal ([`crate::termination_requested`]) without spinning.
+/// sees the termination signal ([`crate::shutdown::termination_requested`]) without spinning.
 pub(crate) fn poll_event(timeout: Duration) -> io::Result<bool> {
     if notice_hangup() {
         std::thread::sleep(timeout.min(imp::WATCH_INTERVAL));

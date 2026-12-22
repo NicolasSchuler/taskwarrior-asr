@@ -8,9 +8,10 @@
 //! result. Each stream is coloured only when it is itself a terminal. Text that came from speech,
 //! the LLM or Taskwarrior must pass through [`sanitize_display_text`] before it is drawn.
 
+pub(crate) mod input;
 mod layout;
+pub mod overlay;
 pub mod renderer;
-pub(crate) mod tty;
 pub mod views;
 pub mod waveform;
 
@@ -23,6 +24,7 @@ use crossterm::event::{
 use crossterm::{cursor, execute, terminal};
 
 use crate::kitty;
+use crate::tty;
 
 static SUPPORTS_KBD_ENHANCEMENT: OnceLock<bool> = OnceLock::new();
 
@@ -129,10 +131,6 @@ impl UiContext {
         self.current_size().0
     }
 
-    pub fn current_height(&self) -> usize {
-        self.current_size().1
-    }
-
     /// The terminal's current columns and rows (see [`usable_size`]).
     pub fn current_size(&self) -> (usize, usize) {
         match terminal::size() {
@@ -141,7 +139,8 @@ impl UiContext {
         }
     }
 
-    pub fn plain_for_tests(width: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn plain_for_tests(width: usize) -> Self {
         Self {
             color: false,
             stdout_color: false,
@@ -155,7 +154,8 @@ impl UiContext {
         }
     }
 
-    pub fn styled_for_tests(width: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn styled_for_tests(width: usize) -> Self {
         Self {
             color: true,
             stdout_color: true,
@@ -179,7 +179,7 @@ pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
 /// by stripping ANSI CSI/OSC sequences and C0/C1 control characters so external text can never
 /// inject escape codes, fake frames, or extra line breaks into inline terminal rendering.
 pub fn sanitize_display_text(raw: &str) -> String {
-    let stripped = layout::strip_ansi(raw);
+    let stripped = crate::text::strip_ansi(raw);
     let mut out = String::with_capacity(stripped.len());
     for c in stripped.chars() {
         match c {
@@ -288,7 +288,7 @@ impl TerminalGuard {
     }
 
     /// Explicitly restore terminal state before invoking an external program like `$EDITOR`.
-    /// Nothing is sent once the terminal has hung up (see `ui::tty`): there is no
+    /// Nothing is sent once the terminal has hung up (see `tty`): there is no
     /// terminal left to restore, and crossterm would fall back to another one (`/dev/tty`).
     pub fn restore(&mut self) {
         if tty::terminal_hung_up() {

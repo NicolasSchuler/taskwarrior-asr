@@ -16,13 +16,16 @@ use chrono::{DateTime, Local};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::domain::{CommitOptions, CommittedKind, ItemKind, Priority, StructuredItem};
+use crate::history::CommittedItem;
 use crate::meeting::{MeetingListEntry, MeetingRecord, format_human_duration};
+use crate::planning::plan_batch;
 use crate::taskwarrior::{
-    CommitOptions, CommittedItem, CommittedKind, ItemKind, Priority, StructuredItem, TwTask,
-    format_dated_due_pill, format_due_pill, plan_batch, preview_operation, short_id,
+    TwTask, format_dated_due_pill, format_due_pill, preview_operation, short_id,
 };
 use crate::text::search::SearchQuery;
-use crate::ui::renderer::{SelectionFrame, strip_ansi};
+use crate::text::strip_ansi;
+use crate::ui::renderer::SelectionFrame;
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -34,6 +37,10 @@ pub enum PipelineStage {
     Transcribing,
     Structuring,
     Review,
+    #[expect(
+        dead_code,
+        reason = "no capture flow reports a committing stage yet; package 2f decides"
+    )]
     Committing,
 }
 
@@ -139,14 +146,6 @@ impl ReviewViewState {
             audio_stages: true,
             confirm_discard: false,
         }
-    }
-
-    pub fn reset_for(&mut self, item_count: usize) {
-        self.selected = self.selected.min(item_count.saturating_sub(1));
-        self.skipped = vec![false; item_count];
-        self.related_hints.resize(item_count, None);
-        self.target_tasks.resize(item_count, None);
-        self.unresolved_targets.resize(item_count, false);
     }
 
     pub fn sync_after_edit(&mut self, item_count: usize) {
@@ -494,6 +493,7 @@ pub fn render_structuring_frame(
 /// of at most `state.max_visible_cards` cards around the selection, and a key-hint bar that fits
 /// `width` columns.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn render_review_frame(
     transcript: Option<&str>,
     items: &[StructuredItem],
@@ -1493,6 +1493,7 @@ pub fn render_today_selection(
 /// The one-task-at-a-time view for `taskvoice triage`, with a key-hint bar
 /// fitting `width` columns.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn render_triage_frame(
     task: &TwTask,
     index: usize,
@@ -1705,6 +1706,7 @@ pub use crate::doctor::CheckStatus;
 
 /// Original public input format for `render_doctor_frame`.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct DoctorRow {
     pub label: String,
     pub status: CheckStatus,
@@ -1716,6 +1718,7 @@ const DOCTOR_DETAIL_COLUMN: usize = 24;
 
 /// Render the animated `taskvoice doctor` checklist frame. Details longer than the space left in
 /// `width` columns wrap at word boundaries, continuing under the detail column.
+#[cfg(test)]
 pub fn render_doctor_frame(
     rows: &[DoctorRow],
     tick: usize,
@@ -2235,7 +2238,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use crate::taskwarrior::TwAnnotation;
-    use crate::ui::renderer::strip_ansi;
 
     #[test]
     fn typed_input_header_shows_only_the_stages_that_happen() {

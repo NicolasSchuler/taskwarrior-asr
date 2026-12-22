@@ -20,8 +20,8 @@ use support::{IsolatedEnv, task_installed};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
-use taskvoice::audio::encode_mono_wav_i16;
-use taskvoice::toggle::{FailedCaptureMeta, meta_path_for, save_failed_audio_with_meta};
+use taskvoice::testing::encode_mono_wav_i16;
+use taskvoice::testing::{FailedCaptureMeta, meta_path_for, save_failed_audio_with_meta};
 
 struct BodyBytesContains(Vec<u8>);
 
@@ -755,7 +755,7 @@ meetings_dir = ".taskvoice/meetings"
     let tx_res: Value = serde_json::from_slice(&tx_out.stdout).unwrap();
     let design_id = tx_res["meeting"]["id"].as_str().unwrap().to_string();
     assert!(tx_res["committed_batch"].is_null());
-    let runs = taskvoice::perf::load_perf_records(&env.state_dir);
+    let runs = taskvoice::testing::load_perf_records(&env.state_dir);
     assert_eq!(
         runs.last().unwrap().task_calls,
         3,
@@ -998,7 +998,7 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
     let list_failed_json: Value = serde_json::from_slice(&list_failed.stdout).unwrap();
     let meeting_id = list_failed_json[0]["id"].as_str().unwrap().to_string();
     let chunk_wav =
-        taskvoice::meeting::session_chunks_dir(&env.state_dir, &meeting_id).join("chunk_0000.wav");
+        taskvoice::testing::session_chunks_dir(&env.state_dir, &meeting_id).join("chunk_0000.wav");
     assert!(chunk_wav.exists(), "failed chunk WAV should be retained");
 
     // 2. Reprocess from repo B with working ASR & LLM (using --all to target repo A's meeting from repo B).
@@ -1936,7 +1936,7 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
     assert_eq!(retry_json[0]["meta"]["project"], "paper.ablation");
     assert_eq!(retry_json[0]["meta"]["meeting_id"], meeting_id.as_str());
     let saved = PathBuf::from(retry_json[0]["path"].as_str().unwrap());
-    let saved_descriptions: Vec<String> = taskvoice::toggle::read_failed_items(&saved)
+    let saved_descriptions: Vec<String> = taskvoice::testing::read_failed_items(&saved)
         .unwrap()
         .into_iter()
         .map(|i| i.description)
@@ -2355,7 +2355,7 @@ async fn sighup_during_text_structuring_exits_non_zero_instead_of_dying() {
 
 #[test]
 fn retry_never_sees_a_capture_still_being_processed_but_recovers_one_whose_process_died() {
-    use taskvoice::in_flight::{InFlightCapture, processing_dir};
+    use taskvoice::testing::{InFlightCapture, processing_dir};
 
     let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
     let listed = |env: &IsolatedEnv| -> Vec<Value> {
@@ -2461,7 +2461,7 @@ exec task "$@"
             .unwrap();
         assert!(out.status.success(), "{args:?} {out:?}");
         let calls = fs::read_to_string(log).unwrap();
-        let records = taskvoice::perf::load_perf_records(&env.state_dir);
+        let records = taskvoice::testing::load_perf_records(&env.state_dir);
         let rec = records.last().unwrap();
         assert_eq!(rec.task_calls, calls.lines().count(), "{args:?} {calls}");
         assert!(rec.ms.snapshot.is_some());
@@ -2864,7 +2864,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         source_annotation: None,
         captured_at: None,
     };
-    let saved = taskvoice::toggle::save_failed_transcript_with_meta(
+    let saved = taskvoice::testing::save_failed_transcript_with_meta(
         &env.state_dir,
         "Check unnamed drop confirmation",
         Some(&meta),
@@ -2910,7 +2910,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
     assert!(!saved.exists());
 
     // `retry --no-project` overrides a saved project.
-    let _saved_proj = taskvoice::toggle::save_failed_transcript_with_meta(
+    let _saved_proj = taskvoice::testing::save_failed_transcript_with_meta(
         &env.state_dir,
         "Retry without project override",
         Some(&meta),
@@ -2950,7 +2950,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         source_annotation: None,
         captured_at: None,
     };
-    let _saved_global = taskvoice::toggle::save_failed_transcript_with_meta(
+    let _saved_global = taskvoice::testing::save_failed_transcript_with_meta(
         &env.state_dir,
         "Retry stays global",
         Some(&global_meta),

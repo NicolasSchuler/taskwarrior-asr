@@ -271,7 +271,7 @@ exit 0
     while !env.repo.join("calls").exists() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let during = taskvoice::meeting::load_meeting_session(&env.state_dir, id).unwrap();
+    let during = taskvoice::testing::load_meeting_session(&env.state_dir, id).unwrap();
     let competing = run(&args);
     let deleting = run(&["meeting", "delete", id, "--yes", "--delete-markdown"]);
     fs::write(env.repo.join("release"), "").unwrap();

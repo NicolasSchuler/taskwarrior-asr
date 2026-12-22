@@ -11,16 +11,17 @@ use chrono::{Days, Local, NaiveDate};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::load_today_tasks;
-use crate::taskwarrior::{
-    CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, TaskwarriorClient,
-    TaskwarriorError, TwTask, UndoBatch, short_id,
-};
+use crate::domain::{CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate};
+use crate::history::UndoBatch;
+use crate::shutdown::termination_requested;
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, TwTask, short_id};
+use crate::tty;
+use crate::ui::input::{drain_pending_key_events, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     Severity, StatusMessage, render_today_selection, render_triage_selection, today_viewport_rows,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty};
-use crate::{drain_pending_key_events, read_prompt_line, termination_requested};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
 
 /// A change the `today` or `triage` view applies to the selected task. Every action is recorded
 /// in undo history as its own batch, so `taskvoice undo` reverts the most recent one.
@@ -293,28 +294,25 @@ fn refreshed_index(tasks: &[TwTask], uuid: &str, previous: usize) -> usize {
         .unwrap_or_else(|| previous.min(tasks.len().saturating_sub(1)))
 }
 
+/// Where the actions taken in `today` / `triage` are written: the project the view is limited
+/// to (`None` for all projects), the Taskwarrior client, the state folder for undo history, and
+/// the commit options.
+pub(super) struct ViewWrites<'a> {
+    pub(super) scope: Option<&'a str>,
+    pub(super) tw: &'a TaskwarriorClient,
+    pub(super) state_dir: &'a Path,
+    pub(super) opts: &'a CommitOptions,
+}
+
 pub(super) fn interact(
     tasks: Vec<TwTask>,
     view: View,
-    scope: Option<&str>,
-    tw: &TaskwarriorClient,
-    state_dir: &Path,
-    opts: &CommitOptions,
+    writes: ViewWrites<'_>,
     ui: UiContext,
 ) -> anyhow::Result<Session> {
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
-    let result = interact_loop(
-        &mut renderer,
-        &mut guard,
-        tasks,
-        view,
-        scope,
-        tw,
-        state_dir,
-        opts,
-        ui,
-    );
+    let result = interact_loop(&mut renderer, &mut guard, tasks, view, writes, ui);
     let clear = renderer.clear();
     guard.restore();
     let session = result?;
@@ -322,18 +320,20 @@ pub(super) fn interact(
     Ok(session)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn interact_loop(
     renderer: &mut InlineRenderer,
     guard: &mut TerminalGuard,
     mut tasks: Vec<TwTask>,
     mut view: View,
-    scope: Option<&str>,
-    tw: &TaskwarriorClient,
-    state_dir: &Path,
-    opts: &CommitOptions,
+    writes: ViewWrites<'_>,
     ui: UiContext,
 ) -> anyhow::Result<Session> {
+    let ViewWrites {
+        scope,
+        tw,
+        state_dir,
+        opts,
+    } = writes;
     let mut session = Session::default();
     let mut selected = 0;
     let mut status = None;
@@ -460,7 +460,7 @@ fn interact_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::taskwarrior::peek_last_undo_batch;
+    use crate::history::peek_last_undo_batch;
     use chrono::{Duration as ChronoDuration, Utc};
     use std::fs;
 
@@ -511,7 +511,8 @@ mod tests {
 
     #[test]
     fn a_view_action_with_task_warnings_is_reported_as_a_warning() {
-        use crate::taskwarrior::{CommittedItem, CommittedKind};
+        use crate::domain::CommittedKind;
+        use crate::history::CommittedItem;
         let item = |warning: Option<&str>| CommittedItem {
             kind: CommittedKind::Snooze,
             id: Some(3),

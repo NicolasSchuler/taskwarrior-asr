@@ -1,7 +1,14 @@
 //! Render already-selected performance data for the terminal.
-use super::{PerfRecord, PerfSummary, percentile};
+use super::{PerfRecord, PerfSummary, RunMetrics, badge_history, percentile};
 use crate::ui::style;
 use crate::ui::waveform::level_to_bar;
+use std::path::Path;
+
+/// The receipt's timing badge for this run, compared with the recent records in `state_dir`.
+pub(crate) fn receipt_badge(state_dir: &Path, metrics: &RunMetrics, color: bool) -> String {
+    let preview = metrics.clone().into_record("ok");
+    format_receipt_perf_badge(&preview, &badge_history(state_dir), color)
+}
 
 /// Format the receipt's timing badge (`1.4s`). It adds an amber note for ASR or LLM time that is
 /// anomalous against the last 20 records with the same model (see `is_anomalous`), a commit over

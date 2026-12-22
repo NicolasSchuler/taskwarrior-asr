@@ -44,7 +44,7 @@ impl TaskwarriorClient {
     /// `Ok(None)` when the journal is empty. When a change cannot be reverted, the others are
     /// still reverted where safe, the journal keeps the unfinished changes, and the result is
     /// [`Error::UndoIncomplete`], which carries the per-change report.
-    pub fn undo_newest_batch(
+    pub(crate) fn undo_newest_batch(
         &self,
         state_dir: &Path,
         request: UndoRequest,

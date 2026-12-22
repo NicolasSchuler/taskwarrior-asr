@@ -1,4 +1,4 @@
-//! The `taskvoice` binary: parses the command line, runs [`taskvoice::run_with_start_and_notify`],
+//! The `taskvoice` binary: parses the command line, runs [`taskvoice::run`],
 //! and turns an error into the process exit status.
 //!
 //! All behaviour lives in the library crate. This file only owns error presentation: the error
@@ -9,21 +9,14 @@
 use std::io::{ErrorKind, IsTerminal};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
 
-use taskvoice::ConfirmationRequired;
-use taskvoice::asr::AsrError;
-use taskvoice::audio::AudioError;
-use taskvoice::cli::Cli;
-use taskvoice::config::{ConfigError, default_config_path};
-use taskvoice::http::ConnectFailure;
-use taskvoice::llm::LlmError;
-use taskvoice::taskwarrior::TaskwarriorError;
-use taskvoice::ui::{sanitize_display_text, style};
+use taskvoice::{
+    AsrError, AudioError, Cli, ConfigError, ConfirmationRequired, ConnectFailure, LlmError,
+    TaskwarriorError, default_config_path, sanitize_display_text, style,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let process_start = Instant::now();
     let cli = Cli::parse_validated();
     // Checked before running: `init` is the only command that creates the file.
     let missing_default_config = match cli.config {
@@ -38,7 +31,7 @@ async fn main() -> ExitCode {
         && std::env::var_os("NO_COLOR").is_none()
         && std::io::stderr().is_terminal();
 
-    match taskvoice::run_with_start_and_notify(cli, process_start, &mut notify_enabled).await {
+    match taskvoice::run(cli, &mut notify_enabled).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let safe_err = sanitize_display_text(&err.to_string());
@@ -51,12 +44,8 @@ async fn main() -> ExitCode {
                 eprintln!("  {} {hint}", style::cyan(use_color, "hint:"));
             }
             if overlay {
-                taskvoice::notify::send_notification(
-                    notify_enabled,
-                    "taskvoice · error",
-                    &safe_err,
-                );
-                taskvoice::kitty::handle_overlay_error(true, plain);
+                taskvoice::send_notification(notify_enabled, "taskvoice · error", &safe_err);
+                taskvoice::handle_overlay_error(true, plain);
             }
             ExitCode::FAILURE
         }
@@ -228,7 +217,7 @@ mod tests {
     }
 
     fn undo_incomplete(conflicts: usize) -> TaskwarriorError {
-        let batch: taskvoice::taskwarrior::UndoBatch = serde_json::from_value(serde_json::json!({
+        let batch: taskvoice::testing::UndoBatch = serde_json::from_value(serde_json::json!({
             "batch_id": "b", "timestamp": "2026-12-22T10:00:00Z", "project": null,
             "finding_tag": "finding", "items": []
         }))
@@ -237,7 +226,7 @@ mod tests {
             reason: "undo conflict".into(),
             history_warnings: Vec::new(),
             conflicts,
-            report: Box::new(taskvoice::taskwarrior::UndoBatchReport {
+            report: Box::new(taskvoice::testing::UndoBatchReport {
                 batch,
                 history_warnings: Vec::new(),
                 warnings: Vec::new(),

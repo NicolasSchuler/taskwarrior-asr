@@ -6,8 +6,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::domain::StructuredItem;
 use crate::state::write_private_file_atomic;
-use crate::taskwarrior::StructuredItem;
 use store::{FailedItemsPayload, failed_dir, meta_path_for, new_failed_capture_path};
 
 /// A claim is made only after Review. If the process disappears during the

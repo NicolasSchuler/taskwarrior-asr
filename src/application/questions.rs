@@ -1,26 +1,28 @@
 //! Answer typed, recorded, and recovered questions without creating tasks.
 
 use super::capture::{
-    CaptureStageOutput, StageResult, capture_microphone_loop, heard_nothing, microphone_lost_note,
+    CaptureStageOutput, StageResult, capture_microphone_loop, microphone_lost_note,
     report_nothing_heard, run_transcribing_stage,
 };
-use super::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, safety_copy_note};
 use crate::application::workspace::emit_context_warning;
 use crate::asr::AsrClient;
+use crate::audio::speech::heard_nothing;
 use crate::audio::{AudioCapture, load_audio_file};
 use crate::cli::AskArgs;
 use crate::config::OverlayExit;
 use crate::context::resolve_context;
 use crate::http::build_http_client;
 use crate::llm::LlmClient;
-use crate::perf::{RunMetrics, format_timings_waterfall, record_perf};
+use crate::perf::presentation::format_timings_waterfall;
+use crate::perf::{RunMetrics, record_perf};
+use crate::qa;
 use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
+use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{render_markdown_answer, render_thinking_frame};
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
-use crate::{kitty, qa};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
@@ -30,7 +32,7 @@ use std::time::{Duration, Instant};
 /// as `args.file`. Ends [`FlowOutcome::Committed`] once the answer is printed.
 pub(crate) async fn run_ask_flow(
     request: CaptureRequest<'_>,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     args: &AskArgs,
 ) -> anyhow::Result<FlowOutcome> {
     let CaptureRequest {
@@ -38,16 +40,15 @@ pub(crate) async fn run_ask_flow(
         state_dir,
         cwd,
         explicit_project,
-        process_start,
         captured_at,
         ..
     } = request;
     let CaptureOutput {
-        cli,
+        mode,
         ui,
         notify_enabled,
     } = output;
-    let mut metrics = RunMetrics::new("ask", process_start);
+    let mut metrics = RunMetrics::new("ask");
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
@@ -59,14 +60,14 @@ pub(crate) async fn run_ask_flow(
         let ctx_t0 = Instant::now();
         let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
         metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-        emit_context_warning(&ctx, cli, ui);
+        emit_context_warning(&ctx, mode, ui);
         (ctx, args.question.join(" "))
     } else {
         let (ctx, audio_out, device_name) = if let Some(path) = args.file.as_deref() {
             let ctx_t0 = Instant::now();
             let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-            emit_context_warning(&ctx, cli, ui);
+            emit_context_warning(&ctx, mode, ui);
             let (bytes, filename) = load_audio_file(path)?;
             (ctx, CaptureStageOutput::File { bytes, filename }, None)
         } else {
@@ -83,7 +84,7 @@ pub(crate) async fn run_ask_flow(
             let ctx_t0 = Instant::now();
             let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-            emit_context_warning(&ctx, cli, ui);
+            emit_context_warning(&ctx, mode, ui);
             // Blocking loop: `block_in_place` keeps other runtime tasks running.
             let out = tokio::task::block_in_place(|| {
                 capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
@@ -101,7 +102,7 @@ pub(crate) async fn run_ask_flow(
             } => {
                 renderer.clear()?;
                 guard.restore();
-                if !cli.json {
+                if !mode.json {
                     eprintln!("{}", style::dim(ui.color, "Cancelled."));
                 }
                 return Ok(FlowOutcome::Cancelled);
@@ -117,10 +118,10 @@ pub(crate) async fn run_ask_flow(
                             return Err(err.into());
                         }
                     };
-                if crate::termination_requested() {
+                if crate::shutdown::termination_requested() {
                     let _ = renderer.clear();
                     guard.restore();
-                    if !cli.json {
+                    if !mode.json {
                         eprintln!("{}", style::dim(ui.color, "Cancelled."));
                     }
                     return Ok(FlowOutcome::Cancelled);
@@ -132,7 +133,7 @@ pub(crate) async fn run_ask_flow(
                 // Without a terminal the recording loop has already said why it stopped. On
                 // one, clear the frame and say it above the next one.
                 if ui.is_tty
-                    && !cli.json
+                    && !mode.json
                     && let Some(note) = microphone_lost_note(&encoded)
                 {
                     renderer.clear()?;
@@ -154,7 +155,7 @@ pub(crate) async fn run_ask_flow(
                     );
                     report_nothing_heard(
                         device_name.as_deref().unwrap_or("the microphone"),
-                        cli,
+                        mode,
                         ui,
                         notify_enabled,
                     );
@@ -184,7 +185,7 @@ pub(crate) async fn run_ask_flow(
             Ok(StageResult::Cancelled) => {
                 renderer.clear()?;
                 guard.restore();
-                if !cli.json {
+                if !mode.json {
                     eprintln!("{}", style::dim(ui.color, "Cancelled."));
                 }
                 return Ok(FlowOutcome::Cancelled);
@@ -265,7 +266,7 @@ pub(crate) async fn run_ask_flow(
                 if poll_cancel_key(ui) {
                     renderer.clear()?;
                     guard.restore();
-                    if !cli.json {
+                    if !mode.json {
                         eprintln!("{}", style::dim(ui.color, "Cancelled."));
                     }
                     return Ok(FlowOutcome::Cancelled);
@@ -294,7 +295,7 @@ pub(crate) async fn run_ask_flow(
     renderer.clear()?;
     guard.restore();
 
-    if cli.json {
+    if mode.json {
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -307,11 +308,11 @@ pub(crate) async fn run_ask_flow(
             render_markdown_answer(&answer.answer_markdown, &answer.scope, ui.stdout_color)
         )?;
     }
-    crate::mark_work_completed();
+    crate::shutdown::mark_work_completed();
 
     let perf_rec = metrics.into_record("ok");
     record_perf(state_dir, cfg.behavior.record_metrics, &perf_rec);
-    if cli.timings && !cli.json {
+    if mode.timings && !mode.json {
         eprintln!("\n{}", format_timings_waterfall(&perf_rec, ui.color));
     }
 
@@ -320,6 +321,10 @@ pub(crate) async fn run_ask_flow(
         OverlayExit::Instant => OverlayExit::Instant,
         OverlayExit::Notify | OverlayExit::Pause => OverlayExit::Pause,
     };
-    kitty::handle_overlay_exit(cli.overlay, ask_overlay_exit, cli.plain || cli.json);
+    crate::ui::overlay::handle_overlay_exit(
+        mode.overlay,
+        ask_overlay_exit,
+        mode.plain || mode.json,
+    );
     Ok(FlowOutcome::Committed)
 }

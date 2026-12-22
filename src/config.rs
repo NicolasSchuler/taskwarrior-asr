@@ -13,7 +13,7 @@
 //! - Warnings and parse errors never contain a configured value: API keys may live in the file
 //!   or the environment.
 //! - Files under the state directory are written with [`write_private_file_atomic`] (`0600`,
-//!   temporary file plus rename) and directories with [`ensure_private_dir`] (`0700`).
+//!   temporary file plus rename) and directories with [`crate::state::ensure_private_dir`] (`0700`).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -23,10 +23,7 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::state::{
-    ensure_private_dir, open_private_append, write_file_atomic_preserving_mode,
-    write_private_file_atomic,
-};
+pub use crate::state::write_private_file_atomic;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -696,7 +693,7 @@ impl Default for AudioConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum OverlayExit {
-    /// Show the result briefly (`kitty::OVERLAY_NOTIFY_FLASH_MS`), then close; any key closes it
+    /// Show the result briefly (`ui::overlay::OVERLAY_NOTIFY_FLASH_MS`), then close; any key closes it
     /// earlier.
     #[default]
     Notify,
@@ -1340,16 +1337,13 @@ impl ConfigDocument {
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// The file's settings (defaults for what it leaves out), without environment overrides.
     pub fn settings(&self) -> &Config {
         &self.settings
     }
 
     /// Whether the file itself sets `setting` (a dotted key such as `llm.model`).
+    #[cfg(test)]
     pub fn contains(&self, setting: &str) -> bool {
         let mut parts = setting.split('.');
         let Some(first) = parts.next() else {

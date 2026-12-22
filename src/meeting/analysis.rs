@@ -1,26 +1,31 @@
 //! Meeting analysis, Review, and recording the Taskwarrior outcome.
 
-use super::{AnalysisStatus, MeetingRecord, MeetingRun, MeetingStatus, SessionLock, notes};
+use super::{AnalysisStatus, MeetingRecord, MeetingStatus, SessionLock, notes};
+use crate::application::review::{ReviewDecision, review_items_interactive};
 use crate::application::workspace::PrefetchedWorkspace;
+use crate::application::workspace::spawn_workspace_prefetch_at;
 use crate::application::workspace::sync_markdown_warn;
+use crate::application::{CaptureOutput, CaptureRequest};
 use crate::capture_commit::{
     CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, commit_capture,
 };
 use crate::context::{ResolvedContext, merge_instructions};
+use crate::domain::{CommitOptions, ItemKind, StructuredItem};
+use crate::history::UndoBatch;
 use crate::llm::{
     LlmClient, LlmError, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome,
 };
 use crate::notify::{send_notification, summarize_committed_items};
-use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
-use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem, TaskwarriorClient, UndoBatch};
+use crate::perf::presentation::format_timings_waterfall;
+use crate::perf::presentation::receipt_badge;
+use crate::perf::{RunMetrics, record_perf};
+use crate::taskwarrior::TaskwarriorClient;
+use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     render_meeting_summarizing_frame, render_meeting_summary_card, render_permanent_receipt,
 };
 use crate::ui::{TerminalGuard, style};
-use crate::{
-    ReviewDecision, poll_cancel_key, review_items_interactive, spawn_workspace_prefetch_at,
-};
 use anyhow::Context;
 use chrono::{Local, Utc};
 use serde_json::json;
@@ -68,7 +73,8 @@ struct Analyzed {
 }
 
 pub(super) struct SummaryRun<'a> {
-    pub run: MeetingRun<'a>,
+    pub request: CaptureRequest<'a>,
+    pub output: CaptureOutput,
     pub session: &'a SessionLock,
     pub ctx: &'a ResolvedContext,
     pub llm: &'a LlmClient,
@@ -85,7 +91,8 @@ impl SummaryRun<'_> {
         options: &SummaryOptions<'_>,
         metrics: &mut RunMetrics,
     ) -> anyhow::Result<Option<Analyzed>> {
-        let MeetingRun { cfg, ui, cli, .. } = self.run;
+        let cfg = self.request.cfg;
+        let CaptureOutput { mode, ui, .. } = self.output;
         let Self {
             session,
             ctx,
@@ -101,7 +108,7 @@ impl SummaryRun<'_> {
             (*ctx).clone(),
             cfg.behavior.default_due_time.clone(),
             anchor_now,
-            ui.is_tty && !cli.yes && !options.no_tasks && !record.skip_commit(options.recommit),
+            ui.is_tty && !mode.yes && !options.no_tasks && !record.skip_commit(options.recommit),
         );
 
         let repo_badge = ctx.badge_label();
@@ -164,7 +171,7 @@ impl SummaryRun<'_> {
                             record.updated_at = Utc::now();
                             session.save(record)?;
                         }
-                        if !cli.json {
+                        if !mode.json {
                             eprintln!(
                                 "{} Cancelled LLM summary. Transcript preserved (reprocess with `taskvoice meeting reprocess {}`).",
                                 style::amber(ui.color, "⚠"),
@@ -258,15 +265,18 @@ impl SummaryRun<'_> {
         options: SummaryOptions<'_>,
         mut metrics: RunMetrics,
     ) -> anyhow::Result<()> {
-        let MeetingRun {
+        let CaptureRequest {
             cfg,
             state_dir,
             cwd,
-            ui,
-            cli,
-            notify_enabled,
+            allow_fallback,
             ..
-        } = self.run;
+        } = self.request;
+        let CaptureOutput {
+            mode,
+            ui,
+            notify_enabled,
+        } = self.output;
         let SummaryOptions {
             title_hint: _,
             explicit_output,
@@ -290,7 +300,7 @@ impl SummaryRun<'_> {
         // Decision D3: unattended, a meeting without a summary is an error unless
         // `--allow-fallback` accepts the raw-only note. Its session is the copy to reprocess.
         let unsummarized = model_error
-            .filter(|_| cli.yes && !cli.allow_fallback)
+            .filter(|_| mode.yes && !allow_fallback)
             .map(|error| ModelUnavailable {
                 error,
                 kept: KeptWords::Meeting(record.id.clone()),
@@ -324,7 +334,7 @@ impl SummaryRun<'_> {
         // Clear the spinner before printing the permanent Meeting Summary card.
         renderer.clear()?;
 
-        if !cli.json {
+        if !mode.json {
             let card = render_meeting_summary_card(record, &md_path, ui.stdout_color);
             guard.without_raw_mode(|| {
                 let mut out = io::stdout().lock();
@@ -337,7 +347,7 @@ impl SummaryRun<'_> {
         if already_committed_skip
             && !no_tasks
             && !proposed_items.is_empty()
-            && !cli.json
+            && !mode.json
             && !record.progress.pending_retry
             && !record.progress.commit_pending
         {
@@ -369,7 +379,7 @@ impl SummaryRun<'_> {
                 renderer,
                 guard,
                 proposed_items,
-                crate::ReviewRequest {
+                crate::application::review::ReviewRequest {
                     cfg,
                     state_dir,
                     ctx,
@@ -378,7 +388,7 @@ impl SummaryRun<'_> {
                     recent_findings: &workspace.recent_findings,
                     transcript_preview: None,
                     combined_warning: record.warning.as_deref(),
-                    cli,
+                    mode,
                     ui,
                     allow_rerecord: false,
                     audio_stages: record.source != "transcript",
@@ -392,7 +402,7 @@ impl SummaryRun<'_> {
                     ..
                 } => {
                     guard.restore();
-                    if crate::termination_requested() {
+                    if crate::shutdown::termination_requested() {
                         return Ok(());
                     }
                     let commit_opts = CommitOptions::for_capture(cfg, ctx, review, None)
@@ -416,10 +426,10 @@ impl SummaryRun<'_> {
                     session
                         .save(record)
                         .context("could not mark the meeting for commit. No tasks were written")?;
-                    if crate::termination_requested() {
+                    if crate::shutdown::termination_requested() {
                         record.progress.commit_pending = previous_pending;
                         session.save(record)?;
-                        return Err(crate::stopped_by_signal_error());
+                        return Err(crate::shutdown::stopped_by_signal_error());
                     }
                     tw.reset_call_count();
                     let commit_t0 = Instant::now();
@@ -457,7 +467,7 @@ impl SummaryRun<'_> {
                     session.save(record).context("tasks were written but the meeting receipt could not be saved. Check Taskwarrior before repeating this operation")?;
 
                     let perf_badge =
-                        (!cli.json).then(|| receipt_badge(state_dir, &metrics, ui.stdout_color));
+                        (!mode.json).then(|| receipt_badge(state_dir, &metrics, ui.stdout_color));
                     renderer.clear()?;
 
                     if let Some(perf_badge) = perf_badge {
@@ -476,7 +486,7 @@ impl SummaryRun<'_> {
                     send_notification(notify_enabled, &title, &body);
 
                     let sync_t0 = Instant::now();
-                    sync_markdown_warn(ctx, tw, cli, ui);
+                    sync_markdown_warn(ctx, tw, mode, ui);
                     metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
                     metrics.task_calls += tw.call_count();
                     committed_batch = Some(batch);
@@ -484,7 +494,7 @@ impl SummaryRun<'_> {
                 ReviewDecision::Cancel | ReviewDecision::ReRecord => {
                     renderer.clear()?;
                     guard.restore();
-                    if !cli.json {
+                    if !mode.json {
                         eprintln!(
                             "{}",
                             style::dim(
@@ -513,7 +523,7 @@ impl SummaryRun<'_> {
             );
         }
 
-        if cli.json {
+        if mode.json {
             let committed_batch = committed_batch
                 .as_ref()
                 .map(|batch| batch.receipt_json())
@@ -532,7 +542,7 @@ impl SummaryRun<'_> {
                 serde_json::to_string_pretty(&doc)?
             )?;
         }
-        crate::mark_work_completed();
+        crate::shutdown::mark_work_completed();
 
         let final_record = metrics.into_record(if unsummarized.is_some() {
             "llm_error"
@@ -540,14 +550,18 @@ impl SummaryRun<'_> {
             "ok"
         });
         record_perf(state_dir, cfg.behavior.record_metrics, &final_record);
-        if cli.timings && !cli.json {
+        if mode.timings && !mode.json {
             eprintln!("\n{}", format_timings_waterfall(&final_record, ui.color));
         }
 
         if let Some(failure) = unsummarized {
             return Err(failure.into());
         }
-        crate::kitty::handle_overlay_exit(cli.overlay, cfg.ui.overlay_exit, cli.plain || cli.json);
+        crate::ui::overlay::handle_overlay_exit(
+            mode.overlay,
+            cfg.ui.overlay_exit,
+            mode.plain || mode.json,
+        );
         Ok(())
     }
 
@@ -562,13 +576,8 @@ impl SummaryRun<'_> {
         previous_pending: bool,
         md_path: &Path,
     ) -> anyhow::Error {
-        let MeetingRun {
-            cfg,
-            state_dir,
-            cli,
-            ui,
-            ..
-        } = self.run;
+        let CaptureRequest { cfg, state_dir, .. } = self.request;
+        let CaptureOutput { mode, ui, .. } = self.output;
         let session = self.session;
         let ctx = self.ctx;
         let committed = failure.committed_items().to_vec();
@@ -591,7 +600,7 @@ impl SummaryRun<'_> {
         );
 
         let _ = renderer.clear();
-        if cli.json {
+        if mode.json {
             // One document, as on success, with the failure beside the committed part.
             let committed_batch = failure
                 .committed

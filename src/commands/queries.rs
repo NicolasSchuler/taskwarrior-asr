@@ -3,51 +3,56 @@
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
-use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::bail;
 use chrono::{Local, Utc};
 use serde_json::json;
 
-use super::{
-    emit_context_warning, export_open_tasks_split, failed_captures_hint, load_today_tasks,
-    sync_markdown_warn, views,
-};
+use super::{export_open_tasks_split, failed_captures_hint, load_today_tasks, views};
+use crate::application::workspace::{emit_context_warning, sync_markdown_warn};
+use crate::application::{CaptureOutput, CaptureRequest};
 use crate::cli::{
-    Cli, ContextArgs, ContextFormat, DigestArgs, FindingsArgs, PerfArgs, StatusArgs, TodayArgs,
+    ContextArgs, ContextFormat, DigestArgs, FindingsArgs, PerfArgs, StatusArgs, TodayArgs,
     TriageArgs, lookback_cutoff,
 };
 use crate::config::Config;
 use crate::context::{
     ResolvedContext, build_project_brief, render_brief_markdown, resolve_context,
 };
+use crate::domain::CommitOptions;
 use crate::llm::LlmClient;
-use crate::perf::{load_perf_records, render_perf_report, select_perf_records, summarize_selected};
+use crate::perf::presentation::render_perf_report;
+use crate::perf::{load_perf_records, select_perf_records, summarize_selected};
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
-use crate::taskwarrior::{CommitOptions, TaskwarriorClient, sanitize_tag, short_id};
+use crate::taskwarrior::{TaskwarriorClient, sanitize_tag, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
 use crate::ui::views::{render_digest_markdown, render_findings_table, render_today_frame};
-use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::ui::{sanitize_display_text, style};
 use views::View;
 
 pub fn run_today_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &TodayArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(args.all)?.project();
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
     let scope_label = scope_project.unwrap_or("all projects");
     let tw = TaskwarriorClient::default();
 
     let (tasks, waiting_count) = load_today_tasks(&tw, scope_project)?;
-    if cli.json {
+    if mode.json {
         let active_count = tasks.iter().filter(|t| t.is_active()).count();
         writeln!(
             io::stdout().lock(),
@@ -99,25 +104,36 @@ pub fn run_today_flow(
         all: scope_project.is_none(),
         waiting: waiting_count,
     };
-    let session = views::interact(tasks, view, scope_project, &tw, state_dir, &view_opts, ui)?;
+    let writes = views::ViewWrites {
+        scope: scope_project,
+        tw: &tw,
+        state_dir,
+        opts: &view_opts,
+    };
+    let session = views::interact(tasks, view, writes, ui)?;
     if session.modified {
-        sync_markdown_warn(&ctx, &tw, cli, ui);
+        sync_markdown_warn(&ctx, &tw, mode, ui);
     }
     session.finish(view, ui)?;
     Ok(())
 }
 
 pub fn run_triage_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &TriageArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(args.all)?.project();
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
     let scope_label = scope_project.unwrap_or("all projects");
     let tw = TaskwarriorClient::default();
 
@@ -134,7 +150,7 @@ pub fn run_triage_flow(
         .collect();
     stale.sort_by_key(|(days, _)| std::cmp::Reverse(*days));
 
-    if cli.json {
+    if mode.json {
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -182,25 +198,36 @@ pub fn run_triage_flow(
     let view_opts = CommitOptions::for_existing(cfg, &ctx, scope_project);
     let view = View::Triage;
     let stale = stale.into_iter().map(|(_, t)| t).collect();
-    let session = views::interact(stale, view, scope_project, &tw, state_dir, &view_opts, ui)?;
+    let writes = views::ViewWrites {
+        scope: scope_project,
+        tw: &tw,
+        state_dir,
+        opts: &view_opts,
+    };
+    let session = views::interact(stale, view, writes, ui)?;
     if session.modified {
-        sync_markdown_warn(&ctx, &tw, cli, ui);
+        sync_markdown_warn(&ctx, &tw, mode, ui);
     }
     session.finish(view, ui)?;
     Ok(())
 }
 
 pub fn run_findings_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &FindingsArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(args.all)?.project();
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
     let scope_label = scope_project.unwrap_or("all projects");
 
     // The same search and filters as the MCP `search_findings` tool. A query without words is
@@ -223,7 +250,7 @@ pub fn run_findings_flow(
     });
     findings.truncate(args.limit);
 
-    if cli.json {
+    if mode.json {
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -280,19 +307,24 @@ fn findings_filter(args: &FindingsArgs, ctx: &ResolvedContext) -> anyhow::Result
 }
 
 pub fn run_status_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &StatusArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
     let cooldown_secs = args.cooldown.unwrap_or(0);
 
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(false)?.project();
     if !args.oneline {
-        emit_context_warning(&ctx, cli, ui);
+        emit_context_warning(&ctx, mode, ui);
     }
     let scope_label = scope_project.unwrap_or("global");
 
@@ -345,7 +377,7 @@ pub fn run_status_flow(
         let _ = fs::write(path, Utc::now().to_rfc3339());
     }
 
-    if cli.json {
+    if mode.json {
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -417,16 +449,21 @@ pub fn run_status_flow(
 }
 
 pub async fn run_digest_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &DigestArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(args.all)?.project();
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
     let scope_label = scope_project.unwrap_or("all projects");
     let tw = TaskwarriorClient::default();
 
@@ -477,7 +514,7 @@ pub async fn run_digest_flow(
         (None, None)
     };
 
-    if cli.json {
+    if mode.json {
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -538,16 +575,17 @@ async fn summarize_digest(
 }
 
 pub fn run_perf_flow(
-    state_dir: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &PerfArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
+    let CaptureRequest { state_dir, .. } = request;
+    let CaptureOutput { mode, ui, .. } = output;
     let cutoff = args.since.map(lookback_cutoff).transpose()?;
     let records = load_perf_records(state_dir);
     let selected = select_perf_records(&records, cutoff, (args.last > 0).then_some(args.last));
     let summary = summarize_selected(&selected);
-    let text = if cli.json {
+    let text = if mode.json {
         serde_json::to_string_pretty(&json!({
             "summary": summary,
             "records": selected,
@@ -566,16 +604,21 @@ pub fn run_perf_flow(
 }
 
 pub fn run_context_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &ContextArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(args.all)?.project();
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
     let tw = TaskwarriorClient::default();
     let brief = build_project_brief(
         &tw,
@@ -586,7 +629,7 @@ pub fn run_context_flow(
         None,
     )?;
 
-    if cli.json || args.format == ContextFormat::Json {
+    if mode.json || args.format == ContextFormat::Json {
         writeln!(
             io::stdout().lock(),
             "{}",

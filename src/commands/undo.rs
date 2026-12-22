@@ -1,30 +1,33 @@
 //! Preview and report the same per-item reversal outcomes the history service checks.
 
 use std::io::{self, Write};
-use std::path::Path;
 
 use chrono::{DateTime, Local, Utc};
 use serde_json::json;
 
-use super::sync_markdown_warn;
-use crate::cli::{Cli, UndoArgs};
-use crate::config::Config;
+use crate::application::workspace::sync_markdown_warn;
+use crate::application::{CaptureOutput, CaptureRequest, OutputMode};
+use crate::cli::UndoArgs;
 use crate::context::resolve_context;
-use crate::taskwarrior::{
-    CommittedItem, CommittedKind, TaskwarriorClient, TaskwarriorError, UndoBatchReport,
-    UndoOutcome, UndoRequest,
-};
-use crate::termination_requested;
+use crate::domain::CommittedKind;
+use crate::history::{CommittedItem, UndoBatchReport, UndoOutcome, UndoRequest};
+use crate::shutdown::termination_requested;
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
 use crate::ui::{UiContext, sanitize_display_text, style};
 
 pub fn run_undo_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &UndoArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
     let tw = TaskwarriorClient::default();
     if !args.dry_run && termination_requested() {
         return Ok(());
@@ -37,7 +40,7 @@ pub fn run_undo_flow(
     let (report, incomplete) = match tw.undo_newest_batch(state_dir, request) {
         Ok(Some(report)) => (report, None),
         Ok(None) => {
-            let message = match (cli.json, args.dry_run) {
+            let message = match (mode.json, args.dry_run) {
                 (false, _) => "Nothing to undo (history is empty).",
                 (true, true) => r#"{"dry_run": true, "batch": null}"#,
                 (true, false) => r#"{"undone": null}"#,
@@ -53,10 +56,10 @@ pub fn run_undo_flow(
         }
         Err(err) => return Err(err.into()),
     };
-    emit_warnings(&report, cli, ui);
+    emit_warnings(&report, mode, ui);
     if !args.dry_run {
-        let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
-        sync_markdown_warn(&ctx, &tw, cli, ui);
+        let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
+        sync_markdown_warn(&ctx, &tw, mode, ui);
     }
 
     let map_write_err = |error: io::Error| {
@@ -69,7 +72,7 @@ pub fn run_undo_flow(
         }
     };
     let mut out = io::stdout().lock();
-    if cli.json {
+    if mode.json {
         let value = if args.dry_run {
             let mut preview = report.batch.receipt_json()?;
             preview["undo_available"] = json!(report.reversals.iter().any(UndoOutcome::can_revert));
@@ -102,7 +105,7 @@ pub fn run_undo_flow(
         return Err(err.into());
     }
     if !args.dry_run {
-        crate::mark_work_completed();
+        crate::shutdown::mark_work_completed();
     }
     Ok(())
 }
@@ -261,8 +264,8 @@ fn time_ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
 /// Print undo-history damage and reversals Taskwarrior reported an error for on stderr in human
 /// mode. In `--json` mode stderr stays quiet and the `history_warnings` and `warnings` fields
 /// carry the same text.
-fn emit_warnings(report: &UndoBatchReport, cli: &Cli, ui: UiContext) {
-    if cli.json {
+fn emit_warnings(report: &UndoBatchReport, mode: OutputMode, ui: UiContext) {
+    if mode.json {
         return;
     }
     let mut err = io::stderr().lock();

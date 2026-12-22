@@ -4,40 +4,43 @@ use super::commit::{
     CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize,
     keep_unstructured_capture,
 };
-use super::input::{
-    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, is_discard_key,
-    recording_discard_key,
-};
 use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
 use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
     CaptureOutput, CaptureRequest, FlowOutcome, capture_clock, capture_origin, preserve_in_flight,
     remove_in_flight,
 };
+use crate::application::OutputMode;
 use crate::application::workspace::emit_context_warning;
 use crate::asr::AsrClient;
+use crate::audio;
+use crate::audio::speech::{MIN_SPEECH_DURATION_MS, heard_nothing};
 use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_audio_file};
 use crate::capture_commit::CaptureReview;
-use crate::cli::{Cli, TextArgs};
+use crate::cli::TextArgs;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
+use crate::domain::CommitOptions;
 use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
-use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
+use crate::shutdown::{stopped_by_signal_error, termination_requested};
+use crate::taskwarrior::TaskwarriorClient;
+use crate::tty;
+use crate::ui::input::{
+    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, is_discard_key,
+    recording_discard_key,
+};
+use crate::ui::input::{poll_prompt_line, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty, usable_size};
-use crate::{
-    audio, kitty, poll_prompt_line, read_prompt_line, stopped_by_signal_error,
-    termination_requested,
-};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
 use anyhow::bail;
 use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEventKind};
@@ -45,19 +48,8 @@ use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Shortest recording, and lowest peak level, that can hold speech. Shorter or quieter
-/// recordings are dropped before transcription as "nothing heard".
-pub(crate) const MIN_SPEECH_DURATION_MS: u64 = 250;
-/// Peak RMS level, on the 0.0–1.0 scale of normalized samples.
-pub(crate) const MIN_SPEECH_PEAK_RMS: f32 = 0.0015;
-
 /// Notification title for a recording that held no speech.
 pub(crate) const NOTHING_HEARD_TITLE: &str = "taskvoice · nothing heard";
-
-/// Whether a recording is too short or too quiet to hold speech.
-pub(crate) fn heard_nothing(duration: Duration, peak_rms: f32) -> bool {
-    duration < Duration::from_millis(MIN_SPEECH_DURATION_MS) || peak_rms < MIN_SPEECH_PEAK_RMS
-}
 
 /// What to tell the user when a recording from `device` held no speech: nothing was saved, and
 /// where to look (a muted or wrong input device, or on macOS a missing microphone permission).
@@ -80,20 +72,25 @@ pub(super) fn nothing_heard_message_for(device: &str, macos: bool) -> String {
 /// Tell the user a recording held no speech. Under `--overlay` the overlay would otherwise close
 /// just as it does after a saved capture, so it also sends a notification and stays open until a
 /// key is pressed, the way it does after an error.
-pub(super) fn report_nothing_heard(device: &str, cli: &Cli, ui: UiContext, notify_enabled: bool) {
+pub(super) fn report_nothing_heard(
+    device: &str,
+    mode: OutputMode,
+    ui: UiContext,
+    notify_enabled: bool,
+) {
     let message = nothing_heard_message(device);
-    if !cli.json {
+    if !mode.json {
         eprintln!(
             "{} {}",
             style::amber(ui.color, "⚠"),
             sanitize_display_text(&message)
         );
     }
-    if cli.overlay && !termination_requested() {
+    if mode.overlay && !termination_requested() {
         send_notification(notify_enabled, NOTHING_HEARD_TITLE, &message);
-        kitty::hold_overlay_open(
+        crate::ui::overlay::hold_overlay_open(
             true,
-            cli.plain || cli.json,
+            mode.plain || mode.json,
             "Nothing saved — press any key to close",
         );
     }
@@ -102,7 +99,8 @@ pub(super) fn report_nothing_heard(device: &str, cli: &Cli, ui: UiContext, notif
 pub(super) enum CaptureStageOutput {
     RawMic {
         raw: RawCapturedAudio,
-        /// Recording stopped because SIGTERM or SIGHUP arrived, not because the user finished.
+        /// Recording stopped because a termination signal arrived or the terminal hung up, not
+        /// because the user finished.
         stopped_by_signal: bool,
     },
     File {
@@ -119,7 +117,7 @@ pub(super) enum StageResult<T> {
 
 pub(crate) async fn run_voice_flow(
     request: CaptureRequest<'_>,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     audio_file: Option<&Path>,
     source: CaptureSource<'_>,
 ) -> anyhow::Result<FlowOutcome> {
@@ -129,11 +127,12 @@ pub(crate) async fn run_voice_flow(
         cwd,
         explicit_project,
         explicit_instructions,
-        process_start,
+        allow_fallback,
         captured_at,
+        ..
     } = request;
     let CaptureOutput {
-        cli,
+        mode,
         ui,
         notify_enabled,
     } = output;
@@ -143,7 +142,7 @@ pub(crate) async fn run_voice_flow(
     loop {
         // A retry keeps the time the words were first spoken; a new recording starts now.
         let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
-        let mut metrics = RunMetrics::new(source.label(), process_start);
+        let mut metrics = RunMetrics::new(source.label());
         metrics.asr_model = Some(cfg.asr.model.clone());
         metrics.llm_model = Some(cfg.llm.model.clone());
 
@@ -159,13 +158,13 @@ pub(crate) async fn run_voice_flow(
             ctx.instructions =
                 merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-            emit_context_warning(&ctx, cli, ui);
+            emit_context_warning(&ctx, mode, ui);
             let handle = spawn_workspace_prefetch_at(
                 tw.clone(),
                 ctx.clone(),
                 cfg.behavior.default_due_time.clone(),
                 capture_clock(captured_at),
-                ui.is_tty && !cli.yes,
+                ui.is_tty && !mode.yes,
             );
             let (bytes, filename) = load_audio_file(path)?;
             (
@@ -191,7 +190,7 @@ pub(crate) async fn run_voice_flow(
             ctx.instructions =
                 merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-            emit_context_warning(&ctx, cli, ui);
+            emit_context_warning(&ctx, mode, ui);
 
             // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
             // outlasts the recording and transcription.
@@ -200,7 +199,7 @@ pub(crate) async fn run_voice_flow(
                 ctx.clone(),
                 cfg.behavior.default_due_time.clone(),
                 capture_clock(captured_at),
-                ui.is_tty && !cli.yes,
+                ui.is_tty && !mode.yes,
             );
 
             // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
@@ -228,7 +227,7 @@ pub(crate) async fn run_voice_flow(
                 prefetch_handle.abort();
                 renderer.clear()?;
                 guard.restore();
-                if !cli.json && !cli.plain {
+                if !mode.json && !mode.plain {
                     eprintln!("{}", style::dim(ui.color, "Cancelled."));
                 }
                 return Ok(FlowOutcome::Cancelled);
@@ -275,7 +274,7 @@ pub(crate) async fn run_voice_flow(
                     );
                     report_nothing_heard(
                         device_name.as_deref().unwrap_or("the microphone"),
-                        cli,
+                        mode,
                         ui,
                         notify_enabled,
                     );
@@ -352,6 +351,7 @@ pub(crate) async fn run_voice_flow(
                 prefetch_handle,
                 recording,
                 allow_rerecord: audio_file.is_none(),
+                allow_fallback,
             },
             metrics,
             output,
@@ -394,6 +394,8 @@ pub(super) struct RecordingInput<'a> {
     pub(super) prefetch_handle: tokio::task::JoinHandle<PrefetchedWorkspace>,
     pub(super) recording: Recording,
     pub(super) allow_rerecord: bool,
+    /// `--allow-fallback`, see [`CaptureRequest::allow_fallback`].
+    pub(super) allow_fallback: bool,
 }
 
 pub(super) async fn process_recording(
@@ -402,7 +404,7 @@ pub(super) async fn process_recording(
     execution: CaptureExecution<'_>,
     input: RecordingInput<'_>,
     mut metrics: RunMetrics,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
 ) -> anyhow::Result<RecordingOutcome> {
     let CaptureExecution {
         cfg,
@@ -410,12 +412,13 @@ pub(super) async fn process_recording(
         state_dir,
         ..
     } = execution;
-    let CaptureOutput { cli, ui, .. } = output;
+    let CaptureOutput { mode, ui, .. } = output;
     let RecordingInput {
         shared_http,
         prefetch_handle,
         recording,
         allow_rerecord,
+        allow_fallback,
     } = input;
     let Recording {
         bytes,
@@ -438,7 +441,7 @@ pub(super) async fn process_recording(
         }
         Ok(StageResult::Cancelled) => {
             prefetch_handle.abort();
-            return end_before_commit(renderer, guard, in_flight, no_safety_copy, cli, ui);
+            return end_before_commit(renderer, guard, in_flight, no_safety_copy, mode, ui);
         }
         Err(err) => {
             prefetch_handle.abort();
@@ -478,6 +481,7 @@ pub(super) async fn process_recording(
             prior_warning: warning.as_deref(),
             allow_rerecord,
             audio_stages: true,
+            allow_fallback,
         },
         output,
         &mut metrics,
@@ -528,11 +532,11 @@ pub(super) async fn process_recording(
             let removal_warning = remove_in_flight(in_flight);
             renderer.clear()?;
             guard.restore();
-            warn_unless_json(removal_warning, cli, ui);
+            warn_unless_json(removal_warning, mode, ui);
             Ok(RecordingOutcome::ReRecord)
         }
         Ok(StructureStep::Reviewed(ReviewDecision::Cancel, _)) => {
-            end_before_commit(renderer, guard, in_flight, no_safety_copy, cli, ui)
+            end_before_commit(renderer, guard, in_flight, no_safety_copy, mode, ui)
         }
         Err(err) => {
             let failure = preserve_in_flight(in_flight, "review", no_safety_copy, err);
@@ -550,7 +554,7 @@ fn end_before_commit(
     guard: &mut TerminalGuard,
     in_flight: Option<InFlightCapture>,
     no_safety_copy: Option<String>,
-    cli: &Cli,
+    mode: OutputMode,
     ui: UiContext,
 ) -> anyhow::Result<RecordingOutcome> {
     if termination_requested() {
@@ -567,16 +571,16 @@ fn end_before_commit(
     let removal_warning = remove_in_flight(in_flight);
     renderer.clear()?;
     guard.restore();
-    warn_unless_json(removal_warning, cli, ui);
-    if !cli.json && !cli.plain {
+    warn_unless_json(removal_warning, mode, ui);
+    if !mode.json && !mode.plain {
         eprintln!("{}", style::dim(ui.color, "Cancelled."));
     }
     Ok(RecordingOutcome::Cancelled)
 }
 
-fn warn_unless_json(warning: Option<String>, cli: &Cli, ui: UiContext) {
+fn warn_unless_json(warning: Option<String>, mode: OutputMode, ui: UiContext) {
     if let Some(warning) = warning
-        && !cli.json
+        && !mode.json
     {
         eprintln!("{} {warning}", style::amber(ui.color, "⚠"));
     }
@@ -584,7 +588,7 @@ fn warn_unless_json(warning: Option<String>, cli: &Cli, ui: UiContext) {
 
 pub(crate) async fn run_text_flow(
     request: CaptureRequest<'_>,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     args: &TextArgs,
 ) -> anyhow::Result<FlowOutcome> {
     let input = if !args.input.is_empty() {
@@ -602,7 +606,7 @@ pub(crate) async fn run_text_flow(
 
 pub(super) async fn run_text_string_flow(
     request: CaptureRequest<'_>,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     input: &str,
     source: CaptureSource<'_>,
 ) -> anyhow::Result<FlowOutcome> {
@@ -612,17 +616,18 @@ pub(super) async fn run_text_string_flow(
         cwd,
         explicit_project,
         explicit_instructions,
-        process_start,
+        allow_fallback,
         captured_at,
+        ..
     } = request;
-    let CaptureOutput { cli, ui, .. } = output;
+    let CaptureOutput { mode, ui, .. } = output;
     let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("text input cannot be empty"));
     }
 
-    let mut metrics = RunMetrics::new(source.label(), process_start);
+    let mut metrics = RunMetrics::new(source.label());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let ctx_t0 = Instant::now();
@@ -630,7 +635,7 @@ pub(super) async fn run_text_string_flow(
     ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     metrics.project = ctx.project.clone();
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
 
     let tw = TaskwarriorClient::default();
     let prefetch_handle = spawn_workspace_prefetch_at(
@@ -638,7 +643,7 @@ pub(super) async fn run_text_string_flow(
         ctx.clone(),
         cfg.behavior.default_due_time.clone(),
         capture_clock(captured_at),
-        ui.is_tty && !cli.yes,
+        ui.is_tty && !mode.yes,
     );
     let llm = LlmClient::new(cfg.llm.clone())?;
 
@@ -658,6 +663,7 @@ pub(super) async fn run_text_string_flow(
             prior_warning: None,
             allow_rerecord: false,
             audio_stages: false,
+            allow_fallback,
         },
         output,
         &mut metrics,
@@ -711,7 +717,7 @@ pub(super) async fn run_text_string_flow(
         Ok(StructureStep::Reviewed(ReviewDecision::Cancel | ReviewDecision::ReRecord, _)) => {
             renderer.clear()?;
             guard.restore();
-            if !cli.json {
+            if !mode.json {
                 eprintln!("{}", style::dim(ui.color, "Cancelled."));
             }
             Ok(FlowOutcome::Cancelled)
@@ -994,6 +1000,8 @@ struct StructureRequest<'a> {
     prior_warning: Option<&'a str>,
     allow_rerecord: bool,
     audio_stages: bool,
+    /// `--allow-fallback`: with `--yes`, save words the model could not structure as one task.
+    allow_fallback: bool,
 }
 
 /// How structuring a capture ended.
@@ -1009,7 +1017,7 @@ async fn run_structure_and_review(
     renderer: &mut InlineRenderer,
     guard: &mut TerminalGuard,
     request: StructureRequest<'_>,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     metrics: &mut RunMetrics,
     cancel: &mut ProcessingCancel,
 ) -> anyhow::Result<StructureStep> {
@@ -1023,8 +1031,9 @@ async fn run_structure_and_review(
         prior_warning,
         allow_rerecord,
         audio_stages,
+        allow_fallback,
     } = request;
-    let CaptureOutput { cli, ui, .. } = output;
+    let CaptureOutput { mode, ui, .. } = output;
     let repo_badge = ctx.badge_label();
     let started = Instant::now();
 
@@ -1151,10 +1160,10 @@ async fn run_structure_and_review(
             metrics.llm_fallback = true;
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;
-            if cli.yes && !cli.allow_fallback {
+            if mode.yes && !allow_fallback {
                 return Ok(StructureStep::ModelUnavailable(error));
             }
-            let notice = fallback_notice(&error, cli, ui);
+            let notice = fallback_notice(&error, mode, ui);
             (items, Some(warning), Some(notice))
         }
     };
@@ -1195,7 +1204,7 @@ async fn run_structure_and_review(
             recent_findings: &recent_findings,
             transcript_preview: Some(transcript),
             combined_warning: combined_warning.as_deref(),
-            cli,
+            mode,
             ui,
             allow_rerecord,
             audio_stages,
@@ -1210,9 +1219,9 @@ async fn run_structure_and_review(
 /// The one line shown when the LLM could not structure a capture and its words are offered as
 /// one task: in Review (with its edit key), at the plain `[Y/n]` prompt, or on stderr when
 /// `--yes --allow-fallback` saves them unasked.
-fn fallback_notice(error: &LlmError, cli: &Cli, ui: UiContext) -> String {
+fn fallback_notice(error: &LlmError, mode: OutputMode, ui: UiContext) -> String {
     let summary = error.summary();
-    if cli.yes {
+    if mode.yes {
         format!("{summary}: saved your words as one task")
     } else if ui.is_tty {
         format!("{summary}: kept your words as one task · [e] edit")

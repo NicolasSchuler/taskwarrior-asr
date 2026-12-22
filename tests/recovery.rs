@@ -113,8 +113,8 @@ fn interrupted_retry_is_excluded_and_reported() {
 #[tokio::test]
 async fn reasoning_without_an_answer_keeps_a_saved_question() {
     use serde_json::json;
-    use taskvoice::audio::encode_mono_wav_i16;
-    use taskvoice::toggle::{FailedCaptureMeta, save_failed_audio_with_meta};
+    use taskvoice::testing::encode_mono_wav_i16;
+    use taskvoice::testing::{FailedCaptureMeta, save_failed_audio_with_meta};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
     if !task_installed() {
         return;
@@ -193,9 +193,10 @@ fn damaged_saved_metadata_cannot_silently_change_capture_scope() {
 #[test]
 fn timed_out_task_write_only_queues_the_unattempted_suffix() {
     use std::{os::unix::fs::PermissionsExt, time::Duration};
-    use taskvoice::capture_commit::{CaptureOrigin, commit_capture};
-    use taskvoice::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
-    use taskvoice::toggle::{list_failed_captures, read_failed_items};
+    use taskvoice::testing::TaskwarriorClient;
+    use taskvoice::testing::{CaptureOrigin, commit_capture};
+    use taskvoice::testing::{CommitOptions, StructuredItem};
+    use taskvoice::testing::{list_failed_captures, read_failed_items};
     if !task_installed() {
         return;
     }
@@ -251,7 +252,7 @@ fn timed_out_task_write_only_queues_the_unattempted_suffix() {
 
 #[test]
 fn an_orphaned_meeting_retry_can_be_dropped_but_cannot_write() {
-    use taskvoice::toggle::{FailedCaptureMeta, save_failed_items_with_meta};
+    use taskvoice::testing::{FailedCaptureMeta, save_failed_items_with_meta};
     if !task_installed() {
         return;
     }
@@ -514,7 +515,7 @@ async fn partial_file_capture_with_json_prints_one_document() {
     let wav = env.repo.join("memo.wav");
     fs::write(
         &wav,
-        taskvoice::audio::encode_mono_wav_i16(&[0.2_f32; 16_000], 16_000).unwrap(),
+        taskvoice::testing::encode_mono_wav_i16(&[0.2_f32; 16_000], 16_000).unwrap(),
     )
     .unwrap();
     let task = env.task_rejecting(
@@ -809,7 +810,7 @@ async fn yes_file_capture_with_an_unreachable_model_keeps_the_transcript() {
     let wav = env.repo.join("memo.wav");
     fs::write(
         &wav,
-        taskvoice::audio::encode_mono_wav_i16(&[0.2_f32; 16_000], 16_000).unwrap(),
+        taskvoice::testing::encode_mono_wav_i16(&[0.2_f32; 16_000], 16_000).unwrap(),
     )
     .unwrap();
     let out = env

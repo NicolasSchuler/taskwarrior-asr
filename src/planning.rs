@@ -4,8 +4,8 @@ use crate::domain::{
     TaskPatch, TaskUpdate,
 };
 use crate::taskwarrior::{
-    BuiltItemCommand, DEFAULT_WAIT_TIME, TaskwarriorError as Error, clean_task_text, normalize_due,
-    operation_command, preview_operation, sanitize_project, sanitize_tag, validate_task_identifier,
+    DEFAULT_WAIT_TIME, TaskwarriorError as Error, clean_task_text, normalize_due, sanitize_project,
+    sanitize_tag, validate_task_identifier,
 };
 
 #[derive(Debug, Clone)]
@@ -337,21 +337,12 @@ pub fn format_transcript_annotation(raw_transcript: &str, description: &str) -> 
 
 /// Build the primary command for one item. Batch callers apply transcript policy
 /// before formatting individual items.
-pub fn build_item_args(
+#[cfg(test)]
+pub(crate) fn build_item_args(
     item: &StructuredItem,
     opts: &CommitOptions,
-) -> Result<BuiltItemCommand, Error> {
+) -> Result<crate::taskwarrior::BuiltItemCommand, Error> {
+    use crate::taskwarrior::operation_command;
     let plan = plan_batch(std::slice::from_ref(item), opts)?;
     Ok(operation_command(&plan.operations()[0]))
-}
-
-pub fn format_preview_command(item: &StructuredItem, opts: &CommitOptions) -> String {
-    format_preview_commands(item, opts).remove(0)
-}
-
-pub fn format_preview_commands(item: &StructuredItem, opts: &CommitOptions) -> Vec<String> {
-    match plan_batch(std::slice::from_ref(item), opts) {
-        Ok(plan) => preview_operation(&plan.operations()[0]),
-        Err(err) => vec![format!("# invalid command: {err}")],
-    }
 }

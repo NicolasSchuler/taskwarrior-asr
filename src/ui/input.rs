@@ -1,9 +1,13 @@
-//! Keyboard events, cancellation and repeated-key handling for interactive workflows.
+//! Terminal input for interactive screens: keyboard events, cancellation and repeated-key
+//! handling, and reading a line at a prompt ([`read_prompt_line`]). Every read goes through
+//! [`crate::tty`], which notices a terminal that hung up.
 
-use crate::termination_requested;
+use crate::shutdown::termination_requested;
+use crate::tty;
+use crate::ui::UiContext;
 use crate::ui::views::render_processing_discard_notice;
-use crate::ui::{UiContext, tty};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::io;
 use std::time::{Duration, Instant};
 
 /// Poll keyboard events briefly during async stages so `Esc` / `Ctrl+C` (or SIGTERM / SIGHUP)
@@ -40,9 +44,9 @@ pub(crate) fn drain_pending_key_events(ui: UiContext) {
     }
 }
 
-/// Recordings longer than this ask ("Discard this recording? [y] yes") before they are discarded;
+/// Recordings longer than this ask ("Discard this recording? \[y\] yes") before they are discarded;
 /// shorter ones, most likely started by accident, are discarded at once.
-pub(super) const RECORDING_DISCARD_CONFIRM_AFTER: Duration = Duration::from_secs(5);
+pub(crate) const RECORDING_DISCARD_CONFIRM_AFTER: Duration = Duration::from_secs(5);
 
 /// Two cancel-key presses count as separate presses only when more than this apart.
 ///
@@ -100,7 +104,7 @@ pub(crate) fn is_discard_key(key: &KeyEvent) -> bool {
 }
 
 /// Whether a cancel-key press `since_previous` the last cancel-key event is a separate press
-/// rather than the auto-repeat of a held key (see [`super::input::HELD_KEY_GAP`]).
+/// rather than the auto-repeat of a held key (see [`HELD_KEY_GAP`]).
 fn is_separate_press(since_previous: Option<Duration>) -> bool {
     since_previous.is_none_or(|gap| gap > HELD_KEY_GAP)
 }
@@ -110,7 +114,7 @@ fn is_separate_press(since_previous: Option<Duration>) -> bool {
 pub(crate) enum DiscardKey {
     /// Discard now.
     Discard,
-    /// Open the "Discard …? [y] yes · [Esc] keep …" question.
+    /// Open the "Discard …? \[y\] yes · \[Esc\] keep …" question.
     Ask,
     /// The question was open and this key closed it: keep going. The key does nothing else.
     Keep,
@@ -227,7 +231,7 @@ pub(crate) enum ProcessingInput {
 }
 
 impl ProcessingInput {
-    /// Whether cancelling asks first ("Discard the recording? [y] yes"): only for a microphone
+    /// Whether cancelling asks first ("Discard the recording? \[y\] yes"): only for a microphone
     /// recording longer than [`RECORDING_DISCARD_CONFIRM_AFTER`], as during the recording itself.
     fn asks_before_discard(self) -> bool {
         matches!(self, Self::Microphone(recorded) if recorded > RECORDING_DISCARD_CONFIRM_AFTER)
@@ -267,13 +271,13 @@ pub(crate) fn processing_discard_key(
 #[derive(Debug)]
 pub(crate) struct ProcessingCancel {
     input: ProcessingInput,
-    pub(super) notice_showing: bool,
+    pub(crate) notice_showing: bool,
     last_esc: LastCancelKey,
 }
 
 /// What [`ProcessingCancel::poll`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProcessingPoll {
+pub(crate) enum ProcessingPoll {
     /// Keep processing; the frame is unchanged.
     Continue,
     /// Keep processing; the notice appeared or went away, so the frame must be drawn again.
@@ -293,7 +297,7 @@ impl ProcessingCancel {
     }
 
     /// Apply one key event that arrived at `now`, updating the notice.
-    pub(super) fn on_key(&mut self, key: &KeyEvent, now: Instant) -> DiscardKey {
+    pub(crate) fn on_key(&mut self, key: &KeyEvent, now: Instant) -> DiscardKey {
         let is_esc = key.code == KeyCode::Esc && key.kind != KeyEventKind::Release;
         let since_previous = self.last_esc.since_previous(is_esc, now);
         let step = processing_discard_key(key, self.notice_showing, self.input, since_previous);
@@ -307,7 +311,7 @@ impl ProcessingCancel {
 
     /// Check for a termination signal and read the queued key events (only on a terminal), as
     /// [`poll_cancel_key`] does for flows without the notice.
-    pub(super) fn poll(&mut self, ui: UiContext) -> ProcessingPoll {
+    pub(crate) fn poll(&mut self, ui: UiContext) -> ProcessingPoll {
         if termination_requested() {
             return ProcessingPoll::Cancel;
         }
@@ -334,7 +338,7 @@ impl ProcessingCancel {
     }
 
     /// `frame` with the discard notice below it while the notice shows, fitted to the terminal.
-    pub(super) fn with_notice(&self, mut frame: Vec<String>, ui: UiContext) -> Vec<String> {
+    pub(crate) fn with_notice(&self, mut frame: Vec<String>, ui: UiContext) -> Vec<String> {
         if self.notice_showing {
             frame.push(render_processing_discard_notice(
                 ui.current_size().0,
@@ -343,4 +347,87 @@ impl ProcessingCancel {
         }
         frame
     }
+}
+
+// ---- Line input -------------------------------------------------------------------------------
+// Poll canonical terminal input on the thread that owns the prompt. A detached reader could
+// outlive a recording and consume the next confirmation instead.
+
+#[cfg(unix)]
+pub(crate) fn poll_prompt_line() -> io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: fd is one initialized pollfd, writable for the entire call.
+    let ready = unsafe { libc::poll(&mut fd, 1, 50) };
+    if ready < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    // A closed terminal ends the command as a SIGHUP would ([`crate::shutdown::termination_requested`]),
+    // so the caller keeps its capture instead of reading end-of-file as "no". The end of piped
+    // input still wakes us so read_line can report EOF.
+    if ready > 0 && crate::tty::note_poll_result(fd.revents) {
+        return Ok(false);
+    }
+    Ok(ready > 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn poll_prompt_line() -> io::Result<bool> {
+    crate::tty::poll_event(std::time::Duration::from_millis(50))
+}
+
+/// EOF and termination both decline a prompt, even when Enter arrived with the signal.
+/// Reads directly from `STDIN_FILENO` on Unix without userspace lookahead so consecutive
+/// prompts never strand bytes in `io::stdin()`'s buffer and partial lines without `\n` never
+/// block signal handling.
+#[cfg(unix)]
+pub(crate) fn read_prompt_line() -> io::Result<String> {
+    let mut bytes = Vec::new();
+    while !termination_requested() {
+        if !poll_prompt_line()? {
+            continue;
+        }
+        let mut byte = [0u8; 1];
+        // SAFETY: reading one byte into an initialized stack buffer from STDIN_FILENO.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, byte.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            break;
+        }
+        bytes.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    if termination_requested() {
+        return Ok(String::new());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_prompt_line() -> io::Result<String> {
+    let mut line = String::new();
+    while !termination_requested() {
+        if poll_prompt_line()? {
+            io::stdin().read_line(&mut line)?;
+            if termination_requested() {
+                line.clear();
+            }
+            break;
+        }
+    }
+    Ok(line)
 }

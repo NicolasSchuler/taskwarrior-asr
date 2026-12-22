@@ -18,9 +18,8 @@ use crossterm::terminal::{
 use crate::ui::UiContext;
 
 use super::layout::{Layout, layout};
-pub use super::layout::{
-    SelectionFrame, clip_frame_to_height, sanitize_frame_line, strip_ansi, visual_rows,
-};
+pub use super::layout::{SelectionFrame, sanitize_frame_line, visual_rows};
+use crate::text::strip_ansi;
 
 /// Inline renderer for frames of any height. Each redraw rewinds over the previous frame, clears
 /// to the end of the screen and writes the new frame, wrapped in synchronized output (DEC private
@@ -297,6 +296,8 @@ mod tests {
         let line = "\x1b[1;32m✓ ok\x1b[0m\x1b[2J\x1b]99;p=title;hi\x1b\\\r\nnext";
         assert_eq!(sanitize_frame_line(line), "\x1b[1;32m✓ ok\x1b[0m  next");
     }
+
+    use crate::ui::layout::clip_frame_to_height;
 
     #[test]
     fn clip_frame_to_height_keeps_within_budget_and_preserves_footer() {

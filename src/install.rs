@@ -268,6 +268,7 @@ pub const AGY_AGENTS_MD_SNIPPET: &str = "\
 pub struct IntegrationStatus {
     pub kitty_conf_configured: bool,
     /// Antigravity (`agy`) is among [`IntegrationStatus::agents`].
+    #[cfg_attr(not(test), expect(dead_code, reason = "read only by tests"))]
     pub agy_mcp_configured: bool,
     /// How to move overlay keys in the user's `kitty.conf` off Kitty's own paste and
     /// background-opacity keys, one line per mapping; `None` when no mapping takes them.
@@ -475,8 +476,6 @@ pub(crate) fn detect_integrations_in(paths: &IntegrationPaths) -> IntegrationSta
         in_tmux: false,
     }
 }
-
-pub use crate::cli::print_only_note;
 
 pub fn run_install(target: InstallTarget, apply: bool) -> anyhow::Result<String> {
     match target {

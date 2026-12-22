@@ -1,6 +1,6 @@
 //! Resolve durable capture state before emitting receipts and notifications.
 
-use super::{CaptureOutput, preserve_in_flight, remove_in_flight};
+use super::{CaptureOutput, OutputMode, preserve_in_flight, remove_in_flight};
 use crate::application::workspace::sync_markdown_warn;
 use crate::capture_commit::{
     CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable,
@@ -8,16 +8,20 @@ use crate::capture_commit::{
 };
 use crate::config::Config;
 use crate::context::ResolvedContext;
+use crate::domain::{CommitOptions, StructuredItem};
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::llm::LlmError;
 use crate::notify::{send_notification, summarize_committed_items};
-use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
+use crate::perf::presentation::format_timings_waterfall;
+use crate::perf::presentation::receipt_badge;
+use crate::perf::{RunMetrics, record_perf};
 use crate::recovery::store::save_failed_transcript_with_meta;
-use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
+use crate::shutdown::{stopped_by_signal_error, termination_requested};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::style;
 use crate::ui::views::render_permanent_receipt;
-use crate::{kitty, meeting, recovery, stopped_by_signal_error, termination_requested};
+use crate::{meeting, recovery};
 use chrono::Local;
 use serde_json::json;
 use std::io::{self, Write};
@@ -73,7 +77,7 @@ pub(super) fn keep_unstructured_capture(
     in_flight: Option<InFlightCapture>,
     execution: CaptureExecution<'_>,
     transcript: &str,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     metrics: RunMetrics,
 ) -> anyhow::Error {
     let CaptureExecution {
@@ -107,7 +111,7 @@ pub(super) fn keep_unstructured_capture(
         &metrics.into_record("llm_error"),
     );
     let failure = ModelUnavailable { error, kept };
-    if output.cli.json
+    if output.mode.json
         && let Ok(doc) = failure.receipt_json(ctx.project.as_deref())
         && let Ok(text) = serde_json::to_string_pretty(&doc)
     {
@@ -127,7 +131,7 @@ pub(super) fn commit_and_finalize(
     renderer: &mut InlineRenderer,
     execution: CaptureExecution<'_>,
     reviewed: ReviewedCapture<'_>,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     mut metrics: RunMetrics,
 ) -> anyhow::Result<()> {
     let CaptureExecution {
@@ -139,7 +143,7 @@ pub(super) fn commit_and_finalize(
         source,
     } = execution;
     let CaptureOutput {
-        cli,
+        mode,
         ui,
         notify_enabled,
     } = output;
@@ -273,9 +277,9 @@ pub(super) fn commit_and_finalize(
             let _ = renderer.clear();
             // What was saved gets its normal receipt (or the one `--json` document) before the
             // error says what failed and where the rest went.
-            print_failure_receipt(&failure, ctx, cli, ui, capture_warnings, &warnings);
+            print_failure_receipt(&failure, ctx, mode, ui, capture_warnings, &warnings);
             if !failure.committed_items().is_empty() {
-                sync_markdown_warn(ctx, tw, cli, ui);
+                sync_markdown_warn(ctx, tw, mode, ui);
             }
             let failure = match failure.original_after_failure() {
                 OriginalAfterFailure::Reconcile => {
@@ -316,12 +320,12 @@ pub(super) fn commit_and_finalize(
 
     // The perf badge (which reads `perf.jsonl`) is computed before the frame is cleared, so the
     // receipt replaces it without a gap.
-    let perf_badge = (!cli.json).then(|| receipt_badge(state_dir, &metrics, ui.stdout_color));
+    let perf_badge = (!mode.json).then(|| receipt_badge(state_dir, &metrics, ui.stdout_color));
 
     if let Err(error) = renderer.clear() {
         warnings.push(format!("could not clear the Review display ({error})"));
     }
-    let receipt = if cli.json {
+    let receipt = if mode.json {
         let mut output = batch.receipt_json()?;
         let json_warnings: Vec<_> = capture_warnings.iter().chain(&warnings).collect();
         if !json_warnings.is_empty() {
@@ -351,7 +355,7 @@ pub(super) fn commit_and_finalize(
 
     // The Markdown brief sync runs after the receipt is printed, so it never delays it.
     let sync_t0 = Instant::now();
-    sync_markdown_warn(ctx, tw, cli, ui);
+    sync_markdown_warn(ctx, tw, mode, ui);
     metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
     metrics.task_calls += tw.call_count();
 
@@ -364,12 +368,16 @@ pub(super) fn commit_and_finalize(
     delivery.map_err(|error|anyhow::anyhow!(
         "Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."
     ))?;
-    crate::mark_work_completed();
-    if cli.timings && !cli.json {
+    crate::shutdown::mark_work_completed();
+    if mode.timings && !mode.json {
         eprintln!("\n{}", format_timings_waterfall(&final_record, ui.color));
     }
 
-    kitty::handle_overlay_exit(cli.overlay, cfg.ui.overlay_exit, cli.plain || cli.json);
+    crate::ui::overlay::handle_overlay_exit(
+        mode.overlay,
+        cfg.ui.overlay_exit,
+        mode.plain || mode.json,
+    );
     Ok(())
 }
 
@@ -379,12 +387,12 @@ pub(super) fn commit_and_finalize(
 fn print_failure_receipt(
     failure: &CaptureCommitFailure,
     ctx: &ResolvedContext,
-    cli: &crate::cli::Cli,
+    mode: OutputMode,
     ui: crate::ui::UiContext,
     capture_warnings: &[String],
     warnings: &[String],
 ) {
-    let text = if cli.json {
+    let text = if mode.json {
         let Ok(mut doc) = failure.receipt_json(ctx.project.as_deref()) else {
             return;
         };

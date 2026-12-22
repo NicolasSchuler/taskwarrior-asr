@@ -32,9 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     Config, TomlSchema, describe_toml_error, unknown_keys, unknown_settings_warning,
 };
-use crate::state::{
-    ensure_private_dir, write_file_atomic_preserving_mode, write_private_file_atomic,
-};
+use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::{output_with_deadline, sanitize_project, sanitize_tag};
 
 /// The per-repository settings file at the root of a Git repository.
@@ -747,10 +745,6 @@ pub fn resolve_context(
         config_warning: warning,
         source,
     }
-}
-
-pub fn write_file_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
-    write_file_atomic_preserving_mode(target, content, false)
 }
 
 #[cfg(test)]

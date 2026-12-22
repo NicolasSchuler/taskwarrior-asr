@@ -1,6 +1,7 @@
 //! Pure physical row accounting and clipping for the inline terminal. The selected
 //! card and its controls are fitted together, including after a resize.
 
+use crate::text::strip_ansi;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -78,7 +79,8 @@ pub fn sanitize_frame_line(line: &str) -> String {
 }
 
 /// Clip an unselected progress frame to the physical terminal height.
-pub fn clip_frame_to_height(lines: &[String], cols: usize, max_rows: usize) -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn clip_frame_to_height(lines: &[String], cols: usize, max_rows: usize) -> Vec<String> {
     layout(lines, None, cols.max(1), max_rows).lines
 }
 
@@ -282,8 +284,6 @@ fn truncated(line: &str, cols: usize, max_rows: usize) -> String {
     }
     plain
 }
-
-pub use crate::text::strip_ansi;
 
 /// Calculate how many visual terminal rows `line` occupies when wrapped to `cols` columns,
 /// accurately simulating early wrap when a 2-cell wide character lands on the last column.

@@ -15,20 +15,20 @@ use super::{
     format_human_duration, format_offset_ts,
 };
 use crate::asr::AsrClient;
+use crate::audio::speech::{MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS};
 use crate::audio::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary};
 use crate::context::ResolvedContext;
 use crate::llm::MeetingBookmark;
+use crate::shutdown::termination_requested;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
+use crate::tty;
+use crate::ui::input::{DiscardKey, LastCancelKey, answer_discard_question};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     MeetingRecordingStatus, render_meeting_recording_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{UiContext, tty, usable_size};
-use crate::{
-    DiscardKey, LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS,
-    answer_discard_question, termination_requested,
-};
+use crate::ui::{UiContext, usable_size};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct LiveProgress {
@@ -459,7 +459,7 @@ pub(super) fn is_meeting_cancel_key(key: &KeyEvent) -> bool {
         )
 }
 
-/// What a key press does while the "Discard this meeting recording? [y] yes" question shows.
+/// What a key press does while the "Discard this meeting recording? \[y\] yes" question shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConfirmDiscardKey {
     /// `y`: discard the recording.
@@ -490,17 +490,28 @@ pub(super) fn confirm_discard_key(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What the live recording screen shows besides the waveform: the repository badge, the
+/// meeting title, and the live transcription progress when `live_transcribe` is on.
+pub(super) struct LiveScreen<'a> {
+    pub(super) ctx: &'a ResolvedContext,
+    pub(super) title: &'a str,
+    pub(super) live_transcribe: bool,
+    pub(super) progress: &'a Arc<Mutex<LiveProgress>>,
+}
+
 pub(super) fn run_live_meeting_recording_loop(
     renderer: &mut InlineRenderer,
     capture: ChunkedAudioCapture,
     level_rx: &mut mpsc::UnboundedReceiver<crate::audio::AudioLevel>,
-    ctx: &ResolvedContext,
-    title: &str,
-    live_transcribe: bool,
-    progress: &Arc<Mutex<LiveProgress>>,
+    screen: LiveScreen<'_>,
     ui: UiContext,
 ) -> anyhow::Result<LiveRecordingResult> {
+    let LiveScreen {
+        ctx,
+        title,
+        live_transcribe,
+        progress,
+    } = screen;
     let wave_width = responsive_waveform_width(ui.current_width());
     let mut meter = WaveformMeter::new(wave_width);
     let repo_badge = ctx.badge_label();
@@ -518,8 +529,8 @@ pub(super) fn run_live_meeting_recording_loop(
         eprintln!("Recording meeting… press Enter to finish or send SIGTERM/Ctrl+C.");
         level_rx.close();
         while !meeting_capture_must_stop(&capture) {
-            if crate::poll_prompt_line()? {
-                let _ = crate::read_prompt_line()?;
+            if crate::ui::input::poll_prompt_line()? {
+                let _ = crate::ui::input::read_prompt_line()?;
                 break;
             }
         }
