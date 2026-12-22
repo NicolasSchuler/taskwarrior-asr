@@ -30,7 +30,7 @@ Your vocabulary includes the spellings you [remembered](capture.md#remember-corr
 
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 
-Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries, listing, showing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
+Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `standup`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries, listing, showing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
 
 ### Current limits
 

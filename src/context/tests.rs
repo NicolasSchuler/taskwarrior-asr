@@ -265,6 +265,11 @@ fn markdown_brief_is_clean_and_ansi_free() {
             urgency: Some(5.0),
             tags: vec!["ablation".into()],
             annotations: vec!["transcript: benchmark cosine warmup schedule on 8xH100".into()],
+            links: vec![crate::domain::IssueLink {
+                tracker: "GitHub".into(),
+                id: Some("acme/paper#4".into()),
+                url: Some("https://github.com/acme/paper/issues/4".into()),
+            }],
         }],
         findings: vec![BriefFinding {
             uuid: "22222222-2222-4222-8222-222222222222".into(),
@@ -287,6 +292,8 @@ fn markdown_brief_is_clean_and_ansi_free() {
     assert!(md.contains("due:2026-12-11"));
     assert!(md.contains("P:H"));
     assert!(md.contains("#ablation"));
+    // FEAT-29: bugwarrior's issue link, under the task.
+    assert!(md.contains("  - ↗ GitHub acme/paper#4 <https://github.com/acme/paper/issues/4>\n"));
     assert!(md.contains("## Recent findings (+finding, 1)"));
     assert!(md.contains("- [2026-12-06] AdamW lr=3e-4 diverged after 1.2k steps (#opt)"));
 }

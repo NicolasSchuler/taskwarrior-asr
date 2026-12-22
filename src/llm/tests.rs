@@ -198,6 +198,7 @@ fn open_task(id: u64, uuid: &str, description: &str) -> TwTask {
         annotations: vec![],
         depends: vec![],
         urgency: None,
+        ..Default::default()
     }
 }
 
@@ -1113,6 +1114,7 @@ fn validate_items_in_snapshot_pins_uuid_rejects_out_of_scope_and_empty_update() 
             annotations: vec![],
             depends: vec![],
             urgency: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

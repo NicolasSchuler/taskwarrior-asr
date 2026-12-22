@@ -103,6 +103,9 @@ attach_git_context = true
 # Add the spellings you remembered with `taskvoice spellings add` to the vocabulary of captures in
 # their project. Nothing is remembered without that command.
 remember_spellings = true
+# In Today and Triage, starting a task stops the other active tasks of the list in the same change,
+# so only one is active at a time. Off: several tasks can be active at once.
+single_active = false
 
 [meeting]
 # Directory for meeting Markdown notes; unset means <state dir>/meetings. `~` is expanded.

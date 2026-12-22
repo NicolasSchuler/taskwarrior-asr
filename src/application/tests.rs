@@ -1531,6 +1531,7 @@ fn related_hints_detect_duplicate_open_tasks_and_findings() {
         annotations: vec![],
         depends: vec![],
         urgency: None,
+        ..Default::default()
     }];
     let items = vec![
         StructuredItem {

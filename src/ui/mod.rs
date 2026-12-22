@@ -227,25 +227,40 @@ fn cached_keyboard_enhancement_support(ui: UiContext) -> bool {
 }
 
 /// RAII terminal guard that enables raw mode, hides the cursor, and optionally enables
-/// the Kitty keyboard enhancement protocol — guaranteeing restoration on drop.
+/// the Kitty keyboard enhancement protocol and the alternate screen — guaranteeing restoration
+/// on drop.
 pub struct TerminalGuard {
     raw_enabled: bool,
     cursor_hidden: bool,
     keyboard_enhanced: bool,
+    alternate_screen: bool,
 }
 
 impl TerminalGuard {
     pub fn enter(ui: UiContext) -> io::Result<Self> {
+        Self::enter_with(ui, false)
+    }
+
+    /// [`TerminalGuard::enter`] on the terminal's alternate screen, for a view that fills the
+    /// window (Today, Triage): it never scrolls into the scrollback, so a resize cannot leave
+    /// parts of an old frame there, and leaving restores the screen as it was.
+    pub fn enter_full_screen(ui: UiContext) -> io::Result<Self> {
+        Self::enter_with(ui, true)
+    }
+
+    fn enter_with(ui: UiContext, full_screen: bool) -> io::Result<Self> {
         if !ui.is_tty {
             return Ok(Self {
                 raw_enabled: false,
                 cursor_hidden: false,
                 keyboard_enhanced: false,
+                alternate_screen: false,
             });
         }
 
         terminal::enable_raw_mode()?;
         let mut err = io::stderr();
+        let alternate_screen = full_screen && execute!(err, terminal::EnterAlternateScreen).is_ok();
         let cursor_hidden = execute!(err, cursor::Hide).is_ok();
 
         let keyboard_enhanced = if cached_keyboard_enhancement_support(ui) {
@@ -262,6 +277,7 @@ impl TerminalGuard {
             raw_enabled: true,
             cursor_hidden,
             keyboard_enhanced,
+            alternate_screen,
         })
     }
 
@@ -273,12 +289,17 @@ impl TerminalGuard {
             self.keyboard_enhanced = false;
             self.cursor_hidden = false;
             self.raw_enabled = false;
+            self.alternate_screen = false;
             return;
         }
         let mut err = io::stderr();
         if self.keyboard_enhanced {
             let _ = execute!(err, PopKeyboardEnhancementFlags);
             self.keyboard_enhanced = false;
+        }
+        if self.alternate_screen {
+            let _ = execute!(err, terminal::LeaveAlternateScreen);
+            self.alternate_screen = false;
         }
         if self.cursor_hidden {
             let _ = execute!(err, cursor::Show);
@@ -375,6 +396,17 @@ pub mod style {
     /// Primary text: bold in the terminal's default foreground (the name predates that).
     pub fn white_bold(color: bool, text: &str) -> String {
         paint(color, "1;39", text)
+    }
+
+    /// The selected row of a list: reverse video, so the terminal's own foreground and
+    /// background swap and it stands out in every theme.
+    pub fn selected(color: bool, text: &str) -> String {
+        paint(color, "7", text)
+    }
+
+    /// A selected row that is also primary text (an active task): bold and reverse video.
+    pub fn selected_bold(color: bool, text: &str) -> String {
+        paint(color, "1;7", text)
     }
 }
 

@@ -70,6 +70,22 @@ The MCP server used to run `git rev-parse` twice for every call. It now keeps ea
 
 Calls still run one after another. Running reads side by side would save at most one call's time when a client sends several reads at once: four `task export` processes in parallel took 179 ms against 247 ms one after another on the same loaded machine. It would also reorder replies and need a write barrier, so the server keeps its strict order. Every reply was checked in both builds, including a read sent right after a write.
 
+### Today and Triage keys
+
+A change in Today used to read the task, write it, read it back and then read the whole list again. The list read now also returns the changed task, so a change takes three `task` calls instead of four. The first read stays: it still notices a task changed elsewhere before overwriting it. Triage also takes three. The unit tests count these calls for every action. The screens now draw only after a key, a resize or when the minute changes, and they rewrite only the rows that changed.
+
+The table shows medians for release builds of 0.1.1 and the change, alternated in pairs on a 120 × 50 pseudo-terminal in December 2026. The small store held 40 open tasks in the project. The large one held 391 open tasks in the project among 5,050 tasks. `s` was measured alternating with `j` over five pairs on the small store and four on the large one. `j` alone was measured over three pairs. "Settle" is the time from the key press until the screen's last byte.
+
+| Measurement | Small before | After | Large before | After |
+| --- | ---: | ---: | ---: | ---: |
+| `s` (start or stop), settle in ms | 112 | 86 | 284 | 230 |
+| `task` calls per `s` | 4 | 3 | 4 | 3 |
+| `j` (move down), bytes written | 4,063 | 270 | 5,478 | 304 |
+| `j`, settle in ms | 0.6 | 0.6 | 0.7 | 0.8 |
+| CPU over 5 s without input, in ms | 40 | 0 | 50 | 0 |
+
+Neither build wrote anything while idle, but 0.1.1 rebuilt the frame every 50 ms to find that out. On the large store, the list read that also returns the changed task took 60 ms against 59 ms for the list alone, and saved a separate 48 ms read. An action whose status line pushes the list down by a row still rewrites the rows below it.
+
 ### Writes, Git and the shell hook
 
 A new task or finding is now written with its notes in one `task import`, a command runs `git` once and reads the commit only for a finding, the terminal size comes from the terminal driver instead of `tput`, a repeated `status --cooldown` in the same folder starts no process, and `last_repo` and similar rebuildable files skip the full disk flush. The table shows median milliseconds of two release builds, alternating in every pair, with exact process counts from logging stand-ins. The earlier build is the December 2026 improvement branch before these changes; the later one also contains that branch's newer screen and `ask` changes, which do not change the processes or files these commands use. The commands ran without a terminal, as from a hotkey daemon or an agent, in an isolated sandbox on an Apple M4 (10 cores) with Taskwarrior 3.6.0 and a loopback model returning one task and one finding. The small store held the sandbox's 4 open tasks (10 pairs). The large one added 5,000 tasks: 3,333 pending and 1,667 completed, 556 of them findings, in two projects (8 pairs). The load average stayed between 9 and 23, so single runs varied widely; on the large store `text --yes` took 342 ms against 119 ms at best.

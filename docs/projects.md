@@ -42,7 +42,7 @@ For a new capture, taskvoice picks the **default project** using the first rule 
 | Run one command without a default project | `--no-project` (cannot be combined with `-p`) |
 | Never use the repository as the project | `behavior.auto_detect_repo = false` in your config ([Configuration](configuration.md)) |
 | Make one item global | <kbd>g</kbd> on a task or finding in Review ([Keyboard reference](keys.md)), or `--global` on `add` and `note` |
-| See every project in a listing | `--all` on `today`, `triage`, `findings`, `digest`, `context` and `meeting list` |
+| See every project in a listing | `--all` on `today`, `triage`, `findings`, `digest`, `standup`, `context` and `meeting list` |
 
 `--no-project` disables repository detection and clears the default project. Listings and changes to existing tasks can span **all projects**. An explicit project on a new or saved item still applies, even with `taskvoice retry --no-project`.
 

@@ -116,6 +116,8 @@ Your MCP client shows each tool's full argument schema, which comes from the ser
 
 `list_todos`, `search_findings` and `list_meetings` return at most 50, 50 and 20 entries unless `limit` says otherwise (up to 500). Each returns `total_count`, `count` and `has_more`.
 
+A task that [bugwarrior](daily-use.md#issues-from-github-gitlab-jira-or-linear) imported from an issue tracker carries `links` in `get_project_context` and `list_todos`, and an `Issue:` line in its `taskvoice://task/{uuid}` resource, so the agent can open the issue.
+
 A search is exact and ignores letter case. Every word must appear in the description, project, a tag or an annotation, so `LR`, `C++`, `lr=1e-2` and `--flag` work. A word of one or two characters must stand alone. Put a phrase in double quotes. A `query` with no words is an error rather than a list of everything.
 
 ### Change Taskwarrior

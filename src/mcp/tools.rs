@@ -502,6 +502,14 @@ fn task_item() -> Value {
             "priority": nullable("string"),
             "tags": { "type": "array", "items": { "type": "string" } },
             "annotations": { "type": "array", "items": { "type": "string" } },
+            "links": list_of(result(
+                json!({
+                    "tracker": { "type": "string" },
+                    "id": { "type": "string" },
+                    "url": { "type": "string" },
+                }),
+                &["tracker"],
+            )),
         }),
         &["uuid", "description", "tags"],
     )

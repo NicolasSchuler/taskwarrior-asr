@@ -1710,6 +1710,28 @@ fn exports_with_raw_control_characters_still_parse() {
     assert!(parse_export_json::<Vec<TwTask>>("[{\"id\":\u{1b}}]").is_err());
 }
 
+/// FEAT-29: bugwarrior's issue links are read for display, yet still count as attributes
+/// taskvoice does not own, so undo never deletes such a task as if it had only created it.
+#[test]
+fn issue_links_are_read_and_still_count_as_foreign_attributes() {
+    let row = |extra: &str| -> ExportedTask {
+        let json =
+            format!("[{{\"description\":\"x\",\"status\":\"pending\",\"uuid\":\"u\"{extra}}}]");
+        parse_export_json::<Vec<ExportedTask>>(&json)
+            .unwrap()
+            .remove(0)
+    };
+    assert!(!row("").has_extra_fields());
+    let linked = row(",\"githuburl\":\"https://github.com/acme/repo/issues/4\"");
+    assert!(linked.has_extra_fields());
+    assert_eq!(linked.task.issue_links()[0].label(), "acme/repo#4");
+    assert!(row(",\"jiraid\":7").has_extra_fields());
+    assert!(row(",\"hookfield\":\"x\"").has_extra_fields());
+    // They are never written back or printed raw.
+    let json = serde_json::to_value(&linked.task).unwrap();
+    assert!(json.get("githuburl").is_none(), "{json}");
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_writes_quote_stderr_then_stdout_and_logs_get_only_the_exit_code() {
