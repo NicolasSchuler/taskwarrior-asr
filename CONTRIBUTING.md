@@ -2,9 +2,7 @@
 
 If you’re changing taskvoice, use this guide to build it, try it without touching your real tasks and [check the docs](#documentation).
 
-The [architecture guide](docs/architecture.md) traces a command through the application and explains who owns each file. The [implementation plan](docs/architecture-plan.md) covers the migration order and regression checks.
-
-The [performance and test plan](docs/performance-and-test-plan.md) covers query costs, regression cases, and how to measure improvements.
+The [architecture guide](docs/architecture.md) traces a command through the application and explains who owns each file. Material for contributors that is not part of the user guides lives in [docs/contributing/](docs/contributing/): the [performance measurements](docs/contributing/performance-and-test-plan.md) (how to time a change, and what earlier changes gained) and the [completed architecture migration plan](docs/contributing/architecture-plan.md). The [roadmap](docs/roadmap.md) lists ideas that are not built yet.
 
 ## Build and test
 

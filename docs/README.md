@@ -51,14 +51,10 @@ For the options of a specific command, replace `COMMAND` in `taskvoice COMMAND -
 | **Project** | The Taskwarrior project a task belongs to. By default it takes its name from the current Git repository. |
 | **Review** | The screen where you check, change or discard proposals before saving them. |
 
-## Development
+## For contributors
 
-[Contributing](../CONTRIBUTING.md) · [Build the searchable guides](../CONTRIBUTING.md#build-and-preview-the-guides) · [Architecture](architecture.md) · [Architecture plan](architecture-plan.md) · [Performance and tests](performance-and-test-plan.md)
+[Contributing](../CONTRIBUTING.md) · [Architecture](architecture.md) · [Roadmap: ideas not built yet](roadmap.md)
 
 Download the taskvoice magpie as an [SVG](assets/taskvoice.svg), a [transparent PNG](assets/taskvoice-transparent.png) or a [PNG on navy](assets/taskvoice.png).
-
-### Proposed features
-
-[Feature proposals](feature-proposals.md) describe ideas for future work. The commands and shortcuts there are illustrative.
 
 Next: [Getting started](getting-started.md) · [Back to the README](../README.md)

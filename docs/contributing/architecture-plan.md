@@ -1,8 +1,6 @@
-# Taskvoice architecture and implementation plan
+# Architecture migration plan (completed)
 
-Contributors can use this plan to migrate Taskvoice one workflow at a time and verify that the CLI, terminal screens, hotkey, meetings, retry, and MCP agree about what will change and what actually changed.
-
-The baseline is commit `4f018ad`, with 290 passing tests on macOS and Taskwarrior 3.6.0. The sections below describe intended behavior. The [architecture guide](architecture.md) maps current ownership and the [user guides](README.md) describe behavior in the checkout.
+This is the plan the first architecture migration followed, kept as a record for contributors. Its sixteen sections are done. The [architecture guide](../architecture.md) describes the code as it is now, and the [user guides](../README.md) describe behavior; where this plan and those pages differ, they are right.
 
 ## Migration strategy
 
@@ -26,7 +24,7 @@ Build on the isolated environment in `tests/integration.rs`. Extract shared help
 
 Preserve representative older editor drafts, retry audio, transcripts, items, metadata, history lines, meeting records, Markdown notes, and performance records. Cover CLI aliases, flags, exit codes, JSON shapes, MCP schemas and resources, configuration defaults, and environment precedence. Add optional fields with defaults. Keep existing serialized names and avoid bulk state migration.
 
-**Verify** that tests clear inherited Taskvoice settings, use disposable databases and mock services, and never open a real microphone. Keep existing tests accounted for when moving them. Assert durable state alongside returned receipts.
+**Verify** that tests clear inherited taskvoice settings, use disposable databases and mock services, and never open a real microphone. Keep existing tests accounted for when moving them. Assert durable state alongside returned receipts.
 
 ### 2. Project resolution and scope
 
@@ -82,7 +80,7 @@ Migrate direct commands, Today and Triage, MCP, interactive captures, hotkey, re
 
 ### 9. Conflict-aware undo and history
 
-Separate journal storage, recorded effects, inverse operations, and undo coordination. Record the UUID, affected fields and tag changes, prior values, expected resulting values, and additional effects. Revert only effects still safe to reverse. Preserve independent edits and report conflicts. Order the prior-state read, mutation, and history append across Taskvoice processes. Keep user input and model inference outside the mutation lock.
+Separate journal storage, recorded effects, inverse operations, and undo coordination. Record the UUID, affected fields and tag changes, prior values, expected resulting values, and additional effects. Revert only effects still safe to reverse. Preserve independent edits and report conflicts. Order the prior-state read, mutation, and history append across taskvoice processes. Keep user input and model inference outside the mutation lock.
 
 Give undo its own result for each reversal. Retain failed substeps, including annotation removal, and preserve reverse ordering for repeated changes to one task. Make dry-run explain conflicts. Read historical entries without rewriting the journal and document the conservative behavior when an old record lacks enough information for safe reversal.
 
@@ -162,9 +160,9 @@ Run shared behavioral cases through each interface that supports them. Compare c
 
 Measure CLI startup, queries, subprocess counts, batches, large workspace selection, slow spooler memory, accumulated history and retry cost, and test feedback time using small representative inputs first. Investigate regressions against equivalent workloads.
 
-Update the relevant [user guide](README.md) with each behavior change. Cover projects, capture, undo and retry, meetings, coding agents, configuration, privacy, scripting, and troubleshooting. Update setup guidance when authentication changes. Document the implemented architecture, state ownership, development conventions, and compatibility decisions for contributors at completion.
+Update the relevant [user guide](../README.md) with each behavior change. Cover projects, capture, undo and retry, meetings, coding agents, configuration, privacy, scripting, and troubleshooting. Update setup guidance when authentication changes. Document the implemented architecture, state ownership, development conventions, and compatibility decisions for contributors at completion.
 
-Use the [contribution checks](../CONTRIBUTING.md) on changed targets and run the complete suite at integration points. Record which platform and provider checks were actually performed.
+Use the [contribution checks](../../CONTRIBUTING.md) on changed targets and run the complete suite at integration points. Record which platform and provider checks were actually performed.
 
 ```bash
 cargo fmt --check
@@ -180,20 +178,20 @@ Verify supported Ubuntu and macOS builds. Report mocked coverage separately from
 
 ## Implementation and verification
 
-The migration kept a single crate. The [architecture guide](architecture.md) describes the resulting modules, lock ordering, and Rust compatibility changes. The following checks cover the work across all sixteen sections.
+The migration kept a single crate. The [architecture guide](../architecture.md) describes the resulting modules, lock ordering, and Rust compatibility changes. The following checks cover the work across all sixteen sections.
 
 | Area | Implementation and evidence |
 | --- | --- |
-| Project, identity, credentials and terminal | Shared scope resolution, prompt selection and UUID checks protect the selected task. [Scope](../tests/scope.rs), [credentials](../tests/credentials.rs) and [terminal](../tests/terminal.rs) tests exercise native defaults, provider changes, resizing and cancellation. |
-| Planning, execution and undo | [Planning](../src/planning.rs) produces typed operations. [Recorded mutations](../src/history/record.rs) and [undo tests](../tests/history.rs) cover partial effects, unavailable history, conflicting edits and concurrent writers. |
-| Recovery, sessions and audio | [Recovery tests](../tests/recovery.rs) interrupt actual writes and break receipt delivery. [Meeting tests](../tests/meetings.rs) exercise concurrent sessions and provider failure. [Audio tests](../src/audio.rs) account for outstanding samples under a stalled spooler. |
-| Providers, workflows and interfaces | [Application workflows](../src/application.rs) coordinate the adapters. [Interface tests](../tests/interfaces.rs) check CLI behavior alongside module tests for provider replies, MCP arguments, Doctor reports and performance filters. |
+| Project, identity, credentials and terminal | Shared scope resolution, prompt selection and UUID checks protect the selected task. [Scope](../../tests/scope.rs), [credentials](../../tests/credentials.rs) and [terminal](../../tests/terminal.rs) tests exercise native defaults, provider changes, resizing and cancellation. |
+| Planning, execution and undo | [Planning](../../src/planning.rs) produces typed operations. [Recorded mutations](../../src/history/record.rs) and [undo tests](../../tests/history.rs) cover partial effects, unavailable history, conflicting edits and concurrent writers. |
+| Recovery, sessions and audio | [Recovery tests](../../tests/recovery.rs) interrupt actual writes and break receipt delivery. [Meeting tests](../../tests/meetings.rs) exercise concurrent sessions and provider failure. [Audio tests](../../src/audio.rs) account for outstanding samples under a stalled spooler. |
+| Providers, workflows and interfaces | [Application workflows](../../src/application.rs) coordinate the adapters. [Interface tests](../../tests/interfaces.rs) check CLI behavior alongside module tests for provider replies, MCP arguments, Doctor reports and performance filters. |
 
-All 390 tests passed on both macOS with Taskwarrior 3.6.0 and Ubuntu 26.04 with Taskwarrior 2.6.2. Both runs used ARM64, `CI=1`, isolated Taskwarrior databases and mock providers. The macOS run took about 54 seconds including compilation. Formatting, Clippy with warnings denied, all-target compilation on Rust 1.89.0, public and private Rust documentation, and offline dependency checks passed. The dependency check used the cached advisory database.
+At the end of the migration the whole suite passed on macOS with Taskwarrior 3.6.0 and on Ubuntu 26.04 with Taskwarrior 2.6.2. Both runs used ARM64, `CI=1`, isolated Taskwarrior databases and mock providers. Formatting, Clippy with warnings denied, all-target compilation on Rust 1.89.0, public and private Rust documentation, and offline dependency checks passed. The dependency check used the cached advisory database.
 
 ### Cost of the changes
 
-The table gives median elapsed milliseconds and the number of native `task` subprocesses per command. The macOS comparison used debug builds, one warm-up and five alternating rounds per build. Each database started with 40 tasks and 100 saved transcripts. After warm-up, each journal was seeded with 1,000 copies of its own five-task entry with distinct batch IDs. A local model stub returned five fixed tasks. Notifications, repository detection, transcript annotations and metrics were off.
+These numbers describe the code at the end of this migration; later changes, such as writing a new task with its notes in one `task import`, changed several of them (see [Performance measurements](performance-and-test-plan.md)). The table gives median elapsed milliseconds and the number of native `task` subprocesses per command. The macOS comparison used debug builds, one warm-up and five alternating rounds per build. Each database started with 40 tasks and 100 saved transcripts. After warm-up, each journal was seeded with 1,000 copies of its own five-task entry with distinct batch IDs. A local model stub returned five fixed tasks. Notifications, repository detection, transcript annotations and metrics were off.
 
 | Command | Baseline ms | Migrated ms | Baseline calls | Migrated calls |
 | --- | ---: | ---: | ---: | ---: |
@@ -208,6 +206,6 @@ Preview now reads all affected tasks in one export to report conflicts. Actual u
 
 ### Remaining limits
 
-Native Taskwarrior processes outside Taskvoice can still change a task between validation and execution. An interrupted write with an unknown outcome requires [manual reconciliation](undo-and-retry.md#if-a-write-might-have-succeeded). The audio budget covers outstanding raw samples. Total process memory, physical disk exhaustion, real microphones, desktop notifications, system hotkeys, live providers and external Rust consumers remain unverified.
+Native Taskwarrior processes outside taskvoice can still change a task between validation and execution. An interrupted write with an unknown outcome requires [manual reconciliation](../undo-and-retry.md#if-a-write-might-have-succeeded). The audio budget covers outstanding raw samples. Total process memory, physical disk exhaustion, real microphones, desktop notifications, system hotkeys, live providers and external Rust consumers remain unverified.
 
-Next: [Contributing](../CONTRIBUTING.md) · [Taskvoice documentation](README.md)
+Next: [Contributing](../../CONTRIBUTING.md) · [Architecture](../architecture.md) · [Performance measurements](performance-and-test-plan.md)
