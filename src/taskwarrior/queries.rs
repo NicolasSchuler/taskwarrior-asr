@@ -267,15 +267,35 @@ impl TaskwarriorClient {
         &self,
         uuids: &[String],
     ) -> Result<HashMap<String, ExportedTask>, TaskwarriorError> {
+        self.export_uuids(uuids, false)
+    }
+
+    /// [`Self::fetch_by_uuids`], letting Taskwarrior collect garbage first as its next report
+    /// would (the user's `gc` setting applies): after tasks were closed, the working IDs are then
+    /// the ones `task list` shows next, not numbers that change with the next report.
+    pub(crate) fn fetch_by_uuids_settled(
+        &self,
+        uuids: &[String],
+    ) -> Result<HashMap<String, ExportedTask>, TaskwarriorError> {
+        self.export_uuids(uuids, true)
+    }
+
+    fn export_uuids(
+        &self,
+        uuids: &[String],
+        settle_ids: bool,
+    ) -> Result<HashMap<String, ExportedTask>, TaskwarriorError> {
         if uuids.is_empty() {
             return Ok(HashMap::new());
         }
         let mut args = vec![
             "rc.verbose=nothing".to_string(),
             "rc.json.array=on".to_string(),
-            "rc.gc=0".to_string(),
             "rc.recurrence=no".to_string(),
         ];
+        if !settle_ids {
+            args.push("rc.gc=0".to_string());
+        }
         for uuid in uuids {
             args.push(validate_task_identifier(uuid)?);
         }

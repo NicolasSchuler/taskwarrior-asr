@@ -1576,3 +1576,69 @@ done"#,
     let warning = batch.items[0].warning.as_deref().unwrap();
     assert!(warning.contains("already started"), "{warning}");
 }
+
+/// Working IDs as `task list` shows them next: the export collects garbage first.
+fn listed_ids(env: &IsolatedEnv) -> std::collections::HashMap<String, u64> {
+    let out = env.task(&["rc.gc=1", "status:pending", "export"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    rows.into_iter()
+        .map(|t| {
+            (
+                t["uuid"].as_str().unwrap().to_owned(),
+                t["id"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn receipt_ids_match_the_task_list_after_a_batch_that_also_closes_a_task() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    for text in ["Send draft", "Update table", "Rerun baseline", "Book room"] {
+        env.task(&["add", "--", text]);
+    }
+    let uuid_of = |text: &str| {
+        env.export()
+            .into_iter()
+            .find(|t| t["description"] == text)
+            .unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (draft, rerun) = (uuid_of("Send draft"), uuid_of("Rerun baseline"));
+    let batch = tw
+        .commit_batch(
+            &[
+                target_item(ItemKind::Complete, &draft),
+                todo("Write the summary"),
+                update(&rerun, Priority::H),
+            ],
+            &CommitOptions::default(),
+            &env.state_dir,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+    let listed = listed_ids(&env);
+    let created = batch.items[1].uuid.clone().unwrap();
+    // What the receipt shows for the tasks that stay open is what `task list` shows now.
+    assert_eq!(batch.items[1].id, listed.get(&created).copied());
+    assert_eq!(batch.items[2].id, listed.get(&rerun).copied());
+    assert_eq!(batch.items[1].id, Some(4), "{listed:?}");
+    assert_eq!(batch.items[2].id, Some(2), "{listed:?}");
+    // A closed task keeps the number it had when it was named.
+    assert_eq!(batch.items[0].id, Some(1));
+    assert!(batch.undo_available());
+    // Undo still deletes the new task and reopens the closed one.
+    tw.undo_last_batch(&env.state_dir).unwrap().unwrap();
+    let open: Vec<String> = env
+        .export()
+        .into_iter()
+        .filter(|t| t["status"] == "pending")
+        .map(|t| t["description"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(open.len(), 4, "{open:?}");
+    assert!(!open.iter().any(|d| d == "Write the summary"), "{open:?}");
+}

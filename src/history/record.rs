@@ -461,21 +461,51 @@ impl TaskwarriorClient {
     }
 
     /// Resolve working IDs and snapshot new tasks together, including on partial failures.
+    ///
+    /// When the batch closed a task, Taskwarrior renumbers the open ones at its next report, so
+    /// the IDs shown in the receipt for new tasks and for changed tasks that stay open are read
+    /// after letting it collect garbage once ([`TaskwarriorClient::fetch_by_uuids_settled`]).
+    /// A closed task keeps the number it had when it was named.
     fn finalize_creations(&self, items: &mut [CommittedItem]) {
         let is_create = |item: &&mut CommittedItem| {
             matches!(item.kind, CommittedKind::Todo | CommittedKind::Finding)
         };
-        let uuids: Vec<_> = items
+        let closes =
+            |kind: CommittedKind| matches!(kind, CommittedKind::Complete | CommittedKind::Delete);
+        let settle = items.iter().any(|item| closes(item.kind));
+        let renumbered: Vec<String> = if settle {
+            items
+                .iter()
+                .filter(|item| {
+                    !closes(item.kind)
+                        && !matches!(item.kind, CommittedKind::Todo | CommittedKind::Finding)
+                })
+                .filter_map(|item| item.uuid.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut uuids: Vec<_> = items
             .iter_mut()
             .filter(is_create)
             .filter_map(|i| i.uuid.clone())
             .collect();
+        uuids.extend(renumbered.iter().cloned());
         if uuids.is_empty() {
             return;
         }
-        let rows = self.fetch_by_uuids(&uuids).or_else(|_| {
+        uuids.sort_unstable();
+        uuids.dedup();
+        let read = |uuids: &[String]| {
+            if settle {
+                self.fetch_by_uuids_settled(uuids)
+            } else {
+                self.fetch_by_uuids(uuids)
+            }
+        };
+        let rows = read(&uuids).or_else(|_| {
             std::thread::sleep(READ_BACK_PAUSE);
-            self.fetch_by_uuids(&uuids)
+            read(&uuids)
         });
         let rows: HashMap<String, ExportedTask> = match rows {
             Ok(rows) => rows,
@@ -493,6 +523,24 @@ impl TaskwarriorClient {
                 return;
             }
         };
+        for item in items
+            .iter_mut()
+            .filter(|item| item.uuid.as_ref().is_some_and(|u| renumbered.contains(u)))
+        {
+            let uuid = item
+                .uuid
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            // A task closed later in the batch keeps the number it had.
+            if let Some(id) = rows
+                .get(&uuid)
+                .and_then(|row| row.task.id)
+                .filter(|id| *id > 0)
+            {
+                item.id = Some(id);
+            }
+        }
         for item in items.iter_mut().filter(is_create) {
             let Some(uuid) = &item.uuid else { continue };
             if let Some(row) = rows.get(&uuid.to_ascii_lowercase()) {
