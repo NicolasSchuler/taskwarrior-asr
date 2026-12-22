@@ -100,7 +100,7 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, color: bool) -> Vec<
     let mut out = Vec::new();
     if !answer.sources.is_empty() {
         out.push(String::new());
-        out.push(style::cyan_bold(color, "Sources"));
+        out.push(style::cyan(color, "Sources"));
         let width = answer
             .sources
             .iter()

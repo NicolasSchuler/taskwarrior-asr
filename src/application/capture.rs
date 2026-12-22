@@ -37,8 +37,8 @@ use crate::ui::input::{
 use crate::ui::input::{poll_prompt_line, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    render_recording_frame, render_structuring_frame, render_transcribing_frame,
-    responsive_waveform_width,
+    Progress, RecordingStatus, RenderEnv, render_recording_frame, render_structuring_frame,
+    render_transcribing_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
@@ -221,12 +221,9 @@ pub(crate) async fn run_voice_flow(
             } => {
                 let repo_badge = ctx.badge_label();
                 let initial = render_transcribing_frame(
-                    0,
-                    &cfg.asr.model,
-                    Duration::ZERO,
+                    Progress::start(&cfg.asr.model),
                     repo_badge.as_deref(),
-                    ui.color,
-                    ui.animations,
+                    RenderEnv::current(ui),
                 );
                 let _ = renderer.render(&initial);
 
@@ -894,13 +891,14 @@ pub(super) fn capture_microphone_loop(
         if ui.animations || !rendered_static {
             let frame = render_recording_frame(
                 &meter,
-                active_elapsed,
-                paused,
+                &RecordingStatus {
+                    elapsed: active_elapsed,
+                    paused,
+                    stream_warning: stream_warn.as_deref(),
+                    confirm_discard,
+                },
                 repo_badge.as_deref(),
-                stream_warn.as_deref(),
-                confirm_discard,
-                cols,
-                ui.color,
+                RenderEnv::new(ui, cols),
             );
             renderer.render(&frame)?;
             rendered_static = true;
@@ -973,12 +971,9 @@ pub(super) async fn run_transcribing_stage(
     let mut tick = 0usize;
 
     let initial = render_transcribing_frame(
-        0,
-        model,
-        Duration::ZERO,
+        Progress::start(model),
         repo_badge.as_deref(),
-        ui.color,
-        ui.animations,
+        RenderEnv::current(ui),
     );
     let _ = renderer.render(&cancel.with_notice(initial, ui));
 
@@ -1004,14 +999,7 @@ pub(super) async fn run_transcribing_stage(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_transcribing_frame(
-                        tick,
-                        model,
-                        started.elapsed(),
-                        repo_badge.as_deref(),
-                        ui.color,
-                        ui.animations,
-                    );
+                    let frame = render_transcribing_frame(Progress { tick, model, elapsed: started.elapsed() }, repo_badge.as_deref(), RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1069,14 +1057,11 @@ async fn run_structure_and_review(
 
     // Immediately show the raw transcript in dimmed text while awaiting prefetched snapshot + LLM.
     let initial_frame = render_structuring_frame(
-        0,
+        Progress::start(&cfg.llm.model),
         transcript,
-        &cfg.llm.model,
-        Duration::ZERO,
         repo_badge.as_deref(),
-        ui.color,
-        ui.animations,
         audio_stages,
+        RenderEnv::current(ui),
     );
     let _ = renderer.render(&cancel.with_notice(initial_frame, ui));
 
@@ -1099,16 +1084,7 @@ async fn run_structure_and_review(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_structuring_frame(
-                        tick,
-                        transcript,
-                        &cfg.llm.model,
-                        started.elapsed(),
-                        repo_badge.as_deref(),
-                        ui.color,
-                        ui.animations,
-                        audio_stages,
-                    );
+                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), audio_stages, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1152,16 +1128,7 @@ async fn run_structure_and_review(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_structuring_frame(
-                        tick,
-                        transcript,
-                        &cfg.llm.model,
-                        started.elapsed(),
-                        repo_badge.as_deref(),
-                        ui.color,
-                        ui.animations,
-                        audio_stages,
-                    );
+                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), audio_stages, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }

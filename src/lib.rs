@@ -365,7 +365,10 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                 Ok(())
             } else {
                 let failed = report.failure_count();
-                bail!("{failed} doctor check(s) failed")
+                bail!(
+                    "{} failed",
+                    crate::ui::count_noun(failed, "doctor check", "doctor checks")
+                )
             }
         }
         Some(Command::Install(args)) => {

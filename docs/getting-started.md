@@ -275,7 +275,7 @@ By default, new tasks and findings can include your original words as an [annota
 Check the receipt for the task ID, project and any warnings. This example output is shortened. The exact wording depends on your model.
 
 ```text
-✓ #5  Email the reviewers  proj:paper · due:Fri Dec 11
+✓ #5  Email the reviewers  proj:paper  due:Fri Dec 11 · in 3d
 ◆ logged (+finding)  The editor needs a PDF  proj:paper
   undo: taskvoice undo
 ```

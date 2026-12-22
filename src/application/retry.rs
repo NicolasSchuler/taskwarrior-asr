@@ -385,7 +385,7 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
     writeln!(
         out,
         "{} ({} saved)",
-        style::cyan_bold(ui.stdout_color, "◆ Saved failed captures"),
+        style::cyan(ui.stdout_color, "◆ Saved failed captures"),
         captures.len()
     )?;
     for c in captures {

@@ -131,7 +131,7 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
     let mut lines = Vec::new();
     lines.push(format!(
         "{} {}",
-        style::cyan_bold(color, "◆ taskvoice perf"),
+        style::cyan(color, "◆ taskvoice perf"),
         style::dim(
             color,
             &format!("· {}", crate::ui::count_noun(summary.runs, "run", "runs"))

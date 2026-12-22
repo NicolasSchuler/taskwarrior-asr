@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{Days, Local, NaiveDate};
+use chrono::{DateTime, Days, Local, NaiveDate};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::load_today_tasks;
@@ -17,12 +17,13 @@ use crate::domain::{
 };
 use crate::history::UndoBatch;
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, short_id};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, format_dated_due_pill, short_id};
 use crate::tty;
 use crate::ui::input::{drain_pending_key_events, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    Severity, StatusMessage, render_today_selection, render_triage_selection, today_viewport_rows,
+    RenderEnv, Severity, StatusMessage, TodayView, render_today_selection, render_triage_selection,
+    today_viewport_rows,
 };
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
 
@@ -115,12 +116,16 @@ fn action_status(batch: &UndoBatch, done: String) -> StatusMessage {
 }
 
 impl ViewAction {
-    fn message(&self, task: &TwTask) -> String {
+    /// The status line after the action on `task`, with dates relative to `now`.
+    fn message(&self, task: &TwTask, now: DateTime<Local>) -> String {
         let title = &task.description;
         match self {
             Self::Complete => format!("✓ completed {title}"),
             Self::Annotate(_) => format!("✎ annotated {title}"),
-            Self::Snooze { until } => format!("deferred until {until}: {title}"),
+            Self::Snooze { until } => {
+                let day = format_dated_due_pill(&until.format("%Y-%m-%d").to_string(), now);
+                format!("⏸ deferred until {day}: {title}")
+            }
             Self::Promote => "promoted to P:H".into(),
             Self::ToggleActive if task.is_active() => format!("■ stopped {title}"),
             Self::ToggleActive => format!("▶ started {title}"),
@@ -350,16 +355,16 @@ fn interact_loop(
         let (cols, rows) = ui.current_size();
         let frame = match view {
             View::Today { waiting, all } => render_today_selection(
-                &tasks,
-                waiting,
-                label,
-                Some(selected),
-                all,
-                status.as_ref(),
-                Local::now(),
-                today_viewport_rows(rows),
-                cols,
-                ui.color,
+                &TodayView {
+                    tasks: &tasks,
+                    waiting_count: waiting,
+                    scope: label,
+                    selected: Some(selected),
+                    show_project: all,
+                    status: status.as_ref(),
+                    viewport_rows: today_viewport_rows(rows),
+                },
+                RenderEnv::new(ui, cols),
             ),
             View::Triage if selected == tasks.len() => break,
             View::Triage => render_triage_selection(
@@ -368,9 +373,7 @@ fn interact_loop(
                 tasks.len(),
                 label,
                 status.as_ref(),
-                Local::now(),
-                cols,
-                ui.color,
+                RenderEnv::new(ui, cols),
             ),
         };
         renderer.render_selection(&frame)?;
@@ -438,7 +441,7 @@ fn interact_loop(
         };
         match apply_view_action(tw, state_dir, opts, source, task, &action, scope) {
             Ok(batch) => {
-                status = Some(session.record(&action, &batch, action.message(task)));
+                status = Some(session.record(&action, &batch, action.message(task, Local::now())));
                 match &mut view {
                     View::Today { waiting, .. } => {
                         let (refreshed, count) = load_today_tasks(tw, scope)?;
@@ -499,6 +502,31 @@ mod tests {
             );
             assert_eq!(interpret_key(view, key('q'), false, false), Input::Quit);
         }
+    }
+
+    /// A deferral reads like the other actions: a glyph, then the day it ends as the date pills
+    /// show it.
+    #[test]
+    fn a_deferral_names_the_day_it_ends_after_a_glyph() {
+        use chrono::TimeZone;
+        let task: TwTask = serde_json::from_value(serde_json::json!({
+            "uuid": "u", "description": "Send draft", "status": "pending"
+        }))
+        .unwrap();
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 22, 10, 0, 0)
+            .single()
+            .unwrap();
+        let in_a_week = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        assert_eq!(
+            ViewAction::Snooze { until: in_a_week }.message(&task, now),
+            "⏸ deferred until Tue Dec 29 · in 7d: Send draft"
+        );
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        assert_eq!(
+            ViewAction::Snooze { until: tomorrow }.message(&task, now),
+            "⏸ deferred until Wed Dec 23 · tomorrow: Send draft"
+        );
     }
 
     #[test]

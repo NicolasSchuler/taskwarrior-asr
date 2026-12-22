@@ -16,26 +16,12 @@ const ALLOWED_UPWARD: &[(&str, &str, &str)] = &[];
 
 /// Groups of modules that depend on each other in a circle, which remain on purpose: the
 /// modules of each group (sorted) and the reason. Any other circle fails the test.
-const ALLOWED_CYCLES: &[(&[&str], &str)] = &[
-    (
-        &["history", "taskwarrior"],
-        "`TaskwarriorError` (taskwarrior/error.rs) carries history's `UndoBatch` and \
+const ALLOWED_CYCLES: &[(&[&str], &str)] = &[(
+    &["history", "taskwarrior"],
+    "`TaskwarriorError` (taskwarrior/error.rs) carries history's `UndoBatch` and \
          `UndoBatchReport` for partial batches and incomplete undos, while history records \
          through taskwarrior; splitting the error would change what callers match on",
-    ),
-    (
-        &[
-            "application",
-            "doctor",
-            "perf::presentation",
-            "settings",
-            "ui",
-        ],
-        "ui/views.rs renders doctor data (ui -> doctor; package 2f moves those renderers next to \
-         their owners, ARCH-4); doctor quotes paths with settings::shell_arg, and settings reuses \
-         application's output mode, confirmation error and editor command",
-    ),
-];
+)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Layer(usize);

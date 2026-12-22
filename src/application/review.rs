@@ -1,7 +1,7 @@
 //! Present, edit and confirm operations against a stable workspace snapshot.
 
 use super::editor::edit_items_in_editor;
-use super::workspace::{pin_resolvable_targets, pin_review_targets};
+use super::workspace::{pin_resolvable_targets, pin_review_targets, resolve_review_targets};
 use crate::application::ConfirmationRequired;
 use crate::application::OutputMode;
 use crate::capture_commit::CaptureReview;
@@ -20,10 +20,10 @@ use crate::ui::input::{
 };
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    ReviewViewState, render_review_selection, resolve_review_targets, review_visible_cards,
+    CardView, RenderEnv, ReviewTargetInfo, ReviewViewState, render_review_selection,
+    review_visible_cards,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
-use chrono::Local;
+use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style, usable_size};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -115,6 +115,74 @@ fn format_related_hint(task: &TwTask) -> String {
     format!("similar to {prefix}: \"{short}\"")
 }
 
+/// One proposed change in Review and what Review knows about it. Keeping these together, one card
+/// per item, means a skip, a target or a hint can never end up next to another item when cards
+/// are edited, reordered or dropped.
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewCard {
+    /// The change as it stands, with the edits made in Review.
+    pub(crate) item: StructuredItem,
+    /// The change as it was proposed (by the model, a saved capture or the editor), before any
+    /// edit in Review.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "editing in place (package 3a) shows old -> new values against it"
+        )
+    )]
+    pub(crate) original: StructuredItem,
+    /// Left out of the commit.
+    pub(crate) skipped: bool,
+    /// The existing task the item acts on, when a commit would accept its target.
+    pub(crate) target: Option<ReviewTargetInfo>,
+    /// The target is not an open task in the reviewed workspace: the card must be skipped or
+    /// edited before the batch can commit.
+    pub(crate) unresolved: bool,
+    /// "similar to …" for a new task that looks like an open task or a recent finding.
+    pub(crate) hint: Option<String>,
+}
+
+impl ReviewCard {
+    /// One card per item, in order, none skipped. `unresolved` lists the items whose target is
+    /// not open in `open_tasks` (see `pin_resolvable_targets`); targets and hints are looked up
+    /// locally, without Taskwarrior or a model.
+    pub(crate) fn deal(
+        items: Vec<StructuredItem>,
+        unresolved: &[usize],
+        open_tasks: &[TwTask],
+        recent_findings: &[TwTask],
+    ) -> Vec<Self> {
+        let hints = compute_related_hints(&items, open_tasks, recent_findings);
+        let targets = resolve_review_targets(&items, open_tasks);
+        items
+            .into_iter()
+            .zip(hints)
+            .zip(targets)
+            .enumerate()
+            .map(|(index, ((item, hint), target))| Self {
+                original: item.clone(),
+                item,
+                skipped: false,
+                target,
+                unresolved: unresolved.contains(&index),
+                hint,
+            })
+            .collect()
+    }
+
+    /// The card as the view draws it.
+    pub(crate) fn view(&self) -> CardView<'_> {
+        CardView {
+            item: &self.item,
+            skipped: self.skipped,
+            target: self.target.as_ref(),
+            unresolved: self.unresolved,
+            hint: self.hint.as_deref(),
+        }
+    }
+}
+
 /// Workspace and policy for a single Review, shared by meetings, retry, and capture.
 pub(crate) struct ReviewRequest<'a> {
     pub(crate) cfg: &'a Config,
@@ -159,7 +227,7 @@ pub(crate) fn review_items_interactive(
     if mode.yes || !ui.is_tty {
         pin_review_targets(&mut items, open_tasks)?;
         active_commit_opts =
-            effective_review_commit_opts(&active_commit_opts, &items, &[], open_tasks, false);
+            effective_review_commit_opts(&active_commit_opts, &items, false, open_tasks, false);
     }
 
     if mode.yes {
@@ -197,8 +265,8 @@ pub(crate) fn review_items_interactive(
             );
         }
         return Err(ConfirmationRequired(format!(
-            "refusing to commit {} item(s) without confirmation in non-interactive mode (pass --yes to commit automatically)",
-            items.len()
+            "refusing to commit {} without confirmation in non-interactive mode (pass --yes to commit automatically)",
+            count_noun(items.len(), "item", "items")
         ))
         .into());
     }
@@ -210,16 +278,9 @@ pub(crate) fn review_items_interactive(
     // Prevent queued keystrokes pressed during ASR/LLM from accidentally committing Review.
     drain_pending_key_events(ui);
 
-    let mut view_state =
-        ReviewViewState::new(items.len(), cfg.ui.show_raw_commands, allow_rerecord);
+    let mut cards = ReviewCard::deal(items, &unresolved, open_tasks, recent_findings);
+    let mut view_state = ReviewViewState::new(cfg.ui.show_raw_commands, allow_rerecord);
     view_state.audio_stages = audio_stages;
-    view_state.related_hints = compute_related_hints(&items, open_tasks, recent_findings);
-    view_state.target_tasks = resolve_review_targets(&items, open_tasks);
-    for idx in &unresolved {
-        if let Some(slot) = view_state.unresolved_targets.get_mut(*idx) {
-            *slot = true;
-        }
-    }
     let (mut cols, rows) = ui.current_size();
     view_state.max_visible_cards = Some(review_visible_cards(rows));
     let mut inline_notice: Option<String> = (!unresolved.is_empty()).then(|| {
@@ -234,22 +295,21 @@ pub(crate) fn review_items_interactive(
         }
         let effective_opts = effective_review_commit_opts(
             &active_commit_opts,
-            &items,
-            &view_state.skipped,
+            cards.iter().map(|card| &card.item),
+            cards.iter().any(|card| card.skipped),
             open_tasks,
             transcript_edited,
         );
         let banner = inline_notice.as_deref().or(combined_warning);
+        let card_views: Vec<_> = cards.iter().map(ReviewCard::view).collect();
         let frame = render_review_selection(
             current_transcript.as_deref(),
-            &items,
+            &card_views,
             &effective_opts,
             repo_badge.as_deref(),
             &view_state,
             banner,
-            Local::now(),
-            cols,
-            ui.color,
+            RenderEnv::new(ui, cols),
         );
         renderer.render_selection(&frame)?;
 
@@ -272,7 +332,7 @@ pub(crate) fn review_items_interactive(
         let visible = renderer.selection_visible();
         match review_key(
             &key,
-            items.len(),
+            cards.len(),
             allow_rerecord,
             view_state.confirm_discard,
             since_previous,
@@ -293,11 +353,10 @@ pub(crate) fn review_items_interactive(
                 continue;
             }
             ReviewKey::Commit => {
-                let mut selected_items: Vec<StructuredItem> = items
+                let mut selected_items: Vec<StructuredItem> = cards
                     .iter()
-                    .enumerate()
-                    .filter(|(idx, _)| !view_state.skipped.get(*idx).copied().unwrap_or(false))
-                    .map(|(_, item)| item.clone())
+                    .filter(|card| !card.skipped)
+                    .map(|card| card.item.clone())
                     .collect();
                 if selected_items.is_empty() {
                     inline_notice = Some(
@@ -324,19 +383,24 @@ pub(crate) fn review_items_interactive(
                 });
             }
             ReviewKey::SelectPrevious => {
-                view_state.select_prev(items.len());
+                view_state.select_prev(cards.len());
                 inline_notice = None;
             }
             ReviewKey::SelectNext => {
-                view_state.select_next(items.len());
+                view_state.select_next(cards.len());
                 inline_notice = None;
             }
             ReviewKey::ToggleSkip => {
-                view_state.toggle_skip_selected();
+                if let Some(card) = cards.get_mut(view_state.selected) {
+                    card.skipped = !card.skipped;
+                }
                 inline_notice = None;
             }
             ReviewKey::ToggleType => {
-                if let Some(item) = items.get_mut(view_state.selected) {
+                if let Some(item) = cards
+                    .get_mut(view_state.selected)
+                    .map(|card| &mut card.item)
+                {
                     match item.kind {
                         ItemKind::Todo => {
                             item.kind = ItemKind::Finding;
@@ -358,7 +422,9 @@ pub(crate) fn review_items_interactive(
                 }
             }
             ReviewKey::ToggleGlobal => {
-                if let Some(item) = items.get_mut(view_state.selected)
+                if let Some(item) = cards
+                    .get_mut(view_state.selected)
+                    .map(|card| &mut card.item)
                     && item.kind.creates_task()
                 {
                     if item.project.as_deref() == Some("") {
@@ -370,7 +436,9 @@ pub(crate) fn review_items_interactive(
                 }
             }
             ReviewKey::CyclePriority => {
-                if let Some(item) = items.get_mut(view_state.selected)
+                if let Some(item) = cards
+                    .get_mut(view_state.selected)
+                    .map(|card| &mut card.item)
                     && item.kind.accepts_schedule()
                 {
                     item.priority = match item.priority {
@@ -388,6 +456,8 @@ pub(crate) fn review_items_interactive(
             ReviewKey::Edit => {
                 renderer.clear()?;
                 guard.restore();
+                let items: Vec<StructuredItem> =
+                    cards.iter().map(|card| card.item.clone()).collect();
                 match edit_items_in_editor(
                     state_dir,
                     &items,
@@ -404,17 +474,16 @@ pub(crate) fn review_items_interactive(
                         if edited.transcript != current_transcript {
                             transcript_edited = true;
                         }
-                        items = edited.items;
                         current_transcript = edited.transcript;
                         active_commit_opts.raw_transcript = cfg
                             .behavior
                             .annotate_transcript
                             .then(|| current_transcript.clone())
                             .flatten();
-                        view_state.sync_after_edit(items.len());
-                        view_state.related_hints =
-                            compute_related_hints(&items, open_tasks, recent_findings);
-                        view_state.target_tasks = resolve_review_targets(&items, open_tasks);
+                        // The editor pinned every target, so none is unresolved; the edited
+                        // items are the new proposal, and skips start over.
+                        cards = ReviewCard::deal(edited.items, &[], open_tasks, recent_findings);
+                        view_state.clamp_selection(cards.len());
                         inline_notice = spelling_hint;
                     }
                     Err(e) => {
@@ -526,10 +595,10 @@ pub(crate) fn review_key(
 /// Apply cross-project and skip-aware transcript suppression across the whole proposed batch so
 /// skipping an item in a mixed-project capture never re-enables the full raw transcript on the
 /// remaining tasks.
-fn effective_review_commit_opts(
+fn effective_review_commit_opts<'a>(
     base: &CommitOptions,
-    all_items: &[StructuredItem],
-    skipped: &[bool],
+    all_items: impl IntoIterator<Item = &'a StructuredItem>,
+    any_skipped: bool,
     open_tasks: &[TwTask],
     transcript_edited: bool,
 ) -> CommitOptions {
@@ -537,7 +606,7 @@ fn effective_review_commit_opts(
     if opts.raw_transcript.is_none() || transcript_edited {
         return opts;
     }
-    if skipped.iter().any(|&s| s) {
+    if any_skipped {
         opts.raw_transcript = None;
         return opts;
     }
@@ -595,7 +664,7 @@ fn confirm_plain_commit(
     let items = plan.items();
     let commit_opts = plan.options();
     let resolved_targets = resolve_review_targets(items, open_tasks);
-    eprintln!("Proposed {} item(s):", items.len());
+    eprintln!("Proposed {}:", count_noun(items.len(), "item", "items"));
     for (idx, item) in items.iter().enumerate() {
         let proj = match item.project.as_deref() {
             Some("") => "global",
