@@ -59,7 +59,8 @@ fn finish_change(
     if sync_mirror {
         sync_markdown_warn(ctx, tw, mode, ui);
     }
-    let (title, body) = summarize_committed_items(&batch.items, batch.project.as_deref());
+    // Task numbers and counts only (`behavior.notify_task_text` covers captures).
+    let (title, body) = summarize_committed_items(&batch.items, batch.project.as_deref(), false);
     send_notification(notify_enabled, &title, &body);
     delivery.map_err(|error| anyhow::anyhow!("Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."))?;
     crate::shutdown::mark_work_completed();

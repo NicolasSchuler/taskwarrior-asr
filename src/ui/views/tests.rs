@@ -29,7 +29,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         },
         "fix bug",
         None,
-        false,
+        CaptureInput::Text,
         RenderEnv::plain(80),
     );
     assert_eq!(typed[0], "● Structure ▸ Commit");
@@ -41,13 +41,49 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         },
         "fix bug",
         None,
-        true,
+        CaptureInput::Microphone,
         RenderEnv::plain(80),
     );
     assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
+    // UX-26: an audio file is not a recording.
+    let from_file = render_structuring_frame(
+        Progress {
+            tick: 0,
+            model: "m",
+            elapsed: Duration::ZERO,
+        },
+        "fix bug",
+        None,
+        CaptureInput::File,
+        RenderEnv::plain(80),
+    );
+    assert_eq!(from_file[0], "✓ File ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
 
     let mut state = ReviewViewState::new(false, false);
-    state.audio_stages = false;
+    state.input = CaptureInput::File;
+    let review = render_review_frame(
+        Some("fix bug"),
+        &[],
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        RenderEnv::plain(160),
+    );
+    assert_eq!(review[0], "✓ File ▸ ✓ Transcribe ▸ ✓ Structure ▸ ● Review");
+    state.header = Some("● MEETING ▸ Review".into());
+    let review = render_review_frame(
+        Some("fix bug"),
+        &[],
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        RenderEnv::plain(160),
+    );
+    assert_eq!(review[0], "● MEETING ▸ Review");
+    state.header = None;
+    state.input = CaptureInput::Text;
     let review = render_review_frame(
         Some("fix bug"),
         &[],
@@ -69,7 +105,7 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
             stage,
             Some("taskvoice"),
             false,
-            true,
+            CaptureInput::Microphone,
             RenderEnv::plain(width),
         )
     };
@@ -124,7 +160,7 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
                     color,
                     ..RenderEnv::plain(width)
                 };
-                let line = render_header(stage, Some("taskvoice"), true, true, env);
+                let line = render_header(stage, Some("taskvoice"), true, CaptureInput::File, env);
                 assert!(
                     display_width(&line) <= width,
                     "{stage:?} at {width}: {line:?}"
@@ -162,14 +198,25 @@ fn capture_progress_rows_fit_narrow_terminals() {
                     paused: false,
                     stream_warning: Some("the input device went away"),
                     confirm_discard: false,
+                    stopping_in_secs: None,
                 },
                 Some("taskvoice"),
                 env,
             );
-            let mut rows = recording[..2].to_vec();
-            rows.extend(render_transcribing_frame(progress, Some("taskvoice"), env));
-            let structuring =
-                render_structuring_frame(progress, "fix it", Some("taskvoice"), true, env);
+            let mut rows = recording[..3].to_vec();
+            rows.extend(render_transcribing_frame(
+                progress,
+                Some("taskvoice"),
+                CaptureInput::Microphone,
+                env,
+            ));
+            let structuring = render_structuring_frame(
+                progress,
+                "fix it",
+                Some("taskvoice"),
+                CaptureInput::Microphone,
+                env,
+            );
             rows.extend(structuring);
             rows.extend(render_thinking_frame(
                 progress,
@@ -182,9 +229,15 @@ fn capture_progress_rows_fit_narrow_terminals() {
             }
             let wave = strip_ansi(&rows[1]);
             assert_eq!(wave.contains('▱'), width >= 50, "{width}: {wave:?}");
-            assert!(
-                wave.contains("01:15.0") && wave.contains("mi"),
-                "{width}: {wave:?}"
+            assert!(wave.contains("01:15.0"), "{width}: {wave:?}");
+            // UX-32: the microphone error has a row of its own, below the waveform.
+            assert!(!wave.contains("mic"), "{width}: {wave:?}");
+            let mic = strip_ansi(&rows[2]);
+            assert!(mic.starts_with("  ⚠ mic: the"), "{width}: {mic:?}");
+            assert_eq!(
+                mic.contains("the input device went away"),
+                width >= 40,
+                "{width}: {mic:?}"
             );
         }
     }
@@ -195,6 +248,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
             elapsed: Duration::from_millis(400),
         },
         None,
+        CaptureInput::File,
         RenderEnv::plain(80),
     );
     assert_eq!(wide[1], "  · Transcribing · whisper-large-v3 · 0.4s");
@@ -205,6 +259,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
             elapsed: Duration::from_millis(400),
         },
         None,
+        CaptureInput::File,
         RenderEnv::plain(30),
     );
     assert_eq!(narrow[1], "  · Transcribing · 0.4s");
@@ -1126,6 +1181,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
                     paused,
                     stream_warning: None,
                     confirm_discard: false,
+                    stopping_in_secs: None,
                 },
                 Some("paper"),
                 RenderEnv::plain(width),
@@ -1273,6 +1329,36 @@ fn fit_key_hints_shortens_then_drops_the_least_important_hints_first() {
     assert_eq!(fit_key_hints(&hints, 28), "  Enter commit · Esc cancel");
 }
 
+/// FEAT-18: quiet after speech counts down in place of the key hints, at every width, and not
+/// while paused.
+#[test]
+fn the_silence_countdown_replaces_the_hints_and_fits_the_width() {
+    let meter = WaveformMeter::new(16);
+    let status = |paused| RecordingStatus {
+        elapsed: Duration::from_secs(9),
+        paused,
+        stream_warning: None,
+        confirm_discard: false,
+        stopping_in_secs: Some(2),
+    };
+    for width in [20, 30, 40, 60, 80, 120] {
+        let frame = render_recording_frame(&meter, &status(false), None, RenderEnv::plain(width));
+        let notice = frame.last().unwrap();
+        assert!(notice.contains("Stopping in 2s"), "{width}: {notice}");
+        assert!(
+            display_width(notice) <= width.max(16),
+            "{width}: {notice:?}"
+        );
+    }
+    let wide = render_recording_frame(&meter, &status(false), None, RenderEnv::plain(120));
+    assert_eq!(
+        wide.last().unwrap(),
+        "  Stopping in 2s · speak to keep recording · Enter send now"
+    );
+    let paused = render_recording_frame(&meter, &status(true), None, RenderEnv::plain(120));
+    assert!(paused.last().unwrap().contains("Space resume"));
+}
+
 #[test]
 fn discard_notices_replace_the_hints_and_fit_the_width() {
     let meter = WaveformMeter::new(16);
@@ -1284,6 +1370,7 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
                 paused: false,
                 stream_warning: None,
                 confirm_discard: true,
+                stopping_in_secs: None,
             },
             None,
             RenderEnv::plain(width),
@@ -1325,6 +1412,7 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
             paused: false,
             stream_warning: None,
             confirm_discard: true,
+            stopping_in_secs: None,
         },
         None,
         RenderEnv::plain(120),
@@ -1856,4 +1944,46 @@ fn issue_links_show_on_the_row_in_the_details_and_on_the_triage_card() {
             .iter()
             .any(|l| l.contains('↗'))
     );
+}
+
+/// The Today and Triage prompt row shows the typed text around its cursor and fits the width;
+/// the keys follow while there is room.
+#[test]
+fn the_prompt_row_fits_and_shows_the_cursor_where_it_is() {
+    let tasks = vec![stale_task(3)];
+    let mut edit = crate::ui::line_edit::LineEdit::new("Checked with Ana");
+    let prompt_row = |edit: &crate::ui::line_edit::LineEdit, width: usize| -> String {
+        let frame = render_today_selection(
+            &TodayView {
+                tasks: &tasks,
+                scope: "paper",
+                selected: Some(0),
+                viewport_rows: 10,
+                prompt: Some(PromptLine {
+                    label: "Note for #3",
+                    edit,
+                }),
+                ..TodayView::default()
+            },
+            RenderEnv::plain(width),
+        );
+        frame
+            .lines
+            .into_iter()
+            .find(|line| line.contains("✎ Note for"))
+            .expect("prompt row")
+    };
+    let wide = prompt_row(&edit, 80);
+    assert_eq!(
+        wide,
+        "  ✎ Note for #3: Checked with Ana▏  Enter save · Esc cancel"
+    );
+    edit.handle(&crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Home,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    let narrow = prompt_row(&edit, 30);
+    assert!(display_width(&narrow) <= 30, "{narrow:?}");
+    assert!(narrow.contains("▏Checked"), "{narrow:?}");
+    assert!(!narrow.contains("Enter save"), "{narrow:?}");
 }

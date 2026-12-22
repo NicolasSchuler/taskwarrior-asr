@@ -144,7 +144,10 @@ async fn a_remembered_spelling_reaches_captures_in_its_project_until_removed_or_
 
 #[test]
 fn spellings_with_control_characters_or_too_long_are_refused() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     for spelling in ["Lo\u{1b}[2JRA", &"x".repeat(61), "   "] {
         let out = env
             .cmd()
@@ -165,7 +168,10 @@ async fn an_unreadable_spellings_file_is_reported_and_kept() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let stored = env.state_dir.join("spellings.json");
     fs::create_dir_all(&env.state_dir).unwrap();
     for (contents, reason) in [

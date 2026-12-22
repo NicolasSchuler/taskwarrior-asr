@@ -18,7 +18,6 @@ use std::{
 
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::{load_today_tasks, today_order};
 use crate::domain::{
@@ -30,6 +29,7 @@ use crate::shutdown::termination_requested;
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, format_dated_due_pill, short_id};
 use crate::tty;
 use crate::ui::input::drain_pending_key_events;
+use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     HelpGroup, PromptLine, RenderEnv, Severity, StatusMessage, TodayView, TriageView, render_help,
@@ -351,7 +351,7 @@ enum Mode {
     Prompt {
         kind: PromptKind,
         uuid: String,
-        draft: String,
+        draft: LineEdit,
     },
     /// The `?` overlay, until the next key.
     Help,
@@ -363,8 +363,13 @@ enum PromptKind {
     Title,
 }
 
-/// The longest note or title the prompt takes, in characters.
+/// The longest note or title typing reaches, in characters.
 const PROMPT_LIMIT: usize = 500;
+
+/// A prompt's line, holding `text` to start with.
+fn prompt_draft(text: &str) -> LineEdit {
+    LineEdit::with_limit(text, PROMPT_LIMIT)
+}
 
 /// What a key typed into a prompt did.
 #[derive(Debug, PartialEq, Eq)]
@@ -374,40 +379,23 @@ enum PromptKey {
     Cancel,
 }
 
-/// Apply one key to a prompt's `draft`: Enter saves, Esc or Ctrl+C cancels, Backspace removes
-/// the last character, Ctrl+U clears the line and Ctrl+W removes the last word.
-fn edit_prompt(draft: &mut String, key: &KeyEvent) -> PromptKey {
-    if key.kind == KeyEventKind::Release {
-        return PromptKey::Typing;
+/// Apply one key to a prompt's `draft`, which [`LineEdit`] edits (typing, Backspace, ←/→,
+/// Home/End, Ctrl+U before the cursor, Ctrl+W the last word): a fresh Enter saves, Esc or Ctrl+C
+/// cancels, and Tab or ↑/↓ do nothing.
+fn edit_prompt(draft: &mut LineEdit, key: &KeyEvent) -> PromptKey {
+    if key.kind != KeyEventKind::Release
+        && key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        return PromptKey::Cancel;
     }
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    match key.code {
-        KeyCode::Enter if key.kind == KeyEventKind::Press => {
-            return PromptKey::Save(draft.trim().to_owned());
+    match draft.handle(key) {
+        LineEditKey::Submit if key.kind == KeyEventKind::Press => {
+            PromptKey::Save(draft.text().trim().to_owned())
         }
-        KeyCode::Esc => return PromptKey::Cancel,
-        KeyCode::Char('c') if ctrl => return PromptKey::Cancel,
-        KeyCode::Char('u') if ctrl => draft.clear(),
-        KeyCode::Char('w') if ctrl => {
-            draft.truncate(draft.trim_end().len());
-            let cut = draft.rfind(char::is_whitespace).map_or(0, |at| at + 1);
-            draft.truncate(cut);
-        }
-        KeyCode::Backspace => {
-            if let Some((at, _)) = draft.grapheme_indices(true).next_back() {
-                draft.truncate(at);
-            }
-        }
-        KeyCode::Char(c)
-            if !key.modifiers.intersects(NOT_PLAIN)
-                && !c.is_control()
-                && draft.chars().count() < PROMPT_LIMIT =>
-        {
-            draft.push(c);
-        }
-        _ => {}
+        LineEditKey::Cancel => PromptKey::Cancel,
+        _ => PromptKey::Typing,
     }
-    PromptKey::Typing
 }
 
 /// A change this screen recorded that `u` can still take back.
@@ -653,7 +641,7 @@ impl Screen<'_> {
                 };
                 Some(PromptLine {
                     label: &label,
-                    draft,
+                    edit: draft,
                 })
             }
             _ => None,
@@ -850,14 +838,14 @@ impl Screen<'_> {
                 self.mode = Mode::Prompt {
                     kind: PromptKind::Note,
                     uuid,
-                    draft: String::new(),
+                    draft: prompt_draft(""),
                 };
             }
             Input::Edit => {
                 self.mode = Mode::Prompt {
                     kind: PromptKind::Title,
                     uuid,
-                    draft: task.description.clone(),
+                    draft: prompt_draft(&task.description),
                 };
             }
             Input::ConfirmDelete => {
@@ -1201,33 +1189,34 @@ mod tests {
 
     #[test]
     fn the_prompt_edits_one_line_and_esc_cancels_only_the_prompt() {
-        let mut draft = String::new();
+        // The draft is a `LineEdit`; `text()` is what has been typed.
+        let mut draft = prompt_draft("");
         for c in "Checked with Ana e\u{301}".chars() {
             assert_eq!(edit_prompt(&mut draft, &press(c)), PromptKey::Typing);
         }
         // Backspace removes the whole last character, accent included.
         edit_prompt(&mut draft, &key(KeyCode::Backspace));
-        assert_eq!(draft, "Checked with Ana ");
+        assert_eq!(draft.text(), "Checked with Ana ");
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
         edit_prompt(&mut draft, &ctrl('w'));
-        assert_eq!(draft, "Checked with ");
+        assert_eq!(draft.text(), "Checked with ");
         assert_eq!(
             edit_prompt(&mut draft, &key(KeyCode::Enter)),
             PromptKey::Save("Checked with".into())
         );
         edit_prompt(&mut draft, &ctrl('u'));
-        assert_eq!(draft, "");
+        assert_eq!(draft.text(), "");
         // Control characters and modified keys are not typed; the line has a limit.
         edit_prompt(
             &mut draft,
             &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
         );
         edit_prompt(&mut draft, &press('\u{7}'));
-        assert_eq!(draft, "");
+        assert_eq!(draft.text(), "");
         for _ in 0..PROMPT_LIMIT + 5 {
             edit_prompt(&mut draft, &press('a'));
         }
-        assert_eq!(draft.chars().count(), PROMPT_LIMIT);
+        assert_eq!(draft.text().chars().count(), PROMPT_LIMIT);
         assert_eq!(
             edit_prompt(&mut draft, &key(KeyCode::Esc)),
             PromptKey::Cancel
@@ -1259,6 +1248,39 @@ mod tests {
             Some(StatusMessage::information("No note added."))
         );
         assert_eq!(tw.call_count(), 0);
+    }
+
+    /// The prompt is the Review form's line editor: the cursor moves, typing goes where it is,
+    /// and the keys that move between Review's fields do nothing here.
+    #[test]
+    fn the_prompt_edits_at_the_cursor() {
+        let mut draft = prompt_draft("Send draft");
+        assert_eq!(
+            edit_prompt(&mut draft, &key(KeyCode::Home)),
+            PromptKey::Typing
+        );
+        for _ in "Send ".chars() {
+            edit_prompt(&mut draft, &key(KeyCode::Right));
+        }
+        for c in "the ".chars() {
+            edit_prompt(&mut draft, &press(c));
+        }
+        assert_eq!(draft.text(), "Send the draft");
+        for code in [KeyCode::Tab, KeyCode::BackTab, KeyCode::Up, KeyCode::Down] {
+            assert_eq!(edit_prompt(&mut draft, &key(code)), PromptKey::Typing);
+        }
+        assert_eq!(
+            edit_prompt(&mut draft, &key(KeyCode::Enter)),
+            PromptKey::Save("Send the draft".into())
+        );
+        // A title longer than what typing reaches is kept whole, so saving it unchanged
+        // changes nothing.
+        let long = "word ".repeat(PROMPT_LIMIT / 4);
+        let mut title = prompt_draft(&long);
+        assert_eq!(
+            edit_prompt(&mut title, &key(KeyCode::Enter)),
+            PromptKey::Save(long.trim().to_owned())
+        );
     }
 
     #[test]
@@ -1572,11 +1594,26 @@ mod tests {
         ]
     }
 
-    /// Each action is one recorded batch named after the screen, and `u` puts the task back as
-    /// it was. Today reads the change and its list back with one `task export`: three `task`
-    /// calls per action (read, write, read back), where 0.1.1 needed four; Triage needs three.
-    #[test]
-    fn every_screen_action_is_recorded_and_undone_exactly() {
+    /// `plain` (priority L) to act on, and `other`, started through a recorded change: the
+    /// batch that each undo must leave as the newest.
+    fn plain_and_a_started_other(
+        tw: &TaskwarriorClient,
+        state: &Path,
+        opts: &CommitOptions,
+    ) -> (String, String, UndoBatch) {
+        let plain = add(tw, "Plain target", Some(Priority::L));
+        let other = add(tw, "Other target", None);
+        let earlier = tw
+            .apply_recorded_change_scoped(&other, &DirectChange::Start, opts, state, "start", None)
+            .unwrap();
+        (plain, other, earlier)
+    }
+
+    /// Each action in `view` is one recorded batch named after the screen, and `u` puts the task
+    /// back as it was. Today reads the change and its list back with one `task export`: three
+    /// `task` calls per action (read, write, read back), where 0.1.1 needed four; Triage needs
+    /// three.
+    fn assert_every_action_is_recorded_and_undone_exactly(view: View) {
         if !crate::taskwarrior::task_available_for_tests(
             "every_screen_action_is_recorded_and_undone_exactly",
         ) {
@@ -1585,110 +1622,116 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let (tw, state) = isolated_store(&tmp);
         let opts = opts();
-        let plain = add(&tw, "Plain target", Some(Priority::L));
-        let other = add(&tw, "Other target", None);
-        let earlier = tw
-            .apply_recorded_change_scoped(
-                &other,
-                &DirectChange::Start,
-                &opts,
-                &state,
-                "start",
-                None,
-            )
-            .unwrap();
+        let (plain, other, earlier) = plain_and_a_started_other(&tw, &state, &opts);
         let in_a_week = Local::now().date_naive() + ChronoDuration::days(7);
-
-        for view in [TODAY, View::Triage] {
-            let original = get(&tw, &plain);
-            let run = |action: ViewAction, label: &str, calls: usize| {
-                let mut screen = match view {
-                    View::Today { .. } => today_screen(&tw, writes(&tw, &state, &opts)),
-                    View::Triage => {
-                        screen(view, writes(&tw, &state, &opts), vec![get(&tw, &plain)])
-                    }
-                };
-                select(&mut screen, &plain);
-                tw.reset_call_count();
-                screen.apply(&action).unwrap();
-                assert_eq!(tw.call_count(), calls, "{view:?} {label}: task calls");
-                let status = screen.status.clone().unwrap();
-                assert!(status.undo, "{label}: {status:?}");
-                let batch = newest_batch(&state);
-                assert_eq!(
-                    batch.source.as_deref(),
-                    Some(&*format!("{} {label}", view.name()))
-                );
-                let changed = get(&tw, &plain);
-                screen.undo_last().unwrap();
-                assert!(status.undo && screen.undo.is_empty(), "{label}");
-                assert_eq!(newest_batch(&state).batch_id, earlier.batch_id, "{label}");
-                (changed, get(&tw, &plain), screen)
+        let original = get(&tw, &plain);
+        let run = |action: ViewAction, label: &str, calls: usize| {
+            let mut screen = match view {
+                View::Today { .. } => today_screen(&tw, writes(&tw, &state, &opts)),
+                View::Triage => screen(view, writes(&tw, &state, &opts), vec![get(&tw, &plain)]),
             };
-            let same = |a: &TwTask, b: &TwTask| {
-                assert_eq!(
-                    (
-                        &a.status,
-                        &a.description,
-                        &a.priority,
-                        &a.wait,
-                        &a.start,
-                        &a.tags
-                    ),
-                    (
-                        &b.status,
-                        &b.description,
-                        &b.priority,
-                        &b.wait,
-                        &b.start,
-                        &b.tags
-                    )
-                );
-                assert_eq!(a.annotations.len(), b.annotations.len());
-            };
-
-            let (changed, restored, _) = run(ViewAction::Complete, "done", 3);
-            assert_eq!(changed.status, "completed");
-            assert!(changed.annotations.is_empty(), "no closing note");
-            same(&restored, &original);
-
-            let (changed, restored, _) = run(ViewAction::ToggleActive, "start", 3);
-            assert!(changed.is_active());
-            same(&restored, &original);
-            // With single_active off, starting leaves the other active task running.
-            assert!(get(&tw, &other).is_active());
-
-            let (changed, restored, _) = run(
-                ViewAction::Annotate("Checked with Ana".into()),
-                "annotate",
-                3,
-            );
+            select(&mut screen, &plain);
+            tw.reset_call_count();
+            screen.apply(&action).unwrap();
+            assert_eq!(tw.call_count(), calls, "{view:?} {label}: task calls");
+            let status = screen.status.clone().unwrap();
+            assert!(status.undo, "{label}: {status:?}");
+            let batch = newest_batch(&state);
             assert_eq!(
-                changed.annotations.last().unwrap().description,
-                "Checked with Ana"
+                batch.source.as_deref(),
+                Some(&*format!("{} {label}", view.name()))
             );
-            same(&restored, &original);
+            let changed = get(&tw, &plain);
+            screen.undo_last().unwrap();
+            assert!(status.undo && screen.undo.is_empty(), "{label}");
+            assert_eq!(newest_batch(&state).batch_id, earlier.batch_id, "{label}");
+            (changed, get(&tw, &plain), screen)
+        };
+        let same = |a: &TwTask, b: &TwTask| {
+            assert_eq!(
+                (
+                    &a.status,
+                    &a.description,
+                    &a.priority,
+                    &a.wait,
+                    &a.start,
+                    &a.tags
+                ),
+                (
+                    &b.status,
+                    &b.description,
+                    &b.priority,
+                    &b.wait,
+                    &b.start,
+                    &b.tags
+                )
+            );
+            assert_eq!(a.annotations.len(), b.annotations.len());
+        };
 
-            let (changed, restored, _) =
-                run(ViewAction::Rename("Renamed target".into()), "rename", 3);
-            assert_eq!(changed.description, "Renamed target");
-            same(&restored, &original);
+        let (changed, restored, _) = run(ViewAction::Complete, "done", 3);
+        assert_eq!(changed.status, "completed");
+        assert!(changed.annotations.is_empty(), "no closing note");
+        same(&restored, &original);
 
-            // L -> none; then from none the next press raises to H.
-            let (changed, restored, _) = run(ViewAction::CyclePriority, "priority", 3);
-            assert_eq!(changed.priority, None);
-            same(&restored, &original);
+        let (changed, restored, _) = run(ViewAction::ToggleActive, "start", 3);
+        assert!(changed.is_active());
+        same(&restored, &original);
+        // With single_active off, starting leaves the other active task running.
+        assert!(get(&tw, &other).is_active());
 
-            let (changed, restored, _) = run(ViewAction::Snooze { until: in_a_week }, "snooze", 3);
-            assert!(changed.is_waiting_now());
-            same(&restored, &original);
+        let (changed, restored, _) = run(
+            ViewAction::Annotate("Checked with Ana".into()),
+            "annotate",
+            3,
+        );
+        assert_eq!(
+            changed.annotations.last().unwrap().description,
+            "Checked with Ana"
+        );
+        same(&restored, &original);
 
-            let (changed, restored, _) = run(ViewAction::Delete, "delete", 3);
-            assert_eq!(changed.status, "deleted");
-            same(&restored, &original);
+        let (changed, restored, _) = run(ViewAction::Rename("Renamed target".into()), "rename", 3);
+        assert_eq!(changed.description, "Renamed target");
+        same(&restored, &original);
+
+        // L -> none; then from none the next press raises to H.
+        let (changed, restored, _) = run(ViewAction::CyclePriority, "priority", 3);
+        assert_eq!(changed.priority, None);
+        same(&restored, &original);
+
+        let (changed, restored, _) = run(ViewAction::Snooze { until: in_a_week }, "snooze", 3);
+        assert!(changed.is_waiting_now());
+        same(&restored, &original);
+
+        let (changed, restored, _) = run(ViewAction::Delete, "delete", 3);
+        assert_eq!(changed.status, "deleted");
+        same(&restored, &original);
+    }
+
+    #[test]
+    fn every_today_action_is_recorded_and_undone_exactly() {
+        assert_every_action_is_recorded_and_undone_exactly(TODAY);
+    }
+
+    #[test]
+    fn every_triage_action_is_recorded_and_undone_exactly() {
+        assert_every_action_is_recorded_and_undone_exactly(View::Triage);
+    }
+
+    /// Deferring an active task stops it in the same batch; undo starts it again.
+    #[test]
+    fn deferring_an_active_task_stops_it_in_the_same_batch_and_undo_starts_it_again() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "deferring_an_active_task_stops_it_in_the_same_batch_and_undo_starts_it_again",
+        ) {
+            return;
         }
-
-        // Deferring an active task stops it in the same batch; undo starts it again.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (tw, state) = isolated_store(&tmp);
+        let opts = opts();
+        let (plain, _, earlier) = plain_and_a_started_other(&tw, &state, &opts);
+        let in_a_week = Local::now().date_naive() + ChronoDuration::days(7);
         tw.start_task(&plain).unwrap();
         let started = get(&tw, &plain);
         let mut today = today_screen(&tw, writes(&tw, &state, &opts));

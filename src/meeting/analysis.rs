@@ -1,6 +1,8 @@
 //! Meeting analysis, Review, and recording the Taskwarrior outcome.
 
-use super::presentation::{render_meeting_summarizing_frame, render_meeting_summary_card};
+use super::presentation::{
+    render_meeting_review_header, render_meeting_summarizing_frame, render_meeting_summary_card,
+};
 use super::sections::NoteSection;
 use super::speakers::keep_supported_names;
 use super::timestamps::{KnownTimes, attach_decision_times};
@@ -559,6 +561,8 @@ impl SummaryRun<'_> {
         // Meetings never annotate tasks with the (long) meeting transcript; they link the note instead.
         let preview_opts = CommitOptions::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
             .with_source_annotation(Some(provenance.clone()));
+        let repo_badge = ctx.badge_label();
+        let header = |env| render_meeting_review_header(repo_badge.as_deref(), env);
         let decision = review_items_interactive(
             renderer,
             guard,
@@ -576,6 +580,10 @@ impl SummaryRun<'_> {
                 ui,
                 allow_rerecord: false,
                 audio_stages: record.source != "transcript",
+                extras: crate::application::review::ReviewExtras {
+                    header: Some(&header),
+                    ..Default::default()
+                },
             },
         )?;
         match decision {
@@ -687,7 +695,11 @@ impl SummaryRun<'_> {
             writeln!(io::stdout().lock(), "\n{receipt}")?;
         }
 
-        let (title, body) = summarize_committed_items(&batch.items, ctx.project.as_deref());
+        let (title, body) = summarize_committed_items(
+            &batch.items,
+            ctx.project.as_deref(),
+            self.request.cfg.behavior.notify_task_text,
+        );
         send_notification(notify_enabled, &title, &body);
 
         let sync_t0 = Instant::now();
@@ -710,8 +722,18 @@ impl SummaryRun<'_> {
 
     /// Notify that the summary was saved (or why there is none) when no tasks are reviewed.
     fn notify_summary(&self, record: &MeetingRecord, unsummarized: Option<&ModelUnavailable>) {
-        let (title, body) =
-            summary_notification(&record.id, unsummarized.map(|failure| &failure.error));
+        // The title comes from what was said: shown only with `behavior.notify_task_text`.
+        let shown_title = self
+            .request
+            .cfg
+            .behavior
+            .notify_task_text
+            .then_some(record.title.as_str());
+        let (title, body) = summary_notification(
+            &record.id,
+            shown_title,
+            unsummarized.map(|failure| &failure.error),
+        );
         send_notification(self.output.notify_enabled, &title, &body);
     }
 
@@ -858,9 +880,14 @@ impl SummaryRun<'_> {
 }
 
 /// The notification that meeting `id` has its summary saved, or why it has none. It names the
-/// meeting by its ID only: notifications can be seen by others and kept in the system's history,
-/// so the title and the note's file name (made from the title) stay out.
-pub(super) fn summary_notification(id: &str, model_error: Option<&LlmError>) -> (String, String) {
+/// meeting by its ID: notifications can be seen by others and kept in the system's history, so
+/// the note's file name (made from the title) stays out, and the title shows only as
+/// `shown_title`, given with `behavior.notify_task_text`.
+pub(super) fn summary_notification(
+    id: &str,
+    shown_title: Option<&str>,
+    model_error: Option<&LlmError>,
+) -> (String, String) {
     let body = match model_error {
         Some(error) => format!(
             "{}: no summary. Transcript saved (run `taskvoice meeting reprocess {id}`)",
@@ -868,7 +895,11 @@ pub(super) fn summary_notification(id: &str, model_error: Option<&LlmError>) -> 
         ),
         None => format!("Summary saved (`taskvoice meeting show {id}`)"),
     };
-    ("taskvoice meeting".to_string(), body)
+    let title = match shown_title {
+        Some(title) => format!("taskvoice meeting · {title}"),
+        None => "taskvoice meeting".to_string(),
+    };
+    (title, body)
 }
 
 /// Record the model's outcome in `record`: its analysis (or the fallback), title, status and

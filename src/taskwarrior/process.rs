@@ -180,7 +180,9 @@ fn wait_for_exit(pid: u32) -> std::io::Result<()> {
 /// Every call except [`Self::version`] is built by `run_command` as
 /// `<task_bin> <extra_rc…> rc.confirmation=no rc.bulk=0 rc.context=none <args…>` with `LC_ALL=C`:
 /// - `rc.confirmation=no`: stdin is `/dev/null`, so a confirmation prompt (deleting, modifying a
-///   recurring task) could never be answered.
+///   recurring task) could never be answered. Left out while Taskwarrior has no configuration
+///   file: with it, 2.x creates a sample file and a data folder without asking, where 3.x
+///   refuses. Without it, both refuse ([`TaskwarriorClient::lacks_rc_file`]).
 /// - `rc.bulk=0`: no "this command will modify N tasks, proceed?" prompt either, whatever the
 ///   user's bulk threshold.
 /// - `rc.context=none`: the user's active context would otherwise add its filter to every read
@@ -275,11 +277,30 @@ impl Default for TaskwarriorClient {
 }
 
 impl TaskwarriorClient {
+    /// A client for a throwaway store, for tests: `taskrc` and `data_dir` replace the user's.
+    ///
+    /// Panics when `taskrc` exists but sets no `hooks.location` naming an existing directory:
+    /// Taskwarrior would run the hooks in the user's own `~/.task/hooks` against the throwaway
+    /// store. A `taskrc` that does not exist yet is not checked; Taskwarrior 3 refuses to run
+    /// without one, while 2.x creates it, without hooks, when a command passes
+    /// `rc.confirmation=no`.
     pub fn with_isolated_store(
         task_bin: impl Into<PathBuf>,
         taskrc: &Path,
         data_dir: &Path,
     ) -> Self {
+        if let Ok(settings) = std::fs::read_to_string(taskrc) {
+            let hooks = settings
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("hooks.location="))
+                .next_back();
+            assert!(
+                hooks.is_some_and(|dir| Path::new(dir.trim()).is_dir()),
+                "{} must set hooks.location to an empty directory, so the user's own \
+                 Taskwarrior hooks never run against a test store",
+                taskrc.display()
+            );
+        }
         Self {
             task_bin: task_bin.into(),
             extra_rc: vec![
@@ -337,7 +358,9 @@ impl TaskwarriorClient {
         for rc in &self.extra_rc {
             cmd.arg(rc);
         }
-        cmd.arg("rc.confirmation=no");
+        if !self.rc_file_missing() {
+            cmd.arg("rc.confirmation=no");
+        }
         cmd.arg("rc.bulk=0");
         cmd.arg("rc.context=none");
         cmd.args(args);
@@ -419,6 +442,20 @@ impl TaskwarriorClient {
             if stderr.contains("Cannot proceed without rc file"))
     }
 
+    /// Whether Taskwarrior would find no configuration file for this client: the `rc:<file>` it is
+    /// given, else the user's (see [`find_rc_file`]).
+    fn rc_file_missing(&self) -> bool {
+        let file = match self.extra_rc.iter().find_map(|arg| arg.strip_prefix("rc:")) {
+            Some(file) => Some(PathBuf::from(file)),
+            None => find_rc_file(
+                std::env::var_os("TASKRC"),
+                std::env::var_os("HOME"),
+                std::env::var_os("XDG_CONFIG_HOME"),
+            ),
+        };
+        file.is_some_and(|file| !file.exists())
+    }
+
     /// Check whether Taskwarrior can execute a read query (verifies `.taskrc` / data store).
     pub(crate) fn check_ready(&self) -> Result<(), TaskwarriorError> {
         let args = vec![
@@ -432,4 +469,29 @@ impl TaskwarriorClient {
         }
         Ok(())
     }
+}
+
+/// The configuration file Taskwarrior reads, given the values of `TASKRC`, `HOME` and
+/// `XDG_CONFIG_HOME`: `TASKRC`, else `~/.taskrc`, else `task/taskrc` in the XDG folder if it
+/// exists; when none exists, the one Taskwarrior would create. `None` when that cannot be told
+/// (no home folder, or a `~` that Taskwarrior expands itself).
+pub(super) fn find_rc_file(
+    taskrc: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    xdg_config: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(taskrc) = taskrc {
+        let expands = taskrc.to_string_lossy().starts_with('~');
+        return (!expands).then(|| PathBuf::from(taskrc));
+    }
+    let home = PathBuf::from(home.filter(|home| !home.is_empty())?);
+    let default = home.join(".taskrc");
+    if default.exists() {
+        return Some(default);
+    }
+    let xdg = xdg_config
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("task/taskrc");
+    Some(if xdg.exists() { xdg } else { default })
 }

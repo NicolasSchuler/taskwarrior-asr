@@ -202,15 +202,10 @@ mod tests {
         stat.trim().is_empty() || stat.trim_start().starts_with('Z')
     }
 
-    fn wait_until_gone(pids: &[u32]) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            if pids.iter().all(|pid| has_ended(*pid)) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
+    fn wait_until_gone(pids: &[u32]) {
+        crate::test_wait::wait_until(&format!("{pids:?} to end"), || {
+            pids.iter().all(|pid| has_ended(*pid))
+        });
     }
 
     #[tokio::test]
@@ -275,7 +270,7 @@ mod tests {
                 format!("speech-to-text command `fake-asr` did not finish within {secs}s")
             );
             let pids = pids(dir.path());
-            assert!(wait_until_gone(&pids), "{pids:?} still running");
+            wait_until_gone(&pids);
             if pids.len() >= 2 {
                 return;
             }
@@ -306,7 +301,7 @@ mod tests {
             () = both_started => {}
         }
         let pids = pids(dir.path());
-        assert!(wait_until_gone(&pids), "{pids:?} still running");
+        wait_until_gone(&pids);
     }
 
     #[tokio::test]

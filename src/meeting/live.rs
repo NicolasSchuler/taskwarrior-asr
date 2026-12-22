@@ -579,7 +579,7 @@ pub(super) fn run_live_meeting_recording_loop(
         }
 
         while let Ok(level) = level_rx.try_recv() {
-            live.meter.push(level.rms, level.paused);
+            live.meter.push(level.rms, level.peak, level.paused);
         }
         live.render(renderer, &capture, &screen, ui)?;
 

@@ -26,7 +26,7 @@ Check `scope` and the `ready` array. For example, an empty project called `unuse
 
 ## Output modes
 
-- `--plain` turns off animations and color and gives line-oriented output. On a terminal, Review becomes a `Commit? [Y/n]` prompt ([Keyboard reference](keys.md)).
+- `--plain` turns off animations and color and gives line-oriented output. On a terminal, Review becomes a `Commit? [Y/n/e]` prompt ([Keyboard reference](keys.md#plain-mode)). `ui.plain = true` in the config file, or `TASKVOICE_PLAIN=1`, makes it permanent.
 - `NO_COLOR` set to any value turns off color. `--json` does too.
 - Color is only used on streams that are terminals, so piped output never contains escape codes.
 - Color uses the terminal's default text color and its 16 standard colors, so it follows the terminal's light or dark theme. Colored accents are never bold, so terminals that show bold text in bright colors keep them readable on a light background, and warnings color only their `⚠`.
@@ -47,7 +47,7 @@ printf '%s\n' "Send the draft tomorrow." | taskvoice text --yes --json
 
 Review needs a terminal on both stdin and stderr. You can redirect stdout. Without an interactive terminal, or with `--json`, the following rules apply.
 
-- `taskvoice`, `record`, `text` and `retry` refuse to run unless you pass `--yes`. They refuse before recording or contacting a server, so nothing is wasted. Retrying a saved spoken question needs no `--yes`, because it commits nothing.
+- `taskvoice`, `record`, `text` and `retry` refuse to run unless you pass `--yes`, or `--dry-run` to [preview the proposals](#preview-a-capture). They refuse before recording or contacting a server, so nothing is wasted. Retrying a saved spoken question needs no `--yes`, because it commits nothing.
 - `retry --drop` without a `NAME` asks for confirmation, so without a terminal or with `--json` it needs `--yes` (or a `NAME` from `retry --list`).
 - `meeting` checks after saving its summary. If proposals still need Review, it refuses to commit them. For [meeting scripts](meetings.md#from-scripts), choose `--no-tasks` for notes alone or `--yes` for automatic writes.
 - `meeting delete` and `meeting share -o PATH` ask for confirmation, so they need `--yes` when they cannot prompt.
@@ -82,13 +82,16 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | Commands | What the JSON holds |
 | --- | --- |
 | `taskvoice`, `record`, `text`, `retry` (all with `--yes`), `add`, `note`, `done` | The committed batch (see below). A silent recording writes nothing to stdout (exit code 0). On `retry`, an empty queue prints `{"retried": null}`, and retrying a saved spoken question prints the `ask` shape |
+| `text`, `record --file`, `retry` (all with `--dry-run`) | The [proposals](#preview-a-capture), with `dry_run: true` |
 | `undo` | The reverted batch with a `reversals` array. The preview places the batch under `batch` and includes `dry_run: true` |
-| `retry --list`, `retry NAME --drop` (or `retry --drop --yes`) | The saved captures with their stage and project, or the dropped capture |
-| `today`, `triage`, `findings`, `status`, `digest`, `standup`, `context` | The same information as the normal output |
+| `retry --list`, `retry NAME --drop` (or `retry --drop --yes`) | The saved captures (`kind`, `path`, `name`, `step` (the failed step in words), `preview` (the start of the words, `null` for audio) and `meta` with `stage` and project), or the dropped capture |
+| `inbox --list` (or `inbox --json`), `inbox NAME --drop` | The [inbox](capture.md#review-captures-later-the-inbox) captures, oldest first (`name`, `path`, `captured_at`, `project`, `source`, `source_file`, `proposals` (`null` while not structured), `preview` and `error` when one cannot be read), or the dropped capture. Opening a capture needs a terminal and refuses `--yes` |
+| `import DIR` | `imported` (`file` and the inbox capture `entry` it became), `nothing_heard` (files recorded as imported with no words), `skipped` (`file` and `reason`: still syncing, a symbolic link or too large), `failed` (`file` and `error`; the import then exits with code 1 and tries them again next time) and `already_imported`, how many files an earlier import took |
+| `today`, `triage`, `findings`, `status`, `digest`, `standup`, `context` | The same information as the normal output. `status` adds `recording`, the hotkey recording in progress ([status bars](integrations.md#show-the-recording-in-a-status-bar)), and `inbox`, how many captures wait in [the inbox](capture.md#review-captures-later-the-inbox) |
 | `perf` | A `summary` and matching `records`, newest first. An empty selection has zero runs and an empty array |
 | `ask` | The question, its scope, the answer as Markdown, and counts of what was sent and what is in scope. `sources` lists the tasks and findings the answer cites (`ref`, `uuid`, `kind`, `description`, and `project`, `due`, `date` and `annotations` when set); `unverified_references`, present only when there are any, lists references that match nothing sent, which the answer marks `(unverified)`. `retrieval` says how the tasks sent were chosen: `everything` (all fitted), `keywords` or `embeddings` ([by meaning](daily-use.md#search-by-meaning)); `retrieval_note`, present only then, says why semantic search set up in `llm.embedding_model` was not used |
 | `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its `name`, `status` (`pass`, `warn`, `fail` or `skip`), `detail`, `required` (false for a server you have not set up, the microphone without voice capture, and the optional rows) and `next_steps`: one `{"text", "command"}` per problem, where `command` can be `null` |
-| `toggle` | Whether the press started or stopped a recording, and the worker's process ID |
+| `toggle` | Whether the press `started` or `stopped` a recording, and the worker's process ID (`pid`). With `--start` the `action` can also be `already_recording`; with `--stop`, `not_recording`, with `pid` `null`. `--inbox` queues the capture in the inbox instead of writing it |
 | `spellings`, `spellings add`, `spellings remove` | The list (`enabled`, the current `project` and `spellings`, each with `spelling`, `added_at`, `applies_here`, and `heard` and `project` when set), the spelling remembered, or the number `removed` |
 | `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success; with `--section`, also `section`, the name of the section written again |
 | `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
@@ -139,6 +142,26 @@ taskvoice add "Send draft" --due tomorrow --json
 
 </details>
 
+### Preview a capture
+
+`--dry-run` on `text`, `record --file` and `retry` runs the capture up to Review, then prints the proposals on stdout and stops. It writes nothing: no Taskwarrior change, no undo entry, no Markdown mirror, and no file for `taskvoice retry`. A retried capture stays queued, and `retry` leaves interrupted captures where they are. It needs no terminal and ignores `--yes`.
+
+The proposals are checked as a commit checks them. Each change names the open task it acts on, and a target that is not an open task fails with exit code 1, as `--yes` would. Without `--json` the items read as in [plain Review](keys.md#plain-mode), each followed by its `task` commands.
+
+```bash
+taskvoice text --dry-run --json "Send the draft by Thursday, the tokenizer test is done"
+```
+
+| Field | Meaning |
+| --- | --- |
+| `dry_run` | Always `true` |
+| `project` | The capture's default project, or `null` for global |
+| `items` | The proposals in commit order, in the same shape as [saved items](undo-and-retry.md#what-retry-picks-up) once checked: dates are complete and targets are UUIDs |
+| `items[].task` | For a change, the open task it acts on (`id`, `uuid`, `description`), otherwise `null` |
+| `items[].commands` | The `task` commands a commit runs for the item |
+| `transcript_attached` | Whether the transcript would be attached to each new task |
+| `warnings` | A list of messages, such as a single-task fallback and the setting that may fix it, present only when there is something to report |
+
 ### When a capture fails
 
 With `--json`, a capture (`taskvoice`, `record`, `text`, `retry`) whose commit fails partway prints one JSON document on stdout and exits with code 1. It holds the receipt fields of the [committed batch](#the-committed-batch) for the items that were saved, so `items` is empty when nothing was saved and `batch_id` is then `null`. An `error` object describes the rest.
@@ -167,13 +190,13 @@ A `--yes` capture that the LLM could not structure also prints this document, wi
 
 | Code | When |
 | --- | --- |
-| 0 | Success. Also when you discard in the full-screen UI or answer no at the `Commit? [Y/n]` prompt, and when a recording is dropped as silent ("Nothing heard") |
+| 0 | Success. Also when you discard in the full-screen UI or answer no at the `Commit? [Y/n/e]` prompt, when a recording is dropped as silent ("Nothing heard"), and for a `--dry-run` preview |
 | 1 | Any error, including a refusal to commit without `--yes`, a `--yes` capture or meeting the LLM could not structure (without `--allow-fallback`) and a failing `doctor` check. Also an interactive command stopped by SIGTERM, SIGHUP or SIGINT, or by closing its terminal (see below) |
-| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`). Also an empty `TASKVOICE_CONFIG` |
+| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `record --dry-run` without `--file`, `--clipboard` with `--yes`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`). Also an empty `TASKVOICE_CONFIG` |
 
 ### Signals
 
-- SIGTERM, SIGHUP (for example, closing the terminal), and SIGINT (<kbd>Ctrl</kbd>+<kbd>C</kbd>) stop watched commands cleanly, including `taskvoice`, `record`, `text`, `retry`, `meeting`, `ask`, `add`, `note`, `done`, `undo`, `today`, `triage`, `doctor`, and `init`. If stopped before completing, the command exits with code 1. A late signal after a commit or answer has already been delivered does not turn success into an error. Before commit, an interrupted microphone capture is saved for `taskvoice retry`. If a write may already have started, [check Taskwarrior before replay](undo-and-retry.md#if-a-write-might-have-succeeded). This also applies if stdout closes before a receipt is delivered.
+- SIGTERM, SIGHUP (for example, closing the terminal), and SIGINT (<kbd>Ctrl</kbd>+<kbd>C</kbd>) stop watched commands cleanly, including `taskvoice`, `record`, `text`, `retry`, `inbox`, `import`, `meeting`, `ask`, `add`, `note`, `done`, `undo`, `today`, `triage`, `doctor`, and `init`. If stopped before completing, the command exits with code 1. A late signal after a commit or answer has already been delivered does not turn success into an error. Before commit, an interrupted microphone capture is saved for `taskvoice retry`. If a write may already have started, [check Taskwarrior before replay](undo-and-retry.md#if-a-write-might-have-succeeded). This also applies if stdout closes before a receipt is delivered.
 - Closing the terminal counts as SIGHUP even when no signal arrives (for example, when it was not the process's controlling terminal). An interactive screen notices it within a fraction of a second.
 - `taskvoice mcp` treats SIGTERM, SIGHUP, and SIGINT as a normal shutdown and exits with code 0.
 - Other read-only and snippet commands, such as `status`, `findings`, `context`, or `install`, are simply terminated by the signal.

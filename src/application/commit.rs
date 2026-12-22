@@ -4,7 +4,7 @@ use super::{CaptureOutput, OutputMode, RECOVER_WITH_RETRY, preserve_in_flight, s
 use crate::application::workspace::sync_markdown_warn;
 use crate::capture_commit::{
     AfterCommit, CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable,
-    Original, OriginalFate, commit_capture, resolve_after_commit,
+    Original, OriginalFate, SaveOnTotalFailure, commit_capture_saving, resolve_after_commit,
 };
 use crate::config::Config;
 use crate::context::ResolvedContext;
@@ -13,7 +13,7 @@ use crate::history::UndoBatch;
 use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
 use crate::meeting::store::{SessionLock, lock_session};
-use crate::notify::{send_notification, summarize_committed_items};
+use crate::notify::{Event, EventKind, emit_event, send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::presentation::receipt_badge;
 use crate::perf::{RunMetrics, record_perf};
@@ -50,22 +50,49 @@ pub(super) struct ReviewedCapture<'a> {
     pub(super) warnings: &'a [String],
 }
 
-/// Retried writes have a durable input that must be claimed before execution.
+/// Where a capture comes from. Saved input (a retry, an inbox entry) is a durable file that must
+/// be claimed before execution.
 #[derive(Clone, Copy)]
 pub(crate) enum CaptureSource<'a> {
     Voice,
     Text,
     Retry(&'a Path),
+    Inbox(&'a Path),
 }
 
-impl CaptureSource<'_> {
+impl<'a> CaptureSource<'a> {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Voice => "voice",
             Self::Text => "text",
             Self::Retry(_) => "retry",
+            Self::Inbox(_) => "inbox",
         }
     }
+
+    /// The saved file this capture replays, which is claimed before the first write.
+    pub(super) fn saved_input(self) -> Option<&'a Path> {
+        match self {
+            Self::Retry(path) | Self::Inbox(path) => Some(path),
+            Self::Voice | Self::Text => None,
+        }
+    }
+}
+
+/// Tell the user's `behavior.on_event` command about this capture: the event, its project, the
+/// number of changes and the source, nothing else.
+pub(super) fn emit_capture_event(
+    execution: &CaptureExecution<'_>,
+    kind: EventKind,
+    count: Option<usize>,
+) {
+    let event = Event::new(
+        kind,
+        execution.source.label(),
+        execution.ctx.project.as_deref(),
+    );
+    let event = count.map_or(event, |n| event.with_count(n));
+    emit_event(&execution.cfg.behavior.on_event, &event);
 }
 
 /// Decision D3: keep the words of an unattended capture the language model could not structure
@@ -81,6 +108,7 @@ pub(super) fn keep_unstructured_capture(
     output: CaptureOutput,
     metrics: RunMetrics,
 ) -> anyhow::Error {
+    emit_capture_event(&execution, EventKind::Failed, None);
     let CaptureExecution {
         cfg,
         ctx,
@@ -91,6 +119,7 @@ pub(super) fn keep_unstructured_capture(
     } = execution;
     let kept = match (source, in_flight) {
         (CaptureSource::Retry(path), _) => KeptWords::StillQueued(path.to_path_buf()),
+        (CaptureSource::Inbox(path), _) => KeptWords::StillInInbox(path.to_path_buf()),
         (_, Some(capture)) => match capture.move_to_failed(CaptureStage::Llm) {
             Ok(saved) => KeptWords::Saved(saved.path().to_path_buf()),
             Err(err) => KeptWords::NotKept(err.to_string()),
@@ -162,18 +191,26 @@ pub(super) fn commit_and_finalize(
     };
     let commit_opts = CommitOptions::for_capture(cfg, ctx, review, annotation_transcript)
         .with_source_annotation(source_annotation.map(ToString::to_string));
-    let transcript_to_save =
-        fallback_transcript.map(|original| annotation_transcript.unwrap_or(original));
+    // After Review, nothing committed keeps the items with every edit (P4b), in place of the
+    // recording or saved capture they came from; unreviewed (`--yes`) keeps the words, which
+    // `retry` structures again, or leaves a retried capture as it was.
+    let save = match fallback_transcript {
+        _ if !output.mode.yes => SaveOnTotalFailure::ReviewedItems {
+            transcript: annotation_transcript,
+        },
+        None => SaveOnTotalFailure::Nothing,
+        Some(original) => SaveOnTotalFailure::Transcript(annotation_transcript.unwrap_or(original)),
+    };
     tw.reset_call_count();
     let commit_t0 = Instant::now();
-    let committed = commit_capture(
+    let committed = commit_capture_saving(
         tw,
         state_dir,
         items,
         &commit_opts,
         source.label(),
         origin,
-        transcript_to_save,
+        save,
     );
 
     // Retire the input before any fallible presentation. On uncertainty or unsaved partial
@@ -264,8 +301,8 @@ fn begin_commit<'a>(
             err.into(),
         ));
     }
-    let original = match execution.source {
-        CaptureSource::Retry(path) => match recovery::RetryClaim::begin(path) {
+    let original = match execution.source.saved_input() {
+        Some(path) => match recovery::RetryClaim::begin(path) {
             Ok(claim) => Original::Claimed(claim),
             Err(err) => {
                 if let Some(ref recording) = in_flight {
@@ -279,7 +316,7 @@ fn begin_commit<'a>(
                 ));
             }
         },
-        _ => Original::InFlight(in_flight),
+        None => Original::InFlight(in_flight),
     };
     Ok((session, original))
 }
@@ -301,6 +338,7 @@ fn report_commit_failure(
     failed: FailedCommit<'_>,
     mut metrics: RunMetrics,
 ) -> anyhow::Error {
+    emit_capture_event(&execution, EventKind::Failed, None);
     let CaptureExecution {
         cfg,
         ctx,
@@ -428,8 +466,13 @@ fn deliver_receipt(
         );
     }
 
-    let (title, body) = summarize_committed_items(&batch.items, ctx.project.as_deref());
+    let (title, body) = summarize_committed_items(
+        &batch.items,
+        ctx.project.as_deref(),
+        cfg.behavior.notify_task_text,
+    );
     send_notification(notify_enabled, &title, &body);
+    emit_capture_event(&execution, EventKind::Committed, Some(batch.items.len()));
 
     // The Markdown brief sync runs after the receipt is printed, so it never delays it.
     let sync_t0 = Instant::now();

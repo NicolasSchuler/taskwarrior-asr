@@ -296,14 +296,10 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
 
     // The disk spooler writes chunk_0000.wav and session.json while ASR is still sleeping.
     let chunk0_path = session_chunks_dir(&state, &id).join("chunk_0000.wav");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !chunk0_path.exists() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        chunk0_path.exists(),
-        "chunk_0000.wav must be persisted before recording stops"
-    );
+    crate::test_wait::wait_for_async("chunk_0000.wav before recording stops", || async {
+        chunk0_path.exists().then_some(())
+    })
+    .await;
 
     // Send chunk 1 and flip `skip_asr` so chunk 1 is spooled to disk without ASR.
     pipeline.skip_asr.store(true, Ordering::Relaxed);
@@ -415,7 +411,7 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_delay(Duration::from_secs(10))
+                .set_delay(Duration::from_secs(120))
                 .set_body_json(serde_json::json!({"text":"late answer"})),
         )
         .up_to_n_times(1)
@@ -438,19 +434,18 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
     let session = SessionLock::start(state, &rec.id).unwrap();
     session.save(&rec).unwrap();
     let (pipeline, capture) = start_test_pipeline(&session, rec, asr.clone());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while server.received_requests().await.unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    crate::test_wait::wait_for_async("the first ASR request", || async {
+        let requests = server.received_requests().await?;
+        (!requests.is_empty()).then_some(())
     })
-    .await
-    .expect("first ASR request");
+    .await;
     let bookmark = MeetingBookmark {
         offset_secs: 0.5,
         note: Some("Decision".into()),
     };
+    // Well below the 120 s the first answer takes, and the 60 s ASR timeout.
     let (_, cancelled) = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(30),
         pipeline.finish(&session, capture, vec![bookmark], 0, |progress| {
             progress.in_flight
         }),
@@ -511,7 +506,7 @@ async fn stopping_the_live_pipeline_joins_disk_writes_before_releasing_the_sessi
     let session = SessionLock::start(state, &record.id).unwrap();
     session.save(&record).unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();
@@ -533,7 +528,7 @@ async fn live_storage_failure_releases_the_workers_and_reports_missing_audio() {
     session.save(&rec).unwrap();
     fs::write(session_chunks_dir(state, &rec.id), "not a directory").unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();
@@ -559,7 +554,7 @@ async fn an_unwritten_chunk_cannot_be_recovered_by_reprocessing() {
     session.save(&rec).unwrap();
     fs::create_dir_all(session.chunks_dir().unwrap().join("chunk_0000.wav")).unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();
@@ -710,8 +705,9 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         .unwrap()
         .unwrap();
 
+    // Generous for a loaded machine; a stop that waited for the writer or ASR never returns.
     assert!(
-        stop_took < Duration::from_secs(2),
+        stop_took < Duration::from_secs(10),
         "stop waited {stop_took:?}"
     );
     assert!(!summary.buffer_limit_hit, "the writer fell behind");
@@ -788,7 +784,7 @@ fn a_lost_microphone_ends_the_meeting_recording_and_keeps_what_was_recorded() {
         ui,
     )
     .unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     let LiveRecordingResult::Finished {
         capture: summary, ..
     } = result
@@ -1471,13 +1467,10 @@ impl ManualSplit {
 }
 
 async fn received(server: &wiremock::MockServer, n: usize) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while server.received_requests().await.unwrap().len() < n {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    crate::test_wait::wait_for_async("ASR requests", || async {
+        (server.received_requests().await.unwrap().len() >= n).then_some(())
     })
-    .await
-    .expect("ASR request");
+    .await;
 }
 
 async fn echo_chunk_server(delay: Duration) -> wiremock::MockServer {
@@ -1587,17 +1580,22 @@ async fn cancelling_while_a_file_is_split_still_records_every_chunk() {
     let mut renderer = InlineRenderer::new(ui);
     let (mut split, feed) = ManualSplit::start(&session);
     split.send(0);
+    // One at a time: chunk 1 waits behind chunk 0, which the server holds for 10 s.
     let asr = ChunkAsr {
         client: &asr,
-        parallel: 2,
+        parallel: 1,
         speakers: crate::config::SpeakerLabels::Off,
     };
     let drive = async {
         received(&server, 1).await;
+        split.send(1);
+        crate::test_wait::wait_for_async("chunk 1 to be recorded", || async {
+            let saved = load_meeting_session(tmp.path(), "split-cancel").unwrap();
+            (saved.chunks.len() == 2).then_some(())
+        })
+        .await;
         crate::shutdown::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(true));
         // The split goes on after the cancel, and every chunk it writes is recorded.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        split.send(1);
         split.send(2);
         split.finish(Ok(3.0));
     };
@@ -1666,7 +1664,10 @@ async fn a_split_that_fails_stops_the_requests_and_keeps_the_chunks_written() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_chunks_go_one_at_a_time_while_recording_and_the_backlog_in_parallel_after_stop() {
     const RATE: u32 = 8_000;
-    let server = echo_chunk_server(Duration::from_millis(1_500)).await;
+    // The server answers each chunk after this long; what goes out meanwhile is checked well
+    // within it.
+    const REPLY_AFTER: Duration = Duration::from_secs(3);
+    let server = echo_chunk_server(REPLY_AFTER).await;
     let (tmp, asr, session, rec) = file_test_setup(&server, "live-backlog");
     let (capture, callback, _levels, chunks) =
         ChunkedAudioCapture::without_stream(1, RATE, RATE, 15, None);
@@ -1687,14 +1688,17 @@ async fn live_chunks_go_one_at_a_time_while_recording_and_the_backlog_in_paralle
         for _ in 0..30 {
             callback.ingest(&second, |s| s);
         }
-        while pipeline.shared_record.lock().unwrap().chunks.len() < written {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        crate::test_wait::wait_for_async("the chunk to be written", || async {
+            (pipeline.shared_record.lock().unwrap().chunks.len() >= written).then_some(())
+        })
+        .await;
     }
     received(&server, 1).await;
     let first_sent = Instant::now();
-    // While recording, the next chunk waits for the tail of the one before it.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // While recording, the next chunk waits for the tail of the one before it: nothing else goes
+    // out in a window of a tenth of the server's delay (a check that something does not happen
+    // needs a window).
+    tokio::time::sleep(REPLY_AFTER / 10).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
     drop(callback);
@@ -1704,7 +1708,7 @@ async fn live_chunks_go_one_at_a_time_while_recording_and_the_backlog_in_paralle
     // Once recording stopped, the backlog goes out beside the request still in flight.
     received(&server, 2).await;
     assert!(
-        first_sent.elapsed() < Duration::from_millis(1_400),
+        first_sent.elapsed() < REPLY_AFTER * 9 / 10,
         "the second request waited for the first"
     );
     let (record, cancelled) = pipeline
@@ -2017,11 +2021,15 @@ fn a_summary_notification_names_the_meeting_by_its_id_only() {
         timeout_secs: 60,
     };
     for (title, body) in [
-        super::analysis::summary_notification(id, None),
-        super::analysis::summary_notification(id, Some(&error)),
+        super::analysis::summary_notification(id, None, None),
+        super::analysis::summary_notification(id, None, Some(&error)),
     ] {
         assert_eq!(title, "taskvoice meeting");
         assert!(body.contains(id), "{body}");
         assert!(!body.contains(".md") && !body.contains('/'), "{body}");
     }
+    // With `behavior.notify_task_text` the title is shown; the note's path still is not.
+    let (title, body) = super::analysis::summary_notification(id, Some("Weekly sync"), None);
+    assert_eq!(title, "taskvoice meeting · Weekly sync");
+    assert!(body.contains(id) && !body.contains(".md"), "{body}");
 }

@@ -690,9 +690,15 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "audio.max_duration_secs",
         "TASKVOICE_AUDIO_MAX_DURATION_SECS",
     ),
+    (
+        "audio.stop_after_silence_secs",
+        "TASKVOICE_AUDIO_STOP_AFTER_SILENCE_SECS",
+    ),
     ("ui.animations", "TASKVOICE_UI_ANIMATIONS"),
     ("ui.overlay_exit", "TASKVOICE_UI_OVERLAY_EXIT"),
     ("ui.show_raw_commands", "TASKVOICE_UI_SHOW_RAW_COMMANDS"),
+    // Named like the `--plain` flag it makes permanent.
+    ("ui.plain", "TASKVOICE_PLAIN"),
     ("behavior.default_due_time", "TASKVOICE_DEFAULT_DUE_TIME"),
     ("behavior.auto_detect_repo", "TASKVOICE_AUTO_DETECT_REPO"),
     ("behavior.notify", "TASKVOICE_NOTIFY"),
@@ -711,6 +717,8 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "behavior.remember_spellings",
         "TASKVOICE_REMEMBER_SPELLINGS",
     ),
+    ("behavior.notify_task_text", "TASKVOICE_NOTIFY_TASK_TEXT"),
+    ("behavior.hotkey_inbox", "TASKVOICE_HOTKEY_INBOX"),
     ("behavior.single_active", "TASKVOICE_SINGLE_ACTIVE"),
     ("meeting.dir", "TASKVOICE_MEETING_DIR"),
     ("meeting.chunk_secs", "TASKVOICE_MEETING_CHUNK_SECS"),
@@ -811,6 +819,10 @@ pub struct AudioConfig {
     /// Longest single recording in seconds; recording stops there and the capture continues with
     /// what was recorded. 0 means no limit. Default 600. Env: `TASKVOICE_AUDIO_MAX_DURATION_SECS`.
     pub max_duration_secs: u64,
+    /// Stop a recording (`taskvoice`, `record`, `toggle`) after this many seconds of quiet, once
+    /// speech was heard; values from 1 are raised to 2. 0 (the default) keeps recording until you
+    /// stop it. Env: `TASKVOICE_AUDIO_STOP_AFTER_SILENCE_SECS`.
+    pub stop_after_silence_secs: u64,
 }
 
 impl Default for AudioConfig {
@@ -819,6 +831,7 @@ impl Default for AudioConfig {
             device: None,
             sample_rate: 16_000,
             max_duration_secs: 600,
+            stop_after_silence_secs: 0,
         }
     }
 }
@@ -860,9 +873,12 @@ pub struct UiConfig {
     pub animations: bool,
     /// See [`OverlayExit`]. Default `notify`. Env: `TASKVOICE_UI_OVERLAY_EXIT`.
     pub overlay_exit: OverlayExit,
-    /// Open Review with the drawer of `task …` commands shown (toggled with `d`).
+    /// Open Review with the drawer of `task …` commands shown (toggled with `c`).
     /// Default false. Env: `TASKVOICE_UI_SHOW_RAW_COMMANDS`.
     pub show_raw_commands: bool,
+    /// Always run as with `--plain`: no animations or colour, and Review as lines of text with
+    /// prompts. Default false. Env: `TASKVOICE_PLAIN`.
+    pub plain: bool,
 }
 
 impl Default for UiConfig {
@@ -871,6 +887,7 @@ impl Default for UiConfig {
             animations: true,
             overlay_exit: OverlayExit::Notify,
             show_raw_commands: false,
+            plain: false,
         }
     }
 }
@@ -910,6 +927,24 @@ pub struct BehaviorConfig {
     /// in their project (see [`crate::spellings`]). Nothing is remembered without that command.
     /// Default true. Env: `TASKVOICE_REMEMBER_SPELLINGS`.
     pub remember_spellings: bool,
+    /// Show task descriptions, and Taskwarrior's reason for refusing a change, in desktop
+    /// notifications. Off, they show kinds, task numbers and counts only, so no task text or
+    /// spoken words reach the system's notification history. Default false.
+    /// Env: `TASKVOICE_NOTIFY_TASK_TEXT`.
+    pub notify_task_text: bool,
+    /// Queue hotkey captures in the inbox (`taskvoice inbox`) for Review instead of writing them
+    /// to Taskwarrior: the hotkey still records, transcribes and structures, but nothing changes
+    /// until you confirm, a spoken "done" included. `toggle --inbox` / `--no-inbox` override it
+    /// for one capture. Default false. Env: `TASKVOICE_HOTKEY_INBOX`.
+    pub hotkey_inbox: bool,
+    /// A command run on capture events, for a status bar or a phone push: the program and its
+    /// arguments, run without a shell and never waited for, with `TASKVOICE_EVENT`
+    /// (`recording_started`, `recording_stopped`, `committed`, `failed`, `queued`),
+    /// `TASKVOICE_PROJECT`, `TASKVOICE_COUNT` and `TASKVOICE_SOURCE` set; never task text or
+    /// what was said. Read only from the user's config file, never from a repository or the
+    /// environment; its arguments are never shown. Default none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on_event: Vec<String>,
     /// Starting a task in Today or Triage stops the other active tasks of the same list in the
     /// same change, so one task at a time is active. Off by default: then several tasks can be
     /// active at once. Env: `TASKVOICE_SINGLE_ACTIVE`.
@@ -928,6 +963,9 @@ impl Default for BehaviorConfig {
             attach_git_context: true,
             inbox_tag: None,
             remember_spellings: true,
+            notify_task_text: false,
+            hotkey_inbox: false,
+            on_event: Vec::new(),
             single_active: false,
         }
     }
@@ -1235,11 +1273,13 @@ impl Config {
                 device: Some("USB mic".into()),
                 sample_rate: 48_000,
                 max_duration_secs: 60,
+                stop_after_silence_secs: 3,
             },
             ui: UiConfig {
                 animations: false,
                 overlay_exit: OverlayExit::Pause,
                 show_raw_commands: true,
+                plain: true,
             },
             behavior: BehaviorConfig {
                 default_due_time: "18:00".into(),
@@ -1251,6 +1291,9 @@ impl Config {
                 attach_git_context: false,
                 inbox_tag: Some("inbox".into()),
                 remember_spellings: false,
+                notify_task_text: true,
+                hotkey_inbox: true,
+                on_event: vec!["sketchybar".into(), "--trigger".into(), "taskvoice".into()],
                 single_active: true,
             },
             meeting: MeetingConfig {
@@ -1414,6 +1457,15 @@ impl Config {
         ) {
             self.audio.max_duration_secs = secs;
         }
+        if let Some(secs) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_AUDIO_STOP_AFTER_SILENCE_SECS",
+            SECONDS,
+            parse_u64,
+        ) {
+            self.audio.stop_after_silence_secs = secs;
+        }
 
         if let Some(v) = read_env(lookup, w, "TASKVOICE_UI_ANIMATIONS", BOOL, parse_bool) {
             self.ui.animations = v;
@@ -1435,6 +1487,9 @@ impl Config {
             parse_bool,
         ) {
             self.ui.show_raw_commands = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_PLAIN", BOOL, parse_bool) {
+            self.ui.plain = v;
         }
 
         if let Some(v) = read_env(
@@ -1466,6 +1521,12 @@ impl Config {
         }
         if let Some(v) = read_env(lookup, w, "TASKVOICE_REMEMBER_SPELLINGS", BOOL, parse_bool) {
             self.behavior.remember_spellings = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_NOTIFY_TASK_TEXT", BOOL, parse_bool) {
+            self.behavior.notify_task_text = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_HOTKEY_INBOX", BOOL, parse_bool) {
+            self.behavior.hotkey_inbox = v;
         }
         if let Some(v) = read_env(lookup, w, "TASKVOICE_SINGLE_ACTIVE", BOOL, parse_bool) {
             self.behavior.single_active = v;
@@ -1881,8 +1942,7 @@ impl Config {
     /// The value of `setting` (a dotted key) for display, with secrets hidden and credentials
     /// in URLs masked. `None` when `setting` is not a setting.
     pub fn display_setting(&self, setting: &str) -> Option<SettingDisplay> {
-        if setting == "asr.command" {
-            let argv = &self.asr.command;
+        if let Some(argv) = self.command_setting(setting) {
             return Some(if argv.is_empty() {
                 SettingDisplay::Unset
             } else {
@@ -1958,6 +2018,19 @@ impl Config {
                 return Err(format!("`asr.command` {problem}"));
             }
             self.asr.command = argv;
+            return Ok(Vec::new());
+        }
+        if setting == "behavior.on_event" {
+            let argv = parse_command(raw).ok_or_else(|| {
+                "`behavior.on_event` must be a list of text in quotes, like [\"sketchybar\", \"--trigger\", \"taskvoice\"], or words separated by spaces".to_string()
+            })?;
+            if argv
+                .first()
+                .is_some_and(|program| program.trim().is_empty())
+            {
+                return Err("`behavior.on_event` needs a program first".to_string());
+            }
+            self.behavior.on_event = argv;
             return Ok(Vec::new());
         }
         let schema = TomlSchema::config();
@@ -2088,6 +2161,18 @@ impl Config {
         }
         table.fields_mut(self).insert(field.to_string(), value);
         Ok(())
+    }
+}
+
+impl Config {
+    /// The value of a setting that holds a command to run (`asr.command`, `behavior.on_event`),
+    /// whose arguments are never shown.
+    fn command_setting(&self, setting: &str) -> Option<&[String]> {
+        match setting {
+            "asr.command" => Some(&self.asr.command),
+            "behavior.on_event" => Some(&self.behavior.on_event),
+            _ => None,
+        }
     }
 }
 

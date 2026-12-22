@@ -49,6 +49,19 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install task
 
+      # apt gives Taskwarrior 2.x and Homebrew 3.x, so both majors are tested. If a runner image
+      # changes that, add a job for the missing major instead of losing it without notice.
+      - name: Check that Linux tests Taskwarrior 2 and macOS Taskwarrior 3
+        env:
+          EXPECTED_MAJOR: ${{ runner.os == 'Linux' && '2' || '3' }}
+        run: |
+          version="$(task --version)"
+          echo "Taskwarrior ${version}"
+          if [ "${version%%.*}" != "${EXPECTED_MAJOR}" ]; then
+            echo "::error::expected Taskwarrior ${EXPECTED_MAJOR}.x on ${RUNNER_OS}, got ${version}"
+            exit 1
+          fi
+
       - name: Install cargo-nextest (and cargo-machete on Linux)
         id: tools
         uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4

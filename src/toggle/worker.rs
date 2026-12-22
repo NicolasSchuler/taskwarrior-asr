@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{Local, Utc};
+use tokio::sync::mpsc;
 
 use super::pipeline::{WorkerJob, WorkerProviders, process_worker_capture};
 use super::{
@@ -13,11 +14,12 @@ use super::{
     remove_pid_file_if_matches, write_pid_file,
 };
 use crate::application::capture_origin;
-use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio};
+use crate::audio::endpoint::{SilenceState, SilenceStop};
+use crate::audio::{AudioCapture, AudioCaptureResult, AudioLevel, RawCapturedAudio};
 use crate::capture_commit::CaptureOrigin;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
-use crate::notify::send_notification;
+use crate::notify::{Event, EventKind, emit_event, send_notification};
 use crate::perf::RunMetrics;
 use crate::providers::{Providers, WarmUp};
 use crate::state::{LockGuard, try_acquire_exclusive_lock};
@@ -134,14 +136,11 @@ pub async fn run_capture_worker(run: WorkerRun<'_>) -> anyhow::Result<()> {
     run_capture_worker_with(run, || {
         let max_duration = (cfg.audio.max_duration_secs > 0)
             .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
-        let (capture, levels) = AudioCapture::start_with_limit(
+        AudioCapture::start_with_limit(
             cfg.audio.device.as_deref(),
             cfg.audio.sample_rate,
             max_duration,
-        )?;
-        // The worker has no meter. Discard the receiver before levels queue up.
-        drop(levels);
-        Ok(capture)
+        )
     })
     .await
 }
@@ -156,7 +155,10 @@ const CAPTURE_ERROR: &str = "taskvoice · capture error";
 /// slot, encode, and hand the recording to [`process_worker_capture`].
 pub(super) async fn run_capture_worker_with(
     run: WorkerRun<'_>,
-    open_microphone: impl FnOnce() -> Result<AudioCapture, crate::audio::AudioError>,
+    open_microphone: impl FnOnce() -> Result<
+        (AudioCapture, mpsc::UnboundedReceiver<AudioLevel>),
+        crate::audio::AudioError,
+    >,
 ) -> anyhow::Result<()> {
     let WorkerRun {
         cfg,
@@ -187,7 +189,7 @@ pub(super) async fn run_capture_worker_with(
             "could not handle the stop signal, so a second hotkey press would lose the recording; not recording",
         );
         let text = format!("{err:#}");
-        give_up(&mut log, notify_enabled, CAPTURE_ERROR, &text, &text);
+        give_up(&mut log, &run, CAPTURE_ERROR, &text, &text);
         err
     })?;
 
@@ -211,25 +213,23 @@ pub(super) async fn run_capture_worker_with(
         }
         Err(err) => {
             let text = format!("{err:#}");
-            give_up(&mut log, notify_enabled, CAPTURE_ERROR, &text, &text);
+            give_up(&mut log, &run, CAPTURE_ERROR, &text, &text);
             return Err(err);
         }
     };
     log.info(&format!("PID published in {}", pid_path.display()));
 
     let mic_t0 = Instant::now();
-    let capture = open_microphone().map_err(|err| {
+    let (capture, levels) = open_microphone().map_err(|err| {
         let body = err.to_string();
         let logged = format!("microphone error: {body}");
-        give_up(
-            &mut log,
-            notify_enabled,
-            "taskvoice · mic error",
-            &logged,
-            &body,
-        );
+        give_up(&mut log, &run, "taskvoice · mic error", &logged, &body);
         anyhow::Error::from(err)
     })?;
+    // The worker has no meter: it reads the levels only to stop after silence, and otherwise
+    // drops the receiver before they queue up.
+    let silence =
+        SilenceStop::from_setting(cfg.audio.stop_after_silence_secs).map(|stop| (stop, levels));
     let device_name = capture.device_name.clone();
     metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
     // Connections to both servers open while the user speaks; a client that cannot be built is
@@ -251,15 +251,18 @@ pub(super) async fn run_capture_worker_with(
         // The PID itself is already published, so the worker can still be stopped.
         log.error(&format!("{err:#}; `toggle` may report the start late"));
     }
+    let event = |kind| Event::new(kind, "hotkey", ctx.project.as_deref());
+    emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStarted));
 
     // Record until a stop signal, the length cap, or a lost microphone stream.
-    let stop_reason = wait_for_stop_or_limit(&capture, &mut signals).await;
+    let stop_reason = wait_for_stop_or_limit(&capture, &mut signals, silence).await;
     log.info(&format!("recording stopped ({stop_reason})"));
+    emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
 
     let raw_audio = capture.stop_raw().map_err(|err| {
         let body = err.to_string();
         let logged = format!("capture error: {body}");
-        give_up(&mut log, notify_enabled, CAPTURE_ERROR, &logged, &body);
+        give_up(&mut log, &run, CAPTURE_ERROR, &logged, &body);
         anyhow::Error::from(err)
     })?;
 
@@ -275,13 +278,7 @@ pub(super) async fn run_capture_worker_with(
     let enc_t0 = Instant::now();
     let audio = encode_recording(raw_audio).await.map_err(|err| {
         let logged = format!("could not encode the recording: {err:#}");
-        give_up(
-            &mut log,
-            notify_enabled,
-            CAPTURE_ERROR,
-            &logged,
-            &err.to_string(),
-        );
+        give_up(&mut log, &run, CAPTURE_ERROR, &logged, &err.to_string());
         err
     })?;
     metrics.ms.encode = Some(enc_t0.elapsed().as_millis() as u64);
@@ -295,6 +292,7 @@ pub(super) async fn run_capture_worker_with(
         tw: &tw,
         device_name: &device_name,
         allow_fallback: capture_flags.allow_fallback,
+        inbox: capture_flags.inbox,
     };
     let clients = WorkerProviders { providers, warming };
     let (notice, result) = process_worker_capture(job, clients, audio, metrics, &mut log).await;
@@ -330,10 +328,13 @@ fn open_worker_log(run: &WorkerRun<'_>) -> WorkerLog {
     log
 }
 
-/// Log a failure that ends the worker before transcription and say so in a notification.
-fn give_up(log: &mut WorkerLog, notify_enabled: bool, title: &str, logged: &str, body: &str) {
+/// Log a failure that ends the worker before transcription, say so in a notification and tell
+/// the event command.
+fn give_up(log: &mut WorkerLog, run: &WorkerRun<'_>, title: &str, logged: &str, body: &str) {
     log.error(logged);
-    send_notification(notify_enabled, title, body);
+    send_notification(run.notify_enabled, title, body);
+    let event = Event::new(EventKind::Failed, "hotkey", run.explicit_project);
+    emit_event(&run.cfg.behavior.on_event, &event);
 }
 
 /// Resolve the repository context while already recording: project, merged instructions (all
@@ -431,11 +432,19 @@ pub(super) fn register_stop_signals() -> std::io::Result<StopSignals> {
 pub(super) async fn wait_for_stop_or_limit(
     capture: &AudioCapture,
     signals: &mut StopSignals,
+    mut silence: Option<(SilenceStop, mpsc::UnboundedReceiver<AudioLevel>)>,
 ) -> &'static str {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         if let Some(reason) = capture_end_reason(capture) {
             return reason;
+        }
+        if let Some((stop, levels)) = &mut silence {
+            while let Ok(level) = levels.try_recv() {
+                if stop.observe(&level) == SilenceState::Stop {
+                    return "quiet after speech";
+                }
+            }
         }
         tokio::select! {
             _ = signals.terminate.recv() => return "stop signal",

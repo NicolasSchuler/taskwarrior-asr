@@ -616,6 +616,10 @@ impl ChunkCallback {
                 rms,
                 peak: chunk_peak,
                 paused: is_paused,
+                duration: super::capture::frames_duration(
+                    interval_frames,
+                    params.source_sample_rate,
+                ),
             });
         }
 

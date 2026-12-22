@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 pub mod git;
+pub mod net;
+pub mod wait;
 
 use serde_json::Value;
 use std::fs;
@@ -12,6 +14,16 @@ use tempfile::TempDir;
 
 fn taskvoice_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_taskvoice"))
+}
+
+/// Panic with the operating system's error unless a C library call (`openpty`, `kill`, ...)
+/// returned 0. Call it straight after the call, before anything else can change `errno`.
+#[cfg(unix)]
+#[track_caller]
+pub fn assert_os_ok(result: i32, call: &str) {
+    if result != 0 {
+        panic!("{call} failed: {}", std::io::Error::last_os_error());
+    }
 }
 
 pub fn task_installed() -> bool {
@@ -150,8 +162,32 @@ record_metrics = true
             .env("TASKVOICE_STATE_DIR", &self.state_dir)
             .env("TASKRC", &self.taskrc)
             .env("TASKDATA", &self.taskdata)
-            .env("NO_COLOR", "1");
+            .env("NO_COLOR", "1")
+            // `--clipboard` never reads the developer's clipboard: this command fails, and a test
+            // that needs clipboard text names its own program (`clipboard_command`).
+            .env("TASKVOICE_CLIPBOARD_COMMAND", "false");
         c
+    }
+
+    /// A program for `TASKVOICE_CLIPBOARD_COMMAND` that prints `text` as the clipboard.
+    #[cfg(unix)]
+    pub fn clipboard_command(&self, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let clipboard = self._tmp.path().join("clipboard.txt");
+        fs::write(&clipboard, text).unwrap();
+        let program = self._tmp.path().join("paste");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh
+exec cat '{}'
+",
+                clipboard.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        program
     }
 
     /// Install an executable Taskwarrior hook script (for example `on-exit.sync`) in this
@@ -319,6 +355,63 @@ impl IsolatedEnv {
         let mut name = capture.file_name().unwrap().to_os_string();
         name.push(".meta.json");
         serde_json::from_slice(&fs::read(capture.with_file_name(name)).unwrap()).unwrap()
+    }
+
+    /// Stand-ins for the desktop notifiers (`osascript`, `notify-send`) that write what they
+    /// were asked to show to a file instead, so no real notification is ever sent.
+    #[cfg(unix)]
+    pub fn notifier_stub(&self) -> NotifierStub {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self._tmp.path().join("notifier-bin");
+        let log = self._tmp.path().join("notifications.log");
+        fs::create_dir_all(&bin).unwrap();
+        for name in ["osascript", "notify-send"] {
+            let script = bin.join(name);
+            fs::write(
+                &script,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        NotifierStub { bin, log }
+    }
+}
+
+/// Desktop notifiers that record instead of showing; see [`IsolatedEnv::notifier_stub`].
+pub struct NotifierStub {
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+impl NotifierStub {
+    /// Turn notifications on for `cmd` and send them to this stub (never to Kitty).
+    pub fn attach<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.bin.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        cmd.env("PATH", path)
+            .env("TASKVOICE_NOTIFY", "true")
+            .env("TERM", "dumb")
+            .env_remove("KITTY_WINDOW_ID")
+    }
+
+    /// The notifications shown so far, one line each, waiting up to a minute for `count`.
+    pub fn wait_for(&self, count: usize) -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let shown: Vec<String> = fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if shown.len() >= count || std::time::Instant::now() > deadline {
+                return shown;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 

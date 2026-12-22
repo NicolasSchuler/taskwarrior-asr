@@ -2,7 +2,6 @@
 //! status line, and the `digest` report.
 
 use chrono::{DateTime, Datelike, Local, NaiveDateTime};
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::RenderEnv;
 use super::hints::{ESSENTIAL, KeyHint, render_key_hints};
@@ -11,6 +10,7 @@ use super::text::{Run, display_width, fit_width, flow, highlight_matches, plain,
 use crate::domain::TwTask;
 use crate::taskwarrior::{format_due_pill, short_id};
 use crate::text::search::SearchQuery;
+use crate::ui::line_edit::LineEdit;
 use crate::ui::renderer::SelectionFrame;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -199,59 +199,33 @@ pub fn fit_status_line(msg: &StatusMessage, width: usize, color: bool) -> String
 }
 
 /// A line being typed in place of the key hints: a note for the selected task (`label` "Note for
-/// #3") or its new title. `draft` is what has been typed so far.
+/// #3") or its new title. `edit` holds what has been typed so far and the cursor.
 #[derive(Debug, Clone, Copy)]
 pub struct PromptLine<'a> {
     pub label: &'a str,
-    pub draft: &'a str,
+    pub edit: &'a LineEdit,
 }
 
-/// The prompt row: the label, the end of the draft that fits with a cursor after it, and the
-/// keys while there is room for them.
+/// The prompt row: the label, the typed text fitted around its cursor ([`LineEdit::render`],
+/// whose text holds no control characters), and the keys while there is room for them.
 fn render_prompt_line(prompt: PromptLine<'_>, width: usize, color: bool) -> String {
     const KEYS: &str = "Enter save · Esc cancel";
     let label = format!("✎ {}:", sanitize_display_text(prompt.label));
     let label = fit_width(&label, width.saturating_sub(4).max(1) / 2);
-    let draft = sanitize_display_text(prompt.draft);
-    // The indent, the space after the label and the cursor.
-    let room = width.saturating_sub(display_width(&label) + 4);
-    let keys_fit = display_width(&draft) + 2 + display_width(KEYS) <= room;
-    let shown = if display_width(&draft) <= room {
-        draft
-    } else {
-        // Keep the end the user is typing at, after a `…`.
-        let mut tail: Vec<&str> = Vec::new();
-        let mut used = 1;
-        for cluster in draft.graphemes(true).rev() {
-            let w = display_width(cluster);
-            if used + w > room {
-                break;
-            }
-            used += w;
-            tail.push(cluster);
-        }
-        tail.reverse();
-        format!("…{}", tail.concat())
-    };
+    // The indent and the space after the label; the field includes its cursor.
+    let room = width.saturating_sub(display_width(&label) + 3);
+    // The text, its cursor at the end, two spaces and the keys.
+    let keys_fit = display_width(prompt.edit.text()) + 3 + display_width(KEYS) <= room;
     let mut line = format!(
-        "  {} {shown}{}",
+        "  {} {}",
         style::cyan(color, &label),
-        cursor_mark(color)
+        prompt.edit.render(room, color)
     );
     if keys_fit {
         line.push_str("  ");
         line.push_str(&style::dim(color, KEYS));
     }
     line
-}
-
-/// Where the next typed character goes: a reversed space with colour, `_` without.
-fn cursor_mark(color: bool) -> String {
-    if color {
-        style::paint(color, "7", " ")
-    } else {
-        "_".into()
-    }
 }
 
 /// What the Today view lists: the ready tasks in their order, how many more are waiting, the

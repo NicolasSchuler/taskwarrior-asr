@@ -296,6 +296,11 @@ impl ProcessingCancel {
         }
     }
 
+    /// What is being processed.
+    pub(crate) fn input(&self) -> ProcessingInput {
+        self.input
+    }
+
     /// Apply one key event that arrived at `now`, updating the notice.
     pub(crate) fn on_key(&mut self, key: &KeyEvent, now: Instant) -> DiscardKey {
         let is_esc = key.code == KeyCode::Esc && key.kind != KeyEventKind::Release;

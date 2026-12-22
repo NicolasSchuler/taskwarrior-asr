@@ -701,76 +701,177 @@ fn error_text(response: &Value, id: &str) -> String {
         .replace(id, "<id>")
 }
 
+/// The `project` values each locked-server call is tried with.
+const PROJECTS: [Option<&str>; 6] = [
+    None,
+    Some(LOCK),
+    Some("paper.ablation.sub"),
+    Some("paper.ablation2"),
+    Some("other"),
+    Some(""),
+];
+
+type Files = std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>;
+
+/// The marked world for a server locked to [`LOCK`], with what lies outside the lock recorded
+/// before any call.
+struct LockedWorld {
+    env: IsolatedEnv,
+    dirs: Vec<(&'static str, std::path::PathBuf)>,
+    files_outside: Vec<(std::path::PathBuf, Files)>,
+    meetings_before: Files,
+    before: Vec<Value>,
+}
+
+impl LockedWorld {
+    /// `None` when Taskwarrior is missing outside CI.
+    fn new() -> Option<Self> {
+        if !task_installed() {
+            return None;
+        }
+        let env = IsolatedEnv::new("unused", "unused");
+        let dirs = seed_marked_world(&env);
+        let files_outside = dirs
+            .iter()
+            .filter(|(name, _)| !name.starts_with("own"))
+            .map(|(_, dir)| (dir.clone(), snapshot(dir)))
+            .collect();
+        let meetings_before = snapshot(&env.state_dir.join("meeting_sessions"));
+        let before = stable_export(&env);
+        Some(Self {
+            env,
+            dirs,
+            files_outside,
+            meetings_before,
+            before,
+        })
+    }
+
+    fn dir(&self, name: &str) -> &std::path::Path {
+        &self.dirs.iter().find(|(n, _)| *n == name).unwrap().1
+    }
+
+    /// `taskvoice mcp --lock-project paper.ablation`, started in the test's own repository.
+    fn server(&self) -> std::process::Command {
+        let mut command = self.env.cmd();
+        command.args(["mcp", "--lock-project", LOCK]);
+        command
+    }
+
+    /// The full tool table, from an unrestricted server.
+    fn tools(&self) -> Vec<Value> {
+        let tools = published_tools(&self.env);
+        assert!(tools.len() >= 13, "{tools:?}");
+        tools
+    }
+
+    /// Nothing outside the lock changed: tasks, meetings, other repositories, `last_repo`.
+    fn assert_nothing_outside_changed(&self) {
+        let after = stable_export(&self.env);
+        // Working-set IDs are renumbered when tasks in the lock are completed.
+        let outside_tasks = |tasks: &[Value]| -> Vec<Value> {
+            tasks
+                .iter()
+                .filter(|t| !in_lock(&t["project"]))
+                .map(|t| {
+                    let mut t = t.clone();
+                    t.as_object_mut().unwrap().remove("id");
+                    t
+                })
+                .collect()
+        };
+        assert_eq!(outside_tasks(&after), outside_tasks(&self.before));
+        let created_outside: Vec<&Value> = after
+            .iter()
+            .filter(|t| {
+                !self.before.iter().any(|b| b["uuid"] == t["uuid"]) && !in_lock(&t["project"])
+            })
+            .collect();
+        assert!(created_outside.is_empty(), "{created_outside:#?}");
+        for (dir, files) in &self.files_outside {
+            assert_eq!(&snapshot(dir), files, "{}", dir.display());
+        }
+        assert_eq!(
+            snapshot(&self.env.state_dir.join("meeting_sessions")),
+            self.meetings_before
+        );
+        assert!(!self.env.state_dir.join("last_repo").exists());
+    }
+}
+
+/// Started in its own repository: every tool, `cwd`, `project`, target and scope flag. One
+/// session, so that reads also see the store after the writes inside the lock (completing a task
+/// there unblocks one outside).
 #[test]
 fn a_locked_server_never_uses_or_reveals_anything_outside_its_project() {
-    if !task_installed() {
+    let Some(world) = LockedWorld::new() else {
         return;
+    };
+    let tools = world.tools();
+    let mut cwds: Vec<Option<&std::path::Path>> = vec![None];
+    cwds.extend(world.dirs.iter().map(|(_, dir)| Some(dir.as_path())));
+
+    let requests = tool_calls(&tools, &cwds, &PROJECTS);
+    let responses = mcp_session(world.server(), &requests);
+    assert_nothing_leaks(&requests, &responses);
+    world.assert_nothing_outside_changed();
+}
+
+/// Started in `start`, with the client's project folder `client`: the implicit folders lend
+/// nothing, and the context is the lock's alone.
+fn assert_implicit_folders_lend_nothing_to_a_locked_server(start: &str, client: Option<&str>) {
+    let Some(world) = LockedWorld::new() else {
+        return;
+    };
+    let implicit = tool_calls(&world.tools(), &[None], &PROJECTS);
+    let mut command = world.server();
+    command.current_dir(world.dir(start));
+    if let Some(client) = client {
+        command.env("CLAUDE_PROJECT_DIR", world.dir(client));
     }
-    let env = IsolatedEnv::new("unused", "unused");
-    let dirs = seed_marked_world(&env);
-    let outside: Vec<&std::path::Path> = dirs
+    let responses = mcp_session(command, &implicit);
+    assert_nothing_leaks(&implicit, &responses);
+    let context = responses
         .iter()
-        .filter(|(name, _)| !name.starts_with("own"))
-        .map(|(_, dir)| dir.as_path())
-        .collect();
-    let files_outside: Vec<_> = outside.iter().map(|d| snapshot(d)).collect();
-    let meetings_before = snapshot(&env.state_dir.join("meeting_sessions"));
-    let before = stable_export(&env);
-    let second_numeric_id = before.iter().find(|t| t["uuid"] == SECOND_UUID).unwrap()["id"]
+        .find(|r| r["result"]["structuredContent"]["todo_count"].is_number())
+        .unwrap();
+    let scope = &context["result"]["structuredContent"]["scope"];
+    assert_eq!(scope["project"], LOCK, "{scope}");
+    assert_eq!(scope["directory"], Value::Null, "{scope}");
+    world.assert_nothing_outside_changed();
+}
+
+#[test]
+fn a_locked_server_started_without_a_project_borrows_nothing_from_the_clients_folder() {
+    assert_implicit_folders_lend_nothing_to_a_locked_server("no_project", Some("second"));
+}
+
+#[test]
+fn a_locked_server_started_in_another_projects_repository_borrows_nothing_from_it() {
+    assert_implicit_folders_lend_nothing_to_a_locked_server("second", None);
+}
+
+#[test]
+fn a_locked_server_started_in_a_nested_repository_borrows_nothing_through_a_symlink() {
+    assert_implicit_folders_lend_nothing_to_a_locked_server(
+        "nested_second",
+        Some("symlink_to_second"),
+    );
+}
+
+#[test]
+fn a_locked_server_answers_for_an_outside_task_or_meeting_as_for_a_missing_one() {
+    let Some(world) = LockedWorld::new() else {
+        return;
+    };
+    let second_numeric_id = world
+        .before
+        .iter()
+        .find(|t| t["uuid"] == SECOND_UUID)
+        .unwrap()["id"]
         .as_u64()
         .unwrap()
         .to_string();
-
-    // The full tool table, from an unrestricted server.
-    let tools = published_tools(&env);
-    assert!(tools.len() >= 13, "{tools:?}");
-
-    let projects = [
-        None,
-        Some(LOCK),
-        Some("paper.ablation.sub"),
-        Some("paper.ablation2"),
-        Some("other"),
-        Some(""),
-    ];
-    let mut cwds: Vec<Option<&std::path::Path>> = vec![None];
-    cwds.extend(dirs.iter().map(|(_, dir)| Some(dir.as_path())));
-    let locked = || {
-        let mut command = env.cmd();
-        command.args(["mcp", "--lock-project", LOCK]);
-        command
-    };
-
-    // Started in its own repository: every tool, `cwd`, `project`, target and scope flag.
-    let requests = tool_calls(&tools, &cwds, &projects);
-    let responses = mcp_session(locked(), &requests);
-    assert_nothing_leaks(&requests, &responses);
-
-    // Started in a repository without a project, with the client's project folder in another
-    // project: the implicit folders lend nothing.
-    let implicit = tool_calls(&tools, &[None], &projects);
-    for (start, client_dir) in [
-        (&dirs[5].1, Some(&dirs[2].1)),
-        (&dirs[2].1, None),
-        (&dirs[4].1, Some(&dirs[3].1)),
-    ] {
-        let mut command = locked();
-        command.current_dir(start);
-        if let Some(client_dir) = client_dir {
-            command.env("CLAUDE_PROJECT_DIR", client_dir);
-        }
-        let responses = mcp_session(command, &implicit);
-        assert_nothing_leaks(&implicit, &responses);
-        let context = responses
-            .iter()
-            .find(|r| r["result"]["structuredContent"]["todo_count"].is_number())
-            .unwrap();
-        let scope = &context["result"]["structuredContent"]["scope"];
-        assert_eq!(scope["project"], LOCK, "{scope}");
-        assert_eq!(scope["directory"], Value::Null, "{scope}");
-    }
-
-    // A task or meeting outside the lock reads exactly like one that does not exist.
     let probes = [
         call("complete_todo", json!({"id_or_uuid": SECOND_UUID})),
         call("complete_todo", json!({"id_or_uuid": MISSING_UUID})),
@@ -784,7 +885,7 @@ fn a_locked_server_never_uses_or_reveals_anything_outside_its_project() {
         call("get_meeting", json!({"id": &SECOND_MEETING[..8]})),
         call("get_meeting", json!({"id": "20261203"})),
     ];
-    let answers = mcp_session(locked(), &probes);
+    let answers = mcp_session(world.server(), &probes);
     assert_eq!(
         error_text(&answers[1], SECOND_UUID),
         error_text(&answers[2], MISSING_UUID)
@@ -801,44 +902,19 @@ fn a_locked_server_never_uses_or_reveals_anything_outside_its_project() {
         error_text(&answers[7], &SECOND_MEETING[..8]),
         error_text(&answers[8], "20261203")
     );
-
-    // Nothing outside the lock changed: tasks, meetings, other repositories, `last_repo`.
-    let after = stable_export(&env);
-    // Working-set IDs are renumbered when tasks in the lock are completed.
-    let outside_tasks = |tasks: &[Value]| -> Vec<Value> {
-        tasks
-            .iter()
-            .filter(|t| !in_lock(&t["project"]))
-            .map(|t| {
-                let mut t = t.clone();
-                t.as_object_mut().unwrap().remove("id");
-                t
-            })
-            .collect()
-    };
-    assert_eq!(outside_tasks(&after), outside_tasks(&before));
-    let created_outside: Vec<&Value> = after
-        .iter()
-        .filter(|t| !before.iter().any(|b| b["uuid"] == t["uuid"]) && !in_lock(&t["project"]))
-        .collect();
-    assert!(created_outside.is_empty(), "{created_outside:#?}");
-    for (dir, files) in outside.iter().zip(&files_outside) {
-        assert_eq!(&snapshot(dir), files, "{}", dir.display());
-    }
-    assert_eq!(
-        snapshot(&env.state_dir.join("meeting_sessions")),
-        meetings_before
-    );
-    assert!(!env.state_dir.join("last_repo").exists());
+    world.assert_nothing_outside_changed();
 }
 
-#[test]
-fn a_read_only_server_writes_nothing_through_any_tool() {
+/// A read-only server started in `start`, with the client's folder in the own repository,
+/// refuses every writing tool and writes nothing: no task, history, `last_repo`, meeting or
+/// Markdown copy.
+fn assert_a_read_only_server_writes_nothing(start: &str) {
     if !task_installed() {
         return;
     }
     let env = IsolatedEnv::new("unused", "unused");
     let dirs = seed_marked_world(&env);
+    let dir = |name: &str| dirs.iter().find(|(n, _)| *n == name).unwrap().1.clone();
     let tools = published_tools(&env);
     let writers: Vec<&str> = tools
         .iter()
@@ -854,26 +930,33 @@ fn a_read_only_server_writes_nothing_through_any_tool() {
     let mut cwds: Vec<Option<&std::path::Path>> = vec![None];
     cwds.extend(dirs.iter().map(|(_, dir)| Some(dir.as_path())));
     let requests = tool_calls(&tools, &cwds, &[None, Some(LOCK), Some("")]);
-    for start in [&dirs[0].1, &dirs[2].1] {
-        let mut command = env.cmd();
-        command.current_dir(start).args(["mcp", "--read-only"]);
-        command.env("CLAUDE_PROJECT_DIR", &dirs[0].1);
-        let responses = mcp_session(command, &requests);
-        for (request, response) in requests.iter().zip(&responses[1..]) {
-            let tool = request["params"]["name"].as_str().unwrap_or_default();
-            if writers.contains(&tool) {
-                assert_eq!(response["result"]["isError"], true, "{request}: {response}");
-                let text = response["result"]["content"][0]["text"].as_str().unwrap();
-                assert!(text.contains("read-only"), "{request}: {text}");
-            }
+    let mut command = env.cmd();
+    command.current_dir(dir(start)).args(["mcp", "--read-only"]);
+    command.env("CLAUDE_PROJECT_DIR", dir("own"));
+    let responses = mcp_session(command, &requests);
+    for (request, response) in requests.iter().zip(&responses[1..]) {
+        let tool = request["params"]["name"].as_str().unwrap_or_default();
+        if writers.contains(&tool) {
+            assert_eq!(response["result"]["isError"], true, "{request}: {response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("read-only"), "{request}: {text}");
         }
     }
 
-    // No task, history, `last_repo`, meeting or Markdown copy was written.
     assert_eq!(stable_export(&env), before);
     assert_eq!(snapshot(&env.state_dir), state_before);
     for ((_, dir), files) in dirs.iter().zip(&repos_before) {
         assert_eq!(&snapshot(dir), files, "{}", dir.display());
     }
     assert!(!env.repo.join(".taskvoice/TASKS.md").exists());
+}
+
+#[test]
+fn a_read_only_server_writes_nothing_through_any_tool() {
+    assert_a_read_only_server_writes_nothing("own");
+}
+
+#[test]
+fn a_read_only_server_started_in_another_project_writes_nothing_through_any_tool() {
+    assert_a_read_only_server_writes_nothing("second");
 }
