@@ -138,10 +138,16 @@ jobs:
               cargo build --release --locked
               bin_path="target/release/taskvoice"
             fi
+            # Completions and man pages are the same for every target: generate them once, with
+            # the first binary (built for this runner, so it can run here).
+            if [[ ! -d target/assets ]]; then
+              bash scripts/release-assets.sh "${bin_path}" target/assets
+            fi
             stage="taskvoice-v${RELEASE_VERSION}-${target}"
             rm -rf "${stage}"
             mkdir -p "${stage}"
             cp "${bin_path}" README.md LICENSE config.example.toml "${stage}/"
+            cp -R target/assets/completions target/assets/man "${stage}/"
             tar -czf "dist/${stage}.tar.gz" "${stage}"
           done
 
@@ -156,6 +162,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Both take completions and man pages from target/assets (see Cargo.toml).
           cargo deb --no-build --no-strip
           cargo generate-rpm
           cp target/debian/*.deb dist/
@@ -197,6 +204,17 @@ jobs:
         run: |
           set -euo pipefail
           rm -f dist/SHA256SUMS
+          # The Homebrew formula installs these paths from the archives.
+          for archive in dist/*.tar.gz; do
+            listing="$(tar -tzf "${archive}")"
+            for path in taskvoice completions/taskvoice.bash completions/_taskvoice \
+              completions/taskvoice.fish man/man1/taskvoice.1; do
+              if ! grep -qx "[^/]*/${path}" <<< "${listing}"; then
+                echo "::error::${archive} lacks ${path}"
+                exit 1
+              fi
+            done
+          done
           (cd dist && LC_ALL=C sha256sum -- * | sort -k2) > SHA256SUMS
           mv SHA256SUMS dist/SHA256SUMS
           cat dist/SHA256SUMS
