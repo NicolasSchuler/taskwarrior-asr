@@ -1,0 +1,1079 @@
+use std::time::Duration;
+
+use chrono::Local;
+
+use super::answer::*;
+use super::capture::*;
+use super::hints::*;
+use super::lists::*;
+use super::review::*;
+use super::text::*;
+use super::*;
+use crate::domain::{CommitOptions, CommittedKind, ItemKind, Priority, StructuredItem};
+use crate::history::CommittedItem;
+use crate::taskwarrior::{TwAnnotation, TwTask};
+use crate::text::search::SearchQuery;
+use crate::text::strip_ansi;
+use crate::ui::renderer::SelectionFrame;
+use crate::ui::waveform::WaveformMeter;
+
+#[test]
+fn typed_input_header_shows_only_the_stages_that_happen() {
+    let typed =
+        render_structuring_frame(0, "fix bug", "m", Duration::ZERO, None, false, false, false);
+    assert_eq!(typed[0], "● Structure ▸ Commit");
+    let spoken =
+        render_structuring_frame(0, "fix bug", "m", Duration::ZERO, None, false, false, true);
+    assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
+
+    let mut state = ReviewViewState::new(0, false, false);
+    state.audio_stages = false;
+    let review = render_review_frame(
+        Some("fix bug"),
+        &[],
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        Local::now(),
+        160,
+        false,
+    );
+    assert_eq!(review[0], "✓ Structure ▸ ● Review");
+}
+
+/// P4a: Review names the resolved day, so a capture retried days later shows which date
+/// "tomorrow" became.
+#[test]
+fn review_cards_name_the_day_even_for_today_and_tomorrow() {
+    let items = vec![StructuredItem {
+        kind: ItemKind::Todo,
+        description: "Submit the camera-ready".into(),
+        target: None,
+        project: None,
+        due: Some("2026-12-07T23:59:59".into()),
+        wait: Some("2026-12-06T09:00:00".into()),
+        priority: None,
+        tags: vec![],
+    }];
+    let now = chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 6, 10, 0, 0)
+        .single()
+        .unwrap();
+    let state = ReviewViewState::new(items.len(), false, false);
+    let frame = render_review_frame(
+        None,
+        &items,
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        now,
+        160,
+        false,
+    )
+    .join("\n");
+    assert!(frame.contains("due:Mon Dec 07 · tomorrow"), "{frame}");
+    assert!(frame.contains("wait:Sun Dec 06 09:00 · today"), "{frame}");
+}
+
+#[test]
+fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
+    let items = vec![
+        StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Benchmark RoPE".into(),
+            target: None,
+            project: None,
+            due: Some("2026-12-11T23:59:59".into()),
+            wait: Some("2026-12-08T09:00:00".into()),
+            priority: Some(Priority::H),
+            tags: vec!["perf".into()],
+        },
+        StructuredItem {
+            kind: ItemKind::Finding,
+            description: "lr=3e-4 diverged".into(),
+            target: None,
+            project: Some(String::new()),
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Complete,
+            description: "Send rebuttal".into(),
+            target: Some("42".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+    ];
+    let opts = CommitOptions {
+        default_project: Some("my-paper".into()),
+        default_tags: vec![],
+        default_due_time: "23:59:59".into(),
+        finding_tag: "finding".into(),
+        raw_transcript: Some("benchmark rope and lr diverged".into()),
+        source_annotation: None,
+        git_ref: Some("main@abc1234".into()),
+        extra_tag: None,
+    };
+
+    let mut state = ReviewViewState::new(items.len(), false, true);
+    state.related_hints[0] = Some("similar to #11 \"Benchmark RoPE kernels\"".into());
+
+    let plain_closed = render_review_frame(
+        Some("benchmark rope and lr diverged"),
+        &items,
+        &opts,
+        Some("my-paper"),
+        &state,
+        None,
+        Local::now(),
+        160,
+        false,
+    )
+    .join("\n");
+    assert!(plain_closed.contains("+ TODO"));
+    assert!(plain_closed.contains("◆ FINDING"));
+    assert!(plain_closed.contains("✓ DONE"));
+    assert!(plain_closed.contains("#42 Send rebuttal"));
+    assert!(plain_closed.contains("proj:my-paper"));
+    assert!(plain_closed.contains("proj:global"));
+    assert!(plain_closed.contains("wait:"));
+    assert!(plain_closed.contains("P:H"));
+    assert!(plain_closed.contains("similar to #11"));
+    assert!(plain_closed.contains("[g] global"));
+    assert!(plain_closed.contains("[p] prio"));
+    assert!(!plain_closed.contains("$ task add"));
+
+    // Skip second item and open command drawer.
+    state.select_next(items.len());
+    state.toggle_skip_selected();
+    state.show_raw_commands = true;
+    let plain_open = render_review_frame(
+        None,
+        &items,
+        &opts,
+        Some("my-paper"),
+        &state,
+        None,
+        Local::now(),
+        160,
+        false,
+    )
+    .join("\n");
+    assert!(plain_open.contains("$ task add project:my-paper"));
+    assert!(
+        plain_open
+            .contains("$ task <new> annotate -- 'transcript: benchmark rope and lr diverged'")
+    );
+    assert!(plain_open.contains("⊘ SKIP"));
+    assert!(plain_open.contains("[Enter] commit (2/3)"));
+}
+
+#[test]
+fn receipt_is_compact_and_shows_ids_perf_badge_and_undo_hint() {
+    let committed = vec![
+        CommittedItem {
+            kind: CommittedKind::Todo,
+            id: Some(42),
+            uuid: Some("11111111-1111-4111-8111-111111111111".into()),
+            description: "Finish ablation table".into(),
+            project: Some("my-paper".into()),
+            due: Some("2026-12-11T23:59:59".into()),
+            wait: None,
+            priority: Some(Priority::H),
+            tags: vec![],
+            annotation: None,
+            warning: None,
+            prior_state: None,
+            undo: Some(crate::history::UndoEffect::fixture()),
+        },
+        CommittedItem {
+            kind: CommittedKind::Finding,
+            id: None,
+            uuid: Some("22222222-2222-4222-8222-222222222222".into()),
+            description: "Cosine warmup already tested".into(),
+            project: Some("my-paper".into()),
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec!["finding".into()],
+            annotation: None,
+            warning: Some("annotation failed".into()),
+            prior_state: None,
+            undo: Some(crate::history::UndoEffect::fixture()),
+        },
+    ];
+
+    let receipt =
+        render_permanent_receipt(&committed, "finding", Some("1.2s"), Local::now(), false);
+    let lines: Vec<&str> = receipt.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].contains("✓ #42"));
+    assert!(lines[1].contains("◆ logged (+finding)"));
+    assert!(lines[2].contains("⚠ annotation failed"));
+    assert!(lines[3].contains("undo: taskvoice undo · 1.2s"));
+
+    let mut unidentified = committed;
+    unidentified[0].uuid = None;
+    let receipt =
+        render_permanent_receipt(&unidentified, "finding", Some("1.2s"), Local::now(), false);
+    assert!(receipt.contains("1.2s") && !receipt.contains("taskvoice undo"));
+    assert!(!render_permanent_receipt(&[], "finding", None, Local::now(), false).contains("undo"));
+}
+
+#[test]
+fn markdown_answer_handles_unmatched_delimiters_safely() {
+    let styled = render_markdown_answer(
+        "- Formula 2 * 3 = 6 and stray `backtick plus **bold** and #42",
+        "paper",
+        true,
+    );
+    // Unmatched backtick must remain literal and not swallow **bold** or #42 styling.
+    let stripped = strip_ansi(&styled);
+    assert!(stripped.contains("Formula 2 * 3 = 6 and stray `backtick plus bold and #42"));
+    assert!(styled.contains("\x1b[1;39mbold\x1b[0m"));
+    assert!(styled.contains("\x1b[1;32m#42\x1b[0m"));
+}
+
+#[test]
+fn findings_table_today_triage_digest_and_doctor_views_render_cleanly() {
+    assert_eq!(
+        render_findings_table(&[], "my-repo", "note", false, false, None, false),
+        "No logged +note entries found in my-repo."
+    );
+
+    let sample = vec![TwTask {
+        id: Some(7),
+        uuid: "11111111-1111-4111-8111-111111111111".into(),
+        description: "AdamW lr=1e-2 diverged".into(),
+        status: "completed".into(),
+        project: Some("paper".into()),
+        due: None,
+        wait: None,
+        scheduled: None,
+        start: None,
+        entry: Some("20261206T080000Z".into()),
+        end: Some("20261206T080000Z".into()),
+        modified: None,
+        priority: Some("H".into()),
+        tags: vec!["finding".into(), "opt".into()],
+        annotations: vec![TwAnnotation {
+            entry: None,
+            description: "git: main@abc1234".into(),
+        }],
+        depends: vec![],
+        urgency: Some(5.0),
+    }];
+    let table = render_findings_table(&sample, "all projects", "finding", true, true, None, false);
+    assert!(table.contains("◆ Findings (+finding) [all projects] · 1 entry"));
+    assert!(table.contains("AdamW lr=1e-2 diverged"));
+    assert!(table.contains("#opt"));
+    assert!(table.contains("git: main@abc1234"));
+
+    // Matches are bold and underlined only with colour, and the annotation keeps its style
+    // after a highlighted word.
+    let query = SearchQuery::parse("lr=1e-2 main").unwrap();
+    let plain = render_findings_table(&sample, "p", "finding", false, true, Some(&query), false);
+    assert!(!plain.contains('\x1b'), "{plain:?}");
+    assert!(plain.contains("AdamW lr=1e-2 diverged"));
+    let styled = render_findings_table(&sample, "p", "finding", false, true, Some(&query), true);
+    let mark = |s: &str| style::paint(true, "1;4", s);
+    assert!(
+        styled.contains(&format!("AdamW {} diverged", mark("lr=1e-2"))),
+        "{styled:?}"
+    );
+    let annotation = [
+        style::cyan(true, "    ↳ git: "),
+        style::cyan(true, &mark("main")),
+        style::cyan(true, "@abc1234"),
+    ]
+    .concat();
+    assert!(styled.contains(&annotation), "{styled:?}");
+    assert_eq!(strip_ansi(&styled), plain);
+
+    let today = render_today_frame(
+        &sample,
+        2,
+        "paper",
+        Some(0),
+        false,
+        None,
+        Local::now(),
+        12,
+        160,
+        false,
+    )
+    .join("\n");
+    assert!(today.contains("◆ taskvoice today"));
+    assert!(today.contains("2 waiting"));
+    assert!(today.contains("#7"));
+
+    let triage =
+        render_triage_frame(&sample[0], 0, 3, "paper", None, Local::now(), 160, false).join("\n");
+    assert!(triage.contains("taskvoice triage"));
+    assert!(triage.contains("1/3"));
+
+    let digest = render_digest_markdown(
+        &sample,
+        &sample,
+        1,
+        3,
+        1,
+        "paper",
+        7,
+        "finding",
+        Some("Good progress on ablation runs."),
+    );
+    assert!(digest.contains("# Digest — paper (last 7d)"));
+    assert!(digest.contains("Good progress on ablation runs."));
+    assert!(digest.contains("git: main@abc1234"));
+
+    let doc = render_doctor_frame(
+        &[DoctorRow {
+            label: "ASR endpoint".into(),
+            status: CheckStatus::Running,
+            detail: "probing…".into(),
+        }],
+        0,
+        false,
+        false,
+        80,
+    )
+    .join("\n");
+    assert!(doc.contains("taskvoice doctor"));
+    assert!(doc.contains("ASR endpoint"));
+
+    assert_eq!(responsive_waveform_width(50), 12);
+    assert_eq!(responsive_waveform_width(120), 36);
+}
+
+#[test]
+fn today_plain_renders_15_rows_review_resets_skip_and_digest_sanitizes_summary() {
+    let tasks: Vec<TwTask> = (1..=15)
+        .map(|n| TwTask {
+            id: Some(n),
+            uuid: format!("{n:08}-1111-4111-8111-111111111111"),
+            description: format!("Task number {n}"),
+            status: "pending".into(),
+            project: Some("paper".into()),
+            due: None,
+            wait: None,
+            scheduled: None,
+            start: None,
+            entry: None,
+            end: None,
+            modified: None,
+            priority: None,
+            tags: vec![],
+            annotations: vec![],
+            depends: vec![],
+            urgency: Some(1.0),
+        })
+        .collect();
+
+    // The plain render (`selected: None`) does not panic on more than 12 tasks and shows all 15.
+    let plain = render_today_frame(
+        &tasks,
+        1,
+        "paper",
+        None,
+        false,
+        None,
+        Local::now(),
+        12,
+        80,
+        false,
+    )
+    .join("\n");
+    for n in 1..=15 {
+        assert!(
+            plain.contains(&format!("Task number {n}")),
+            "missing task {n} in plain today frame"
+        );
+    }
+
+    // `sync_after_edit` must reset skipped flags even when item count is unchanged.
+    let mut rv = ReviewViewState::new(3, false, false);
+    rv.skipped[1] = true;
+    rv.sync_after_edit(3);
+    assert_eq!(rv.skipped, vec![false, false, false]);
+
+    // `render_digest_markdown` strips ANSI control escapes from LLM summary while keeping newlines.
+    let digest = render_digest_markdown(
+        &[],
+        &[],
+        0,
+        0,
+        0,
+        "paper",
+        7,
+        "finding",
+        Some("- \x1b[31mRed bullet\x1b[0m\n- Second bullet"),
+    );
+    assert!(!digest.contains('\x1b'));
+    assert!(digest.contains("- Red bullet\n- Second bullet"));
+}
+
+fn stale_task(n: u64) -> TwTask {
+    TwTask {
+        id: Some(n),
+        uuid: format!("{n:08}-1111-4111-8111-111111111111"),
+        description: format!("Task number {n}"),
+        status: "pending".into(),
+        project: Some("paper".into()),
+        due: None,
+        wait: None,
+        scheduled: None,
+        start: None,
+        entry: None,
+        end: None,
+        modified: None,
+        priority: None,
+        tags: vec![],
+        annotations: vec![],
+        depends: vec![],
+        urgency: Some(1.0),
+    }
+}
+
+fn todo(description: &str) -> StructuredItem {
+    StructuredItem {
+        kind: ItemKind::Todo,
+        description: description.into(),
+        target: None,
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    }
+}
+
+fn measured_selection(frame: &SelectionFrame, size: (u16, u16)) -> String {
+    let layout = frame.layout(size);
+    let actual: usize = layout
+        .lines
+        .iter()
+        .map(|line| crate::ui::renderer::visual_rows(line, usize::from(size.0)))
+        .sum();
+    assert_eq!(actual, layout.rows, "{size:?} {:?}", layout.lines);
+    assert!(actual < usize::from(size.1), "{size:?} {:?}", layout.lines);
+    assert!(layout.can_act);
+    strip_ansi(&layout.lines.join("\n"))
+}
+
+#[test]
+fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
+    let tasks: Vec<_> = (1..=16)
+        .map(|i| {
+            let mut task = stale_task(i);
+            task.description = format!("Target {i} {}", "漢e\u{301}".repeat(30));
+            task
+        })
+        .collect();
+    let question = StatusMessage::confirmation("[y] delete selected task?");
+    for selected in [15, 14, 8, 0] {
+        let task = &tasks[selected];
+        let today = render_today_selection(
+            &tasks,
+            0,
+            "paper",
+            Some(selected),
+            true,
+            Some(&question),
+            Local::now(),
+            today_viewport_rows(24),
+            80,
+            true,
+        );
+        let triage = render_triage_selection(
+            task,
+            selected,
+            tasks.len(),
+            "paper",
+            Some(&question),
+            Local::now(),
+            80,
+            true,
+        );
+        for size in [(80, 24), (40, 8), (24, 6), (50, 20)] {
+            let expected = format!("Target {} ", selected + 1);
+            let list = measured_selection(&today, size);
+            let card = measured_selection(&triage, size);
+            assert!(
+                list.lines()
+                    .any(|line| line.starts_with('▸') && line.contains(&expected)),
+                "{list}"
+            );
+            assert!(card.contains(&expected), "{card}");
+            assert!(list.contains("[y]") && card.contains("[y]"));
+        }
+        for size in [(10, 4), (80, 2), (23, 12)] {
+            assert!(!today.layout(size).can_act);
+            assert!(!triage.layout(size).can_act);
+        }
+    }
+}
+
+#[test]
+fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_commands() {
+    let mut items: Vec<_> = (1..=7)
+        .map(|i| todo(&format!("Target {i} {}", "漢".repeat(90))))
+        .collect();
+    items[0].project = Some("home".into());
+    let opts = CommitOptions {
+        default_project: Some("work".into()),
+        raw_transcript: Some("synthetic capture".into()),
+        ..Default::default()
+    };
+    let mut state = ReviewViewState::new(items.len(), true, false);
+    state.selected = items.len() - 1;
+    state.max_visible_cards = Some(5);
+    let render = |state: &ReviewViewState, items: &[StructuredItem]| {
+        render_review_selection(
+            Some("transcript"),
+            items,
+            &opts,
+            Some("repo"),
+            state,
+            Some("warning"),
+            Local::now(),
+            80,
+            true,
+        )
+    };
+    let frame = render(&state, &items);
+    assert!(
+        !frame
+            .lines
+            .join("\n")
+            .contains("transcript: synthetic capture")
+    );
+    for size in [(80, 24), (40, 8), (24, 6)] {
+        let display = measured_selection(&frame, size);
+        assert!(
+            display
+                .lines()
+                .any(|l| l.starts_with('▸') && l.contains("Target 7")),
+            "{display}"
+        );
+        assert!(
+            display.contains("warning") && display.contains("[Enter]"),
+            "{display}"
+        );
+    }
+    state.skipped[0] = true;
+    let frame = render(&state, &items);
+    assert!(
+        frame
+            .lines
+            .join("\n")
+            .contains("transcript: synthetic capture")
+    );
+    items[6].project = Some("🎉".into());
+    let invalid = render(&state, &items);
+    assert!(!invalid.layout((80, 24)).can_act);
+    assert!(invalid.lines.join("\n").contains("Cannot commit"));
+    assert!(!invalid.lines.join("\n").contains("[Enter] commit"));
+}
+
+/// The key-hint bar of each view at `width`, with the texts that must always be in it.
+fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
+    let meter = WaveformMeter::new(responsive_waveform_width(width));
+    let last = |lines: Vec<String>| lines.last().cloned().unwrap();
+    let mut bars = Vec::new();
+    for paused in [false, true] {
+        bars.push((
+            "recording",
+            last(render_recording_frame(
+                &meter,
+                Duration::from_secs(3),
+                paused,
+                Some("paper"),
+                None,
+                false,
+                width,
+                false,
+            )),
+            vec!["Enter send", "Esc/q cancel"],
+        ));
+    }
+    let items = [todo("one"), todo("two"), todo("three")];
+    let mut state = ReviewViewState::new(items.len(), true, true);
+    state.skipped[1] = true;
+    for (name, items) in [("review", &items[..]), ("review single", &items[..1])] {
+        bars.push((
+            name,
+            last(render_review_frame(
+                None,
+                items,
+                &CommitOptions::default(),
+                None,
+                &state,
+                None,
+                Local::now(),
+                width,
+                false,
+            )),
+            vec!["[Enter] commit", "[Esc/q] cancel"],
+        ));
+    }
+    let tasks: Vec<TwTask> = (1..=3).map(stale_task).collect();
+    bars.push((
+        "today",
+        last(render_today_frame(
+            &tasks,
+            0,
+            "paper",
+            Some(0),
+            false,
+            None,
+            Local::now(),
+            12,
+            width,
+            false,
+        )),
+        vec!["[d] done", "[q] quit"],
+    ));
+    bars.push((
+        "triage",
+        last(render_triage_frame(
+            &tasks[0],
+            0,
+            3,
+            "paper",
+            None,
+            Local::now(),
+            width,
+            false,
+        )),
+        vec!["[d] done", "[k] keep", "[q] quit"],
+    ));
+    bars
+}
+
+#[test]
+fn key_hint_bars_fit_one_row_and_keep_the_primary_action_and_cancel() {
+    for width in [60, 80, 120] {
+        for (view, bar, required) in hint_bars(width) {
+            assert!(!bar.contains('\n'), "{view} at {width}: {bar:?}");
+            assert!(
+                display_width(&bar) <= width,
+                "{view} at {width} is {} columns: {bar:?}",
+                display_width(&bar)
+            );
+            for key in required {
+                assert!(bar.contains(key), "{view} at {width} lacks {key}: {bar:?}");
+            }
+        }
+    }
+    // At 120 columns the recording, Today and Triage bars show every hint.
+    for (view, bar, _) in hint_bars(120) {
+        if !view.starts_with("review") {
+            assert!(!bar.ends_with(MORE_KEYS), "{view}: {bar:?}");
+        }
+    }
+}
+
+#[test]
+fn fit_key_hints_shortens_then_drops_the_least_important_hints_first() {
+    let hints = [
+        KeyHint::new("[Enter] commit", ESSENTIAL),
+        KeyHint::new("[a] alpha", 2).or_short("[a] a"),
+        KeyHint::new("[b] bravo", 1),
+        KeyHint::new("[c] charlie", 3).or_short("[c] c"),
+        KeyHint::new("[Esc] cancel", ESSENTIAL),
+    ];
+    let full = "  [Enter] commit · [a] alpha · [b] bravo · [c] charlie · [Esc] cancel";
+    assert_eq!(fit_key_hints(&hints, 200), full);
+    assert_eq!(fit_key_hints(&hints, display_width(full)), full);
+    // One column less: the least important hint is shortened first.
+    assert_eq!(
+        fit_key_hints(&hints, display_width(full) - 1),
+        "  [Enter] commit · [a] alpha · [b] bravo · [c] c · [Esc] cancel"
+    );
+    assert_eq!(
+        fit_key_hints(&hints, 60),
+        "  [Enter] commit · [a] a · [b] bravo · [c] c · [Esc] cancel"
+    );
+    // Then hints are dropped, least important first, and the bar says so.
+    assert_eq!(
+        fit_key_hints(&hints, 55),
+        "  [Enter] commit · [a] a · [b] bravo · [Esc] cancel · …"
+    );
+    assert_eq!(
+        fit_key_hints(&hints, 50),
+        "  [Enter] commit · [b] bravo · [Esc] cancel · …"
+    );
+    assert_eq!(
+        fit_key_hints(&hints, 40),
+        "  [Enter] commit · [Esc] cancel · …"
+    );
+    // Essential hints stay even when they do not fit.
+    assert_eq!(
+        fit_key_hints(&hints, 10),
+        "  [Enter] commit · [Esc] cancel · …"
+    );
+}
+
+#[test]
+fn discard_notices_replace_the_hints_and_fit_the_width() {
+    let meter = WaveformMeter::new(16);
+    for width in [40, 60, 80, 120] {
+        let recording = render_recording_frame(
+            &meter,
+            Duration::from_secs(30),
+            false,
+            None,
+            None,
+            true,
+            width,
+            false,
+        );
+        let notice = recording.last().unwrap();
+        assert!(
+            notice.contains("Discard") && notice.contains("[y] yes") && notice.contains("[Esc]"),
+            "{notice}"
+        );
+        assert!(display_width(notice) <= width, "{width}: {notice:?}");
+        assert!(!notice.contains("Space pause"));
+
+        let mut state = ReviewViewState::new(1, false, false);
+        state.confirm_discard = true;
+        let review = render_review_frame(
+            None,
+            &[todo("one")],
+            &CommitOptions::default(),
+            None,
+            &state,
+            None,
+            Local::now(),
+            width,
+            false,
+        );
+        let notice = review.last().unwrap();
+        assert!(
+            notice.contains("Discard") && notice.contains("[y] yes") && notice.contains("[Esc]"),
+            "{notice}"
+        );
+        assert!(display_width(notice) <= width, "{width}: {notice:?}");
+        assert!(!notice.contains("[Enter] commit"));
+    }
+    let wide = render_recording_frame(
+        &meter,
+        Duration::from_secs(30),
+        false,
+        None,
+        None,
+        true,
+        120,
+        false,
+    );
+    assert_eq!(
+        wide.last().unwrap(),
+        "  ⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it"
+    );
+}
+
+#[test]
+fn the_processing_discard_question_fits_the_width_and_names_only_esc() {
+    for width in [40, 60, 80, 120] {
+        let notice = render_processing_discard_notice(width, false);
+        assert!(
+            notice.contains("Discard") && notice.contains("[y] yes") && notice.contains("[Esc]"),
+            "{notice}"
+        );
+        assert!(display_width(&notice) <= width, "{width}: {notice:?}");
+        assert!(!notice.contains('q'), "q does not cancel here: {notice}");
+    }
+    assert_eq!(
+        render_processing_discard_notice(80, false),
+        "  ⚠ Discard the recording? [y] yes · [Esc] keep it (processing continues)"
+    );
+    assert_eq!(
+        render_processing_discard_notice(60, false),
+        "  ⚠ Discard the recording? [y] yes · [Esc] keep it"
+    );
+    assert_eq!(
+        render_processing_discard_notice(45, false),
+        "  ⚠ Discard recording? [y] yes · [Esc] no"
+    );
+    assert_eq!(
+        render_processing_discard_notice(40, false),
+        "  ⚠ Discard? [y] yes · [Esc] no"
+    );
+}
+
+#[test]
+fn layout_follows_the_terminal_size() {
+    assert_eq!(review_visible_cards(10), 2);
+    assert_eq!(review_visible_cards(24), 5);
+    assert_eq!(review_visible_cards(60), 17);
+    assert_eq!(today_viewport_rows(10), 3);
+    assert_eq!(today_viewport_rows(24), 16);
+    assert_eq!(today_viewport_rows(50), 42);
+    assert_eq!(responsive_waveform_width(40), 12);
+    assert_eq!(responsive_waveform_width(60), 22);
+
+    // The Today view shows as many tasks as its viewport holds, and fits the terminal.
+    let tasks: Vec<TwTask> = (1..=60).map(stale_task).collect();
+    for rows in [10, 24, 50] {
+        let frame = render_today_frame(
+            &tasks,
+            0,
+            "paper",
+            Some(0),
+            false,
+            Some(&StatusMessage::information("✓ completed Task number 0")),
+            Local::now(),
+            today_viewport_rows(rows),
+            80,
+            false,
+        );
+        let shown = frame
+            .iter()
+            .filter(|l| l.contains("Task number") && !l.contains("completed"))
+            .count();
+        assert_eq!(shown, today_viewport_rows(rows), "{rows} rows");
+        if rows >= 24 {
+            assert!(frame.len() < rows, "{rows} rows: {} lines", frame.len());
+        }
+    }
+}
+
+#[test]
+fn status_line_severity_shows_without_colour() {
+    let render = |msg: StatusMessage| render_status_line(&msg, false);
+    assert_eq!(
+        render(StatusMessage::information("✓ completed Write intro")),
+        "  ✓ completed Write intro"
+    );
+    assert_eq!(
+        render(StatusMessage::warning("deferred (annotation failed)")),
+        "  ⚠ deferred (annotation failed)"
+    );
+    assert_eq!(
+        render(StatusMessage::error("task exited with 1")),
+        "  error: task exited with 1"
+    );
+    assert_eq!(
+        render(StatusMessage::confirmation(
+            "Delete #3? Press [y] to confirm"
+        )),
+        "  ? Delete #3? Press [y] to confirm"
+    );
+    // With colour each severity has its own colour too.
+    let coloured: Vec<String> = [
+        StatusMessage::information("x"),
+        StatusMessage::warning("x"),
+        StatusMessage::error("x"),
+        StatusMessage::confirmation("x"),
+    ]
+    .into_iter()
+    .map(|m| render_status_line(&m, true))
+    .collect();
+    assert!(coloured[0].contains("\x1b[1;32m"));
+    assert!(coloured[1].contains("\x1b[1;33m"));
+    assert!(coloured[2].contains("\x1b[1;31m"));
+    assert!(coloured[3].contains("\x1b[1;36m"));
+}
+
+#[test]
+fn doctor_details_wrap_at_words_under_the_detail_column() {
+    assert_eq!(wrap_words("", 10), vec![String::new()]);
+    assert_eq!(wrap_words("one two three", 7), vec!["one two", "three"]);
+    assert_eq!(wrap_words("one  two", 20), vec!["one two"]);
+    // A path wider than the line breaks after a `/`, never inside a directory name.
+    assert_eq!(
+        wrap_words("see /a/very/long/path/name now", 10),
+        vec!["see", "/a/very/", "long/path/", "name now"]
+    );
+    assert_eq!(
+        wrap_words("~/.config/taskvoice/config.toml", 12),
+        vec!["~/.config/", "taskvoice/", "config.toml"]
+    );
+    // A word without a separator is still split where the line ends.
+    assert_eq!(wrap_words("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+    assert_eq!(wrap_words("漢字漢字", 5), vec!["漢字", "漢字"]);
+
+    let detail = "set TASKVOICE_ASR_API_KEY or `asr.api_key_env` in the config file, then run taskvoice doctor again";
+    let frame = render_doctor_frame(
+        &[DoctorRow {
+            label: "ASR endpoint".into(),
+            status: CheckStatus::Fail,
+            detail: detail.into(),
+        }],
+        0,
+        false,
+        false,
+        60,
+    );
+    let rows = &frame[2..];
+    assert!(rows.len() > 1, "{frame:?}");
+    assert!(rows[0].starts_with("  ✗ ASR endpoint"), "{}", rows[0]);
+    for row in rows {
+        assert!(display_width(row) <= 60, "{row:?}");
+    }
+    for continuation in &rows[1..] {
+        assert!(continuation.starts_with(&" ".repeat(DOCTOR_DETAIL_COLUMN)));
+        assert!(!continuation[DOCTOR_DETAIL_COLUMN..].starts_with(' '));
+    }
+    let rejoined: Vec<&str> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            if i == 0 {
+                &r[DOCTOR_DETAIL_COLUMN + 2..]
+            } else {
+                r.trim()
+            }
+        })
+        .collect();
+    assert_eq!(rejoined.join(" "), detail);
+}
+
+#[test]
+fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
+    let make_task = |id: Option<u64>, uuid: &str, desc: &str| TwTask {
+        id,
+        uuid: uuid.into(),
+        description: desc.into(),
+        status: "pending".into(),
+        project: Some("paper".into()),
+        due: None,
+        wait: None,
+        priority: None,
+        urgency: None,
+        tags: vec![],
+        annotations: vec![],
+        entry: None,
+        modified: None,
+        end: None,
+        start: None,
+        depends: vec![],
+        scheduled: None,
+    };
+    let open_tasks = vec![
+        make_task(
+            Some(3),
+            "8045d1d7-aaaa-bbbb-cccc-dddddddddddd",
+            "Fix the tokenizer test",
+        ),
+        make_task(
+            None,
+            "99990000-1111-2222-3333-444444444444",
+            "Waiting benchmark",
+        ),
+    ];
+    let items = vec![
+        StructuredItem {
+            kind: ItemKind::Complete,
+            description: "Fixed on main".into(),
+            target: Some("8045d1d7-aaaa-bbbb-cccc-dddddddddddd".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Start,
+            description: String::new(),
+            target: Some("8045d1d7".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Update,
+            description: "Fix tokenizer UTF-8 edge case".into(),
+            target: Some("3".into()),
+            project: None,
+            due: Some("2026-12-20".into()),
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Annotate,
+            description: "Waiting on review".into(),
+            target: Some("99990000-1111-2222-3333-444444444444".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Stop,
+            description: String::new(),
+            target: Some("deadbeef-0000-0000-0000-000000000000".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+    ];
+
+    let mut state = ReviewViewState::new(items.len(), false, false);
+    state.target_tasks = resolve_review_targets(&items, &open_tasks);
+    let opts = CommitOptions::default();
+    let frame = render_review_frame(
+        None,
+        &items,
+        &opts,
+        None,
+        &state,
+        None,
+        Local::now(),
+        100,
+        false,
+    );
+    let joined = frame.join("\n");
+
+    // Resolved UUID shows #3 + existing description, with closing note below (no UUID prefix).
+    assert!(
+        joined.contains("✓ DONE     #3 Fix the tokenizer test"),
+        "{joined}"
+    );
+    assert!(joined.contains("↳ note: Fixed on main"), "{joined}");
+    assert!(!joined.contains("[8045d1d7]"), "{joined}");
+
+    // Prefix-resolved Start shows #3 + existing description (not "(start active timer)").
+    assert!(
+        joined.contains("▶ START    #3 Fix the tokenizer test"),
+        "{joined}"
+    );
+    assert!(!joined.contains("(start active timer)"), "{joined}");
+
+    // Numeric-ID Update shows existing description + rename subline.
+    assert!(
+        joined.contains("✎ EDIT     #3 Fix the tokenizer test"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("↳ rename: Fix tokenizer UTF-8 edge case"),
+        "{joined}"
+    );
+
+    // Waiting task without numeric ID still shows its description alongside [short-uuid].
+    assert!(
+        joined.contains("✎ NOTE     [99990000] Waiting benchmark"),
+        "{joined}"
+    );
+    assert!(joined.contains("↳ note: Waiting on review"), "{joined}");
+
+    // Unknown target falls back cleanly to [short-uuid] + placeholder.
+    assert!(
+        joined.contains("■ STOP     [deadbeef] (stop active timer)"),
+        "{joined}"
+    );
+}

@@ -1,0 +1,552 @@
+//! The task lists: the `findings` table, the interactive `today` and `triage` views with their
+//! status line, and the `digest` report.
+
+use chrono::{DateTime, Local};
+
+use super::hints::{ESSENTIAL, KeyHint, fit_key_hints};
+use super::text::{highlight_matches, plain, viewport_window};
+use crate::taskwarrior::{TwTask, format_due_pill, short_id};
+use crate::text::search::SearchQuery;
+use crate::ui::renderer::SelectionFrame;
+use crate::ui::{count_noun, sanitize_display_text, style};
+
+/// How many task rows the Today view shows in a terminal of `rows` rows: what its eight rows of
+/// chrome leave (header, status, two blank lines, the two scroll markers, the key hints and the
+/// row the cursor rests on). At least three.
+pub fn today_viewport_rows(rows: usize) -> usize {
+    rows.saturating_sub(8).max(3)
+}
+
+/// Table for `taskvoice findings` (alias `notes`), newest first as given, with annotations under
+/// each finding for `-v`. With a `query`, its matches in descriptions and (with `verbose`)
+/// annotations are shown bold and underlined.
+pub fn render_findings_table(
+    findings: &[TwTask],
+    scope: &str,
+    finding_tag: &str,
+    show_project: bool,
+    verbose: bool,
+    query: Option<&SearchQuery>,
+    color: bool,
+) -> String {
+    let safe_scope = sanitize_display_text(scope);
+    let safe_ftag = sanitize_display_text(finding_tag);
+    if findings.is_empty() {
+        return format!("No logged +{safe_ftag} entries found in {safe_scope}.");
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "{} {} {}",
+        style::amber(color, &format!("◆ Findings (+{safe_ftag})")),
+        style::purple(color, &format!("[{safe_scope}]")),
+        style::dim(
+            color,
+            &format!("· {}", count_noun(findings.len(), "entry", "entries"))
+        )
+    ));
+    lines.push(String::new());
+
+    for f in findings {
+        let date = f
+            .end_iso()
+            .or_else(|| f.entry_iso())
+            .map(|s| s.get(..10).unwrap_or(&s).to_string())
+            .unwrap_or_else(|| "----------".to_string());
+        let proj_col = if show_project {
+            let p = sanitize_display_text(f.project.as_deref().unwrap_or("-"));
+            format!("  {}", style::purple(color, &format!("{p:<14}")))
+        } else {
+            String::new()
+        };
+        let extra_tags: Vec<String> = f
+            .tags
+            .iter()
+            .filter(|t| t.as_str() != finding_tag)
+            .map(|t| style::muted(color, &format!("#{}", sanitize_display_text(t))))
+            .collect();
+        let tags_str = if extra_tags.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", extra_tags.join(" "))
+        };
+        lines.push(format!(
+            "  {}{proj_col}  {}{tags_str}",
+            style::dim(color, &date),
+            highlight_matches(color, &sanitize_display_text(&f.description), query, plain)
+        ));
+
+        if verbose && !f.annotations.is_empty() {
+            for ann in &f.annotations {
+                let text = format!("    ↳ {}", sanitize_display_text(&ann.description));
+                let base = if text.starts_with("    ↳ git:") {
+                    style::cyan
+                } else {
+                    style::dim
+                };
+                lines.push(highlight_matches(color, &text, query, base));
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// How serious a status message in the Today and Triage views is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Information,
+    Warning,
+    Error,
+    /// A question the next key answers (`Delete …? Press [y] …`).
+    Confirmation,
+}
+
+/// The status line of the Today and Triage views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub severity: Severity,
+    pub text: String,
+}
+
+impl StatusMessage {
+    pub fn information(text: impl Into<String>) -> Self {
+        Self::with(Severity::Information, text)
+    }
+
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self::with(Severity::Warning, text)
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self::with(Severity::Error, text)
+    }
+
+    pub fn confirmation(text: impl Into<String>) -> Self {
+        Self::with(Severity::Confirmation, text)
+    }
+
+    fn with(severity: Severity, text: impl Into<String>) -> Self {
+        Self {
+            severity,
+            text: text.into(),
+        }
+    }
+}
+
+/// Render a status line. Each severity has its own prefix as well as its own colour, so the
+/// meaning survives without colour: information as is, `⚠` for warnings, `error:` for errors
+/// and `?` for a question waiting for its answer.
+pub fn render_status_line(msg: &StatusMessage, color: bool) -> String {
+    let text = sanitize_display_text(&msg.text);
+    let styled = match msg.severity {
+        Severity::Information => style::green(color, &text),
+        Severity::Warning => style::amber(color, &format!("⚠ {text}")),
+        Severity::Error => style::red(color, &format!("error: {text}")),
+        Severity::Confirmation => style::cyan_bold(color, &format!("? {text}")),
+    };
+    format!("  {styled}")
+}
+
+/// The daily focus view for `taskvoice today` / `taskvoice focus`. With a selection it
+/// shows at most `viewport_rows` tasks around it and a key-hint bar fitting `width` columns.
+#[allow(clippy::too_many_arguments)]
+pub fn render_today_frame(
+    tasks: &[TwTask],
+    waiting_count: usize,
+    scope: &str,
+    selected: Option<usize>,
+    show_project: bool,
+    status_msg: Option<&StatusMessage>,
+    now: DateTime<Local>,
+    viewport_rows: usize,
+    width: usize,
+    color: bool,
+) -> Vec<String> {
+    render_today_selection(
+        tasks,
+        waiting_count,
+        scope,
+        selected,
+        show_project,
+        status_msg,
+        now,
+        viewport_rows,
+        width,
+        color,
+    )
+    .lines
+}
+
+/// The Today frame with explicit card boundaries for the interactive renderer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_today_selection(
+    tasks: &[TwTask],
+    waiting_count: usize,
+    scope: &str,
+    selected: Option<usize>,
+    show_project: bool,
+    status_msg: Option<&StatusMessage>,
+    now: DateTime<Local>,
+    viewport_rows: usize,
+    width: usize,
+    color: bool,
+) -> SelectionFrame {
+    let mut lines = Vec::new();
+    let safe_scope = sanitize_display_text(scope);
+    let active_count = tasks.iter().filter(|t| t.is_active()).count();
+    let mut meta = format!("· {} ready", tasks.len());
+    if active_count > 0 {
+        meta.push_str(&format!(" · {active_count} active"));
+    }
+    if waiting_count > 0 {
+        meta.push_str(&format!(" · {waiting_count} waiting"));
+    }
+    lines.push(format!(
+        "{} {} {}",
+        style::cyan_bold(color, "◆ taskvoice today"),
+        style::purple(color, &format!("[{safe_scope}]")),
+        style::dim(color, &meta)
+    ));
+
+    let status = status_msg.map(|_| lines.len());
+    if let Some(msg) = status_msg {
+        lines.push(render_status_line(msg, color));
+    }
+
+    lines.push(String::new());
+
+    let mut cards = Vec::new();
+    let (win_start, win_end) = match selected {
+        Some(sel) => viewport_window(tasks.len(), sel, Some(viewport_rows)),
+        None => (0, tasks.len()),
+    };
+    if tasks.is_empty() {
+        lines.push(format!(
+            "  {}",
+            style::muted(color, "All clear — no ready tasks in this scope.")
+        ));
+    } else {
+        if win_start > 0 {
+            lines.push(format!(
+                "  {}",
+                style::dim(color, &format!("↑ {win_start} more above"))
+            ));
+        }
+
+        for (idx, task) in tasks.iter().enumerate().take(win_end).skip(win_start) {
+            let is_sel = selected == Some(idx);
+            let pointer = if is_sel {
+                style::cyan_bold(color, "▸")
+            } else {
+                " ".to_string()
+            };
+            let active_mark = if task.is_active() {
+                style::green(color, "▶ ")
+            } else {
+                "  ".to_string()
+            };
+            let id_col = task
+                .id
+                .map(|id| format!("#{id:<3}"))
+                .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))));
+            let id_styled = if task.is_active() {
+                style::green(color, &id_col)
+            } else if task.is_overdue_at(now.into()) {
+                style::red(color, &id_col)
+            } else {
+                style::cyan(color, &id_col)
+            };
+
+            let desc = sanitize_display_text(&task.description);
+            let desc_styled = if is_sel || task.is_active() {
+                style::white_bold(color, &desc)
+            } else {
+                desc
+            };
+
+            let mut pills = Vec::new();
+            if show_project && let Some(p) = task.project.as_deref() {
+                pills.push(style::purple(
+                    color,
+                    &format!("proj:{}", sanitize_display_text(p)),
+                ));
+            }
+            if let Some(due) = task.due_iso() {
+                let pill = sanitize_display_text(&format_due_pill(&due, now));
+                if task.is_overdue_at(now.into()) {
+                    pills.push(style::red(color, &format!("overdue:{pill}")));
+                } else {
+                    pills.push(style::cyan(color, &format!("due:{pill}")));
+                }
+            }
+            if let Some(prio) = task.priority.as_deref() {
+                let styled = match prio {
+                    "H" => style::red(color, "P:H"),
+                    "M" => style::amber(color, "P:M"),
+                    _ => style::dim(color, &format!("P:{}", sanitize_display_text(prio))),
+                };
+                pills.push(styled);
+            }
+            if let Some(stale) = task.untouched_days(now.into()).filter(|&d| d >= 14) {
+                pills.push(style::amber(color, &format!("{stale}d stale")));
+            }
+            for t in task.tags.iter().take(3) {
+                pills.push(style::muted(
+                    color,
+                    &format!("#{}", sanitize_display_text(t)),
+                ));
+            }
+
+            let suffix = if pills.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", pills.join(" "))
+            };
+            let start = lines.len();
+            lines.push(format!(
+                "{pointer} {active_mark}{id_styled} {desc_styled}{suffix}"
+            ));
+            cards.push(start..lines.len());
+        }
+
+        if win_end < tasks.len() {
+            lines.push(format!(
+                "  {}",
+                style::dim(color, &format!("↓ {} more below", tasks.len() - win_end))
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    let hints = [
+        KeyHint::new("[↑/↓] select", 1),
+        KeyHint::new("[s] start/stop", 2),
+        KeyHint::new("[d] done", ESSENTIAL),
+        KeyHint::new("[w] wait +7d", 3).or_short("[w] wait"),
+        KeyHint::new("[a] note", 4),
+        KeyHint::new("[x] del", 5),
+        KeyHint::new("[q] quit", ESSENTIAL),
+    ];
+    lines.push(style::dim(color, &fit_key_hints(&hints, width)));
+    SelectionFrame {
+        lines,
+        cards,
+        first: win_start,
+        selected: selected.unwrap_or(0),
+        total: tasks.len(),
+        status,
+        enabled: selected.is_some(),
+    }
+}
+
+/// The one-task-at-a-time view for `taskvoice triage`, with a key-hint bar
+/// fitting `width` columns.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub fn render_triage_frame(
+    task: &TwTask,
+    index: usize,
+    total: usize,
+    scope: &str,
+    status_msg: Option<&StatusMessage>,
+    now: DateTime<Local>,
+    width: usize,
+    color: bool,
+) -> Vec<String> {
+    render_triage_selection(task, index, total, scope, status_msg, now, width, color).lines
+}
+
+/// The Triage frame with explicit card boundaries for the interactive renderer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_triage_selection(
+    task: &TwTask,
+    index: usize,
+    total: usize,
+    scope: &str,
+    status_msg: Option<&StatusMessage>,
+    now: DateTime<Local>,
+    width: usize,
+    color: bool,
+) -> SelectionFrame {
+    let mut lines = Vec::new();
+    let safe_scope = sanitize_display_text(scope);
+    lines.push(format!(
+        "{} {} {}",
+        style::amber(color, "◆ taskvoice triage"),
+        style::purple(color, &format!("[{safe_scope}]")),
+        style::dim(color, &format!("· {}/{total}", index + 1))
+    ));
+    let status = status_msg.map(|_| lines.len());
+    if let Some(msg) = status_msg {
+        lines.push(render_status_line(msg, color));
+    }
+    lines.push(String::new());
+
+    let start = lines.len();
+    let id_badge = task
+        .id
+        .map(|id| format!("#{id}"))
+        .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))));
+    lines.push(format!(
+        "  {}  {}",
+        style::cyan_bold(color, &id_badge),
+        style::white_bold(color, &sanitize_display_text(&task.description))
+    ));
+
+    let mut pills = Vec::new();
+    if let Some(p) = task.project.as_deref() {
+        pills.push(style::purple(
+            color,
+            &format!("proj:{}", sanitize_display_text(p)),
+        ));
+    }
+    if let Some(days) = task.untouched_days(now.into()) {
+        pills.push(style::amber(color, &format!("untouched {days}d")));
+    }
+    if let Some(due) = task.due_iso() {
+        let pill = sanitize_display_text(&format_due_pill(&due, now));
+        if task.is_overdue_at(now.into()) {
+            pills.push(style::red(color, &format!("overdue:{pill}")));
+        } else {
+            pills.push(style::cyan(color, &format!("due:{pill}")));
+        }
+    }
+    if let Some(prio) = task.priority.as_deref() {
+        pills.push(style::muted(
+            color,
+            &format!("P:{}", sanitize_display_text(prio)),
+        ));
+    }
+    for t in &task.tags {
+        pills.push(style::muted(
+            color,
+            &format!("#{}", sanitize_display_text(t)),
+        ));
+    }
+    if !pills.is_empty() {
+        lines.push(format!("      {}", pills.join("  ")));
+    }
+
+    for ann in task.annotations.iter().take(2) {
+        lines.push(format!(
+            "      {}",
+            style::dim(
+                color,
+                &format!("↳ {}", sanitize_display_text(&ann.description))
+            )
+        ));
+    }
+
+    let end = lines.len();
+    lines.push(String::new());
+    let hints = [
+        KeyHint::new("[d] done", ESSENTIAL),
+        KeyHint::new("[w] wait +7d", 1).or_short("[w] +7d"),
+        KeyHint::new("[W] wait +30d", 4).or_short("[W] +30d"),
+        KeyHint::new("[p] promote P:H", 3).or_short("[p] P:H"),
+        KeyHint::new("[k] keep", ESSENTIAL),
+        KeyHint::new("[x] drop", 2),
+        KeyHint::new("[q] quit", ESSENTIAL),
+    ];
+    lines.push(style::dim(color, &fit_key_hints(&hints, width)));
+    SelectionFrame {
+        lines,
+        cards: std::iter::once(start..end).collect(),
+        first: index,
+        selected: index,
+        total,
+        status,
+        enabled: true,
+    }
+}
+
+/// Render the `taskvoice digest` report in Markdown: what was completed and found in the last
+/// `since_days` days, the open-task counts, and the LLM `summary` when there is one.
+#[allow(clippy::too_many_arguments)]
+pub fn render_digest_markdown(
+    completed: &[TwTask],
+    findings: &[TwTask],
+    active_count: usize,
+    ready_count: usize,
+    stale_count: usize,
+    scope: &str,
+    since_days: u64,
+    finding_tag: &str,
+    summary: Option<&str>,
+) -> String {
+    let safe_scope = sanitize_display_text(scope);
+    let mut out = Vec::new();
+    out.push(format!("# Digest — {safe_scope} (last {since_days}d)"));
+    out.push(String::new());
+    out.push(format!(
+        "_Completed: {} · Findings (+{}): {} · Active: {} · Open ready: {} · Stale (≥14d): {}_",
+        completed.len(),
+        sanitize_display_text(finding_tag),
+        findings.len(),
+        active_count,
+        ready_count,
+        stale_count
+    ));
+    out.push(String::new());
+
+    if let Some(sum) = summary.filter(|s| !s.trim().is_empty()) {
+        out.push("## Summary".to_string());
+        out.push(String::new());
+        let safe_sum = sum
+            .trim()
+            .lines()
+            .map(sanitize_display_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.push(safe_sum);
+        out.push(String::new());
+    }
+
+    out.push(format!(
+        "## Findings (+{})",
+        sanitize_display_text(finding_tag)
+    ));
+    out.push(String::new());
+    if findings.is_empty() {
+        out.push("_No findings logged in this window._".to_string());
+    } else {
+        for f in findings {
+            let date = f
+                .end_iso()
+                .or_else(|| f.entry_iso())
+                .map(|s| s.get(..10).unwrap_or(&s).to_string())
+                .unwrap_or_default();
+            let git_ann = f
+                .annotations
+                .iter()
+                .find(|a| a.description.starts_with("git:"))
+                .map(|a| format!(" (`{}`)", sanitize_display_text(&a.description)))
+                .unwrap_or_default();
+            out.push(format!(
+                "- `{date}` {}{git_ann}",
+                sanitize_display_text(&f.description)
+            ));
+        }
+    }
+    out.push(String::new());
+
+    out.push("## Completed Tasks".to_string());
+    out.push(String::new());
+    if completed.is_empty() {
+        out.push("_No tasks completed in this window._".to_string());
+    } else {
+        for t in completed {
+            let date = t
+                .end_iso()
+                .map(|s| s.get(..10).unwrap_or(&s).to_string())
+                .unwrap_or_default();
+            out.push(format!(
+                "- `{date}` {}",
+                sanitize_display_text(&t.description)
+            ));
+        }
+    }
+
+    out.join("\n")
+}
