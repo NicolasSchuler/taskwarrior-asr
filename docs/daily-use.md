@@ -94,7 +94,7 @@ To reverse a change, [preview undo](undo-and-retry.md#preview-and-undo) first. I
 taskvoice today
 ```
 
-![Today in the paper project lists six ready tasks and one active one: the active Write the related-work section first, then an overdue task, then Send draft, due tomorrow with high priority. Enter on Fix the tokenizer test shows its note, The failing case is the empty string. s starts Send draft, which moves to the top. d completes Write the related-work section, and the status line says completed, u undo. u brings it back and the status line says undone.](assets/today.gif)
+![Today in the paper project lists six ready tasks, one of them active: the active Write the related-work section first, then an overdue task, then Send draft, due tomorrow with high priority. Enter on Fix the tokenizer test shows its note, The failing case is the empty string. s starts Send draft, which moves to the top. d completes Write the related-work section, and the status line says completed, u undo. u brings it back and the status line says undone.](assets/today.gif)
 
 In this recording, <kbd>Enter</kbd> shows a task's note, <kbd>s</kbd> starts a task, <kbd>d</kbd> completes another and <kbd>u</kbd> takes that back.
 
