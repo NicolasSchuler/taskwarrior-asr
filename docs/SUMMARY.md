@@ -16,7 +16,7 @@
 
 # Integrations
 
-- [Hotkey, Kitty and shell](integrations.md)
+- [Hotkey, terminals and shell](integrations.md)
 - [Coding agents and MCP](coding-agents.md)
 
 # Reference

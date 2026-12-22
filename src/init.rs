@@ -1,26 +1,42 @@
 //! `taskvoice init`: the interactive setup wizard that writes `config.toml`.
 //!
-//! It asks for the ASR and LLM endpoints, models and credentials, the ASR language hint, the
-//! microphone, the finding tag and, inside Kitty, the overlay exit mode, then saves the answers
-//! through [`ConfigDocument`] (owner-only `0600`): only settings whose value changed are written,
-//! so a new file holds just what differs from the defaults, and an existing file keeps its
-//! comments, order and unknown keys. It asks before changing an existing file and refuses to touch
-//! one that does not parse. It does not
-//! check the endpoints (that is `taskvoice doctor`). Questions and answers use stdin/stdout via
-//! [`Prompter`], so tests drive it with in-memory buffers.
+//! It checks that Taskwarrior is installed and has its configuration file (offering to let
+//! `task` create it), then asks how you will capture (voice and typed text, typed text only, or
+//! coding agents only). For each server it needs it offers the servers answering on this
+//! computer with their models, presets for common local and cloud providers, and any other
+//! address; then the model, the key (kept for that server only) and a connection test that
+//! sends no text of yours (see the `servers` submodule). Then the microphone, the finding tag
+//! and, inside Kitty, the overlay settings. A summary comes last, and nothing is written before
+//! you confirm it.
+//!
+//! <kbd>Esc</kbd> goes back a question and <kbd>Ctrl</kbd>+<kbd>C</kbd> cancels; either way an
+//! existing file stays as it was. Saving goes through [`ConfigDocument`] (owner-only `0600`):
+//! only settings whose value changed are written, so a new file holds just what differs from
+//! the defaults, and an existing file keeps its comments, order and unknown keys. A file that
+//! does not parse is never touched. Questions and answers use [`Prompter`], so tests drive the
+//! wizard with in-memory buffers.
 
-use std::io::{self, BufRead, IsTerminal, Write};
+mod prompter;
+mod servers;
+
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use crate::audio::list_input_devices;
 use crate::config::{
-    ConfigDocument, OverlayExit, default_config_path, is_valid_env_var_name,
-    looks_like_literal_secret, replace_provider_url,
+    Config, ConfigDocument, OverlayExit, ProviderSection, default_config_path,
+    is_valid_env_var_name, looks_like_literal_secret, replace_provider_url,
 };
+use crate::http::diagnostic_origin;
 use crate::install;
 use crate::kitty;
 use crate::taskwarrior::{TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
 use crate::ui::{sanitize_display_text, style};
+
+pub use prompter::Prompter;
+use prompter::aborted;
+pub use servers::LocalServer;
+use servers::{Found, Models, PRESETS, TestResult};
 
 /// What `init` needs from its surroundings, so tests can stand in for them.
 pub struct InitEnvironment {
@@ -30,43 +46,169 @@ pub struct InitEnvironment {
     pub taskwarrior: TaskwarriorClient,
     /// Lists the microphone input devices (called once, at the microphone step).
     pub input_devices: fn() -> Vec<String>,
+    /// Addresses on this computer to look for servers at.
+    pub local_servers: Vec<LocalServer>,
+    /// Lets Taskwarrior create its configuration file on the terminal; true when it is ready.
+    pub initialize_taskwarrior: fn(&TaskwarriorClient) -> io::Result<bool>,
+    /// The coding agents whose command is on `PATH`, as `(name, install target)`.
+    pub agents_on_path: fn() -> Vec<(&'static str, &'static str)>,
 }
 
 /// Run the setup wizard (`taskvoice init`) on the terminal, writing `explicit_config` or the
 /// default config path. An API key can be given as the name of an environment variable or pasted
 /// inline; either way the file is written with mode `0600`. Inside Kitty it also offers to append
 /// the overlay keybindings to `kitty.conf`.
-pub fn run_init(explicit_config: Option<&Path>, color: bool) -> anyhow::Result<()> {
+pub async fn run_init(explicit_config: Option<&Path>, color: bool) -> anyhow::Result<()> {
     let config_path = match explicit_config {
         Some(p) => p.to_path_buf(),
         None => default_config_path()?,
     };
     let stdin = io::stdin();
-    let secret_from_terminal = stdin.is_terminal();
+    let terminal = stdin.is_terminal();
     let mut input = io::BufReader::new(stdin);
     let mut output = io::stdout();
     let mut prompter = Prompter {
         input: &mut input,
         out: &mut output,
-        secret_from_terminal,
+        terminal,
         color,
     };
     let env = InitEnvironment {
         in_kitty: kitty::is_kitty(),
         taskwarrior: TaskwarriorClient::default(),
         input_devices: list_input_devices,
+        local_servers: servers::default_local_servers(),
+        initialize_taskwarrior: |tw| Ok(tw.run_first_time_setup()? && tw.check_ready().is_ok()),
+        agents_on_path: install::agents_on_path,
     };
-    run_init_with(&config_path, &mut prompter, &env)
+    run_init_with(&config_path, &mut prompter, &env).await
+}
+
+/// How the user will capture, which decides the servers the wizard asks about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Voice,
+    Typed,
+    Agents,
+}
+
+/// A server picked at a server question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// One of the servers found on this computer (index into `Draft::found`).
+    Found(usize),
+    /// The language model's server, for speech-to-text.
+    SameAsLlm,
+    /// The address already set.
+    Keep,
+    /// One of [`PRESETS`].
+    Preset(usize),
+    /// An address the user types.
+    Other,
+}
+
+/// One question of the wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Taskwarrior,
+    Mode,
+    Server(ProviderSection),
+    Address(ProviderSection),
+    Model(ProviderSection),
+    Key(ProviderSection),
+    Test(ProviderSection),
+    Language,
+    Microphone,
+    FindingTag,
+    KittyExit,
+    KittyKeys,
+    Summary,
+}
+
+/// Where to go after a step.
+enum Nav {
+    /// To this step; the current one asked something, so Esc can come back to it.
+    Next(Step),
+    /// To this step; the current one asked nothing, so Esc skips over it.
+    Pass(Step),
+    Back,
+    /// Back to an earlier step, forgetting the ones after it.
+    Rewind(Step),
+    Save,
+    Discard,
+}
+
+/// A value per server.
+#[derive(Debug, Default, Clone)]
+struct PerServer<T> {
+    asr: T,
+    llm: T,
+}
+
+impl<T> PerServer<T> {
+    fn get(&self, s: ProviderSection) -> &T {
+        match s {
+            ProviderSection::Asr => &self.asr,
+            ProviderSection::Llm => &self.llm,
+        }
+    }
+
+    fn get_mut(&mut self, s: ProviderSection) -> &mut T {
+        match s {
+            ProviderSection::Asr => &mut self.asr,
+            ProviderSection::Llm => &mut self.llm,
+        }
+    }
+}
+
+/// The answers so far.
+struct Draft {
+    cfg: Config,
+    mode: Mode,
+    found: Option<Vec<Found>>,
+    choice: PerServer<Option<Choice>>,
+    tests: PerServer<Option<TestResult>>,
+    /// Whether the file has an `[asr]` / `[llm]` table.
+    configured: PerServer<bool>,
+    taskwarrior_needs_setup: bool,
+    initialize_taskwarrior: bool,
+    install_kitty: bool,
+}
+
+/// The address, key settings and model of one server.
+struct Fields<'a> {
+    url: &'a mut String,
+    key: &'a mut Option<String>,
+    env: &'a mut Option<String>,
+    model: &'a mut String,
+}
+
+fn fields(cfg: &mut Config, s: ProviderSection) -> Fields<'_> {
+    match s {
+        ProviderSection::Asr => Fields {
+            url: &mut cfg.asr.base_url,
+            key: &mut cfg.asr.api_key,
+            env: &mut cfg.asr.api_key_env,
+            model: &mut cfg.asr.model,
+        },
+        ProviderSection::Llm => Fields {
+            url: &mut cfg.llm.base_url,
+            key: &mut cfg.llm.api_key,
+            env: &mut cfg.llm.api_key_env,
+            model: &mut cfg.llm.model,
+        },
+    }
 }
 
 /// [`run_init`] with the config path, terminal and environment given explicitly.
-pub fn run_init_with(
+pub async fn run_init_with(
     config_path: &Path,
     p: &mut Prompter<'_>,
     env: &InitEnvironment,
 ) -> anyhow::Result<()> {
     let color = p.color;
-    let existing_file = config_path.exists();
+    // An empty file has nothing to keep, so it is set up like a new one.
+    let existing_file = std::fs::metadata(config_path).is_ok_and(|meta| meta.len() > 0);
     let mut document = match ConfigDocument::open(config_path) {
         Ok(document) => document,
         Err(err) => {
@@ -78,12 +220,12 @@ pub fn run_init_with(
             );
         }
     };
-    let mut cfg = document.settings().clone();
+    let cfg = document.settings().clone();
 
     writeln!(
         p.out,
         "{}",
-        style::cyan_bold(color, "◆ taskvoice init — two-minute setup")
+        style::cyan_bold(color, "◆ taskvoice init — setup")
     )?;
     writeln!(
         p.out,
@@ -91,146 +233,63 @@ pub fn run_init_with(
         style::dim(color, &format!("Config path: {}", config_path.display()))
     )?;
 
-    report_taskwarrior(p, &env.taskwarrior)?;
-
     if existing_file {
-        writeln!(
-            p.out,
-            "   {}",
-            style::amber(
-                color,
-                &format!(
-                    "{} already exists. Saving changes only the settings you answer differently; its comments and other settings stay as they are.",
-                    config_path.display()
-                )
-            )
+        p.say(
+            "This file already exists. Saving changes only the settings you answer differently; its comments and other settings stay as they are.",
+            style::amber,
         )?;
-        if !p.confirm("   Update it? [y/N]", false)? {
+        if p.confirm("   Update it? [y/N]", false)? != Some(true) {
             writeln!(p.out, "No changes written.")?;
             return Ok(());
         }
         writeln!(p.out)?;
     }
 
-    // Speech-to-text endpoint.
-    writeln!(
-        p.out,
-        "{}",
-        style::white_bold(color, "1. Speech-to-Text (OpenAI-compatible ASR)")
-    )?;
-    p.ask_endpoint(
-        "ASR",
-        &mut cfg.asr.base_url,
-        &mut cfg.asr.api_key,
-        &mut cfg.asr.api_key_env,
-    )?;
-    cfg.asr.model = p.ask_valid("   ASR model", &cfg.asr.model, parse_non_empty)?;
-    (cfg.asr.api_key, cfg.asr.api_key_env) = p.ask_auth(
-        "asr",
-        cfg.asr.api_key.as_deref(),
-        cfg.asr.api_key_env.as_deref(),
-        false,
+    let taskwarrior_needs_setup = report_taskwarrior(p, &env.taskwarrior)?;
+    p.say(
+        "Enter keeps the value in [brackets] · Esc goes back · Ctrl+C cancels without saving",
+        style::dim,
     )?;
 
-    let lang_default = cfg.asr.language.as_deref().unwrap_or("");
-    let lang = p.ask(
-        "   ASR language hint (e.g. en, de — blank for auto-detect)",
-        lang_default,
-    )?;
-    cfg.asr.language = (!lang.trim().is_empty()).then(|| lang.trim().to_string());
-    writeln!(p.out)?;
-
-    // Structuring and Q&A endpoint.
-    writeln!(
-        p.out,
-        "{}",
-        style::white_bold(color, "2. Structuring & Q&A LLM (OpenAI-compatible Chat)")
-    )?;
-    let changed = p.ask_endpoint(
-        "LLM",
-        &mut cfg.llm.base_url,
-        &mut cfg.llm.api_key,
-        &mut cfg.llm.api_key_env,
-    )?;
-    cfg.llm.model = p.ask_valid("   LLM model", &cfg.llm.model, parse_non_empty)?;
-    // Offer the ASR credential only for the same endpoint. Moving an existing LLM
-    // configuration to that server still requires a deliberate credential choice.
-    let inherit = !(existing_file && changed)
-        && cfg.llm.api_key.is_none()
-        && cfg.llm.api_key_env.is_none()
-        && (cfg.asr.api_key.is_some() || cfg.asr.api_key_env.is_some())
-        && cfg.llm.base_url.trim_end_matches('/') == cfg.asr.base_url.trim_end_matches('/');
-    let (key, env_name) = if inherit {
-        (cfg.asr.api_key.as_deref(), cfg.asr.api_key_env.as_deref())
-    } else {
-        (cfg.llm.api_key.as_deref(), cfg.llm.api_key_env.as_deref())
+    let configured = PerServer {
+        asr: document.contains("asr"),
+        llm: document.contains("llm"),
     };
-    (cfg.llm.api_key, cfg.llm.api_key_env) = p.ask_auth("llm", key, env_name, inherit)?;
-    writeln!(p.out)?;
-
-    // Microphone.
-    writeln!(p.out, "{}", style::white_bold(color, "3. Microphone Input"))?;
-    let devices = (env.input_devices)();
-    if devices.is_empty() {
-        writeln!(
-            p.out,
-            "   {}",
-            style::amber(color, "No input devices enumerated; using system default.")
-        )?;
+    let mode = if configured.llm && !configured.asr {
+        Mode::Typed
     } else {
-        for (idx, name) in devices.iter().enumerate() {
-            writeln!(p.out, "   [{}] {name}", idx + 1)?;
-        }
-        let dev_default = cfg.audio.device.clone().unwrap_or_else(|| "default".into());
-        cfg.audio.device = p.ask_valid(
-            "   Device number or name ('default' for OS default)",
-            &dev_default,
-            |answer| parse_device_choice(answer, &devices),
-        )?;
-    }
-    writeln!(p.out)?;
-
-    // Finding tag, and the Kitty overlay exit mode inside Kitty.
-    let heading = if env.in_kitty {
-        "4. Workflow & Kitty Preferences"
-    } else {
-        "4. Workflow Preferences"
+        Mode::Voice
     };
-    writeln!(p.out, "{}", style::white_bold(color, heading))?;
-    cfg.behavior.finding_tag = p.ask_valid(
-        "   Tag for logged findings/notes (e.g. finding, note, notes)",
-        &cfg.behavior.finding_tag,
-        parse_tag,
-    )?;
-
-    if env.in_kitty {
-        let overlay_default = match cfg.ui.overlay_exit {
-            OverlayExit::Notify => "notify",
-            OverlayExit::Pause => "pause",
-            OverlayExit::Instant => "instant",
-        };
-        cfg.ui.overlay_exit = p.ask_valid(
-            "   Kitty overlay exit mode (notify | pause | instant)",
-            overlay_default,
-            |answer| {
-                OverlayExit::parse(answer)
-                    .ok_or_else(|| format!("`{answer}` is not one of notify, pause or instant"))
-            },
-        )?;
+    let mut wizard = Wizard {
+        p,
+        env,
+        d: Draft {
+            cfg,
+            mode,
+            found: None,
+            choice: PerServer::default(),
+            tests: PerServer::default(),
+            configured,
+            taskwarrior_needs_setup,
+            initialize_taskwarrior: false,
+            install_kitty: false,
+        },
+    };
+    let first = if taskwarrior_needs_setup {
+        Step::Taskwarrior
+    } else {
+        Step::Mode
+    };
+    if !wizard.run(first).await? {
+        writeln!(wizard.p.out, "No changes written.")?;
+        return Ok(());
     }
-
-    let install_kitty = env.in_kitty
-        && p.confirm(
-            &format!(
-                "Append Kitty overlay keybindings ({}, skipping any you already use) to ~/.config/kitty/kitty.conf? [y/N]",
-                install::kitty_keys()
-            ),
-            false,
-        )?;
     if crate::shutdown::termination_requested() {
         return Err(aborted().into());
     }
-    document.update(&cfg);
+    let Wizard { p, d, .. } = wizard;
+
+    document.update(&d.cfg);
     document.save()?;
     writeln!(
         p.out,
@@ -238,66 +297,757 @@ pub fn run_init_with(
         style::green(color, "✓"),
         config_path.display()
     )?;
-
-    if install_kitty && !crate::shutdown::termination_requested() {
+    if d.install_kitty && !crate::shutdown::termination_requested() {
         let msg = install::install_kitty(true)?;
         writeln!(p.out, "{msg}")?;
-    } else {
+    }
+    if d.initialize_taskwarrior && !crate::shutdown::termination_requested() {
         writeln!(
             p.out,
-            "  {}",
-            style::dim(
-                color,
-                "Tip: run `taskvoice install kitty`, `taskvoice install shell`, `taskvoice install hotkey`, or `taskvoice install agy` anytime."
-            )
+            "\nTaskwarrior asks next whether to create its configuration file: answer yes."
         )?;
+        p.out.flush()?;
+        match (env.initialize_taskwarrior)(&env.taskwarrior) {
+            Ok(true) => writeln!(p.out, "{} Taskwarrior is ready.", style::green(color, "✓"))?,
+            _ => writeln!(
+                p.out,
+                "{} Taskwarrior is not set up yet: run `task` once and answer yes.",
+                style::amber(color, "!")
+            )?,
+        }
     }
-
-    writeln!(
-        p.out,
-        "  {}",
-        style::cyan(
-            color,
-            "Next step: run `taskvoice doctor` to verify mic, ASR, LLM, and Taskwarrior."
-        )
-    )?;
+    next_steps(p, env, d.mode)?;
     Ok(())
 }
 
-/// Say whether Taskwarrior is installed. A missing one does not stop the setup.
-fn report_taskwarrior(p: &mut Prompter<'_>, tw: &TaskwarriorClient) -> io::Result<()> {
+/// What to try once the file is saved.
+fn next_steps(p: &mut Prompter<'_>, env: &InitEnvironment, mode: Mode) -> io::Result<()> {
     let color = p.color;
-    match tw.version() {
+    writeln!(p.out, "\n{}", style::white_bold(color, "Next"))?;
+    match mode {
+        Mode::Voice => {
+            writeln!(
+                p.out,
+                "   Check everything, the microphone too:  {}",
+                style::cyan(color, "taskvoice doctor")
+            )?;
+            writeln!(
+                p.out,
+                "   Then record a capture:                 {}",
+                style::cyan(color, "taskvoice")
+            )?;
+        }
+        Mode::Typed => writeln!(
+            p.out,
+            "   Try a typed capture:  {}",
+            style::cyan(color, "taskvoice text \"email the reviewers by Friday\"")
+        )?,
+        Mode::Agents => {}
+    }
+    let agents = (env.agents_on_path)();
+    if agents.is_empty() {
+        if mode == Mode::Agents {
+            writeln!(
+                p.out,
+                "   Connect a coding agent:  {}",
+                style::cyan(color, "taskvoice install claude")
+            )?;
+            writeln!(
+                p.out,
+                "   {}",
+                style::dim(
+                    color,
+                    "(or codex, gemini, cursor, vscode, zed, claude-desktop, agy)"
+                )
+            )?;
+        }
+    } else {
+        for (name, target) in agents {
+            writeln!(
+                p.out,
+                "   Connect {name}:  {}",
+                style::cyan(color, &format!("taskvoice install {target}"))
+            )?;
+        }
+    }
+    p.say(
+        "More: `taskvoice install shell`, `install hotkey`, `install kitty`, `install tmux`.",
+        style::dim,
+    )
+}
+
+struct Wizard<'w, 'p> {
+    p: &'w mut Prompter<'p>,
+    env: &'w InitEnvironment,
+    d: Draft,
+}
+
+impl Wizard<'_, '_> {
+    /// Ask from `first` until the summary; true to save.
+    async fn run(&mut self, first: Step) -> io::Result<bool> {
+        let mut history: Vec<Step> = Vec::new();
+        let mut step = first;
+        loop {
+            if crate::shutdown::termination_requested() {
+                return Err(aborted());
+            }
+            match self.step(step).await? {
+                Nav::Next(next) => {
+                    history.push(step);
+                    step = next;
+                }
+                Nav::Pass(next) => step = next,
+                Nav::Back => match history.pop() {
+                    Some(previous) => step = previous,
+                    None => writeln!(
+                        self.p.out,
+                        "   This is the first question; Ctrl+C cancels without saving."
+                    )?,
+                },
+                Nav::Rewind(target) => {
+                    while let Some(previous) = history.pop() {
+                        if previous == target {
+                            break;
+                        }
+                    }
+                    step = target;
+                }
+                Nav::Save => return Ok(true),
+                Nav::Discard => return Ok(false),
+            }
+        }
+    }
+
+    async fn step(&mut self, step: Step) -> io::Result<Nav> {
+        match step {
+            Step::Taskwarrior => self.taskwarrior(),
+            Step::Mode => self.mode(),
+            Step::Server(s) => self.server(s).await,
+            Step::Address(s) => self.address(s),
+            Step::Model(s) => self.model(s),
+            Step::Key(s) => self.key(s),
+            Step::Test(s) => self.test(s).await,
+            Step::Language => self.language(),
+            Step::Microphone => self.microphone(),
+            Step::FindingTag => self.finding_tag(),
+            Step::KittyExit => self.kitty_exit(),
+            Step::KittyKeys => self.kitty_keys(),
+            Step::Summary => self.summary(),
+        }
+    }
+
+    fn heading(&mut self, text: &str) -> io::Result<()> {
+        writeln!(self.p.out, "\n{}", style::white_bold(self.p.color, text))
+    }
+
+    fn note(&mut self, text: &str) -> io::Result<()> {
+        self.p.say(text, style::dim)
+    }
+
+    fn taskwarrior(&mut self) -> io::Result<Nav> {
+        self.note("Taskwarrior can create it after saving; it asks you first.")?;
+        let Some(yes) = self.p.confirm(
+            "   Let Taskwarrior create its configuration file? [Y/n]",
+            true,
+        )?
+        else {
+            return Ok(Nav::Back);
+        };
+        self.d.initialize_taskwarrior = yes;
+        Ok(Nav::Next(Step::Mode))
+    }
+
+    fn mode(&mut self) -> io::Result<Nav> {
+        self.heading("How will you capture?")?;
+        let options = [
+            "Voice and typed text (speech-to-text and a language model)".to_string(),
+            "Typed text only (a language model)".to_string(),
+            "Coding agents only (no servers needed)".to_string(),
+        ];
+        let modes = [Mode::Voice, Mode::Typed, Mode::Agents];
+        let default = modes.iter().position(|m| *m == self.d.mode).unwrap_or(0);
+        let Some(i) = self.p.choose("   Choice", &options, default)? else {
+            return Ok(Nav::Back);
+        };
+        self.d.mode = modes[i];
+        Ok(Nav::Next(match self.d.mode {
+            Mode::Agents => Step::FindingTag,
+            _ => Step::Server(ProviderSection::Llm),
+        }))
+    }
+
+    /// The servers found on this computer, searched for the first time they are needed.
+    async fn found(&mut self) -> io::Result<Vec<Found>> {
+        if self.d.found.is_none() {
+            self.note("Looking for servers on this computer…")?;
+            self.p.out.flush()?;
+            self.d.found = Some(servers::discover(&self.env.local_servers).await);
+        }
+        Ok(self.d.found.clone().unwrap_or_default())
+    }
+
+    async fn server(&mut self, s: ProviderSection) -> io::Result<Nav> {
+        match s {
+            ProviderSection::Llm => {
+                self.heading("Language model (OpenAI-compatible chat)")?;
+                self.note("It turns what you say or type into task changes.")?;
+            }
+            ProviderSection::Asr => {
+                self.heading("Speech-to-text (OpenAI-compatible transcription)")?;
+                self.note("It turns your recordings into words.")?;
+            }
+        }
+        let found = self.found().await?;
+        if found.is_empty() {
+            self.note("No server answers on this computer's usual ports.")?;
+        }
+        let mut options: Vec<(String, Choice)> = Vec::new();
+        let current_url = fields(&mut self.d.cfg, s).url.clone();
+        if *self.d.configured.get(s) || self.d.choice.get(s).is_some() {
+            options.push((
+                format!(
+                    "Keep the current server ({})",
+                    diagnostic_origin(&current_url)
+                ),
+                Choice::Keep,
+            ));
+        }
+        for (i, server) in found.iter().enumerate() {
+            options.push((server.describe(), Choice::Found(i)));
+        }
+        if s == ProviderSection::Asr {
+            options.push((
+                format!(
+                    "The language model's server ({})",
+                    diagnostic_origin(&self.d.cfg.llm.base_url)
+                ),
+                Choice::SameAsLlm,
+            ));
+        }
+        for (i, preset) in PRESETS.iter().enumerate() {
+            let running = found
+                .iter()
+                .any(|f| f.base_url.trim_end_matches('/') == preset.base_url);
+            if preset.model(s).is_none() || running {
+                continue;
+            }
+            let host = servers::host_and_port(preset.base_url);
+            let where_ = if preset.cloud {
+                format!("cloud, {host}")
+            } else {
+                format!("not running, {host}")
+            };
+            options.push((format!("{} ({where_})", preset.label), Choice::Preset(i)));
+        }
+        options.push((
+            "Another server (enter its address)".to_string(),
+            Choice::Other,
+        ));
+
+        let default = self
+            .d
+            .choice
+            .get(s)
+            .and_then(|c| options.iter().position(|(_, o)| *o == c))
+            .unwrap_or(0);
+        let labels: Vec<String> = options.iter().map(|(label, _)| label.clone()).collect();
+        let Some(i) = self.p.choose("   Server", &labels, default)? else {
+            return Ok(Nav::Back);
+        };
+        let choice = options[i].1;
+        let llm_url = self.d.cfg.llm.base_url.clone();
+        let llm_key = self.d.cfg.llm.api_key.clone();
+        let llm_env = self.d.cfg.llm.api_key_env.clone();
+        let next_url = match choice {
+            Choice::Found(k) => Some(found[k].base_url.clone()),
+            Choice::SameAsLlm => Some(llm_url),
+            Choice::Preset(k) => Some(PRESETS[k].base_url.to_string()),
+            Choice::Keep | Choice::Other => None,
+        };
+        if let Some(next_url) = next_url {
+            let f = fields(&mut self.d.cfg, s);
+            let had_key = f.key.is_some() || f.env.is_some();
+            let changed = replace_provider_url(f.url, next_url, f.key, f.env);
+            if let Choice::Preset(k) = choice
+                && let Some(model) = PRESETS[k].model(s)
+            {
+                *f.model = model.to_string();
+            }
+            if choice == Choice::SameAsLlm && f.key.is_none() && f.env.is_none() {
+                // The same server as the language model, so its key may follow.
+                *f.key = llm_key;
+                *f.env = llm_env;
+            } else if changed && had_key {
+                self.note("The server changed, so the key saved for the old one is not used.")?;
+            }
+        }
+        if let (Choice::Preset(k), ProviderSection::Llm) = (choice, s) {
+            // Only what the provider documents: its way to turn thinking off, and no
+            // `chat_template_kwargs`, which some cloud servers refuse.
+            let preset = PRESETS[k];
+            self.d.cfg.llm.reasoning_effort = preset.reasoning_effort.map(str::to_string);
+            if preset.cloud {
+                self.d.cfg.llm.disable_thinking = false;
+            }
+        }
+        *self.d.choice.get_mut(s) = Some(choice);
+        *self.d.tests.get_mut(s) = None;
+        Ok(Nav::Next(if choice == Choice::Other {
+            Step::Address(s)
+        } else {
+            Step::Model(s)
+        }))
+    }
+
+    fn address(&mut self, s: ProviderSection) -> io::Result<Nav> {
+        let url = fields(&mut self.d.cfg, s).url.clone();
+        // Keep credentials embedded in old URLs out of wizard output.
+        let origin = diagnostic_origin(&url);
+        let default = if ["/v1", "/v1/", "/", ""]
+            .iter()
+            .any(|suffix| url == format!("{origin}{suffix}"))
+        {
+            url.clone()
+        } else {
+            format!("saved address at {origin}")
+        };
+        let Some(next) = self.p.ask_valid("   Server address", &default, |answer| {
+            parse_endpoint_url(if answer == default { &url } else { answer })
+        })?
+        else {
+            return Ok(Nav::Back);
+        };
+        let f = fields(&mut self.d.cfg, s);
+        let had_key = f.key.is_some() || f.env.is_some();
+        if replace_provider_url(f.url, next, f.key, f.env) && had_key {
+            self.note(
+                "The server changed. Enter a key for this server or leave it blank for no saved key.",
+            )?;
+        }
+        Ok(Nav::Next(Step::Model(s)))
+    }
+
+    /// The models the chosen server listed, if it was found on this computer.
+    fn listed_models(&self, s: ProviderSection) -> Option<Vec<String>> {
+        let url = match s {
+            ProviderSection::Asr => &self.d.cfg.asr.base_url,
+            ProviderSection::Llm => &self.d.cfg.llm.base_url,
+        };
+        self.d
+            .found
+            .as_deref()?
+            .iter()
+            .find(|f| f.base_url.trim_end_matches('/') == url.trim_end_matches('/'))
+            .and_then(|f| match &f.models {
+                Models::Listed(ids) if !ids.is_empty() => Some(ids.clone()),
+                _ => None,
+            })
+    }
+
+    fn model(&mut self, s: ProviderSection) -> io::Result<Nav> {
+        const SHOWN: usize = 12;
+        let current = fields(&mut self.d.cfg, s).model.clone();
+        let chosen = match self.listed_models(s) {
+            Some(ids) => {
+                let ordered = servers::order_for(s, &ids);
+                let shown = &ordered[..ordered.len().min(SHOWN)];
+                for (i, id) in shown.iter().enumerate() {
+                    writeln!(self.p.out, "   [{}] {id}", i + 1)?;
+                }
+                if ordered.len() > SHOWN {
+                    self.note(&format!(
+                        "…and {} more; type a name to use one of them.",
+                        ordered.len() - SHOWN
+                    ))?;
+                }
+                let default = shown
+                    .iter()
+                    .position(|id| *id == current)
+                    .map_or_else(|| "1".to_string(), |i| (i + 1).to_string());
+                self.p
+                    .ask_valid("   Model (number or name)", &default, |answer| match answer
+                        .trim()
+                        .parse::<usize>(
+                    ) {
+                        Ok(n) if (1..=shown.len()).contains(&n) => Ok(shown[n - 1].clone()),
+                        Ok(_) => Err(format!(
+                            "enter a number from 1 to {}, or a model name",
+                            shown.len()
+                        )),
+                        Err(_) => parse_non_empty(answer),
+                    })?
+            }
+            None => self.p.ask_valid("   Model", &current, parse_non_empty)?,
+        };
+        let Some(model) = chosen else {
+            return Ok(Nav::Back);
+        };
+        *fields(&mut self.d.cfg, s).model = model;
+        let found_without_key = match *self.d.choice.get(s) {
+            Some(Choice::Found(k)) => self
+                .d
+                .found
+                .as_ref()
+                .is_some_and(|f| f[k].models != Models::NeedsKey),
+            _ => false,
+        };
+        let same_as_llm = *self.d.choice.get(s) == Some(Choice::SameAsLlm);
+        Ok(Nav::Next(if found_without_key || same_as_llm {
+            Step::Test(s)
+        } else {
+            Step::Key(s)
+        }))
+    }
+
+    fn key(&mut self, s: ProviderSection) -> io::Result<Nav> {
+        let suggested = match *self.d.choice.get(s) {
+            Some(Choice::Preset(k)) => PRESETS[k].key_env,
+            _ => None,
+        };
+        let f = fields(&mut self.d.cfg, s);
+        let (key, env_name) = (f.key.clone(), f.env.clone());
+        let Some(answer) = ask_auth(self.p, s, key.as_deref(), env_name.as_deref(), suggested)?
+        else {
+            return Ok(Nav::Back);
+        };
+        let f = fields(&mut self.d.cfg, s);
+        (*f.key, *f.env) = answer;
+        Ok(Nav::Next(Step::Test(s)))
+    }
+
+    async fn test(&mut self, s: ProviderSection) -> io::Result<Nav> {
+        let next = match (s, self.d.mode) {
+            (ProviderSection::Llm, Mode::Voice) => Step::Server(ProviderSection::Asr),
+            (ProviderSection::Llm, _) => Step::FindingTag,
+            (ProviderSection::Asr, _) => Step::Language,
+        };
+        let override_var = s.api_key_var();
+        if std::env::var(override_var).is_ok_and(|v| !v.trim().is_empty()) {
+            self.note(&format!(
+                "Not tested: {override_var} is set in this shell and would be sent instead of the key you chose."
+            ))?;
+            *self.d.tests.get_mut(s) = Some(TestResult::Skipped(format!("{override_var} is set")));
+            return Ok(Nav::Pass(next));
+        }
+        // A server found on this computer has answered already; anything else is contacted
+        // only with the user's agreement.
+        let found_here = match *self.d.choice.get(s) {
+            Some(Choice::Found(_)) => true,
+            Some(Choice::SameAsLlm) => matches!(self.d.choice.llm, Some(Choice::Found(_))),
+            _ => false,
+        };
+        let origin = diagnostic_origin(fields(&mut self.d.cfg, s).url);
+        if !found_here {
+            let what = match s {
+                ProviderSection::Asr => "one second of silence",
+                ProviderSection::Llm => "a one-line test prompt",
+            };
+            self.note(&format!(
+                "The test sends {what} to {origin} with the key you chose, and none of your text."
+            ))?;
+            let Some(yes) = self.p.confirm("   Test the connection now? [Y/n]", true)? else {
+                return Ok(Nav::Back);
+            };
+            if !yes {
+                *self.d.tests.get_mut(s) = Some(TestResult::Skipped("you skipped it".into()));
+                return Ok(Nav::Next(next));
+            }
+        }
+        self.note(&format!("Testing {origin}… (Ctrl+C cancels)"))?;
+        self.p.out.flush()?;
+        let Some(result) =
+            servers::run_test(&self.d.cfg, s, crate::shutdown::termination_requested).await
+        else {
+            return Err(aborted());
+        };
+        *self.d.tests.get_mut(s) = Some(result.clone());
+        match result {
+            TestResult::Passed(summary) => {
+                let mark = style::green(self.p.color, "✓");
+                self.p.say(
+                    &format!("{mark} {}", sanitize_display_text(&summary)),
+                    plain,
+                )?;
+                Ok(if found_here {
+                    Nav::Pass(next)
+                } else {
+                    Nav::Next(next)
+                })
+            }
+            TestResult::Failed { summary, next_step } => {
+                let mark = style::amber(self.p.color, "✗");
+                self.p.say(
+                    &format!("{mark} {}", sanitize_display_text(&summary)),
+                    plain,
+                )?;
+                if let Some(step) = next_step {
+                    self.note(&format!("To fix: {}", sanitize_display_text(&step)))?;
+                }
+                self.note("Keep them anyway, or answer n to choose the server again.")?;
+                let Some(keep) = self
+                    .p
+                    .confirm("   Keep these settings anyway? [Y/n]", true)?
+                else {
+                    return Ok(Nav::Back);
+                };
+                Ok(if keep {
+                    Nav::Next(next)
+                } else {
+                    Nav::Rewind(Step::Server(s))
+                })
+            }
+            TestResult::Skipped(_) => Ok(Nav::Next(next)),
+        }
+    }
+
+    fn language(&mut self) -> io::Result<Nav> {
+        let mut current = self.d.cfg.asr.language.clone().unwrap_or_default();
+        if let Some(Choice::Preset(k)) = self.d.choice.asr
+            && !PRESETS[k].language_field
+        {
+            self.note(&format!(
+                "{} takes no `language` field, so leave this blank.",
+                PRESETS[k].asr_model.unwrap_or("This model")
+            ))?;
+            current.clear();
+        }
+        let Some(lang) = self.p.ask(
+            "   Spoken language (e.g. en, de; blank: detected)",
+            &current,
+        )?
+        else {
+            return Ok(Nav::Back);
+        };
+        self.d.cfg.asr.language = (!lang.trim().is_empty()).then(|| lang.trim().to_string());
+        Ok(Nav::Next(Step::Microphone))
+    }
+
+    fn microphone(&mut self) -> io::Result<Nav> {
+        self.heading("Microphone")?;
+        let devices = (self.env.input_devices)();
+        if devices.is_empty() {
+            writeln!(
+                self.p.out,
+                "   {}",
+                style::amber(
+                    self.p.color,
+                    "No input devices found; using the system default."
+                )
+            )?;
+            return Ok(Nav::Pass(Step::FindingTag));
+        }
+        for (idx, name) in devices.iter().enumerate() {
+            writeln!(
+                self.p.out,
+                "   [{}] {}",
+                idx + 1,
+                sanitize_display_text(name)
+            )?;
+        }
+        let current = self
+            .d
+            .cfg
+            .audio
+            .device
+            .clone()
+            .unwrap_or_else(|| "default".into());
+        let Some(device) = self.p.ask_valid(
+            "   Device (number, name or 'default')",
+            &current,
+            |answer| parse_device_choice(answer, &devices),
+        )?
+        else {
+            return Ok(Nav::Back);
+        };
+        self.d.cfg.audio.device = device;
+        Ok(Nav::Next(Step::FindingTag))
+    }
+
+    fn finding_tag(&mut self) -> io::Result<Nav> {
+        self.heading(if self.env.in_kitty {
+            "Workflow and Kitty"
+        } else {
+            "Workflow"
+        })?;
+        let current = self.d.cfg.behavior.finding_tag.clone();
+        let Some(tag) = self.p.ask_valid(
+            "   Tag for logged findings (e.g. finding, note)",
+            &current,
+            parse_tag,
+        )?
+        else {
+            return Ok(Nav::Back);
+        };
+        self.d.cfg.behavior.finding_tag = tag;
+        Ok(Nav::Next(if self.env.in_kitty {
+            Step::KittyExit
+        } else {
+            Step::Summary
+        }))
+    }
+
+    fn kitty_exit(&mut self) -> io::Result<Nav> {
+        let current = match self.d.cfg.ui.overlay_exit {
+            OverlayExit::Notify => "notify",
+            OverlayExit::Pause => "pause",
+            OverlayExit::Instant => "instant",
+        };
+        let Some(mode) = self.p.ask_valid(
+            "   Kitty overlay exit mode (notify | pause | instant)",
+            current,
+            |answer| {
+                OverlayExit::parse(answer)
+                    .ok_or_else(|| format!("`{answer}` is not one of notify, pause or instant"))
+            },
+        )?
+        else {
+            return Ok(Nav::Back);
+        };
+        self.d.cfg.ui.overlay_exit = mode;
+        Ok(Nav::Next(Step::KittyKeys))
+    }
+
+    fn kitty_keys(&mut self) -> io::Result<Nav> {
+        self.note(&format!(
+            "Kitty overlay keys: {}; any you already use are skipped.",
+            install::kitty_keys()
+        ))?;
+        let Some(yes) = self.p.confirm(
+            "   Append them to kitty.conf after saving? [y/N]",
+            self.d.install_kitty,
+        )?
+        else {
+            return Ok(Nav::Back);
+        };
+        self.d.install_kitty = yes;
+        Ok(Nav::Next(Step::Summary))
+    }
+
+    fn summary(&mut self) -> io::Result<Nav> {
+        self.heading("Summary")?;
+        let mut rows: Vec<(&str, String)> = vec![(
+            "Capture",
+            match self.d.mode {
+                Mode::Voice => "voice and typed text",
+                Mode::Typed => "typed text",
+                Mode::Agents => "coding agents only",
+            }
+            .to_string(),
+        )];
+        if self.d.mode != Mode::Agents {
+            rows.push(("Language model", self.describe_server(ProviderSection::Llm)));
+        }
+        if self.d.mode == Mode::Voice {
+            rows.push(("Speech-to-text", self.describe_server(ProviderSection::Asr)));
+            let device = self.d.cfg.audio.device.clone();
+            rows.push((
+                "Microphone",
+                device.map_or_else(
+                    || "system default".to_string(),
+                    |d| sanitize_display_text(&d),
+                ),
+            ));
+        }
+        rows.push(("Finding tag", self.d.cfg.behavior.finding_tag.clone()));
+        if self.d.install_kitty {
+            rows.push(("Kitty", "append the overlay keys to kitty.conf".to_string()));
+        }
+        if self.d.taskwarrior_needs_setup {
+            rows.push((
+                "Taskwarrior",
+                if self.d.initialize_taskwarrior {
+                    "let `task` create its configuration file".to_string()
+                } else {
+                    "not set up yet (run `task` once)".to_string()
+                },
+            ));
+        }
+        for (name, value) in rows {
+            self.p.say_row(name, &value)?;
+        }
+        let Some(save) = self.p.confirm("   Save these settings? [Y/n]", true)? else {
+            return Ok(Nav::Back);
+        };
+        Ok(if save { Nav::Save } else { Nav::Discard })
+    }
+
+    /// `model at origin · key · test`, without the key itself.
+    fn describe_server(&mut self, s: ProviderSection) -> String {
+        let test = match self.d.tests.get(s) {
+            Some(TestResult::Passed(_)) => "test passed".to_string(),
+            Some(TestResult::Failed { .. }) => "test failed".to_string(),
+            Some(TestResult::Skipped(why)) => format!("not tested ({why})"),
+            None => "not tested".to_string(),
+        };
+        let f = fields(&mut self.d.cfg, s);
+        let key = match (f.env.as_deref(), f.key.as_deref()) {
+            (Some(name), _) if is_valid_env_var_name(name) && !looks_like_literal_secret(name) => {
+                format!("key from ${name}")
+            }
+            (Some(_), _) | (None, Some(_)) => "key saved in the file".to_string(),
+            (None, None) => "no key".to_string(),
+        };
+        format!(
+            "{} at {} · {key} · {test}",
+            sanitize_display_text(f.model),
+            diagnostic_origin(f.url)
+        )
+    }
+}
+
+/// Text as it is, for [`Prompter::say`] with marks painted in already.
+fn plain(_color: bool, text: &str) -> String {
+    text.to_string()
+}
+
+/// Say whether Taskwarrior is installed and ready. A missing one does not stop the setup.
+/// Returns whether Taskwarrior is installed but has no configuration file yet.
+fn report_taskwarrior(p: &mut Prompter<'_>, tw: &TaskwarriorClient) -> io::Result<bool> {
+    let (text, needs_setup) = match tw.version() {
         Ok(version) => {
             let at = tw
                 .resolved_bin_path()
                 .map(|path| format!(" at {}", path.display()))
                 .unwrap_or_default();
-            writeln!(
-                p.out,
-                "   {}\n",
-                style::dim(color, &format!("Taskwarrior: task {version}{at}"))
-            )
+            match tw.check_ready() {
+                Ok(()) => {
+                    p.say(
+                        &format!("Taskwarrior: task {version}{at} (ready)"),
+                        style::dim,
+                    )?;
+                    return Ok(false);
+                }
+                Err(err) if TaskwarriorClient::lacks_rc_file(&err) => (
+                    format!(
+                        "Taskwarrior: task {version}{at} is installed but has no configuration file yet, so it cannot save tasks."
+                    ),
+                    true,
+                ),
+                Err(err) => (
+                    format!(
+                        "Taskwarrior: task {version}{at} is installed but cannot read its tasks ({}). Run `task` to see why. Continuing with the setup.",
+                        err.log_summary()
+                    ),
+                    false,
+                ),
+            }
         }
-        Err(TaskwarriorError::NotFound { .. }) => writeln!(
-            p.out,
-            "   {}\n",
-            style::amber(
-                color,
-                &format!(
-                    "Taskwarrior (`task`) was not found, and taskvoice saves everything through it: install it (`brew install task` on macOS, `sudo apt install taskwarrior` on Debian/Ubuntu) or set `{TASK_BIN_ENV}` to its path. Continuing with the setup."
-                )
-            )
+        Err(TaskwarriorError::NotFound { .. }) => (
+            format!(
+                "Taskwarrior (`task`) was not found, and taskvoice saves everything through it: install it (`brew install task` on macOS, `sudo apt install taskwarrior` on Debian/Ubuntu) or set `{TASK_BIN_ENV}` to its path. Continuing with the setup."
+            ),
+            false,
         ),
-        Err(err) => writeln!(
-            p.out,
-            "   {}\n",
-            style::amber(
-                color,
-                &format!("Taskwarrior check failed ({err}). Continuing with the setup.")
-            )
+        Err(err) => (
+            format!(
+                "Taskwarrior check failed ({}). Continuing with the setup.",
+                err.log_summary()
+            ),
+            false,
         ),
-    }
+    };
+    p.say(&text, style::amber)?;
+    Ok(needs_setup)
 }
 
 /// An endpoint URL must be `http://` or `https://` with a host.
@@ -307,10 +1057,13 @@ fn parse_endpoint_url(answer: &str) -> Result<String, String> {
         Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
             Ok(trimmed.to_string())
         }
-        _ => Err(
-            "That is not an http:// or https:// URL (for example http://127.0.0.1:8081/v1)"
+        _ => Err(match crate::config::check_base_url(trimmed) {
+            Err(Some(suggestion)) => {
+                format!("That is not an http:// or https:// URL; did you mean {suggestion}?")
+            }
+            _ => "That is not an http:// or https:// URL (for example http://127.0.0.1:8080/v1)"
                 .to_string(),
-        ),
+        }),
     }
 }
 
@@ -401,591 +1154,83 @@ pub fn classify_auth_input(
     }
 }
 
-/// Asks the wizard's questions on `out` and reads the answers from `input`.
-pub struct Prompter<'a> {
-    pub input: &'a mut dyn BufRead,
-    pub out: &'a mut dyn Write,
-    /// Read secret answers from the terminal without echo. Set only when stdin is a terminal;
-    /// otherwise secret answers are read from `input` like any other.
-    pub secret_from_terminal: bool,
-    pub color: bool,
-}
-
-impl Prompter<'_> {
-    fn show_label(&mut self, label: &str, default: &str) -> io::Result<()> {
-        if default.is_empty() {
-            write!(self.out, "{label}: ")?;
-        } else {
-            write!(self.out, "{label} [{}]: ", sanitize_display_text(default))?;
-        }
-        self.out.flush()
-    }
-
-    /// The answer, or `default` for a blank one. End of input aborts the wizard.
-    pub fn ask(&mut self, label: &str, default: &str) -> io::Result<String> {
-        self.show_label(label, default)?;
-        let mut line = String::new();
-        if self.secret_from_terminal {
-            line = crate::ui::input::read_prompt_line()?;
-        } else {
-            self.input.read_line(&mut line)?;
-        }
-        if line.is_empty() || crate::shutdown::termination_requested() {
-            return Err(aborted());
-        }
-        Ok(answer_or_default(&line, default))
-    }
-
-    /// [`Prompter::ask`] for an answer that may be a secret: not echoed on a terminal.
-    pub fn ask_secret(&mut self, label: &str, default: &str) -> io::Result<String> {
-        if !self.secret_from_terminal {
-            return self.ask(label, default);
-        }
-        self.show_label(label, default)?;
-        let line = read_hidden_line(self.out)?;
-        Ok(answer_or_default(&line, default))
-    }
-
-    /// Ask until `parse` accepts the answer, saying what was wrong with each rejected one.
-    pub fn ask_valid<T>(
-        &mut self,
-        label: &str,
-        default: &str,
-        parse: impl Fn(&str) -> Result<T, String>,
-    ) -> io::Result<T> {
-        loop {
-            let answer = self.ask(label, default)?;
-            match parse(&answer) {
-                Ok(value) => return Ok(value),
-                Err(problem) => {
-                    writeln!(self.out, "   {} {problem}", style::amber(self.color, "✗"))?
-                }
-            }
-        }
-    }
-
-    /// A yes/no question; a blank answer is `default_yes`.
-    pub fn confirm(&mut self, label: &str, default_yes: bool) -> io::Result<bool> {
-        let default = if default_yes { "y" } else { "n" };
-        self.ask_valid(label, default, |answer| {
-            match answer.trim().to_ascii_lowercase().as_str() {
-                "y" | "yes" => Ok(true),
-                "n" | "no" => Ok(false),
-                other => Err(format!("answer y or n, not `{other}`")),
-            }
-        })
-    }
-
-    /// Clear both possible saved sources before presenting the new provider's prompt.
-    fn ask_endpoint(
-        &mut self,
-        service: &str,
-        url: &mut String,
-        key: &mut Option<String>,
-        env_name: &mut Option<String>,
-    ) -> io::Result<bool> {
-        // Keep credentials embedded in old URLs out of wizard output and diagnostics.
-        let origin = crate::http::diagnostic_origin(url);
-        let default = if ["/v1", "/v1/", "/", ""]
-            .iter()
-            .any(|suffix| *url == format!("{origin}{suffix}"))
-        {
-            url.clone()
-        } else {
-            format!("saved endpoint at {origin}")
-        };
-        let next = self.ask_valid(&format!("   {service} base URL"), &default, |answer| {
-            parse_endpoint_url(if answer == default { url } else { answer })
-        })?;
-        let had_key = key.is_some() || env_name.is_some();
-        let changed = replace_provider_url(url, next, key, env_name);
-        if changed && had_key {
+/// Ask for `section`'s key: the name of a variable that holds it, or the key itself (hidden on
+/// a terminal). `suggested` is the variable a provider's own tools use, offered when no key is
+/// saved for this server. `None` means back.
+fn ask_auth(
+    p: &mut Prompter<'_>,
+    section: ProviderSection,
+    key: Option<&str>,
+    env_name: Option<&str>,
+    suggested: Option<&str>,
+) -> io::Result<Option<(Option<String>, Option<String>)>> {
+    let mut default = auth_prompt_default(env_name, key);
+    let blank = if !default.is_empty() {
+        "Enter keeps the saved key"
+    } else if let Some(var) = suggested {
+        default = var.to_string();
+        "Enter uses that variable"
+    } else {
+        "Enter saves no key"
+    };
+    p.say(
+        &format!(
+            "Key: the name of an environment variable that holds it, or the key itself (not shown as you type). {blank}; 'none' removes it."
+        ),
+        style::dim,
+    )?;
+    let Some(answer) = p.ask_secret("   API key", &default)? else {
+        return Ok(None);
+    };
+    let (new_key, new_env) = if answer == default && env_name.is_some_and(is_valid_env_var_name) {
+        // A config may use both a variable and an inline fallback. Preserve both on
+        // rerun, including valid lower-case variable names that happen to be unset.
+        (key.map(str::to_owned), env_name.map(str::to_owned))
+    } else {
+        classify_auth_input(&answer, key, env_name)
+    };
+    describe_auth(p, section, &answer, new_key.as_deref(), new_env.as_deref())?;
+    for name in [section.api_key_var(), section.base_url_var()] {
+        if std::env::var(name).is_ok_and(|v| !v.trim().is_empty()) {
             writeln!(
-                self.out,
-                "   The server changed. Enter a key for this server or leave it blank for no saved key."
+                p.out,
+                "   {name} is set and overrides file settings at runtime."
             )?;
         }
-        Ok(changed)
     }
-
-    fn ask_auth(
-        &mut self,
-        section: &str,
-        key: Option<&str>,
-        env_name: Option<&str>,
-        inherit: bool,
-    ) -> io::Result<(Option<String>, Option<String>)> {
-        let default = auth_prompt_default(env_name, key);
-        let blank = if default.is_empty() {
-            "blank saves no key"
-        } else if inherit {
-            "blank uses the ASR key for this same endpoint"
-        } else {
-            "blank keeps the saved key"
-        };
-        let service = section.to_ascii_uppercase();
-        let answer = self.ask_secret(
-            &format!("   {service} API key variable (e.g. OPENAI_API_KEY) or pasted key ({blank}, 'none' clears it)"),
-            &default,
-        )?;
-        let (key, env_name) = if answer == default && env_name.is_some_and(is_valid_env_var_name) {
-            // A config may use both a variable and an inline fallback. Preserve both on
-            // rerun, including valid lower-case variable names that happen to be unset.
-            (key.map(str::to_owned), env_name.map(str::to_owned))
-        } else {
-            classify_auth_input(&answer, key, env_name)
-        };
-        self.describe_auth(section, &answer, key.as_deref(), env_name.as_deref())?;
-        for suffix in ["API_KEY", "API_KEY_ENV", "BASE_URL"] {
-            let name = format!("TASKVOICE_{service}_{suffix}");
-            if std::env::var(&name).is_ok_and(|v| !v.trim().is_empty()) {
-                writeln!(
-                    self.out,
-                    "   {name} is set and overrides file settings at runtime."
-                )?;
-            }
-        }
-        Ok((key, env_name))
-    }
-
-    /// Say what an API key answer was taken as, without showing a pasted key.
-    fn describe_auth(
-        &mut self,
-        section: &str,
-        answer: &str,
-        key: Option<&str>,
-        env_name: Option<&str>,
-    ) -> io::Result<()> {
-        let note = if env_name.is_some_and(looks_like_literal_secret) {
-            "The saved key variable is unset. Check the variable before using taskvoice."
-                .to_string()
-        } else if key.is_some() && env_name.is_none() && answer.trim() != "<saved inline key>" {
-            format!("Detected literal API key — saving as `{section}.api_key` with chmod 600.")
-        } else if let Some(name) = env_name {
-            let unset = is_valid_env_var_name(name)
-                && std::env::var(name).map_or(true, |v| v.trim().is_empty());
-            if unset {
-                format!(
-                    "Using environment variable `{name}` — it is not set in this shell; export it before using taskvoice."
-                )
-            } else {
-                format!("Using environment variable `{name}`.")
-            }
-        } else {
-            return Ok(());
-        };
-        writeln!(self.out, "   {}", style::dim(self.color, &note))
-    }
+    Ok(Some((new_key, new_env)))
 }
 
-fn answer_or_default(line: &str, default: &str) -> String {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        default.to_string()
+/// Say what an API key answer was taken as, without showing a pasted key.
+fn describe_auth(
+    p: &mut Prompter<'_>,
+    section: ProviderSection,
+    answer: &str,
+    key: Option<&str>,
+    env_name: Option<&str>,
+) -> io::Result<()> {
+    let note = if env_name.is_some_and(looks_like_literal_secret) {
+        "The saved key variable is unset. Check the variable before using taskvoice.".to_string()
+    } else if key.is_some() && env_name.is_none() && answer.trim() != "<saved inline key>" {
+        format!(
+            "Saving the pasted key as `{}.api_key` in the config file, readable only by you.",
+            section.key()
+        )
+    } else if let Some(name) = env_name {
+        let unset = is_valid_env_var_name(name)
+            && std::env::var(name).map_or(true, |v| v.trim().is_empty());
+        if unset {
+            format!(
+                "Using environment variable `{name}` — it is not set in this shell; export it before using taskvoice."
+            )
+        } else {
+            format!("Using environment variable `{name}`.")
+        }
     } else {
-        trimmed.to_string()
-    }
-}
-
-fn aborted() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        "setup cancelled (no changes written)",
-    )
-}
-
-/// Read one line from the terminal in raw mode, so the typed or pasted text is not echoed.
-/// Enter ends the line, Backspace deletes, Ctrl+U clears, Ctrl+C or Ctrl+D aborts.
-fn read_hidden_line(out: &mut dyn Write) -> io::Result<String> {
-    use crate::tty;
-    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-    use crossterm::terminal;
-
-    struct RawMode;
-    impl Drop for RawMode {
-        fn drop(&mut self) {
-            let _ = terminal::disable_raw_mode();
-        }
-    }
-
-    terminal::enable_raw_mode()?;
-    let raw_mode = RawMode;
-    let mut line = String::new();
-    let outcome = loop {
-        if crate::shutdown::termination_requested() {
-            break Err(aborted());
-        }
-        if !tty::poll_event(std::time::Duration::from_millis(50))? {
-            continue;
-        }
-        let Event::Key(key) = tty::read_event()? else {
-            continue;
-        };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Enter => break Ok(()),
-            KeyCode::Char('c' | 'd') if ctrl => break Err(aborted()),
-            KeyCode::Char('u') if ctrl => line.clear(),
-            KeyCode::Backspace => {
-                line.pop();
-            }
-            KeyCode::Char(c) if !ctrl => line.push(c),
-            _ => {}
-        }
+        return Ok(());
     };
-    drop(raw_mode);
-    writeln!(out)?;
-    outcome.map(|()| line)
+    writeln!(p.out, "   {}", style::dim(p.color, &note))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::Config;
-    use std::fs;
-    use std::io::Cursor;
-    use tempfile::TempDir;
-
-    fn no_devices() -> Vec<String> {
-        Vec::new()
-    }
-
-    fn two_devices() -> Vec<String> {
-        vec!["Built-in Microphone".into(), "USB Headset".into()]
-    }
-
-    fn environment(tmp: &TempDir, in_kitty: bool) -> InitEnvironment {
-        InitEnvironment {
-            in_kitty,
-            taskwarrior: TaskwarriorClient::with_isolated_store(
-                tmp.path().join("no-such-task"),
-                &tmp.path().join("taskrc"),
-                &tmp.path().join("data"),
-            ),
-            input_devices: no_devices,
-        }
-    }
-
-    /// Run the wizard on `script` and return its result and everything it printed.
-    fn run_scripted(
-        config: &Path,
-        env: &InitEnvironment,
-        script: &str,
-    ) -> (anyhow::Result<()>, String) {
-        let mut input = Cursor::new(script.as_bytes().to_vec());
-        let mut out = Vec::new();
-        let result = {
-            let mut prompter = Prompter {
-                input: &mut input,
-                out: &mut out,
-                secret_from_terminal: false,
-                color: false,
-            };
-            run_init_with(config, &mut prompter, env)
-        };
-        (result, String::from_utf8(out).unwrap())
-    }
-
-    /// Answers for a fresh config with no devices, outside Kitty: every default, then a key.
-    const DEFAULTS_SCRIPT: &str = "\n\nsk-pasted-test-key\n\n\n\n\n\n";
-
-    #[test]
-    fn changing_origin_clears_credentials_before_a_blank_answer() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let mut original = Config::default();
-        original.asr.base_url = "https://asr.example/v1".into();
-        original.asr.api_key = Some("sk-synthetic-old-provider".into());
-        original.llm.base_url = "https://llm.example/v1".into();
-        original.llm.api_key_env = Some("OLD_PROVIDER_KEY".into());
-        for (asr, llm) in [
-            ("https://other.example/v1", "https://other.example/v1"),
-            ("http://asr.example/v1", "https://llm.example:8443/v1"),
-        ] {
-            original.save_to_file(&config).unwrap();
-            let script = format!("y\n{asr}\n\n\n\n{llm}\n\n\n\n");
-            let (result, out) = run_scripted(&config, &environment(&tmp, false), &script);
-            result.unwrap();
-            let saved = Config::load_from_file(&config).unwrap();
-            assert!(saved.asr.resolve_api_key_with(|_| None).is_none());
-            assert!(saved.llm.api_key_env.is_none());
-            assert!(!out.contains("sk-synthetic-old-provider"));
-            assert!(!out.contains("OLD_PROVIDER_KEY"));
-        }
-    }
-
-    #[test]
-    fn blank_keeps_same_origin_credentials_and_none_clears_them() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let mut original = Config::default();
-        original.asr.base_url = "https://asr.example/v1".into();
-        original.asr.api_key = Some("sk-synthetic-same-origin".into());
-        original.llm.base_url = "http://llm.example:80/v1".into();
-        original.llm.api_key_env = Some("OLD_PROVIDER_KEY".into());
-        original.save_to_file(&config).unwrap();
-        let script = "y\nhttps://ASR.example:443/api\n\n\n\nhttp://llm.example/local\n\n\n\n";
-        let (result, out) = run_scripted(&config, &environment(&tmp, false), script);
-        result.unwrap();
-        let saved = Config::load_from_file(&config).unwrap();
-        assert_eq!(saved.asr.api_key, original.asr.api_key);
-        assert_eq!(saved.llm.api_key_env, original.llm.api_key_env);
-        assert!(!out.contains("sk-synthetic-same-origin"));
-        let script = "y\n\n\nnone\n\n\n\nnone\n\n";
-        run_scripted(&config, &environment(&tmp, false), script)
-            .0
-            .unwrap();
-        let saved = Config::load_from_file(&config).unwrap();
-        assert!(saved.asr.api_key.is_none());
-        assert!(saved.llm.api_key_env.is_none());
-    }
-
-    #[test]
-    fn same_endpoint_inheritance_is_explicit_and_never_follows_a_provider_change() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let script = "\n\nsk-synthetic-shared\n\nhttp://127.0.0.1:8081/v1/\n\n\n\n";
-        let (result, out) = run_scripted(&config, &environment(&tmp, false), script);
-        result.unwrap();
-        let saved = Config::load_from_file(&config).unwrap();
-        assert_eq!(saved.asr.api_key, saved.llm.api_key);
-        assert!(out.contains("ASR key"));
-        assert!(!out.contains("sk-synthetic-shared"));
-
-        let script =
-            "y\nhttps://other.example/v1\n\nNEW_ASR_KEY\n\nhttps://other.example/v1\n\n\n\n";
-        run_scripted(&config, &environment(&tmp, false), script)
-            .0
-            .unwrap();
-        let saved = Config::load_from_file(&config).unwrap();
-        assert_eq!(saved.asr.api_key_env.as_deref(), Some("NEW_ASR_KEY"));
-        assert!(saved.llm.api_key.is_none() && saved.llm.api_key_env.is_none());
-    }
-
-    #[test]
-    fn classify_auth_routes_env_vars_and_literal_keys_cleanly() {
-        assert_eq!(
-            classify_auth_input("OPENAI_API_KEY", None, None),
-            (None, Some("OPENAI_API_KEY".into()))
-        );
-        assert_eq!(
-            classify_auth_input("sk-abc123xyz", None, None),
-            (Some("sk-abc123xyz".into()), None)
-        );
-        assert_eq!(
-            classify_auth_input("Bearer sk-abc123xyz", None, None),
-            (Some("sk-abc123xyz".into()), None)
-        );
-        assert_eq!(
-            classify_auth_input("none", Some("sk-old"), None),
-            (None, None)
-        );
-        assert_eq!(
-            classify_auth_input("<saved inline key>", None, Some("sk-migrated")),
-            (Some("sk-migrated".into()), None)
-        );
-    }
-
-    #[test]
-    fn a_blank_answer_preserves_saved_urls_and_fallbacks_without_echoing_secrets() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let mut original = Config::default();
-        original.asr.base_url =
-            "https://user:example-password@asr.example/private-path?token=example-token".into();
-        original.asr.api_key = Some("sk-synthetic-fallback".into());
-        original.asr.api_key_env = Some("SYNTHETIC_API_KEY".into());
-        original.save_to_file(&config).unwrap();
-        let (result, out) = run_scripted(&config, &environment(&tmp, false), "y\n\n\n\n\n\n\n\n\n");
-        result.unwrap();
-        assert_eq!(Config::load_from_file(&config).unwrap().asr, original.asr);
-        assert!(out.contains("https://asr.example"));
-        for sensitive in [
-            "example-password",
-            "private-path",
-            "example-token",
-            "sk-synthetic-fallback",
-        ] {
-            assert!(!out.contains(sensitive));
-        }
-    }
-
-    #[test]
-    fn eof_at_the_last_kitty_prompt_cannot_publish_half_the_setup() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let script = format!("{DEFAULTS_SCRIPT}pause\n");
-        let (result, _) = run_scripted(&config, &environment(&tmp, true), &script);
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("no changes written")
-        );
-        assert!(!config.exists());
-    }
-
-    #[test]
-    fn run_init_refuses_to_clobber_malformed_existing_config() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let broken = dir.path().join("config.toml");
-        fs::write(&broken, "[asr\napi_key = \"sk-keep-me\"\n").unwrap();
-        let err = run_init(Some(&broken), false).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Refusing to overwrite malformed config"),
-            "unexpected err: {err}"
-        );
-        assert!(
-            fs::read_to_string(&broken).unwrap().contains("sk-keep-me"),
-            "malformed config must not be overwritten"
-        );
-    }
-
-    #[test]
-    fn kitty_questions_are_skipped_outside_kitty_and_missing_taskwarrior_is_reported() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let (result, out) = run_scripted(&config, &environment(&tmp, false), DEFAULTS_SCRIPT);
-        result.unwrap();
-
-        assert!(!out.contains("Kitty overlay exit mode"), "{out}");
-        assert!(!out.contains("kitty.conf"), "{out}");
-        assert!(out.contains("4. Workflow Preferences\n"), "{out}");
-        assert!(out.contains("Taskwarrior (`task`) was not found"), "{out}");
-        assert!(out.contains("brew install task"), "{out}");
-        assert!(out.contains("Continuing with the setup"), "{out}");
-        let saved = Config::load_from_file(&config).unwrap();
-        assert_eq!(saved.asr.api_key.as_deref(), Some("sk-pasted-test-key"));
-        assert_eq!(saved.llm.base_url, Config::default().llm.base_url);
-    }
-
-    #[test]
-    fn kitty_questions_are_asked_inside_kitty() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        // Defaults, then the overlay mode and "no" to appending to kitty.conf.
-        let script = format!("{DEFAULTS_SCRIPT}pause\nn\n");
-        let (result, out) = run_scripted(&config, &environment(&tmp, true), &script);
-        result.unwrap();
-        assert!(out.contains("Kitty overlay exit mode"), "{out}");
-        assert!(out.contains("kitty.conf? [y/N]"), "{out}");
-        let saved = Config::load_from_file(&config).unwrap();
-        assert_eq!(saved.ui.overlay_exit, OverlayExit::Pause);
-    }
-
-    #[test]
-    fn invalid_urls_and_device_numbers_are_asked_again() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let mut env = environment(&tmp, false);
-        env.input_devices = two_devices;
-        let script = "localhost:8081/v1\nftp://asr.example/v1\nhttps://asr.example/v1\n\nnone\n\n\
-                      not a url\nhttp://127.0.0.1:8080/v1\n\nnone\n7\n2\n\n";
-        let (result, out) = run_scripted(&config, &env, script);
-        result.unwrap();
-
-        assert_eq!(
-            out.matches("is not an http:// or https:// URL").count(),
-            3,
-            "{out}"
-        );
-        assert!(out.contains("there is no device 7"), "{out}");
-        let saved = Config::load_from_file(&config).unwrap();
-        assert_eq!(saved.asr.base_url, "https://asr.example/v1");
-        assert_eq!(saved.llm.base_url, "http://127.0.0.1:8080/v1");
-        assert_eq!(saved.audio.device.as_deref(), Some("USB Headset"));
-    }
-
-    #[test]
-    fn declining_to_rewrite_an_existing_config_leaves_it_byte_identical() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let original = "# my endpoints\n[asr]\nbase_url = \"http://10.0.0.5:8081/v1\" # GPU box\n\n[custom]\nkept = true\n";
-        fs::write(&config, original).unwrap();
-
-        for answer in ["\n", "n\n", "maybe\nno\n"] {
-            let (result, out) = run_scripted(&config, &environment(&tmp, false), answer);
-            result.unwrap();
-            assert!(
-                out.contains("its comments and other settings stay as they are"),
-                "{out}"
-            );
-            assert!(out.contains("Update it? [y/N]"), "{out}");
-            assert!(out.contains("No changes written."), "{out}");
-            assert!(!out.contains("1. Speech-to-Text"), "{out}");
-            assert_eq!(fs::read_to_string(&config).unwrap(), original);
-        }
-
-        // Agreeing goes on to the questions, with the file's values as defaults.
-        let script = format!("y\n{DEFAULTS_SCRIPT}");
-        let (result, out) = run_scripted(&config, &environment(&tmp, false), &script);
-        result.unwrap();
-        assert!(
-            out.contains("ASR base URL [http://10.0.0.5:8081/v1]"),
-            "{out}"
-        );
-        // Only the answer that differs was written; the comments, the comment after the URL and
-        // the unknown table survive (DX-16).
-        assert_eq!(
-            fs::read_to_string(&config).unwrap(),
-            "# my endpoints\n[asr]\nbase_url = \"http://10.0.0.5:8081/v1\" # GPU box\napi_key = \"sk-pasted-test-key\"\n\n[custom]\nkept = true\n"
-        );
-    }
-
-    #[test]
-    fn a_first_run_writes_only_the_answers_that_differ_from_the_defaults() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let (result, _) = run_scripted(&config, &environment(&tmp, false), DEFAULTS_SCRIPT);
-        result.unwrap();
-        assert_eq!(
-            fs::read_to_string(&config).unwrap(),
-            "[asr]\napi_key = \"sk-pasted-test-key\"\n"
-        );
-    }
-
-    #[test]
-    fn end_of_input_aborts_without_writing() {
-        let tmp = TempDir::new().unwrap();
-        let config = tmp.path().join("config.toml");
-        let (result, _) = run_scripted(&config, &environment(&tmp, false), "\n\n");
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("no changes written"), "{err}");
-        assert!(!config.exists());
-    }
-
-    #[test]
-    fn secret_answers_fall_back_to_a_plain_read_without_a_terminal() {
-        let mut input = Cursor::new(b"  sk-typed-secret  \n\n".to_vec());
-        let mut out = Vec::new();
-        let mut prompter = Prompter {
-            input: &mut input,
-            out: &mut out,
-            secret_from_terminal: false,
-            color: false,
-        };
-        assert_eq!(
-            prompter.ask_secret("API key", "OPENAI_API_KEY").unwrap(),
-            "sk-typed-secret"
-        );
-        assert_eq!(
-            prompter.ask_secret("API key", "OPENAI_API_KEY").unwrap(),
-            "OPENAI_API_KEY",
-            "a blank answer keeps the default"
-        );
-        assert_eq!(
-            prompter.ask_secret("API key", "").unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-        let shown = String::from_utf8(out).unwrap();
-        assert_eq!(
-            shown.matches("API key [OPENAI_API_KEY]: ").count(),
-            2,
-            "{shown}"
-        );
-    }
-}
+mod tests;

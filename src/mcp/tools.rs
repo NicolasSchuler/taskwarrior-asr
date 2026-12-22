@@ -32,7 +32,6 @@ pub(super) struct ToolSpec {
     pub access: Access,
     /// A client may run it without asking: it only reads tasks and findings. Meeting tools are
     /// left out because summaries and transcripts may be private.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read only by tests"))]
     pub auto_approve: bool,
     pub input_schema: fn() -> Value,
     pub output_schema: fn() -> Value,
@@ -84,7 +83,6 @@ pub(super) fn find(name: &str) -> Option<&'static ToolSpec> {
 
 /// Tools a client may allow without asking: they only read tasks and findings. Meeting tools
 /// are left out because summaries and transcripts may be private.
-#[cfg(test)]
 pub fn auto_approved_tool_names() -> impl Iterator<Item = &'static str> {
     TOOLS.iter().filter(|t| t.auto_approve).map(|t| t.name)
 }

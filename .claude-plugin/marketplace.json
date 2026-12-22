@@ -1,0 +1,14 @@
+{
+  "name": "taskvoice",
+  "description": "taskvoice: Taskwarrior tasks and findings for coding agents",
+  "owner": {
+    "name": "taskvoice"
+  },
+  "plugins": [
+    {
+      "name": "taskvoice",
+      "source": "./plugins/taskvoice",
+      "description": "Read and update your Taskwarrior tasks and findings through the taskvoice MCP server, with a brief of the repository's open work at session start"
+    }
+  ]
+}

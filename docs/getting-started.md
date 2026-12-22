@@ -209,13 +209,18 @@ For voice capture you need a microphone, speech-to-text and a language model tha
    taskvoice init
    ```
 
-2. Enter the speech-to-text server’s base URL, model and credential. For the credential you can enter the name of an environment variable that holds the key, paste the key or type `none`. Input is hidden. Leave the language hint blank on first setup for automatic detection.
-3. Enter the language model’s base URL, model and credential. Press <kbd>Enter</kbd> to keep a displayed default. If you change servers, enter the new server’s credential. See [API key settings](configuration.md#api-keys) for shared endpoints and overrides.
-4. Choose the default microphone or select a device by number or name.
-5. Choose the finding tag. Keeping `finding` makes the examples below work unchanged. In Kitty, the wizard also offers [overlay shortcuts](integrations.md#kitty-overlay).
-6. If you named an environment variable, set it in the shell that will run taskvoice. [Connect your servers](connect-servers.md#where-api-keys-go) explains how.
+2. Choose how you will capture: voice and typed text, typed text only (no speech-to-text server), or coding agents only (no server at all).
+3. Choose the language model's server. The menu lists servers that answer on this computer's usual ports (Ollama, LM Studio, llama.cpp, vLLM, speaches, Jan and others), common local and cloud providers, and "Another server" for any address. The wizard looks only at `127.0.0.1`, only once it reaches this question, and sends no key. See [Presets](connect-servers.md#presets-in-taskvoice-init) for what each provider fills in.
+4. Choose the model. For a server found on this computer, pick one from the list it reports.
+5. Enter the key, if the server needs one: the name of an environment variable that holds it, or the key itself (input is hidden). <kbd>Enter</kbd> keeps the shown value and `none` removes it. Choosing another server never keeps the old server's key.
+6. Test the connection. A server found on this computer is tested at once; any other only after you agree. The test sends a fixed one-line prompt (or one second of silence for speech-to-text) and none of your text. If it fails, you can keep the settings anyway or choose the server again.
+7. For voice, do the same for speech-to-text ("The language model's server" reuses the address and key), then the language hint and the microphone.
+8. Choose the finding tag. Keeping `finding` makes the examples below work unchanged. In Kitty, the wizard also offers [overlay shortcuts](integrations.md#kitty-overlay).
+9. Check the summary and save. Nothing is written before this step; <kbd>Esc</kbd> goes back one question and <kbd>Ctrl</kbd>+<kbd>C</kbd> leaves without saving.
 
-The wizard writes a private [configuration file](configuration.md#the-config-file). Before rewriting an existing file, it asks for confirmation because the rewrite removes comments and unknown settings. It refuses to rewrite an unparseable file.
+If you named an environment variable, set it in the shell that will run taskvoice. [Connect your servers](connect-servers.md#where-api-keys-go) explains how. When Taskwarrior has no configuration file yet, the wizard says so and, if you agree, lets `task` create it after saving.
+
+The wizard writes a private [configuration file](configuration.md#the-config-file). On an existing file it asks first and then changes only the settings you answered differently, keeping comments and other settings. It refuses to rewrite an unparseable file.
 
 ## Check your setup
 
@@ -318,4 +323,4 @@ Your settings, tasks and saved captures carry over between versions.
 - **Nix:** `nix profile upgrade taskvoice`
 - **From source:** in your clone, run `git pull` followed by `cargo install --locked --path .`
 
-Next: [Capture and review](capture.md) · [Daily commands](daily-use.md) · [Hotkey, Kitty and shell](integrations.md)
+Next: [Capture and review](capture.md) · [Daily commands](daily-use.md) · [Hotkey, terminals and shell](integrations.md)

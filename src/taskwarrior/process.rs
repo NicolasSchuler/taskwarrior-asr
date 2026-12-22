@@ -317,6 +317,28 @@ impl TaskwarriorClient {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
+    /// Run `task` once on the user's terminal, so that Taskwarrior can create its configuration
+    /// file and data store the way it does on a first run: it asks the user first. Returns
+    /// whether `task` succeeded.
+    pub fn run_first_time_setup(&self) -> std::io::Result<bool> {
+        let status = Command::new(&self.task_bin)
+            .args(&self.extra_rc)
+            .args(["rc.verbose=nothing", "_version"])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()?;
+        Ok(status.success())
+    }
+
+    /// Whether `err` is Taskwarrior refusing to run because it has no configuration file yet
+    /// (Taskwarrior's own wording; see [`Self::run_first_time_setup`]).
+    pub fn lacks_rc_file(err: &TaskwarriorError) -> bool {
+        matches!(err, TaskwarriorError::CommandFailed { stderr, .. }
+            if stderr.contains("Cannot proceed without rc file"))
+    }
+
     /// Check whether Taskwarrior can execute a read query (verifies `.taskrc` / data store).
     pub(crate) fn check_ready(&self) -> Result<(), TaskwarriorError> {
         let args = vec![
