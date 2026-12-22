@@ -396,7 +396,10 @@ pub fn summarize_commit_failure(
         } else {
             "could NOT be kept for retry"
         };
-        parts.push(format!("not saved: {unsaved} item(s), {rest}"));
+        parts.push(format!(
+            "not saved: {}, {rest}",
+            crate::text::count_noun(unsaved, "item", "items")
+        ));
     }
     if task_text {
         let reason = transcript.map_or_else(

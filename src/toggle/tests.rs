@@ -1128,7 +1128,7 @@ async fn worker_partial_commit_notification_says_what_was_saved_and_where_the_re
         };
         for expected in shown
             .iter()
-            .chain(&["not saved: 1 item(s), kept for `taskvoice retry`"])
+            .chain(&["not saved: 1 item, kept for `taskvoice retry`"])
         {
             assert!(
                 notice.body.contains(expected),
@@ -1309,7 +1309,7 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
             false,
             (
                 "saved 1 of 2",
-                "not saved: 1 item(s), kept for `taskvoice retry`",
+                "not saved: 1 item, kept for `taskvoice retry`",
             ),
         ),
     ];

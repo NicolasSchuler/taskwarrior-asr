@@ -22,6 +22,7 @@ use crate::recovery::store::{
     save_failed_transcript_with_meta, save_reviewed_items,
 };
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
+use crate::text::count_noun;
 
 /// Whether a person confirmed a capture's items before they were committed. Unreviewed captures
 /// get the configured `inbox_tag` so they can be found and checked later.
@@ -660,29 +661,36 @@ impl fmt::Display for CaptureCommitFailure {
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
                     f,
-                    ". Only the {n} unattempted item(s) are available for retry at {}",
+                    ". Only the {} are available for retry at {}",
+                    count_noun(n, "unattempted item", "unattempted items"),
                     path.display()
                 )?,
-                SavedRemainder::SaveFailed(err) => {
-                    write!(f, ". Could not preserve {n} unattempted item(s): {err}")?
-                }
+                SavedRemainder::SaveFailed(err) => write!(
+                    f,
+                    ". Could not preserve {}: {err}",
+                    count_noun(n, "unattempted item", "unattempted items")
+                )?,
                 SavedRemainder::NotRequested => {}
             }
         } else if self.committed.is_some() {
             write!(
                 f,
-                "committed {} item(s), {n} remaining failed: {reason}",
-                self.committed_items().len(),
+                "committed {}, {n} remaining failed: {reason}",
+                count_noun(self.committed_items().len(), "item", "items"),
             )?;
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
                     f,
-                    "; the {n} uncommitted item(s) were saved to {} (run `taskvoice retry` to commit only those)",
+                    "; the {} {} saved to {} (run `taskvoice retry` to commit only those)",
+                    count_noun(n, "uncommitted item", "uncommitted items"),
+                    if n == 1 { "was" } else { "were" },
                     path.display()
                 )?,
-                SavedRemainder::SaveFailed(err) => {
-                    write!(f, "; the {n} uncommitted item(s) could NOT be saved: {err}")?
-                }
+                SavedRemainder::SaveFailed(err) => write!(
+                    f,
+                    "; the {} could NOT be saved: {err}",
+                    count_noun(n, "uncommitted item", "uncommitted items")
+                )?,
                 SavedRemainder::NotRequested => {}
             }
         } else {
@@ -1126,7 +1134,7 @@ mod tests {
         );
         let msg = failure.to_string();
         assert!(
-            msg.contains("committed 1 item(s), 2 remaining failed"),
+            msg.contains("committed 1 item, 2 remaining failed"),
             "{msg}"
         );
         assert!(msg.contains("simulated failure"), "{msg}");
@@ -1158,7 +1166,7 @@ mod tests {
         assert!(matches!(failure.remainder, SavedRemainder::SaveFailed(_)));
         let msg = failure.to_string();
         assert!(
-            msg.contains("the 2 uncommitted item(s) could NOT be saved"),
+            msg.contains("the 2 uncommitted items could NOT be saved"),
             "{msg}"
         );
     }

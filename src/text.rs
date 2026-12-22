@@ -7,6 +7,11 @@ use std::collections::HashSet;
 
 use crate::domain::TwTask;
 
+/// `n` with the singular or plural noun: `1 entry`, `2 entries`.
+pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 /// Characters terminals draw as nothing or that reorder their neighbours: fillers, zero-width
 /// and direction controls, variation selectors other than the usual text and emoji ones, and
 /// tag characters.
