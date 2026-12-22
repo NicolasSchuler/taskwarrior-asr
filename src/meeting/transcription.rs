@@ -10,10 +10,10 @@ use crate::audio::speech::{MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS};
 use crate::audio::{is_wav_file, load_audio_file, split_wav_file_into_chunks};
 use crate::context::ResolvedContext;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
-use crate::ui::UiContext;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{Progress, RenderEnv};
+use crate::ui::{UiContext, count_noun};
 use anyhow::{Context, bail};
 use chrono::Utc;
 use std::fs;
@@ -347,11 +347,20 @@ pub(super) fn finalize_chunks_and_cleanup(
         record.status = MeetingStatus::PartialAsrError;
         if missing > 0 {
             record.add_warning(format!(
-                "{missing} audio chunk(s) cannot be recovered because no recording is available"
+                "{} cannot be recovered because no recording is available",
+                count_noun(missing, "audio chunk", "audio chunks")
             ));
         }
         if retryable > 0 {
-            record.add_warning(format!("{retryable} audio chunk(s) failed transcription and remain on disk. Run `taskvoice meeting reprocess {}` to retry", record.id));
+            let (chunks, remain) = if retryable == 1 {
+                ("audio chunk", "remains")
+            } else {
+                ("audio chunks", "remain")
+            };
+            record.add_warning(format!(
+                "{retryable} {chunks} failed transcription and {remain} on disk. Run `taskvoice meeting reprocess {}` to retry",
+                record.id
+            ));
         }
         session.save(record)?;
         if record.transcript.trim().is_empty() {
@@ -400,7 +409,8 @@ pub(super) fn finalize_chunks_and_cleanup(
     }
     if retained > 0 {
         record.add_warning(format!(
-            "Could not remove {retained} audio chunk(s). Check the session audio directory"
+            "Could not remove {}. Check the session audio directory",
+            count_noun(retained, "audio chunk", "audio chunks")
         ));
     } else {
         let _ = fs::remove_dir(&chunks_dir);

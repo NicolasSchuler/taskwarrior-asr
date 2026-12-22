@@ -710,9 +710,16 @@ impl SummaryRun<'_> {
             Ok(()) if committed.is_empty() => format!(
                 "meeting `{id}`: no tasks were committed; the summary is saved (run `taskvoice meeting reprocess {id}` to propose the tasks again)"
             ),
-            Ok(()) => format!(
-                "meeting `{id}`: {n} task(s) were committed and recorded in the session, so `taskvoice meeting reprocess {id}` will not create them again"
-            ),
+            Ok(()) => {
+                let (tasks, were, them) = if n == 1 {
+                    ("task", "was", "it")
+                } else {
+                    ("tasks", "were", "them")
+                };
+                format!(
+                    "meeting `{id}`: {n} {tasks} {were} committed and recorded in the session, so `taskvoice meeting reprocess {id}` will not create {them} again"
+                )
+            }
         };
         anyhow::Error::new(failure).context(recovery)
     }

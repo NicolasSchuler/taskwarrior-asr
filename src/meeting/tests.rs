@@ -556,6 +556,11 @@ async fn an_unwritten_chunk_cannot_be_recovered_by_reprocessing() {
     );
     let err = finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap_err();
     assert!(err.to_string().contains("cannot be recovered"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("1 audio chunk cannot be recovered because no recording is available"),
+        "{err}"
+    );
     assert!(!err.to_string().contains("audio preserved"));
     assert!(!rec.warning.as_deref().unwrap().contains("reprocess"));
 }
@@ -581,7 +586,10 @@ fn failed_audio_cleanup_keeps_the_chunk_association() {
     let session = SessionLock::acquire(state, &rec.id).unwrap();
     finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap();
     assert!(rec.chunks[0].audio_filename.is_some());
-    assert!(rec.warning.as_deref().unwrap().contains("remove"));
+    assert_eq!(
+        rec.warning.as_deref(),
+        Some("Could not remove 1 audio chunk. Check the session audio directory")
+    );
     fs::remove_dir(&path).unwrap();
     fs::write(&path, "audio").unwrap();
     rebuild_orphan_chunks_if_needed(&session, &mut rec).unwrap();
@@ -1152,4 +1160,58 @@ fn check_repo_note_path_accepts_non_canonical_repo_root_symlink_ancestor() {
     )
     .unwrap();
     assert!(path.exists());
+}
+
+#[test]
+fn chunk_warnings_count_in_words_one_chunk_or_several() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut rec = live_test_record("counted");
+    rec.chunks.push(MeetingChunkRecord {
+        index: 0,
+        start_secs: 0.0,
+        end_secs: 15.0,
+        audio_filename: Some("chunk_0000.wav".into()),
+        status: ChunkStatus::Transcribed,
+        transcript: Some("We start.".into()),
+        error: None,
+    });
+    for index in 1..=2 {
+        rec.chunks.push(MeetingChunkRecord {
+            index,
+            start_secs: 15.0 * index as f64,
+            end_secs: 15.0 * (index + 1) as f64,
+            audio_filename: Some(format!("chunk_{index:04}.wav")),
+            status: ChunkStatus::Failed,
+            transcript: None,
+            error: Some("ASR server returned HTTP 500".into()),
+        });
+    }
+    rec.chunks.push(MeetingChunkRecord {
+        index: 3,
+        start_secs: 45.0,
+        end_secs: 60.0,
+        audio_filename: None,
+        status: ChunkStatus::Failed,
+        transcript: None,
+        error: Some("failed writing audio chunk".into()),
+    });
+    let session = SessionLock::start(state, &rec.id).unwrap();
+    session.save(&rec).unwrap();
+    let chunks = session.chunks_dir().unwrap();
+    fs::create_dir_all(&chunks).unwrap();
+    for index in 1..=2 {
+        fs::write(chunks.join(format!("chunk_{index:04}.wav")), "audio").unwrap();
+    }
+    finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap();
+    let warning = rec.warning.as_deref().unwrap();
+    assert!(
+        warning.contains("1 audio chunk cannot be recovered because no recording is available"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("2 audio chunks failed transcription and remain on disk"),
+        "{warning}"
+    );
+    assert!(!warning.contains("(s)"), "{warning}");
 }
