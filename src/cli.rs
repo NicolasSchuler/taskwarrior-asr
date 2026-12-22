@@ -345,7 +345,7 @@ pub enum Command {
     #[command(after_help = CONFIG_EXAMPLES)]
     Config(ConfigArgs),
 
-    /// Approve the settings of a repository's `.taskvoice.toml` that need it.
+    /// Approve a repository's `.taskvoice.toml` settings that need it.
     ///
     /// Approve, list or revoke the `instructions` and `vocabulary` a repository's
     /// `.taskvoice.toml` sends to your models, and its `sync_markdown` and `meetings_dir`, which

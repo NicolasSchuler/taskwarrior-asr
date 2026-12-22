@@ -1221,7 +1221,7 @@ fn hotkey_worker_check(state_dir: &Path) -> Verdict {
         )
         .step(
             "read the end of the hotkey worker's log",
-            Some(format!("tail -n 20 {}", crate::settings::shell_arg(&log))),
+            Some(format!("tail -n 20 {}", crate::config::shell_arg(&log))),
         ),
         None if log.exists() => Verdict::new(
             CheckStatus::Pass,
@@ -1313,7 +1313,7 @@ fn timewarrior_check(hooks: Option<Result<Option<HookSettings>, TaskwarriorError
             "make the hook executable",
             Some(format!(
                 "chmod +x {}",
-                crate::settings::shell_arg(&first.path)
+                crate::config::shell_arg(&first.path)
             )),
         );
     };

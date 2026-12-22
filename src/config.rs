@@ -1167,6 +1167,20 @@ pub fn display_path(path: &Path) -> String {
     display_path_from(path, home_dir().ok().as_deref())
 }
 
+/// `path` as one shell word for a command line to copy: `~/…` when that needs no quoting, else
+/// the full path in single quotes.
+pub(crate) fn shell_arg(path: &Path) -> String {
+    let shown = display_path(path);
+    let plain = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-~+@%,:=".contains(c))
+    };
+    if plain(&shown) {
+        return shown;
+    }
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
 fn display_path_from(path: &Path, home: Option<&Path>) -> String {
     match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),

@@ -27,7 +27,7 @@ use crate::cli::{ConfigCommand, TrustArgs};
 use crate::config::{
     CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
     check_setting_name, clear_keys_of_moved_servers, default_config_path, display_path,
-    looks_like_literal_secret, setting_env_var, state_dir, store_key_hint,
+    looks_like_literal_secret, setting_env_var, shell_arg, state_dir, store_key_hint,
 };
 use crate::context::{
     REPO_SETTINGS_FILE, RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions,
@@ -731,20 +731,6 @@ fn decision_receipt(trust: &RepoTrust, decision: Option<TrustDecision>, ui: UiCo
         ),
         None => "Not decided: these settings are left out".to_string(),
     }
-}
-
-/// `path` as one shell word for a command line to copy: `~/…` when that needs no quoting, else
-/// the full path in single quotes.
-pub(crate) fn shell_arg(path: &Path) -> String {
-    let shown = display_path(path);
-    let plain = |s: &str| {
-        s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-~+@%,:=".contains(c))
-    };
-    if plain(&shown) {
-        return shown;
-    }
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// Ask about the repository text before an interactive capture in the current repository starts
