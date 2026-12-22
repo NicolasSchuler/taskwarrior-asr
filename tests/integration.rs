@@ -992,9 +992,9 @@ async fn meeting_delete_with_yes_removes_only_that_meeting() {
     assert_eq!(world.list().len(), 1);
 }
 
-/// A meeting saved with `--keep-audio` while transcription failed, in repository A, with a
-/// second repository B beside it and servers to reprocess it: working ones and, for the LLM,
-/// a failing one.
+/// Repository A, where a meeting is saved with `--keep-audio` while transcription fails
+/// ([`KeptMeeting::ingest_with_failing_asr`]), a second repository B beside it, and servers to
+/// reprocess the meeting: working ones and, for the LLM, a failing one.
 struct KeptMeeting {
     env: IsolatedEnv,
     repo_b: PathBuf,
@@ -1002,8 +1002,6 @@ struct KeptMeeting {
     llm_fail: MockServer,
     _asr_fail: MockServer,
     _llm_ok: MockServer,
-    /// The failed `meeting --file` run.
-    first: std::process::Output,
 }
 
 impl KeptMeeting {
@@ -1072,7 +1070,19 @@ impl KeptMeeting {
             "project = \"other.proj\"\nmeetings_dir = \".taskvoice/meetings\"\n",
         )
         .unwrap();
+        Self {
+            env,
+            repo_b,
+            asr_ok,
+            llm_fail,
+            _asr_fail: asr_fail,
+            _llm_ok: llm_ok,
+        }
+    }
 
+    /// `meeting --file tone_meeting.wav --keep-audio --yes --json` while transcription fails.
+    fn ingest_with_failing_asr(&self) -> std::process::Output {
+        let env = &self.env;
         // Generate a 1-second audible 440Hz tone WAV so silence filtering does not skip ASR.
         let sr = 16_000_u32;
         let tone: Vec<f32> = (0..sr as usize)
@@ -1081,9 +1091,7 @@ impl KeptMeeting {
         let wav_path = env.repo.join("tone_meeting.wav");
         fs::write(&wav_path, encode_mono_wav_i16(&tone, sr).unwrap()).unwrap();
 
-        // Ingest with `--keep-audio` while ASR fails.
-        let first = env
-            .cmd()
+        env.cmd()
             .args([
                 "meeting",
                 "--file",
@@ -1093,16 +1101,7 @@ impl KeptMeeting {
                 "--json",
             ])
             .output()
-            .unwrap();
-        Self {
-            env,
-            repo_b,
-            asr_ok,
-            llm_fail,
-            _asr_fail: asr_fail,
-            _llm_ok: llm_ok,
-            first,
-        }
+            .unwrap()
     }
 
     fn meeting_id(&self) -> String {
@@ -1158,8 +1157,9 @@ async fn a_meeting_whose_transcription_fails_keeps_its_session_and_audio() {
         return;
     }
     let kept = KeptMeeting::new().await;
+    let first = kept.ingest_with_failing_asr();
     assert!(
-        !kept.first.status.success(),
+        !first.status.success(),
         "initial ingest with 503 ASR should fail after preserving audio"
     );
     let chunk_wav = kept.chunk_wav(&kept.meeting_id());
@@ -1172,6 +1172,7 @@ async fn reprocessing_from_another_repository_keeps_the_meetings_project_audio_a
         return;
     }
     let kept = KeptMeeting::new().await;
+    kept.ingest_with_failing_asr();
     let meeting_id = kept.meeting_id();
     let repro1_json = kept.reprocess_from_repo_b(&meeting_id);
     assert_eq!(repro1_json["meeting"]["project"], "paper.ablation");
@@ -1207,6 +1208,7 @@ async fn reprocessing_again_without_recommit_does_not_duplicate_committed_tasks(
     }
     let kept = KeptMeeting::new().await;
     let env = &kept.env;
+    kept.ingest_with_failing_asr();
     let meeting_id = kept.meeting_id();
     kept.reprocess_from_repo_b(&meeting_id);
 
@@ -1237,6 +1239,7 @@ async fn a_reprocess_whose_llm_fails_keeps_the_previous_summary() {
     }
     let kept = KeptMeeting::new().await;
     let env = &kept.env;
+    kept.ingest_with_failing_asr();
     let meeting_id = kept.meeting_id();
     let md_path = PathBuf::from(
         kept.reprocess_from_repo_b(&meeting_id)["markdown_path"]
