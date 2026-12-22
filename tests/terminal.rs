@@ -155,6 +155,18 @@ impl Terminal {
         );
     }
 
+    /// Read until each of `needles` has appeared in what this call read, which it returns. One
+    /// frame can arrive in several reads, so text after the first needle may come later.
+    fn wait_until_all(&mut self, needles: &[&str]) -> String {
+        let mut read = String::new();
+        for needle in needles {
+            if !read.contains(needle) {
+                read.push_str(&self.wait_until(needle));
+            }
+        }
+        read
+    }
+
     /// Close the terminal, as closing its window or losing an SSH connection does.
     fn hang_up(&mut self) {
         drop(self.master.take());
@@ -1066,8 +1078,8 @@ fn a_due_date_typed_into_a_card_is_checked_then_committed() {
     term.wait_until("project");
     // Tab to the due date, clear it (Ctrl+U), type a weekday and save.
     term.master().write_all(b"\t\x15friday\r").unwrap();
-    let refused = term.wait_until("invalid date `friday`");
-    assert!(refused.contains("tomorrow"), "{refused}");
+    // The error names the forms that work, after the refused value.
+    term.wait_until_all(&["invalid date `friday`", "tomorrow"]);
     term.master().write_all(b"\x15tomorrow\r").unwrap();
     term.wait_until("· tomorrow");
     term.master().write_all(b"\r").unwrap();
@@ -1102,8 +1114,8 @@ fn skips_and_card_edits_survive_each_other_and_u_takes_back_the_last() {
     term.master().write_all(b"j\t\x15Third plan\r").unwrap();
     term.wait_until("was “Third draft”");
     term.master().write_all(b"u").unwrap();
-    let undone = term.wait_until("Undid the last change.");
-    assert!(undone.contains("Saves 2 of 3 items."), "{undone}");
+    // The status row comes before the summary in the frame.
+    term.wait_until_all(&["Undid the last change.", "Saves 2 of 3 items."]);
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     let mut titles: Vec<String> = env
@@ -1296,8 +1308,8 @@ fn the_editor_round_trip_keeps_skips_and_card_changes() {
     term.master().write_all(b"j\t\x15Second plan\r").unwrap();
     term.wait_until("was “Second draft”");
     term.master().write_all(b"e").unwrap();
-    let back = term.wait_until("Third final");
-    assert!(back.contains("Saves 2 of 3 items."), "{back}");
+    // The second card comes before the third, and the summary after it.
+    let back = term.wait_until_all(&["Third final", "Saves 2 of 3 items."]);
     assert!(back.contains("was “Second draft”"), "{back}");
     term.master().write_all(b"u").unwrap();
     term.wait_until("Third draft");
