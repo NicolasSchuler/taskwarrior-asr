@@ -102,32 +102,39 @@ Review shows the transcript at the top, one card per proposed item, and the keys
 - Check the project, due date, wait date, priority and tags below the description. A finding always gets the finding tag, so its card does not repeat it. An item can name a different project from [the default](projects.md#how-the-project-is-chosen), even when you use `-p`.
 - Dates name the day they resolve to, such as `due:Tue Dec 08 · tomorrow`. “Tomorrow” is counted from when you spoke, even when you [retry](undo-and-retry.md#what-retry-picks-up) days later.
 - A skipped item shows `⊘ SKIP`.
-- Press <kbd>d</kbd> to see the exact `task` commands.
+- A field you changed in Review shows `old → new`, such as `due:Mon Dec 28 → Wed Dec 23 · tomorrow`, and a new title shows the old one beneath it.
+- The line above the keys says what <kbd>Enter</kbd> saves, such as `Saves 2 of 3 items.`, and whether the [transcript](#transcript-annotations) goes with the new tasks.
+- Press <kbd>c</kbd> to see the exact `task` commands, and <kbd>?</kbd> for every key.
 
 ### Commit or skip items
 
 1. Optional: select an item with <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd>.
-2. Optional: press <kbd>x</kbd> or <kbd>Space</kbd> to skip the selected item. Press it again to bring it back. Selecting and skipping work when there is more than one item.
+2. Optional: press <kbd>Space</kbd> (or <kbd>x</kbd>) to skip the selected item. Press it again to bring it back. Selecting and skipping work when there is more than one item. After a skip the whole transcript is no longer attached to the other tasks, since it may mention the skipped one; the line above the keys says so.
 3. Press <kbd>Enter</kbd> to save **all unskipped items**, including any below the visible area. If you skipped all of them, Review asks you to unskip one or discard instead.
 
 ### Change an item
 
+Press <kbd>Tab</kbd> to open the selected item's fields beneath its title, change them, and press <kbd>Enter</kbd> to save the item (<kbd>Esc</kbd> leaves it as it was). Only the fields the item's kind uses are offered: the title or note, due and wait dates, priority, project and tags. Dates take the forms `taskvoice add --due` takes, such as `tomorrow`, `+3d` or `2026-12-24`; a date that does not fit keeps the field open with the reason. See [Changing an item in place](keys.md#changing-an-item-in-place) for the keys.
+
 | Key | Effect | Works on |
 | --- | --- | --- |
+| <kbd>Tab</kbd> | Change the fields in place | Every item except start and stop |
 | <kbd>t</kbd> | Switch between task and finding | New tasks and findings |
 | <kbd>g</kbd> | Switch between global (no project) and the current project | New tasks and findings |
 | <kbd>p</kbd> | Cycle through high, medium, low and no priority | New tasks and updates |
-| <kbd>d</kbd> | Show or hide the `task` commands that will run | Every item |
+| <kbd>u</kbd> | Undo the last change made in Review | Every item |
 
-For a change to an existing task, <kbd>t</kbd> reminds you to use the editor instead.
+A key that does not apply to the selected item, such as <kbd>p</kbd> on a finding, says why in the line above the items.
+
+If a change corrected a misheard name or term, for example “Laura” to “LoRA”, Review offers to [remember the spelling](#remember-corrected-spellings): press <kbd>m</kbd>. Nothing is remembered unless you press it.
 
 ### Edit everything in your editor
 
 1. Press <kbd>e</kbd>. taskvoice opens `$VISUAL`, else `$EDITOR`, else `vi`, with a TOML draft (JSON is also accepted) that holds every item and, if there is one, the transcript.
 2. Change any field or kind, delete items, or add new ones. To omit the [transcript annotation](#transcript-annotations), clear the `transcript` field.
-3. Save and close the editor. Review shows the edited items.
+3. Save and close the editor. Review shows the edited items; <kbd>u</kbd> brings back the items as they were before.
 
-If your edit corrected a misheard name or term, for example “Laura” to “LoRA”, Review suggests the command that [remembers the spelling](#remember-corrected-spellings), such as `taskvoice spellings add LoRA --heard Laura`. Nothing is remembered until you run it.
+Here too, if your edit corrected a misheard name or term, press <kbd>m</kbd> to remember its spelling.
 
 The model can change only tasks included in the prompt it received. The same restriction applies to a repaired reply. In the editor you can target any open task in the current Review snapshot. Taskvoice resolves a working ID to its UUID before confirmation, so renumbering cannot redirect the action. It checks the task status and project again before writing.
 
@@ -139,7 +146,7 @@ Press <kbd>r</kbd> to throw the recording away and record again. This works only
 
 ### Similar-task hints
 
-A line such as `↳ similar to open #12: "Fix the tokenizer test"` means a new task or finding shares several words with an open task or a recent finding in the project. taskvoice computes this on your machine, without a server request. If the item is a duplicate in a multi-item batch, skip it with <kbd>x</kbd> (with a single item, discard the capture or edit it with <kbd>e</kbd>).
+A line such as `↳ similar to open #12: "Fix the tokenizer test"` means a new task or finding shares several words with an open task or a recent finding in the project. taskvoice computes this on your machine, without a server request. If the item is a duplicate in a multi-item batch, skip it with <kbd>Space</kbd> (with a single item, discard the capture or edit it with <kbd>e</kbd>).
 
 ### When the LLM cannot structure a capture
 

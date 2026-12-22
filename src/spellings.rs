@@ -201,28 +201,6 @@ pub fn active_terms(state_dir: &Path, project: Option<&str>) -> Result<Vec<Strin
         .collect())
 }
 
-/// The command that remembers `spelling` for the current project, quoted for a shell, for a
-/// suggestion such as Review's after an edit.
-pub fn add_command(spelling: &str, heard: &str) -> String {
-    format!(
-        "taskvoice spellings add {} --heard {}",
-        shell_word(spelling),
-        shell_word(heard)
-    )
-}
-
-fn shell_word(text: &str) -> String {
-    let plain = !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_alphanumeric() || "._-+@%,:=/".contains(c));
-    if plain {
-        text.to_string()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,21 +316,5 @@ mod tests {
             }
             assert_eq!(fs::read_to_string(&file).unwrap(), unreadable);
         }
-    }
-
-    #[test]
-    fn the_suggested_command_survives_a_shell() {
-        assert_eq!(
-            add_command("LoRA", "Laura"),
-            "taskvoice spellings add LoRA --heard Laura"
-        );
-        assert_eq!(
-            add_command("Hugging Face", "hugging's face"),
-            r"taskvoice spellings add 'Hugging Face' --heard 'hugging'\''s face'"
-        );
-        assert_eq!(
-            add_command("$(rm)", "x"),
-            "taskvoice spellings add '$(rm)' --heard x"
-        );
     }
 }

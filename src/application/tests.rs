@@ -1068,7 +1068,13 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         (press(KeyCode::Char('t')), ReviewKey::ToggleType),
         (press(KeyCode::Char('g')), ReviewKey::ToggleGlobal),
         (press(KeyCode::Char('P')), ReviewKey::CyclePriority),
-        (press(KeyCode::Char('d')), ReviewKey::ToggleCommands),
+        (press(KeyCode::Char('c')), ReviewKey::ToggleCommands),
+        (press(KeyCode::Char('d')), ReviewKey::CommandsMoved),
+        (press(KeyCode::Tab), ReviewKey::EditFields),
+        (press(KeyCode::Char('u')), ReviewKey::Undo),
+        (press(KeyCode::Char('m')), ReviewKey::RememberSpelling),
+        (press(KeyCode::Char('v')), ReviewKey::ShowTranscript),
+        (press(KeyCode::Char('?')), ReviewKey::Help),
         (press(KeyCode::Char('e')), ReviewKey::Edit),
         (press(KeyCode::Char('r')), ReviewKey::ReRecord),
         (repeat(KeyCode::Enter), ReviewKey::Nothing),
@@ -1240,12 +1246,18 @@ fn review_cards_keep_each_items_proposal_skip_target_and_hint_together() {
 
     cards[1].item.description = "Closed after the rerun".into();
     cards[1].skipped = true;
-    let view = cards[1].view();
+    let opts = crate::domain::CommitOptions::default();
+    let extras: Vec<_> = cards
+        .iter()
+        .map(|card| CardExtras::of(card, &opts))
+        .collect();
+    let view = extras[1].view(&cards[1]);
     assert_eq!(view.item.description, "Closed after the rerun");
     assert!(view.skipped);
     assert_eq!(view.target.and_then(|t| t.id), Some(3));
+    assert_eq!(view.original.map(|o| o.description.as_str()), Some(""));
     assert_eq!(cards[1].original, items[1]);
-    assert!(!cards[0].view().skipped && !cards[2].view().skipped);
+    assert!(!extras[0].view(&cards[0]).skipped && !extras[2].view(&cards[2]).skipped);
 }
 
 /// Review shows a target's number and title only when the commit would accept the target: a

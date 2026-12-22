@@ -1,0 +1,701 @@
+//! Review on a terminal: the cards, the keys that change them, the fields opened in place with
+//! Tab, undo with `u`, and the round trip through the editor with `e`.
+
+use super::super::editor::edit_items_in_editor;
+use super::super::workspace::{pin_resolvable_targets, pin_review_targets};
+use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
+use super::fields::{apply_field, field_hint, field_input};
+use super::keys::{ReviewKey, is_ctrl_c, review_key};
+use super::summary::{Saving, TranscriptFate};
+use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
+use crate::capture_commit::CaptureReview;
+use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
+use crate::planning::plan_batch;
+use crate::shutdown::termination_requested;
+use crate::spellings;
+use crate::text::spelling::{Correction, corrections};
+use crate::tty;
+use crate::ui::input::{LastCancelKey, drain_pending_key_events, is_discard_key};
+use crate::ui::line_edit::{LineEdit, LineEditKey};
+use crate::ui::renderer::InlineRenderer;
+use crate::ui::views::{
+    CardField, FormView, RenderEnv, ReviewViewState, render_review_help, render_review_selection,
+    render_transcript_overlay, review_transcript_is_cut, review_visible_cards,
+};
+use crate::ui::{TerminalGuard, sanitize_display_text, usable_size};
+use crossterm::event::{Event, KeyEvent, KeyEventKind};
+use std::time::{Duration, Instant};
+
+/// How many changes `u` can take back.
+const UNDO_DEPTH: usize = 100;
+
+/// Everything a change in Review can alter, as it was before the change.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    cards: Vec<ReviewCard>,
+    selected: usize,
+    transcript: Option<String>,
+    transcript_edited: bool,
+}
+
+/// One Review on a terminal.
+struct Session<'a> {
+    request: ReviewRequest<'a>,
+    cards: Vec<ReviewCard>,
+    view: ReviewViewState,
+    /// A one-line message in the status row, and whether it is information rather than a
+    /// warning.
+    notice: Option<(String, bool)>,
+    undo: Vec<Snapshot>,
+    transcript: Option<String>,
+    /// The transcript was changed in the editor, so it goes with every new task as written.
+    transcript_edited: bool,
+    /// The options before skips and projects are taken into account.
+    base_opts: CommitOptions,
+    /// The selected card's item while its fields are open; saved to the card with Enter.
+    draft: Option<StructuredItem>,
+    /// A spelling the last edit corrected, which `m` remembers.
+    spelling: Option<Correction>,
+}
+
+pub(super) fn run(
+    renderer: &mut InlineRenderer,
+    guard: &mut TerminalGuard,
+    mut items: Vec<StructuredItem>,
+    request: ReviewRequest<'_>,
+) -> anyhow::Result<ReviewDecision> {
+    let ui = request.ui;
+    // Pin resolvable targets up front without aborting Review, so a saved batch containing one
+    // closed or moved target can still be opened, skipped or edited.
+    let unresolved = pin_resolvable_targets(&mut items, request.open_tasks);
+
+    // Prevent queued keystrokes pressed during ASR/LLM from accidentally committing Review.
+    drain_pending_key_events(ui);
+
+    let mut session = Session::new(items, &unresolved, request);
+    let (mut cols, rows) = ui.current_size();
+    session.view.max_visible_cards = Some(review_visible_cards(rows));
+    let mut last_cancel_key = LastCancelKey::default();
+
+    loop {
+        if termination_requested() {
+            return Ok(ReviewDecision::Cancel);
+        }
+        session.draw(renderer, cols)?;
+
+        while !tty::poll_event(Duration::from_millis(50))? {
+            if termination_requested() {
+                return Ok(ReviewDecision::Cancel);
+            }
+        }
+        let key = match tty::read_event()? {
+            Event::Key(key) => key,
+            Event::Resize(new_cols, new_rows) => {
+                let (new_cols, new_rows) = usable_size(new_cols, new_rows);
+                cols = new_cols;
+                session.view.max_visible_cards = Some(review_visible_cards(new_rows));
+                continue;
+            }
+            _ => continue,
+        };
+        if is_ctrl_c(&key) {
+            return Ok(ReviewDecision::Cancel);
+        }
+        if session.view.help_open || session.view.transcript_open {
+            // An overlay closes on the next key press, which does nothing else.
+            if key.kind == KeyEventKind::Press {
+                session.view.help_open = false;
+                session.view.transcript_open = false;
+            }
+            continue;
+        }
+        if session.view.form.is_some() {
+            session.form_key(&key);
+            continue;
+        }
+        let since_previous = last_cancel_key.since_previous(is_discard_key(&key), Instant::now());
+        let visible = renderer.selection_visible();
+        let action = review_key(
+            &key,
+            session.cards.len(),
+            session.request.allow_rerecord,
+            session.view.confirm_discard,
+            since_previous,
+        );
+        match action {
+            ReviewKey::Commit if !visible || !renderer.can_act() || termination_requested() => {}
+            ReviewKey::Commit => {
+                if let Some(decision) = session.commit() {
+                    return Ok(decision);
+                }
+            }
+            ReviewKey::Edit => {
+                renderer.clear()?;
+                guard.restore();
+                session.edit_in_editor();
+                *guard = TerminalGuard::enter(ui)?;
+                drain_pending_key_events(ui);
+                // The terminal may have been resized while the editor had it.
+                let (new_cols, new_rows) = ui.current_size();
+                cols = new_cols;
+                session.view.max_visible_cards = Some(review_visible_cards(new_rows));
+            }
+            ReviewKey::ReRecord if visible => return Ok(ReviewDecision::ReRecord),
+            ReviewKey::Discard => return Ok(ReviewDecision::Cancel),
+            ReviewKey::AskDiscard => session.view.confirm_discard = true,
+            ReviewKey::KeepReviewing => session.view.confirm_discard = false,
+            ReviewKey::Help => session.view.help_open = true,
+            // Keys that act on a card wait until the cards are on screen.
+            _ if !visible => {}
+            other => session.card_key(other),
+        }
+    }
+}
+
+impl<'a> Session<'a> {
+    fn new(items: Vec<StructuredItem>, unresolved: &[usize], request: ReviewRequest<'a>) -> Self {
+        let cards = ReviewCard::deal(
+            items,
+            unresolved,
+            request.open_tasks,
+            request.recent_findings,
+        );
+        let mut view =
+            ReviewViewState::new(request.cfg.ui.show_raw_commands, request.allow_rerecord);
+        view.audio_stages = request.audio_stages;
+        let notice = (!unresolved.is_empty()).then(|| {
+            (
+                "Some targets are no longer open in this workspace: skip them with Space or \
+                 change them with e before committing."
+                    .to_string(),
+                false,
+            )
+        });
+        Self {
+            transcript: request.transcript_preview.map(ToString::to_string),
+            base_opts: request.commit_opts.clone(),
+            request,
+            cards,
+            view,
+            notice,
+            undo: Vec::new(),
+            transcript_edited: false,
+            draft: None,
+            spelling: None,
+        }
+    }
+
+    /// The options a commit of the cards as they stand would use: no transcript after a skip,
+    /// or when the items go to different projects.
+    fn effective_opts(&self) -> CommitOptions {
+        effective_review_commit_opts(
+            &self.base_opts,
+            self.cards.iter().map(|card| &card.item),
+            self.cards.iter().any(|card| card.skipped),
+            self.request.open_tasks,
+            self.transcript_edited,
+        )
+    }
+
+    /// The items a commit would save, with the open form's draft in place of its card's item.
+    fn active_items(&self) -> Vec<StructuredItem> {
+        self.cards
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| !card.skipped)
+            .map(|(at, card)| self.shown_item(at, card).clone())
+            .collect()
+    }
+
+    fn shown_item<'s>(&'s self, at: usize, card: &'s ReviewCard) -> &'s StructuredItem {
+        match &self.draft {
+            Some(draft) if at == self.view.selected => draft,
+            _ => &card.item,
+        }
+    }
+
+    /// What a commit would save, for the line above the keys.
+    fn saving(&self, opts: &CommitOptions) -> Option<Saving> {
+        let plan = plan_batch(&self.active_items(), opts).ok()?;
+        let new_tasks = plan.items().iter().any(|item| item.kind.creates_task());
+        let has_transcript = self
+            .transcript
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        let transcript = if !new_tasks || !has_transcript {
+            TranscriptFate::Silent
+        } else if plan.options().raw_transcript.is_some() {
+            TranscriptFate::Attached
+        } else if self.base_opts.raw_transcript.is_none() {
+            TranscriptFate::SettingOff
+        } else if self.cards.iter().any(|card| card.skipped) && !self.transcript_edited {
+            TranscriptFate::Skipped
+        } else {
+            TranscriptFate::Projects
+        };
+        Some(Saving {
+            total: self.cards.len(),
+            kept: plan.items().len(),
+            transcript,
+        })
+    }
+
+    fn draw(&mut self, renderer: &mut InlineRenderer, cols: usize) -> anyhow::Result<()> {
+        let ui = self.request.ui;
+        let opts = self.effective_opts();
+        self.view.can_undo = !self.undo.is_empty();
+        self.view.spelling_offered = self.spelling.is_some();
+        self.view.transcript_cut = review_transcript_is_cut(self.transcript.as_deref(), cols);
+        self.view.summary = self.saving(&opts).map(Saving::line);
+        let (banner, informational) = match &self.notice {
+            Some((text, info)) => (Some(text.as_str()), *info),
+            None => (self.request.combined_warning, false),
+        };
+        self.view.informational = informational;
+
+        let extras: Vec<CardExtras> = self
+            .cards
+            .iter()
+            .map(|card| CardExtras::of(card, &opts))
+            .collect();
+        let card_views: Vec<_> = self
+            .cards
+            .iter()
+            .zip(&extras)
+            .enumerate()
+            .map(|(at, (card, extra))| {
+                let mut view = extra.view(card);
+                view.item = self.shown_item(at, card);
+                view
+            })
+            .collect();
+        if self.view.help_open {
+            renderer.render(&render_review_help(&self.view, &card_views, cols, ui.color))?;
+            return Ok(());
+        }
+        if self.view.transcript_open
+            && let Some(transcript) = self.transcript.as_deref()
+        {
+            renderer.render(&render_transcript_overlay(transcript, cols, ui.color))?;
+            return Ok(());
+        }
+        let repo_badge = self.request.ctx.badge_label();
+        let frame = render_review_selection(
+            self.transcript.as_deref(),
+            &card_views,
+            &opts,
+            repo_badge.as_deref(),
+            &self.view,
+            banner,
+            RenderEnv::new(ui, cols),
+        );
+        renderer.render_selection(&frame)?;
+        Ok(())
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), false));
+    }
+
+    fn inform(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), true));
+    }
+
+    /// Remember the cards as they are, so `u` can bring them back after the next change.
+    fn remember(&mut self) {
+        if self.undo.len() == UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.undo.push(Snapshot {
+            cards: self.cards.clone(),
+            selected: self.view.selected,
+            transcript: self.transcript.clone(),
+            transcript_edited: self.transcript_edited,
+        });
+    }
+
+    fn undo(&mut self) {
+        let Some(snapshot) = self.undo.pop() else {
+            self.inform("Nothing to undo yet.");
+            return;
+        };
+        self.cards = snapshot.cards;
+        self.view.selected = snapshot.selected;
+        self.view.clamp_selection(self.cards.len());
+        self.transcript = snapshot.transcript;
+        self.transcript_edited = snapshot.transcript_edited;
+        self.base_opts.raw_transcript = self.attached_transcript();
+        self.spelling = None;
+        self.inform("Undid the last change.");
+    }
+
+    /// The transcript a commit attaches before skips and projects are considered.
+    fn attached_transcript(&self) -> Option<String> {
+        let cfg = self.request.cfg;
+        if self.transcript_edited {
+            cfg.behavior
+                .annotate_transcript
+                .then(|| self.transcript.clone())
+                .flatten()
+        } else {
+            self.request.commit_opts.raw_transcript.clone()
+        }
+    }
+
+    /// Enter: the items that are not skipped, checked as the commit will check them, or `None`
+    /// with the reason in the status row.
+    fn commit(&mut self) -> Option<ReviewDecision> {
+        let mut selected: Vec<StructuredItem> = self
+            .cards
+            .iter()
+            .filter(|card| !card.skipped)
+            .map(|card| card.item.clone())
+            .collect();
+        if selected.is_empty() {
+            self.warn("All items skipped: bring one back with Space, or press Esc to cancel.");
+            return None;
+        }
+        if let Err(error) = pin_review_targets(&mut selected, self.request.open_tasks) {
+            self.warn(format!("Edit or skip the invalid item. {error}"));
+            return None;
+        }
+        match plan_batch(&selected, &self.effective_opts()) {
+            Ok(plan) => Some(ReviewDecision::Commit {
+                items: plan.items,
+                transcript: plan.options.raw_transcript,
+                review: CaptureReview::Confirmed,
+            }),
+            Err(error) => {
+                self.warn(format!("Edit or skip the invalid item. {error}"));
+                None
+            }
+        }
+    }
+
+    /// A key that acts on the selected card or on what Review shows.
+    fn card_key(&mut self, key: ReviewKey) {
+        let count = self.cards.len();
+        match key {
+            ReviewKey::SelectPrevious => {
+                self.view.select_prev(count);
+                self.notice = None;
+            }
+            ReviewKey::SelectNext => {
+                self.view.select_next(count);
+                self.notice = None;
+            }
+            ReviewKey::ToggleSkip => {
+                self.remember();
+                if let Some(card) = self.cards.get_mut(self.view.selected) {
+                    card.skipped = !card.skipped;
+                }
+                self.notice = None;
+            }
+            ReviewKey::EditFields => self.open_form(),
+            ReviewKey::ToggleType => self.toggle_type(),
+            ReviewKey::ToggleGlobal => self.toggle_global(),
+            ReviewKey::CyclePriority => self.cycle_priority(),
+            ReviewKey::Undo => self.undo(),
+            ReviewKey::RememberSpelling => self.remember_spelling(),
+            ReviewKey::ShowTranscript => {
+                if self
+                    .transcript
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty())
+                {
+                    self.view.transcript_open = true;
+                } else {
+                    self.inform("There is no transcript to show.");
+                }
+            }
+            ReviewKey::ToggleCommands => {
+                self.view.show_raw_commands = !self.view.show_raw_commands;
+            }
+            ReviewKey::CommandsMoved => {
+                self.inform("The task commands are on c now (d is done in Today and Triage).");
+            }
+            ReviewKey::Commit
+            | ReviewKey::Edit
+            | ReviewKey::ReRecord
+            | ReviewKey::Help
+            | ReviewKey::AskDiscard
+            | ReviewKey::KeepReviewing
+            | ReviewKey::Discard
+            | ReviewKey::Nothing => {}
+        }
+    }
+
+    /// The selected card when it can be changed, or `None` with the reason in the status row.
+    fn changeable(&mut self) -> Option<usize> {
+        let at = self.view.selected;
+        if self.cards.get(at)?.skipped {
+            self.inform("This item is skipped: press Space to bring it back first.");
+            return None;
+        }
+        Some(at)
+    }
+
+    fn toggle_type(&mut self) {
+        let Some(at) = self.changeable() else {
+            return;
+        };
+        let next = match self.cards[at].item.kind {
+            ItemKind::Todo => ItemKind::Finding,
+            ItemKind::Finding => ItemKind::Todo,
+            ItemKind::Complete
+            | ItemKind::Update
+            | ItemKind::Annotate
+            | ItemKind::Start
+            | ItemKind::Stop => {
+                self.inform(
+                    "Only a new task or finding switches type; press e to change this item.",
+                );
+                return;
+            }
+        };
+        self.remember();
+        self.cards[at].item.kind = next;
+        self.notice = None;
+    }
+
+    fn toggle_global(&mut self) {
+        let Some(at) = self.changeable() else {
+            return;
+        };
+        let kind = self.cards[at].item.kind;
+        if !kind.creates_task() {
+            self.inform(if kind.accepts_project() {
+                "g is for new tasks; press Tab to move this task to another project.".to_string()
+            } else {
+                format!("{} has no project.", kind_phrase(kind))
+            });
+            return;
+        }
+        self.remember();
+        let item = &mut self.cards[at].item;
+        item.project = if item.project.as_deref() == Some("") {
+            None
+        } else {
+            Some(String::new())
+        };
+        self.notice = None;
+    }
+
+    fn cycle_priority(&mut self) {
+        let Some(at) = self.changeable() else {
+            return;
+        };
+        let kind = self.cards[at].item.kind;
+        if !kind.accepts_schedule() {
+            self.inform(format!("{} has no priority.", kind_phrase(kind)));
+            return;
+        }
+        self.remember();
+        let item = &mut self.cards[at].item;
+        item.priority = match item.priority {
+            None => Some(Priority::H),
+            Some(Priority::H) => Some(Priority::M),
+            Some(Priority::M) => Some(Priority::L),
+            Some(Priority::L) => None,
+        };
+        self.notice = None;
+    }
+
+    fn remember_spelling(&mut self) {
+        let Some(correction) = self.spelling.take() else {
+            self.inform("Nothing to remember: m keeps a name or term you corrected in an edit.");
+            return;
+        };
+        let project = self.request.ctx.project.as_deref();
+        match spellings::remember(
+            self.request.state_dir,
+            &correction.spelling,
+            Some(&correction.heard),
+            project,
+        ) {
+            Ok(stored) => {
+                let scope = stored
+                    .project
+                    .as_deref()
+                    .map_or("every project".to_string(), sanitize_display_text);
+                let mut text = format!(
+                    "Remembered “{}” for {scope}.",
+                    sanitize_display_text(&stored.spelling)
+                );
+                if !self.request.cfg.behavior.remember_spellings {
+                    text.push_str(" Captures use it once behavior.remember_spellings is on.");
+                }
+                self.inform(text);
+            }
+            Err(error) => self.warn(format!("Could not remember the spelling: {error}")),
+        }
+    }
+
+    /// Offer to remember a name or term an edit corrected.
+    fn offer_spelling(&mut self, before: &str, after: &str) {
+        if let Some(found) = corrections(before, after).into_iter().next() {
+            self.inform(format!(
+                "Corrected “{}” to “{}”: press m to remember the spelling.",
+                sanitize_display_text(&found.heard),
+                sanitize_display_text(&found.spelling)
+            ));
+            self.spelling = Some(found);
+        }
+    }
+
+    /// Tab: open the selected card's fields, the first one focused.
+    fn open_form(&mut self) {
+        let Some(at) = self.changeable() else {
+            return;
+        };
+        let item = self.cards[at].item.clone();
+        let fields = CardField::offered(item.kind);
+        if fields.is_empty() {
+            self.inform(format!(
+                "{} has nothing to fill in; press e to change it.",
+                kind_phrase(item.kind)
+            ));
+            return;
+        }
+        let opts = self.effective_opts();
+        let first = fields[0];
+        self.view.form = Some(FormView {
+            editor: LineEdit::new(&field_input(
+                first,
+                &item,
+                &self.request.cfg.behavior.default_due_time,
+            )),
+            hint: field_hint(first, item.kind, &opts),
+            fields,
+            focused: 0,
+            error: None,
+        });
+        self.draft = Some(item);
+        self.notice = None;
+    }
+
+    /// A key while the form is open: typing goes to the focused field; Tab and Shift-Tab (or the
+    /// arrows) keep its value and move on, Enter saves the card, Esc leaves it as it was.
+    fn form_key(&mut self, key: &KeyEvent) {
+        let (Some(form), Some(draft)) = (self.view.form.as_mut(), self.draft.as_mut()) else {
+            return;
+        };
+        let step = match form.editor.handle(key) {
+            LineEditKey::Edited => {
+                form.error = None;
+                return;
+            }
+            LineEditKey::Moved | LineEditKey::Ignored => return,
+            LineEditKey::Cancel => {
+                self.view.form = None;
+                self.draft = None;
+                return;
+            }
+            LineEditKey::Next => Some(1),
+            LineEditKey::Previous => Some(form.fields.len() - 1),
+            LineEditKey::Submit => None,
+        };
+        let opts = effective_review_commit_opts(
+            &self.base_opts,
+            self.cards.iter().map(|card| &card.item),
+            self.cards.iter().any(|card| card.skipped),
+            self.request.open_tasks,
+            self.transcript_edited,
+        );
+        let field = form.fields[form.focused];
+        if let Err(error) = apply_field(field, draft, form.editor.text(), &opts) {
+            form.error = Some(error);
+            return;
+        }
+        form.error = None;
+        if let Some(step) = step {
+            form.focused = (form.focused + step) % form.fields.len();
+            let next = form.fields[form.focused];
+            form.editor = LineEdit::new(&field_input(
+                next,
+                draft,
+                &self.request.cfg.behavior.default_due_time,
+            ));
+            form.hint = field_hint(next, draft.kind, &opts);
+            return;
+        }
+        self.view.form = None;
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        let at = self.view.selected;
+        let before = self.cards[at].item.clone();
+        if canonical(&before, &opts) == canonical(&draft, &opts) {
+            return;
+        }
+        self.remember();
+        self.cards[at].item = draft;
+        self.notice = None;
+        let after = self.cards[at].item.description.clone();
+        self.offer_spelling(&before.description, &after);
+    }
+
+    /// `e`: every item and the transcript in the editor. Cards that come back unchanged keep
+    /// what Review knew about them; skips start over.
+    fn edit_in_editor(&mut self) {
+        let cfg = self.request.cfg;
+        let items: Vec<StructuredItem> = self.cards.iter().map(|card| card.item.clone()).collect();
+        match edit_items_in_editor(
+            self.request.state_dir,
+            &items,
+            self.transcript.as_deref(),
+            cfg.behavior.annotate_transcript,
+            &cfg.behavior.default_due_time,
+            self.request.open_tasks,
+        ) {
+            Ok(edited) => {
+                let opts = self.effective_opts();
+                self.remember();
+                let before_transcript = self.transcript.clone();
+                if edited.transcript != self.transcript {
+                    self.transcript_edited = true;
+                }
+                self.transcript = edited.transcript;
+                self.base_opts.raw_transcript = self.attached_transcript();
+                let returned = edited.items.into_iter().map(|item| (item, false)).collect();
+                let before = std::mem::take(&mut self.cards);
+                self.cards = after_editor(
+                    &before,
+                    returned,
+                    &opts,
+                    self.request.open_tasks,
+                    self.request.recent_findings,
+                );
+                self.view.clamp_selection(self.cards.len());
+                self.notice = None;
+                let descriptions = (before.len() == self.cards.len())
+                    .then(|| before.iter().zip(&self.cards))
+                    .into_iter()
+                    .flatten()
+                    .map(|(old, new)| (old.item.description.clone(), new.item.description.clone()))
+                    .chain(before_transcript.zip(self.transcript.clone()))
+                    .collect::<Vec<_>>();
+                for (old, new) in descriptions {
+                    self.offer_spelling(&old, &new);
+                    if self.spelling.is_some() {
+                        break;
+                    }
+                }
+            }
+            Err(error) => self.warn(format!("Edit error: {error}")),
+        }
+    }
+}
+
+/// An item of `kind`, as the start of a sentence in the status line.
+fn kind_phrase(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Todo => "A new task",
+        ItemKind::Finding => "A finding",
+        ItemKind::Complete => "Marking a task done",
+        ItemKind::Update => "A change to a task",
+        ItemKind::Annotate => "A note",
+        ItemKind::Start => "Starting a task",
+        ItemKind::Stop => "Stopping a task",
+    }
+}
