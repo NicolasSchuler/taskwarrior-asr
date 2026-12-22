@@ -11,13 +11,13 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use taskvoice::{
-    AsrError, AudioError, Cli, ConfigError, ConfirmationRequired, ConnectFailure, LlmError,
-    NewerFormat, TaskwarriorError, default_config_path, sanitize_display_text, style,
+    AsrError, AudioError, ConfigError, ConfirmationRequired, ConnectFailure, LlmError, NewerFormat,
+    TaskwarriorError, default_config_path, sanitize_display_text, style,
 };
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse_validated();
+    let cli = taskvoice::parse_command_line();
     // Checked before running: `init` is the only command that creates the file.
     let missing_default_config = match cli.config {
         Some(_) => None,

@@ -1,5 +1,5 @@
 //! Command-line interface: the clap definitions of every command and flag, and the validation of
-//! flag combinations clap cannot express itself ([`Cli::parse_validated`]).
+//! flag combinations clap cannot express itself ([`Cli::try_parse_validated_from`]).
 //!
 //! This module only parses; [`crate::run`] and [`crate::commands`] act on the result. The `///`
 //! comments on the clap types and their fields are the `--help` text users see, so edit them as
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::bail;
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
-use clap::error::ErrorKind;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
@@ -229,6 +229,11 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Command>,
+
+    /// What parsing changed in a value without an error, such as `-p "My Paper"` becoming project
+    /// `My-Paper`, as lines to show the user (see `normalization_notes`).
+    #[arg(skip)]
+    pub notes: Vec<String>,
 }
 
 // Variants are listed in the order `--help` shows them: setup, capture, review, reporting,
@@ -591,7 +596,7 @@ pub struct MeetingArgs {
     pub output: Option<PathBuf>,
 
     /// Target audio chunk duration in seconds for chunked transcription (overrides config).
-    #[arg(long, value_name = "SECS")]
+    #[arg(long, value_name = "SECS", value_parser = parse_count_u64, allow_negative_numbers = true)]
     pub chunk_secs: Option<u64>,
 
     /// Disable live background transcription during recording (transcribe chunks after stopping).
@@ -638,7 +643,7 @@ pub struct MeetingListArgs {
     pub all: bool,
 
     /// Maximum number of recent meetings to display.
-    #[arg(short = 'n', long, default_value_t = 20)]
+    #[arg(short = 'n', long, default_value_t = 20, value_parser = parse_count, allow_negative_numbers = true)]
     pub limit: usize,
 }
 
@@ -786,7 +791,7 @@ pub struct TriageArgs {
     pub all: bool,
 
     /// Minimum untouched age in days before a task enters triage.
-    #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
+    #[arg(long, default_value_t = 14, value_parser = parse_stale_days, allow_negative_numbers = true)]
     pub stale_days: u64,
 }
 
@@ -904,7 +909,7 @@ pub struct FindingsArgs {
     pub all: bool,
 
     /// Maximum number of recent findings to display.
-    #[arg(short = 'n', long, default_value_t = 25)]
+    #[arg(short = 'n', long, default_value_t = 25, value_parser = parse_count, allow_negative_numbers = true)]
     pub limit: usize,
 }
 
@@ -916,14 +921,14 @@ pub struct StatusArgs {
 
     /// Stay silent when status was already shown for this repository within this window:
     /// `30s`, `60m`, `2h`, or a bare number of minutes (`30` = 30 minutes).
-    #[arg(long, value_name = "DURATION", value_parser = parse_cooldown_flag)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_cooldown_flag, allow_negative_numbers = true)]
     pub cooldown: Option<u64>,
 }
 
 #[derive(Debug, Args)]
 pub struct DigestArgs {
     /// Lookback window in days.
-    #[arg(long, default_value_t = 7, value_parser = parse_lookback)]
+    #[arg(long, default_value_t = 7, value_parser = parse_lookback, allow_negative_numbers = true)]
     pub since: u64,
 
     /// Include all projects instead of only the active repository.
@@ -940,7 +945,7 @@ pub struct DigestArgs {
 pub struct StandupArgs {
     /// Report what was done since this day instead of since the last working day: `YYYY-MM-DD`,
     /// `yesterday`, or a number of days ago (`3` or `3d`).
-    #[arg(long, value_name = "DAY", value_parser = parse_standup_since)]
+    #[arg(long, value_name = "DAY", value_parser = parse_standup_since, allow_negative_numbers = true)]
     pub since: Option<StandupSince>,
 
     /// Include all projects instead of only the active repository.
@@ -967,6 +972,9 @@ impl StandupSince {
 
 fn parse_standup_since(raw: &str) -> Result<StandupSince, String> {
     let raw = raw.trim();
+    if is_negative_number(raw.strip_suffix(['d', 'D']).unwrap_or(raw)) {
+        return Err(NEGATIVE.into());
+    }
     if raw.eq_ignore_ascii_case("yesterday") {
         return Ok(StandupSince::DaysAgo(1));
     }
@@ -983,11 +991,11 @@ fn parse_standup_since(raw: &str) -> Result<StandupSince, String> {
 #[derive(Debug, Args)]
 pub struct PerfArgs {
     /// Maximum records after applying --since (0 means no limit).
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = 50, value_parser = parse_count, allow_negative_numbers = true)]
     pub last: usize,
 
     /// Only include records from the last N days (0 starts at the current instant).
-    #[arg(long, value_name = "DAYS", value_parser = parse_lookback)]
+    #[arg(long, value_name = "DAYS", value_parser = parse_lookback, allow_negative_numbers = true)]
     pub since: Option<u64>,
 }
 
@@ -1165,7 +1173,7 @@ pub struct ContextArgs {
     pub no_findings: bool,
 
     /// Maximum number of recent findings to include.
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = 15, value_parser = parse_count, allow_negative_numbers = true)]
     pub findings_limit: usize,
 }
 
@@ -1302,6 +1310,9 @@ const COOLDOWN_FORMS: &str =
 
 /// Clap value parser for `status --cooldown`, in seconds.
 pub fn parse_cooldown_flag(raw: &str) -> Result<u64, String> {
+    if is_negative_number(raw) {
+        return Err(NEGATIVE.into());
+    }
     if raw.trim().is_empty() {
         return Err(format!("invalid duration ``: {COOLDOWN_FORMS}"));
     }
@@ -1332,10 +1343,49 @@ pub(crate) fn lookback_cutoff(days: u64) -> anyhow::Result<DateTime<Utc>> {
 }
 
 fn parse_lookback(raw: &str) -> Result<u64, String> {
+    if is_negative_number(raw) {
+        return Err(NEGATIVE.into());
+    }
     let days = raw
         .parse::<u64>()
         .map_err(|_| "expected a nonnegative number of days")?;
     lookback_cutoff(days).map_err(|err| err.to_string())?;
+    Ok(days)
+}
+
+/// The message for a negative number given to a flag that counts something. The flags accept
+/// negative numbers (`allow_negative_numbers`) only to say this, instead of clap's "unexpected
+/// argument '-1'".
+const NEGATIVE: &str = "must be 0 or more";
+
+fn is_negative_number(raw: &str) -> bool {
+    raw.trim()
+        .strip_prefix('-')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Clap value parser for a count: a whole number of 0 or more.
+fn parse_count(raw: &str) -> Result<usize, String> {
+    parse_count_u64(raw).and_then(|n| usize::try_from(n).map_err(|_| "is too large".to_string()))
+}
+
+/// [`parse_count`] for a `u64`.
+fn parse_count_u64(raw: &str) -> Result<u64, String> {
+    if is_negative_number(raw) {
+        return Err(NEGATIVE.into());
+    }
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| "expected a whole number of 0 or more".to_string())
+}
+
+/// Clap value parser for `triage --stale-days`: a count of days Taskwarrior's date filter can
+/// still subtract.
+fn parse_stale_days(raw: &str) -> Result<u64, String> {
+    let days = parse_count_u64(raw)?;
+    if days > i64::MAX as u64 {
+        return Err("is too large".into());
+    }
     Ok(days)
 }
 
@@ -1344,23 +1394,29 @@ fn parse_project(raw: &str) -> Result<String, String> {
 }
 
 impl Cli {
-    /// Parse the process arguments like [`Parser::parse`], and also reject flag combinations
-    /// that clap cannot express (see `Cli::flag_problem`) with a usage error.
-    pub fn parse_validated() -> Self {
-        Self::try_parse_validated_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
-    }
-
-    /// [`Cli::parse_validated`] for an explicit argument list, returning the usage error.
+    /// Parse `args` like [`Parser::try_parse_from`], and also reject flag combinations that clap
+    /// cannot express (see `Cli::flag_problem`) with a usage error. [`crate::parse_command_line`]
+    /// parses the process arguments with it.
     pub fn try_parse_validated_from<I, T>(args: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
         let mut cmd = Self::command();
-        let matches = cmd
-            .try_get_matches_from_mut(args)
-            .map_err(|err| explain_empty_config_env(err, &mut cmd))?;
-        let cli = Self::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
+        let matches = match cmd.try_get_matches_from_mut(&args) {
+            Ok(matches) => matches,
+            Err(err) if suggests_hidden_alias(&err) => {
+                // `--focus` stays accepted for older scripts, but suggesting it for a typo
+                // (`today --bogus`) names a flag the help does not show, with a usage line for
+                // `--instructions`. Parse again without it for the error to show.
+                let mut without = Self::command().mut_arg("instructions", |arg| arg.alias(None));
+                return Err(without.try_get_matches_from_mut(&args).err().unwrap_or(err));
+            }
+            Err(err) => return Err(explain_empty_config_env(err, &mut cmd)),
+        };
+        let mut cli = Self::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
+        cli.notes = normalization_notes(&matches);
         if let Some(problem) = cli.flag_problem(&matches) {
             // Show the usage of the (sub)command the problem was found in.
             let mut names = Vec::new();
@@ -1558,6 +1614,148 @@ fn command_path(matches: &ArgMatches) -> String {
     } else {
         names.join(" ")
     }
+}
+
+/// Whether clap suggests `--focus`, the hidden alias of `-i/--instructions` kept for scripts
+/// written for 0.1.1, for an argument it does not know.
+fn suggests_hidden_alias(err: &clap::Error) -> bool {
+    err.kind() == ErrorKind::UnknownArgument
+        && matches!(
+            err.get(ContextKind::SuggestedArg),
+            Some(ContextValue::String(suggested)) if suggested.starts_with("--focus")
+        )
+}
+
+/// The values parsing changed without an error, described for the user: a project or tag with
+/// spaces, capitals or a leading `+` is saved in the form Taskwarrior takes, and saying so keeps
+/// `-p "My Paper"` from silently becoming project `My-Paper`.
+fn normalization_notes(matches: &ArgMatches) -> Vec<String> {
+    // (argument ID, global, what it names, its value parser, the part not worth a note)
+    type Check = (
+        &'static str,
+        bool,
+        &'static str,
+        fn(&str) -> Option<String>,
+        fn(&str) -> &str,
+    );
+    const CHECKS: [Check; 4] = [
+        ("project", true, "project", sanitize_project, str::trim),
+        (
+            "lock_project",
+            false,
+            "project",
+            sanitize_project,
+            str::trim,
+        ),
+        ("tags", false, "tag", sanitize_tag, tag_as_typed),
+        ("tag", false, "tag", sanitize_tag, tag_as_typed),
+    ];
+    fn tag_as_typed(raw: &str) -> &str {
+        raw.trim().trim_start_matches(['+', '#'])
+    }
+    let mut notes = Vec::new();
+    let mut level = Some(matches);
+    while let Some(current) = level {
+        let root = std::ptr::eq(current, matches);
+        for (id, global, noun, sanitize, as_typed) in CHECKS {
+            // Clap copies a global flag's value to every level: read it once, at the top.
+            if (global && !root)
+                || !current.ids().any(|known| known.as_str() == id)
+                || current.value_source(id) != Some(ValueSource::CommandLine)
+            {
+                continue;
+            }
+            let Ok(Some(raw)) = current.try_get_raw(id) else {
+                continue;
+            };
+            for raw in raw.filter_map(|value| value.to_str()) {
+                if let Some(saved) = sanitize(raw)
+                    && saved != as_typed(raw)
+                {
+                    notes.push(format!("{noun} `{}` is saved as `{saved}`", raw.trim()));
+                }
+            }
+        }
+        level = current.subcommand().map(|(_, sub)| sub);
+    }
+    notes.dedup();
+    notes
+}
+
+/// Words typed where a command belongs, such as `taskvoice "send the draft tomorrow"`, which
+/// were most likely meant for `taskvoice text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FreeText {
+    /// The words as one line, for the question and the hint.
+    pub(crate) text: String,
+    /// The same command line with `text` in front of the words.
+    pub(crate) as_text_command: Vec<OsString>,
+}
+
+impl FreeText {
+    /// `err` with a tip naming the `taskvoice text` command that captures these words, for when
+    /// there is no terminal to ask on.
+    pub(crate) fn with_hint(&self, mut err: clap::Error) -> clap::Error {
+        let tip = format!(
+            "to turn these words into tasks, run `taskvoice text {}`",
+            shell_word(&crate::ui::sanitize_display_text(&self.text))
+        );
+        err.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(vec![tip.into()]),
+        );
+        err
+    }
+}
+
+/// `text` as one shell word: unchanged when the shell would read it so, else in single quotes.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-+@%,:=".contains(c));
+    if plain {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// The free text in `args` that `err` (from parsing `args`) refused as an unknown command, or
+/// `None` when it is a mistyped command: clap suggested a command, the word stands alone, or it
+/// starts a list of flags. A sentence in one argument (it has a space) counts, as do three or
+/// more plain words.
+pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText> {
+    if err.kind() != ErrorKind::InvalidSubcommand
+        || err.get(ContextKind::SuggestedSubcommand).is_some()
+    {
+        return None;
+    }
+    let Some(ContextValue::String(first)) = err.get(ContextKind::InvalidSubcommand) else {
+        return None;
+    };
+    let at = args
+        .iter()
+        .skip(1)
+        .position(|arg| arg.to_str() == Some(first.as_str()))?
+        + 1;
+    let words: Vec<&str> = args[at..].iter().map_while(|arg| arg.to_str()).collect();
+    let plain_words = words
+        .iter()
+        .take_while(|word| !word.starts_with('-'))
+        .count();
+    let sentence = first.trim().contains(char::is_whitespace);
+    if !sentence && plain_words < 3 {
+        return None;
+    }
+    let text = words[..plain_words.max(1)].join(" ");
+    let mut as_text_command = args[..at].to_vec();
+    as_text_command.push("text".into());
+    as_text_command.extend_from_slice(&args[at..]);
+    Some(FreeText {
+        text,
+        as_text_command,
+    })
 }
 
 /// The flags declared by `A` itself (not global ones) that were given on the command line, as
@@ -1901,6 +2099,134 @@ mod tests {
             cmd.get_subcommands().for_each(check);
         }
         check(&Cli::command());
+    }
+
+    #[test]
+    fn a_typo_never_suggests_the_hidden_focus_flag_which_still_parses() {
+        let err = rejection(&["today", "--bogus"]);
+        assert!(!err.contains("--focus"), "{err}");
+        assert!(!err.contains("--instructions"), "{err}");
+        assert!(err.contains("Usage: taskvoice today"), "{err}");
+        assert_eq!(parse(&["today", "--bogus"]).unwrap_err().exit_code(), 2);
+        // Scripts written for 0.1.1 keep working.
+        let cli = parse(&["text", "--focus", "only bugs", "fix crash"]).unwrap();
+        assert_eq!(cli.instructions.as_deref(), Some("only bugs"));
+        // Other suggestions stay.
+        let err = rejection(&["findings", "--verbos"]);
+        assert!(err.contains("--verbose"), "{err}");
+    }
+
+    #[test]
+    fn negative_counts_name_the_rule_instead_of_an_unexpected_argument() {
+        for args in [
+            &["triage", "--stale-days", "-1"][..],
+            &["findings", "-n", "-3"],
+            &["meeting", "list", "--limit", "-1"],
+            &["perf", "--last", "-1"],
+            &["perf", "--since", "-2"],
+            &["digest", "--since", "-7"],
+            &["context", "--findings-limit", "-1"],
+            &["standup", "--since", "-3"],
+            &["status", "--cooldown", "-5"],
+            &["meeting", "--chunk-secs", "-30"],
+        ] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+            let err = err.to_string();
+            assert!(err.contains("must be 0 or more"), "{args:?}: {err}");
+            assert!(!err.contains("unexpected argument"), "{args:?}: {err}");
+        }
+        let err = rejection(&["triage", "--stale-days", "soon"]);
+        assert!(err.contains("whole number"), "{err}");
+        match parse(&["triage", "--stale-days", "0"]).unwrap().command {
+            Some(Command::Triage(args)) => assert_eq!(args.stale_days, 0),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_project_or_tag_saved_in_another_form_is_reported() {
+        let cli = parse(&[
+            "add",
+            "-p",
+            "My Paper",
+            "x",
+            "-t",
+            "Deep Learning",
+            "-t",
+            "+gpu",
+        ])
+        .unwrap();
+        assert_eq!(cli.project.as_deref(), Some("My-Paper"));
+        assert_eq!(
+            cli.notes,
+            [
+                "project `My Paper` is saved as `My-Paper`",
+                "tag `Deep Learning` is saved as `deep_learning`",
+            ]
+        );
+        // Given after the command, a global flag is reported once.
+        let cli = parse(&["status", "--project", "a b"]).unwrap();
+        assert_eq!(cli.notes, ["project `a b` is saved as `a-b`"]);
+        let cli = parse(&["mcp", "--lock-project", "Team X"]).unwrap();
+        assert_eq!(cli.notes, ["project `Team X` is saved as `Team-X`"]);
+        for args in [
+            &["add", "x", "-p", "paper.ablation", "-t", "gpu"][..],
+            &["findings", "-t", "#opt"],
+            &["today"],
+        ] {
+            assert!(parse(args).unwrap().notes.is_empty(), "{args:?}");
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        std::iter::once("taskvoice")
+            .chain(list.iter().copied())
+            .map(OsString::from)
+            .collect()
+    }
+
+    fn free_text_of(list: &[&str]) -> Option<FreeText> {
+        let args = args(list);
+        let err = Cli::try_parse_validated_from(&args).unwrap_err();
+        free_text(&err, &args)
+    }
+
+    #[test]
+    fn a_sentence_where_a_command_belongs_is_free_text_and_a_typo_is_not() {
+        let found = free_text_of(&["send the draft tomorrow"]).unwrap();
+        assert_eq!(found.text, "send the draft tomorrow");
+        let cli = Cli::try_parse_validated_from(&found.as_text_command).unwrap();
+        match cli.command {
+            Some(Command::Text(args)) => assert_eq!(args.input, ["send the draft tomorrow"]),
+            other => panic!("{other:?}"),
+        }
+
+        // Global flags before it stay; three plain words count as a sentence too.
+        let found = free_text_of(&["-p", "paper", "email", "the", "reviewers"]).unwrap();
+        assert_eq!(found.text, "email the reviewers");
+        let cli = Cli::try_parse_validated_from(&found.as_text_command).unwrap();
+        assert_eq!(cli.project.as_deref(), Some("paper"));
+        assert!(matches!(cli.command, Some(Command::Text(_))));
+
+        // A mistyped command keeps clap's suggestion and is never sent anywhere.
+        for typo in [
+            &["tody"][..],
+            &["tody", "--all"],
+            &["standpu"],
+            &["fidnings", "lr", "diverged"],
+            &["xyz"],
+            &["xyz", "abc"],
+        ] {
+            assert_eq!(free_text_of(typo), None, "{typo:?}");
+        }
+        let err = Cli::try_parse_validated_from(args(&["tody"]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("a similar subcommand exists: 'today'"),
+            "{err}"
+        );
     }
 
     #[test]

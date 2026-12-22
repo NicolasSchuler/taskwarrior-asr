@@ -189,7 +189,7 @@ A `--yes` capture that the LLM could not structure also prints this document, wi
 | --- | --- |
 | 0 | Success. Also when you discard in the full-screen UI or answer no at the `Commit? [Y/n/e]` prompt, when a recording is dropped as silent ("Nothing heard"), and for a `--dry-run` preview |
 | 1 | Any error, including a refusal to commit without `--yes`, a `--yes` capture or meeting the LLM could not structure (without `--allow-fallback`) and a failing `doctor` check. Also an interactive command stopped by SIGTERM, SIGHUP or SIGINT, or by closing its terminal (see below) |
-| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `record --dry-run` without `--file`, `--clipboard` with `--yes`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`). Also an empty `TASKVOICE_CONFIG` |
+| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `record --dry-run` without `--file`, `--clipboard` with `--yes`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`), a negative number for a count (`triage --stale-days -1`: "must be 0 or more"), and words where a command belongs (`taskvoice "send the draft"`, which a terminal offers to capture with `text` instead). Also an empty `TASKVOICE_CONFIG` |
 
 ### Signals
 

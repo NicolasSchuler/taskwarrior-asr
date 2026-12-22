@@ -170,8 +170,59 @@ use application::questions::run_ask_flow;
 use application::require_confirmation_possible;
 use application::retry::run_retry_flow;
 use std::env;
-use std::io::{self, Write};
+use std::ffi::OsString;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+
+/// Parse the process arguments, or end the process with clap's usage error (exit code 2) or
+/// output (`--help`, `--version`). Words typed where a command belongs (`taskvoice "send the
+/// draft tomorrow"`) go to `taskvoice text` once the user agrees on a terminal; without one they
+/// stay a usage error, with a tip naming that command. A mistyped command keeps clap's
+/// suggestion and is never sent to a model.
+pub fn parse_command_line() -> Cli {
+    let args: Vec<OsString> = env::args_os().collect();
+    let err = match Cli::try_parse_validated_from(&args) {
+        Ok(cli) => return cli,
+        Err(err) => err,
+    };
+    let Some(free) = cli::free_text(&err, &args) else {
+        err.exit()
+    };
+    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+        free.with_hint(err).exit()
+    }
+    match ask_to_capture_free_text(&free.text) {
+        Ok(true) => {
+            Cli::try_parse_validated_from(&free.as_text_command).unwrap_or_else(|err| err.exit())
+        }
+        _ => {
+            eprintln!("Nothing was captured; `taskvoice --help` lists the commands.");
+            std::process::exit(2)
+        }
+    }
+}
+
+/// Ask whether `text`, typed where a command belongs, should be captured with `taskvoice text`.
+/// Enter or yes agrees; anything else, the end of input or a closed terminal declines.
+fn ask_to_capture_free_text(text: &str) -> io::Result<bool> {
+    let mut err = io::stderr().lock();
+    write!(
+        err,
+        "\"{}\" is not a command. Turn it into tasks with `taskvoice text`? [Y/n] ",
+        sanitize_display_text(text)
+    )?;
+    err.flush()?;
+    drop(err);
+    let answer = ui::input::read_prompt_line()?;
+    if answer.is_empty() {
+        eprintln!();
+        return Ok(false);
+    }
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    ))
+}
 
 /// Run the command `cli` describes. `notify_out` receives whether notifications are enabled
 /// (config and `--no-notify`), so the caller can notify about an error the same way.
@@ -179,6 +230,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     shutdown::begin_run();
     let policy = cli.policy();
     if policy.before_config {
+        report_notes(&cli, UiContext::detect(cli.plain, cli.json, false));
         return run_before_config(&cli, policy.signals).await;
     }
 
@@ -196,6 +248,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         ..OutputMode::of(&cli)
     };
     report_config_warnings(&loaded.warnings, &cli, &state, ui);
+    report_notes(&cli, ui);
     let notify_enabled = cfg.behavior.notify && !cli.no_notify;
     *notify_out = notify_enabled;
 
@@ -486,6 +539,22 @@ fn report_config_warnings(warnings: &[String], cli: &Cli, state_dir: &Path, ui: 
             }
         }
         ConfigWarningDestination::NotPrinted => {}
+    }
+}
+
+/// Say how parsing changed a value (`Cli::notes`), on stderr where config warnings go, so a
+/// project typed as `My Paper` is not silently saved as `My-Paper`. Not in the hotkey worker,
+/// whose `toggle` already said it.
+fn report_notes(cli: &Cli, ui: UiContext) {
+    if config_warning_destination(cli) != ConfigWarningDestination::Stderr {
+        return;
+    }
+    for note in &cli.notes {
+        eprintln!(
+            "{} {}",
+            style::dim(ui.color, "note:"),
+            sanitize_display_text(note)
+        );
     }
 }
 

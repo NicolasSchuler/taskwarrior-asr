@@ -1623,3 +1623,42 @@ async fn the_single_task_fallback_names_the_settings_that_fix_it() {
     });
     assert!(env.export().is_empty());
 }
+
+#[test]
+fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+
+    // No: nothing is captured or sent.
+    let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
+    term.wait_until("\"Email reviewers by Friday\" is not a command");
+    term.master().write_all(b"n\r").unwrap();
+    let (status, output) = term.output_until_exit();
+    assert_eq!(status.code(), Some(2), "{output:?}");
+    assert!(output.contains("Nothing was captured"), "{output:?}");
+
+    // A closed terminal at the question declines too.
+    let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
+    term.wait_until("[Y/n]");
+    term.hang_up();
+    let status = term
+        .exit_within(HANG_UP_EXIT)
+        .expect("the question ends when its terminal closes");
+    // Ended by the hang-up signal itself: nothing was started that needs saving.
+    assert!(!status.success(), "{status}");
+    assert!(env.export().is_empty());
+
+    // Enter: the words go to `taskvoice text` and its Review.
+    let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
+    term.wait_until("[Y/n]");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("kept your words as one task");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("saved word for word");
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
+}

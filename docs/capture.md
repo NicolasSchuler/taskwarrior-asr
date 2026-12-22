@@ -58,6 +58,8 @@ Use this in a terminal to skip transcription and open Review.
 taskvoice text "Send the draft tomorrow. The editor needs a PDF."
 ```
 
+Typing the words without `text` (`taskvoice "Send the draft tomorrow"`) asks first whether to capture them as text; Enter agrees. A mistyped command (`taskvoice tody`) only gets the suggestion of the command you meant, and nothing is sent. Without a terminal to ask on, the words are an error that names the `taskvoice text` command to run (exit code 2).
+
 > **Piped input saves automatically.** With no text arguments, `taskvoice text` reads from standard input. A pipe requires `--yes`, which lets the model’s proposals change Taskwarrior without your review. See [running without a terminal](scripting.md#running-without-a-terminal).
 
 ## Capture from an audio file
