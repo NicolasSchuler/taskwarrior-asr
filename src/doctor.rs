@@ -31,7 +31,7 @@ use crate::config::{
 };
 use crate::http::{ConnectFailure, diagnostic_origin};
 use crate::install::IntegrationStatus;
-use crate::llm::{LlmClient, LlmError};
+use crate::llm::{LlmClient, LlmError, StructuredOutput};
 use crate::poll_cancel_key;
 use crate::recovery::failed_captures_hint;
 use crate::recovery::store::count_failed_captures;
@@ -854,11 +854,54 @@ async fn check_llm_server(cfg: LlmConfig) -> Verdict {
 /// Send the minimal JSON-mode chat request with the configured model.
 async fn check_llm(client: &LlmClient, cfg: &LlmConfig) -> Verdict {
     match client.doctor_check().await {
-        Ok(msg) => Verdict::new(
-            CheckStatus::Pass,
-            format!("{msg} via {}", diagnostic_origin(&client.chat_url())),
-        ),
+        Ok(msg) => {
+            let verdict = Verdict::new(
+                CheckStatus::Pass,
+                format!("{msg} via {}", diagnostic_origin(&client.chat_url())),
+            );
+            with_structured_output(client, cfg, verdict).await
+        }
         Err(e) => llm_failure(&e, cfg),
+    }
+}
+
+/// `verdict` with what the server does with `llm.response_format` when it is on: follows it,
+/// ignores it, or refuses it (captures then send requests without it).
+async fn with_structured_output(client: &LlmClient, cfg: &LlmConfig, verdict: Verdict) -> Verdict {
+    let Some(found) = client.probe_structured_output().await else {
+        return verdict;
+    };
+    let format = cfg.response_format.as_str();
+    let turn_off = || Some(set_command(ProviderSection::Llm, "response_format", "off"));
+    let summary = &verdict.summary;
+    match found {
+        Ok(StructuredOutput::Followed) => Verdict::new(
+            verdict.status,
+            format!("{summary}; follows response_format {format}"),
+        ),
+        Ok(StructuredOutput::Ignored) => Verdict::new(
+            CheckStatus::Warn,
+            format!("{summary}; ignores response_format {format}"),
+        )
+        .fix(
+            "replies are still checked, but the setting gains nothing here; turn it off",
+            turn_off(),
+        ),
+        Ok(StructuredOutput::Refused) => Verdict::new(
+            CheckStatus::Warn,
+            format!("{summary}; refuses response_format {format}"),
+        )
+        .fix(
+            "each run sends the request again without it; turn it off or try json_object",
+            turn_off(),
+        ),
+        Err(e) => Verdict::new(
+            CheckStatus::Warn,
+            format!(
+                "{summary}; response_format {format} not checked: {}",
+                e.summary()
+            ),
+        ),
     }
 }
 

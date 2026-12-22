@@ -265,6 +265,45 @@ pub struct LlmConfig {
     /// Default none.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_body: BTreeMap<String, serde_json::Value>,
+    /// See [`ResponseFormat`]. Default `off`. Env: `TASKVOICE_LLM_RESPONSE_FORMAT`.
+    pub response_format: ResponseFormat,
+}
+
+/// Whether structuring and meeting requests ask the server for JSON (`llm.response_format`).
+/// When on, those requests also carry `max_tokens`, generous for the prompt, and a reply cut
+/// off by it is requested once more without it. A server that answers 400 or 422 is asked
+/// again without `max_tokens`, then without `response_format`, and the process remembers what
+/// it refused. Every reply is validated either way.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Ask for JSON in the prompt only, as before.
+    #[default]
+    Off,
+    /// Send `response_format: {"type": "json_object"}`: any JSON object.
+    JsonObject,
+    /// Send `response_format: {"type": "json_schema", ...}` with the shape of each reply.
+    JsonSchema,
+}
+
+impl ResponseFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "json_object" => Some(Self::JsonObject),
+            "json_schema" => Some(Self::JsonSchema),
+            _ => None,
+        }
+    }
+
+    /// The setting's value as written in the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::JsonObject => "json_object",
+            Self::JsonSchema => "json_schema",
+        }
+    }
 }
 
 impl Default for LlmConfig {
@@ -279,6 +318,7 @@ impl Default for LlmConfig {
             disable_thinking: false,
             instructions: None,
             extra_body: BTreeMap::new(),
+            response_format: ResponseFormat::Off,
         }
     }
 }
@@ -590,6 +630,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
     ("llm.reasoning_effort", "TASKVOICE_LLM_REASONING_EFFORT"),
     ("llm.disable_thinking", "TASKVOICE_LLM_DISABLE_THINKING"),
     ("llm.instructions", "TASKVOICE_LLM_INSTRUCTIONS"),
+    ("llm.response_format", "TASKVOICE_LLM_RESPONSE_FORMAT"),
     ("audio.device", "TASKVOICE_AUDIO_DEVICE"),
     ("audio.sample_rate", "TASKVOICE_AUDIO_SAMPLE_RATE"),
     (
@@ -1056,6 +1097,7 @@ impl Config {
                 disable_thinking: true,
                 instructions: Some("only deadlines".into()),
                 extra_body: BTreeMap::from([("top_p".into(), serde_json::json!(0.9))]),
+                response_format: ResponseFormat::JsonSchema,
             },
             audio: AudioConfig {
                 device: Some("USB mic".into()),
@@ -1192,6 +1234,15 @@ impl Config {
             parse_bool,
         ) {
             self.llm.disable_thinking = v;
+        }
+        if let Some(v) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_LLM_RESPONSE_FORMAT",
+            "off, json_object or json_schema",
+            ResponseFormat::parse,
+        ) {
+            self.llm.response_format = v;
         }
         if let Some(v) = env_lookup("TASKVOICE_LLM_INSTRUCTIONS") {
             let trimmed = v.trim();
@@ -1744,7 +1795,9 @@ impl Config {
                     .map(|term| toml::Value::String(term.to_string()))
                     .collect(),
             ),
-            _ if setting == "ui.overlay_exit" => toml::Value::String(trimmed.to_ascii_lowercase()),
+            _ if matches!(setting, "ui.overlay_exit" | "llm.response_format") => {
+                toml::Value::String(trimmed.to_ascii_lowercase())
+            }
             _ => toml::Value::String(trimmed.to_string()),
         };
         if trimmed.is_empty() && !matches!(kind, toml::Value::Array(_)) {
@@ -1754,6 +1807,9 @@ impl Config {
         }
         match setting {
             "ui.overlay_exit" if OverlayExit::parse(trimmed).is_none() => return Err(expected()),
+            "llm.response_format" if ResponseFormat::parse(trimmed).is_none() => {
+                return Err(expected());
+            }
             "behavior.default_due_time" if parse_time_of_day(trimmed).is_none() => {
                 return Err(format!(
                     "`behavior.default_due_time` must be {TIME_OF_DAY_FORMS}"
@@ -1982,7 +2038,13 @@ impl TomlSchema {
     pub(crate) fn config() -> Self {
         Self::new(
             &Config::all_fields_exemplar(),
-            &[("ui.overlay_exit", "one of `notify`, `pause`, `instant`")],
+            &[
+                ("ui.overlay_exit", "one of `notify`, `pause`, `instant`"),
+                (
+                    "llm.response_format",
+                    "one of `off`, `json_object`, `json_schema`",
+                ),
+            ],
             "`taskvoice config example` shows every setting",
         )
     }

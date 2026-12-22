@@ -3,7 +3,8 @@
 use crate::domain::{ItemKind, StructuredItem};
 
 use super::prompt::{STATIC_STRUCTURING_SYSTEM_PROMPT, capture_prompt};
-use super::transport::RequestStats;
+use super::schema::ReplyShape;
+use super::transport::{ChatPrompt, RequestStats};
 use super::validation::parse_and_validate_items_opt;
 use super::{LlmClient, LlmError, StructureOutcome, WorkspaceSnapshot};
 
@@ -21,9 +22,12 @@ impl LlmClient {
         let prompt = capture_prompt(transcript, ctx);
         let mut stats = RequestStats::default();
         let reply = self.complete_validated(
-            STATIC_STRUCTURING_SYSTEM_PROMPT,
-            &prompt.user,
-            STRUCTURING_TEMPERATURE,
+            ChatPrompt {
+                system: STATIC_STRUCTURING_SYSTEM_PROMPT,
+                user: &prompt.user,
+                temperature: STRUCTURING_TEMPERATURE,
+                shape: Some(ReplyShape::Capture),
+            },
             |reply| parse_and_validate_items_opt(reply, &ctx.default_due_time, Some(&prompt.targets)),
             |err| format!(
                 "Your previous JSON output failed validation: {err}\n\

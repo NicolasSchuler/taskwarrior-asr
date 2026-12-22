@@ -3,7 +3,8 @@
 use super::prompt::{
     STATIC_MEETING_MAP_PROMPT, STATIC_MEETING_SYSTEM_PROMPT, instructions, meeting_prompt,
 };
-use super::transport::RequestStats;
+use super::schema::ReplyShape;
+use super::transport::{ChatPrompt, RequestStats};
 use super::validation::{parse_and_validate_meeting_analysis_opt, validate_map_segment_reply};
 use super::{
     LlmClient, LlmError, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome,
@@ -62,9 +63,12 @@ impl LlmClient {
         // This selection is based on the text the model actually sees, including after reduction.
         let prompt = meeting_prompt(effective_input, meeting_ctx, ctx);
         let result = self.complete_validated(
-            STATIC_MEETING_SYSTEM_PROMPT,
-            &prompt.user,
-            MEETING_TEMPERATURE,
+            ChatPrompt {
+                system: STATIC_MEETING_SYSTEM_PROMPT,
+                user: &prompt.user,
+                temperature: MEETING_TEMPERATURE,
+                shape: Some(ReplyShape::Meeting),
+            },
             |reply| parse_and_validate_meeting_analysis_opt(reply, &ctx.default_due_time,
                 meeting_ctx.title_hint.as_deref(), Some(&prompt.targets)),
             |err| format!(
@@ -114,9 +118,12 @@ impl LlmClient {
                 "Segment {number} of {count} (attendees: {attendees}; vocabulary: {vocabulary}):{custom}\n\n{segment}"
             );
             let json = self.complete_validated(
-                STATIC_MEETING_MAP_PROMPT,
-                &user,
-                MEETING_MAP_TEMPERATURE,
+                ChatPrompt {
+                    system: STATIC_MEETING_MAP_PROMPT,
+                    user: &user,
+                    temperature: MEETING_MAP_TEMPERATURE,
+                    shape: Some(ReplyShape::MeetingSegment),
+                },
                 validate_map_segment_reply,
                 |err| format!(
                     "Your segment summary failed JSON validation: {err}\nReturn ONLY a valid JSON object with `segment_summary`, `key_decisions`, `discussion_topics`, `open_questions`, and `candidate_actions`."

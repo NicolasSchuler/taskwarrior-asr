@@ -8,6 +8,7 @@ mod capture;
 mod meeting;
 mod prompt;
 mod question;
+mod schema;
 mod transport;
 mod validation;
 
@@ -23,7 +24,7 @@ use crate::http::{ConnectFailure, attempts_note};
 use crate::taskwarrior::TwTask;
 
 pub use meeting::split_transcript_segments;
-pub use transport::LlmClient;
+pub use transport::{LlmClient, StructuredOutput};
 pub use validation::{
     extract_json_object, parse_and_validate_items, parse_and_validate_items_in_snapshot,
     parse_and_validate_meeting_analysis, parse_and_validate_meeting_analysis_in_snapshot,

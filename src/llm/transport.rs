@@ -1,14 +1,17 @@
 //! Chat request and response envelopes, usage accounting and a single repair attempt.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{LlmConfig, merge_extra_body};
+use crate::config::{LlmConfig, ResponseFormat, merge_extra_body};
 use crate::http::{
     ConnectFailure, RequestError, RetryPolicy, build_http_client, diagnostic_origin, request,
 };
 
+use super::schema::ReplyShape;
 use super::{LlmError, TokenUsage, extract_json_object};
 
 /// One message of a chat-completions request (`role` is `system`, `user` or `assistant`).
@@ -36,6 +39,73 @@ struct ChatRequest<'a> {
     reasoning_effort: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
+    /// Sent only when `llm.response_format` is on and the server has not refused it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
+    /// Sent with `response_format`; see [`reply_token_bound`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+}
+
+/// One chat request's prompt: the messages' text, the sampling temperature and, for replies
+/// with a known JSON shape, that shape.
+pub(super) struct ChatPrompt<'a> {
+    pub system: &'a str,
+    pub user: &'a str,
+    pub temperature: f32,
+    pub shape: Option<ReplyShape>,
+}
+
+/// What a server refused of the structured-output fields, learned from 400 and 422 answers and
+/// kept for the life of the process: each step leaves out one more field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OutputFields {
+    /// `response_format` and `max_tokens`.
+    Both = 0,
+    /// `response_format` only.
+    WithoutBound = 1,
+    /// Neither, as with `llm.response_format = "off"`.
+    Neither = 2,
+}
+
+impl OutputFields {
+    fn load(level: &AtomicU8) -> Self {
+        match level.load(Ordering::Relaxed) {
+            0 => Self::Both,
+            1 => Self::WithoutBound,
+            _ => Self::Neither,
+        }
+    }
+
+    fn next(self) -> Option<Self> {
+        match self {
+            Self::Both => Some(Self::WithoutBound),
+            Self::WithoutBound => Some(Self::Neither),
+            Self::Neither => None,
+        }
+    }
+}
+
+/// What `taskvoice doctor` found out about `llm.response_format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructuredOutput {
+    /// The reply followed the requested format although the prompt asked for plain text.
+    Followed,
+    /// The server accepted the field but answered in plain text.
+    Ignored,
+    /// The server answered 400 or 422.
+    Refused,
+}
+
+/// A generous `max_tokens` for a reply to `messages`: never below 4,096 tokens, and growing with
+/// the prompt (a reply restates at most a part of it) up to 16,384. A reply that still reaches it
+/// is requested again without the bound, so the bound stops runaway generation but never cuts
+/// off a valid reply.
+fn reply_token_bound(messages: &[ChatMessage<'_>]) -> u32 {
+    let chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
+    u32::try_from(chars.saturating_add(2_048))
+        .unwrap_or(u32::MAX)
+        .clamp(4_096, 16_384)
 }
 
 /// The parts of a chat-completions response that are read: the first choice's content and the
@@ -51,6 +121,9 @@ struct ChatResponse {
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
     message: ChatChoiceMessage,
+    /// `length` when the reply stopped at `max_tokens`.
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +136,8 @@ pub struct LlmClient {
     http: reqwest::Client,
     config: LlmConfig,
     retry: RetryPolicy,
+    /// An [`OutputFields`] step, shared by clones.
+    output_fields: Arc<AtomicU8>,
 }
 
 /// The local servers suggested when a local LLM address refuses the connection.
@@ -90,6 +165,7 @@ impl LlmClient {
             http,
             config,
             retry: RetryPolicy::default(),
+            output_fields: Arc::new(AtomicU8::new(OutputFields::Both as u8)),
         }
     }
 
@@ -102,6 +178,7 @@ impl LlmClient {
             http: self.http.clone(),
             config: cfg,
             retry: self.retry,
+            output_fields: Arc::clone(&self.output_fields),
         }
     }
 
@@ -163,23 +240,73 @@ impl LlmClient {
         }
     }
 
+    /// Send `messages` and return the reply's text. With `llm.response_format` on and a known
+    /// `shape`, the request carries `response_format` and `max_tokens` as far as the server has
+    /// not refused them (see [`OutputFields`]).
     async fn send_chat(
         &self,
         messages: &[ChatMessage<'_>],
         temperature: f32,
+        shape: Option<ReplyShape>,
         usage: &mut TokenUsage,
     ) -> Result<String, LlmError> {
-        let url = self.chat_url();
-        let body = ChatRequest {
-            model: &self.config.model,
-            messages,
-            temperature,
-            reasoning_effort: self.config.reasoning_effort.as_deref(),
-            chat_template_kwargs: self.config.disable_thinking.then_some(ChatTemplateKwargs {
-                enable_thinking: false,
-            }),
+        let format = self.config.response_format;
+        let shaped = shape.filter(|_| format != ResponseFormat::Off);
+        let mut fields = match shaped {
+            Some(_) => OutputFields::load(&self.output_fields),
+            None => OutputFields::Neither,
         };
-        let body = self.encode_body(&body)?;
+        let mut bound = Some(reply_token_bound(messages));
+        loop {
+            let body = ChatRequest {
+                model: &self.config.model,
+                messages,
+                temperature,
+                reasoning_effort: self.config.reasoning_effort.as_deref(),
+                chat_template_kwargs: self.config.disable_thinking.then_some(ChatTemplateKwargs {
+                    enable_thinking: false,
+                }),
+                response_format: shaped
+                    .filter(|_| fields < OutputFields::Neither)
+                    .and_then(|shape| shape.response_format(format)),
+                max_tokens: bound.filter(|_| fields == OutputFields::Both),
+            };
+            let bounded = body.max_tokens.is_some();
+            let result = self.post_chat(&body, usage).await;
+            if let Err(LlmError::HttpStatus {
+                status: 400 | 422, ..
+            }) = &result
+                && shaped.is_some()
+                && let Some(next) = fields.next()
+            {
+                fields = next;
+                self.output_fields.fetch_max(next as u8, Ordering::Relaxed);
+                continue;
+            }
+            let choice = result?;
+            if bounded && choice.finish_reason.as_deref() == Some("length") {
+                bound = None;
+                continue;
+            }
+            return choice
+                .message
+                .content
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    LlmError::InvalidSchema("LLM returned empty choices or null content".into())
+                });
+        }
+    }
+
+    /// Post one chat request and return its first choice; usage is counted even when the
+    /// choice turns out to be unusable.
+    async fn post_chat(
+        &self,
+        body: &ChatRequest<'_>,
+        usage: &mut TokenUsage,
+    ) -> Result<ChatChoice, LlmError> {
+        let url = self.chat_url();
+        let body = self.encode_body(body)?;
         let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
         let api_key = self.config.resolve_api_key();
         let response = request(
@@ -210,15 +337,9 @@ impl LlmClient {
         if let Some(reported) = parsed.usage {
             usage.add(reported);
         }
-        parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                LlmError::InvalidSchema("LLM returned empty choices or null content".into())
-            })
+        parsed.choices.into_iter().next().ok_or_else(|| {
+            LlmError::InvalidSchema("LLM returned empty choices or null content".into())
+        })
     }
 
     /// `body` as JSON, with the fields of `llm.extra_body` added when there are any (without
@@ -237,13 +358,16 @@ impl LlmClient {
 
     pub(super) async fn complete(
         &self,
-        system: &str,
-        user: &str,
-        temperature: f32,
+        prompt: ChatPrompt<'_>,
     ) -> Result<(String, TokenUsage), LlmError> {
         let mut usage = TokenUsage::default();
         let content = self
-            .send_chat(&messages(system, user), temperature, &mut usage)
+            .send_chat(
+                &messages(prompt.system, prompt.user),
+                prompt.temperature,
+                prompt.shape,
+                &mut usage,
+            )
             .await?;
         Ok((content, usage))
     }
@@ -251,16 +375,14 @@ impl LlmClient {
     /// The caller supplies one validator for both attempts so a repair can never widen scope.
     pub(super) async fn complete_validated<T>(
         &self,
-        system: &str,
-        user: &str,
-        temperature: f32,
+        prompt: ChatPrompt<'_>,
         validate: impl Fn(&str) -> Result<T, LlmError>,
         repair_prompt: impl FnOnce(LlmError) -> String,
         stats: &mut RequestStats,
     ) -> Result<T, LlmError> {
-        let mut history = messages(system, user);
+        let mut history = messages(prompt.system, prompt.user);
         let reply = self
-            .send_chat(&history, temperature, &mut stats.usage)
+            .send_chat(&history, prompt.temperature, prompt.shape, &mut stats.usage)
             .await?;
         let instruction = match validate(&reply) {
             Ok(valid) => return Ok(valid),
@@ -276,7 +398,7 @@ impl LlmClient {
             content: &instruction,
         });
         let repaired = self
-            .send_chat(&history, REPAIR_TEMPERATURE, &mut stats.usage)
+            .send_chat(&history, REPAIR_TEMPERATURE, prompt.shape, &mut stats.usage)
             .await?;
         validate(&repaired)
     }
@@ -284,11 +406,12 @@ impl LlmClient {
     /// Verify LLM reachability and JSON schema compliance for `taskvoice doctor`.
     pub async fn doctor_check(&self) -> Result<String, LlmError> {
         let (reply, _) = self
-            .complete(
-                r#"Return ONLY valid JSON: {"ok": true}"#,
-                "ping",
-                DOCTOR_PROBE_TEMPERATURE,
-            )
+            .complete(ChatPrompt {
+                system: r#"Return ONLY valid JSON: {"ok": true}"#,
+                user: "ping",
+                temperature: DOCTOR_PROBE_TEMPERATURE,
+                shape: None,
+            })
             .await?;
         let json = extract_json_object(&reply).ok_or_else(|| {
             LlmError::InvalidSchema("no JSON object found in doctor probe".into())
@@ -305,6 +428,47 @@ impl LlmClient {
                 r#"doctor probe expected {"ok": true}"#.into(),
             ))
         }
+    }
+
+    /// For `taskvoice doctor`: whether the server follows `llm.response_format`, or `None` when
+    /// it is off. The prompt asks for plain text, so only a server that applies the format
+    /// answers with the JSON object; nothing is remembered from this request.
+    pub async fn probe_structured_output(&self) -> Option<Result<StructuredOutput, LlmError>> {
+        let shape = ReplyShape::DoctorProbe;
+        let response_format = shape.response_format(self.config.response_format)?;
+        let messages = messages(
+            "Answer in one plain word, without JSON or quotes.",
+            "Say pong.",
+        );
+        let body = ChatRequest {
+            model: &self.config.model,
+            messages: &messages,
+            temperature: DOCTOR_PROBE_TEMPERATURE,
+            reasoning_effort: self.config.reasoning_effort.as_deref(),
+            chat_template_kwargs: self.config.disable_thinking.then_some(ChatTemplateKwargs {
+                enable_thinking: false,
+            }),
+            response_format: Some(response_format),
+            max_tokens: None,
+        };
+        let mut usage = TokenUsage::default();
+        let found = match self.post_chat(&body, &mut usage).await {
+            Ok(choice) => {
+                let reply = choice.message.content.unwrap_or_default();
+                let followed = serde_json::from_str::<serde_json::Value>(reply.trim())
+                    .is_ok_and(|value| value.is_object());
+                Ok(if followed {
+                    StructuredOutput::Followed
+                } else {
+                    StructuredOutput::Ignored
+                })
+            }
+            Err(LlmError::HttpStatus {
+                status: 400 | 422, ..
+            }) => Ok(StructuredOutput::Refused),
+            Err(err) => Err(err),
+        };
+        Some(found)
     }
 }
 

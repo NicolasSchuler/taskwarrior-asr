@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 mod support;
@@ -402,4 +402,187 @@ async fn a_server_error_never_repeats_a_pass_through_value() {
         .try_into()
         .unwrap();
     assert!(String::from_utf8_lossy(&chat.body).contains(secret));
+}
+
+/// The chat requests `llm` received, as JSON.
+async fn chat_bodies(llm: &MockServer) -> Vec<Value> {
+    received(llm, "/v1/chat/completions")
+        .await
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect()
+}
+
+fn text_capture(env: &IsolatedEnv) -> Value {
+    let out = env
+        .cmd()
+        .args(["text", "Benchmark RoPE", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_response_format_is_dropped_step_by_step_and_remembered() {
+    if !task_installed() {
+        return;
+    }
+    let (_asr, llm, env) = servers().await;
+    config(&env, &["set", "llm.response_format", "json_schema"]);
+    for field in ["max_tokens", "response_format"] {
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(field))
+            .respond_with(ResponseTemplate::new(400).set_body_string("unsupported field"))
+            .with_priority(1)
+            .mount(&llm)
+            .await;
+    }
+    // The first accepted reply is not valid, so a repair request follows in the same process.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_reply("not json")))
+        .up_to_n_times(1)
+        .with_priority(2)
+        .mount(&llm)
+        .await;
+    mock_structuring(&llm, ONE_TODO).await;
+
+    let receipt = text_capture(&env);
+    assert_eq!(receipt["items"].as_array().unwrap().len(), 1, "{receipt}");
+
+    let bodies = chat_bodies(&llm).await;
+    let sent = |body: &Value| {
+        (
+            body.get("response_format").is_some(),
+            body.get("max_tokens").is_some(),
+        )
+    };
+    let steps: Vec<(bool, bool)> = bodies.iter().map(sent).collect();
+    assert_eq!(
+        steps,
+        [(true, true), (true, false), (false, false), (false, false)],
+        "{bodies:?}"
+    );
+    let format = &bodies[0]["response_format"];
+    assert_eq!(format["type"], "json_schema");
+    assert_eq!(format["json_schema"]["name"], "taskvoice_capture");
+    assert!(format["json_schema"]["schema"]["properties"]["items"].is_object());
+}
+
+#[tokio::test]
+async fn a_reply_cut_off_by_the_bound_is_requested_again_without_it() {
+    if !task_installed() {
+        return;
+    }
+    let (_asr, llm, env) = servers().await;
+    config(&env, &["set", "llm.response_format", "json_object"]);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "{\"items\": [{\"kind\""}, "finish_reason": "length"}]
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&llm)
+        .await;
+    mock_structuring(&llm, ONE_TODO).await;
+
+    let receipt = text_capture(&env);
+    assert_eq!(receipt["items"].as_array().unwrap().len(), 1, "{receipt}");
+    let bodies = chat_bodies(&llm).await;
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert_eq!(bodies[0]["response_format"], json!({"type": "json_object"}));
+    let bound = bodies[0]["max_tokens"].as_u64().unwrap();
+    assert!((4_096..=16_384).contains(&bound), "{bound}");
+    assert_eq!(bodies[1]["response_format"], json!({"type": "json_object"}));
+    assert!(bodies[1].get("max_tokens").is_none(), "{}", bodies[1]);
+}
+
+#[tokio::test]
+async fn doctor_says_whether_the_server_follows_ignores_or_refuses_the_response_format() {
+    if !task_installed() {
+        return;
+    }
+    for (probe_reply, status, verdict) in [
+        (
+            ResponseTemplate::new(200).set_body_json(chat_reply(r#"{"ok": true}"#)),
+            "pass",
+            "follows",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(chat_reply("pong")),
+            "warn",
+            "ignores",
+        ),
+        (
+            ResponseTemplate::new(400).set_body_string("unknown response_format"),
+            "warn",
+            "refuses",
+        ),
+    ] {
+        let (_asr, llm, env) = servers().await;
+        config(&env, &["set", "llm.response_format", "json_schema"]);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("Say pong."))
+            .respond_with(probe_reply)
+            .with_priority(1)
+            .mount(&llm)
+            .await;
+        mock_structuring(&llm, r#"{"ok": true}"#).await;
+        let out = env
+            .cmd()
+            .env("TASKVOICE_DOCTOR_SKIP_MIC", "1")
+            .args(["--json", "doctor", "--skip-asr"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "LLM + JSON")
+            .unwrap();
+        assert_eq!(row["status"], status, "{row}");
+        let detail = row["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&format!("{verdict} response_format json_schema")),
+            "{detail}"
+        );
+        assert!(!detail.contains("unknown response_format"), "{detail}");
+        let bodies = chat_bodies(&llm).await;
+        let probe = bodies
+            .iter()
+            .find(|b| b.to_string().contains("Say pong."))
+            .unwrap();
+        assert_eq!(
+            probe["response_format"]["json_schema"]["name"],
+            "taskvoice_probe"
+        );
+    }
+}
+
+#[tokio::test]
+async fn doctor_leaves_the_response_format_alone_when_it_is_off() {
+    if !task_installed() {
+        return;
+    }
+    let (_asr, llm, env) = servers().await;
+    mock_structuring(&llm, r#"{"ok": true}"#).await;
+    let out = env
+        .cmd()
+        .env("TASKVOICE_DOCTOR_SKIP_MIC", "1")
+        .args(["--json", "doctor", "--skip-asr"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let bodies = chat_bodies(&llm).await;
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].get("response_format").is_none());
 }

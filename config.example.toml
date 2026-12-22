@@ -51,6 +51,9 @@ disable_thinking = false
 # Extra top-level fields of every chat request, for server options taskvoice has no setting for.
 # Fields taskvoice sets itself win, and `config get` never shows the values.
 # extra_body = { top_p = 0.9 }
+# Ask the server for JSON with `response_format`: "off", "json_object" or "json_schema" (the shape
+# of each reply). "doctor" shows whether the server follows it. See docs/connect-servers.md.
+response_format = "off"
 
 [audio]
 # Input device name; unset uses the system default input.

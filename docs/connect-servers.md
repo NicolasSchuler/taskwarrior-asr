@@ -166,7 +166,16 @@ If the JSON check fails or captures are slow, try one of these changes in the ex
    reasoning_effort = "none"
    ```
 
-3. If neither helps, try a different `llm.model`.
+3. Or ask the server for JSON. `response_format = "json_object"` asks for any JSON object, and `"json_schema"` sends the shape of each reply, which llama.cpp, vLLM and OpenAI, among others, can enforce. taskvoice still checks every reply. `taskvoice doctor` shows whether the server follows the setting.
+
+   ```toml
+   [llm]
+   response_format = "json_schema"
+   ```
+
+   With it on, structuring and meeting requests also carry `max_tokens`, set well above any reply the prompt can ask for (4,096 to 16,384 tokens), so a model that repeats itself stops early. A reply cut off at that bound is requested once more without it. A server that answers 400 or 422 is asked again without `max_tokens`, then without `response_format`, and taskvoice remembers that until the command ends. Some reasoning models think less well when the output is constrained, so it is off by default.
+
+4. If none of this helps, try a different `llm.model`.
 
 A slow model can also run into `llm.timeout_secs`. See [Troubleshooting](troubleshooting.md) for timeouts and slow captures.
 

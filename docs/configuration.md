@@ -63,6 +63,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `vocabulary` | List names and jargon so they are recognized and spelled correctly |
 | `llm.instructions` | Give the LLM standing instructions. See [Custom instructions](#custom-instructions) |
 | `llm.disable_thinking`, `llm.reasoning_effort` | Make a reasoning model answer directly when its replies are slow or unusable |
+| `llm.response_format` | Ask the server for JSON in the shape taskvoice expects. See [Reasoning models and JSON](connect-servers.md#reasoning-models-and-json) |
 | `asr.timeout_secs`, `llm.timeout_secs`, `meeting.llm_timeout_secs` | Give slow servers more time |
 | `audio.device` | Record from a microphone other than the system default |
 | `behavior.finding_tag` | Mark findings with another tag |
