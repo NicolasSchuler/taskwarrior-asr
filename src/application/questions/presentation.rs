@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::qa::citations::{QaSource, SentSources, mark_line};
-use crate::qa::{AnswerEvent, QaAnswer};
+use crate::qa::{AnswerEvent, QaAnswer, Retrieval};
 use crate::ui::views::{render_answer_header, render_answer_line};
 use crate::ui::{sanitize_display_text, style};
 
@@ -152,7 +152,7 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, color: bool) -> Vec<
     out.push(style::dim(
         color,
         &format!(
-            "Searched {} of {} open tasks, {} of {} completed in the last 30 days and {} of {} findings in {}.",
+            "Searched {} of {} open tasks, {} of {} completed in the last 30 days and {} of {} findings in {}{}.",
             answer.todo_count,
             answer.total_todos,
             answer.completed_count,
@@ -160,6 +160,10 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, color: bool) -> Vec<
             answer.finding_count,
             answer.total_findings,
             sanitize_display_text(&answer.scope),
+            match answer.retrieval {
+                Retrieval::Embeddings => ", keyword matches and the closest in meaning first",
+                Retrieval::Everything | Retrieval::Keywords => "",
+            },
         ),
     ));
     out
@@ -258,6 +262,8 @@ mod tests {
                 annotations: vec!["git: main@abc1234".into()],
             }],
             unverified_references: vec!["#99".into()],
+            retrieval: Retrieval::Keywords,
+            retrieval_note: None,
         }
     }
 

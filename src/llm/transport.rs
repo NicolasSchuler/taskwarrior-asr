@@ -626,6 +626,92 @@ impl LlmClient {
         };
         Some(found)
     }
+
+    /// `POST {base_url}/embeddings`.
+    fn embeddings_url(&self) -> String {
+        format!("{}/embeddings", self.config.base_url.trim_end_matches('/'))
+    }
+
+    /// One vector per input, in order, from `model` on the configured server
+    /// (`POST {base_url}/embeddings` with `{"model", "input": [...]}`). `llm.extra_body` is not
+    /// sent: its fields are chat options. A reply with a missing, extra, empty, non-finite or
+    /// differently sized vector is [`LlmError::InvalidSchema`].
+    pub(crate) async fn embed(
+        &self,
+        model: &str,
+        inputs: &[&str],
+    ) -> Result<Vec<Vec<f32>>, LlmError> {
+        #[derive(Serialize)]
+        struct EmbeddingRequest<'a> {
+            model: &'a str,
+            input: &'a [&'a str],
+        }
+        #[derive(Deserialize)]
+        struct EmbeddingResponse {
+            #[serde(default)]
+            data: Vec<Embedding>,
+        }
+        #[derive(Deserialize)]
+        struct Embedding {
+            embedding: Vec<f32>,
+            #[serde(default)]
+            index: Option<usize>,
+        }
+        let invalid = |what: &str| LlmError::InvalidSchema(format!("embeddings reply {what}"));
+
+        let url = self.embeddings_url();
+        let body = serde_json::to_vec(&EmbeddingRequest {
+            model,
+            input: inputs,
+        })
+        .map_err(|_| invalid("request could not be encoded"))?;
+        let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
+        let api_key = self.config.resolve_api_key();
+        let response = request(
+            &url,
+            LOCAL_LLM_SERVERS,
+            api_key.as_deref(),
+            self.retry,
+            deadline,
+            || {
+                Ok(self
+                    .http
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone()))
+            },
+        )
+        .await
+        .map_err(|err| match self.request_error(err, &url, deadline) {
+            LlmError::NotFound { url, .. } => LlmError::NotFound {
+                url,
+                model: model.to_string(),
+            },
+            other => other,
+        })?;
+        let parsed: EmbeddingResponse = serde_json::from_str(&response.text)
+            .map_err(|_| invalid("is not the expected JSON"))?;
+        if parsed.data.len() != inputs.len() {
+            return Err(invalid("has a different number of vectors than inputs"));
+        }
+        let mut vectors: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
+        for (position, item) in parsed.data.into_iter().enumerate() {
+            let slot = vectors
+                .get_mut(item.index.unwrap_or(position))
+                .filter(|slot| slot.is_none())
+                .ok_or_else(|| invalid("has an unexpected index"))?;
+            *slot = Some(item.embedding);
+        }
+        let vectors: Vec<Vec<f32>> = vectors.into_iter().flatten().collect();
+        let dimensions = vectors.first().map_or(0, Vec::len);
+        let usable = |vector: &Vec<f32>| {
+            vector.len() == dimensions && vector.iter().all(|value| value.is_finite())
+        };
+        if vectors.len() != inputs.len() || dimensions == 0 || !vectors.iter().all(usable) {
+            return Err(invalid("has an empty, invalid or differently sized vector"));
+        }
+        Ok(vectors)
+    }
 }
 
 fn messages<'a>(system: &'a str, user: &'a str) -> Vec<ChatMessage<'a>> {

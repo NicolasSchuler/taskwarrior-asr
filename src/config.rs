@@ -275,6 +275,13 @@ pub struct LlmConfig {
     pub extra_body: BTreeMap<String, serde_json::Value>,
     /// See [`ResponseFormat`]. Default `off`. Env: `TASKVOICE_LLM_RESPONSE_FORMAT`.
     pub response_format: ResponseFormat,
+    /// Embedding model of the same server (`POST {base_url}/embeddings`). When set, `ask`
+    /// prefers the tasks and findings closest in meaning to the question when not all of them
+    /// fit in `ask.context_chars`, and sends their text to that endpoint to compare them (see
+    /// `qa::semantic`). Default none: off, nothing more is sent. Env:
+    /// `TASKVOICE_LLM_EMBEDDING_MODEL` (blank clears it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
 }
 
 /// Whether structuring and meeting requests ask the server for JSON (`llm.response_format`).
@@ -327,6 +334,7 @@ impl Default for LlmConfig {
             instructions: None,
             extra_body: BTreeMap::new(),
             response_format: ResponseFormat::Off,
+            embedding_model: None,
         }
     }
 }
@@ -639,6 +647,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
     ("llm.disable_thinking", "TASKVOICE_LLM_DISABLE_THINKING"),
     ("llm.instructions", "TASKVOICE_LLM_INSTRUCTIONS"),
     ("llm.response_format", "TASKVOICE_LLM_RESPONSE_FORMAT"),
+    ("llm.embedding_model", "TASKVOICE_LLM_EMBEDDING_MODEL"),
     ("audio.device", "TASKVOICE_AUDIO_DEVICE"),
     ("audio.sample_rate", "TASKVOICE_AUDIO_SAMPLE_RATE"),
     (
@@ -1149,6 +1158,7 @@ impl Config {
                 instructions: Some("only deadlines".into()),
                 extra_body: BTreeMap::from([("top_p".into(), serde_json::json!(0.9))]),
                 response_format: ResponseFormat::JsonSchema,
+                embedding_model: Some("embedder".into()),
             },
             audio: AudioConfig {
                 device: Some("USB mic".into()),
@@ -1302,6 +1312,10 @@ impl Config {
         if let Some(v) = env_lookup("TASKVOICE_LLM_INSTRUCTIONS") {
             let trimmed = v.trim();
             self.llm.instructions = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(v) = env_lookup("TASKVOICE_LLM_EMBEDDING_MODEL") {
+            let trimmed = v.trim();
+            self.llm.embedding_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
 
         if let Some(v) = trimmed_env("TASKVOICE_AUDIO_DEVICE") {

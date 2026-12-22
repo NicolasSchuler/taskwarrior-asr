@@ -160,6 +160,14 @@ Every task and finding sent with the question carries a reference: `#12` for an 
 taskvoice ask --sources "Why did we keep the old tokenizer?"
 ```
 
+### Search by meaning
+
+Keywords miss a finding worded differently from your question: “Why did we drop the old tokenizer?” shares no word with “Kept v1 because of BPE merges”. If your LLM server also runs an embedding model, name it in `llm.embedding_model` (for example `nomic-embed-text` on Ollama, or the model a llama.cpp server started with `--embeddings` serves). When not everything fits in `ask.context_chars`, taskvoice then sends the tasks and findings closest in meaning to the question after those that share its words, and the line under the sources says so.
+
+- It is off by default. When on, it sends the text of tasks and findings in scope to the server's `/embeddings` endpoint: see [what leaves your machine](privacy.md#what-leaves-your-machine).
+- Their vectors are kept in `embeddings.bin` in the state directory, so later questions only send the question itself and new or changed tasks. At most 256 texts are embedded per question, and no new request starts after 15 seconds; the rest follow with later questions.
+- If the embedding request fails, `ask` chooses by keywords as before and says why on stderr (`retrieval_note` with `--json`). `findings` always searches exact words.
+
 ## Status and digest
 
 Use `status` to count active, overdue, ready, stale and waiting tasks and check for captures awaiting retry.

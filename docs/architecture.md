@@ -58,6 +58,8 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 | [session](../src/meeting/session.rs) and [notes](../src/meeting/notes.rs) | `meeting_sessions/`, chunk metadata, pending task work, and exported Markdown ownership. |
 | [toggle](../src/toggle.rs) and [worker_log](../src/worker_log.rs) | Hotkey worker launch, PID/lock coordination, startup timeout, and private diagnostics. |
 | [perf](../src/perf.rs) and [presentation](../src/perf/presentation.rs) | `perf.jsonl` timing records, bounded rotation, filtering, and report formatting. |
+| [qa/semantic](../src/qa/semantic.rs) | `embeddings.bin` (only with `llm.embedding_model`): task vectors keyed by a digest of model and text, kept below 8 MiB by least-recent use, merged under `embeddings.lock`. |
+| [spellings](../src/spellings.rs) | `spellings.json`: spellings remembered with `taskvoice spellings add`, at most 200, changed under `spellings.lock`. |
 
 Lock acquisition order is strictly `retry.lock` → meeting session lock (if any) → `history.lock`. Note publication releases its lock before committing tasks. Keep model requests and interactive Review outside `history.lock`. Use `receipt_json()` for caller receipts and reserve inverse-step serialization for the journal; consult [recovery guidance](undo-and-retry.md#if-a-write-might-have-succeeded) for uncertain writes.
 

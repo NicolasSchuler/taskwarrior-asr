@@ -122,3 +122,150 @@ async fn piped_ask_prints_sources_only_when_asked() {
     );
     assert!(!shown.contains('\u{1b}'), "{shown:?}");
 }
+
+/// An embeddings server whose vector is `[1, 0]` for a text about tokenizers or BPE and
+/// `[0, 1]` for anything else.
+async fn embedding_server(llm: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let data: Vec<Value> = body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let text = text.as_str().unwrap();
+                    let close = text.contains("tokenizer") || text.contains("BPE");
+                    let vector = if close { [1.0, 0.0] } else { [0.0, 1.0] };
+                    json!({"index": index, "embedding": vector})
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({"data": data}))
+        })
+        .mount(llm)
+        .await;
+}
+
+/// Sixty long open tasks and forty findings in `paper.ablation`, the oldest of which, sharing
+/// no keyword with the question, is the one that answers it.
+fn crowded_env(llm: &MockServer) -> IsolatedEnv {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let filler = "pending work item with a long description ".repeat(3);
+    let mut tasks: Vec<Value> = (0..60)
+        .map(|n| {
+            json!({"uuid": format!("00000000-0000-4000-8000-{n:012}"),
+                   "description": format!("Task {n}: {filler}"), "status": "pending",
+                   "project": "paper.ablation", "entry": "20261201T090000Z"})
+        })
+        .collect();
+    tasks.push(json!({"uuid": "20000000-0000-4000-8000-000000000000",
+        "description": "Kept v1 because of BPE merges", "status": "completed",
+        "project": "paper.ablation", "tags": ["finding"],
+        "entry": "20261101T090000Z", "end": "20261101T090000Z"}));
+    for n in 0..40 {
+        tasks.push(json!({"uuid": format!("10000000-0000-4000-8000-{n:012}"),
+            "description": format!("Finding {n}: {filler}"), "status": "completed",
+            "project": "paper.ablation", "tags": ["finding"],
+            "entry": "20261210T090000Z", "end": format!("20261210T09{n:02}00Z")}));
+    }
+    env.import_tasks(&tasks);
+    env
+}
+
+fn ask_json(env: &IsolatedEnv, extra_env: &[(&str, &str)]) -> Value {
+    let mut cmd = env.cmd();
+    cmd.args(["ask", "Why did we drop the old tokenizer?", "--json"])
+        .env("TASKVOICE_ASK_CONTEXT_CHARS", "4000");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+async fn requests_to(server: &MockServer, endpoint: &str) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == endpoint)
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect()
+}
+
+/// FEAT-31: with `llm.embedding_model` set and more tasks than fit, `ask` sends the one closest
+/// in meaning although it shares no keyword with the question. Off, it sends nothing to
+/// `/embeddings`; when everything fits, or the embeddings fail, it works as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_search_sends_the_task_closest_in_meaning_and_is_never_required() {
+    if !task_installed() {
+        return;
+    }
+    let llm = answering("It was kept because of BPE merges.").await;
+    let env = crowded_env(&llm);
+    let model = [("TASKVOICE_LLM_EMBEDDING_MODEL", "embedder")];
+
+    // Off (the default): keywords only, and nothing goes to the embeddings endpoint.
+    let answer = ask_json(&env, &[]);
+    assert_eq!(answer["retrieval"], "keywords");
+    assert!(answer["finding_count"].as_u64().unwrap() < 41, "{answer}");
+    let chats = requests_to(&llm, "/v1/chat/completions").await;
+    assert!(!chats[0].contains("BPE merges"));
+    assert!(requests_to(&llm, "/v1/embeddings").await.is_empty());
+
+    // Set up but failing: the same answer by keywords, with a note.
+    let failing = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_reply("By keywords.")))
+        .mount(&failing)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("PRIVATE no such model"))
+        .mount(&failing)
+        .await;
+    let url = format!("{}/v1", failing.uri());
+    let answer = ask_json(&env, &[model[0], ("TASKVOICE_LLM_BASE_URL", &url)]);
+    assert_eq!(answer["retrieval"], "keywords");
+    let note = answer["retrieval_note"].as_str().unwrap();
+    assert!(note.contains("semantic search failed"), "{note}");
+    assert!(
+        note.contains("`embedder`") && !note.contains("PRIVATE"),
+        "{note}"
+    );
+    assert!(!env.state_dir.join("embeddings.bin").exists());
+
+    // Working: the finding about BPE merges is sent and the vectors are cached.
+    embedding_server(&llm).await;
+    let answer = ask_json(&env, &model);
+    assert_eq!(answer["retrieval"], "embeddings", "{answer}");
+    let chats = requests_to(&llm, "/v1/chat/completions").await;
+    assert!(chats.last().unwrap().contains("BPE merges"));
+    let embeddings = requests_to(&llm, "/v1/embeddings").await;
+    assert_eq!(
+        embeddings.len(),
+        2,
+        "the question and 101 texts, 64 per request"
+    );
+    assert!(embeddings[0].contains("\"model\":\"embedder\""));
+    assert!(embeddings[0].contains("Why did we drop the old tokenizer?"));
+    let cache = env.state_dir.join("embeddings.bin");
+    let stored = std::fs::read(&cache).unwrap();
+    assert!(!String::from_utf8_lossy(&stored).contains("BPE"));
+
+    // A second question needs only its own vector.
+    ask_json(&env, &model);
+    let embeddings = requests_to(&llm, "/v1/embeddings").await;
+    assert_eq!(embeddings.len(), 3);
+    assert!(!embeddings[2].contains("BPE"));
+
+    // When everything fits, nothing is chosen and nothing is embedded.
+    let answer = ask_json(&env, &[model[0], ("TASKVOICE_ASK_CONTEXT_CHARS", "100000")]);
+    assert_eq!(answer["retrieval"], "everything");
+    assert_eq!(requests_to(&llm, "/v1/embeddings").await.len(), 3);
+}

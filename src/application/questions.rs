@@ -254,6 +254,15 @@ pub(crate) async fn run_ask_flow(
         project: scope_project,
         finding_tag: &ctx.finding_tag,
         context_chars: cfg.ask.context_budget(),
+        semantic: cfg
+            .llm
+            .embedding_model
+            .as_deref()
+            .map(|model| qa::SemanticSearch {
+                llm,
+                model,
+                state_dir,
+            }),
     };
     // On a terminal the answer is shown line by line as it arrives; `--json`, `--plain` and
     // piped output get it whole, as before.
@@ -349,6 +358,9 @@ pub(crate) async fn run_ask_flow(
             for line in render_sources(&answer, args.sources, ui.stdout_color) {
                 writeln!(out, "{line}")?;
             }
+        }
+        if let Some(note) = &answer.retrieval_note {
+            eprintln!("{} {note}", style::amber(ui.color, "⚠"));
         }
     }
     crate::shutdown::mark_work_completed();
