@@ -1071,6 +1071,7 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         (press(KeyCode::Char('c')), ReviewKey::ToggleCommands),
         (press(KeyCode::Char('d')), ReviewKey::CommandsMoved),
         (press(KeyCode::Tab), ReviewKey::EditFields),
+        (press(KeyCode::Char('a')), ReviewKey::Merge),
         (press(KeyCode::Char('u')), ReviewKey::Undo),
         (press(KeyCode::Char('m')), ReviewKey::RememberSpelling),
         (press(KeyCode::Char('v')), ReviewKey::ShowTranscript),

@@ -39,6 +39,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>Enter</kbd> | Commit the items that are not skipped |
 | <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd> | Select an item (with more than one item) |
 | <kbd>Space</kbd> or <kbd>x</kbd> | Skip or unskip the selected item (with more than one item) |
+| <kbd>a</kbd> | When a new item looks like an open task: add it to that task as a note, then update the task instead, then keep it separate ([Similar-task hints](capture.md#similar-task-hints)) |
 | <kbd>Tab</kbd> | Change the selected item's fields in place: title or note, due, wait, priority, project and tags, as its kind allows ([keys in the form](#changing-an-item-in-place)) |
 | <kbd>t</kbd> | Switch between task and finding (new tasks and findings) |
 | <kbd>g</kbd> | Switch between global and the current project (new tasks and findings) |

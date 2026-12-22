@@ -14,6 +14,8 @@ pub(crate) enum ReviewKey {
     ToggleSkip,
     /// Tab: open the selected card's fields in place.
     EditFields,
+    /// `a`: merge a new item into the open task it looks like, or keep it separate.
+    Merge,
     ToggleType,
     ToggleGlobal,
     CyclePriority,
@@ -72,6 +74,7 @@ pub(crate) fn review_key(
         KeyCode::Down | KeyCode::Char('j') if nav && multi => ReviewKey::SelectNext,
         KeyCode::Char('x' | 'X' | ' ') if press && multi => ReviewKey::ToggleSkip,
         KeyCode::Tab if press => ReviewKey::EditFields,
+        KeyCode::Char('a' | 'A') if press => ReviewKey::Merge,
         KeyCode::Char('t' | 'T') if press => ReviewKey::ToggleType,
         KeyCode::Char('g' | 'G') if press => ReviewKey::ToggleGlobal,
         KeyCode::Char('p' | 'P') if press => ReviewKey::CyclePriority,

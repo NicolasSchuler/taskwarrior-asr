@@ -392,6 +392,7 @@ impl<'a> Session<'a> {
                 self.notice = None;
             }
             ReviewKey::EditFields => self.open_form(),
+            ReviewKey::Merge => self.merge(),
             ReviewKey::ToggleType => self.toggle_type(),
             ReviewKey::ToggleGlobal => self.toggle_global(),
             ReviewKey::CyclePriority => self.cycle_priority(),
@@ -498,6 +499,19 @@ impl<'a> Session<'a> {
             Some(Priority::M) => Some(Priority::L),
             Some(Priority::L) => None,
         };
+        self.notice = None;
+    }
+
+    fn merge(&mut self) {
+        let Some(at) = self.changeable() else {
+            return;
+        };
+        if self.cards[at].merge_key().is_none() {
+            self.inform("a adds a new item to the open task it looks like; none matches this one.");
+            return;
+        }
+        self.remember();
+        self.cards[at].cycle_merge();
         self.notice = None;
     }
 

@@ -3,7 +3,7 @@
 //! round trip through the editor.
 
 use super::super::workspace::resolve_review_targets;
-use crate::domain::{CommitOptions, StructuredItem, TwTask};
+use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
 use crate::planning::plan_batch;
 use crate::text::tokenize_lower;
 use crate::ui::sanitize_display_text;
@@ -28,19 +28,27 @@ pub(in crate::application) fn related_hint_candidates<'a>(
 /// The open task or recent finding a new item looks like, from word overlap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelatedTask {
+    pub(crate) uuid: String,
     pub(crate) id: Option<u64>,
     pub(crate) description: String,
-    /// An open task, rather than a logged finding.
+    /// An open task, which a new item can be merged into; a logged finding cannot.
     pub(crate) open: bool,
 }
 
 impl RelatedTask {
     fn of(task: &TwTask) -> Self {
         Self {
+            uuid: task.uuid.clone(),
             id: task.id.filter(|&id| id > 0),
             description: task.description.clone(),
             open: task.status != "completed",
         }
+    }
+
+    /// `#12`, or `the matching task` without a working ID.
+    pub(crate) fn label(&self) -> String {
+        self.id
+            .map_or_else(|| "the matching task".to_string(), |id| format!("#{id}"))
     }
 
     /// The card's hint: `similar to open #12: "Rerun the baseline"`.
@@ -118,6 +126,26 @@ pub(crate) fn compute_related_hints(
         .collect()
 }
 
+/// What a new item that looks like an open task becomes (P5): a new task of its own, a note on
+/// the open task, or a change to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Merge {
+    #[default]
+    Separate,
+    Note,
+    Update,
+}
+
+impl Merge {
+    fn next(self) -> Self {
+        match self {
+            Self::Separate => Self::Note,
+            Self::Note => Self::Update,
+            Self::Update => Self::Separate,
+        }
+    }
+}
+
 /// One proposed change in Review and what Review knows about it. Keeping these together, one card
 /// per item, means a skip, a target or a hint can never end up next to another item when cards
 /// are edited, reordered or dropped.
@@ -137,6 +165,12 @@ pub(crate) struct ReviewCard {
     pub(crate) unresolved: bool,
     /// "similar to …" for a new task that looks like an open task or a recent finding.
     pub(crate) hint: Option<String>,
+    /// The task behind `hint`.
+    pub(crate) related: Option<RelatedTask>,
+    /// Whether the item was merged into `related`.
+    pub(crate) merge: Merge,
+    /// The new item as it was before it was merged, restored by keeping it separate again.
+    separate: Option<StructuredItem>,
 }
 
 impl ReviewCard {
@@ -163,14 +197,107 @@ impl ReviewCard {
                 target,
                 unresolved: unresolved.contains(&index),
                 hint: related.as_ref().map(RelatedTask::hint),
+                related,
+                merge: Merge::Separate,
+                separate: None,
             })
             .collect()
+    }
+
+    /// The label of the `a` key on this card (`add to #12`), when its item looks like an open
+    /// task and is new or merged into it.
+    pub(crate) fn merge_key(&self) -> Option<String> {
+        let related = self.related.as_ref().filter(|related| related.open)?;
+        if self.merge == Merge::Separate && !self.item.kind.creates_task() {
+            return None;
+        }
+        let label = related.label();
+        Some(match self.merge.next() {
+            Merge::Note => format!("add to {label}"),
+            Merge::Update => format!("update {label} instead"),
+            Merge::Separate => "keep separate".to_string(),
+        })
+    }
+
+    /// The line a merged card shows.
+    pub(crate) fn merge_note(&self) -> Option<String> {
+        let related = self.related.as_ref()?;
+        let label = related.label();
+        match self.merge {
+            Merge::Separate => None,
+            Merge::Note => Some(format!("added to {label} as a note instead of a new task")),
+            Merge::Update => Some(format!(
+                "changes {label} instead of a new task: its title becomes the new one"
+            )),
+        }
+    }
+
+    /// Turn the item into the next of: a new task, a note on the open task it looks like, a
+    /// change to that task (P5). The result is an ordinary item with a pinned target, so commit,
+    /// receipt and undo treat it like any other.
+    pub(crate) fn cycle_merge(&mut self) -> bool {
+        let Some(related) = self.related.clone().filter(|related| related.open) else {
+            return false;
+        };
+        if self.merge == Merge::Separate && !self.item.kind.creates_task() {
+            return false;
+        }
+        let separate = match self.merge {
+            Merge::Separate => self.item.clone(),
+            Merge::Note | Merge::Update => {
+                self.separate.clone().unwrap_or_else(|| self.item.clone())
+            }
+        };
+        self.merge = self.merge.next();
+        let target = || ReviewTargetInfo {
+            id: related.id,
+            description: related.description.clone(),
+        };
+        let pinned = Some(related.uuid.clone());
+        match self.merge {
+            Merge::Separate => {
+                self.item = separate;
+                self.separate = None;
+                self.target = None;
+            }
+            Merge::Note => {
+                self.item = StructuredItem {
+                    kind: ItemKind::Annotate,
+                    description: separate.description.clone(),
+                    target: pinned,
+                    project: None,
+                    due: None,
+                    wait: None,
+                    priority: None,
+                    tags: Vec::new(),
+                };
+                self.separate = Some(separate);
+                self.target = Some(target());
+            }
+            Merge::Update => {
+                let schedule = separate.kind.accepts_schedule();
+                self.item = StructuredItem {
+                    kind: ItemKind::Update,
+                    description: separate.description.clone(),
+                    target: pinned,
+                    project: None,
+                    due: separate.due.clone().filter(|_| schedule),
+                    wait: separate.wait.clone().filter(|_| schedule),
+                    priority: separate.priority.filter(|_| schedule),
+                    tags: separate.tags.clone(),
+                };
+                self.separate = Some(separate);
+                self.target = Some(target());
+            }
+        }
+        self.unresolved = false;
+        true
     }
 
     /// The original in the canonical form the cards compare against, when it is of the same
     /// kind as the item (`None` otherwise, or when it cannot be planned).
     pub(crate) fn comparable_original(&self, opts: &CommitOptions) -> Option<StructuredItem> {
-        if self.original.kind != self.item.kind {
+        if self.original.kind != self.item.kind || self.merge != Merge::Separate {
             return None;
         }
         canonical(&self.original, opts)
@@ -187,15 +314,20 @@ pub(crate) fn canonical(item: &StructuredItem, opts: &CommitOptions) -> Option<S
         .map(|plan| plan.items()[0].clone())
 }
 
-/// What a card hands the view for one frame, besides the card: its canonical original.
+/// What a card hands the view for one frame, besides the card: its canonical original and the
+/// `a` key and merge texts.
 pub(crate) struct CardExtras {
     original: Option<StructuredItem>,
+    merge_key: Option<String>,
+    merge_note: Option<String>,
 }
 
 impl CardExtras {
     pub(crate) fn of(card: &ReviewCard, opts: &CommitOptions) -> Self {
         Self {
             original: card.comparable_original(opts),
+            merge_key: card.merge_key(),
+            merge_note: card.merge_note(),
         }
     }
 
@@ -208,15 +340,15 @@ impl CardExtras {
             unresolved: card.unresolved,
             hint: card.hint.as_deref(),
             original: self.original.as_ref(),
-            merge_key: None,
-            merge_note: None,
+            merge_key: self.merge_key.as_deref(),
+            merge_note: self.merge_note.as_deref(),
         }
     }
 }
 
 /// The cards after the editor returned `edited` (each with its `skip` mark from the draft): a
 /// card whose item came back unchanged at the same place keeps everything Review knew about it
-/// (its proposal and hint); a changed item at the same place, of the same kind and target,
+/// (its proposal, merge and hint); a changed item at the same place, of the same kind and target,
 /// keeps its proposal so the card still shows `old → new`; anything else is a new proposal. Every
 /// target was pinned by the editor, so none is unresolved.
 pub(crate) fn after_editor(
@@ -246,4 +378,78 @@ pub(crate) fn after_editor(
         }
     }
     fresh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::Priority;
+    use serde_json::json;
+
+    fn tasks(value: serde_json::Value) -> Vec<TwTask> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn merging_cycles_through_note_update_and_back_to_the_same_new_item() {
+        let open = tasks(
+            json!([{"uuid":"8045d1d7-aaaa-4bbb-8ccc-dddddddddddd", "id":3,
+            "status":"pending", "description":"Rerun the baseline on the new data split"}]),
+        );
+        let item = StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Rerun the baseline with seed 42".into(),
+            target: None,
+            project: Some("paper".into()),
+            due: Some("2026-12-28".into()),
+            wait: None,
+            priority: Some(Priority::H),
+            tags: vec!["eval".into()],
+        };
+        let mut card = ReviewCard::deal(vec![item.clone()], &[], &open, &[]).remove(0);
+        assert_eq!(card.merge_key().as_deref(), Some("add to #3"));
+
+        assert!(card.cycle_merge());
+        assert_eq!(card.item.kind, ItemKind::Annotate);
+        assert_eq!(card.item.target.as_deref(), Some(open[0].uuid.as_str()));
+        assert_eq!(card.item.description, item.description);
+        assert_eq!(card.item.due, None);
+        assert_eq!(card.target.as_ref().and_then(|t| t.id), Some(3));
+        assert_eq!(card.merge_key().as_deref(), Some("update #3 instead"));
+
+        assert!(card.cycle_merge());
+        assert_eq!(card.item.kind, ItemKind::Update);
+        assert_eq!(card.item.priority, Some(Priority::H));
+        assert_eq!(
+            card.item.project, None,
+            "an update keeps the task's project"
+        );
+        assert_eq!(card.merge_key().as_deref(), Some("keep separate"));
+
+        assert!(card.cycle_merge());
+        assert_eq!(card.item, item);
+        assert_eq!(card.target, None);
+        assert_eq!(card.merge, Merge::Separate);
+    }
+
+    #[test]
+    fn a_logged_finding_or_a_change_to_a_task_offers_no_merge() {
+        let findings = tasks(json!([{"uuid":"99990000-1111-4222-8333-444444444444",
+            "status":"completed", "end":"20261201T120000Z",
+            "description":"Rerun the baseline on the new data split"}]));
+        let item = StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Rerun the baseline with seed 42".into(),
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: Vec::new(),
+        };
+        let mut card = ReviewCard::deal(vec![item], &[], &[], &findings).remove(0);
+        assert!(card.hint.is_some());
+        assert_eq!(card.merge_key(), None);
+        assert!(!card.cycle_merge());
+    }
 }

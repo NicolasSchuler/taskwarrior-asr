@@ -1203,3 +1203,66 @@ async fn review_says_whether_the_transcript_is_attached_and_a_skip_leaves_it_off
     assert_eq!(tasks[0]["description"], "Book the room");
     assert!(tasks[0].get("annotations").is_none(), "{:?}", tasks[0]);
 }
+
+/// P5: `a` turns a new item that looks like an open task into a note on that task; the commit
+/// adds the note instead of a new task, and `undo` takes it back like any other change.
+#[test]
+fn a_adds_a_new_item_to_the_matching_open_task_as_a_note() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "Rerun the baseline on the new data split",
+    ]);
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Rerun the baseline with seed 42"}"#,
+        "similar to open #1",
+    );
+    term.master().write_all(b"a").unwrap();
+    term.wait_until("added to #1 as a note instead of a new task");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(
+        tasks[0]["annotations"][0]["description"],
+        "Rerun the baseline with seed 42"
+    );
+    let undo = env.cmd().args(["undo", "--json"]).output().unwrap();
+    assert!(undo.status.success(), "{undo:?}");
+    assert!(env.export()[0].get("annotations").is_none());
+}
+
+/// P5: pressed twice, `a` makes the item a change to the matching open task: its title and dates
+/// go to that task, and no new task is created.
+#[test]
+fn a_twice_updates_the_matching_open_task_instead() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "Rerun the baseline on the new data split",
+    ]);
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Rerun the baseline with seed 42","priority":"H"}"#,
+        "similar to open #1",
+    );
+    term.master().write_all(b"a").unwrap();
+    term.wait_until("added to #1");
+    term.master().write_all(b"a").unwrap();
+    term.wait_until("changes #1 instead of a new task");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0]["description"], "Rerun the baseline with seed 42");
+    assert_eq!(tasks[0]["priority"], "H");
+}

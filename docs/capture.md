@@ -148,6 +148,16 @@ Press <kbd>r</kbd> to throw the recording away and record again. This works only
 
 A line such as `↳ similar to open #12: "Fix the tokenizer test"` means a new task or finding shares several words with an open task or a recent finding in the project. taskvoice computes this on your machine, without a server request. If the item is a duplicate in a multi-item batch, skip it with <kbd>Space</kbd> (with a single item, discard the capture or edit it with <kbd>e</kbd>).
 
+When the match is an open task, <kbd>a</kbd> keeps the new details without a duplicate. Each press moves to the next choice, and the card shows the result before you save:
+
+| Press | The card becomes | On commit |
+| --- | --- | --- |
+| once, `[a] add to #12` | `✎ NOTE` on #12 | The new item's text is added to #12 as a note |
+| twice, `[a] update #12 instead` | `✎ EDIT` of #12 | #12 takes the new item's title, dates, priority and tags; its project stays |
+| three times, `[a] keep separate` | The new item again | A new task, as proposed |
+
+The result is an ordinary change to #12, so the receipt and [`taskvoice undo`](undo-and-retry.md#preview-and-undo) treat it like any other.
+
 ### When the LLM cannot structure a capture
 
 The LLM may be unreachable, reject your API key or time out. Its reply may also stay unusable after one repair request. Then Review offers the **entire transcript as one task**, with one line saying why:
