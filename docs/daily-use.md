@@ -49,22 +49,29 @@ Both `note` and `add` accept `-t` and `--global`. To pass text through a pipe, o
    taskvoice done TASK_ID
    ```
 
-You can also use words, such as `taskvoice done send draft`. A single match is completed immediately. The search covers open tasks in the current project, or every project with `--all` or outside Git.
+You can also use words, such as `taskvoice done send draft`. A task whose description or tags contain every word, or the whole phrase, is a match; if it is the only one, it is completed immediately. Words such as "the" or "to" do not count. The search covers open tasks in the current project, or every project with `--all` or outside Git.
+
+If no task contains every word, `done` never guesses. Suppose you type `taskvoice done send invoice` and the closest task is "Send manuscript". In a terminal, `done` shows that task with its project and due date, names the words it found (`send`) and the ones missing (`invoice`), and asks `Complete it? [y/N]`. Press <kbd>Enter</kbd> to cancel. With `--yes`, `--first`, `--json` or without a terminal, it completes nothing, lists the closest tasks and exits with code 1; `--json` prints them with `"reason": "weak_match"`. Pass the task ID to complete it.
 
 <details>
 <summary>What happens if several tasks match?</summary>
 
-In a terminal, choose a numbered match or press <kbd>Enter</kbd> on its own to cancel. Without a terminal, or with `--json` or `--yes`, the command lists the matches and exits with code 1. Adding `--first` completes the highest-ranked match without asking. A number on its own must still be a valid ID.
+In a terminal, choose a numbered match or press <kbd>Enter</kbd> on its own to cancel. Without a terminal, or with `--json` or `--yes`, the command lists the matches with their project and due date and exits with code 1. Adding `--first` completes the highest-ranked match without asking; it never picks a task that is missing some of the words. A number on its own must still be a valid ID.
 
-Example output from a script running `taskvoice done the` in a test repository follows.
+Example output from a script running `taskvoice done test` in a test repository follows.
 
 ```text
-  #1  Fix the tokenizer test
-  #2  Write the related-work section
-  #3  Rerun the baseline on the new data split
-  #4  Email the co-authors about the deadline
-  #8  fix the flaky test
-error: ambiguous query `the` matched 5 tasks; pass a task ID, or --first to complete the top match
+  #5  Fix the flaky test  · paper · due 2026-12-28
+  #1  Fix the tokenizer test  · paper
+error: ambiguous query `test` matched 2 tasks; pass a task ID, or --first to complete the top match
+```
+
+For `taskvoice done send invoice --yes`, where only "Send manuscript" shares a word, the output is:
+
+```text
+  #6  Send manuscript  · paper · due 2026-12-24
+    matched: send · missing: invoice
+error: no open task contains every word of `send invoice`, so nothing was completed; the closest is #6 "Send manuscript" (missing: invoice). To complete it, run `taskvoice done 6`
 ```
 
 </details>

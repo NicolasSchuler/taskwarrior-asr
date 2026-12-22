@@ -662,3 +662,78 @@ fn findings_table_without_colour_has_no_escape_sequences() {
     assert!(table.contains("git: main@aaaaaaa"), "{table}");
     assert!(!table.contains('\x1b'), "{table:?}");
 }
+
+fn history_lines(env: &IsolatedEnv) -> usize {
+    fs::read_to_string(env.state_dir.join("history.jsonl"))
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn done_never_completes_a_weak_match_without_asking() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let manuscript = json_result(&env, &["add", "Send manuscript", "--due", "2099-01-02"]);
+    let id = manuscript["items"][0]["id"].as_u64().unwrap().to_string();
+    let batches = history_lines(&env);
+
+    // `--yes`, `--first` and a missing terminal all mean "do not ask", never "guess".
+    for args in [
+        &["done", "send", "invoice", "--yes"][..],
+        &["done", "send", "invoice", "--first"],
+        &["done", "send", "invoice"],
+    ] {
+        let out = env.cmd().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for expected in ["Send manuscript", "invoice", "paper.ablation", "2099-01-02"] {
+            assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        }
+        assert!(stderr.contains(&format!("taskvoice done {id}")), "{stderr}");
+    }
+
+    let out = env
+        .cmd()
+        .args(["--json", "done", "send", "invoice"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["completed"], false);
+    assert_eq!(report["reason"], "weak_match");
+    assert_eq!(report["query"], "send invoice");
+    let candidate = &report["candidates"][0];
+    assert_eq!(candidate["description"], "Send manuscript");
+    assert_eq!(candidate["id"].to_string(), id);
+    assert_eq!(candidate["project"], "paper.ablation");
+    assert!(candidate["due"].as_str().unwrap().starts_with("2099-01-02"));
+    assert_eq!(candidate["matched"], json!(["send"]));
+    assert_eq!(candidate["missing"], json!(["invoice"]));
+    assert_eq!(report["candidates"].as_array().unwrap().len(), 1);
+
+    assert_eq!(env.export()[0]["status"], "pending");
+    assert_eq!(history_lines(&env), batches, "nothing was recorded");
+
+    // Every distinctive word found: completed without asking, the weak candidate untouched.
+    json_result(&env, &["add", "Send the invoice to ACME"]);
+    let done = json_result(&env, &["done", "send", "invoice", "--yes"]);
+    assert_eq!(done["items"][0]["description"], "Send the invoice to ACME");
+    let tasks = env.export();
+    let status =
+        |name: &str| tasks.iter().find(|t| t["description"] == name).unwrap()["status"].clone();
+    assert_eq!(status("Send the invoice to ACME"), "completed");
+    assert_eq!(status("Send manuscript"), "pending");
+
+    // An explicit ID still acts directly.
+    json_result(&env, &["done", &id]);
+    assert_eq!(
+        env.export()
+            .iter()
+            .find(|t| t["description"] == "Send manuscript")
+            .unwrap()["status"],
+        "completed"
+    );
+}

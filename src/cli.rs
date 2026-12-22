@@ -497,7 +497,9 @@ pub struct TriageArgs {
 
 #[derive(Debug, Args)]
 pub struct DoneArgs {
-    /// Task numeric ID, UUID, or fuzzy description keywords.
+    /// Task numeric ID, UUID, or words from its description or tags. A task that contains
+    /// every word (or the whole phrase) is completed; when only some words match, `done` shows
+    /// the closest tasks with the words found and missing, and asks first.
     #[arg(value_name = "ID_OR_QUERY")]
     pub query: Vec<String>,
 
@@ -505,8 +507,9 @@ pub struct DoneArgs {
     #[arg(long)]
     pub all: bool,
 
-    /// When the query matches several tasks, complete the top-ranked match instead of failing
-    /// (`--yes` alone refuses an ambiguous query).
+    /// When several tasks contain every word of the query, complete the top-ranked one instead
+    /// of failing (`--yes` alone refuses an ambiguous query). A weak match, where some words
+    /// are missing, is never completed without asking.
     #[arg(long)]
     pub first: bool,
 }
