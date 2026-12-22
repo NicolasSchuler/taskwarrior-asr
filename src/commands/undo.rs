@@ -5,7 +5,6 @@ use std::io::{self, Write};
 use chrono::{DateTime, Local, Utc};
 use serde_json::json;
 
-use crate::application::workspace::sync_markdown_warn;
 use crate::application::{CaptureOutput, CaptureRequest, OutputMode};
 use crate::cli::UndoArgs;
 use crate::context::resolve_context;
@@ -61,7 +60,7 @@ pub fn run_undo_flow(
     // After the report, so the Markdown mirror never delays it.
     if !args.dry_run {
         let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
-        sync_markdown_warn(&ctx, &tw, mode, ui);
+        super::sync_markdown_and_report(&ctx, &tw, mode, ui);
     }
     delivery?;
     if let Some(err) = incomplete {

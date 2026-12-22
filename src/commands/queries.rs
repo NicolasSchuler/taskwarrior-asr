@@ -11,7 +11,7 @@ use chrono::{Local, Utc};
 use serde_json::json;
 
 use super::{export_open_tasks_split, failed_captures_hint, load_today_tasks, views};
-use crate::application::workspace::{emit_context_warning, sync_markdown_warn};
+use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest};
 use crate::cli::{
     ContextArgs, ContextFormat, DigestArgs, FindingsArgs, PerfArgs, StatusArgs, TodayArgs,
@@ -126,7 +126,7 @@ pub fn run_today_flow(
     let finished = session.finish(view, ui);
     // After the summary, so the Markdown mirror never delays it.
     if modified {
-        sync_markdown_warn(&ctx, &tw, mode, ui);
+        super::sync_markdown_and_report(&ctx, &tw, mode, ui);
     }
     finished?;
     Ok(())
@@ -224,7 +224,7 @@ pub fn run_triage_flow(
     let finished = session.finish(view, ui);
     // After the summary, so the Markdown mirror never delays it.
     if modified {
-        sync_markdown_warn(&ctx, &tw, mode, ui);
+        super::sync_markdown_and_report(&ctx, &tw, mode, ui);
     }
     finished?;
     Ok(())

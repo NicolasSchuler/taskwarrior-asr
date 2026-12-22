@@ -21,8 +21,12 @@ mod views;
 
 use chrono::{DateTime, Utc};
 
+use crate::application::OutputMode;
+use crate::application::workspace::sync_markdown_warn;
+use crate::context::{ResolvedContext, mirror_withheld};
 use crate::domain::TwTask;
 use crate::taskwarrior::TaskwarriorClient;
+use crate::ui::UiContext;
 
 pub use direct::{run_done_flow, run_quick_add_flow, run_quick_note_flow};
 pub use pause::{run_pause_flow, run_resume_flow};
@@ -35,6 +39,22 @@ pub use standup::run_standup_flow;
 pub use undo::run_undo_flow;
 
 use crate::recovery::failed_captures_hint;
+
+/// Refresh the repository's Markdown brief after a change ([`sync_markdown_warn`]). When the
+/// repository's settings are not approved, the brief is left alone and the notice about them is
+/// printed now, on stderr and also with `--json`: these commands send no repository text, so
+/// the end of the run does not report it as it does for captures.
+fn sync_markdown_and_report(
+    ctx: &ResolvedContext,
+    tw: &TaskwarriorClient,
+    mode: OutputMode,
+    ui: UiContext,
+) {
+    sync_markdown_warn(ctx, tw, mode, ui);
+    if mirror_withheld(ctx) {
+        crate::settings::print_withheld_repository_settings(ui);
+    }
+}
 
 /// The scope's open tasks that are ready now, and how many are waiting (a future `wait:` date),
 /// each task counted once although Taskwarrior can report it under both statuses.

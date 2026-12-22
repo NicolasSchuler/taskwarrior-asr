@@ -2,7 +2,7 @@ use super::tools::{self, TOOLS};
 use super::transport::ProtocolVersion;
 use super::transport::{MAX_REQUEST_LINE_BYTES, RequestLine, read_request_line_blocking};
 use super::*;
-use crate::context::write_last_repo;
+use crate::context::{TrustDecision, decide, repo_trust, write_last_repo};
 use std::fs;
 use std::process::Command;
 use tempfile::TempDir;
@@ -12,6 +12,12 @@ impl McpServer {
     fn invoke(&self, name: &str, args: Value) -> Result<Value, String> {
         self.call_tool(tools::find(name).expect("known tool name"), args)
     }
+}
+
+/// Approve `repo`'s `.taskvoice.toml` as `taskvoice trust` would, so its `sync_markdown` is used.
+fn approve_repository_settings(repo: &std::path::Path, state: &std::path::Path) {
+    let trust = repo_trust(repo, state).unwrap().unwrap();
+    decide(state, &trust, TrustDecision::Approved).unwrap();
 }
 
 /// `tools/list` entries as the newest protocol version sees them.
@@ -66,6 +72,7 @@ async fn mcp_lifecycle_every_tool_batch_and_sync_markdown() {
         "project = \"mcp.proj\"\nsync_markdown = \".taskvoice/TASKS.md\"\n",
     )
     .unwrap();
+    approve_repository_settings(&repo, &state);
 
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
     let server = McpServer::new(Config::default(), state, repo.clone(), None, tw);
@@ -1024,6 +1031,7 @@ fn mcp_explicit_cwd_overrides_default_project_and_explicit_global_skips_last_rep
 
     // Server pinned with `-p alpha` and default_cwd outside any repo.
     let mut server = isolated_server(&tmp, Some("alpha"));
+    approve_repository_settings(&repo_beta, &server.state_dir);
     server.default_cwd = home_dir.clone();
     crate::context::write_last_repo(&server.state_dir, &repo_beta, Some("beta"));
 

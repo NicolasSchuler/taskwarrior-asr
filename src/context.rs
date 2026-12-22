@@ -9,9 +9,9 @@
 //! It does not run Taskwarrior commands itself; task data comes through [`crate::taskwarrior::TaskwarriorClient`].
 //! Invariants: paths taken from `.taskvoice.toml` are confined to the repository root (no absolute
 //! paths, `..`, `.git/` or symlinked components, see [`resolve_safe_repo_path`]); its
-//! `instructions` and `vocabulary` reach a model only once the user approved that exact text
-//! (see `trust`), while the user's remembered spellings (`crate::spellings`) join the vocabulary
-//! without approval; `git` calls run under `GIT_METADATA_TIMEOUT`; a `-p` override for another
+//! `instructions` and `vocabulary` reach a model, and its `sync_markdown` and `meetings_dir` are
+//! written, only once the user approved exactly these settings (see `trust`), while the user's
+//! remembered spellings (`crate::spellings`) join the vocabulary without approval; `git` calls run under `GIT_METADATA_TIMEOUT`; a `-p` override for another
 //! project never writes that project's tasks into this repository's `sync_markdown` file.
 
 mod brief;
@@ -78,9 +78,10 @@ pub struct RepoConfig {
     pub vocabulary: Vec<String>,
     /// Tag marking findings in this repository; overrides `behavior.finding_tag`.
     pub finding_tag: Option<String>,
-    /// Repository-relative `.md` / `.markdown` file to keep a copy of the project brief in.
+    /// Repository-relative `.md` / `.markdown` file to keep a copy of the project brief in, once
+    /// approved.
     pub sync_markdown: Option<String>,
-    /// Repository-relative directory for meeting notes; overrides `meeting.dir`.
+    /// Repository-relative directory for meeting notes; overrides `meeting.dir` once approved.
     pub meetings_dir: Option<String>,
     /// LLM instructions for this repository, added after the global `llm.instructions`, once
     /// approved.
@@ -309,9 +310,14 @@ pub struct ResolvedContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     pub finding_tag: String,
-    /// Absolute `sync_markdown` path, already confined to the repository.
+    /// Absolute `sync_markdown` path, already confined to the repository; `None` until the
+    /// user approved the repository's settings (see `trust`).
     pub sync_markdown: Option<PathBuf>,
-    /// Absolute `meetings_dir` path, already confined to the repository.
+    /// The repository sets `sync_markdown`, but its settings are not approved, so the brief is
+    /// not written (the caller says so once, see `take_withheld`).
+    #[serde(skip)]
+    pub sync_markdown_unapproved: bool,
+    /// Absolute `meetings_dir` path, already confined to the repository; `None` until approved.
     pub meetings_dir: Option<PathBuf>,
     /// The repository's branch and (on demand) commit, for finding annotations.
     #[serde(skip)]
@@ -736,6 +742,22 @@ pub fn resolve_safe_sync_markdown(repo_root: &Path, raw: &str) -> Result<PathBuf
     resolve_safe_repo_path(repo_root, raw, "sync_markdown")
 }
 
+/// The project of the repository at `root` with settings `cfg`, as [`resolve_context`] chooses
+/// it inside that repository: `project` from the file, else the repository's name (shared by its
+/// worktrees). Runs `git` only when the file names no project.
+pub(crate) fn repository_project(root: &Path, cfg: &RepoConfig) -> Option<String> {
+    cfg.project
+        .as_deref()
+        .and_then(sanitize_project)
+        .or_else(|| {
+            detect_git_metadata(root)
+                .and_then(|meta| meta.common_repo_name)
+                .or_else(|| path_basename(root))
+                .as_deref()
+                .and_then(sanitize_project)
+        })
+}
+
 /// Resolve workspace/project context for a command invocation.
 ///
 /// Priority:
@@ -807,23 +829,43 @@ pub(crate) fn resolve_context_using(
         None => (None, None),
     };
     let mut repo_cfg = repo_cfg_opt.unwrap_or_default();
-    // Text for the models is used only once the user approved it, and only as it was shown for
-    // approval (`RepoModelText::of`), never as the file holds it.
-    let trust = effective_root
+    let repo_name = common_name.or_else(|| effective_root.as_deref().and_then(path_basename));
+    let repo_default_project = repo_cfg
+        .project
         .as_deref()
-        .and_then(|root| trust::trust_of(root, &repo_cfg, state_dir));
+        .and_then(sanitize_project)
+        .or_else(|| {
+            if used_last_repo {
+                last_record_project.as_deref().and_then(sanitize_project)
+            } else {
+                None
+            }
+        })
+        .or_else(|| repo_name.as_deref().and_then(sanitize_project));
+
+    // Text for the models and files written into the repository are used only once the user
+    // approved them, and only as they were shown for approval (`RepoApproval::of`), never as
+    // the file holds them.
+    let trust = effective_root.as_deref().and_then(|root| {
+        trust::trust_of(root, &repo_cfg, state_dir, repo_default_project.as_deref())
+    });
     repo_cfg.instructions = None;
     repo_cfg.vocabulary.clear();
+    repo_cfg.sync_markdown = None;
+    repo_cfg.meetings_dir = None;
+    let mut sync_markdown_unapproved = false;
     if let Some(trust) = trust {
         if trust.status == TrustStatus::Approved {
-            repo_cfg.instructions = trust.text.instructions;
-            repo_cfg.vocabulary = trust.text.vocabulary;
+            let approved = trust.settings;
+            repo_cfg.instructions = approved.instructions;
+            repo_cfg.vocabulary = approved.vocabulary;
+            repo_cfg.sync_markdown = approved.sync_markdown;
+            repo_cfg.meetings_dir = approved.meetings_dir;
         } else {
+            sync_markdown_unapproved = trust.settings.sync_markdown.is_some();
             trust::record_withheld(trust);
         }
     }
-
-    let repo_name = common_name.or_else(|| effective_root.as_deref().and_then(path_basename));
 
     let default_tags: Vec<String> = repo_cfg
         .tags
@@ -887,19 +929,6 @@ pub(crate) fn resolve_context_using(
         _ => None,
     };
 
-    let repo_default_project = repo_cfg
-        .project
-        .as_deref()
-        .and_then(sanitize_project)
-        .or_else(|| {
-            if used_last_repo {
-                last_record_project.as_deref().and_then(sanitize_project)
-            } else {
-                None
-            }
-        })
-        .or_else(|| repo_name.as_deref().and_then(sanitize_project));
-
     let (project, source) = if let Some(explicit) = explicit_project.and_then(sanitize_project) {
         (Some(explicit), ContextSource::Explicit)
     } else if let Some(repo_proj) = repo_default_project.clone() {
@@ -952,6 +981,7 @@ pub(crate) fn resolve_context_using(
         language,
         finding_tag,
         sync_markdown,
+        sync_markdown_unapproved,
         meetings_dir,
         git_ref,
         config_warning: warning,

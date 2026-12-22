@@ -1,15 +1,19 @@
-//! Approval of the text a repository's `.taskvoice.toml` sends to models.
+//! Approval of the settings in a repository's `.taskvoice.toml` that a cloned repository could
+//! abuse.
 //!
-//! `instructions` and `vocabulary` from `.taskvoice.toml` go into speech-to-text and LLM
-//! requests, so a cloned repository could steer how captures become tasks. They are used only
-//! after the user approved exactly that text: decisions live in `repo_trust.json` in the state
-//! directory (mode `0600`, written under `repo_trust.lock`), one per canonical file path, bound
-//! to a SHA-256 digest of the text. When the text changes, the old decision no longer applies.
-//! The rest of the file (`project`, `tags`, `finding_tag`, the confined `sync_markdown` and
-//! `meetings_dir` paths) applies without approval.
+//! `instructions` and `vocabulary` go into speech-to-text and LLM requests, so a cloned
+//! repository could steer how captures become tasks; `sync_markdown` writes the open tasks and
+//! findings of the repository's project into a file there (one the repository may track and
+//! publish with the next commit), and `meetings_dir` puts meeting notes with full transcripts
+//! there. They are used only after the user approved exactly these settings: decisions live in
+//! `repo_trust.json` in the state directory (mode `0600`, written under `repo_trust.lock`), one
+//! per canonical file path, bound to a SHA-256 digest of [`RepoApproval`]. With `sync_markdown`
+//! set, the digest also covers the file's `project`, which decides whose tasks are written. When
+//! any of them changes, the old decision no longer applies. The rest of the file (`project`,
+//! `tags`, `finding_tag`, `language`) applies without approval.
 //!
-//! [`super::resolve_context`] withholds unapproved text and records it in a per-process list, so
-//! the command can say once what it left out ([`take_withheld`]).
+//! [`super::resolve_context`] withholds unapproved settings and records them in a per-process
+//! list, so the command can say once what it left out ([`take_withheld`]).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,24 +26,39 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{REPO_SETTINGS_FILE, RepoConfig};
+use crate::domain::sanitize_project;
 use crate::state::{acquire_blocking_lock, write_private_file_atomic};
 
 const TRUST_FILE: &str = "repo_trust.json";
 const TRUST_LOCK: &str = "repo_trust.lock";
 
-/// The text from `.taskvoice.toml` that reaches a model, as it is shown for approval and sent:
-/// without control characters (see [`RepoModelText::of`]).
+/// The settings of a `.taskvoice.toml` that apply only once approved, as they are shown for
+/// approval and then used. Text for models is kept without control characters (see
+/// [`RepoApproval::of`]). A new setting that needs approval is one more field here: the digest,
+/// the approval prompt, the notice and `trust --json` take it from this struct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RepoModelText {
+pub struct RepoApproval {
+    /// For the language model.
     pub instructions: Option<String>,
+    /// For speech-to-text and the language model.
     pub vocabulary: Vec<String>,
+    /// The Markdown file the project brief is written to, as the file names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_markdown: Option<String>,
+    /// The file's own `project` when `sync_markdown` is set: it decides whose tasks the brief
+    /// holds, so changing it needs a new approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The folder for meeting notes, as the file names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meetings_dir: Option<String>,
 }
 
-impl RepoModelText {
-    /// The model text of `cfg`, or `None` when it has none. Control characters are removed
-    /// (a NUL, an escape sequence's ESC, a C1 control), except line breaks and tabs in
-    /// `instructions`; in a vocabulary term those become spaces. A term or instructions left
-    /// empty count as absent.
+impl RepoApproval {
+    /// What of `cfg` needs approval, or `None` when nothing does. Control characters are removed
+    /// from the text for models (a NUL, an escape sequence's ESC, a C1 control), except line
+    /// breaks and tabs in `instructions`; in a vocabulary term those become spaces. A term,
+    /// instructions or path left empty count as absent.
     pub fn of(cfg: &RepoConfig) -> Option<Self> {
         let instructions = cfg
             .instructions
@@ -54,15 +73,29 @@ impl RepoModelText {
             .map(|term| term.trim().to_string())
             .filter(|term| !term.is_empty())
             .collect();
-        (instructions.is_some() || !vocabulary.is_empty()).then_some(Self {
+        let path = |raw: &Option<String>| {
+            raw.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let sync_markdown = path(&cfg.sync_markdown);
+        let project = sync_markdown
+            .as_ref()
+            .and(cfg.project.as_deref().and_then(sanitize_project));
+        let approval = Self {
             instructions,
             vocabulary,
-        })
+            sync_markdown,
+            project,
+            meetings_dir: path(&cfg.meetings_dir),
+        };
+        (approval.has_model_text() || approval.writes_files()).then_some(approval)
     }
 
-    /// Lowercase hex SHA-256 over the text, the value a decision is bound to: a format tag and
-    /// the JSON of every field, so text cannot move from one setting to another (or between
-    /// terms) without changing the digest.
+    /// Lowercase hex SHA-256, the value a decision is bound to: a format tag and the JSON of
+    /// every field, so text cannot move from one setting to another (or between terms) without
+    /// changing the digest.
     pub fn digest(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"taskvoice repository settings v2\0");
@@ -75,12 +108,32 @@ impl RepoModelText {
             .collect()
     }
 
-    /// Which settings hold text: `instructions`, `vocabulary`, or both.
-    pub fn parts(&self) -> &'static str {
-        match (self.instructions.is_some(), self.vocabulary.is_empty()) {
-            (true, false) => "instructions and vocabulary",
-            (true, true) => "instructions",
-            _ => "vocabulary",
+    /// Whether text from the file would reach a model.
+    pub fn has_model_text(&self) -> bool {
+        self.instructions.is_some() || !self.vocabulary.is_empty()
+    }
+
+    /// Whether it writes into the repository: a brief or meeting notes.
+    pub fn writes_files(&self) -> bool {
+        self.sync_markdown.is_some() || self.meetings_dir.is_some()
+    }
+
+    /// The settings it holds, as the file names them: `instructions, vocabulary and
+    /// sync_markdown`, say.
+    pub fn names(&self) -> String {
+        let names: Vec<&str> = [
+            ("instructions", self.instructions.is_some()),
+            ("vocabulary", !self.vocabulary.is_empty()),
+            ("sync_markdown", self.sync_markdown.is_some()),
+            ("meetings_dir", self.meetings_dir.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect();
+        match names.as_slice() {
+            [] => String::new(),
+            [one] => (*one).to_owned(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
         }
     }
 }
@@ -99,13 +152,13 @@ fn without_controls(raw: &str, multiline: bool) -> String {
         .collect()
 }
 
-/// A recorded decision about one file's text.
+/// A recorded decision about one file's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustDecision {
-    /// The text is sent to models.
+    /// The settings apply: the text is sent to models, the files are written.
     Approved,
-    /// The text is left out without asking again.
+    /// The settings are left out without asking again.
     Declined,
 }
 
@@ -114,7 +167,7 @@ pub enum TrustDecision {
 pub struct TrustEntry {
     /// Canonical path of the `.taskvoice.toml` the decision is about.
     pub path: PathBuf,
-    /// [`RepoModelText::digest`] of the text decided on.
+    /// [`RepoApproval::digest`] of the settings decided on.
     pub sha256: String,
     pub decision: TrustDecision,
     pub decided_at: DateTime<Utc>,
@@ -139,14 +192,17 @@ pub enum TrustStatus {
     Changed,
 }
 
-/// A repository's model text and where it stands.
+/// A repository's settings that need approval and where they stand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoTrust {
     /// Canonical path of the `.taskvoice.toml`.
     pub file: PathBuf,
     /// The repository root it was found in.
     pub repo_root: PathBuf,
-    pub text: RepoModelText,
+    pub settings: RepoApproval,
+    /// The project whose tasks `sync_markdown` writes: the file's `project`, else the one named
+    /// after the repository. `None` without `sync_markdown` or when no name can be made.
+    pub sync_project: Option<String>,
     pub status: TrustStatus,
 }
 
@@ -175,24 +231,43 @@ fn status_in(file: &TrustFile, path: &Path, digest: &str) -> TrustStatus {
     }
 }
 
-/// Where `cfg` (loaded from `repo_root`) stands, or `None` when it sends no text to models.
-pub(super) fn trust_of(repo_root: &Path, cfg: &RepoConfig, state_dir: &Path) -> Option<RepoTrust> {
-    let text = RepoModelText::of(cfg)?;
+/// Where `cfg` (loaded from `repo_root`, whose project is `default_project`) stands, or `None`
+/// when nothing in it needs approval.
+pub(super) fn trust_of(
+    repo_root: &Path,
+    cfg: &RepoConfig,
+    state_dir: &Path,
+    default_project: Option<&str>,
+) -> Option<RepoTrust> {
+    let settings = RepoApproval::of(cfg)?;
     let file = settings_file(repo_root);
-    let status = status_in(&load(state_dir), &file, &text.digest());
+    let status = status_in(&load(state_dir), &file, &settings.digest());
+    let sync_project = settings
+        .sync_markdown
+        .as_ref()
+        .and(default_project.map(ToOwned::to_owned));
     Some(RepoTrust {
         file,
         repo_root: repo_root.to_path_buf(),
-        text,
+        settings,
+        sync_project,
         status,
     })
 }
 
 /// Where the `.taskvoice.toml` of `repo_root` stands: `Ok(None)` when there is no such file or
-/// it sends no text to models, `Err` with the problem when it does not load.
+/// nothing in it needs approval, `Err` with the problem when it does not load.
 pub fn repo_trust(repo_root: &Path, state_dir: &Path) -> Result<Option<RepoTrust>, String> {
     match RepoConfig::load_from_repo(repo_root) {
-        (Some(cfg), _) => Ok(trust_of(repo_root, &cfg, state_dir)),
+        (Some(cfg), _) => {
+            // The project is looked up (with `git`) only when the brief would name it.
+            let project = cfg
+                .sync_markdown
+                .is_some()
+                .then(|| super::repository_project(repo_root, &cfg))
+                .flatten();
+            Ok(trust_of(repo_root, &cfg, state_dir, project.as_deref()))
+        }
         (None, Some(problem)) => Err(problem),
         (None, None) => Ok(None),
     }
@@ -211,7 +286,7 @@ fn update(state_dir: &Path, change: impl FnOnce(&mut Vec<TrustEntry>)) -> io::Re
 pub fn decide(state_dir: &Path, trust: &RepoTrust, decision: TrustDecision) -> io::Result<()> {
     let entry = TrustEntry {
         path: trust.file.clone(),
-        sha256: trust.text.digest(),
+        sha256: trust.settings.digest(),
         decision,
         decided_at: Utc::now(),
     };
@@ -238,7 +313,7 @@ pub fn decisions(state_dir: &Path) -> Vec<TrustEntry> {
     load(state_dir).entries
 }
 
-/// Unapproved text left out by [`super::resolve_context`] in this process, oldest first.
+/// Unapproved settings left out by [`super::resolve_context`] in this process, oldest first.
 static WITHHELD: Mutex<Vec<RepoTrust>> = Mutex::new(Vec::new());
 /// Files already brought up in this process (asked about or reported).
 static ACKNOWLEDGED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
@@ -258,8 +333,8 @@ pub fn acknowledge(file: &Path) {
         .insert(file.to_path_buf());
 }
 
-/// The files whose undecided or changed text was left out in this process and not yet brought
-/// up; each is returned once. Declined text is left out silently.
+/// The files whose undecided or changed settings were left out in this process and not yet
+/// brought up; each is returned once. Declined settings are left out silently.
 pub fn take_withheld() -> Vec<RepoTrust> {
     let withheld = std::mem::take(&mut *WITHHELD.lock().unwrap_or_else(|e| e.into_inner()));
     let mut acknowledged = ACKNOWLEDGED.lock().unwrap_or_else(|e| e.into_inner());

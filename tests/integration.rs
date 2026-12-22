@@ -678,6 +678,7 @@ meetings_dir = ".taskvoice/meetings"
 "#,
         )
         .unwrap();
+        env.approve_settings_in(&env.repo);
         Self {
             env,
             _asr_server: asr_server,
@@ -1070,6 +1071,8 @@ impl KeptMeeting {
             "project = \"other.proj\"\nmeetings_dir = \".taskvoice/meetings\"\n",
         )
         .unwrap();
+        env.approve_settings_in(&env.repo);
+        env.approve_settings_in(&repo_b);
         Self {
             env,
             repo_b,

@@ -108,11 +108,14 @@ meetings_dir = ".taskvoice/meetings"
         ..Default::default()
     };
 
-    // Until approved, the repository's vocabulary stays out; everything else applies.
+    // Until approved, the repository's vocabulary, brief and meeting folder stay out; everything
+    // else applies.
     let ctx = resolve_context(&cfg, &nested, &state, None, false, false);
     assert_eq!(ctx.project.as_deref(), Some("paper.icml26"));
     assert_eq!(ctx.default_tags, vec!["research", "gpu"]);
     assert_eq!(ctx.vocabulary, vec!["Taskwarrior", "flashattention"]);
+    assert_eq!((&ctx.sync_markdown, &ctx.meetings_dir), (&None, &None));
+    assert!(ctx.sync_markdown_unapproved);
     let trust = repo_trust(&repo, &state).unwrap().unwrap();
     decide(&state, &trust, TrustDecision::Approved).unwrap();
 
@@ -341,8 +344,18 @@ fn sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project() {
     .unwrap();
     let cfg = Config::default();
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+    let approve = || {
+        let trust = repo_trust(&repo, &state).unwrap().unwrap();
+        decide(&state, &trust, TrustDecision::Approved).unwrap();
+    };
 
+    // Until the repository's settings are approved, the brief is not written at all.
     let ctx = resolve_context(&cfg, &repo, &state, None, false, false);
+    assert!(ctx.sync_markdown.is_none() && ctx.sync_markdown_unapproved);
+    assert!(sync_markdown_if_configured(&ctx, &tw).unwrap().is_none());
+    approve();
+    let ctx = resolve_context(&cfg, &repo, &state, None, false, false);
+    assert!(!ctx.sync_markdown_unapproved);
     let err = sync_markdown_if_configured(&ctx, &tw).unwrap_err();
     assert!(
         err.to_string().contains("refusing to overwrite"),
@@ -359,6 +372,7 @@ fn sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project() {
         "project = \"guard.proj\"\nsync_markdown = \".taskvoice/TASKS.md\"\n",
     )
     .unwrap();
+    approve();
     let cross_ctx = resolve_context(&cfg, &repo, &state, Some("other.proj"), false, false);
     assert_eq!(
         cross_ctx.repo_default_project.as_deref(),
@@ -460,6 +474,7 @@ fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
         sync_markdown: Some(target.clone()),
+        sync_markdown_unapproved: false,
         meetings_dir: None,
         instructions: None,
         language: None,
@@ -507,6 +522,7 @@ fn sync_markdown_reads_only_the_start_of_a_regular_file() {
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
         sync_markdown: Some(target.to_path_buf()),
+        sync_markdown_unapproved: false,
         meetings_dir: None,
         instructions: None,
         language: None,
@@ -576,6 +592,7 @@ fn sync_markdown_rejects_swapped_intermediate_symlink_without_creating_dirs_outs
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
         sync_markdown: Some(repo.join("docs/sub/TASKS.md")),
+        sync_markdown_unapproved: false,
         meetings_dir: None,
         instructions: None,
         language: None,
@@ -635,7 +652,7 @@ fn repository_text_for_models_is_used_only_as_approved() {
     assert_eq!(withheld_here(), Vec::<TrustStatus>::new(), "said once");
 
     let trust = repo_trust(&repo, &state).unwrap().unwrap();
-    assert_eq!(trust.text.parts(), "instructions and vocabulary");
+    assert_eq!(trust.settings.names(), "instructions and vocabulary");
     decide(&state, &trust, TrustDecision::Approved).unwrap();
     assert_eq!(
         used(&resolve_context(&cfg, &repo, &state, None, false, false)),
@@ -670,7 +687,7 @@ fn repository_text_for_models_is_used_only_as_approved() {
     assert_eq!(ctx.vocabulary, vec!["Taskwarrior"]);
     let trust = repo_trust(&repo, &state).unwrap().unwrap();
     assert_eq!(trust.status, TrustStatus::Changed);
-    assert_eq!(trust.text.parts(), "vocabulary");
+    assert_eq!(trust.settings.names(), "vocabulary");
 
     // Declined text stays out without being reported again.
     decide(&state, &trust, TrustDecision::Declined).unwrap();
@@ -726,7 +743,7 @@ fn last_repo_is_rewritten_only_when_the_repository_or_project_changes() {
 #[test]
 fn the_approval_digest_keeps_settings_apart_and_ignores_control_characters() {
     let text = |instructions: Option<&str>, vocabulary: &[&str]| {
-        trust::RepoModelText::of(&RepoConfig {
+        trust::RepoApproval::of(&RepoConfig {
             instructions: instructions.map(ToOwned::to_owned),
             vocabulary: vocabulary.iter().map(|t| (*t).to_owned()).collect(),
             ..RepoConfig::default()

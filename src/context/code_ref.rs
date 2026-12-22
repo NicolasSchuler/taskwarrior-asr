@@ -276,6 +276,7 @@ mod tests {
             vocabulary: Vec::new(),
             finding_tag: "finding".into(),
             sync_markdown: None,
+            sync_markdown_unapproved: false,
             meetings_dir: None,
             instructions: None,
             language: None,

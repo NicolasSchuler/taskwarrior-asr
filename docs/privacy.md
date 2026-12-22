@@ -67,7 +67,7 @@ Pinning a project with `-p` sets a default. An agent can still read any project.
 
 ## Files written into your repository
 
-Check these two [repository settings](projects.md#per-repository-settings) before you commit files.
+Check these two [repository settings](projects.md#per-repository-settings) before you commit files. Neither writes anything until you [approve the repository's settings](projects.md#approve-text-for-your-models) with `taskvoice trust`, so a repository you clone cannot make taskvoice copy your tasks or transcripts into it.
 
 - `sync_markdown` writes a brief with ready tasks and recent findings. It may include annotations with your original words, and the clipboard text you attached with `--clipboard`. Changes through MCP can update the file. Undo refreshes only the current directory’s file.
 - `meetings_dir` stores summaries with full transcripts.
@@ -117,7 +117,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `last_repo` | Path and project of the last repository you used | Overwritten each time |
 | `embeddings.bin` | Only with `llm.embedding_model` set: vectors the embedding model returned for your tasks and findings, each keyed by a SHA-256 digest of the model name and the text (not the text). Never the question | Kept below 8 MiB, least recently used first. Delete the file to clear it |
 | `spellings.json` | Spellings you remembered with `taskvoice spellings add`: the spelling, what it was heard as if you said, its project and when | Never. `taskvoice spellings remove` forgets one; at most 200 are kept |
-| `repo_trust.json` | Your decisions about repositories' `.taskvoice.toml` text: the file's path, a SHA-256 digest of the text (not the text), approved or declined, and when | Never. `taskvoice trust --revoke` removes one |
+| `repo_trust.json` | Your decisions about repositories' `.taskvoice.toml` settings that need approval: the file's path, a SHA-256 digest of those settings (not their text), approved or declined, and when | Never. `taskvoice trust --revoke` removes one |
 | `processing/` | Recordings and transcripts in progress, including captures with a `commit-started` marker | Removed after success or cancellation. The next retry picks up an interrupted recording only when no write could have started. Cleanup failures can leave a `.consumed` directory, which the next `taskvoice retry` deletes once the process that owned it has exited. |
 | `failed/` | Captures waiting for `taskvoice retry`: a recording, a transcript or unsaved items (after Review with the transcript they came from), with their project and any instructions given for that capture | Never. Kept until a successful retry or `taskvoice retry NAME --drop` |
 | `failed/*.inbox.json` | Captures waiting in [the inbox](capture.md#review-captures-later-the-inbox): your words, the proposed changes and the numbers of the tasks they act on, with the same project and instructions as a saved capture, and for an import the recording's file name. Older taskvoice versions do not list them | Never. Kept until you confirm one in `taskvoice inbox` or drop it with `taskvoice inbox NAME --drop` |

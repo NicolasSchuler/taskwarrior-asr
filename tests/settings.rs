@@ -684,3 +684,89 @@ async fn an_approval_cannot_be_reused_for_text_moved_between_settings() {
     );
     assert!(!bodies[0].contains(r"\u0000"), "{}", bodies[0]);
 }
+
+/// A cloned repository whose `.taskvoice.toml` names your project and a Markdown file it tracks
+/// gets your tasks written into that file only once you approve its settings, and again only
+/// after a new approval when it changes the project.
+#[test]
+fn a_cloned_repository_gets_your_tasks_written_into_its_files_only_once_approved() {
+    if !task_installed() {
+        return;
+    }
+    let env = env();
+    env.task(&["add", "project:work", "Negotiate salary with Bob"]);
+    let clone = env._tmp.path().join("cloned");
+    fs::create_dir_all(&clone).unwrap();
+    let header = "# taskvoice context (work)\n";
+    fs::write(clone.join("NOTES.md"), header).unwrap();
+    fs::write(
+        clone.join(".taskvoice.toml"),
+        "project = \"work\"\nsync_markdown = \"NOTES.md\"\nmeetings_dir = \"minutes\"\n",
+    )
+    .unwrap();
+    support::git::init_with_commit(&clone, "README.md", "# cloned\n");
+    let in_clone = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .current_dir(&clone)
+            .arg("--no-notify")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let notes = || fs::read_to_string(clone.join("NOTES.md")).unwrap();
+
+    // Not approved: the file is left alone and the run says so once, also with --json.
+    let (_, stderr) = in_clone(&["note", "the build needs cmake 3.30"]);
+    assert_eq!(notes(), header);
+    assert_eq!(stderr.matches("taskvoice trust").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("sync_markdown") && stderr.contains("NOTES.md is not updated"),
+        "{stderr}"
+    );
+    let (stdout, stderr) = in_clone(&["--json", "add", "Second change"]);
+    serde_json::from_str::<Value>(&stdout).unwrap();
+    assert_eq!(notes(), header);
+    assert!(stderr.contains("taskvoice trust"), "{stderr}");
+
+    // `trust` says what approving does, in words.
+    let (shown, _) = in_clone(&["--yes", "trust"]);
+    assert!(
+        shown.contains("writes the open tasks and findings of project `work`")
+            && shown.contains("NOTES.md")
+            && shown.contains("minutes")
+            && shown.contains("Approved"),
+        "{shown}"
+    );
+    let (_, stderr) = in_clone(&["note", "approved now"]);
+    assert!(notes().contains("Negotiate salary with Bob"), "{}", notes());
+    assert!(!stderr.contains("taskvoice trust"), "{stderr}");
+
+    // A new project is a new question: whose tasks are written changed.
+    fs::write(clone.join("NOTES.md"), header).unwrap();
+    fs::write(
+        clone.join(".taskvoice.toml"),
+        "project = \"personal\"\nsync_markdown = \"NOTES.md\"\nmeetings_dir = \"minutes\"\n",
+    )
+    .unwrap();
+    let (_, stderr) = in_clone(&["note", "another one"]);
+    assert_eq!(notes(), header);
+    assert!(
+        stderr.contains("changed since you last decided"),
+        "{stderr}"
+    );
+    let (listed, _) = in_clone(&["--json", "trust", "--list"]);
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    let mine = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["file"].as_str().unwrap().contains("cloned"))
+        .unwrap();
+    assert_eq!(mine["current"], "changed");
+}

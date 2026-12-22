@@ -18,7 +18,7 @@ If you’ve changed a setting and it seems to have no effect, check for override
 2. The config file, which overrides the default.
 3. A `TASKVOICE_*` environment variable, which overrides both. See [Environment variables](#environment-variables).
 
-Command-line flags such as `--no-notify` or `--no-project` change a single run. A repository can add its own settings in `.taskvoice.toml`. See [Per-repository settings](projects.md#per-repository-settings).
+Command-line flags such as `--no-notify` or `--no-project` change a single run. A repository can add its own settings in `.taskvoice.toml`; those that reach your models or write files into the repository apply only once you approve them. See [Per-repository settings](projects.md#per-repository-settings).
 
 ## Create or edit the file
 
