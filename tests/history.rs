@@ -1458,6 +1458,10 @@ fn undo_text_names_each_change_without_batch_ids_or_warning_signs() {
     let (_, preview, _) = run(&env, &["undo", "--dry-run"]);
     assert!(preview.contains("nothing to revert"), "{preview}");
     assert!(!preview.contains("Already reverted"), "{preview}");
+    let (code, done, _) = run(&env, &["undo"]);
+    assert_eq!(code, 0, "{done}");
+    assert!(done.starts_with("Nothing to revert"), "{done}");
+    assert!(!done.contains('✓'), "{done}");
 }
 
 #[test]

@@ -773,14 +773,18 @@ pub(crate) fn commit_capture_saving(
             history_warning,
             reason,
         }) => {
-            let (evidence, note) =
-                match crate::recovery::save_uncertain(state_dir, (*uncertain).clone()) {
-                    Ok(path) => {
-                        let note = format!("check {}", path.display());
-                        (Some(path), note)
-                    }
-                    Err(err) => (None, format!("could not save the uncertain item: {err}")),
-                };
+            let mut evidence_item = (*uncertain).clone();
+            if matches!(evidence_item.kind, ItemKind::Todo | ItemKind::Finding) {
+                // The file is read by a person later, without the capture's own project.
+                evidence_item.project = evidence_item.project.or(opts.default_project.clone());
+            }
+            let (evidence, note) = match crate::recovery::save_uncertain(state_dir, evidence_item) {
+                Ok(path) => {
+                    let note = format!("check {}", path.display());
+                    (Some(path), note)
+                }
+                Err(err) => (None, format!("could not save the uncertain item: {err}")),
+            };
             let remainder = if remaining.is_empty() {
                 SavedRemainder::NotRequested
             } else {
