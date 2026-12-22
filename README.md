@@ -84,6 +84,8 @@ To check what undo would change, run `taskvoice undo --dry-run`. It previews the
 
 [All guides](docs/README.md) · [Search locally](CONTRIBUTING.md#build-and-preview-the-guides) · [Troubleshooting](docs/troubleshooting.md) · [LLM guide](llm.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
+MCP Registry name: `mcp-name: io.github.NicolasSchuler/taskvoice`
+
 <a name="project-status"></a>
 
 taskvoice is in early development. Commands and settings may change before 1.0. See the [known limitations](docs/troubleshooting.md#known-limitations).

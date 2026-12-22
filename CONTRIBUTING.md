@@ -133,7 +133,7 @@ Document a user-visible change in the same commit. For changes to setup or the f
 
 Tagged releases (`vX.Y.Z`) are built and published by [the release workflow](.github/workflows/release.yml).
 
-1. Bump `version` in [Cargo.toml](Cargo.toml), update `Cargo.lock` if needed, and run `just check`.
+1. Bump `version` in [Cargo.toml](Cargo.toml) and both `version` fields in [server.json](server.json), update `Cargo.lock` if needed, and run `just check`. A test fails while the versions differ.
 2. Commit the version bump on `master`, then verify the packaged crate archive with `cargo package --locked`.
 3. Create an annotated tag matching `Cargo.toml` (for example `git tag -a v0.1.0 -m "v0.1.0"`) and push both the commit and tag.
 4. The release workflow verifies the tag, lints, tests, and crate archive, builds `.tar.gz` binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`; built in an AlmaLinux 8 container by [scripts/build-linux-release.sh](scripts/build-linux-release.sh), and rejected by [scripts/check_glibc.py](scripts/check_glibc.py) if they need a newer glibc than the `libc6` version the `.deb` declares in `Cargo.toml`), generates shell completions and man pages from the built binary with [scripts/release-assets.sh](scripts/release-assets.sh) and ships them in every archive and package, builds `.deb` and `.rpm` packages on Linux, signs and notarizes the macOS binaries when [switched on](#sign-and-notarize-the-macos-binaries), generates `SHA256SUMS`, attests build provenance, and publishes the GitHub Release.
@@ -166,6 +166,43 @@ Signing is off by default, and the macOS archives are then published unsigned. W
 7. Once a signed release is out, remove the [macOS quarantine workaround](docs/getting-started.md#macos-blocks-the-downloaded-binary) from the guide.
 
 To switch signing off again, delete the variable or set it to `false`.
+
+### List taskvoice in the MCP Registry and on taskwarrior.org
+
+[server.json](server.json) describes taskvoice for the [MCP Registry](https://registry.modelcontextprotocol.io/) as the crates.io package `taskvoice`, started with `taskvoice mcp`. The registry accepts it only if the README of that version on crates.io contains the line `mcp-name: io.github.NicolasSchuler/taskvoice`, so publish after a release that includes it.
+
+1. Release a version as above, including the crates.io publish.
+2. Install the registry's publishing tool.
+
+   ```bash
+   brew install mcp-publisher
+   ```
+
+3. Sign in with the GitHub account that owns the `io.github.NicolasSchuler` namespace.
+
+   ```bash
+   mcp-publisher login github
+   ```
+
+4. From the root of a checkout of the release tag, publish `server.json`.
+
+   ```bash
+   mcp-publisher publish
+   ```
+
+5. Check the entry.
+
+   ```bash
+   curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.NicolasSchuler/taskvoice"
+   ```
+
+6. Once: add the repository topics. The [taskwarrior.org tools page](https://taskwarrior.org/tools/) lists GitHub repositories with the `taskwarrior` topic.
+
+   ```bash
+   gh repo edit NicolasSchuler/taskwarrior-asr --add-topic taskwarrior,mcp,mcp-server,voice,speech-to-text
+   ```
+
+Repeat steps 3 to 5 after each later release.
 
 ## Re-recording the README demo
 

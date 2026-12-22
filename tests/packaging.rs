@@ -1,5 +1,6 @@
 //! Files that packages ship next to the binary: shell completions and man pages generated from
-//! the CLI definition (`taskvoice completions`, `taskvoice man`).
+//! the CLI definition (`taskvoice completions`, `taskvoice man`), and the MCP Registry entry
+//! (`server.json`).
 
 mod support;
 
@@ -7,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use serde_json::json;
 use support::IsolatedEnv;
 
 /// Every visible top-level command, as `taskvoice --help` lists it.
@@ -210,4 +212,54 @@ fn man_prints_the_main_page_or_writes_one_page_per_command() {
 fn assert_page(dir: &Path, name: &str) {
     let text = fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert!(text.contains(".SH SYNOPSIS"), "{name}");
+}
+
+/// `server.json` is what `mcp-publisher publish` sends to the MCP Registry. It must describe the
+/// crate as released, and the registry only accepts it if the crate's README on crates.io
+/// carries the server name as visible text (crates.io drops HTML comments).
+#[test]
+fn mcp_registry_entry_matches_the_crate_and_the_readme() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let server: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("server.json")).unwrap()).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        server["version"], version,
+        "bump the versions in server.json together with Cargo.toml"
+    );
+    assert_eq!(
+        server["packages"],
+        json!([{
+            "registryType": "cargo",
+            "identifier": env!("CARGO_PKG_NAME"),
+            "version": version,
+            "transport": {"type": "stdio"},
+            "packageArguments": [{"type": "positional", "value": "mcp"}],
+        }])
+    );
+    assert_eq!(server["repository"]["url"], env!("CARGO_PKG_REPOSITORY"));
+    let description = server["description"].as_str().unwrap();
+    assert!(description.chars().count() <= 100, "the registry's limit");
+
+    let name = server["name"].as_str().unwrap();
+    assert!(name.starts_with("io.github.NicolasSchuler/"), "{name}");
+    let token = format!("mcp-name: {name}");
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let line = readme
+        .lines()
+        .find(|line| line.contains(&token))
+        .expect("README.md must name the server for the MCP Registry");
+    assert!(
+        !line.contains("<!--"),
+        "crates.io drops HTML comments: {line}"
+    );
+    let after = &line[line.find(&token).unwrap() + token.len()..];
+    assert!(
+        after.is_empty() || after.starts_with(['`', ' ', '<']),
+        "the name must end at a space, tag or line end: {line}"
+    );
+
+    // The package argument starts the stdio server.
+    let env = env_without_usable_config();
+    run(&env, &["mcp", "--help"]);
 }
