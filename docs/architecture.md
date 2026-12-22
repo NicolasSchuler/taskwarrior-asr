@@ -8,7 +8,7 @@ Taskvoice is a single Rust crate. Dependencies point downward only: lower layers
 
 | Layer | Modules | Allowed dependencies |
 | --- | --- | --- |
-| Foundation | [domain](../src/domain.rs), [state](../src/state.rs), [http](../src/http.rs) | Standard library and external crates only; no internal crate imports. |
+| Foundation | [domain](../src/domain.rs), [state](../src/state.rs), [http](../src/http.rs), [process](../src/process.rs) | Standard library and external crates only; no internal crate imports. |
 | Core rules & config | [config](../src/config.rs), [planning](../src/planning.rs), [text](../src/text.rs) | Foundation, plus [taskwarrior](../src/taskwarrior.rs) data/validation helpers for planning and ranking. |
 | Adapters & stores | [taskwarrior](../src/taskwarrior.rs), [history](../src/history.rs), [recovery](../src/recovery.rs), [in_flight](../src/in_flight.rs), [capture_commit](../src/capture_commit.rs), [asr](../src/asr.rs), [llm](../src/llm.rs), [audio](../src/audio.rs), [context](../src/context.rs), [perf](../src/perf.rs) (storage), [worker_log](../src/worker_log.rs), [notify](../src/notify.rs), [kitty](../src/kitty.rs) | Foundation and core rules; never import Review, CLI, or hotkey orchestration. Re-exports in `taskwarrior.rs` of `domain`, `history`, and `planning` exist strictly for backwards-compatible library paths. |
 | Workflows & surfaces | [application](../src/application.rs), [meeting](../src/meeting.rs), [toggle](../src/toggle.rs), [commands](../src/commands.rs), [qa](../src/qa.rs), [mcp](../src/mcp.rs), [cli](../src/cli.rs), [ui](../src/ui/mod.rs), [perf/presentation](../src/perf/presentation.rs), [prompt](../src/prompt.rs), [doctor](../src/doctor.rs), [init](../src/init.rs), [settings](../src/settings.rs) (`taskvoice config`), [install](../src/install.rs) | Lower layers; share recorded mutations and context resolution rather than duplicating policy. |
@@ -40,7 +40,8 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 
 - **Single crate and concrete Taskwarrior adapter:** Do not split into a multi-crate workspace or introduce a generic `TaskStore` trait around [TaskwarriorClient](../src/taskwarrior.rs).
 - **Direct HTTP client:** Keep [asr](../src/asr.rs) and [llm](../src/llm.rs) on shared `reqwest` via [http](../src/http.rs) rather than a multi-SDK provider abstraction hierarchy.
-- **Subsystem-owned local files:** [state](../src/state.rs) provides private directories, atomic writes, and `flock` guards; each owning module owns its own file format directly.
+- **Subsystem-owned local files:** [state](../src/state.rs) provides private directories, atomic writes, and exclusive file locks (`File::lock`, which is `flock` on Linux and macOS, as in older versions, so old and new versions exclude each other during an upgrade); each owning module owns its own file format directly.
+- **Unix only:** process and signal primitives (PID probes, the hotkey worker's stop signal, detaching from the terminal) live in [process](../src/process.rs), which refuses to compile for non-Unix targets instead of shipping stubs without these safeguards.
 - **Closed domain operations:** Keep `Operation`, `ItemKind`, `CommittedKind`, `DirectChange`, and `PatchField` in [domain](../src/domain.rs) as closed enums, not trait objects.
 
 ## Core invariants
@@ -49,7 +50,7 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 
 | Owner | Files and responsibilities |
 | --- | --- |
-| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement, and `flock` guards; format-agnostic. |
+| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement, and exclusive `File::lock` guards; format-agnostic. |
 | [journal](../src/history/journal.rs) and [undo](../src/history/undo.rs) | `history.jsonl`, expected values, inverse steps, and conflict-aware partial reversals. |
 | [in_flight](../src/in_flight.rs) | `processing/<id>/`, owner lock, audio, transcript, and the write-started marker. |
 | [recovery](../src/recovery.rs) and [store](../src/recovery/store.rs) | `failed/`, `.meta.json` sidecars, and `.committing` claim transitions before external writes. |
@@ -57,7 +58,7 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 | [toggle](../src/toggle.rs) and [worker_log](../src/worker_log.rs) | Hotkey worker launch, PID/lock coordination, startup timeout, and private diagnostics. |
 | [perf](../src/perf.rs) and [presentation](../src/perf/presentation.rs) | `perf.jsonl` timing records, bounded rotation, filtering, and report formatting. |
 
-On Unix, lock acquisition order is strictly `retry.lock` → meeting session lock (if any) → `history.lock`. Note publication releases its lock before committing tasks. Keep model requests and interactive Review outside `history.lock`. Use `receipt_json()` for caller receipts and reserve inverse-step serialization for the journal; consult [recovery guidance](undo-and-retry.md#if-a-write-might-have-succeeded) for uncertain writes.
+Lock acquisition order is strictly `retry.lock` → meeting session lock (if any) → `history.lock`. Note publication releases its lock before committing tasks. Keep model requests and interactive Review outside `history.lock`. Use `receipt_json()` for caller receipts and reserve inverse-step serialization for the journal; consult [recovery guidance](undo-and-retry.md#if-a-write-might-have-succeeded) for uncertain writes.
 
 ### Sync/async, validation, and compatibility boundaries
 

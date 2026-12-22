@@ -41,6 +41,10 @@ use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::{send_notification, summarize_commit_failure, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
+use crate::process::{
+    detach_from_terminal, is_no_such_process, is_valid_signal_pid, process_is_alive,
+    send_stop_signal,
+};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
@@ -160,53 +164,6 @@ pub fn remove_pid_file_if_matches(pid_file: &Path, expected_pid: u32) {
     let _ = fs::remove_file(pid_file);
 }
 
-fn is_valid_signal_pid(pid: u32) -> bool {
-    pid > 0 && pid <= i32::MAX as u32
-}
-
-#[cfg(unix)]
-pub fn process_is_alive(pid: u32) -> bool {
-    if !is_valid_signal_pid(pid) {
-        return false;
-    }
-    // SAFETY: kill(pid, 0) only probes process existence and delivers no signal.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-pub fn process_is_alive(_pid: u32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-pub fn send_stop_signal(pid: u32) -> std::io::Result<()> {
-    if !is_valid_signal_pid(pid) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to signal invalid PID {pid}"),
-        ));
-    }
-    // SAFETY: sending SIGTERM to our own verified capture worker PID.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-pub fn send_stop_signal(_pid: u32) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "signal-based toggle stop requires Unix",
-    ))
-}
-
 /// Read an active worker's PID record directly from `capture.lock` when present.
 fn inspect_lock_payload(
     lock_file: &Path,
@@ -215,16 +172,6 @@ fn inspect_lock_payload(
     let raw = fs::read_to_string(lock_file).ok()?;
     let rec = serde_json::from_str::<CapturePidRecord>(raw.trim()).ok()?;
     (is_valid_signal_pid(rec.pid) && is_alive(rec.pid)).then_some(rec)
-}
-
-#[cfg(unix)]
-fn is_esrch(err: &std::io::Error) -> bool {
-    err.raw_os_error() == Some(libc::ESRCH)
-}
-
-#[cfg(not(unix))]
-fn is_esrch(_err: &std::io::Error) -> bool {
-    false
 }
 
 /// Returns true iff an active capture worker currently holds `capture.lock`.
@@ -449,7 +396,7 @@ fn stop_worker_or_esrch(
                 project: rec.project,
             }))
         }
-        Err(err) if is_esrch(&err) => Ok(None),
+        Err(err) if is_no_such_process(&err) => Ok(None),
         Err(err) => Err(err.into()),
     }
 }
@@ -548,18 +495,8 @@ pub(crate) fn capture_worker_command(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid() is async-signal-safe and detaches the background worker from the
-        // launching shell's session/controlling terminal so SIGHUP cannot kill an active recording.
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = libc::setsid();
-                Ok(())
-            });
-        }
-    }
+    // A closing terminal (SIGHUP) must not end an active recording.
+    detach_from_terminal(&mut cmd);
     cmd
 }
 
@@ -835,10 +772,7 @@ async fn run_capture_worker_with(
     }
 
     // Record until a stop signal, the length cap, or a lost microphone stream.
-    #[cfg(unix)]
     let stop_reason = wait_for_stop_or_limit(&capture, &mut signals).await;
-    #[cfg(not(unix))]
-    let stop_reason = wait_for_stop_or_limit(&capture).await;
     log.info(&format!("recording stopped ({stop_reason})"));
 
     let raw_audio = match capture.stop_raw() {
@@ -1465,20 +1399,6 @@ async fn wait_for_stop_or_limit(capture: &AudioCapture, signals: &mut StopSignal
     }
 }
 
-#[cfg(not(unix))]
-async fn wait_for_stop_or_limit(capture: &AudioCapture) -> &'static str {
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    loop {
-        if let Some(reason) = capture_end_reason(capture) {
-            return reason;
-        }
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => return "interrupt signal",
-            _ = tick.tick() => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1514,16 +1434,6 @@ mod tests {
         assert!(pid_file.exists());
         remove_pid_file_if_matches(&pid_file, 999_999);
         assert!(!pid_file.exists());
-    }
-
-    #[test]
-    fn rejects_zero_and_overflow_pids_before_signaling() {
-        assert!(!is_valid_signal_pid(0));
-        assert!(!is_valid_signal_pid(u32::MAX));
-        assert!(!is_valid_signal_pid((i32::MAX as u32) + 1));
-        assert!(is_valid_signal_pid(42));
-        assert!(send_stop_signal(0).is_err());
-        assert!(send_stop_signal(u32::MAX).is_err());
     }
 
     #[test]

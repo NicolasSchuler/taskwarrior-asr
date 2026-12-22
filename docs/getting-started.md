@@ -6,7 +6,7 @@ Install taskvoice on macOS or Linux, check which project it sees and choose how 
 
 ## Before you begin
 
-You need Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x (installed automatically by Homebrew, `.deb`/`.rpm` packages, and Nix). Building from source also requires [Rust](https://rustup.rs) 1.89 or newer, as listed in [Cargo.toml](../Cargo.toml). We test on macOS and Ubuntu.
+You need Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x (installed automatically by Homebrew, `.deb`/`.rpm` packages, and Nix). Building from source also requires [Rust](https://rustup.rs) 1.89 or newer, as listed in [Cargo.toml](../Cargo.toml). We test on macOS and Ubuntu. taskvoice runs on macOS and Linux only: a build for another system, such as Windows, stops with a compile error.
 
 You can list tasks, save notes and use the MCP server without configuring a model or microphone.
 

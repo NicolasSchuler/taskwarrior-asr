@@ -70,6 +70,7 @@ pub mod meeting;
 pub mod notify;
 pub mod perf;
 mod planning;
+mod process;
 mod prompt;
 mod recovery;
 pub(crate) use prompt::{poll_prompt_line, read_prompt_line};

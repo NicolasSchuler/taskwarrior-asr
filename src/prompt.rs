@@ -28,11 +28,6 @@ pub(crate) fn poll_prompt_line() -> io::Result<bool> {
     Ok(ready > 0)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn poll_prompt_line() -> io::Result<bool> {
-    crate::ui::tty::poll_event(std::time::Duration::from_millis(50))
-}
-
 /// EOF and termination both decline a prompt, even when Enter arrived with the signal.
 /// Reads directly from `STDIN_FILENO` on Unix without userspace lookahead so consecutive
 /// prompts never strand bytes in `io::stdin()`'s buffer and partial lines without `\n` never
@@ -66,19 +61,4 @@ pub(crate) fn read_prompt_line() -> io::Result<String> {
         return Ok(String::new());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn read_prompt_line() -> io::Result<String> {
-    let mut line = String::new();
-    while !termination_requested() {
-        if poll_prompt_line()? {
-            io::stdin().read_line(&mut line)?;
-            if termination_requested() {
-                line.clear();
-            }
-            break;
-        }
-    }
-    Ok(line)
 }
