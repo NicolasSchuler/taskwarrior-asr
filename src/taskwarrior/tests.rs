@@ -1411,6 +1411,45 @@ fn hung_task_binary_times_out_within_the_deadline() {
 
 #[cfg(unix)]
 #[test]
+fn a_task_that_closes_its_output_and_keeps_running_times_out() {
+    let tmp = TempDir::new().unwrap();
+    // Both pipes reach end of file at once, but the process itself goes on: the wait for its
+    // exit must still end at the deadline.
+    let script = write_script(tmp.path(), "task", "exec >&- 2>&-\nsleep 2");
+    let tw = TaskwarriorClient {
+        task_bin: script,
+        timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let err = tw.check_ready().unwrap_err();
+    assert!(matches!(err, TaskwarriorError::TimedOut { .. }), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exit_codes_and_output_arrive_from_short_lived_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_script(tmp.path(), "task", "echo out\necho err >&2\nexit 7");
+    let tw = TaskwarriorClient {
+        task_bin: script,
+        ..Default::default()
+    };
+    for _ in 0..20 {
+        let out = tw.run_raw(&[]).unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr, b"err\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn large_output_on_both_pipes_does_not_deadlock() {
     let tmp = TempDir::new().unwrap();
     // Fill stderr before stdout: draining only stdout first would block on a full pipe.

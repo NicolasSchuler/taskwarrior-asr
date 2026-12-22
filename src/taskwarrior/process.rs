@@ -35,6 +35,14 @@ fn spawn_piped(cmd: &mut Command) -> std::io::Result<std::process::Child> {
         .spawn()
 }
 
+/// What the helper threads of [`collect_output`] report.
+enum Report {
+    /// Everything one pipe (0 stdout, 1 stderr) delivered before end of file.
+    Pipe(usize, std::io::Result<Vec<u8>>),
+    /// The child exited (it is not reaped yet), or waiting for it failed.
+    Exited(std::io::Result<()>),
+}
+
 fn collect_output(mut child: std::process::Child, timeout: Duration) -> std::io::Result<Output> {
     let deadline = Instant::now() + timeout;
 
@@ -55,9 +63,17 @@ fn collect_output(mut child: std::process::Child, timeout: Duration) -> std::io:
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let result = pipe.read_to_end(&mut buf).map(|_| buf);
-            let _ = tx.send((index, result));
+            let _ = tx.send(Report::Pipe(index, result));
         });
     }
+    // Wait for the exit on a thread of its own instead of polling: `waitid` with `WNOWAIT`
+    // leaves the child unreaped, so its PID stays ours until `child.wait()` below, and killing
+    // it after the deadline can never hit another process.
+    let pid = child.id();
+    let exit_tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = exit_tx.send(Report::Exited(wait_for_exit(pid)));
+    });
     drop(tx);
 
     let kill_and_reap = |child: &mut std::process::Child| {
@@ -72,14 +88,17 @@ fn collect_output(mut child: std::process::Child, timeout: Duration) -> std::io:
     };
 
     let mut captured = [Vec::new(), Vec::new()];
+    let mut exit_seen = false;
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok((index, Ok(buf))) => captured[index] = buf,
-            Ok((_, Err(err))) => {
+            Ok(Report::Pipe(index, Ok(buf))) => captured[index] = buf,
+            Ok(Report::Pipe(_, Err(err))) => {
                 kill_and_reap(&mut child);
                 return Err(err);
             }
-            // Every reader has reported: both pipes reached end of file.
+            Ok(Report::Exited(result)) => exit_seen = result.is_ok(),
+            // Every helper has reported: both pipes reached end of file and the child exited
+            // (or waiting for it failed).
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 kill_and_reap(&mut child);
@@ -88,17 +107,21 @@ fn collect_output(mut child: std::process::Child, timeout: Duration) -> std::io:
         }
     }
 
-    // The pipes are closed, so the child is normally exiting; poll briefly for its status
-    // in case it closed its output early and kept running.
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let status = if exit_seen {
+        // Exited already: this only collects the status.
+        child.wait()?
+    } else {
+        // `waitid` failed, which it should not: fall back to polling until the deadline.
+        loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                kill_and_reap(&mut child);
+                return Err(timed_out());
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        if Instant::now() >= deadline {
-            kill_and_reap(&mut child);
-            return Err(timed_out());
-        }
-        std::thread::sleep(Duration::from_millis(1));
     };
     let [stdout, stderr] = captured;
     Ok(Output {
@@ -106,6 +129,24 @@ fn collect_output(mut child: std::process::Child, timeout: Duration) -> std::io:
         stdout,
         stderr,
     })
+}
+
+/// Block until child `pid` has exited, without reaping it (`waitid` with `WNOWAIT`).
+fn wait_for_exit(pid: u32) -> std::io::Result<()> {
+    let id = libc::id_t::from(pid);
+    loop {
+        // SAFETY: `info` is a plain C struct that `waitid` fills in; an all-zero value is valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid, writable `siginfo_t` for the duration of the call.
+        let rc = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 /// The only way taskvoice runs Taskwarrior.
 ///
