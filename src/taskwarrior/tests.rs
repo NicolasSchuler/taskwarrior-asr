@@ -1521,6 +1521,7 @@ fn failed_history_rewrite_after_a_partial_undo_is_reported() {
     let TaskwarriorError::UndoIncomplete {
         reason,
         history_warnings,
+        ..
     } = &err
     else {
         panic!("expected UndoIncomplete, got {err:?}");

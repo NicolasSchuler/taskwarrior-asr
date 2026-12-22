@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
 
-use super::{StructuredItem, UndoBatch};
+use super::{StructuredItem, UndoBatch, UndoBatchReport};
 #[derive(Debug, Error)]
 pub enum TaskwarriorError {
     #[error("cancelled before writing to Taskwarrior")]
@@ -109,6 +109,12 @@ pub enum TaskwarriorError {
         reason: String,
         /// Problems with `history.jsonl` noticed while undoing (see `UndoBatchReport`).
         history_warnings: Vec<String>,
+        /// How many of the items not reverted conflict with their task's current state, which
+        /// `undo --skip-conflicts` would drop from the journal (0 once they were dropped).
+        conflicts: usize,
+        /// What happened to every item of the batch, in batch order, including those that were
+        /// reverted.
+        report: Box<UndoBatchReport>,
     },
 
     /// `task export` printed something that is not a JSON array of tasks. Also raised by

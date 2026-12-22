@@ -12,26 +12,52 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
 
+/// How [`TaskwarriorClient::undo_newest_batch`] runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UndoRequest {
+    /// Check and report each change without modifying Taskwarrior or the journal.
+    pub preview: bool,
+    /// Remove changes that conflict with the task's current state (and earlier changes to the
+    /// same task) from the journal instead of keeping them, so the next undo reaches older
+    /// batches. Reported as [`UndoOutcome::Dropped`]. Changes whose reversal failed for another
+    /// reason (a rejected or uncertain write) are always kept.
+    pub skip_conflicts: bool,
+}
+
 impl TaskwarriorClient {
     pub fn preview_undo(&self, state_dir: &Path) -> Result<Option<UndoBatchReport>, Error> {
-        self.undo_batch(state_dir, true)
+        self.undo_newest_batch(
+            state_dir,
+            UndoRequest {
+                preview: true,
+                ..UndoRequest::default()
+            },
+        )
     }
 
     pub fn undo_last_batch(&self, state_dir: &Path) -> Result<Option<UndoBatchReport>, Error> {
-        self.undo_batch(state_dir, false)
+        self.undo_newest_batch(state_dir, UndoRequest::default())
     }
 
-    fn undo_batch(
+    /// Revert (or preview) the newest batch in the journal, newest change first.
+    ///
+    /// `Ok(None)` when the journal is empty. When a change cannot be reverted, the others are
+    /// still reverted where safe, the journal keeps the unfinished changes, and the result is
+    /// [`Error::UndoIncomplete`], which carries the per-change report.
+    pub fn undo_newest_batch(
         &self,
         state_dir: &Path,
-        preview: bool,
+        request: UndoRequest,
     ) -> Result<Option<UndoBatchReport>, Error> {
+        let preview = request.preview;
         let _lock = journal::acquire_history_lock(state_dir)?;
         let Some(mut report) = journal::peek_last_undo_batch_unlocked(state_dir)? else {
             return Ok(None);
         };
         let mut remaining = Vec::new();
-        let mut blocked = HashSet::new();
+        // Tasks with a change that was not reverted, mapped to whether that was a conflict.
+        // Earlier changes to the same task must wait for it, and share its fate.
+        let mut blocked: HashMap<String, bool> = HashMap::new();
         // Preview can read the entire batch in one export and then simulate
         // earlier steps against the same snapshot. Real undo always fetches
         // the latest row immediately before applying each reversal.
@@ -56,32 +82,45 @@ impl TaskwarriorClient {
             HashMap::new()
         };
         let mut failure = None;
+        let mut conflicts = 0;
         for original in report.batch.items.iter().rev() {
             let mut item = original.clone();
             let normalized_uuid = item.uuid.as_deref().map(canonical_uuid_key);
-            let result = if normalized_uuid
+            let result = match normalized_uuid
                 .as_deref()
-                .is_some_and(|uuid| blocked.contains(uuid))
+                .and_then(|uuid| blocked.get(uuid))
             {
-                Err(Error::Conflict {
-                    uuid: item.uuid.clone().unwrap(),
-                    reason: "A later change to this task must be undone first".into(),
-                })
-            } else {
-                self.reverse(
-                    &mut item,
-                    preview.then_some(&mut simulated),
-                    &mut report.warnings,
-                )
+                Some(&conflict) => Err((
+                    Error::Conflict {
+                        uuid: item.uuid.clone().unwrap(),
+                        reason: "A later change to this task must be undone first".into(),
+                    },
+                    conflict,
+                )),
+                None => self
+                    .reverse(
+                        &mut item,
+                        preview.then_some(&mut simulated),
+                        &mut report.warnings,
+                    )
+                    .map_err(|err| {
+                        let conflict = is_conflict(&err);
+                        (err, conflict)
+                    }),
             };
             let outcome = match result {
                 Ok(outcome) => outcome,
-                Err(err) => {
-                    blocked.extend(normalized_uuid);
+                Err((err, conflict)) => {
+                    blocked.extend(normalized_uuid.map(|uuid| (uuid, conflict)));
                     let reason = err.to_string();
-                    failure.get_or_insert_with(|| reason.clone());
-                    remaining.push(item);
-                    UndoOutcome::Conflict { reason }
+                    if conflict && request.skip_conflicts {
+                        UndoOutcome::Dropped { reason }
+                    } else {
+                        conflicts += usize::from(conflict);
+                        failure.get_or_insert_with(|| reason.clone());
+                        remaining.push(item);
+                        UndoOutcome::Conflict { reason }
+                    }
                 }
             };
             report.reversals.push(outcome);
@@ -90,20 +129,22 @@ impl TaskwarriorClient {
         if preview {
             return Ok(Some(report));
         }
-        let id = &report.batch.batch_id;
+        let id = report.batch.batch_id.clone();
         if let Some(reason) = failure {
             remaining.reverse();
-            if let Err(err) = journal::replace_undo_batch_unlocked(state_dir, id, &remaining) {
+            if let Err(err) = journal::replace_undo_batch_unlocked(state_dir, &id, &remaining) {
                 report
                     .history_warnings
                     .push(format!("could not record partial undo progress ({err})"));
             }
             return Err(Error::UndoIncomplete {
                 reason,
-                history_warnings: report.history_warnings,
+                history_warnings: report.history_warnings.clone(),
+                conflicts,
+                report: Box::new(report),
             });
         }
-        if let Err(err) = journal::remove_undo_batch_unlocked(state_dir, id) {
+        if let Err(err) = journal::remove_undo_batch_unlocked(state_dir, &id) {
             report.history_warnings.push(format!(
                 "reverted in Taskwarrior, but could not remove the batch from undo history ({err})"
             ));
@@ -207,6 +248,16 @@ impl TaskwarriorClient {
         }
         Ok(UndoOutcome::Reverted)
     }
+}
+
+/// A reversal that can never succeed as recorded: the task changed since, or the journal holds
+/// a value that cannot be restored. `--skip-conflicts` drops these; anything else (a rejected,
+/// failed or uncertain write) is kept for the next undo.
+fn is_conflict(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Conflict { .. } | Error::InvalidFilter { .. } | Error::InvalidIdentifier { .. }
+    )
 }
 
 /// What a restoring `modify` that exited non-zero did, from the task before (`before`) and

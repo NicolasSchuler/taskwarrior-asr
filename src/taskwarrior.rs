@@ -15,8 +15,8 @@ pub use crate::domain::{
 #[allow(deprecated)]
 pub use crate::history::{
     BatchPlan, CommittedItem, PriorTaskState, UndoBatch, UndoBatchReport, UndoEffect, UndoOutcome,
-    append_undo_batch, format_transcript_annotation, history_path, peek_last_undo_batch,
-    plan_batch, pop_last_undo_batch, resolve_item_project,
+    UndoRequest, append_undo_batch, format_transcript_annotation, history_path,
+    peek_last_undo_batch, plan_batch, pop_last_undo_batch, resolve_item_project,
 };
 pub use crate::planning::{build_item_args, format_preview_command, format_preview_commands};
 pub(crate) use arguments::operation_command;

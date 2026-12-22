@@ -138,9 +138,9 @@ taskvoice add "Send draft" --due tomorrow --json
 
 ### Undo results
 
-`undo --dry-run --json` checks the current tasks without changing them. Read `reversals` in the same order as `batch.items`. A status of `ready` means the item can be reversed. A `conflict` or `skipped` status includes a `reason`. An item can also be `already_reverted`. When there is no history, `batch` is `null`.
+`undo --dry-run --json` checks the current tasks without changing them. Read `reversals` in the same order as `batch.items`. A status of `ready` means the item can be reversed. A `conflict` or `skipped` status includes a `reason`. An item can also be `already_reverted`, or `dropped` with `--skip-conflicts`. When there is no history, `batch` is `null`.
 
-A successful `undo --json` returns `items` and `reversals` at the top level, or `{"undone": null}` for empty history. Look for `reverted` to count changes made by this run. A `warnings` array lists reversals Taskwarrior saved but reported an error for. If a conflict interrupts undo, check the error on stderr and preview again before retrying.
+`undo --json` returns `items` and `reversals` at the top level, or `{"undone": null}` for empty history. Look for `reverted` to count changes made by this run. `complete` is `true` when nothing was left in undo history. If a conflict or failed command interrupts undo, it still prints this result with `complete` set to `false` and exits with code 1. Check the error on stderr and preview again before retrying. A `warnings` array lists reversals Taskwarrior saved but reported an error for.
 
 ## Exit codes
 

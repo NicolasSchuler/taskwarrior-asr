@@ -718,8 +718,9 @@ fn undo_handles_unavailable_steps_quoted_notes_same_batch_moves_and_native_proje
 }
 
 // ---------------------------------------------------------------------------------------------
-// Writes Taskwarrior saved but then exited non-zero for (CQ-1), exit codes and signals in words
-// (CQ-15, DX-30), control characters (UX-2) and the read-back after creating tasks (CQ-21).
+// Writes that Taskwarrior saved but then exited non-zero for (CQ-1), conflicting undo history
+// (CQ-2), partial undo reports (CQ-3), undo wording (UX-14), control characters (UX-2) and the
+// read-back after creating tasks (CQ-21).
 // ---------------------------------------------------------------------------------------------
 
 /// An `on-exit` hook that fails whenever the command changed a task, like a sync hook while
@@ -1142,6 +1143,243 @@ fn exit_codes_and_signals_are_described_in_words() {
             "{stderr}"
         );
     }
+}
+
+#[test]
+fn a_conflicting_newest_batch_can_be_skipped_to_reach_older_ones() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    assert_eq!(run(&env, &["add", "Older task to undo later"]).0, 0);
+    let (_, newer, _) = run(&env, &["--json", "add", "Newer task"]);
+    let newer: serde_json::Value = serde_json::from_str(&newer).unwrap();
+    let newer_uuid = newer["items"][0]["uuid"].as_str().unwrap().to_owned();
+    env.task(&[&newer_uuid, "modify", "Newer task, edited by hand"]);
+    let journal = fs::read(history_path(&env.state_dir)).unwrap();
+
+    // Without the flag nothing is dropped, and the hint names the flag.
+    let (code, _, stderr) = run(&env, &["undo"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("--skip-conflicts"), "{stderr}");
+    assert_eq!(fs::read(history_path(&env.state_dir)).unwrap(), journal);
+
+    // The preview says what would be dropped and changes nothing.
+    let (code, stdout, _) = run(&env, &["undo", "--dry-run", "--skip-conflicts"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(
+        stdout.starts_with(
+            "Preview: undo would revert nothing from `taskvoice add` (just now) and drop 1 change from undo history:"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("    would be dropped from undo history: "),
+        "{stdout}"
+    );
+    assert_eq!(fs::read(history_path(&env.state_dir)).unwrap(), journal);
+
+    let (code, stdout, stderr) = run(&env, &["--json", "undo", "--skip-conflicts"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["reversals"][0]["status"], "dropped");
+    assert_eq!(report["complete"], true);
+
+    // The older batch is reachable now; the edited task is untouched.
+    let (code, stdout, stderr) = run(&env, &["--json", "undo"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        report["items"][0]["description"],
+        "Older task to undo later"
+    );
+    let tasks = env.export();
+    let pending: Vec<_> = tasks
+        .iter()
+        .filter(|t| t["status"] == "pending")
+        .map(|t| t["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(pending, ["Newer task, edited by hand"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn skip_conflicts_keeps_changes_whose_reversal_failed_for_another_reason() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let uuid = seed(&env);
+    tw.commit_batch(
+        &[StructuredItem::complete(&uuid, Some("Check report"))],
+        &CommitOptions::default(),
+        &env.state_dir,
+    )
+    .unwrap();
+    let refusing = env._tmp.path().join("refusing-task");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &refusing,
+            "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = denotate ]; then echo rejected >&2; exit 1; fi; done\nexec task \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&refusing, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &refusing)
+        .args(["undo", "--skip-conflicts"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("--skip-conflicts"), "{stderr}");
+    // The note removal is still waiting in the journal.
+    let pending = peek_last_undo_batch(&env.state_dir).unwrap().unwrap();
+    assert_eq!(pending.batch.items.len(), 1);
+    assert_eq!(row(&env, &uuid)["status"], "pending");
+    tw.undo_last_batch(&env.state_dir).unwrap().unwrap();
+    assert!(notes(&env, &uuid).is_empty());
+}
+
+fn two_new_tasks_first_edited(env: &IsolatedEnv) -> (String, String) {
+    let tw = TaskwarriorClient::with_isolated_store("task", &env.taskrc, &env.taskdata);
+    let opts = CommitOptions {
+        default_project: Some("paper.ablation".into()),
+        ..CommitOptions::default()
+    };
+    let batch = tw
+        .commit_batch_with_source(
+            &[todo("First new task"), todo("Second new task")],
+            &opts,
+            &env.state_dir,
+            Some("text"),
+        )
+        .unwrap();
+    let first = batch.items[0].uuid.clone().unwrap();
+    let second = batch.items[1].uuid.clone().unwrap();
+    env.task(&[&first, "modify", "First new task (edited)"]);
+    (first, second)
+}
+
+#[test]
+fn a_partial_undo_reports_what_it_reverted_and_refreshes_the_markdown_copy() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let (first, second) = two_new_tasks_first_edited(&env);
+    let (code, stdout, stderr) = run(&env, &["--json", "undo"]);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(stderr.contains("undo stopped"), "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["complete"], false);
+    assert_eq!(report["items"][1]["uuid"], second.as_str());
+    assert_eq!(report["reversals"][0]["status"], "conflict");
+    assert_eq!(report["reversals"][1]["status"], "reverted");
+    assert_eq!(row(&env, &second)["status"], "deleted");
+    assert_eq!(row(&env, &first)["status"], "pending");
+    let mirror = fs::read_to_string(env.repo.join(".taskvoice/TASKS.md")).unwrap();
+    assert!(mirror.contains("First new task (edited)"), "{mirror}");
+    assert!(!mirror.contains("Second new task"), "{mirror}");
+
+    // The human report names the reverted and the remaining change.
+    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    two_new_tasks_first_edited(&env);
+    let (code, stdout, stderr) = run(&env, &["undo"]);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("Reverted 1 of 2 changes from your typed capture"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("deleted task: Second new task"), "{stdout}");
+    assert!(
+        stdout.contains("First new task") && stdout.contains("not reverted"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn undo_text_names_each_change_without_batch_ids_or_warning_signs() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let (_, added, _) = run(&env, &["--json", "add", "Buy oat milk"]);
+    let added: serde_json::Value = serde_json::from_str(&added).unwrap();
+    let batch_id = added["batch_id"].as_str().unwrap();
+    let (code, preview, _) = run(&env, &["undo", "--dry-run"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        preview.lines().next().unwrap(),
+        "Preview: undo would revert 1 change from `taskvoice add` (just now):"
+    );
+    assert!(
+        preview.contains("  - delete task: Buy oat milk"),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains('⚠') && !preview.contains(&batch_id[..8]),
+        "{preview}"
+    );
+    let (_, json, _) = run(&env, &["--json", "undo", "--dry-run"]);
+    assert!(json.contains(batch_id), "{json}");
+    let (_, verbose, _) = run(&env, &["undo", "--dry-run", "--verbose"]);
+    assert!(
+        verbose.ends_with(&format!("  batch {batch_id}\n")),
+        "{verbose}"
+    );
+
+    let (code, done, _) = run(&env, &["undo"]);
+    assert_eq!(code, 0);
+    assert!(
+        done.starts_with("✓ Reverted 1 change from `taskvoice add` (just now):"),
+        "{done}"
+    );
+    assert!(done.contains("  - deleted task: Buy oat milk"), "{done}");
+    assert!(!done.contains(&batch_id[..8]), "{done}");
+
+    // Completing reopens by ID; a change that altered nothing has nothing to revert.
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "priority:L",
+        "--",
+        "Submit camera-ready",
+    ]);
+    let id = env
+        .export()
+        .iter()
+        .find(|t| t["status"] == "pending")
+        .unwrap()["id"]
+        .to_string();
+    let (code, stdout, stderr) = run(&env, &["done", &id]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let (_, preview, _) = run(&env, &["undo", "--dry-run"]);
+    assert!(
+        preview.contains(&format!("  - reopen #{id}: Submit camera-ready")),
+        "{preview}"
+    );
+    run(&env, &["undo"]);
+    let tw = TaskwarriorClient::with_isolated_store("task", &env.taskrc, &env.taskdata);
+    let uuid = env
+        .export()
+        .iter()
+        .find(|t| t["status"] == "pending")
+        .unwrap()["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tw.commit_batch(
+        &[update(&uuid, Priority::L)],
+        &CommitOptions::default(),
+        &env.state_dir,
+    )
+    .unwrap();
+    let (_, preview, _) = run(&env, &["undo", "--dry-run"]);
+    assert!(preview.contains("nothing to revert"), "{preview}");
+    assert!(!preview.contains("Already reverted"), "{preview}");
 }
 
 #[test]
