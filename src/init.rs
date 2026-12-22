@@ -221,7 +221,10 @@ pub fn run_init_with(
 
     let install_kitty = env.in_kitty
         && p.confirm(
-            "Append Kitty overlay keybindings (ctrl+shift+v / ctrl+shift+a) to ~/.config/kitty/kitty.conf? [y/N]",
+            &format!(
+                "Append Kitty overlay keybindings ({}, skipping any you already use) to ~/.config/kitty/kitty.conf? [y/N]",
+                install::kitty_keys()
+            ),
             false,
         )?;
     if crate::termination_requested() {

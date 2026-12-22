@@ -2,9 +2,12 @@
 //! daemons and the Antigravity (`agy`) MCP client, and the detection `doctor` uses to report
 //! which of them are set up.
 //!
-//! Only two targets change anything, and only with `--apply`: `kitty` appends
-//! [`KITTY_SNIPPET`] to `kitty.conf` (once; it is skipped when the file already binds
-//! `taskvoice --overlay`), and `agy` runs `agy mcp add`. `shell` and `hotkey` only print text.
+//! Only two targets change anything, and only with `--apply`: `kitty` appends the mappings of
+//! [`KITTY_SNIPPET`] whose keys are still free to `kitty.conf` (once; nothing is appended when the
+//! file or one it includes already maps `taskvoice --overlay`, and a key the user mapped is left
+//! alone and named), and `agy` runs `agy mcp add`. `shell` and `hotkey` only print text. Older
+//! versions suggested Kitty's own paste and background-opacity keys; those mappings are pointed
+//! out ([`old_kitty_key_advice`]) but never rewritten.
 //! The shell snippet's state-directory lookup (`TASKVOICE_STATE_DIR`, then
 //! `$XDG_STATE_HOME/taskvoice`, then `~/.local/state/taskvoice`) must stay in step with
 //! [`crate::config::state_dir`], since it writes the `last_repo` file that project detection
@@ -15,15 +18,103 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cli::InstallTarget;
-use crate::config::home_dir;
+use anyhow::Context;
 
+use crate::cli::InstallTarget;
+use crate::config::{display_path, home_dir};
+
+mod kitty_conf;
+pub(crate) use kitty_conf::{KittyMapping, read_mappings as read_kitty_mappings};
+
+/// The overlay mappings `taskvoice install kitty` suggests, as [`KITTY_BINDINGS`] lines.
 pub const KITTY_SNIPPET: &str = "\
-# taskvoice overlays (fast voice capture, global capture without repo project, & conversational recall)
-map ctrl+shift+v launch --type=overlay --cwd=current taskvoice --overlay
-map ctrl+shift+alt+v launch --type=overlay --cwd=current taskvoice --overlay --no-project
-map ctrl+shift+a launch --type=overlay --cwd=current taskvoice ask --overlay
+# taskvoice overlays: capture, capture without the repository's project, and ask
+map ctrl+shift+d launch --type=overlay --cwd=current taskvoice --overlay
+map ctrl+shift+alt+d launch --type=overlay --cwd=current taskvoice --overlay --no-project
+map ctrl+shift+i launch --type=overlay --cwd=current taskvoice ask --overlay
 ";
+
+const KITTY_HEADER: &str =
+    "# taskvoice overlays: capture, capture without the repository's project, and ask";
+
+/// One overlay mapping `install kitty` suggests.
+struct KittyBinding {
+    key: &'static str,
+    command: &'static str,
+}
+
+impl KittyBinding {
+    fn line(&self) -> String {
+        format!(
+            "map {} launch --type=overlay --cwd=current {}",
+            self.key, self.command
+        )
+    }
+}
+
+/// Keys that Kitty's default configuration leaves free on macOS and Linux: of its `ctrl+shift`
+/// letter shortcuts (see `kitty.conf(5)`), only d, i, m and y are unused, and of
+/// `ctrl+shift+alt` only h and t are used.
+const KITTY_BINDINGS: [KittyBinding; 3] = [
+    KittyBinding {
+        key: "ctrl+shift+d",
+        command: "taskvoice --overlay",
+    },
+    KittyBinding {
+        key: "ctrl+shift+alt+d",
+        command: "taskvoice --overlay --no-project",
+    },
+    KittyBinding {
+        key: "ctrl+shift+i",
+        command: "taskvoice ask --overlay",
+    },
+];
+
+/// The suggested Kitty keys, for prompts: `ctrl+shift+d / ctrl+shift+alt+d / ctrl+shift+i`.
+pub fn kitty_keys() -> String {
+    KITTY_BINDINGS
+        .iter()
+        .map(|binding| binding.key)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Taskvoice overlay keys older versions suggested that take one of Kitty's own shortcuts, with
+/// what the user lost and the key that replaces it.
+const OLD_KITTY_KEYS: [(&str, &str, &str); 2] = [
+    ("ctrl+shift+v", "Kitty's paste", "ctrl+shift+d"),
+    (
+        "ctrl+shift+a",
+        "the start of Kitty's background-opacity keys",
+        "ctrl+shift+i",
+    ),
+];
+
+/// How to move taskvoice overlays off Kitty's own paste and background-opacity keys, one line per
+/// mapping, or `None` when no mapping takes them. Nothing is changed: the user edits the lines.
+pub(crate) fn old_kitty_key_advice(mappings: &[KittyMapping]) -> Option<String> {
+    let lines: Vec<String> = mappings
+        .iter()
+        .filter(|mapping| mapping.taskvoice_overlay)
+        .filter_map(|mapping| {
+            let (key, lost, new) = OLD_KITTY_KEYS
+                .iter()
+                .find(|(key, ..)| *key == mapping.key)?;
+            let new_taken = mappings.iter().any(|other| other.key == *new);
+            let to = if new_taken {
+                "a free key (see `taskvoice install kitty`)".to_string()
+            } else {
+                format!("`{new}`")
+            };
+            Some(format!(
+                "{}:{} maps taskvoice to `{key}`, which is {lost}. To get it back, change `{key}` on that line to {to} and reload Kitty (ctrl+shift+f5)",
+                display_path(&mapping.file),
+                mapping.line
+            ))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
 
 pub const SHELL_SNIPPET: &str = r#"# taskvoice shell helpers (zsh / bash): paste into ~/.zshrc or ~/.bashrc, then register
 # the repo-tracking hook as described at the end.
@@ -168,27 +259,23 @@ pub const AGY_AGENTS_MD_SNIPPET: &str = "\
 - When finishing a tracked task or discovering a reusable dead end, offer to update Taskwarrior via `complete_todo` or `log_finding`.
 - Prefer `taskvoice` project context over guessing open tasks from commit history.";
 
-/// Which integrations are set up, judged from their config files: `kitty.conf` mentions
-/// `taskvoice --overlay`, and `~/.gemini/config/mcp_config.json` mentions `"taskvoice"`.
+/// Which integrations are set up, judged from their config files: `kitty.conf` (or a file it
+/// includes) maps `taskvoice --overlay`, and `~/.gemini/config/mcp_config.json` mentions
+/// `"taskvoice"`.
 #[derive(Debug, Default)]
 pub struct IntegrationStatus {
     pub kitty_conf_configured: bool,
     pub agy_mcp_configured: bool,
-}
-
-fn has_kitty_overlay_binding(text: &str) -> bool {
-    text.lines().any(|line| {
-        let trimmed = line.trim_start();
-        !trimmed.starts_with('#') && trimmed.contains("taskvoice --overlay")
-    })
+    /// [`old_kitty_key_advice`] for the user's `kitty.conf`.
+    pub kitty_key_advice: Option<String>,
 }
 
 pub fn detect_integrations() -> IntegrationStatus {
-    let kitty_conf_configured = kitty_conf_path()
+    let kitty_mappings = kitty_conf_path()
         .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|s| has_kitty_overlay_binding(&s))
-        .unwrap_or(false);
+        .and_then(|p| read_kitty_mappings(&p).ok())
+        .unwrap_or_default();
+    let kitty_conf_configured = kitty_mappings.iter().any(|m| m.taskvoice_overlay);
 
     let agy_mcp_configured = home_dir()
         .ok()
@@ -200,6 +287,7 @@ pub fn detect_integrations() -> IntegrationStatus {
     IntegrationStatus {
         kitty_conf_configured,
         agy_mcp_configured,
+        kitty_key_advice: old_kitty_key_advice(&kitty_mappings),
     }
 }
 
@@ -229,39 +317,66 @@ pub fn install_kitty(apply: bool) -> anyhow::Result<String> {
     install_kitty_to_path(&path)
 }
 
-/// Append [`KITTY_SNIPPET`] to the `kitty.conf` at `path` unless it already binds
-/// `taskvoice --overlay`.
+/// Append the [`KITTY_SNIPPET`] mappings whose keys are free to the `kitty.conf` at `path`,
+/// unless it (or a file it includes) already maps `taskvoice --overlay`. Keys the user mapped are
+/// left alone and named in the returned message, with the line to add for another key.
 pub fn install_kitty_to_path(path: &Path) -> anyhow::Result<String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     // A missing file is simply empty; any other read error must stop us from appending blindly.
+    let nothing_appended = || format!("could not read {}; nothing was appended", path.display());
     let existing = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(anyhow::Error::from(e).context(format!(
-                "could not read {}; nothing was appended",
-                path.display()
-            )));
-        }
+        Err(e) => return Err(anyhow::Error::from(e).context(nothing_appended())),
     };
-    if has_kitty_overlay_binding(&existing) {
-        return Ok(format!(
+    let mappings = read_kitty_mappings(path).with_context(nothing_appended)?;
+    if mappings.iter().any(|m| m.taskvoice_overlay) {
+        let mut message = format!(
             "✓ Kitty overlay binding already present in {}",
             path.display()
+        );
+        if let Some(advice) = old_kitty_key_advice(&mappings) {
+            message.push_str(&format!("\n{advice}"));
+        }
+        return Ok(message);
+    }
+
+    let mut lines = Vec::new();
+    let mut notes = Vec::new();
+    for binding in &KITTY_BINDINGS {
+        let key = kitty_conf::normalize_key(binding.key, "ctrl+shift");
+        match mappings.iter().find(|m| m.key == key) {
+            None => lines.push(binding.line()),
+            Some(taken) => notes.push(format!(
+                "  Left `{}` alone: {}:{} maps it already. To use another key, add a line like `map KEY launch --type=overlay --cwd=current {}`.",
+                binding.key,
+                display_path(&taken.file),
+                taken.line,
+                binding.command
+            )),
+        }
+    }
+    if lines.is_empty() {
+        return Ok(format!(
+            "Nothing appended to {}: every suggested key is mapped already.\n{}",
+            path.display(),
+            notes.join("\n")
         ));
     }
 
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     if !existing.is_empty() && !existing.ends_with('\n') {
         writeln!(file)?;
     }
-    writeln!(file, "\n{KITTY_SNIPPET}")?;
-    Ok(format!(
-        "✓ Appended Kitty overlay bindings to {}\n  Reload Kitty config with Ctrl+Shift+F5.",
-        path.display()
-    ))
+    writeln!(file, "\n{KITTY_HEADER}\n{}", lines.join("\n"))?;
+    let mut message = format!("✓ Appended Kitty overlay bindings to {}", path.display());
+    for note in &notes {
+        message.push_str(&format!("\n{note}"));
+    }
+    message.push_str("\n  Reload Kitty config with Ctrl+Shift+F5.");
+    Ok(message)
 }
 
 fn kitty_conf_path() -> anyhow::Result<PathBuf> {
@@ -417,16 +532,93 @@ mod tests {
         assert!(shell.contains(r#"PROMPT_COMMAND="_taskvoice_track_repo;${PROMPT_COMMAND:-}""#));
     }
 
+    /// The suggested keys moved off Kitty's paste (`ctrl+shift+v`) and background-opacity
+    /// (`ctrl+shift+a`) shortcuts to keys Kitty leaves free (DX-3).
     #[test]
-    fn kitty_binding_text_is_unchanged() {
+    fn kitty_binding_text_uses_keys_kitty_leaves_free() {
         assert_eq!(
             run_install(InstallTarget::Kitty, false).unwrap(),
             "# Add to ~/.config/kitty/kitty.conf (or run `taskvoice install kitty --apply`):\n\n\
-             # taskvoice overlays (fast voice capture, global capture without repo project, & conversational recall)\n\
-             map ctrl+shift+v launch --type=overlay --cwd=current taskvoice --overlay\n\
-             map ctrl+shift+alt+v launch --type=overlay --cwd=current taskvoice --overlay --no-project\n\
-             map ctrl+shift+a launch --type=overlay --cwd=current taskvoice ask --overlay\n"
+             # taskvoice overlays: capture, capture without the repository's project, and ask\n\
+             map ctrl+shift+d launch --type=overlay --cwd=current taskvoice --overlay\n\
+             map ctrl+shift+alt+d launch --type=overlay --cwd=current taskvoice --overlay --no-project\n\
+             map ctrl+shift+i launch --type=overlay --cwd=current taskvoice ask --overlay\n"
         );
+        let built: Vec<String> = KITTY_BINDINGS.iter().map(KittyBinding::line).collect();
+        assert_eq!(
+            KITTY_SNIPPET,
+            format!("{KITTY_HEADER}\n{}\n", built.join("\n"))
+        );
+        assert_eq!(
+            kitty_keys(),
+            "ctrl+shift+d / ctrl+shift+alt+d / ctrl+shift+i"
+        );
+    }
+
+    #[test]
+    fn install_kitty_apply_leaves_keys_the_user_mapped_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conf = tmp.path().join("kitty.conf");
+        let original = "kitty_mod ctrl+shift\nmap kitty_mod+d new_tab\ninclude keys.conf\n";
+        fs::write(&conf, original).unwrap();
+        fs::write(
+            tmp.path().join("keys.conf"),
+            "map ctrl+shift+i>x close_window\n",
+        )
+        .unwrap();
+
+        let message = install_kitty_to_path(&conf).unwrap();
+        assert!(message.contains("Appended"), "{message}");
+        assert!(
+            message.contains("Left `ctrl+shift+d` alone:") && message.contains("kitty.conf:2"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Left `ctrl+shift+i` alone:") && message.contains("keys.conf:1"),
+            "{message}"
+        );
+        assert_eq!(
+            fs::read_to_string(&conf).unwrap(),
+            format!(
+                "{original}\n{KITTY_HEADER}\nmap ctrl+shift+alt+d launch --type=overlay --cwd=current taskvoice --overlay --no-project\n"
+            )
+        );
+
+        let all_taken = tmp.path().join("taken.conf");
+        let taken = "map ctrl+shift+d a\nmap ctrl+shift+alt+d b\nmap ctrl+shift+i c\n";
+        fs::write(&all_taken, taken).unwrap();
+        let message = install_kitty_to_path(&all_taken).unwrap();
+        assert!(message.starts_with("Nothing appended"), "{message}");
+        assert_eq!(fs::read_to_string(&all_taken).unwrap(), taken);
+    }
+
+    #[test]
+    fn old_overlay_keys_are_pointed_out_never_rewritten() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conf = tmp.path().join("kitty.conf");
+        let old = "map ctrl+shift+v launch --type=overlay --cwd=current taskvoice --overlay\n\
+                   map ctrl+shift+alt+v launch --type=overlay --cwd=current taskvoice --overlay --no-project\n\
+                   map ctrl+shift+a launch --type=overlay --cwd=current taskvoice ask --overlay\n\
+                   map ctrl+shift+i show_kitty_env_vars\n";
+        fs::write(&conf, old).unwrap();
+        let message = install_kitty_to_path(&conf).unwrap();
+        assert!(message.contains("already present"), "{message}");
+        assert!(
+            message.contains("kitty.conf:1 maps taskvoice to `ctrl+shift+v`, which is Kitty's paste. To get it back, change `ctrl+shift+v` on that line to `ctrl+shift+d`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("kitty.conf:3 maps taskvoice to `ctrl+shift+a`")
+                && message.contains("to a free key"),
+            "ctrl+shift+i is taken here: {message}"
+        );
+        assert!(!message.contains("ctrl+shift+alt+v"), "{message}");
+        assert_eq!(fs::read_to_string(&conf).unwrap(), old);
+
+        let current = tmp.path().join("current.conf");
+        fs::write(&current, KITTY_SNIPPET).unwrap();
+        let mappings = read_kitty_mappings(&current).unwrap();
+        assert_eq!(old_kitty_key_advice(&mappings), None);
     }
 
     #[test]
@@ -483,13 +675,15 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let conf = tmp.path().join("kitty.conf");
         fs::write(&conf, "# map f1 launch taskvoice --overlay\n").unwrap();
-        assert!(!has_kitty_overlay_binding(
-            &fs::read_to_string(&conf).unwrap()
-        ));
+        let configured = |conf: &Path| {
+            read_kitty_mappings(conf)
+                .unwrap()
+                .iter()
+                .any(|m| m.taskvoice_overlay)
+        };
+        assert!(!configured(&conf));
         let msg = install_kitty_to_path(&conf).unwrap();
         assert!(msg.contains("Appended"));
-        assert!(has_kitty_overlay_binding(
-            &fs::read_to_string(&conf).unwrap()
-        ));
+        assert!(configured(&conf));
     }
 }
