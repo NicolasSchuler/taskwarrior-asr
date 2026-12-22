@@ -807,14 +807,20 @@ pub(crate) fn resolve_context_using(
         None => (None, None),
     };
     let mut repo_cfg = repo_cfg_opt.unwrap_or_default();
-    // Text for the models is used only once the user approved it.
-    if let Some(root) = effective_root.as_deref()
-        && let Some(trust) = trust::trust_of(root, &repo_cfg, state_dir)
-        && trust.status != TrustStatus::Approved
-    {
-        repo_cfg.instructions = None;
-        repo_cfg.vocabulary.clear();
-        trust::record_withheld(trust);
+    // Text for the models is used only once the user approved it, and only as it was shown for
+    // approval (`RepoModelText::of`), never as the file holds it.
+    let trust = effective_root
+        .as_deref()
+        .and_then(|root| trust::trust_of(root, &repo_cfg, state_dir));
+    repo_cfg.instructions = None;
+    repo_cfg.vocabulary.clear();
+    if let Some(trust) = trust {
+        if trust.status == TrustStatus::Approved {
+            repo_cfg.instructions = trust.text.instructions;
+            repo_cfg.vocabulary = trust.text.vocabulary;
+        } else {
+            trust::record_withheld(trust);
+        }
     }
 
     let repo_name = common_name.or_else(|| effective_root.as_deref().and_then(path_basename));

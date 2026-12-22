@@ -27,28 +27,32 @@ use crate::state::{acquire_blocking_lock, write_private_file_atomic};
 const TRUST_FILE: &str = "repo_trust.json";
 const TRUST_LOCK: &str = "repo_trust.lock";
 
-/// The text from `.taskvoice.toml` that reaches a model.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The text from `.taskvoice.toml` that reaches a model, as it is shown for approval and sent:
+/// without control characters (see [`RepoModelText::of`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RepoModelText {
     pub instructions: Option<String>,
     pub vocabulary: Vec<String>,
 }
 
 impl RepoModelText {
-    /// The model text of `cfg`, or `None` when it has none.
+    /// The model text of `cfg`, or `None` when it has none. Control characters are removed
+    /// (a NUL, an escape sequence's ESC, a C1 control), except line breaks and tabs in
+    /// `instructions`; in a vocabulary term those become spaces. A term or instructions left
+    /// empty count as absent.
     pub fn of(cfg: &RepoConfig) -> Option<Self> {
         let instructions = cfg
             .instructions
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+            .map(|raw| without_controls(raw, true))
+            .map(|text| text.trim().to_string())
+            .filter(|s| !s.is_empty());
         let vocabulary: Vec<String> = cfg
             .vocabulary
             .iter()
-            .map(|term| term.trim())
+            .map(|term| without_controls(term, false))
+            .map(|term| term.trim().to_string())
             .filter(|term| !term.is_empty())
-            .map(ToString::to_string)
             .collect();
         (instructions.is_some() || !vocabulary.is_empty()).then_some(Self {
             instructions,
@@ -56,15 +60,14 @@ impl RepoModelText {
         })
     }
 
-    /// Lowercase hex SHA-256 over the text, the value a decision is bound to.
+    /// Lowercase hex SHA-256 over the text, the value a decision is bound to: a format tag and
+    /// the JSON of every field, so text cannot move from one setting to another (or between
+    /// terms) without changing the digest.
     pub fn digest(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"taskvoice repository text v1\0");
-        hasher.update(self.instructions.as_deref().unwrap_or_default().as_bytes());
-        for term in &self.vocabulary {
-            hasher.update(b"\0");
-            hasher.update(term.as_bytes());
-        }
+        hasher.update(b"taskvoice repository settings v2\0");
+        // Serializing strings and lists of strings cannot fail.
+        hasher.update(serde_json::to_vec(self).unwrap_or_default());
         hasher
             .finalize()
             .iter()
@@ -80,6 +83,20 @@ impl RepoModelText {
             _ => "vocabulary",
         }
     }
+}
+
+/// `raw` without control characters; with `multiline`, line breaks and tabs stay (a carriage
+/// return goes), otherwise whitespace controls become spaces.
+fn without_controls(raw: &str, multiline: bool) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' if multiline => Some(c),
+            '\r' if multiline => None,
+            c if c.is_control() && c.is_whitespace() => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
 }
 
 /// A recorded decision about one file's text.

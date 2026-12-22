@@ -720,3 +720,34 @@ fn last_repo_is_rewritten_only_when_the_repository_or_project_changes() {
         Some("paper.figures")
     );
 }
+
+/// The approval digest covers each setting on its own: text moved from one setting or term to
+/// another changes it, and control characters, which are neither shown nor sent, do not count.
+#[test]
+fn the_approval_digest_keeps_settings_apart_and_ignores_control_characters() {
+    let text = |instructions: Option<&str>, vocabulary: &[&str]| {
+        trust::RepoModelText::of(&RepoConfig {
+            instructions: instructions.map(ToOwned::to_owned),
+            vocabulary: vocabulary.iter().map(|t| (*t).to_owned()).collect(),
+            ..RepoConfig::default()
+        })
+    };
+    let split = text(Some("Only tasks"), &["MARKER"]).unwrap();
+    let joined = text(Some("Only tasks\0MARKER"), &[]).unwrap();
+    assert_eq!(joined.instructions.as_deref(), Some("Only tasksMARKER"));
+    assert_ne!(split.digest(), joined.digest());
+    assert_ne!(
+        text(None, &["a", "b"]).unwrap().digest(),
+        text(None, &["a\0b"]).unwrap().digest()
+    );
+    let escaped = text(Some("Be\u{1b}[2J brief\r\n\tok\u{9b}"), &["Ro\u{7}PE\nx"]).unwrap();
+    assert_eq!(escaped.instructions.as_deref(), Some("Be[2J brief\n\tok"));
+    assert_eq!(escaped.vocabulary, ["RoPE x"]);
+    assert_eq!(
+        escaped.digest(),
+        text(Some("Be[2J brief\n\tok"), &["RoPE x"])
+            .unwrap()
+            .digest()
+    );
+    assert!(text(Some("\0\u{1b}"), &["\u{7}"]).is_none());
+}
