@@ -218,14 +218,22 @@ mod tests {
 
     #[test]
     fn values_that_look_like_keys_are_replaced_and_ordinary_words_kept() {
-        let text = clean(
-            "Use OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx1234 and \"api_key\": \"hunter2hunter2\" then\n\
-             password: correct-horse with token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 and\n\
-             Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\n\
-             -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n\
-             a2V5LXdpdGgtbWFueS1jaGFyYWN0ZXJzLTEyMzQ1Njc4OTA and commit 3f2c1a9 of 0123456789abcdef0123456789abcdef01234567, \
-             task 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d, https://example.com/a/very/long/path/that/is/not/a/key123456",
-        );
+        // Key-like fixtures are assembled with `concat!` so that secret scanners run on this
+        // public repository don't take them for real keys.
+        let text = clean(concat!(
+            "Use OPENAI_API_KEY=sk",
+            "-proj-abcdefghijklmnopqrstuvwx1234 and \"api_key\": \"hunter2hunter2\" then\n",
+            "password: correct-horse with token ghp",
+            "_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 and\n",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\n",
+            "-----BEGIN OPENSSH PRIVATE",
+            " KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+            "a2V5LXdpdGgtbWFueS1jaGFy",
+            "YWN0ZXJzLTEyMzQ1Njc4OTA and commit 3f2c1a9 of 0123456789abcdef0123456789abcdef01234567, ",
+            "task 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d, https://example.com/a/very/long/path/that/is/not/a/key123456",
+        ));
         for secret in [
             "sk-proj",
             "hunter2",

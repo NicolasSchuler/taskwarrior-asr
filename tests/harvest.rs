@@ -27,7 +27,8 @@ fn claude_transcript(dir: &Path) -> PathBuf {
         json!({"type": "user", "message": {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "t1", "content": "TOOL OUTPUT 3 failed"}
         ]}}),
-        json!({"type": "user", "message": {"role": "user", "content": "Use OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx1234 for the rerun"}}),
+        // Assembled so that secret scanners don't take the fixture for a real key.
+        json!({"type": "user", "message": {"role": "user", "content": concat!("Use OPENAI_API_KEY=sk", "-proj-abcdefghijklmnopqrstuvwx1234 for the rerun")}}),
         json!({"type": "assistant", "message": {"role": "assistant", "content": [
             {"type": "text", "text": "The BPE merges changed; pinning tokenizer v1 fixed it."}
         ]}}),

@@ -1,22 +1,26 @@
 //! The secrets a coding session's messages may hold, found in the text so `harvest` can replace
 //! them before anything leaves the computer. Pure: [`redact`] maps text to text.
 //!
-//! Replaced, wherever they stand in the text:
+//! The forms below are a list, and a list of forms is never complete: a secret written in a form
+//! not listed here is sent as written. Replaced, wherever they stand in the text:
 //!
 //! - PEM private key blocks, `-----BEGIN … PRIVATE KEY-----` to the `END` line (to the end of the
 //!   text when it has none).
-//! - The user information of a URL: `postgres://user:pass@host`, `https://token@host`.
+//! - The user information of a URL: `postgres://user:pass@host`, `https://token@host`, and a
+//!   password with `/`, `?` or `#` in it (`redis://:pa?ss@host`).
 //! - The value after a name that names a secret: `password = x`, `api_key : x`, `"password":"b"`
-//!   inside a longer word, `?api_key=…&token=…`, `--password x`, `**Password:** x`, and
-//!   `\"token\":\"x\"` in quoted JSON. A name names a secret when one of its parts (split at `_`,
-//!   `-`, `.` and camelCase) ends in a word of [`SECRET_ENDINGS`] (`PGPASSWORD_FILE`,
-//!   `SECRET_KEY_BASE`, `clientSecret`), when a part after the first is one of
-//!   [`SECRET_LATER_PARTS`] (`DB_PASS`, `OPENAI_API_KEY`, `primary_key`), or, in a URL query,
-//!   when a part is one of [`SECRET_QUERY_NAMES`] (`?key=…`). A quoted value goes whole, up to
-//!   its closing quote even on a later line; an unquoted one up to the next space, comma, `&`,
-//!   quote or bracket, or to the end of the line when a space follows the `:` or `=`. A trailing
-//!   `\` carries a value onto the next line. A value left empty, or YAML's `|` or `>`, takes the
-//!   following lines indented deeper than the name, or the fenced code block that follows.
+//!   inside a longer word, `environ["DB_PASSWORD"] = x`, `?api_key=…&token=…`, `--password x`,
+//!   `**Password:** x`, and `\"token\":\"x\"` in quoted JSON. A name names a secret when one of
+//!   its parts (split at `_`, `-`, `.`, camelCase and after a run of capitals) ends in a word of
+//!   [`SECRET_ENDINGS`] (`PGPASSWORD_FILE`, `SECRET_KEY_BASE`, `clientSecret`) or in `key`
+//!   (`sshkey`, `SSHKey`, but not the [`KEY_WORDS`] such as `hotkey`), when a part after the first
+//!   is one of [`SECRET_LATER_PARTS`] (`DB_PASS`, `OPENAI_API_KEY`, `primary_key`), or, in a URL
+//!   query, when a part is one of [`SECRET_QUERY_NAMES`] (`?key=…`). A quoted value goes whole, up
+//!   to its closing quote even on a later line. An unquoted one goes to the end of the line when
+//!   a space follows the `:` or `=`, and otherwise to the next space (see [`word_end`] for `&`,
+//!   `;` and `,`). A trailing `\` carries a value onto the next line. A value left empty, or
+//!   YAML's `|` or `>`, takes the following lines indented deeper than the name, or the fenced
+//!   code block that follows.
 //! - `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` headers to the end of the
 //!   line, or of the quoted string they stand in, whatever the scheme; the token after
 //!   `Bearer`; `user:password` after curl's `-u` or `--user`.
@@ -24,7 +28,7 @@
 //!   (`url=sk-…`, `(ghp_…)`), JSON Web Tokens, and runs of 32 or more key characters that mix
 //!   digits with letters as keys do: both cases, or one case without `-` or `_`.
 //!
-//! Not recognised, and so sent as written:
+//! Not recognised, among others, and so sent as written:
 //!
 //! - A password in ordinary prose: "the password is hunter2", "log in with hunter2".
 //! - A value after a name not covered above (`login=`, `pin=`, or a lone `pass:` or `key:`,
@@ -88,6 +92,13 @@ const SECRET_ENDINGS: [&str; 14] = [
     "privatekey",
     "cookie",
     "authorization",
+];
+
+/// Words ending in `key` that name no key; every other part ending in `key` does (`secretkey`,
+/// `sshkey`, `ENCRYPTIONKEY`).
+const KEY_WORDS: [&str; 10] = [
+    "monkey", "donkey", "turkey", "hockey", "jockey", "whiskey", "lackey", "hotkey", "turnkey",
+    "malarkey",
 ];
 
 /// Parts that make a name secret after another part (`DB_PASS`, `OPENAI_API_KEY`). Alone, as
@@ -177,14 +188,29 @@ fn private_keys(text: &str, found: &mut Vec<Range<usize>>) {
     }
 }
 
-/// The user information before the last `@` of each URL's host part.
+/// The user information of each URL: what stands before the last `@` of its host part or, when
+/// that part has no `@` but a `:` followed by something other than a port (a password with `/`,
+/// `?` or `#` in it), before the last `@` up to the next space or quote.
 fn url_user_info(text: &str, found: &mut Vec<Range<usize>>) {
+    let end_from = |start: usize, stops: &str| {
+        text[start..]
+            .find(|c: char| c.is_whitespace() || stops.contains(c))
+            .map_or(text.len(), |n| start + n)
+    };
     for (scheme_end, _) in text.match_indices("://") {
         let start = scheme_end + 3;
-        let end = text[start..]
-            .find(|c: char| c.is_whitespace() || "/?#\"'`<>".contains(c))
-            .map_or(text.len(), |n| start + n);
-        if let Some(at) = text[start..end].rfind('@').filter(|&at| at > 0) {
+        let host = &text[start..end_from(start, "/?#\"'`<>")];
+        let user_end = match host.rfind('@') {
+            Some(at) => Some(at),
+            None if host.rsplit_once(':').is_some_and(|(_, port)| {
+                !port.bytes().all(|b| b.is_ascii_digit()) || port.is_empty()
+            }) =>
+            {
+                text[start..end_from(start, "\"'`<>")].rfind('@')
+            }
+            None => None,
+        };
+        if let Some(at) = user_end.filter(|&at| at > 0) {
             found.push(start..start + at);
         }
     }
@@ -247,7 +273,10 @@ fn named_value(text: &str, name: Range<usize>) -> Option<Range<usize>> {
             enclosing = None;
         }
     }
-    let after_name = skip_blanks(bytes, skip_emphasis(bytes, at));
+    // Past blanks, Markdown's `**` and the brackets of a subscript (`environ["DB_PASSWORD"] =`).
+    let after_name = run_end(bytes, at, |b| {
+        matches!(b, b' ' | b'\t' | b'*' | b']' | b')')
+    });
     let Some(after_separator) = separator(bytes, after_name) else {
         // `--password hunter2`
         if flag && after_name > at && classify(word, false).is_some() {
@@ -272,9 +301,7 @@ fn named_value(text: &str, name: Range<usize>) -> Option<Range<usize>> {
             .and_then(|quote| text[value_start..line_end].find(char::from(quote)))
             .map_or(line_end, |n| value_start + n)
     } else {
-        run_end(bytes, value_start, |b| {
-            !(b.is_ascii_whitespace() || b",;&)}]\"'`<>".contains(&b))
-        })
+        word_end(bytes, value_start, in_query, enclosing)
     };
     let end = if end == line_end {
         continued(text, end)
@@ -282,6 +309,46 @@ fn named_value(text: &str, name: Range<usize>) -> Option<Range<usize>> {
         end
     };
     Some(value_start..trim_end(text, value_start, end))
+}
+
+/// Where an unquoted value that no space follows the separator of ends: at a space or the quote
+/// the name stands in; at `&` or `#` in a URL query; at `;` or `,` only when another `name=` or
+/// `name:` follows (`Server=db;Password=x;User=a`). Closing punctuation at the very end of the
+/// word stays (`f(password=x)`, `password=x.`).
+fn word_end(bytes: &[u8], start: usize, in_query: bool, enclosing: Option<u8>) -> usize {
+    let mut end = start;
+    while let Some(&b) = bytes.get(end) {
+        let stops = b.is_ascii_whitespace()
+            || Some(b) == enclosing
+            || (in_query && matches!(b, b'&' | b'#'))
+            || (matches!(b, b';' | b',') && pair_follows(bytes, end + 1));
+        if stops {
+            break;
+        }
+        end += 1;
+    }
+    while end > start && b")]}>,.;:'\"`".contains(&bytes[end - 1]) {
+        end -= 1;
+    }
+    end
+}
+
+/// Whether a `name=` or `name:` starts at `at`, after blanks and an optional quote.
+fn pair_follows(bytes: &[u8], at: usize) -> bool {
+    let mut start = skip_blanks(bytes, at);
+    let quote = bytes
+        .get(start)
+        .copied()
+        .filter(|b| matches!(b, b'"' | b'\''));
+    start += usize::from(quote.is_some());
+    let mut end = run_end(bytes, start, is_name_byte);
+    if end == start {
+        return false;
+    }
+    if quote.is_some() && bytes.get(end).copied() == quote {
+        end += 1;
+    }
+    separator(bytes, skip_blanks(bytes, end)).is_some()
 }
 
 /// What `word`, a name with its leading dashes taken off, announces, if anything.
@@ -294,29 +361,44 @@ fn classify(word: &str, in_query: bool) -> Option<Named> {
     }
     let secret = name_parts(word).iter().enumerate().any(|(i, part)| {
         SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
+            || (part.len() > 3 && part.ends_with("key") && !KEY_WORDS.contains(&part.as_str()))
             || (i > 0 && SECRET_LATER_PARTS.contains(&part.as_str()))
             || (in_query && SECRET_QUERY_NAMES.contains(&part.as_str()))
     });
     secret.then_some(Named::Secret)
 }
 
-/// The lowercase parts of `name`, split at `_`, `-`, `.` and where camelCase starts a word.
+/// The lowercase parts of `name`, split at `_`, `-`, `.` and where camelCase starts a word,
+/// also after a run of capitals (`SSHKey`: `ssh`, `key`).
 fn name_parts(name: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut after_lower = false;
+    let mut capitals = 0;
     for c in name.chars() {
         if matches!(c, '_' | '-' | '.') {
             if !part.is_empty() {
                 parts.push(std::mem::take(&mut part));
             }
             after_lower = false;
+            capitals = 0;
             continue;
         }
         if c.is_ascii_uppercase() && after_lower {
             parts.push(std::mem::take(&mut part));
         }
+        if c.is_ascii_lowercase() && capitals >= 2 {
+            // The last capital of the run starts this word.
+            let first = part.pop();
+            parts.push(std::mem::take(&mut part));
+            part.extend(first);
+        }
         after_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        capitals = if c.is_ascii_uppercase() {
+            capitals + 1
+        } else {
+            0
+        };
         part.push(c.to_ascii_lowercase());
     }
     if !part.is_empty() {
@@ -544,7 +626,7 @@ fn skip_blanks(bytes: &[u8], at: usize) -> usize {
     run_end(bytes, at.min(bytes.len()), |b| matches!(b, b' ' | b'\t'))
 }
 
-/// Past Markdown's `**` around a name or after its colon (`**Password:** x`).
+/// Past Markdown's `**` after a name's colon (`**Password:** x`).
 fn skip_emphasis(bytes: &[u8], at: usize) -> usize {
     run_end(bytes, at.min(bytes.len()), |b| b == b'*')
 }
@@ -570,6 +652,8 @@ fn indent(line: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    // Key-like fixtures are assembled with `concat!` so that secret scanners run on this public
+    // repository don't take them for real keys.
     use super::*;
 
     #[test]
@@ -613,6 +697,31 @@ mod tests {
             ),
             ("password := hunter2", "password := [redacted]"),
             ("'password' => 'hunter2',", "'password' => '[redacted]',"),
+            // Subscripts.
+            (
+                "os.environ[\"DB_PASSWORD\"] = \"hunter2\"",
+                "os.environ[\"DB_PASSWORD\"] = \"[redacted]\"",
+            ),
+            (
+                "config['password']='hunter2'",
+                "config['password']='[redacted]'",
+            ),
+            ("$env:API_KEY = 'hunter2'", "$env:API_KEY = '[redacted]'"),
+            // Unquoted values end at a space, not at punctuation inside the word.
+            ("password=abc&hunter2 x", "password=[redacted] x"),
+            (
+                "DB_PASSWORD=abc;hunter2 next",
+                "DB_PASSWORD=[redacted] next",
+            ),
+            ("PASSWORD=abc)hunter2", "PASSWORD=[redacted]"),
+            ("password=ab}hunter2", "password=[redacted]"),
+            ("f(password=hunter2), g()", "f(password=[redacted]), g()"),
+            ("Set password=hunter2.", "Set password=[redacted]."),
+            (
+                "Server=db;Password=hunter2;User=a",
+                "Server=db;Password=[redacted];User=a",
+            ),
+            ("token=abc,'user':b", "token=[redacted],'user':b"),
             // Names that don't end in a listed word.
             ("DB_PASS=hunter2 rest", "DB_PASS=[redacted] rest"),
             ("pwd: hunter2", "pwd: [redacted]"),
@@ -626,9 +735,20 @@ mod tests {
             ("apiKey: abc", "apiKey: [redacted]"),
             ("MYSQL_PW=x", "MYSQL_PW=[redacted]"),
             (
-                "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                concat!(
+                    "aws_secret_access_key = wJalrXUtnFEMI",
+                    "/K7MDENG/bPxRfiCYEXAMPLEKEY"
+                ),
                 "aws_secret_access_key = [redacted]",
             ),
+            // Names written as one word, or with a run of capitals.
+            ("secretkey=hunter2", "secretkey=[redacted]"),
+            ("authkey=hunter2", "authkey=[redacted]"),
+            ("sshkey: hunter2", "sshkey: [redacted]"),
+            ("ENCRYPTIONKEY=hunter2", "ENCRYPTIONKEY=[redacted]"),
+            ("SSHKey=hunter2", "SSHKey=[redacted]"),
+            ("APIKey=hunter2", "APIKey=[redacted]"),
+            ("masterKey = hunter2", "masterKey = [redacted]"),
             // URLs.
             (
                 "postgres://user:pass@host/db",
@@ -637,6 +757,16 @@ mod tests {
             (
                 "https://token@host/repo.git",
                 "https://[redacted]@host/repo.git",
+            ),
+            (
+                "postgres://user:pa/hunter2@host/db",
+                "postgres://[redacted]@host/db",
+            ),
+            ("https://user:pa#hunter2@host/", "https://[redacted]@host/"),
+            ("redis://:pa?hunter2@host", "redis://[redacted]@host"),
+            (
+                "https://user:hunter2@host/a@b",
+                "https://[redacted]@host/a@b",
             ),
             (
                 "https://host/x?api_key=abc123&token=def456&page=2",
@@ -652,7 +782,7 @@ mod tests {
             ),
             // Headers, whatever the scheme.
             (
-                "Authorization: Basic dXNlcjpwYXNz",
+                concat!("Authorization: Basic ", "dXNlcjpwYXNz"),
                 "Authorization: [redacted]",
             ),
             (
@@ -704,33 +834,55 @@ mod tests {
                 "Here is the token:\n```\n[redacted]\n```\nDone.",
             ),
             // Keys with a known prefix, at any boundary.
-            ("url=sk-proj-abcdefghijklmnop1234", "url=[redacted]"),
             (
-                "(ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789),x",
+                concat!("url=sk", "-proj-abcdefghijklmnop1234"),
+                "url=[redacted]",
+            ),
+            (
+                concat!("(ghp", "_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789),x"),
                 "([redacted]),x",
             ),
-            ("key AKIAIOSFODNN7EXAMPLE here", "key [redacted] here"),
             (
-                "Use OPENAI_API_KEY=sk-proj-abcdefghijklmnop1234 now",
+                concat!("key AKIA", "IOSFODNN7EXAMPLE here"),
+                "key [redacted] here",
+            ),
+            (
+                concat!("Use OPENAI_API_KEY=sk", "-proj-abcdefghijklmnop1234 now"),
                 "Use OPENAI_API_KEY=[redacted] now",
             ),
             // Bearer tokens, JSON Web Tokens, private keys and long random runs.
             ("Bearer abc123def456", "Bearer [redacted]"),
             (
-                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U.",
+                concat!(
+                    "jwt eyJhbGciOiJIUzI1NiJ9.",
+                    "eyJzdWIiOiIxIn0.",
+                    "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U."
+                ),
                 "jwt [redacted].",
             ),
             (
-                "a\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n-----END OPENSSH PRIVATE KEY-----\nb",
+                concat!(
+                    "a\n-----BEGIN OPENSSH PRIVATE",
+                    " KEY-----\nb3Blbn\n-----END OPENSSH PRIVATE KEY-----\nb"
+                ),
                 "a\n[redacted]\nb",
             ),
-            ("-----BEGIN RSA PRIVATE KEY-----\nMIIE", "[redacted]"),
             (
-                "blob a2V5LXdpdGgtbWFueS1jaGFyYWN0ZXJzLTEyMzQ1Njc4OTA= end",
+                concat!("-----BEGIN RSA PRIVATE", " KEY-----\nMIIE"),
+                "[redacted]",
+            ),
+            (
+                concat!(
+                    "blob a2V5LXdpdGgtbWFueS1jaGFy",
+                    "YWN0ZXJzLTEyMzQ1Njc4OTA= end"
+                ),
                 "blob [redacted] end",
             ),
             (
-                "digest 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                concat!(
+                    "digest 9f86d081884c7d659a2feaa0",
+                    "c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                ),
                 "digest [redacted]",
             ),
             // Text that is not ASCII around a secret.
@@ -750,6 +902,13 @@ mod tests {
         for text in [
             "The key: never cache it",
             "monkey: banana",
+            "hotkey: ctrl+shift+v",
+            "turkey = bird",
+            "keyboard: qwerty",
+            "https://host/path@v2?x=1",
+            "see https://medium.com/@user/post",
+            "http://localhost:8080/x@y",
+            "cargo add tokio@1.2",
             "std::fs::read",
             "Meet at 12:30, then 14:00.",
             "https://host/path?page=2&sort=asc",
@@ -777,13 +936,17 @@ mod tests {
 
     #[test]
     fn text_cut_anywhere_is_scanned_without_a_panic() {
-        let sample = "ü \"password\": \"ä\\\"😀\nb\" --token\t'x\n Bearer \\\"key\\\"\n\
-                      a:\n  password: |\n  ```\nTOKEN=a\\\n Cookie:é https://ü:ö@h/?key=\"\"\"\n\
-                      -----BEGIN X PRIVATE KEY-----\neyJ.ä sk-ü ghp_ABCDEFGHIJKLMNOP1234 -u a:ü";
+        let sample = concat!(
+            "ü \"password\": \"ä\\\"😀\nb\" --token\t'x\n Bearer \\\"key\\\"\n",
+            "a:\n  password: |\n  ```\nTOKEN=a\\\n Cookie:é https://ü:ö@h/?key=\"\"\"\n",
+            "-----BEGIN X PRIVATE",
+            " KEY-----\neyJ.ä sk-ü ghp",
+            "_ABCDEFGHIJKLMNOP1234 -u a:ü redis://:ä?ö@h SSHKey=ü;x"
+        );
         for (cut, _) in sample.char_indices() {
             for part in [&sample[..cut], &sample[cut..]] {
                 let redacted = redact(part);
-                if part.contains("ghp_ABCDEFGHIJKLMNOP1234") {
+                if part.contains(concat!("ghp", "_ABCDEFGHIJKLMNOP1234")) {
                     assert!(!redacted.contains("ABCDEFGHIJKLMNOP1234"), "{part:?}");
                 }
             }
