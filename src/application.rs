@@ -6,6 +6,7 @@ use crate::context::ResolvedContext;
 use crate::in_flight::InFlightCapture;
 use crate::recovery::store::FailedCapture;
 use crate::ui::UiContext;
+use chrono::{DateTime, FixedOffset, Local, LocalResult, TimeZone};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -30,6 +31,9 @@ pub(crate) struct CaptureRequest<'a> {
     pub(crate) explicit_project: Option<&'a str>,
     pub(crate) explicit_instructions: Option<&'a str>,
     pub(crate) process_start: Instant,
+    /// When the words were spoken: `None` for a new capture (now), the saved capture time for
+    /// a retry, so relative dates resolve from the speaker's day.
+    pub(crate) captured_at: Option<DateTime<FixedOffset>>,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +49,7 @@ pub(crate) fn capture_origin(
     ctx: &ResolvedContext,
     cwd: &Path,
     explicit_instructions: Option<&str>,
+    captured_at: DateTime<FixedOffset>,
 ) -> CaptureOrigin {
     CaptureOrigin {
         project: ctx.project.clone(),
@@ -54,6 +59,26 @@ pub(crate) fn capture_origin(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
         meeting_id: None,
+        captured_at,
+    }
+}
+
+/// The clock the model resolves relative dates against for words spoken at `captured`: the
+/// speaker's own date and time of day, read in this machine's time zone. A capture retried after
+/// travelling keeps the speaker's "tomorrow"; a wall time that does not exist here (a daylight
+/// saving gap) falls back to the same instant.
+pub(crate) fn capture_clock(captured: DateTime<FixedOffset>) -> DateTime<Local> {
+    match Local.from_local_datetime(&captured.naive_local()) {
+        LocalResult::Single(clock) => clock,
+        // In the repeated hour, keep the occurrence the speaker was in when the offset matches.
+        LocalResult::Ambiguous(earliest, latest) => {
+            if latest.offset() == captured.offset() {
+                latest
+            } else {
+                earliest
+            }
+        }
+        LocalResult::None => captured.with_timezone(&Local),
     }
 }
 

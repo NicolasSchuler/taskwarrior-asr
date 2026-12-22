@@ -97,6 +97,7 @@ Review shows the transcript at the top, one card per proposed item, and the keys
 
 - A change to an existing task shows the target task's working ID (such as `#3`) and description, with any closing note, annotation or rename on a line beneath it. If the task is not in the current open-task snapshot, it falls back to a short UUID prefix such as `[920e1486]`.
 - Check the project, due date, wait date, priority and tags below the description. An item can name a different project from [the default](projects.md#how-the-project-is-chosen), even when you use `-p`.
+- Dates name the day they resolve to, such as `due:Tue Dec 08 · tomorrow`. “Tomorrow” is counted from when you spoke, even when you [retry](undo-and-retry.md#what-retry-picks-up) days later.
 - A skipped item shows `⊘ SKIP`.
 - Press <kbd>d</kbd> to see the exact `task` commands.
 

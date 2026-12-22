@@ -9,9 +9,9 @@ use super::input::{
     recording_discard_key,
 };
 use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
-use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch};
+use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
-    CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, preserve_in_flight,
+    CaptureOutput, CaptureRequest, FlowOutcome, capture_clock, capture_origin, preserve_in_flight,
     remove_in_flight,
 };
 use crate::application::workspace::emit_context_warning;
@@ -39,6 +39,7 @@ use crate::{
     termination_requested,
 };
 use anyhow::bail;
+use chrono::Local;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
@@ -129,6 +130,7 @@ pub(crate) async fn run_voice_flow(
         explicit_project,
         explicit_instructions,
         process_start,
+        captured_at,
     } = request;
     let CaptureOutput {
         cli,
@@ -139,6 +141,8 @@ pub(crate) async fn run_voice_flow(
     let shared_http = build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs))?;
 
     loop {
+        // A retry keeps the time the words were first spoken; a new recording starts now.
+        let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
         let mut metrics = RunMetrics::new(source.label(), process_start);
         metrics.asr_model = Some(cfg.asr.model.clone());
         metrics.llm_model = Some(cfg.llm.model.clone());
@@ -156,10 +160,11 @@ pub(crate) async fn run_voice_flow(
                 merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
             emit_context_warning(&ctx, cli, ui);
-            let handle = spawn_workspace_prefetch(
+            let handle = spawn_workspace_prefetch_at(
                 tw.clone(),
                 ctx.clone(),
                 cfg.behavior.default_due_time.clone(),
+                capture_clock(captured_at),
                 ui.is_tty && !cli.yes,
             );
             let (bytes, filename) = load_audio_file(path)?;
@@ -190,10 +195,11 @@ pub(crate) async fn run_voice_flow(
 
             // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
             // outlasts the recording and transcription.
-            let handle = spawn_workspace_prefetch(
+            let handle = spawn_workspace_prefetch_at(
                 tw.clone(),
                 ctx.clone(),
                 cfg.behavior.default_due_time.clone(),
+                capture_clock(captured_at),
                 ui.is_tty && !cli.yes,
             );
 
@@ -204,7 +210,7 @@ pub(crate) async fn run_voice_flow(
             (ctx, out, handle, Some(device_name))
         };
         metrics.project = ctx.project.clone();
-        let origin = capture_origin(&ctx, cwd, explicit_instructions);
+        let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
 
         // WAV bytes. For a microphone recording the transcribing frame is shown first and the
         // encoding runs on the blocking pool (`spawn_blocking`).
@@ -607,8 +613,10 @@ pub(super) async fn run_text_string_flow(
         explicit_project,
         explicit_instructions,
         process_start,
+        captured_at,
     } = request;
     let CaptureOutput { cli, ui, .. } = output;
+    let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("text input cannot be empty"));
@@ -625,10 +633,11 @@ pub(super) async fn run_text_string_flow(
     emit_context_warning(&ctx, cli, ui);
 
     let tw = TaskwarriorClient::default();
-    let prefetch_handle = spawn_workspace_prefetch(
+    let prefetch_handle = spawn_workspace_prefetch_at(
         tw.clone(),
         ctx.clone(),
         cfg.behavior.default_due_time.clone(),
+        capture_clock(captured_at),
         ui.is_tty && !cli.yes,
     );
     let llm = LlmClient::new(cfg.llm.clone())?;
@@ -656,7 +665,7 @@ pub(super) async fn run_text_string_flow(
     )
     .await;
 
-    let origin = capture_origin(&ctx, cwd, explicit_instructions);
+    let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
     let execution = CaptureExecution {
         cfg,
         ctx: &ctx,

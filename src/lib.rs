@@ -102,9 +102,9 @@ pub(crate) use application::input::{
 };
 pub use application::review::compute_related_hints;
 pub(crate) use application::review::{ReviewDecision, ReviewRequest, review_items_interactive};
-pub(crate) use application::workspace::{spawn_workspace_prefetch, spawn_workspace_prefetch_at};
+pub(crate) use application::workspace::spawn_workspace_prefetch_at;
 use application::{CaptureOutput, CaptureRequest};
-pub(crate) use application::{capture_origin, remove_in_flight};
+pub(crate) use application::{capture_clock, capture_origin, remove_in_flight};
 
 use crate::cli::{Cli, Command};
 use crate::config::{Config, state_dir};
@@ -228,6 +228,7 @@ pub async fn run_with_start_and_notify(
         explicit_project: cli.project.as_deref(),
         explicit_instructions: cli.instructions.as_deref(),
         process_start,
+        captured_at: None,
     };
     let output = CaptureOutput {
         cli: &cli,

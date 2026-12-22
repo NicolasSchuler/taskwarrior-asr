@@ -7,7 +7,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
 use serde_json::{Value, json};
 
 use crate::config::Config;
@@ -77,6 +77,8 @@ pub struct CaptureOrigin {
     pub instructions: Option<String>,
     /// The meeting session the capture belongs to; `retry` records committed tasks there.
     pub meeting_id: Option<String>,
+    /// When the capture was made. Saved so `retry` resolves "tomorrow" from that moment.
+    pub captured_at: DateTime<FixedOffset>,
 }
 
 impl CaptureOrigin {
@@ -90,6 +92,7 @@ impl CaptureOrigin {
             instructions: self.instructions.clone(),
             meeting_id: self.meeting_id.clone(),
             source_annotation: None,
+            captured_at: Some(self.captured_at),
         }
     }
 }
@@ -637,6 +640,7 @@ mod tests {
             cwd: cwd.to_path_buf(),
             instructions: Some("focus on deadlines".into()),
             meeting_id: Some("20261210-meeting".into()),
+            captured_at: DateTime::parse_from_rfc3339("2026-12-10T09:30:00+01:00").unwrap(),
         }
     }
 
@@ -731,6 +735,7 @@ mod tests {
         assert_eq!(meta.project.as_deref(), Some("paper"));
         assert_eq!(meta.instructions.as_deref(), Some("focus on deadlines"));
         assert_eq!(meta.meeting_id.as_deref(), Some("20261210-meeting"));
+        assert_eq!(meta.captured_at, Some(origin(tmp.path()).captured_at));
         assert_eq!(
             meta.source_annotation.as_deref(),
             Some("meeting: Sync (sync.md)")
@@ -858,7 +863,13 @@ mod tests {
             [FailedCapture::Items(saved.clone())]
         );
         assert_eq!(read_failed_items(&saved).unwrap(), &items[1..]);
-        assert_eq!(read_failed_meta(&saved).unwrap().stage, "commit_partial");
+        let meta = read_failed_meta(&saved).unwrap();
+        assert_eq!(meta.stage, "commit_partial");
+        assert_eq!(
+            meta.captured_at.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-12-10T09:30:00+01:00"),
+            "the remainder keeps the original capture time"
+        );
         let msg = failure.to_string();
         assert!(
             msg.contains("committed 1 item(s), 2 remaining failed"),

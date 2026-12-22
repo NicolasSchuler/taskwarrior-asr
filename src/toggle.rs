@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::asr::AsrClient;
@@ -45,8 +45,8 @@ use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
 use crate::{
-    NOTHING_HEARD_TITLE, capture_origin, heard_nothing, nothing_heard_message,
-    spawn_workspace_prefetch,
+    NOTHING_HEARD_TITLE, capture_clock, capture_origin, heard_nothing, nothing_heard_message,
+    spawn_workspace_prefetch_at,
 };
 
 /// Environment variable that carries the per-invocation `--instructions` / `--focus` text from
@@ -776,7 +776,12 @@ async fn run_capture_worker_with(
         log.error(&format!("repository configuration: {warning}"));
     }
 
-    let origin = capture_origin(&ctx, cwd, explicit_instructions);
+    let origin = capture_origin(
+        &ctx,
+        cwd,
+        explicit_instructions,
+        Local::now().fixed_offset(),
+    );
     record.project = ctx.project.clone();
     record.cwd = origin.cwd.clone();
     record.mic_open = true;
@@ -968,10 +973,12 @@ pub(crate) async fn process_worker_capture(
     };
     let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
     let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http);
-    let prefetch = spawn_workspace_prefetch(
+    // The same clock a later `taskvoice retry` of this capture uses.
+    let prefetch = spawn_workspace_prefetch_at(
         tw.clone(),
         ctx.clone(),
         cfg.behavior.default_due_time.clone(),
+        capture_clock(origin.captured_at),
         false,
     );
 
@@ -1487,6 +1494,7 @@ mod tests {
             instructions: None,
             meeting_id: None,
             source_annotation: None,
+            captured_at: None,
         };
         let wav = save_failed_audio_with_meta(tmp.path(), b"RIFFdemo", Some(&meta)).unwrap();
         assert!(wav.exists());
@@ -1938,7 +1946,12 @@ mod tests {
                 resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
             ctx.instructions =
                 merge_instructions(&[ctx.instructions.as_deref(), Some(INSTRUCTIONS)]);
-            let origin = capture_origin(&ctx, tmp.path(), Some(INSTRUCTIONS));
+            let origin = capture_origin(
+                &ctx,
+                tmp.path(),
+                Some(INSTRUCTIONS),
+                Local::now().fixed_offset(),
+            );
             let mut tw = TaskwarriorClient::default();
             tw.task_bin = tmp.path().join("no-such-task");
             Self {
@@ -2552,6 +2565,7 @@ mod tests {
         let meta = read_failed_meta(saved[0].path()).unwrap();
         assert_eq!(meta.stage, "llm");
         assert_eq!(meta.instructions.as_deref(), Some(INSTRUCTIONS));
+        assert_eq!(meta.captured_at, Some(harness.origin.captured_at));
         assert!(harness.in_flight_dirs().is_empty());
         let log = harness.log();
         assert!(log.contains("ERROR structuring failed"), "{log}");
@@ -2661,6 +2675,7 @@ mod tests {
             instructions: None,
             meeting_id: None,
             source_annotation: None,
+            captured_at: None,
         };
         save_failed_audio_with_meta(tmp.path(), b"RIFFdemo", Some(&meta)).unwrap();
         save_failed_transcript(tmp.path(), "saved thought").unwrap();

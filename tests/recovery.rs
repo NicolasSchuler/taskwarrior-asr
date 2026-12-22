@@ -146,6 +146,7 @@ async fn reasoning_without_an_answer_keeps_a_saved_question() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let wav = encode_mono_wav_i16(&[0.1; 1600], 16_000).unwrap();
     let saved = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
@@ -209,6 +210,7 @@ fn timed_out_task_write_only_queues_the_unattempted_suffix() {
         cwd: env.repo.clone(),
         instructions: None,
         meeting_id: None,
+        captured_at: chrono::Local::now().fixed_offset(),
     };
     let items: Vec<StructuredItem> = serde_json::from_str(
         r#"[{"kind":"todo","description":"landed"},{"kind":"todo","description":"pending"}]"#,
@@ -262,6 +264,7 @@ fn an_orphaned_meeting_retry_can_be_dropped_but_cannot_write() {
         instructions: None,
         meeting_id: Some("missing".into()),
         source_annotation: None,
+        captured_at: None,
     };
     let item = serde_json::from_str(r#"{"kind":"todo","description":"orphan"}"#).unwrap();
     let path = save_failed_items_with_meta(&env.state_dir, &[item], Some(&meta)).unwrap();
@@ -819,6 +822,8 @@ async fn yes_file_capture_with_an_unreachable_model_keeps_the_transcript() {
     let (_, text, meta) = only_saved_transcript(&env);
     assert_eq!(text, "Email reviewers by Friday");
     assert_eq!(meta["stage"], "llm");
+    // P4a: a retry resolves "by Friday" from when the file was captured.
+    assert!(meta["captured_at"].is_string(), "{meta}");
     assert!(wav.exists(), "the user's own file is untouched");
 }
 
@@ -894,4 +899,277 @@ fn yes_meeting_with_an_unreachable_model_saves_the_notes_and_fails() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// P4a: relative dates in a retried capture are resolved from when it was captured.
+// ---------------------------------------------------------------------------------------------
+
+/// Save `words` as `failed/<name>` with this raw `.meta.json` (`None`: no sidecar, as very old
+/// captures have).
+fn save_raw_capture(
+    env: &IsolatedEnv,
+    name: &str,
+    words: &str,
+    meta: Option<serde_json::Value>,
+) -> std::path::PathBuf {
+    let dir = env.state_dir.join("failed");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    fs::write(&path, words).unwrap();
+    if let Some(meta) = meta {
+        fs::write(
+            dir.join(format!("{name}.meta.json")),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+    path
+}
+
+/// The workspace JSON in the user message of every structuring request `llm` received.
+async fn prompted_workspaces(llm: &wiremock::MockServer) -> Vec<serde_json::Value> {
+    llm.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let user = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "user")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let json = user
+                .strip_prefix("Workspace data (JSON):\n")
+                .unwrap()
+                .split('\n')
+                .next()
+                .unwrap();
+            serde_json::from_str(json).unwrap()
+        })
+        .collect()
+}
+
+fn assert_clock(workspace: &serde_json::Value, today: &str, weekday: &str, local_time: &str) {
+    assert_eq!(workspace["today"], today, "{workspace}");
+    assert_eq!(workspace["weekday"], weekday, "{workspace}");
+    assert_eq!(workspace["local_time"], local_time, "{workspace}");
+    let first_day = workspace["calendar_14d"][0].as_str().unwrap();
+    assert!(first_day.ends_with(today), "{workspace}");
+}
+
+fn meta_json(env: &IsolatedEnv, created_at: &str, captured_at: Option<&str>) -> serde_json::Value {
+    let mut meta = serde_json::json!({
+        "project": "paper.ablation",
+        "cwd": env.repo,
+        "stage": "commit",
+        "created_at": created_at,
+    });
+    if let Some(captured_at) = captured_at {
+        meta["captured_at"] = serde_json::json!(captured_at);
+    }
+    meta
+}
+
+/// Captured late on the Saturday before Europe's switch to summer time and retried days later:
+/// "tomorrow" is that Sunday, and its default due time is in summer time.
+#[tokio::test]
+async fn retry_resolves_relative_dates_from_the_capture_time_across_a_dst_change() {
+    if !task_installed() {
+        return;
+    }
+    let llm = llm_replying(
+        r#"{"items":[{"kind":"todo","description":"Submit the camera-ready","due":"2026-03-29"}]}"#,
+    )
+    .await;
+    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", llm.uri()));
+    let saved = save_raw_capture(
+        &env,
+        "20260330-100000-000-a1b2c3.txt",
+        "Submit the camera-ready tomorrow",
+        Some(meta_json(
+            &env,
+            "2026-03-30T10:00:00Z",
+            Some("2026-03-28T23:30:00+01:00"),
+        )),
+    );
+    let out = env
+        .cmd()
+        .env("TZ", "Europe/Berlin")
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!saved.exists());
+    let workspaces = prompted_workspaces(&llm).await;
+    assert_clock(&workspaces[0], "2026-03-28", "Saturday", "23:30");
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    // 23:59:59 on Sunday in summer time (UTC+2).
+    assert_eq!(tasks[0]["due"], "20260329T215959Z", "{tasks:?}");
+}
+
+/// Retried after travelling: the date the speaker saw when the capture was made, not the
+/// date of that instant where the retry runs, and not the retry's own date.
+#[tokio::test]
+async fn retry_keeps_the_speakers_date_after_a_time_zone_change() {
+    if !task_installed() {
+        return;
+    }
+    let llm = llm_replying(TWO_TODOS).await;
+    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", llm.uri()));
+    save_raw_capture(
+        &env,
+        "20261102-233000-000-a1b2c3.txt",
+        "First and second",
+        Some(meta_json(
+            &env,
+            "2026-11-02T23:30:00Z",
+            Some("2026-11-03T00:30:00+01:00"),
+        )),
+    );
+    let out = env
+        .cmd()
+        .env("TZ", "America/New_York")
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_clock(
+        &prompted_workspaces(&llm).await[0],
+        "2026-11-03",
+        "Tuesday",
+        "00:30",
+    );
+
+    // A wall-clock time that does not exist where the retry runs (skipped by the switch to
+    // summer time) falls back to the same instant.
+    save_raw_capture(
+        &env,
+        "20260329-023000-000-d4e5f6.txt",
+        "First and second",
+        Some(meta_json(
+            &env,
+            "2026-03-29T02:30:00Z",
+            Some("2026-03-29T02:30:00+00:00"),
+        )),
+    );
+    let out = env
+        .cmd()
+        .env("TZ", "Europe/Berlin")
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_clock(
+        &prompted_workspaces(&llm).await[1],
+        "2026-03-29",
+        "Sunday",
+        "04:30",
+    );
+}
+
+/// Captures saved by earlier versions have no capture time: `created_at` from the metadata,
+/// then the time stamp in the file name, then the file's modification time.
+#[tokio::test]
+async fn retry_of_an_older_capture_falls_back_to_metadata_then_file_name_then_file_time() {
+    if !task_installed() {
+        return;
+    }
+    let llm = llm_replying(TWO_TODOS).await;
+    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", llm.uri()));
+    save_raw_capture(
+        &env,
+        "20261221-120000-000-a1b2c3.txt",
+        "First and second",
+        Some(meta_json(&env, "2026-12-20T09:15:00Z", None)),
+    );
+    save_raw_capture(
+        &env,
+        "20261219-081500-000-d4e5f6.txt",
+        "First and second",
+        None,
+    );
+    let odd = save_raw_capture(&env, "legacy.txt", "First and second", None);
+    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_577_200); // 2026-12-18T07:00:00Z
+    fs::File::options()
+        .write(true)
+        .open(&odd)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    for name in ["20261221-120000", "20261219-081500", "legacy.txt"] {
+        let out = env
+            .cmd()
+            .env("TZ", "UTC")
+            .args(["retry", name, "--yes", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+    }
+    let workspaces = prompted_workspaces(&llm).await;
+    assert_clock(&workspaces[0], "2026-12-20", "Sunday", "09:15");
+    assert_clock(&workspaces[1], "2026-12-19", "Saturday", "08:15");
+    assert_clock(&workspaces[2], "2026-12-18", "Friday", "07:00");
+}
+
+/// New captures save their capture time, and a capture saved again after a failed retry keeps
+/// the original one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_capture_keeps_its_capture_time_when_saved_again() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let before = chrono::Utc::now();
+    let out = env
+        .cmd()
+        .args(["text", "Email reviewers by Friday", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let (path, _, meta) = only_saved_transcript(&env);
+    let captured = chrono::DateTime::parse_from_rfc3339(meta["captured_at"].as_str().unwrap())
+        .unwrap_or_else(|err| panic!("{err}: {meta}"));
+    assert!(captured >= before - chrono::Duration::seconds(1), "{meta}");
+    assert!(captured <= chrono::Utc::now(), "{meta}");
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(format!("{}.meta.json", path.display())).unwrap();
+
+    let llm = llm_replying(TWO_TODOS).await;
+    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", llm.uri()));
+    save_raw_capture(
+        &env,
+        "20261102-233000-000-a1b2c3.txt",
+        "First and second",
+        Some(meta_json(
+            &env,
+            "2026-11-02T23:30:00Z",
+            Some("2026-11-03T00:30:00+01:00"),
+        )),
+    );
+    let task = env.task_rejecting(
+        "Second remaining task",
+        "simulated rejection",
+        support::RejectOn::Stderr,
+    );
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &task)
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let meta = env.failed_meta(&saved[0]);
+    assert_eq!(meta["stage"], "commit_partial", "{meta}");
+    assert_eq!(meta["captured_at"], "2026-11-03T00:30:00+01:00", "{meta}");
 }

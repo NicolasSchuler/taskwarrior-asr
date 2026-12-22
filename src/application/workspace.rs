@@ -118,18 +118,9 @@ pub(super) fn export_open_tasks_and_findings(
 
 /// Fetch the Taskwarrior workspace (open tasks, recent findings, projects, tags) on the blocking
 /// pool, so it runs while the user records or ASR transcribes. Read failures become the
-/// snapshot's `warning`, never an error.
-pub(crate) fn spawn_workspace_prefetch(
-    tw: TaskwarriorClient,
-    ctx: ResolvedContext,
-    default_due_time: String,
-    include_findings: bool,
-) -> tokio::task::JoinHandle<PrefetchedWorkspace> {
-    spawn_workspace_prefetch_at(tw, ctx, default_due_time, Local::now(), include_findings)
-}
-
-/// Like [`spawn_workspace_prefetch`], but anchors the workspace snapshot's `now` clock
-/// (used by `meeting reprocess` so relative dates stay anchored to the original meeting date).
+/// snapshot's `warning`, never an error. `now` is the clock the model resolves "tomorrow"
+/// against: when the words were spoken ([`crate::capture_clock`]), or the meeting's start, so a
+/// retry or `meeting reprocess` keeps the original dates.
 pub(crate) fn spawn_workspace_prefetch_at(
     tw: TaskwarriorClient,
     ctx: ResolvedContext,

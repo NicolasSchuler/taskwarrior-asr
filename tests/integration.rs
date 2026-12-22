@@ -442,6 +442,7 @@ async fn retry_list_preserves_on_unconfirmed_and_recovers_with_yes() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let failed_wav = save_failed_audio_with_meta(&env.state_dir, &wav_bytes, Some(&meta)).unwrap();
     assert!(failed_wav.exists());
@@ -1324,6 +1325,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let wav_a = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
     let wav_b = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
@@ -2247,6 +2249,7 @@ async fn retrying_a_failed_spoken_question_answers_it_and_never_creates_tasks() 
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let saved = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
     let task_count = || {
@@ -2376,6 +2379,7 @@ fn retry_never_sees_a_capture_still_being_processed_but_recovers_one_whose_proce
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
 
     // This test process owns the capture: `retry --list` and `retry --drop` cannot touch it.
@@ -2519,6 +2523,7 @@ fn status_and_today_point_at_failed_captures_waiting_for_retry() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     save_failed_audio_with_meta(&env.state_dir, b"RIFFone", Some(&meta)).unwrap();
     save_failed_audio_with_meta(&env.state_dir, b"RIFFtwo", Some(&meta)).unwrap();
@@ -2857,6 +2862,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let saved = taskvoice::toggle::save_failed_transcript_with_meta(
         &env.state_dir,
@@ -2942,6 +2948,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let _saved_global = taskvoice::toggle::save_failed_transcript_with_meta(
         &env.state_dir,

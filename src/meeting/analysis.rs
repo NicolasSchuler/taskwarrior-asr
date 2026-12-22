@@ -409,6 +409,7 @@ impl SummaryRun<'_> {
                             .unwrap_or_else(|| cwd.to_path_buf()),
                         instructions: record.instructions.clone(),
                         meeting_id: Some(record.id.clone()),
+                        captured_at: record.created_at.with_timezone(&Local).fixed_offset(),
                     };
                     // Persist the uncertainty window *before* touching Taskwarrior. A crash
                     // after a write but before its receipt must not make it replayable.
