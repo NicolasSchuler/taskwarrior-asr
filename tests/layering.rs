@@ -47,9 +47,9 @@ const ALLOWED_CYCLES: &[(&[&str], &str)] = &[
             "settings",
             "ui",
         ],
-        "ui/views.rs renders meeting and doctor data (ui -> meeting, ui -> doctor; package 2f \
-         moves those renderers next to their owners, ARCH-4); application locks meeting sessions \
-         when it commits or drops a meeting's items; doctor quotes paths with settings::shell_arg",
+        "ui/views.rs renders doctor rows (ui -> doctor; package 2f moves them next to their \
+         owner, ARCH-4); application locks meeting sessions when it commits or drops a meeting's \
+         items; doctor quotes paths with settings::shell_arg",
     ),
 ];
 

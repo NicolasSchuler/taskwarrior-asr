@@ -1,5 +1,6 @@
 //! Meeting analysis, Review, and recording the Taskwarrior outcome.
 
+use super::presentation::{render_meeting_summarizing_frame, render_meeting_summary_card};
 use super::{AnalysisStatus, MeetingRecord, MeetingStatus, SessionLock, notes};
 use crate::application::review::{ReviewDecision, review_items_interactive};
 use crate::application::workspace::PrefetchedWorkspace;
@@ -22,9 +23,7 @@ use crate::perf::{RunMetrics, record_perf};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{
-    render_meeting_summarizing_frame, render_meeting_summary_card, render_permanent_receipt,
-};
+use crate::ui::views::render_permanent_receipt;
 use crate::ui::{TerminalGuard, style};
 use anyhow::Context;
 use chrono::{Local, Utc};

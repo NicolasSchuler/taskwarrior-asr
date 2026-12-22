@@ -26,6 +26,7 @@ mod analysis;
 mod live;
 mod model;
 mod notes;
+mod presentation;
 mod queries;
 mod session;
 #[cfg(test)]
@@ -76,8 +77,8 @@ use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, sanitize_project};
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::render_meeting_transcribing_frame;
 use crate::ui::{TerminalGuard, style};
+use presentation::render_meeting_transcribing_frame;
 
 fn meeting_clients(cfg: &Config) -> anyhow::Result<(AsrClient, LlmClient)> {
     let Providers { asr, llm, .. } = Providers::for_meeting(cfg)?;

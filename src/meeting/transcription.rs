@@ -1,5 +1,6 @@
 //! File ingestion, interrupted recording recovery and audio cleanup.
 
+use super::presentation::render_meeting_transcribing_frame;
 use super::session::{SessionLock, is_safe_single_component};
 use super::{
     ChunkStatus, MeetingChunkRecord, MeetingRecord, MeetingStatus, assemble_chunks_transcript,
@@ -12,7 +13,6 @@ use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::ui::UiContext;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::render_meeting_transcribing_frame;
 use anyhow::{Context, bail};
 use chrono::Utc;
 use std::fs;
