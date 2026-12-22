@@ -2,10 +2,10 @@
 
 use crate::application::OutputMode;
 use crate::context::{ResolvedContext, recent_findings_cutoff, sync_markdown_if_configured};
-use crate::domain::StructuredItem;
+use crate::domain::{StructuredItem, TwTask, validate_task_identifier};
 use crate::llm::WorkspaceSnapshot;
 use crate::taskwarrior;
-use crate::taskwarrior::{TaskwarriorClient, TwTask, validate_task_identifier};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::{UiContext, sanitize_display_text, style};
 use chrono::{DateTime, Local};
 use std::io::{self, Write};

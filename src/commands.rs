@@ -16,7 +16,8 @@ mod views;
 
 use chrono::{DateTime, Utc};
 
-use crate::taskwarrior::{TaskwarriorClient, TwTask};
+use crate::domain::TwTask;
+use crate::taskwarrior::TaskwarriorClient;
 
 pub use direct::{run_done_flow, run_quick_add_flow, run_quick_note_flow};
 pub use queries::{

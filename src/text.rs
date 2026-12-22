@@ -4,7 +4,7 @@ pub mod search;
 
 use std::collections::HashSet;
 
-use crate::taskwarrior::TwTask;
+use crate::domain::TwTask;
 
 /// Rank open tasks by token overlap with `utterance`, then urgency, returning up to `limit`.
 pub fn rank_relevant_tasks<'a>(

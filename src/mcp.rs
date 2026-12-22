@@ -32,15 +32,16 @@ use crate::context::{
     BriefFinding, BriefTask, GitCache, ProjectBrief, ResolvedContext, build_project_brief,
     render_brief_markdown, sync_markdown_if_configured,
 };
-use crate::domain::{CommitOptions, DirectChange, ItemKind, StructuredItem, TaskUpdate};
+use crate::domain::{
+    CommitOptions, DEFAULT_WAIT_TIME, DirectChange, ItemKind, StructuredItem, TaskUpdate, TwTask,
+    sanitize_tag,
+};
 use crate::history::CommittedItem;
 use crate::meeting::{
     MeetingListEntry, list_meeting_entries, list_meeting_sessions, load_meeting_session_scoped,
     render_meeting_markdown,
 };
-use crate::taskwarrior::{
-    DEFAULT_WAIT_TIME, TaskwarriorClient, TwTask, project_matches_scope, sanitize_tag, short_id,
-};
+use crate::taskwarrior::{TaskwarriorClient, project_matches_scope, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, parse_date_bound};
 use crate::ui::sanitize_display_text;
 use arguments::{

@@ -2,8 +2,8 @@
 //! Only include fields the operation owns. Hooks or concurrent tools can touch others.
 //! The same comparison decides what a write whose `task` process failed actually did.
 use super::{Field, UndoStep};
-use crate::domain::{Operation, PatchField, TaskPatch};
-use crate::taskwarrior::{TW_UTC_FORMAT, TwAnnotation, TwTask, is_safe_restorable_project};
+use crate::domain::{Operation, PatchField, TW_UTC_FORMAT, TaskPatch, TwAnnotation, TwTask};
+use crate::taskwarrior::is_safe_restorable_project;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 
 /// What a write did, judged from the task before it and the task read again afterwards. Used

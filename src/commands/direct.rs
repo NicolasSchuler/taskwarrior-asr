@@ -12,13 +12,14 @@ use crate::application::{CaptureOutput, CaptureRequest, OutputMode};
 use crate::cli::{DoneArgs, QuickAddArgs, QuickNoteArgs, resolve_cli_date};
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
-use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
+use crate::domain::{
+    CommitOptions, DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TwTask, sanitize_tag,
+    validate_task_identifier,
+};
 use crate::history::UndoBatch;
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{
-    DEFAULT_WAIT_TIME, TaskwarriorClient, TwTask, sanitize_tag, validate_task_identifier,
-};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::text::search::{MatchStrength, SearchQuery, TaskMatch, rank_task_matches};
 use crate::ui::views::{highlight_matches, render_permanent_receipt};
 use crate::ui::{UiContext, sanitize_display_text, style};

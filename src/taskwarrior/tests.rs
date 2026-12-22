@@ -1,6 +1,8 @@
 //! Contract tests using only synthetic stores.
 use crate::domain::{
-    CommitOptions, CommittedKind, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate,
+    CommitOptions, CommittedKind, DirectChange, InputError, ItemKind, Priority, StructuredItem,
+    TW_UTC_FORMAT, TaskUpdate, TwTask, clean_task_text, normalize_due, normalize_due_in_tz,
+    sanitize_project, sanitize_tag, validate_task_identifier,
 };
 use crate::history::journal::{
     HISTORY_TRIM_MARGIN, MAX_HISTORY_LINES, append_undo_batch, pop_last_undo_batch,
@@ -543,7 +545,7 @@ fn normalize_due_in_tz_rejects_nonexistent_dst_spring_forward_wall_time() {
     }
 
     let err = normalize_due_in_tz("2026-03-29T02:30:00", "23:59:59", &SpringForwardTz).unwrap_err();
-    assert!(matches!(err, TaskwarriorError::InvalidDue { .. }));
+    assert!(matches!(err, InputError::InvalidDue { .. }));
     let ok = normalize_due_in_tz("2026-03-29T03:30:00", "23:59:59", &SpringForwardTz).unwrap();
     assert_eq!(ok, "2026-03-29T03:30:00");
 }
@@ -1095,7 +1097,7 @@ fn empty_todo_or_finding_description_is_rejected_before_any_write() {
         item.kind = kind;
         assert!(matches!(
             build_item_args(&item, &CommitOptions::default()),
-            Err(TaskwarriorError::EmptyDescription)
+            Err(InputError::EmptyDescription)
         ));
     }
     let tmp = TempDir::new().unwrap();
@@ -1111,7 +1113,10 @@ fn empty_todo_or_finding_description_is_rejected_before_any_write() {
             &tmp.path().join("state"),
         )
         .unwrap_err();
-    assert!(matches!(err, TaskwarriorError::EmptyDescription), "{err}");
+    assert!(
+        matches!(err, TaskwarriorError::Input(InputError::EmptyDescription)),
+        "{err}"
+    );
     assert_eq!(
         tw.call_count(),
         0,
@@ -1587,7 +1592,10 @@ fn planning_rejects_invalid_text_before_any_native_call() {
     let err = tw
         .commit_batch(&items, &CommitOptions::default(), &state)
         .unwrap_err();
-    assert!(matches!(err, TaskwarriorError::InvalidText));
+    assert!(matches!(
+        err,
+        TaskwarriorError::Input(InputError::InvalidText)
+    ));
     assert_eq!(tw.call_count(), 0);
 }
 
@@ -1731,13 +1739,14 @@ fn failed_writes_quote_stderr_then_stdout_and_logs_get_only_the_exit_code() {
             signal: 9,
             stderr: secret.into(),
         },
-        TaskwarriorError::InvalidDue { raw: secret.into() },
-        TaskwarriorError::InvalidIdentifier { raw: secret.into() },
-        TaskwarriorError::InvalidFilter {
+        InputError::InvalidDue { raw: secret.into() }.into(),
+        InputError::InvalidIdentifier { raw: secret.into() }.into(),
+        InputError::InvalidFilter {
             field: "tag",
             raw: secret.into(),
-        },
-        TaskwarriorError::NoOpUpdate { id: secret.into() },
+        }
+        .into(),
+        InputError::NoOpUpdate { id: secret.into() }.into(),
         TaskwarriorError::Conflict {
             uuid: "00000000-0000-4000-8000-000000000001".into(),
             reason: secret.into(),
@@ -1782,4 +1791,46 @@ fn failed_writes_quote_stderr_then_stdout_and_logs_get_only_the_exit_code() {
         stderr: String::new(),
     };
     assert!(!unknown.to_string().contains("None"), "{unknown}");
+}
+
+/// Value errors moved to `domain::InputError`; wrapped in `TaskwarriorError` they read exactly as
+/// before, and so do the bare ones planning returns.
+#[test]
+fn rejected_values_read_as_before() {
+    let cases = [
+        (
+            InputError::InvalidDue { raw: "soon".into() },
+            "invalid due/wait date `soon`: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS",
+        ),
+        (
+            InputError::InvalidIdentifier { raw: "0".into() },
+            "invalid task identifier `0`: expected a positive task ID or UUID",
+        ),
+        (
+            InputError::InvalidFilter {
+                field: "tag",
+                raw: "+".into(),
+            },
+            "invalid filter `tag` value `+`",
+        ),
+        (
+            InputError::NoOpUpdate { id: "7".into() },
+            "no update fields supplied for task `7`",
+        ),
+        (
+            InputError::EmptyDescription,
+            "a todo or finding needs a non-empty description",
+        ),
+        (
+            InputError::InvalidText,
+            "task descriptions and annotations cannot contain a NUL character",
+        ),
+    ];
+    for (error, message) in cases {
+        assert_eq!(error.to_string(), message);
+        let summary = error.log_summary();
+        let wrapped = TaskwarriorError::from(error);
+        assert_eq!(wrapped.to_string(), message);
+        assert_eq!(wrapped.log_summary(), summary);
+    }
 }

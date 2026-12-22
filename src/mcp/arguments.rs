@@ -4,8 +4,7 @@
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::domain::Priority;
-use crate::taskwarrior::sanitize_tag;
+use crate::domain::{Priority, sanitize_tag};
 
 pub(super) const MAX_LIST_LIMIT: usize = 500;
 

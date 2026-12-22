@@ -12,31 +12,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Upward edges that remain on purpose: `(from, to, reason)`, named like the table entries.
-const ALLOWED_UPWARD: &[(&str, &str, &str)] = &[
-    (
-        "planning",
-        "taskwarrior",
-        "planning checks operations against Taskwarrior's types and rules (`TwTask`, UUID and \
-         project validation in taskwarrior::validation) and returns `TaskwarriorError`; moving \
-         them down needs those types and a core error type in a lower layer",
-    ),
-    (
-        "text",
-        "taskwarrior",
-        "keyword ranking and search read `TwTask` fields; it goes away when `TwTask` moves to \
-         domain",
-    ),
-];
+const ALLOWED_UPWARD: &[(&str, &str, &str)] = &[];
 
 /// Groups of modules that depend on each other in a circle, which remain on purpose: the
 /// modules of each group (sorted) and the reason. Any other circle fails the test.
 const ALLOWED_CYCLES: &[(&[&str], &str)] = &[
     (
-        &["history", "planning", "taskwarrior"],
+        &["history", "taskwarrior"],
         "`TaskwarriorError` (taskwarrior/error.rs) carries history's `UndoBatch` and \
          `UndoBatchReport` for partial batches and incomplete undos, while history records \
-         through taskwarrior and planning, and planning uses taskwarrior (see ALLOWED_UPWARD); \
-         splitting the error would change what callers match on",
+         through taskwarrior; splitting the error would change what callers match on",
     ),
     (
         &[

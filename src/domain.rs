@@ -1,6 +1,20 @@
-//! Operations and values shared by capture, Review, commands, MCP and history.
+//! Operations and values shared by capture, Review, commands, MCP and history: item kinds,
+//! structured items and planned operations, the exported task (`TwTask`), and the rules that
+//! put task identifiers, projects, tags, text and dates into canonical form.
 
 use serde::{Deserialize, Serialize};
+
+mod task;
+mod values;
+
+pub use task::{TW_UTC_FORMAT, TwAnnotation, TwTask, parse_tw_utc, tw_timestamp_to_local_iso};
+#[cfg(test)]
+pub(crate) use values::normalize_due_in_tz;
+pub use values::{
+    DEFAULT_WAIT_TIME, InputError, clean_task_text, normalize_due, parse_time_of_day,
+    sanitize_project, sanitize_tag, validate_task_identifier,
+};
+
 /// What a structured item does. Parsed from LLM output, `$EDITOR` drafts, MCP input and
 /// `failed/*.items.json`, and serialized in lowercase (`"todo"`, `"finding"`, ...). `"done"` is
 /// accepted as an alias of `complete`.
@@ -228,11 +242,11 @@ pub struct StructuredItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     /// `YYYY-MM-DD` (gets `behavior.default_due_time`) or a local / RFC 3339 datetime; see
-    /// [`crate::taskwarrior::normalize_due`]. Used by `Todo` and `Update`.
+    /// [`crate::domain::normalize_due`]. Used by `Todo` and `Update`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     /// Taskwarrior `wait:`, which hides the task until then. Same forms as `due`; a date-only
-    /// value gets [`crate::taskwarrior::DEFAULT_WAIT_TIME`]. Used by `Todo` and `Update`.
+    /// value gets [`crate::domain::DEFAULT_WAIT_TIME`]. Used by `Todo` and `Update`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

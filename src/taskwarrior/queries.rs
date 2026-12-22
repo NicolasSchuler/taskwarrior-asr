@@ -1,8 +1,8 @@
 //! Native read-only queries. All exports disable garbage collection and recurrence.
 use super::{ExportedTask, parse_export_json};
-use super::{
-    ProjectSummaryRow, TW_UTC_FORMAT, TaskwarriorClient, TaskwarriorError, TwTask,
-    project_matches_scope, sanitize_project, sanitize_tag, validate_task_identifier,
+use super::{ProjectSummaryRow, TaskwarriorClient, TaskwarriorError, project_matches_scope};
+use crate::domain::{
+    InputError, TW_UTC_FORMAT, TwTask, sanitize_project, sanitize_tag, validate_task_identifier,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
@@ -67,11 +67,10 @@ impl TaskwarriorClient {
         if let Some(raw_proj) = project {
             let trimmed = raw_proj.trim();
             if !trimmed.is_empty() {
-                let p =
-                    sanitize_project(trimmed).ok_or_else(|| TaskwarriorError::InvalidFilter {
-                        field: "project",
-                        raw: raw_proj.to_string(),
-                    })?;
+                let p = sanitize_project(trimmed).ok_or_else(|| InputError::InvalidFilter {
+                    field: "project",
+                    raw: raw_proj.to_string(),
+                })?;
                 // Push down `project:<p>` to narrow Taskwarrior's query, then enforce exact
                 // `p` or dot-delimited subproject `p.*` isolation in Rust (Taskwarrior's
                 // `project:` and `project.startswith:` treat `.` as regex/prefix wildcards).
@@ -86,17 +85,18 @@ impl TaskwarriorClient {
                 }
                 "all" => {}
                 other => {
-                    return Err(TaskwarriorError::InvalidFilter {
+                    return Err(InputError::InvalidFilter {
                         field: "status",
                         raw: other.to_string(),
-                    });
+                    }
+                    .into());
                 }
             }
         }
         if let Some(raw_tag) = tag {
             let trimmed = raw_tag.trim();
             if !trimmed.is_empty() {
-                let t = sanitize_tag(trimmed).ok_or_else(|| TaskwarriorError::InvalidFilter {
+                let t = sanitize_tag(trimmed).ok_or_else(|| InputError::InvalidFilter {
                     field: "tag",
                     raw: raw_tag.to_string(),
                 })?;

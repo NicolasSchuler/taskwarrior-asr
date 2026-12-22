@@ -1,11 +1,8 @@
 //! Translate wire-format items once into the operations seen by Review and the executor.
 use crate::domain::{
-    CommitOptions, Creation, DirectChange, ItemKind, Operation, PatchField, StructuredItem,
-    TaskPatch, TaskUpdate,
-};
-use crate::taskwarrior::{
-    DEFAULT_WAIT_TIME, TaskwarriorError as Error, clean_task_text, normalize_due, sanitize_project,
-    sanitize_tag, validate_task_identifier,
+    CommitOptions, Creation, DEFAULT_WAIT_TIME, DirectChange, InputError as Error, ItemKind,
+    Operation, PatchField, StructuredItem, TaskPatch, TaskUpdate, clean_task_text, normalize_due,
+    sanitize_project, sanitize_tag, validate_task_identifier,
 };
 
 #[derive(Debug, Clone)]
