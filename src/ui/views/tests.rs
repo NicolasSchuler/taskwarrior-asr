@@ -1736,6 +1736,54 @@ fn todays_details_show_the_notes_the_hidden_tags_and_dates_of_the_selected_task(
 /// FEAT-29: a task bugwarrior linked to an issue shows the issue on its row, and its address
 /// in Today's details and on its Triage card; an unsafe address is never shown.
 #[test]
+fn the_selected_row_is_reverse_video_and_never_looks_like_an_active_one() {
+    let mut active = stale_task(1);
+    active.start = Some("20261222T080000Z".into());
+    let tasks = [active, stale_task(2)];
+    let frame = |selected| {
+        render_today_frame(
+            &TodayView {
+                tasks: &tasks,
+                scope: "paper",
+                selected: Some(selected),
+                viewport_rows: 10,
+                ..TodayView::default()
+            },
+            RenderEnv {
+                now: Local::now(),
+                width: 80,
+                color: true,
+                animations: false,
+            },
+        )
+    };
+    let row = |lines: &[String], n: u64| {
+        let name = format!("Task number {n}");
+        lines.iter().find(|l| l.contains(&name)).unwrap().clone()
+    };
+    // The plain selected row swaps the terminal's colours; the active row is only bold.
+    let second = frame(1);
+    assert!(
+        row(&second, 2).contains("\x1b[7mTask number 2"),
+        "{second:#?}"
+    );
+    assert!(
+        row(&second, 1).contains("\x1b[1;39mTask number 1"),
+        "{second:#?}"
+    );
+    assert!(!row(&second, 1).contains("\x1b[7m"), "{second:#?}");
+    assert!(!row(&second, 1).contains("\x1b[1;7m"), "{second:#?}");
+    // Selecting the active task keeps it bold and adds the swap, with the pointer in front.
+    let first = frame(0);
+    assert!(
+        row(&first, 1).contains("\x1b[1;7mTask number 1"),
+        "{first:#?}"
+    );
+    assert!(row(&first, 1).contains('▸'), "{first:#?}");
+    assert!(!row(&first, 2).contains("\x1b[7m"), "{first:#?}");
+}
+
+#[test]
 fn issue_links_show_on_the_row_in_the_details_and_on_the_triage_card() {
     let mut linked = stale_task(1);
     linked.githuburl = Some("https://github.com/acme/tokenizer/issues/12".into());
