@@ -4,8 +4,7 @@
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::domain::Priority;
-use crate::taskwarrior::sanitize_tag;
+use crate::domain::{PatchField, Priority, sanitize_tag};
 
 pub(super) const MAX_LIST_LIMIT: usize = 500;
 
@@ -135,7 +134,7 @@ pub(super) struct UpdateTodo {
     pub due: Option<String>,
     pub wait: Option<String>,
     #[serde(default, deserialize_with = "priority_change")]
-    pub priority: Option<Option<Priority>>,
+    pub priority: PatchField<Priority>,
     #[serde(default, deserialize_with = "tags")]
     pub add_tags: Vec<String>,
     #[serde(default, deserialize_with = "tags")]
@@ -225,14 +224,13 @@ fn priority<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Priority>, D::
     parse_priority(&String::deserialize(input)?).map(Some)
 }
 
-fn priority_change<'de, D: Deserializer<'de>>(
-    input: D,
-) -> Result<Option<Option<Priority>>, D::Error> {
+/// `""` clears the priority; an omitted field (the `#[serde(default)]`) leaves it alone.
+fn priority_change<'de, D: Deserializer<'de>>(input: D) -> Result<PatchField<Priority>, D::Error> {
     let value = String::deserialize(input)?;
     if value.is_empty() {
-        return Ok(Some(None));
+        return Ok(PatchField::Clear);
     }
-    parse_priority(&value).map(|p| Some(Some(p)))
+    parse_priority(&value).map(PatchField::Set)
 }
 
 pub(super) fn decode<T: DeserializeOwned>(args: Value) -> Result<T, String> {
@@ -308,10 +306,10 @@ mod tests {
     #[test]
     fn updates_distinguish_omission_clearing_and_replacement() {
         for (fields, expected) in [
-            (json!({}), None),
-            (json!({"priority": ""}), Some(None)),
-            (json!({"priority": "H"}), Some(Some(Priority::H))),
-            (json!({"priority": "l"}), Some(Some(Priority::L))),
+            (json!({}), PatchField::Unchanged),
+            (json!({"priority": ""}), PatchField::Clear),
+            (json!({"priority": "H"}), PatchField::Set(Priority::H)),
+            (json!({"priority": "l"}), PatchField::Set(Priority::L)),
         ] {
             let mut args = fields;
             args["id_or_uuid"] = json!(2);

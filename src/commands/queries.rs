@@ -20,12 +20,12 @@ use crate::config::Config;
 use crate::context::{
     ResolvedContext, build_project_brief, render_brief_markdown, resolve_context,
 };
-use crate::domain::CommitOptions;
+use crate::domain::{CommitOptions, sanitize_tag};
 use crate::perf::presentation::render_perf_report;
 use crate::perf::{load_perf_records, select_perf_records, summarize_selected};
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
-use crate::taskwarrior::{TaskwarriorClient, sanitize_tag, short_id};
+use crate::taskwarrior::{TaskwarriorClient, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
 use crate::ui::views::{
     DigestReport, RenderEnv, TodayView, render_digest_markdown, render_findings_table,

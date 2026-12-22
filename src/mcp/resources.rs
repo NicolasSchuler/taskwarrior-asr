@@ -12,7 +12,8 @@ use super::arguments::{GetMeeting, SearchFindings};
 use super::completion::Completer;
 use super::protocol::{INTERNAL_ERROR, INVALID_PARAMS, ProtocolVersion, RpcError};
 use crate::context::{BriefFinding, sanitize_plain_text};
-use crate::taskwarrior::{TwTask, project_matches_scope, short_id, tw_timestamp_to_local_iso};
+use crate::domain::{TwTask, tw_timestamp_to_local_iso};
+use crate::taskwarrior::{project_matches_scope, short_id};
 
 pub(super) const CONTEXT_URI: &str = "taskvoice://context/current";
 /// Legacy MCP code for an unknown resource (2026-07-28 uses `INVALID_PARAMS` instead).

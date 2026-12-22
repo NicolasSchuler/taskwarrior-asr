@@ -1,10 +1,56 @@
-//! Canonicalize task identifiers, project names, tags, free text and dates.
-use super::TaskwarriorError;
+//! Canonical forms of the values a task change carries: task identifiers, project names, tags,
+//! free text and dates. Pure rules shared by planning, the model reply validator, the command
+//! line, MCP and the Taskwarrior adapter; a value that cannot be used is an [`InputError`].
 use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use std::borrow::Cow;
 use std::iter::Peekable;
 use std::str::Chars;
+use thiserror::Error;
 use uuid::Uuid;
+
+/// A value or change that cannot become a Taskwarrior write. Raised before anything is written.
+/// The messages are the ones users have always seen; the Taskwarrior adapter wraps this as
+/// `InputError::Input` without changing them.
+#[derive(Debug, Error)]
+pub enum InputError {
+    /// A due or wait value is not one of the accepted forms, or names a local time skipped by a
+    /// daylight-saving change.
+    #[error("invalid due/wait date `{raw}`: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS")]
+    InvalidDue { raw: String },
+
+    #[error("invalid task identifier `{raw}`: expected a positive task ID or UUID")]
+    InvalidIdentifier { raw: String },
+
+    /// A project, tag or status argument is empty after sanitizing or not an accepted value;
+    /// `field` names the parameter (`project`, `tag`, `status`, `tags`, `add_tags`, ...).
+    #[error("invalid filter `{field}` value `{raw}`")]
+    InvalidFilter { field: &'static str, raw: String },
+
+    /// An update or annotation would change nothing (no field set, or empty annotation text).
+    #[error("no update fields supplied for task `{id}`")]
+    NoOpUpdate { id: String },
+
+    #[error("a todo or finding needs a non-empty description")]
+    EmptyDescription,
+
+    #[error("task descriptions and annotations cannot contain a NUL character")]
+    InvalidText,
+}
+
+impl InputError {
+    /// This error without the value that was rejected (which may be task text): for logs such
+    /// as the hotkey worker's `worker.log`, which must never contain task text.
+    pub fn log_summary(&self) -> String {
+        match self {
+            Self::InvalidDue { .. } => "invalid due/wait date".to_owned(),
+            Self::InvalidIdentifier { .. } => "invalid task identifier".to_owned(),
+            Self::InvalidFilter { field, .. } => format!("invalid filter `{field}` value"),
+            Self::NoOpUpdate { .. } => "no update fields supplied".to_owned(),
+            // Fixed text only.
+            Self::EmptyDescription | Self::InvalidText => self.to_string(),
+        }
+    }
+}
 
 /// Make free text (a description or an annotation) safe to store in Taskwarrior, which writes
 /// most control characters into `task export` unescaped and so makes the export invalid JSON.
@@ -205,7 +251,7 @@ pub fn sanitize_tag(raw: &str) -> Option<String> {
 ///   wall times are rejected, single instants stay `YYYY-MM-DDTHH:MM:SS`, and ambiguous autumn-fold
 ///   times are resolved deterministically to UTC (`YYYY-MM-DDTHH:MM:SSZ`).
 /// - Explicit RFC 3339 offsets / `Z` are preserved in UTC (`YYYY-MM-DDTHH:MM:SSZ`).
-pub fn normalize_due(raw: &str, default_due_time: &str) -> Result<String, TaskwarriorError> {
+pub fn normalize_due(raw: &str, default_due_time: &str) -> Result<String, InputError> {
     normalize_due_in_tz(raw, default_due_time, &Local)
 }
 
@@ -213,10 +259,10 @@ pub fn normalize_due_in_tz<Tz: TimeZone>(
     raw: &str,
     default_due_time: &str,
     tz: &Tz,
-) -> Result<String, TaskwarriorError> {
+) -> Result<String, InputError> {
     let s = raw.trim();
     if s.is_empty() {
-        return Err(TaskwarriorError::InvalidDue { raw: raw.into() });
+        return Err(InputError::InvalidDue { raw: raw.into() });
     }
 
     if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
@@ -243,7 +289,7 @@ pub fn normalize_due_in_tz<Tz: TimeZone>(
             .to_string());
     }
 
-    Err(TaskwarriorError::InvalidDue {
+    Err(InputError::InvalidDue {
         raw: raw.to_string(),
     })
 }
@@ -252,108 +298,33 @@ fn format_local_naive_dt<Tz: TimeZone>(
     dt: NaiveDateTime,
     raw: &str,
     tz: &Tz,
-) -> Result<String, TaskwarriorError> {
+) -> Result<String, InputError> {
     match tz.from_local_datetime(&dt) {
         LocalResult::Single(_) => Ok(dt.format("%Y-%m-%dT%H:%M:%S").to_string()),
         LocalResult::Ambiguous(earliest, _) => Ok(earliest
             .with_timezone(&Utc)
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string()),
-        LocalResult::None => Err(TaskwarriorError::InvalidDue {
+        LocalResult::None => Err(InputError::InvalidDue {
             raw: format!("{raw} (nonexistent local DST transition time)"),
         }),
     }
 }
 
-/// Return true iff `task_project` equals `scope` or is a dot-delimited subproject (`scope.*`).
-/// Prevents sibling projects like `paper-private` from leaking into `paper` queries.
-pub fn project_matches_scope(task_project: Option<&str>, scope: &str) -> bool {
-    let Some(tp) = task_project else {
-        return false;
-    };
-    if tp == scope {
-        return true;
-    }
-    tp.strip_prefix(scope)
-        .is_some_and(|rest| rest.starts_with('.'))
-}
-
 /// `behavior.default_due_time` is validated when the config is loaded; the fallback only covers
 /// callers that pass a time of their own.
 fn parse_default_time(raw: &str) -> NaiveTime {
-    crate::config::parse_time_of_day(raw)
-        .unwrap_or_else(|| NaiveTime::from_hms_opt(23, 59, 59).unwrap())
-}
-
-/// Format an ISO due date into a human-friendly pill such as `Fri Dec 11 · in 5d`.
-pub fn format_due_pill(iso_due: &str, now: DateTime<Local>) -> String {
-    let Some((date, time_suffix, delta)) = due_pill_parts(iso_due, now) else {
-        return iso_due.to_string();
-    };
-    match delta {
-        0 => format!("Today{time_suffix}"),
-        1 => format!("Tomorrow{time_suffix}"),
-        -1 => format!("Yesterday{time_suffix}"),
-        d => format!("{date}{time_suffix} · {}", days_away(d)),
-    }
-}
-
-/// Like [`format_due_pill`], but always names the day, e.g. `Mon Dec 07 · tomorrow`. Review uses
-/// it so a capture retried days later shows which date "tomorrow" became.
-pub(crate) fn format_dated_due_pill(iso_due: &str, now: DateTime<Local>) -> String {
-    let Some((date, time_suffix, delta)) = due_pill_parts(iso_due, now) else {
-        return iso_due.to_string();
-    };
-    let when = match delta {
-        0 => "today".to_string(),
-        1 => "tomorrow".to_string(),
-        -1 => "yesterday".to_string(),
-        d => days_away(d),
-    };
-    format!("{date}{time_suffix} · {when}")
-}
-
-fn days_away(days: i64) -> String {
-    if days > 0 {
-        format!("in {days}d")
-    } else {
-        format!("{}d ago", -days)
-    }
-}
-
-/// The local date label (`Fri Dec 11`), the clock-time suffix (empty for the end of the day),
-/// and how many days from `now` an ISO due date is.
-fn due_pill_parts(iso_due: &str, now: DateTime<Local>) -> Option<(String, String, i64)> {
-    let (date, time) = NaiveDateTime::parse_from_str(iso_due, "%Y-%m-%dT%H:%M:%S")
-        .map(|dt| (dt.date(), Some(dt.time())))
-        .or_else(|_| NaiveDate::parse_from_str(iso_due, "%Y-%m-%d").map(|d| (d, None)))
-        .or_else(|_| {
-            DateTime::parse_from_rfc3339(iso_due).map(|dt| {
-                let l = dt.with_timezone(&Local);
-                (l.date_naive(), Some(l.time()))
-            })
-        })
-        .ok()?;
-    let time_suffix = match time {
-        Some(t) if t != NaiveTime::from_hms_opt(23, 59, 59).unwrap() => {
-            format!(" {}", t.format("%H:%M"))
-        }
-        _ => String::new(),
-    };
-    let delta = (date - now.date_naive()).num_days();
-    Some((date.format("%a %b %d").to_string(), time_suffix, delta))
+    parse_time_of_day(raw).unwrap_or_else(|| NaiveTime::from_hms_opt(23, 59, 59).unwrap())
 }
 
 /// Validate a numeric task ID or UUID and return the canonical string form
 /// (positive decimal integer or canonical hyphenated lowercase UUID).
-pub fn validate_task_identifier(raw: &str) -> Result<String, TaskwarriorError> {
+pub fn validate_task_identifier(raw: &str) -> Result<String, InputError> {
     let trimmed = raw.trim().trim_start_matches('#');
     if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
-        let id: u64 = trimmed
-            .parse()
-            .map_err(|_| TaskwarriorError::InvalidIdentifier {
-                raw: raw.to_string(),
-            })?;
+        let id: u64 = trimmed.parse().map_err(|_| InputError::InvalidIdentifier {
+            raw: raw.to_string(),
+        })?;
         if id > 0 {
             return Ok(id.to_string());
         }
@@ -361,13 +332,15 @@ pub fn validate_task_identifier(raw: &str) -> Result<String, TaskwarriorError> {
     if let Ok(uuid) = Uuid::parse_str(trimmed) {
         return Ok(uuid.hyphenated().to_string());
     }
-    Err(TaskwarriorError::InvalidIdentifier {
+    Err(InputError::InvalidIdentifier {
         raw: raw.to_string(),
     })
 }
 
-/// First eight characters of a UUID or batch id for display, safe on any UTF-8 input
-/// (history and exports are read from files, so ids are not guaranteed to be ASCII).
-pub fn short_id(id: &str) -> &str {
-    id.char_indices().nth(8).map_or(id, |(end, _)| &id[..end])
+/// A time of day written `HH:MM` or `HH:MM:SS` (24-hour clock), as `behavior.default_due_time`.
+pub fn parse_time_of_day(raw: &str) -> Option<NaiveTime> {
+    let trimmed = raw.trim();
+    NaiveTime::parse_from_str(trimmed, "%H:%M:%S")
+        .or_else(|_| NaiveTime::parse_from_str(trimmed, "%H:%M"))
+        .ok()
 }

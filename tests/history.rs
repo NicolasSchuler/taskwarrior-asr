@@ -5,8 +5,8 @@ use support::*;
 use taskvoice::TaskwarriorError;
 use taskvoice::testing::TaskwarriorClient;
 use taskvoice::testing::{
-    CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, UndoOutcome,
-    history_path, peek_last_undo_batch,
+    CommitOptions, DirectChange, ItemKind, PatchField, Priority, StructuredItem, TaskPatch,
+    TaskUpdate, UndoOutcome, history_path, peek_last_undo_batch,
 };
 
 fn isolated() -> (IsolatedEnv, TaskwarriorClient) {
@@ -170,9 +170,11 @@ fn uncertain_annotations_and_failed_post_reads_keep_acknowledged_writes() {
     done"#,
     );
     let patch = TaskUpdate {
-        annotate: Some("Only once".into()),
-        priority: Some(Some(Priority::H)),
-        ..Default::default()
+        patch: TaskPatch {
+            priority: PatchField::Set(Priority::H),
+            ..TaskPatch::default()
+        },
+        note: Some("Only once".into()),
     };
     let batch = interrupted
         .apply_recorded_change(&uuid, &DirectChange::Update(patch), &opts, state, "test")
@@ -338,7 +340,7 @@ fn optional_and_primary_annotation_failures_have_different_results() {
     done"#,
     );
     let mut patch = TaskUpdate {
-        annotate: Some("Note".into()),
+        note: Some("Note".into()),
         ..TaskUpdate::default()
     };
     let apply = |patch| {
@@ -352,7 +354,7 @@ fn optional_and_primary_annotation_failures_have_different_results() {
     };
     assert!(apply(patch.clone()).is_err());
     assert!(peek_last_undo_batch(state).unwrap().is_none());
-    patch.priority = Some(Some(Priority::H));
+    patch.patch.priority = PatchField::Set(Priority::H);
     let batch = apply(patch).unwrap();
     assert!(batch.undo_available());
     assert!(batch.items[0].warning.is_some());

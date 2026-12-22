@@ -1,11 +1,12 @@
-//! Taskwarrior executable boundary. Recorded mutations live in `history`, the task model in
-//! `domain` and planning in `planning`; import those from their own modules.
+//! Taskwarrior executable boundary. Recorded mutations live in `history`; the task model, the
+//! exported task (`TwTask`) and the value rules in `domain`; planning in `planning`. Import those
+//! from their own modules.
 mod arguments;
 mod error;
 mod export;
+mod fields;
 mod process;
 mod queries;
-mod validation;
 mod writes;
 pub(crate) use writes::{FailedExit, Restoration, Restored, is_safe_restorable_project};
 
@@ -13,8 +14,8 @@ pub(crate) use arguments::operation_command;
 pub use arguments::{BuiltItemCommand, preview_operation};
 pub use error::TaskwarriorError;
 pub use export::*;
+pub use fields::*;
 pub use process::*;
-pub use validation::*;
 
 #[cfg(test)]
 use std::{

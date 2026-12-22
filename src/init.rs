@@ -1077,7 +1077,7 @@ fn parse_non_empty(answer: &str) -> Result<String, String> {
 }
 
 fn parse_tag(answer: &str) -> Result<String, String> {
-    crate::taskwarrior::sanitize_tag(answer).ok_or_else(|| {
+    crate::domain::sanitize_tag(answer).ok_or_else(|| {
         format!(
             "`{}` cannot be a Taskwarrior tag (use letters, digits, - or _, and not a reserved word)",
             answer.trim()

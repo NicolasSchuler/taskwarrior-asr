@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Local, SecondsFormat};
 
+use crate::domain::InputError;
 use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
 use crate::taskwarrior::TaskwarriorError;
 
@@ -140,12 +141,22 @@ fn append_bounded(path: &Path, line: &[u8], max_bytes: u64) -> io::Result<()> {
     file.write_all(line)
 }
 
-/// [`TaskwarriorError::log_summary`] for the first Taskwarrior error in `err`'s chain; other
-/// errors (file system problems, refusals naming a path) are kept whole.
+/// [`TaskwarriorError::log_summary`] (or [`InputError::log_summary`], for a value rejected
+/// before Taskwarrior was called) for the first such error in `err`'s chain; other errors (file
+/// system problems, refusals naming a path) are kept whole.
 pub(crate) fn error_fact(err: &anyhow::Error) -> String {
     err.chain()
-        .find_map(|cause| cause.downcast_ref::<TaskwarriorError>())
-        .map_or_else(|| format!("{err:#}"), TaskwarriorError::log_summary)
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<TaskwarriorError>()
+                .map(TaskwarriorError::log_summary)
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<InputError>()
+                        .map(InputError::log_summary)
+                })
+        })
+        .unwrap_or_else(|| format!("{err:#}"))
 }
 
 /// The message of the last error the worker process `pid` logged, if any.
@@ -194,6 +205,25 @@ fn parse_log_line(line: &str) -> Option<(&str, &str, &str, &str)> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A rejected value can be task text, so neither the Taskwarrior error that carries it nor
+    /// the bare value error from planning reaches the log with it.
+    #[test]
+    fn error_fact_leaves_out_rejected_values() {
+        let secret = "Email the reviewers about the private draft";
+        let bare = anyhow::Error::new(InputError::InvalidDue { raw: secret.into() })
+            .context("syncing the brief");
+        let wrapped = anyhow::Error::new(TaskwarriorError::from(InputError::InvalidFilter {
+            field: "tag",
+            raw: secret.into(),
+        }));
+        assert_eq!(error_fact(&bare), "invalid due/wait date");
+        assert_eq!(error_fact(&wrapped), "invalid filter `tag` value");
+        assert!(
+            format!("{bare:#}").contains(secret),
+            "the message itself is unchanged"
+        );
+    }
 
     #[test]
     fn last_run_error_reports_only_the_most_recent_worker_process() {

@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use super::McpServer;
 use crate::config::Config;
 use crate::context::{ContextSource, ResolvedContext, detect_git_metadata, resolve_context_using};
-use crate::taskwarrior::{project_matches_scope, sanitize_project};
+use crate::domain::sanitize_project;
+use crate::taskwarrior::project_matches_scope;
 
 /// Where the project of a call came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -9,9 +9,10 @@ use super::lists::*;
 use super::review::*;
 use super::text::*;
 use super::*;
-use crate::domain::{CommitOptions, CommittedKind, ItemKind, Priority, StructuredItem};
+use crate::domain::{
+    CommitOptions, CommittedKind, ItemKind, Priority, StructuredItem, TwAnnotation, TwTask,
+};
 use crate::history::CommittedItem;
-use crate::taskwarrior::{TwAnnotation, TwTask};
 use crate::text::search::SearchQuery;
 use crate::text::strip_ansi;
 use crate::ui::renderer::SelectionFrame;

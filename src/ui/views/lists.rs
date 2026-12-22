@@ -4,7 +4,8 @@
 use super::RenderEnv;
 use super::hints::{ESSENTIAL, KeyHint, fit_key_hints};
 use super::text::{highlight_matches, plain, viewport_window};
-use crate::taskwarrior::{TwTask, format_due_pill, short_id};
+use crate::domain::TwTask;
+use crate::taskwarrior::{format_due_pill, short_id};
 use crate::text::search::SearchQuery;
 use crate::ui::renderer::SelectionFrame;
 use crate::ui::{count_noun, sanitize_display_text, style};
