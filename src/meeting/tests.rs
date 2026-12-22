@@ -1215,3 +1215,124 @@ fn chunk_warnings_count_in_words_one_chunk_or_several() {
     );
     assert!(!warning.contains("(s)"), "{warning}");
 }
+
+#[test]
+fn listing_reads_only_meta_names_damaged_and_newer_sessions_and_stops_at_the_limit() {
+    use super::store::{MeetingScan, scan_meetings};
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let base = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    // Oldest first: damaged, legacy (no meta.json), newer format, meta-only, newest.
+    let mut ids = Vec::new();
+    for hour in 0..5 {
+        let created = base + chrono::Duration::hours(hour);
+        let mut rec = live_test_record(&generate_meeting_id(created));
+        rec.created_at = created;
+        rec.updated_at = created;
+        rec.transcript = "one two three four ".repeat(1 + hour as usize);
+        rec.analysis = Some(MeetingAnalysis {
+            title: format!("Meeting {hour}"),
+            summary: "Summary.".into(),
+            key_decisions: vec!["Ship it".into()],
+            discussion_topics: vec![],
+            open_questions: vec![],
+            items: vec![],
+        });
+        save_meeting_session(state, &rec).unwrap();
+        ids.push(rec.id);
+    }
+    let dir = |i: usize| session_dir(state, &ids[i]);
+    fs::write(dir(0).join("session.json"), "{ damaged").unwrap();
+    fs::write(dir(0).join("meta.json"), "").unwrap();
+    fs::remove_file(dir(1).join("meta.json")).unwrap();
+    fs::write(
+        dir(2).join("meta.json"),
+        format!(r#"{{"v": 2, "id": "{}"}}"#, ids[2]),
+    )
+    .unwrap();
+    // A listing that read session.json could not list this one.
+    fs::write(dir(3).join("session.json"), "not json").unwrap();
+
+    let MeetingScan {
+        entries,
+        newer,
+        unreadable,
+    } = scan_meetings(state, None, 0);
+    let listed: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(listed, [&ids[4], &ids[3], &ids[1]]);
+    assert_eq!(unreadable, [ids[0].clone()]);
+    assert_eq!(newer.len(), 1);
+    assert_eq!(newer[0].0, ids[2]);
+    // The legacy row, read from session.json without keeping its transcript, matches the one
+    // derived from the full record.
+    let legacy = &entries[2];
+    let full = super::store::MeetingListEntry::from(&load_meeting_session(state, &ids[1]).unwrap());
+    assert_eq!(
+        serde_json::to_value(legacy).unwrap(),
+        serde_json::to_value(&full).unwrap()
+    );
+    assert_eq!(legacy.word_count, 8);
+    assert_eq!(legacy.decision_count, 1);
+
+    // With a limit the scan stops before the older, damaged sessions.
+    let limited = scan_meetings(state, None, 2);
+    let listed: Vec<&str> = limited.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(listed, [&ids[4], &ids[3]]);
+    assert!(limited.unreadable.is_empty() && limited.newer.is_empty());
+    let three = scan_meetings(state, None, 3);
+    assert_eq!(three.entries.last().unwrap().id, ids[1]);
+    assert_eq!(three.newer.len(), 1, "the newer session sits between them");
+
+    // Showing a damaged session names it instead of reporting no match.
+    for query in [ids[0].as_str(), &ids[0][..17]] {
+        let err = load_meeting_session(state, query).unwrap_err().to_string();
+        assert!(
+            err.contains(&ids[0]) && err.contains("could not be read"),
+            "{err}"
+        );
+    }
+    assert_eq!(load_meeting_session(state, "latest").unwrap().id, ids[4]);
+}
+
+#[test]
+fn listing_without_generated_ids_or_with_ties_matches_the_full_scan() {
+    use super::store::scan_meetings;
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let same_second = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut ids = Vec::new();
+    for (n, suffix) in ["aaaaaa", "ffffff", "cccccc"].iter().enumerate() {
+        let id = format!("20261201-090000-{suffix}");
+        let mut rec = live_test_record(&id);
+        // Sub-second creation order differs from the IDs' order.
+        rec.created_at = same_second + chrono::Duration::milliseconds(100 * (3 - n as i64));
+        save_meeting_session(state, &rec).unwrap();
+        ids.push(id);
+    }
+    let full: Vec<String> = scan_meetings(state, None, 0)
+        .entries
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(full[0], ids[0], "the earliest suffix was created last");
+    for limit in 1..=3 {
+        let limited: Vec<String> = scan_meetings(state, None, limit)
+            .entries
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(limited, full[..limit], "limit {limit}");
+    }
+    let mut odd = live_test_record("handmade");
+    odd.created_at = same_second + chrono::Duration::hours(1);
+    save_meeting_session(state, &odd).unwrap();
+    let limited = scan_meetings(state, None, 1).entries;
+    assert_eq!(
+        limited[0].id, "handmade",
+        "a name that is no ID turns the early stop off"
+    );
+}

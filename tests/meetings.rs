@@ -18,6 +18,10 @@ fn json_result(output: Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 fn meeting_environment(llm: &MockServer) -> IsolatedEnv {
     let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
     fs::write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
@@ -388,4 +392,94 @@ async fn a_meeting_whose_note_cannot_be_written_keeps_its_summary_and_writes_no_
         "{shown}"
     );
     assert_eq!(shown["progress"]["commit_pending"], false, "{shown}");
+}
+
+/// `session.json` and `meta.json` exactly as taskvoice 0.1.1 wrote them for a transcript (paths
+/// shortened), and a file meeting whose `meta.json` is gone.
+const PLANNING_011: &str = r#"{"id":"20261222-165920-bdf6fa","created_at":"2026-12-22T16:59:20.937792Z","updated_at":"2026-12-22T16:59:21.120577Z","title":"Planning","project":"paper","attendees":["Ana","Ben"],"source":"transcript","status":"llm_fallback","progress":{"revision":2,"analysis":"fallback","commit_pending":false,"pending_retry":false,"note_repository":null,"explicit_note":false,"recording_warning":null},"bookmarks":[],"chunks":[],"transcript":"Ana: we keep chunks at two minutes.\nBen: I will send the draft.","analysis":{"title":"Planning","summary":"Raw transcript preserved (13 words); LLM summarization was unavailable.","key_decisions":[],"discussion_topics":[],"open_questions":[],"items":[]},"markdown_path":"/tmp/meetings/2026-12-22_planning.md","committed_task_count":0,"committed_uuids":[],"warning":null,"keep_audio":false,"source_cwd":"/tmp/paper","source_meetings_dir":"/tmp/meetings"}"#;
+const PLANNING_META_011: &str = r#"{"id":"20261222-165920-bdf6fa","created_at":"2026-12-22T16:59:20.937792Z","title":"Planning","project":"paper","attendees":["Ana","Ben"],"duration_secs":null,"status":"llm_fallback","word_count":13,"decision_count":0,"extracted_item_count":0,"committed_task_count":0,"markdown_path":"/tmp/meetings/2026-12-22_planning.md"}"#;
+const CALL_011: &str = r#"{"id":"20261222-165921-8fb7f7","created_at":"2026-12-22T16:59:21.230414Z","updated_at":"2026-12-22T16:59:22.092179Z","title":"Call","project":"paper","attendees":[],"duration_secs":300.0,"source":"file","status":"llm_fallback","progress":{"revision":7,"analysis":"fallback","commit_pending":false,"pending_retry":false,"note_repository":null,"explicit_note":false,"recording_warning":null},"bookmarks":[],"chunks":[{"index":0,"start_secs":0.0,"end_secs":128.9,"audio_filename":"chunk_0000.wav","status":"transcribed","transcript":"Words of chunk_0000.wav end."},{"index":1,"start_secs":128.9,"end_secs":300.0,"audio_filename":"chunk_0001.wav","status":"transcribed","transcript":"Words of chunk_0001.wav end."}],"transcript":"[00:00 \u2013 02:09] Words of chunk_0000.wav end.\n\n[02:09 \u2013 05:00] Words of chunk_0001.wav end.","analysis":{"title":"Call","summary":"Raw transcript preserved.","key_decisions":["Keep it"],"discussion_topics":[],"open_questions":[],"items":[]},"markdown_path":null,"committed_task_count":0,"committed_uuids":[],"warning":null,"keep_audio":true,"source_cwd":"/tmp/paper","source_meetings_dir":"/tmp/meetings"}"#;
+
+#[test]
+fn meetings_saved_by_0_1_1_list_and_show_and_a_damaged_one_is_named() {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let sessions = env.state_dir.join("meeting_sessions");
+    let write = |id: &str, file: &str, text: &str| {
+        fs::create_dir_all(sessions.join(id)).unwrap();
+        fs::write(sessions.join(id).join(file), text).unwrap();
+    };
+    let (planning, call, damaged) = (
+        "20261222-165920-bdf6fa",
+        "20261222-165921-8fb7f7",
+        "20261222-170000-0dead0",
+    );
+    write(planning, "session.json", PLANNING_011);
+    write(planning, "meta.json", PLANNING_META_011);
+    write(call, "session.json", CALL_011);
+    write(
+        damaged,
+        "session.json",
+        r#"{"id":"20261222-170000-0dead0","cre"#,
+    );
+
+    let out = env
+        .cmd()
+        .args(["meeting", "list", "--all", "--json"])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    let listed = json_result(out);
+    let rows = listed.as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [call, planning], "{listed}");
+    assert_eq!(rows[0]["word_count"], 14, "{listed}");
+    assert_eq!(rows[0]["decision_count"], 1, "{listed}");
+    assert_eq!(rows[0]["duration_secs"], 300.0, "{listed}");
+    assert_eq!(rows[1]["word_count"], 13, "{listed}");
+    assert_eq!(rows[1]["attendees"], json!(["Ana", "Ben"]), "{listed}");
+    assert!(
+        err.contains(&format!(
+            "1 meeting could not be read (missing or damaged session.json) and is not listed: {damaged}"
+        )),
+        "{err}"
+    );
+    // A limit stops at the newest readable meetings and still names the damaged one.
+    let out = env
+        .cmd()
+        .args(["meeting", "list", "--all", "--json", "-n", "1"])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert_eq!(json_result(out)[0]["id"], call);
+    assert!(err.contains(damaged), "{err}");
+
+    for (id, title) in [(planning, "Planning"), (call, "Call")] {
+        let out = env
+            .cmd()
+            .args(["meeting", "show", id, "--all"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(title),
+            "{out:?}"
+        );
+    }
+    let out = env
+        .cmd()
+        .args(["meeting", "show", "latest", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_result(out)["id"], call);
+    for target in [damaged, "20261222-1700"] {
+        let out = env
+            .cmd()
+            .args(["meeting", "show", target, "--all"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{target}");
+        let err = stderr(&out);
+        assert!(err.contains("could not be read"), "{target}: {err}");
+        assert!(err.contains(damaged), "{target}: {err}");
+    }
 }

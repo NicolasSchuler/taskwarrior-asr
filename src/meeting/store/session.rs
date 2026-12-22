@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::model::{MEETING_FORMAT, MeetingListEntry, MeetingRecord};
+use super::model::{MEETING_FORMAT, MeetingListEntry, MeetingRecord, MeetingStatus};
 use crate::history::CommittedItem;
 use crate::state::format::{NewerFormat, ReadError, from_json, to_json_pretty, to_json_vec};
 use crate::state::{LockGuard, acquire_blocking_lock, try_acquire_exclusive_lock};
@@ -14,6 +14,8 @@ use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::project_matches_scope;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, Visitor};
 use uuid::Uuid;
 
 pub fn meeting_sessions_dir(state_dir: &Path) -> PathBuf {
@@ -96,101 +98,236 @@ fn persist(state_dir: &Path, record: &MeetingRecord) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read lightweight meeting metadata entries (avoiding deserializing multi-MB transcripts),
-/// falling back to `session.json` for legacy sessions that predate `meta.json`. Sessions a
-/// newer taskvoice wrote are not listed; [`newer_meeting_ids`] names them.
+/// The meetings in scope, newest first and at most `limit` (0 for all), from one pass over
+/// `meeting_sessions/` that reads each session's small `meta.json` and never a transcript. Sessions
+/// a newer taskvoice wrote and sessions that cannot be read are left out; [`scan_meetings`]
+/// names them.
 pub fn list_meeting_entries(
     state_dir: &Path,
     project_filter: Option<&str>,
     limit: usize,
 ) -> Vec<MeetingListEntry> {
-    scan_sessions(state_dir, project_filter, limit).0
-}
-
-/// The IDs of the sessions a newer taskvoice wrote, which this version neither lists nor opens.
-pub fn newer_meeting_ids(state_dir: &Path) -> Vec<String> {
-    scan_sessions(state_dir, None, 0)
-        .1
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect()
+    scan_meetings(state_dir, project_filter, limit).entries
 }
 
 /// A session a newer taskvoice wrote: its ID and why it is refused.
-type NewerSession = (String, NewerFormat);
+pub(crate) type NewerSession = (String, NewerFormat);
 
-/// The sessions this version can read (newest first, at most `limit` unless 0) and those a newer
-/// taskvoice wrote (by ID).
-fn scan_sessions(
+/// What one pass over `meeting_sessions/` found.
+#[derive(Debug, Default)]
+pub(crate) struct MeetingScan {
+    /// The readable sessions in scope, newest first, at most the limit asked for.
+    pub(crate) entries: Vec<MeetingListEntry>,
+    /// Sessions a newer taskvoice wrote, newest first. Their project cannot be read, so they are
+    /// named whatever the scope.
+    pub(crate) newer: Vec<NewerSession>,
+    /// Sessions whose `meta.json` and `session.json` are both missing or damaged, newest first.
+    pub(crate) unreadable: Vec<String>,
+}
+
+/// One pass over `meeting_sessions/`, newest first by directory name. A session's `meta.json`
+/// is enough for its row; `session.json` is read only when `meta.json` is missing, damaged or
+/// names another meeting, and then without keeping its transcript or chunks (see
+/// [`SessionHead`]).
+///
+/// Generated IDs begin with their creation second (UTC), so with a `limit` the scan stops once
+/// it has that many rows and the next directory was created in an earlier second; sessions it
+/// did not reach are not checked. Directory names that are not generated IDs, or a row whose
+/// creation time does not match its ID, turn the early stop off.
+pub(crate) fn scan_meetings(
     state_dir: &Path,
     project_filter: Option<&str>,
     limit: usize,
-) -> (Vec<MeetingListEntry>, Vec<NewerSession>) {
+) -> MeetingScan {
+    let mut scan = MeetingScan::default();
     let root = meeting_sessions_dir(state_dir);
     if check_directory(&root).is_err() {
-        return (Vec::new(), Vec::new());
+        return scan;
     }
-    let Ok(entries) = fs::read_dir(&root) else {
-        return (Vec::new(), Vec::new());
+    let Ok(dir) = fs::read_dir(&root) else {
+        return scan;
     };
-    let mut rows = Vec::new();
-    let mut newer = Vec::new();
-    for entry in entries.flatten() {
-        let dir_path = entry.path();
-        if !fs::symlink_metadata(&dir_path).is_ok_and(|md| md.is_dir()) {
-            continue;
+    let mut names: Vec<String> = dir
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            (is_safe_single_component(&name)
+                && fs::symlink_metadata(entry.path()).is_ok_and(|md| md.is_dir()))
+            .then_some(name)
+        })
+        .collect();
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    let mut ordered = limit > 0 && names.iter().all(|name| id_second(name).is_some());
+    for name in names {
+        if ordered
+            && let Some(last) = scan.entries.get(limit.saturating_sub(1))
+            && id_second(&name) < id_second(&last.id)
+        {
+            break;
         }
-        let Some(dir_name) = dir_path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !is_safe_single_component(dir_name) {
-            continue;
-        }
-        let meta_path = dir_path.join("meta.json");
-        let listed = fs::symlink_metadata(&meta_path)
-            .ok()
-            .filter(|md| md.is_file())
-            .and_then(|_| fs::read(&meta_path).ok())
-            .map(|raw| from_json::<MeetingListEntry>(&raw, MEETING_FORMAT));
-        let meta_opt = match listed {
-            Some(Err(ReadError::Newer(found))) => {
-                let why = NewerFormat::version(
-                    meta_path,
-                    format!("meeting `{dir_name}`"),
-                    found,
-                    MEETING_FORMAT,
-                );
-                newer.push((dir_name.to_string(), why));
-                continue;
-            }
-            Some(Ok(m)) if m.id == dir_name => Some(m),
-            _ => match load_verified_session_file(&dir_path, dir_name) {
-                Ok(record) => record.map(|r| MeetingListEntry::from(&r)),
-                Err(why) => {
-                    newer.push((dir_name.to_string(), why));
-                    continue;
+        match read_list_entry(&root.join(&name), &name) {
+            Listed::Entry(entry) => {
+                ordered &= id_second(&name)
+                    == Some(
+                        entry
+                            .created_at
+                            .format(ID_SECOND_FORMAT)
+                            .to_string()
+                            .as_str(),
+                    );
+                if project_filter
+                    .is_none_or(|proj| project_matches_scope(entry.project.as_deref(), proj))
+                {
+                    scan.entries.push(entry);
                 }
-            },
-        };
-        if let Some(m) = meta_opt {
-            if let Some(proj) = project_filter
-                && !project_matches_scope(m.project.as_deref(), proj)
-            {
-                continue;
             }
-            rows.push(m);
+            Listed::Newer(why) => scan.newer.push((name, why)),
+            Listed::Unreadable => scan.unreadable.push(name),
         }
     }
-    rows.sort_by(|a, b| {
+    scan.entries.sort_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| b.id.cmp(&a.id))
     });
-    if limit > 0 && rows.len() > limit {
-        rows.truncate(limit);
+    if limit > 0 {
+        scan.entries.truncate(limit);
     }
-    newer.sort_by(|a, b| b.0.cmp(&a.0));
-    (rows, newer)
+    scan
+}
+
+/// How [`generate_meeting_id`] writes the creation second at the start of an ID.
+const ID_SECOND_FORMAT: &str = "%Y%m%d-%H%M%S";
+
+/// The creation second a generated meeting ID starts with (`YYYYMMDD-HHMMSS`), or `None` when
+/// `id` is not one.
+fn id_second(id: &str) -> Option<&str> {
+    let bytes = id.as_bytes();
+    let generated = bytes.len() > 16
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'-'
+        && bytes[9..15].iter().all(u8::is_ascii_digit)
+        && bytes[15] == b'-';
+    generated.then(|| &id[..15])
+}
+
+/// One session directory, as listing sees it.
+enum Listed {
+    Entry(MeetingListEntry),
+    Newer(NewerFormat),
+    Unreadable,
+}
+
+/// The list row of the session in `dir_path`, from `meta.json` when it holds this session's row,
+/// else from `session.json`.
+fn read_list_entry(dir_path: &Path, dir_name: &str) -> Listed {
+    let meta_path = dir_path.join("meta.json");
+    let listed = fs::symlink_metadata(&meta_path)
+        .ok()
+        .filter(|md| md.is_file())
+        .and_then(|_| fs::read(&meta_path).ok())
+        .map(|raw| from_json::<MeetingListEntry>(&raw, MEETING_FORMAT));
+    match listed {
+        Some(Err(ReadError::Newer(found))) => Listed::Newer(NewerFormat::version(
+            meta_path,
+            format!("meeting `{dir_name}`"),
+            found,
+            MEETING_FORMAT,
+        )),
+        Some(Ok(entry)) if entry.id == dir_name => Listed::Entry(entry),
+        _ => {
+            let Some(raw) = read_session_file(dir_path) else {
+                return Listed::Unreadable;
+            };
+            match from_json::<SessionHead>(&raw, MEETING_FORMAT) {
+                Ok(head) => Listed::Entry(head.into_entry(dir_name)),
+                Err(ReadError::Newer(found)) => Listed::Newer(NewerFormat::version(
+                    dir_path.join("session.json"),
+                    format!("meeting `{dir_name}`"),
+                    found,
+                    MEETING_FORMAT,
+                )),
+                Err(ReadError::Invalid) => Listed::Unreadable,
+            }
+        }
+    }
+}
+
+/// The fields of `session.json` a list row needs, read without keeping the transcript, the
+/// chunks or the analysis' text: only their word and item counts. For sessions without a usable
+/// `meta.json` (older versions wrote none, or a crash between the two files).
+#[derive(Deserialize)]
+struct SessionHead {
+    created_at: DateTime<Utc>,
+    title: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    attendees: Vec<String>,
+    #[serde(default)]
+    duration_secs: Option<f64>,
+    status: MeetingStatus,
+    #[serde(default)]
+    transcript: WordCount,
+    #[serde(default)]
+    analysis: Option<AnalysisCounts>,
+    #[serde(default)]
+    markdown_path: Option<PathBuf>,
+    #[serde(default)]
+    committed_task_count: usize,
+}
+
+impl SessionHead {
+    /// The row [`MeetingListEntry::from`] derives from the full record, bound to the directory's
+    /// name.
+    fn into_entry(self, dir_name: &str) -> MeetingListEntry {
+        let (decision_count, extracted_item_count) = self
+            .analysis
+            .map_or((0, 0), |a| (a.key_decisions.len(), a.items.len()));
+        MeetingListEntry {
+            id: dir_name.to_string(),
+            created_at: self.created_at,
+            title: self.title,
+            project: self.project,
+            attendees: self.attendees,
+            duration_secs: self.duration_secs,
+            status: self.status,
+            word_count: self.transcript.0,
+            decision_count,
+            extracted_item_count,
+            committed_task_count: self.committed_task_count,
+            markdown_path: self.markdown_path,
+        }
+    }
+}
+
+/// How many decisions and proposed items an analysis holds, without their text.
+#[derive(Deserialize)]
+struct AnalysisCounts {
+    #[serde(default)]
+    key_decisions: Vec<IgnoredAny>,
+    #[serde(default)]
+    items: Vec<IgnoredAny>,
+}
+
+/// The number of words in a JSON string, counted while it is parsed instead of kept.
+#[derive(Default)]
+struct WordCount(usize);
+
+impl<'de> Deserialize<'de> for WordCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Words;
+        impl Visitor<'_> for Words {
+            type Value = WordCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a transcript string")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<WordCount, E> {
+                Ok(WordCount(text.split_whitespace().count()))
+            }
+        }
+        deserializer.deserialize_str(Words)
+    }
 }
 
 /// A session's `session.json`: `Ok(None)` when it is missing or cannot be read, an error when a
@@ -254,6 +391,13 @@ pub fn list_meeting_sessions(
         .collect()
 }
 
+/// Why the session `id` cannot be opened when its `session.json` is missing or damaged.
+fn unreadable_session(id: &str) -> String {
+    format!(
+        "meeting `{id}` could not be read: its session.json is missing or damaged. Move its folder out of `meeting_sessions` in the state directory to keep it from being listed"
+    )
+}
+
 /// Load a saved meeting session by `"latest"`, exact ID (O(1) direct open), or unique ID prefix,
 /// optionally constrained to `project_scope`.
 pub fn load_meeting_session_scoped(
@@ -273,8 +417,10 @@ pub fn load_meeting_session_scoped(
             && !fs::symlink_metadata(&candidate_dir)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(true)
-            && let Some(rec) = load_verified_session_file(&candidate_dir, query)?
         {
+            let Some(rec) = load_verified_session_file(&candidate_dir, query)? else {
+                bail!("{}", unreadable_session(query));
+            };
             if let Some(proj) = project_scope
                 && !project_matches_scope(rec.project.as_deref(), proj)
             {
@@ -287,7 +433,11 @@ pub fn load_meeting_session_scoped(
         }
     }
 
-    let (entries, newer) = scan_sessions(state_dir, project_scope, 0);
+    let MeetingScan {
+        entries,
+        newer,
+        unreadable,
+    } = scan_meetings(state_dir, project_scope, 0);
     // Never pick an older meeting because the one meant was written by a newer taskvoice: the
     // newest session for `latest`, any session the prefix matches otherwise.
     let latest = query.eq_ignore_ascii_case("latest");
@@ -302,6 +452,9 @@ pub fn load_meeting_session_scoped(
         return Err(why.into());
     }
     if entries.is_empty() {
+        if !latest && let Some(id) = unreadable.iter().find(|id| id.starts_with(query)) {
+            bail!("{}", unreadable_session(id));
+        }
         if let Some(proj) = project_scope {
             bail!(
                 "no meetings recorded in project `{proj}` (pass `--all` or start one with `taskvoice meeting`)"
@@ -320,6 +473,9 @@ pub fn load_meeting_session_scoped(
         entries.iter().filter(|m| m.id.starts_with(query)).collect();
     match matches.len() {
         0 => {
+            if let Some(id) = unreadable.iter().find(|id| id.starts_with(query)) {
+                bail!("{}", unreadable_session(id));
+            }
             bail!("no meeting matching prefix `{query}` (run `taskvoice meeting list` to view IDs)")
         }
         1 => {
@@ -501,7 +657,7 @@ pub(crate) fn lock_session(state_dir: &Path, id: &str) -> anyhow::Result<Session
 fn read_exact(state_dir: &Path, id: &str, scope: Option<&str>) -> anyhow::Result<MeetingRecord> {
     // A newer session is refused with its own error, which the binary gives a hint for.
     let record = load_verified_session_file(&session_dir(state_dir, id), id)?
-        .with_context(|| format!("failed to read meeting session `{id}`"))?;
+        .with_context(|| unreadable_session(id))?;
     if let Some(project) = scope
         && !project_matches_scope(record.project.as_deref(), project)
     {

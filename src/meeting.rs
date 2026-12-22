@@ -42,7 +42,7 @@ use queries::{run_meeting_delete, run_meeting_list, run_meeting_show};
 use store::{
     AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingProgress, MeetingRecord, MeetingStatus,
     SessionLock, assemble_chunks_transcript, format_human_duration, format_offset_ts,
-    generate_meeting_id, list_meeting_entries, load_meeting_session_scoped, lock_selected,
+    generate_meeting_id, load_meeting_session_scoped, lock_selected,
 };
 use transcription::{
     finalize_chunks_and_cleanup, ingest_audio_file, read_transcript_input,

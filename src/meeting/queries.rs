@@ -4,14 +4,14 @@ use std::io::{self, Write};
 
 use super::notes::delete_session;
 use super::presentation::render_meetings_table;
-use super::store::{lock_selected, newer_meeting_ids};
-use super::{list_meeting_entries, load_meeting_session_scoped, render_meeting_markdown};
+use super::store::{MeetingScan, lock_selected, scan_meetings};
+use super::{load_meeting_session_scoped, render_meeting_markdown};
 use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest};
 use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShowArgs};
 use crate::context::resolve_context;
 use crate::ui::views::render_markdown_answer;
-use crate::ui::{sanitize_display_text, style};
+use crate::ui::{count_noun, sanitize_display_text, style};
 
 pub(super) fn run_meeting_list(
     request: CaptureRequest<'_>,
@@ -30,16 +30,30 @@ pub(super) fn run_meeting_list(
     emit_context_warning(&ctx, mode, ui);
 
     let scope_project = ctx.query_scope(args.all)?.project();
-    let entries = list_meeting_entries(state_dir, scope_project, args.limit);
-    // Not listed, but not hidden either: only the newer taskvoice can read them.
-    let newer = newer_meeting_ids(state_dir);
-    if !newer.is_empty() {
-        eprintln!(
-            "{} {} meeting(s) saved by a newer taskvoice are not listed: {}",
-            style::amber(ui.color, "⚠"),
-            newer.len(),
-            sanitize_display_text(&newer.join(", "))
-        );
+    let MeetingScan {
+        entries,
+        newer,
+        unreadable,
+    } = scan_meetings(state_dir, scope_project, args.limit);
+    // Not listed, but not hidden either: only the newer taskvoice can read them, and a damaged
+    // session needs looking at.
+    let newer: Vec<String> = newer.into_iter().map(|(id, _)| id).collect();
+    for (ids, why) in [
+        (&newer, "saved by a newer taskvoice"),
+        (
+            &unreadable,
+            "could not be read (missing or damaged session.json) and",
+        ),
+    ] {
+        if !ids.is_empty() {
+            eprintln!(
+                "{} {} {why} {} not listed: {}",
+                style::amber(ui.color, "⚠"),
+                count_noun(ids.len(), "meeting", "meetings"),
+                if ids.len() == 1 { "is" } else { "are" },
+                sanitize_display_text(&ids.join(", "))
+            );
+        }
     }
 
     if mode.json {
