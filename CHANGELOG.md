@@ -2,9 +2,11 @@
 
 This file lists the changes people notice when they upgrade taskvoice. The guides describe how everything works now; the links lead to them.
 
-## Unreleased: changes since 0.1.1
+## Unreleased
 
-Not released yet. Files written by 0.1.1 (task history, saved captures, meeting sessions and the config file) keep working.
+## 0.2.0 (2026-12-23)
+
+Files written by 0.1.1 (task history, saved captures, meeting sessions and the config file) keep working.
 
 ### You may need to do something
 
@@ -58,7 +60,8 @@ Not released yet. Files written by 0.1.1 (task history, saved captures, meeting 
 - **`install`** prints or applies setups for tmux, Zellij, WezTerm, Claude Code, Codex, Gemini CLI, Cursor, VS Code, Zed and Claude Desktop, besides Kitty, the shell, the hotkey and Antigravity. The shell setup also comes ready for fish and nushell.
 - **MCP:** `taskvoice mcp --read-only` and `--lock-project NAME` limit what an agent can do ([details](docs/coding-agents.md#limit-what-an-agent-can-do)). The server speaks protocol 2026-07-28 next to the earlier versions and offers prompts, resource templates and argument completion.
 - **Meetings:** `meeting share` prints a copy of a note without the transcript, bookmarks, meeting ID and task numbers ([Share a meeting](docs/meetings.md#share-a-meeting)). `meeting list` counts the items proposed and those saved. `meeting reprocess --section` asks the model again for one section and keeps the rest of the note, your edits included. The note says which actions were saved as tasks, and a decision shows the time in the recording it was made where the transcript marks it. The audio left to transcribe when a recording stops, a `--file` and a reprocess go to the server two at a time.
-- **Meetings, off by default:** `--speakers` asks the speech-to-text server to tell speakers apart, and `--system-audio` records what the computer plays together with the microphone. Neither has been tried with real servers or devices yet ([Speakers](docs/meetings.md#speakers), [Record what the computer plays](docs/meetings.md#record-what-the-computer-plays)).
+- **Meetings, off by default:** `--speakers` (also on `meeting reprocess`) asks the speech-to-text server to tell speakers apart, and `--system-audio` records what the computer plays together with the microphone (using PulseAudio/PipeWire monitor sources natively on Linux with ALSA fallback, and Core Audio loopback on macOS). Neither has been tried with real servers or devices yet ([Speakers](docs/meetings.md#speakers), [Record what the computer plays](docs/meetings.md#record-what-the-computer-plays)).
+- **Context briefs:** `taskvoice context` accepts `--repo-only` (exit silently outside a Git repository) and `--limit N` to cap open tasks; the Claude Code `SessionStart` hook uses `--repo-only --limit 30 --findings-limit 10`.
 - **Dates** may be a weekday, such as `--due friday` or `fri`: the next one, never today. The same holds for the date fields in Review and the dates coding agents send.
 - **Issue links** that bugwarrior stores on tasks appear in Today, Triage, `context` and MCP.
 - **Messages:** words typed as if they were a command, such as `taskvoice "send the draft tomorrow"`, are offered to `taskvoice text` in a terminal; without one they stay a usage error that names the command. `done 99` says there is no task #99 instead of reporting a failed `task` command, and an undo conflict names the task by number. `-p "My Paper"` and `-t` say when a name is saved in another form, such as `My-Paper`. Microphone failures come with a hint in words. A search in `findings` without a match names what was searched for. `init` without a terminal says that it needs one. A request timeout or sample rate too small to work is raised with a warning when the config loads; 0.1.1 raised it silently.

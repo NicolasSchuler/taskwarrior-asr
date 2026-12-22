@@ -1,0 +1,16 @@
+# Extend betterleaks' built-in ruleset and filter only the five historical commits
+# on the 0.2.0 branch that introduced synthetic test fixtures and doc examples for
+# taskvoice's secret redactor (`src/text/secrets.rs`, `src/config.rs`,
+# `src/commands/harvest/transcript.rs`, `docs/coding-agents.md`).
+filter = '''
+("git.sha" in attributes) && attributes["git.sha"] in [
+  "32a23f1e87d68443137ef0dd9d2e2849a2c63514",
+  "58483437f1baf4a2f3453d3eb2452cefe0598370",
+  "8e8e04edb4e1a7b56f58db3d4571d0163180b386",
+  "f347be47b1f1d52ca14f91bfc2e664f61e845fef",
+  "fba9313dd4f9a362bcd5895f1bd259fa6c49acfb",
+]
+'''
+
+[extend]
+useDefault = true

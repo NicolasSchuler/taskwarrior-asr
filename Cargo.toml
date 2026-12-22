@@ -1,6 +1,6 @@
 [package]
 name = "taskvoice"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Turn speech or typed text into Taskwarrior tasks and findings, filed under the Git repo you're in"
@@ -14,6 +14,7 @@ categories = ["command-line-utilities"]
 # while omitting large media assets and repo-only tooling from the crates.io tarball.
 exclude = [
     ".agents/",
+    ".betterleaks.toml",
     ".github/",
     "AGENTS.md",
     "book.toml",
