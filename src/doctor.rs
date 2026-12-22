@@ -1,7 +1,8 @@
 //! `taskvoice doctor`: a checklist that exercises each dependency the way a capture would and
 //! says what to change when one fails. The rows are the configuration, the Taskwarrior binary
 //! and data store, the microphone, the ASR endpoint, the LLM's JSON mode, captures waiting in
-//! `failed/`, the hotkey worker's last run, and the Kitty and coding-agent integrations.
+//! `failed/`, the hotkey worker's last run, the Kitty and coding-agent integrations, and whether
+//! Timewarrior's Taskwarrior hook is in place (looked for, never run).
 //!
 //! The ASR and LLM checks send real requests with the configured model (a one-second silent WAV
 //! and a minimal JSON-mode chat request); the microphone check opens the input device unless
@@ -36,7 +37,9 @@ use crate::install::IntegrationStatus;
 use crate::llm::{LlmClient, LlmError, StructuredOutput};
 use crate::recovery::failed_captures_hint;
 use crate::recovery::store::count_failed_captures;
-use crate::taskwarrior::{FALLBACK_TASK_DIRS, TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
+use crate::taskwarrior::{
+    FALLBACK_TASK_DIRS, HookSettings, TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError,
+};
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::RenderEnv;
@@ -53,6 +56,7 @@ pub const LLM_ROW: &str = "LLM + JSON";
 pub const RETRY_ROW: &str = "Captures to retry";
 pub const WORKER_ROW: &str = "Hotkey worker";
 pub const INTEGRATIONS_ROW: &str = "Integrations";
+pub const TIMEWARRIOR_ROW: &str = "Timewarrior hook";
 pub const NOTIFICATIONS_ROW: &str = "Notifications";
 
 /// Sends a test notification and names the notifier that took it (see
@@ -358,6 +362,7 @@ pub async fn run_doctor_with_options(
     let retry_row = new_row(&mut rows, RETRY_ROW);
     let worker_row = new_row(&mut rows, WORKER_ROW);
     let integrations_row = new_row(&mut rows, INTEGRATIONS_ROW);
+    let timewarrior_row = new_row(&mut rows, TIMEWARRIOR_ROW);
     let notify_row = opts
         .notify
         .map(|send| (new_row(&mut rows, NOTIFICATIONS_ROW), send));
@@ -383,7 +388,9 @@ pub async fn run_doctor_with_options(
     let tw = opts.taskwarrior.unwrap_or_default();
     let Some(tw_check) = run_with_spinner(&mut renderer, &rows, &mut tick, ui, async {
         tokio::task::spawn_blocking(move || {
-            (tw.version(), tw.check_ready(), tw.resolved_bin_path())
+            let ready = tw.check_ready();
+            let hooks = ready.is_ok().then(|| tw.hook_settings());
+            ((tw.version(), ready, tw.resolved_bin_path()), hooks)
         })
         .await
     })
@@ -391,6 +398,10 @@ pub async fn run_doctor_with_options(
     else {
         cleanup_doctor(&mut renderer, &mut guard);
         anyhow::bail!("doctor cancelled");
+    };
+    let (tw_check, hooks) = match tw_check {
+        Ok((probe, hooks)) => (Ok(probe), hooks),
+        Err(e) => (Err(e), None),
     };
     set_row(&mut rows[tw_row], taskwarrior_check(tw_check), true);
 
@@ -499,6 +510,7 @@ pub async fn run_doctor_with_options(
         integrations_check(&opts.integrations),
         false,
     );
+    set_row(&mut rows[timewarrior_row], timewarrior_check(hooks), false);
     if let Some((row, send)) = notify_row {
         set_row(&mut rows[row], notification_check(send), false);
     }
@@ -1221,6 +1233,71 @@ fn integrations_check(status: &IntegrationStatus) -> Verdict {
         return Verdict::skip(parts.join(" · "));
     }
     Verdict::new(CheckStatus::Pass, parts.join(" · "))
+}
+
+/// The Timewarrior row: whether Timewarrior's `on-modify` hook (`on-modify.timewarrior`) is in
+/// Taskwarrior's hook folder and would run. `hooks` is `None` when Taskwarrior is not ready. The
+/// hook is looked for by name and never run. Without it the row is skipped: it is optional.
+fn timewarrior_check(hooks: Option<Result<Option<HookSettings>, TaskwarriorError>>) -> Verdict {
+    let settings = match hooks {
+        None => return Verdict::skip("not checked: Taskwarrior is not ready"),
+        Some(Err(_)) | Some(Ok(None)) => {
+            return Verdict::skip("not checked: Taskwarrior did not name its hook folder");
+        }
+        Some(Ok(Some(settings))) => settings,
+    };
+    let found: Vec<_> = settings
+        .scripts("on-modify")
+        .into_iter()
+        .filter(|script| {
+            script
+                .path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().to_lowercase().contains("timew"))
+        })
+        .collect();
+    let Some(first) = found.first() else {
+        return Verdict::skip(format!(
+            "not found in {} (optional: Timewarrior's on-modify hook tracks time when you start and stop tasks)",
+            display_path(&settings.dir)
+        ));
+    };
+    let Some(runnable) = found.iter().find(|script| script.executable) else {
+        return Verdict::new(
+            CheckStatus::Warn,
+            format!(
+                "{} is not executable, so Taskwarrior skips it",
+                display_path(&first.path)
+            ),
+        )
+        .step(
+            "make the hook executable",
+            Some(format!(
+                "chmod +x {}",
+                crate::settings::shell_arg(&first.path)
+            )),
+        );
+    };
+    if !settings.enabled {
+        return Verdict::new(
+            CheckStatus::Warn,
+            format!(
+                "{} is in place, but Taskwarrior's `hooks` setting is off, so it never runs",
+                display_path(&runnable.path)
+            ),
+        )
+        .step(
+            "turn Taskwarrior's hooks on",
+            Some("task config hooks on".to_string()),
+        );
+    }
+    Verdict::new(
+        CheckStatus::Pass,
+        format!(
+            "{}: starting or stopping a task in taskvoice also starts or stops Timewarrior",
+            display_path(&runnable.path)
+        ),
+    )
 }
 
 fn cleanup_doctor(renderer: &mut Option<InlineRenderer>, guard: &mut Option<TerminalGuard>) {
@@ -2152,9 +2229,12 @@ mod tests {
                 LLM_ROW,
                 RETRY_ROW,
                 WORKER_ROW,
-                INTEGRATIONS_ROW
+                INTEGRATIONS_ROW,
+                TIMEWARRIOR_ROW
             ]
         );
+        // Without a working Taskwarrior there is no hook folder to look in.
+        assert_eq!(status(&fresh, TIMEWARRIOR_ROW), CheckStatus::Skip);
         assert_eq!(status(&fresh, CONFIG_ROW), CheckStatus::Warn);
         assert!(detail(&fresh, CONFIG_ROW).contains("`.taskvoice.toml` in /repo"));
         assert!(detail(&fresh, CONFIG_ROW).contains("TASKVOICE_ASR_BASE_URL"));

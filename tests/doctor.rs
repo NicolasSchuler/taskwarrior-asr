@@ -176,3 +176,80 @@ fn integrations_name_the_coding_agents_that_registered_taskvoice() {
     assert_eq!(check(&report, "ASR endpoint")["status"], "skip");
     assert_eq!(check(&report, "LLM + JSON")["status"], "skip");
 }
+
+/// FEAT-27: the Timewarrior row says whether Timewarrior's `on-modify` hook is in Taskwarrior's
+/// hook folder and would run. It is optional, so without the hook it is skipped, not a warning.
+/// The hook is looked for, never run: it would leave a marker file.
+#[test]
+fn the_timewarrior_row_finds_the_hook_without_running_it() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let marker = env.repo.join("hook-ran");
+    let run = |env: &IsolatedEnv| {
+        let out = doctor(env)
+            .args(["--json", "doctor", "--skip-asr", "--skip-llm"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        check(&report(&out), "Timewarrior hook").clone()
+    };
+
+    let row = run(&env);
+    assert_eq!(row["status"], "skip", "{row}");
+    assert_eq!(row["required"], false, "{row}");
+    assert!(
+        row["detail"].as_str().unwrap().contains("not found"),
+        "{row}"
+    );
+    assert_eq!(row["next_steps"], json!([]), "{row}");
+
+    env.install_hook(
+        "on-modify.timewarrior",
+        &format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    );
+    let row = run(&env);
+    assert_eq!(row["status"], "pass", "{row}");
+    assert!(
+        row["detail"]
+            .as_str()
+            .unwrap()
+            .contains("on-modify.timewarrior"),
+        "{row}"
+    );
+
+    // Taskwarrior skips a hook that is not executable, and every hook while `hooks` is off.
+    let hook = env
+        .taskrc
+        .parent()
+        .unwrap()
+        .join("hooks/on-modify.timewarrior");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let row = run(&env);
+    assert_eq!(row["status"], "warn", "{row}");
+    assert!(
+        row["next_steps"][0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("chmod +x "),
+        "{row}"
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let rc = fs::read_to_string(&env.taskrc).unwrap();
+    fs::write(&env.taskrc, format!("{rc}hooks=off\n")).unwrap();
+    let row = run(&env);
+    assert_eq!(row["status"], "warn", "{row}");
+    assert_eq!(
+        row["next_steps"][0]["command"], "task config hooks on",
+        "{row}"
+    );
+
+    assert!(!marker.exists(), "doctor ran the hook");
+}

@@ -5,6 +5,7 @@ mod arguments;
 mod error;
 mod export;
 mod fields;
+mod hooks;
 mod import;
 mod process;
 mod queries;
@@ -16,6 +17,7 @@ pub use arguments::{BuiltItemCommand, preview_operation};
 pub use error::TaskwarriorError;
 pub use export::*;
 pub use fields::*;
+pub(crate) use hooks::HookSettings;
 pub use process::*;
 pub(crate) use queries::retry_alone;
 

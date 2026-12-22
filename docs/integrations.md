@@ -8,6 +8,8 @@ Choose how to start a capture from your keyboard and where to see the result.
 | Capture in the background without Review | [Global hotkey](#global-hotkey) |
 | Capture on my phone and review at my desk | [Phone recordings](#phone-recordings) |
 | Remember the last repository and see a reminder | [Shell hook](#shell-aliases-and-the-repository-hook) |
+| See a repository's open tasks in my prompt or status bar | [Prompt and status bar](#show-tasks-in-your-prompt-or-status-bar) |
+| Track time when I start and stop tasks | [Timewarrior](#track-time-with-timewarrior) |
 | Complete commands with <kbd>Tab</kbd> and read man pages | [Tab completion and man pages](#tab-completion-and-man-pages) |
 | Change what appears on my desktop | [Notifications](#desktop-notifications) |
 
@@ -151,6 +153,63 @@ For a reminder when you enter a repository, uncomment the `taskvoice status --on
 ```
 
 [Daily commands](daily-use.md) explains what the counts mean.
+
+## Show tasks in your prompt or status bar
+
+`taskvoice status --oneline` prints one line for the repository of the directory it runs in, such as `[paper] ▶ 1 active · 1 overdue · 4 ready`, and starts with `● recording` while a [hotkey recording](#show-the-recording-in-a-status-bar) runs. It has no colors when its output goes to another program. It asks Taskwarrior once each time it runs, so let the tool run it when the prompt or bar is drawn rather than every second. Leave out `--cooldown` here: it is for the shell hook's one-time reminder and makes the line disappear.
+
+These recipes follow each tool's documentation. Starship and tmux were tried in a sandbox; the Claude Code recipe was tried by giving the command the input Claude Code documents, not inside Claude Code.
+
+**[Starship](https://starship.rs/config/#custom-commands)** (tried with Starship 1.28). Add a custom module to `~/.config/starship.toml`. `require_repo` shows it only inside a Git repository; `when = true` is needed as well, because `require_repo` alone does not show a module.
+
+```toml
+[custom.taskvoice]
+description = "Open tasks of this repository (taskvoice)"
+command = "taskvoice status --oneline"
+when = true
+require_repo = true
+format = "[$output]($style) "
+style = "yellow"
+```
+
+Starship places custom modules where `$custom` (or `${custom.taskvoice}`) appears in your `format`, which by default includes them.
+
+**[tmux](https://man.openbsd.org/tmux#FORMATS)** (tried with tmux 3.8). Add a line to `~/.tmux.conf`. `#()` runs the command, and `#{pane_current_path}` makes it run in the current pane's directory. tmux runs it with its own environment, so `taskvoice` and `task` must be on the `PATH` the tmux server started with.
+
+```text
+set -g status-right '#(cd "#{pane_current_path}" && taskvoice status --oneline)'
+```
+
+tmux runs it again every `status-interval` seconds (15 by default).
+
+**[Claude Code status line](https://code.claude.com/docs/en/statusline)** (not tried inside Claude Code). Claude Code passes the session's working directory as `workspace.current_dir` in JSON on standard input. This setting in `~/.claude/settings.json` reads it with [jq](https://jqlang.org/) and shows the line under the prompt:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "cd \"$(jq -r .workspace.current_dir)\" && taskvoice status --oneline"
+  }
+}
+```
+
+Claude Code runs it again when a new answer arrives. To refresh it on a timer as well, add `"refreshInterval"` with a number of seconds.
+
+## Track time with Timewarrior
+
+[Timewarrior](https://timewarrior.net/docs/taskwarrior/) tracks time through a Taskwarrior hook, `on-modify.timewarrior`, which comes with Timewarrior. Taskwarrior runs its hooks for every change taskvoice makes, so once the hook is installed, time tracking follows taskvoice too:
+
+- Starting a task (<kbd>s</kbd> in [Today and Triage](keys.md#today), a `START` item in Review, or the MCP tool `start_todo`) starts tracking, with the task's description, project and tags as Timewarrior tags.
+- Stopping, completing or deferring it with <kbd>w</kbd> in Today stops tracking.
+
+1. Install the hook as [Timewarrior's guide](https://timewarrior.net/docs/taskwarrior/) describes: copy `on-modify.timewarrior` into Taskwarrior's hook folder (usually `~/.task/hooks`) and make it executable.
+2. Check it. The "Timewarrior hook" row of `taskvoice doctor` says whether the hook is in Taskwarrior's hook folder (`hooks.location`, or `hooks` inside the data folder) and whether Taskwarrior will run it. taskvoice looks for the file and never runs it.
+
+   ```bash
+   taskvoice doctor --skip-mic --skip-asr --skip-llm
+   ```
+
+When tried by hand with a stand-in hook in place of Timewarrior's, the hook saw the start from `start_todo` and the completion from `taskvoice done`. taskvoice has not been tried with Timewarrior itself.
 
 ## Tab completion and man pages
 
