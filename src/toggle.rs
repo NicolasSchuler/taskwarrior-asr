@@ -1183,22 +1183,34 @@ pub(crate) async fn process_worker_capture(
     for warning in
         crate::remove_in_flight(in_flight)
             .into_iter()
-            .chain(if !batch.undo_available() {
-                Some(
-                    "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior."
-                        .into(),
-                )
-            } else if batch.items.iter().any(|item| item.warning.is_some()) {
-                Some(
-                    "Taskwarrior saved the changes with a warning. Check the task annotations."
-                        .into(),
-                )
-            } else {
-                None
-            })
+            .chain((!batch.undo_available()).then(|| {
+                "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior."
+                    .to_string()
+            }))
     {
         log.error(&warning);
         extra_warnings.push(warning);
+    }
+    // Item warnings can quote Taskwarrior or a hook (a task title, say): the notification shows
+    // the first one without the transcript, the log only how many there were.
+    let item_warnings: Vec<&str> = batch
+        .items
+        .iter()
+        .filter_map(|item| item.warning.as_deref())
+        .collect();
+    if let Some(first) = item_warnings.first() {
+        log.error(&format!(
+            "Taskwarrior saved {} change(s) with a warning",
+            item_warnings.len()
+        ));
+        let more = match item_warnings.len() {
+            1 => String::new(),
+            n => format!(" (and {} more)", n - 1),
+        };
+        extra_warnings.push(format!(
+            "{}{more}",
+            crate::notify::without_words(first, &transcript)
+        ));
     }
     metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
     metrics.items = batch.items.len();
@@ -2163,7 +2175,7 @@ mod tests {
         let wrapper = harness.state().join("task-rejecting");
         fs::write(
             &wrapper,
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Book the train\"*) echo \"Task 2 'Book the train' already started.\"; exit 1 ;;\n  esac\ndone\nexec task \"$@\"\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Book the train\"*) echo \"Task 2 'Book the train' is locked by policy.\"; exit 1 ;;\n  esac\ndone\nexec task \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
@@ -2175,7 +2187,7 @@ mod tests {
         for expected in [
             "#1 Email the reviewers",
             "not saved: 1 item(s), kept for `taskvoice retry`",
-            "Task 2 'Book the train' already started.",
+            "Task 2 'Book the train' is locked by policy.",
         ] {
             assert!(
                 notice.body.contains(expected),
@@ -2210,13 +2222,13 @@ mod tests {
                 "start",
                 "start",
                 "",
-                "Task 1 'Renew the lab license' already started.",
+                "Task 1 'Renew the lab license' is locked by policy.",
             ),
             (
                 "done",
                 "done",
                 " >&2",
-                "Task 1 'Renew the lab license' is not pending.",
+                "Task 1 'Renew the lab license' cannot be completed now.",
             ),
             // A hook quoting the capture's `transcript:` annotation.
             (
@@ -2268,6 +2280,111 @@ mod tests {
             assert!(log.contains("exit code 1"), "{kind}: {log}");
             for private in [TITLE, TRANSCRIPT] {
                 assert!(!log.contains(private), "{kind}: {private} in {log}");
+            }
+        }
+    }
+
+    /// Hooks can print anything, a task title included. For a rejected write, a write saved with
+    /// a warning, a write with an unknown outcome and a partial batch, worker.log quotes neither
+    /// Taskwarrior nor the hook, while the notification still says what happened.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::taskwarrior::task_available_for_tests(
+            "worker_log_stays_clean_when_a_hook_prints_task_text",
+        ) {
+            return;
+        }
+        const TITLE: &str = "Renew the lab license";
+        const TRANSCRIPT: &str = "draft the renewal form and book the venue";
+        let one = r#"{"items":[{"kind":"todo","description":"Draft the renewal form","tags":[]}]}"#;
+        let two = r#"{"items":[
+            {"kind":"todo","description":"Draft the renewal form","tags":[]},
+            {"kind":"todo","description":"Book the venue","tags":[]}
+        ]}"#;
+        let refuse_all = format!(
+            "#!/bin/sh\ncat >/dev/null\necho \"refused: clashes with '{TITLE}'\"\nexit 1\n"
+        );
+        let refuse_venue = format!(
+            "#!/bin/sh\nread -r task\ncase \"$task\" in *venue*) echo \"refused: clashes with '{TITLE}'\"; exit 1;; esac\necho \"$task\"\n"
+        );
+        let failing_sync = format!(
+            "#!/bin/sh\nif [ -n \"$(cat)\" ]; then echo \"sync failed for '{TITLE}'\"; exit 1; fi\nexit 0\n"
+        );
+        // After the write, every read fails: the outcome cannot be checked.
+        let unreadable_after_write = "#!/bin/sh\ndir=$(dirname \"$0\")\nfor arg in \"$@\"; do\n  if [ \"$arg\" = add ]; then task \"$@\"; status=$?; touch \"$dir/written\"; exit $status; fi\n  if [ \"$arg\" = export ] && [ -e \"$dir/written\" ]; then echo \"database locked\" >&2; exit 1; fi\ndone\nexec task \"$@\"\n";
+        let cases = [
+            (
+                "rejected",
+                one,
+                ("on-add.policy", &refuse_all),
+                false,
+                ("nothing saved", "kept for `taskvoice retry`"),
+            ),
+            (
+                "saved with a warning",
+                one,
+                ("on-exit.sync", &failing_sync),
+                false,
+                ("saved 1", "#1 Draft the renewal form"),
+            ),
+            (
+                "unknown",
+                one,
+                ("on-exit.sync", &failing_sync),
+                true,
+                ("nothing saved", "1 write may have happened"),
+            ),
+            (
+                "partial",
+                two,
+                ("on-add.policy", &refuse_venue),
+                false,
+                (
+                    "saved 1 of 2",
+                    "not saved: 1 item(s), kept for `taskvoice retry`",
+                ),
+            ),
+        ];
+        for (case, reply, (hook, script), unknown, (title, body)) in cases {
+            let asr = wiremock::MockServer::start().await;
+            let llm = wiremock::MockServer::start().await;
+            mount_transcript(&asr, TRANSCRIPT).await;
+            mount(
+                &llm,
+                "/v1/chat/completions",
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"content": reply}}]
+                })),
+            )
+            .await;
+            let mut harness = WorkerHarness::new(&asr, &llm);
+            harness.use_isolated_taskwarrior();
+            let hook_path = harness.state().join("hooks").join(hook);
+            fs::write(&hook_path, script).unwrap();
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+            if unknown {
+                let wrapper = harness.state().join("bin").join("task");
+                fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+                fs::write(&wrapper, unreadable_after_write).unwrap();
+                fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+                harness.tw.task_bin = wrapper;
+            }
+
+            let (notice, result) = harness.run().await;
+            assert_eq!(
+                result.is_ok(),
+                case == "saved with a warning",
+                "{case}: {result:?}"
+            );
+            assert!(notice.title.contains(title), "{case}: {}", notice.title);
+            assert!(notice.body.contains(body), "{case}: {}", notice.body);
+            assert!(notice.body.contains(TITLE), "{case}: {}", notice.body);
+            assert!(!notice.body.contains(TRANSCRIPT), "{case}: {}", notice.body);
+            let log = harness.log();
+            for private in [TITLE, TRANSCRIPT, "clashes with", "sync failed"] {
+                assert!(!log.contains(private), "{case}: {private} in {log}");
             }
         }
     }

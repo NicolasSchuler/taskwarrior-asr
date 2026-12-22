@@ -388,8 +388,9 @@ fn descriptions(env: &IsolatedEnv) -> Vec<String> {
     all
 }
 
-/// Taskwarrior rejects the second item and explains why on stdout only (as `start` on an active
-/// task does): the receipt lists the first, the error gives Taskwarrior's words and the retry path.
+/// Taskwarrior refuses the second item and explains why on stdout only (as some of its own
+/// refusals do): the receipt lists the first, the error gives Taskwarrior's words and the retry
+/// path.
 #[cfg(unix)]
 #[tokio::test]
 async fn partial_text_commit_prints_the_receipt_of_what_was_saved_then_the_error() {
@@ -400,7 +401,7 @@ async fn partial_text_commit_prints_the_receipt_of_what_was_saved_then_the_error
     let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
     let task = env.task_rejecting(
         "Second remaining task",
-        "Task 2 'Second remaining task' already started.",
+        "Task 2 'Second remaining task' is locked by policy.",
         support::RejectOn::Stdout,
     );
     let out = env
@@ -419,7 +420,7 @@ async fn partial_text_commit_prints_the_receipt_of_what_was_saved_then_the_error
     assert!(stdout.contains("First committed task"), "{stdout}");
     assert!(!stdout.contains("Second remaining task"), "{stdout}");
     assert!(
-        stderr.contains("Task 2 'Second remaining task' already started."),
+        stderr.contains("Task 2 'Second remaining task' is locked by policy."),
         "Taskwarrior's reason must be shown: {stderr}"
     );
     let saved = env.failed_captures();

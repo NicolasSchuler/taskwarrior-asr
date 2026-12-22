@@ -181,7 +181,7 @@ pub fn summarize_commit_failure(
 
 /// `text` with every copy of `words` (as given, or with its whitespace collapsed the way a
 /// `transcript:` annotation stores it) replaced by `[your words]`.
-fn without_words(text: &str, words: &str) -> String {
+pub(crate) fn without_words(text: &str, words: &str) -> String {
     let given = words.trim();
     let collapsed = given.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = text.to_string();

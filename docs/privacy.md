@@ -69,7 +69,7 @@ Server failure messages use the endpoint origin, status and a short error catego
 
 ## Notifications
 
-Notifications can show saved task descriptions. A meeting with only a summary can show the title and file path. When Taskwarrior refuses a change, the notification shows its reason, which can name the task it refused. Your spoken words are cut out of that reason. Your system may keep a history of these messages.
+Notifications can show saved task descriptions. A meeting with only a summary can show the title and file path. When Taskwarrior refuses a change, or saves it but reports an error, the notification shows its message (or a hook's), which can name a task. Your spoken words are cut out of that message. Your system may keep a history of these messages.
 
 Use `--no-notify` for one run or set `behavior.notify = false` in [your config](configuration.md). See [when notifications appear](integrations.md#desktop-notifications).
 
