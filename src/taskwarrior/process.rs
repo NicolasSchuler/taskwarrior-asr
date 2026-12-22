@@ -232,7 +232,7 @@ impl TaskwarriorClient {
 
     /// Absolute path of the binary this client runs, if it exists: `task_bin` itself when it is
     /// a path, else the first match for the name on `PATH`.
-    pub fn resolved_bin_path(&self) -> Option<PathBuf> {
+    pub(crate) fn resolved_bin_path(&self) -> Option<PathBuf> {
         if self.task_bin.components().count() > 1 {
             return is_executable_file(&self.task_bin)
                 .then(|| std::path::absolute(&self.task_bin).ok())
@@ -314,7 +314,7 @@ impl TaskwarriorClient {
     }
 
     /// Query installed Taskwarrior version (`task --version`).
-    pub fn version(&self) -> Result<String, TaskwarriorError> {
+    pub(crate) fn version(&self) -> Result<String, TaskwarriorError> {
         let mut cmd = Command::new(&self.task_bin);
         cmd.arg("--version").env("LC_ALL", "C");
         let output = self.run_with_deadline(&mut cmd, false)?;
@@ -325,7 +325,7 @@ impl TaskwarriorClient {
     }
 
     /// Check whether Taskwarrior can execute a read query (verifies `.taskrc` / data store).
-    pub fn check_ready(&self) -> Result<(), TaskwarriorError> {
+    pub(crate) fn check_ready(&self) -> Result<(), TaskwarriorError> {
         let args = vec![
             "rc.verbose=nothing".to_string(),
             "rc.gc=0".to_string(),

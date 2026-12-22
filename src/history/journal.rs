@@ -55,6 +55,7 @@ pub(crate) const HISTORY_TRIM_MARGIN: usize = 200;
         note = "Use commit_batch or apply_recorded_change to record the mutation under one lock"
     )
 )]
+#[cfg(test)]
 pub fn append_undo_batch(state_dir: &Path, batch: &UndoBatch) -> Result<(), TaskwarriorError> {
     let _lock = acquire_history_lock(state_dir)?;
     let mut batch = batch.clone();
@@ -228,6 +229,7 @@ pub(super) fn replace_undo_batch_unlocked(
     not(test),
     deprecated(note = "Use undo_last_batch for a recorded reversal")
 )]
+#[cfg(test)]
 pub fn pop_last_undo_batch(state_dir: &Path) -> Result<Option<UndoBatch>, TaskwarriorError> {
     let _lock = acquire_history_lock(state_dir)?;
     let Some(last) = peek_last_undo_batch_unlocked(state_dir)? else {

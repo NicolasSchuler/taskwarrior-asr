@@ -569,6 +569,7 @@ impl CommittedItem {
 
 impl TaskwarriorClient {
     /// For compatibility with callers supplying their own journal.
+    #[cfg(test)]
     pub(super) fn unrecorded(&self, mut operation: Operation) -> Result<CommittedItem, Error> {
         let prior = self.pin_targets(std::slice::from_mut(&mut operation), None)?;
         let mut result = self.write_item(&operation, prior)?;

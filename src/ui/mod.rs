@@ -131,10 +131,6 @@ impl UiContext {
         self.current_size().0
     }
 
-    pub fn current_height(&self) -> usize {
-        self.current_size().1
-    }
-
     /// The terminal's current columns and rows (see [`usable_size`]).
     pub fn current_size(&self) -> (usize, usize) {
         match terminal::size() {
@@ -143,7 +139,8 @@ impl UiContext {
         }
     }
 
-    pub fn plain_for_tests(width: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn plain_for_tests(width: usize) -> Self {
         Self {
             color: false,
             stdout_color: false,
@@ -157,7 +154,8 @@ impl UiContext {
         }
     }
 
-    pub fn styled_for_tests(width: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn styled_for_tests(width: usize) -> Self {
         Self {
             color: true,
             stdout_color: true,

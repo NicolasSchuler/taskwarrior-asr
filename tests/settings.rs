@@ -7,7 +7,7 @@ use std::fs;
 
 use serde_json::{Value, json};
 use support::{IsolatedEnv, task_installed};
-use taskvoice::audio::encode_mono_wav_i16;
+use taskvoice::testing::encode_mono_wav_i16;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

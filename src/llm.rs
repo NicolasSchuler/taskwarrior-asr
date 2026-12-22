@@ -22,15 +22,16 @@ use crate::domain::StructuredItem;
 use crate::http::{ConnectFailure, attempts_note};
 use crate::taskwarrior::TwTask;
 
+#[cfg(test)]
 pub use meeting::split_transcript_segments;
 pub use transport::LlmClient;
+pub use validation::{extract_json_object, strip_think_blocks};
+#[cfg(test)]
 pub use validation::{
-    extract_json_object, parse_and_validate_items, parse_and_validate_items_in_snapshot,
+    parse_and_validate_items, parse_and_validate_items_in_snapshot,
     parse_and_validate_meeting_analysis, parse_and_validate_meeting_analysis_in_snapshot,
-    strip_think_blocks,
 };
 // Preserve the original public imports for clients of the library.
-pub use crate::text::{rank_relevant_tasks, tokenize_lower};
 
 /// Why a chat-completion request failed or its reply was unusable.
 #[derive(Debug, Clone, Error)]
@@ -163,6 +164,7 @@ pub enum MeetingAnalysisOutcome {
     Analyzed {
         analysis: MeetingAnalysis,
         repaired: bool,
+        #[cfg_attr(not(test), expect(dead_code, reason = "read only by tests"))]
         map_reduced: bool,
         usage: TokenUsage,
     },
@@ -175,19 +177,7 @@ pub enum MeetingAnalysisOutcome {
     },
 }
 
-impl MeetingAnalysisOutcome {
-    pub fn analysis(&self) -> &MeetingAnalysis {
-        match self {
-            Self::Analyzed { analysis, .. } | Self::Fallback { analysis, .. } => analysis,
-        }
-    }
-
-    pub fn usage(&self) -> &TokenUsage {
-        match self {
-            Self::Analyzed { usage, .. } | Self::Fallback { usage, .. } => usage,
-        }
-    }
-}
+impl MeetingAnalysisOutcome {}
 
 #[derive(Debug, Clone)]
 pub enum StructureOutcome {
@@ -208,21 +198,10 @@ pub enum StructureOutcome {
 }
 
 impl StructureOutcome {
+    #[cfg(test)]
     pub fn items(&self) -> &[StructuredItem] {
         match self {
             Self::Structured { items, .. } | Self::Fallback { items, .. } => items,
-        }
-    }
-
-    pub fn into_items(self) -> Vec<StructuredItem> {
-        match self {
-            Self::Structured { items, .. } | Self::Fallback { items, .. } => items,
-        }
-    }
-
-    pub fn usage(&self) -> &TokenUsage {
-        match self {
-            Self::Structured { usage, .. } | Self::Fallback { usage, .. } => usage,
         }
     }
 }

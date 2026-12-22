@@ -121,7 +121,6 @@ pub(crate) async fn run_voice_flow(
         cwd,
         explicit_project,
         explicit_instructions,
-        process_start,
         captured_at,
     } = request;
     let CaptureOutput {
@@ -135,7 +134,7 @@ pub(crate) async fn run_voice_flow(
     loop {
         // A retry keeps the time the words were first spoken; a new recording starts now.
         let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
-        let mut metrics = RunMetrics::new(source.label(), process_start);
+        let mut metrics = RunMetrics::new(source.label());
         metrics.asr_model = Some(cfg.asr.model.clone());
         metrics.llm_model = Some(cfg.llm.model.clone());
 
@@ -604,7 +603,6 @@ pub(super) async fn run_text_string_flow(
         cwd,
         explicit_project,
         explicit_instructions,
-        process_start,
         captured_at,
     } = request;
     let CaptureOutput { cli, ui, .. } = output;
@@ -614,7 +612,7 @@ pub(super) async fn run_text_string_flow(
         return Err(anyhow::anyhow!("text input cannot be empty"));
     }
 
-    let mut metrics = RunMetrics::new(source.label(), process_start);
+    let mut metrics = RunMetrics::new(source.label());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let ctx_t0 = Instant::now();

@@ -44,7 +44,7 @@ pub(crate) fn drain_pending_key_events(ui: UiContext) {
     }
 }
 
-/// Recordings longer than this ask ("Discard this recording? [y] yes") before they are discarded;
+/// Recordings longer than this ask ("Discard this recording? \[y\] yes") before they are discarded;
 /// shorter ones, most likely started by accident, are discarded at once.
 pub(crate) const RECORDING_DISCARD_CONFIRM_AFTER: Duration = Duration::from_secs(5);
 
@@ -114,7 +114,7 @@ fn is_separate_press(since_previous: Option<Duration>) -> bool {
 pub(crate) enum DiscardKey {
     /// Discard now.
     Discard,
-    /// Open the "Discard …? [y] yes · [Esc] keep …" question.
+    /// Open the "Discard …? \[y\] yes · \[Esc\] keep …" question.
     Ask,
     /// The question was open and this key closed it: keep going. The key does nothing else.
     Keep,
@@ -231,7 +231,7 @@ pub(crate) enum ProcessingInput {
 }
 
 impl ProcessingInput {
-    /// Whether cancelling asks first ("Discard the recording? [y] yes"): only for a microphone
+    /// Whether cancelling asks first ("Discard the recording? \[y\] yes"): only for a microphone
     /// recording longer than [`RECORDING_DISCARD_CONFIRM_AFTER`], as during the recording itself.
     fn asks_before_discard(self) -> bool {
         matches!(self, Self::Microphone(recorded) if recorded > RECORDING_DISCARD_CONFIRM_AFTER)

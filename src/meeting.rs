@@ -39,15 +39,14 @@ pub use model::{
     MeetingRecord, MeetingStatus, assemble_chunks_transcript, format_human_duration,
     format_offset_ts,
 };
-pub use notes::{
-    render_meeting_markdown, resolve_meetings_output_dir, slugify_title, write_meeting_markdown,
-};
+pub use notes::{render_meeting_markdown, resolve_meetings_output_dir};
 use queries::{run_meeting_delete, run_meeting_list, run_meeting_show};
+#[cfg(test)]
+pub(crate) use session::save_meeting_session;
 use session::{SessionLock, lock_selected};
 pub use session::{
-    delete_meeting_session, delete_meeting_session_scoped, generate_meeting_id,
-    list_meeting_entries, list_meeting_sessions, load_meeting_session, load_meeting_session_scoped,
-    meeting_sessions_dir, save_meeting_session, session_chunks_dir, session_dir,
+    generate_meeting_id, list_meeting_entries, list_meeting_sessions, load_meeting_session,
+    load_meeting_session_scoped, session_chunks_dir,
 };
 pub(crate) use session::{lock_session, lock_session_for_drop};
 use transcription::{
@@ -87,7 +86,6 @@ struct MeetingRun<'a> {
     cli: &'a Cli,
     ui: UiContext,
     notify_enabled: bool,
-    process_start: Instant,
 }
 
 fn meeting_clients(cfg: &Config) -> anyhow::Result<(AsrClient, LlmClient)> {
@@ -113,7 +111,6 @@ pub async fn run_meeting_command(
     cli: &Cli,
     ui: UiContext,
     notify_enabled: bool,
-    process_start: Instant,
 ) -> anyhow::Result<()> {
     let run = MeetingRun {
         cfg,
@@ -122,7 +119,6 @@ pub async fn run_meeting_command(
         cli,
         ui,
         notify_enabled,
-        process_start,
     };
     match &args.action {
         Some(MeetingCommand::List(list_args)) => {
@@ -164,10 +160,9 @@ async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> an
         cwd,
         cli,
         ui,
-        process_start,
         ..
     } = run;
-    let mut metrics = RunMetrics::new("meeting", process_start);
+    let mut metrics = RunMetrics::new("meeting");
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
@@ -466,10 +461,9 @@ async fn run_meeting_reprocess(
         cwd,
         cli,
         ui,
-        process_start,
         ..
     } = run;
-    let mut metrics = RunMetrics::new("meeting_reprocess", process_start);
+    let mut metrics = RunMetrics::new("meeting_reprocess");
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 

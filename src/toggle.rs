@@ -697,8 +697,7 @@ async fn run_capture_worker_with(
     open_microphone: impl FnOnce() -> Result<AudioCapture, crate::audio::AudioError>,
 ) -> anyhow::Result<()> {
     let explicit_instructions = capture_flags.instructions;
-    let process_start = Instant::now();
-    let mut metrics = RunMetrics::new("toggle", process_start);
+    let mut metrics = RunMetrics::new("toggle");
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
@@ -2156,7 +2155,6 @@ mod tests {
             AudioCaptureResult {
                 wav_bytes: crate::audio::encode_mono_wav_i16(&[0.1_f32; 8000], 16_000).unwrap(),
                 duration: Duration::from_millis(500),
-                sample_rate: 16_000,
                 peak_rms,
                 first_audio_ms: Some(5),
                 stream_error: None,
@@ -2181,7 +2179,7 @@ mod tests {
                 &self.tw,
                 audio,
                 "Test Microphone",
-                RunMetrics::new("toggle", Instant::now()),
+                RunMetrics::new("toggle"),
                 &mut log,
                 self.allow_fallback,
             )

@@ -2,14 +2,14 @@
 //!
 //! The on-disk format remains JSON Lines. Snapshotting, writing and recording a
 //! batch use the same lock as undo. Planning and Review never acquire that lock.
+#[cfg(test)]
 mod compatibility;
 mod effects;
 pub(crate) mod journal;
 use crate::planning as plan;
 mod record;
 mod undo;
-#[allow(deprecated)]
-pub use journal::{append_undo_batch, history_path, peek_last_undo_batch, pop_last_undo_batch};
+pub use journal::{history_path, peek_last_undo_batch};
 pub use undo::UndoRequest;
 
 use crate::domain::{CommittedKind, Field, Priority};

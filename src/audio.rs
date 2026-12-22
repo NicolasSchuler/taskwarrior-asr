@@ -144,8 +144,13 @@ pub struct AudioLevel {
     /// Root-mean-square amplitude in [0.0, 1.0].
     pub rms: f32,
     /// Peak amplitude in [0.0, 1.0].
+    #[cfg_attr(not(test), expect(dead_code, reason = "read only by tests"))]
     pub peak: f32,
     pub paused: bool,
+    #[expect(
+        dead_code,
+        reason = "never read; left for package 2b's audio split to remove"
+    )]
     pub elapsed: Duration,
 }
 
@@ -153,7 +158,6 @@ pub struct AudioLevel {
 pub struct AudioCaptureResult {
     pub wav_bytes: Vec<u8>,
     pub duration: Duration,
-    pub sample_rate: u32,
     pub peak_rms: f32,
     pub first_audio_ms: Option<u64>,
     pub stream_error: Option<String>,
@@ -201,7 +205,6 @@ impl RawCapturedAudio {
         Ok(AudioCaptureResult {
             wav_bytes,
             duration,
-            sample_rate: self.target_sample_rate,
             peak_rms: self.peak_rms,
             first_audio_ms: self.first_audio_ms,
             stream_error: self.stream_error,
@@ -241,7 +244,6 @@ impl RawAudioChunk {
         Ok(AudioCaptureResult {
             wav_bytes,
             duration,
-            sample_rate: self.target_sample_rate,
             peak_rms: self.peak_rms,
             first_audio_ms: None,
             stream_error: None,
@@ -408,6 +410,10 @@ pub struct ChunkedAudioCapture {
     chunk_tx: Option<mpsc::Sender<RawAudioChunk>>,
     source_sample_rate: u32,
     target_sample_rate: u32,
+    #[expect(
+        dead_code,
+        reason = "never read; left for package 2b's audio split to remove"
+    )]
     pub device_name: String,
 }
 
@@ -589,6 +595,7 @@ impl ChunkedAudioCapture {
         self.stream_errors.record(&err);
     }
 
+    #[cfg(test)]
     pub fn active_recorded_secs(&self) -> f64 {
         let samples = self.handoff.recorded_samples.load(Ordering::Relaxed);
         (samples as f64) / (self.source_sample_rate.max(1) as f64)
@@ -1017,6 +1024,7 @@ where
 /// Decode a WAV byte buffer, resample to `target_sample_rate` mono, and split into
 /// silence-aligned chunks. With `c = max(target_chunk_secs, 15)`, each chunk but the last is cut
 /// at the quietest point between `c - 5` and `c + 15` seconds, subject to the PCM buffer cap.
+#[cfg(test)]
 pub fn split_wav_bytes_into_chunks(
     wav_bytes: &[u8],
     target_chunk_secs: u64,
@@ -1213,10 +1221,6 @@ impl AudioCapture {
         self.stream_errors.record(&err);
     }
 
-    pub fn set_paused(&self, is_paused: bool) {
-        self.paused.store(is_paused, Ordering::Relaxed);
-    }
-
     pub fn toggle_pause(&self) -> bool {
         let prev = self.paused.fetch_xor(true, Ordering::Relaxed);
         !prev
@@ -1270,11 +1274,6 @@ impl AudioCapture {
             microphone_lost,
             truncated_by_limit: self.limit_hit.load(Ordering::Relaxed),
         })
-    }
-
-    /// Stop microphone capture and encode the samples as a mono 16-bit WAV at the target rate.
-    pub fn stop(self) -> Result<AudioCaptureResult, AudioError> {
-        self.stop_raw()?.into_wav_result()
     }
 
     /// Cancel capture without encoding audio.
@@ -1579,6 +1578,7 @@ pub fn load_audio_file(path: &Path) -> Result<(Vec<u8>, String), AudioError> {
 }
 
 /// Downmix interleaved multi-channel f32 samples to mono f32.
+#[cfg(test)]
 pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
     let ch = channels.max(1);
     if ch == 1 {

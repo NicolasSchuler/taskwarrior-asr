@@ -40,7 +40,6 @@ pub(crate) async fn run_ask_flow(
         state_dir,
         cwd,
         explicit_project,
-        process_start,
         captured_at,
         ..
     } = request;
@@ -49,7 +48,7 @@ pub(crate) async fn run_ask_flow(
         ui,
         notify_enabled,
     } = output;
-    let mut metrics = RunMetrics::new("ask", process_start);
+    let mut metrics = RunMetrics::new("ask");
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 

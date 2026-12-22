@@ -214,10 +214,6 @@ impl AsrClient {
         )
     }
 
-    pub fn models_url(&self) -> String {
-        format!("{}/models", self.config.base_url.trim_end_matches('/'))
-    }
-
     pub(crate) fn model(&self) -> &str {
         &self.config.model
     }
@@ -342,36 +338,6 @@ impl AsrClient {
             Err(AsrError::EmptyTranscript)
         } else {
             Ok(cleaned.to_owned())
-        }
-    }
-
-    /// Probe the optional models endpoint without retrying. Some ASR servers omit it.
-    pub async fn health_check(&self) -> Result<String, AsrError> {
-        let url = self.models_url();
-        let origin = diagnostic_origin(&url);
-        let deadline = Duration::from_secs(5);
-        let retry = RetryPolicy {
-            max_attempts: 1,
-            ..self.retry
-        };
-        match request(
-            &url,
-            LOCAL_ASR_SERVERS,
-            self.config.resolve_api_key().as_deref(),
-            retry,
-            deadline,
-            || Ok(self.http.get(&url)),
-        )
-        .await
-        {
-            Ok(_) => Ok(format!("reachable ({origin})")),
-            Err(RequestError::Status {
-                status: code @ (404 | 405),
-                ..
-            }) => Ok(format!(
-                "server reachable at {origin} (/models returned HTTP {code})"
-            )),
-            Err(err) => Err(self.request_error(err, &url, deadline, None)),
         }
     }
 

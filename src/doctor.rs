@@ -179,6 +179,7 @@ impl DoctorReport {
     }
 
     /// The check named `name` (one of the `*_ROW` constants).
+    #[cfg(test)]
     pub fn check(&self, name: &str) -> Option<&DoctorCheckResult> {
         self.checks.iter().find(|c| c.name == name)
     }

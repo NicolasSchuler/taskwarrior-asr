@@ -143,7 +143,7 @@ pub struct MeetingRecord {
     /// The LLM summary, or the fallback analysis when the LLM failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<MeetingAnalysis>,
-    /// Where the Markdown note was written. [`super::write_meeting_markdown`] always stores an absolute
+    /// Where the Markdown note was written. [`super::notes::write_meeting_markdown`] always stores an absolute
     /// path; a relative one (from older sessions) is never deleted by `meeting delete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown_path: Option<PathBuf>,

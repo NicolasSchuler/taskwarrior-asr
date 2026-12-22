@@ -459,7 +459,7 @@ pub(super) fn is_meeting_cancel_key(key: &KeyEvent) -> bool {
         )
 }
 
-/// What a key press does while the "Discard this meeting recording? [y] yes" question shows.
+/// What a key press does while the "Discard this meeting recording? \[y\] yes" question shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConfirmDiscardKey {
     /// `y`: discard the recording.

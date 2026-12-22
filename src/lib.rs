@@ -48,39 +48,49 @@
 //! - `status_cooldown/`: per-project stamps for `status --cooldown` ([`commands`]).
 //! - `tmp/`: `$EDITOR` drafts from Review, deleted after use, or after a week when kept because
 //!   they did not parse (application editor).
+//!
+//! # Library target
+//!
+//! The library exists for the `taskvoice` binary and its integration tests. It is not a stable
+//! API and makes no compatibility promise between versions: every module is private, and the
+//! public surface is the short list of re-exports below plus a hidden `testing` module.
 
-pub mod asr;
-pub mod audio;
-pub mod capture_commit;
-pub mod cli;
-pub mod commands;
-pub mod config;
-pub mod context;
-pub mod doctor;
-pub mod domain;
-pub mod history;
-pub mod http;
-pub mod in_flight;
-pub mod init;
-pub mod install;
-pub mod kitty;
-pub mod llm;
-pub mod mcp;
-pub mod meeting;
-pub mod notify;
-pub mod perf;
+// The modules are private on purpose, so documentation links between them point at private
+// items; broken links are still errors.
+#![allow(rustdoc::private_intra_doc_links)]
+
+mod asr;
+mod audio;
+mod capture_commit;
+mod cli;
+mod commands;
+mod config;
+mod context;
+mod doctor;
+mod domain;
+mod history;
+mod http;
+mod in_flight;
+mod init;
+mod install;
+mod kitty;
+mod llm;
+mod mcp;
+mod meeting;
+mod notify;
+mod perf;
 mod planning;
-pub mod qa;
+mod qa;
 mod recovery;
 mod settings;
 mod shutdown;
 mod state;
-pub mod taskwarrior;
+mod taskwarrior;
 mod text;
-pub mod toggle;
+mod toggle;
 mod tty;
-pub mod ui;
-pub mod worker_log;
+mod ui;
+mod worker_log;
 
 mod application;
 
@@ -89,10 +99,32 @@ mod application;
 #[path = "../tests/support/git.rs"]
 pub(crate) mod test_git;
 
+// ---- Public surface -------------------------------------------------------------------------
+// The library target exists for the `taskvoice` binary (src/main.rs) and the integration tests
+// under tests/. It is not a stable API and makes no compatibility promise between versions; every
+// module is private, and only the items below are public.
+
+/// What the binary needs: the entry point and argument parser, the error types it picks hints for,
+/// and how it prints and notifies an error.
+pub use crate::application::ConfirmationRequired;
+pub use crate::asr::AsrError;
+pub use crate::audio::AudioError;
+pub use crate::cli::Cli;
+pub use crate::config::{ConfigError, default_config_path};
+pub use crate::http::ConnectFailure;
+pub use crate::llm::LlmError;
+pub use crate::notify::send_notification;
+pub use crate::taskwarrior::TaskwarriorError;
+pub use crate::ui::overlay::handle_overlay_error;
+pub use crate::ui::{sanitize_display_text, style};
+
 /// What the integration tests under `tests/` use. Hidden from the documentation and not a stable
 /// API: it changes whenever the tests need something else.
 #[doc(hidden)]
 pub mod testing {
+    pub use crate::audio::encode_mono_wav_i16;
+    pub use crate::capture_commit::{CaptureOrigin, commit_capture};
+    pub use crate::config::Config;
     pub use crate::domain::{
         CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate,
     };
@@ -100,15 +132,20 @@ pub mod testing {
         AnnotationOutcome, UndoBatch, UndoBatchReport, UndoOutcome, history_path,
         peek_last_undo_batch,
     };
+    pub use crate::in_flight::{InFlightCapture, processing_dir};
+    pub use crate::init::{InitEnvironment, Prompter, run_init_with};
+    pub use crate::meeting::{load_meeting_session, session_chunks_dir};
+    pub use crate::perf::load_perf_records;
     pub use crate::recovery::store::{
         FailedCaptureMeta, list_failed_captures, meta_path_for, read_failed_items,
         save_failed_audio_with_meta, save_failed_items_with_meta, save_failed_transcript_with_meta,
     };
+    pub use crate::taskwarrior::TaskwarriorClient;
 }
 
 use application::{CaptureOutput, CaptureRequest};
 
-use crate::cli::{Cli, Command};
+use crate::cli::Command;
 use crate::config::{Config, state_dir};
 use crate::context::resolve_context;
 use crate::doctor::DoctorOptions;
@@ -118,9 +155,8 @@ use crate::shutdown::{
     termination_signal, work_completed,
 };
 use crate::taskwarrior::TaskwarriorClient;
-use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::ui::UiContext;
 use anyhow::bail;
-pub use application::ConfirmationRequired;
 use application::capture::{run_text_flow, run_voice_flow};
 use application::commit::CaptureSource;
 use application::questions::run_ask_flow;
@@ -129,22 +165,10 @@ use application::retry::run_retry_flow;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-pub async fn run(cli: Cli) -> anyhow::Result<()> {
-    run_with_start(cli, Instant::now()).await
-}
-
-pub async fn run_with_start(cli: Cli, process_start: Instant) -> anyhow::Result<()> {
-    let mut notify_enabled = !cli.no_notify;
-    run_with_start_and_notify(cli, process_start, &mut notify_enabled).await
-}
-
-pub async fn run_with_start_and_notify(
-    cli: Cli,
-    process_start: Instant,
-    notify_out: &mut bool,
-) -> anyhow::Result<()> {
+/// Run the command `cli` describes. `notify_out` receives whether notifications are enabled
+/// (config and `--no-notify`), so the caller can notify about an error the same way.
+pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     shutdown::begin_run();
     // Handle `taskvoice init` BEFORE strict `Config::load` so a broken/missing `--config`
     // never prevents the onboarding wizard from launching.
@@ -197,7 +221,6 @@ pub async fn run_with_start_and_notify(
         cwd: &cwd,
         explicit_project: cli.project.as_deref(),
         explicit_instructions: cli.instructions.as_deref(),
-        process_start,
         captured_at: None,
     };
     let output = CaptureOutput {
@@ -218,17 +241,7 @@ pub async fn run_with_start_and_notify(
                 .map(|_| ())
         }
         Some(Command::Meeting(args)) => {
-            meeting::run_meeting_command(
-                &cfg,
-                &state,
-                &cwd,
-                args,
-                &cli,
-                ui,
-                notify_enabled,
-                process_start,
-            )
-            .await
+            meeting::run_meeting_command(&cfg, &state, &cwd, args, &cli, ui, notify_enabled).await
         }
         Some(Command::Text(args)) => {
             require_confirmation_possible(&cli, ui, "structure the text")?;

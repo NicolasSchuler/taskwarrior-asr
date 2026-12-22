@@ -9,9 +9,10 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+#[cfg(test)]
+use chrono::Duration as ChronoDuration;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
@@ -142,7 +143,6 @@ impl PerfRecord {
 /// stamps the time and outcome.
 #[derive(Debug, Clone)]
 pub struct RunMetrics {
-    pub process_start: Instant,
     pub cmd: String,
     pub project: Option<String>,
     pub audio_secs: Option<f64>,
@@ -158,9 +158,8 @@ pub struct RunMetrics {
 }
 
 impl RunMetrics {
-    pub fn new(cmd: impl Into<String>, process_start: Instant) -> Self {
+    pub fn new(cmd: impl Into<String>) -> Self {
         Self {
-            process_start,
             cmd: cmd.into(),
             project: None,
             audio_secs: None,
@@ -326,7 +325,8 @@ pub struct PerfSummary {
     pub hint: Option<String>,
 }
 
-pub fn summarize_perf(
+#[cfg(test)]
+pub(crate) fn summarize_perf(
     records: &[PerfRecord],
     since_days: Option<i64>,
     last_n: Option<usize>,
@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn extreme_telemetry_and_lookbacks_dont_wrap() {
-        let mut metrics = RunMetrics::new("record", Instant::now());
+        let mut metrics = RunMetrics::new("record");
         metrics.ms.asr = Some(100);
         metrics.ms.llm = Some(u64::MAX);
         let record = metrics.into_record("ok");
@@ -474,7 +474,7 @@ mod tests {
     fn perf_record_roundtrip_summary_and_anomaly_badge() {
         let tmp = TempDir::new().unwrap();
         for ms in [400, 420, 450, 410] {
-            let mut m = RunMetrics::new("record", Instant::now());
+            let mut m = RunMetrics::new("record");
             m.asr_model = Some("whisper".into());
             m.llm_model = Some("qwen4".into());
             m.audio_secs = Some(2.0);
@@ -495,7 +495,7 @@ mod tests {
         assert!(summary.avg_llm_tok_per_sec.unwrap() > 200.0);
 
         // Slow LLM outlier should trigger amber anomaly callout in receipt badge.
-        let mut slow = RunMetrics::new("record", Instant::now());
+        let mut slow = RunMetrics::new("record");
         slow.asr_model = Some("whisper".into());
         slow.llm_model = Some("qwen4".into());
         slow.ms.asr = Some(200);
@@ -513,7 +513,7 @@ mod tests {
     fn badge_uses_the_last_valid_records_and_reports_keep_older_runs() {
         let tmp = TempDir::new().unwrap();
         let path = perf_log_path(tmp.path());
-        let record = RunMetrics::new("ask", Instant::now()).into_record("ok");
+        let record = RunMetrics::new("ask").into_record("ok");
         record_perf(tmp.path(), false, &record);
         assert!(!path.exists());
         let mut lines = String::new();
@@ -533,7 +533,7 @@ mod tests {
     fn rotation_bounds_bytes_and_rows_and_leaves_room_for_appends() {
         let tmp = TempDir::new().unwrap();
         let path = perf_log_path(tmp.path());
-        let mut record = RunMetrics::new("ask", Instant::now()).into_record("ok");
+        let mut record = RunMetrics::new("ask").into_record("ok");
         for width in [0, 500] {
             record.project = Some("x".repeat(width));
             let line = format!("{}\n", serde_json::to_string(&record).unwrap());
@@ -567,7 +567,7 @@ mod tests {
                 let d = dir.clone();
                 std::thread::spawn(move || {
                     for i in 0..20 {
-                        let mut m = RunMetrics::new("bench", Instant::now());
+                        let mut m = RunMetrics::new("bench");
                         m.ms.llm = Some((t * 100 + i) as u64);
                         record_perf(&d, true, &m.into_record("ok"));
                     }

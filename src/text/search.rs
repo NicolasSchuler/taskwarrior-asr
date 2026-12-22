@@ -157,12 +157,14 @@ impl SearchQuery {
     }
 
     /// The terms as typed (phrases without their quotes).
-    pub fn terms(&self) -> impl Iterator<Item = &str> {
+    #[cfg(test)]
+    pub(crate) fn terms(&self) -> impl Iterator<Item = &str> {
         self.terms.iter().map(|t| t.text.as_str())
     }
 
     /// Whether every term is found in `text`.
-    pub fn matches_text(&self, text: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn matches_text(&self, text: &str) -> bool {
         self.terms.iter().all(|term| term.is_in(text))
     }
 

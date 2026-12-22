@@ -6,6 +6,7 @@ use uuid::Uuid;
 /// Receipt returned from single-task mutations (`complete`, `update`, `start`, `stop`, `snooze`,
 /// `delete`); serialized in MCP tool results.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(test)]
 pub struct TaskActionReceipt {
     pub uuid: String,
     pub id: Option<u64>,

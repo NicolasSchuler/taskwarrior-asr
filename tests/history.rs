@@ -2,7 +2,8 @@
 mod support;
 use std::fs;
 use support::*;
-use taskvoice::taskwarrior::{TaskwarriorClient, TaskwarriorError};
+use taskvoice::TaskwarriorError;
+use taskvoice::testing::TaskwarriorClient;
 use taskvoice::testing::{
     CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, UndoOutcome,
     history_path, peek_last_undo_batch,

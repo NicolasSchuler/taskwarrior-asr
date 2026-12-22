@@ -30,7 +30,7 @@ Before editing code for any change touching multiple modules, public APIs, CLI/M
 - **Branching:** Extract a `trait` or closed `enum` on the 3rd `match`/`if-else` branch switching on a mode, backend, or strategy.
 - **Boundary:** Keep core domain, planning, and text logic (`src/domain.rs`, `src/planning.rs`, `src/text.rs`) free of I/O, CLI, HTTP, filesystem, and Taskwarrior subprocess imports; depend on core types/interfaces wired at the composition root (`src/lib.rs` and workflow modules).
 - **Data clumps:** Group 3+ recurring co-traveling parameters into a focused request/options struct instead of adding `#[allow(clippy::too_many_arguments)]`.
-- **Visibility:** Default to private or `pub(crate)`. Widen to `pub` only for intentional library contracts, and preserve existing compatibility re-exports (`taskwarrior`, `config`, `commands`, `toggle`).
+- **Visibility:** Default to private or `pub(crate)`. Every module is private and the library is not a stable API: only what `src/main.rs` and `tests/` need is public (the re-exports in `src/lib.rs` and its hidden `testing` module). Import items from their owning module; add no compatibility re-exports.
 - **Anti-bloat:** Do not introduce speculative abstractions, traits, or workspace splits outside the axes of change declared in [docs/architecture.md](docs/architecture.md).
 
 ## Rust Data Types, Errors, and Ownership

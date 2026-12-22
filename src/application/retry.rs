@@ -45,13 +45,12 @@ fn run_items_retry_flow(
         cwd,
         explicit_project,
         explicit_instructions,
-        process_start,
         captured_at,
     } = request;
     let CaptureOutput { cli, ui, .. } = output;
     let meeting_id = meta.and_then(|m| m.meeting_id.as_deref());
     let source_annotation = meta.and_then(|m| m.source_annotation.as_deref());
-    let mut metrics = RunMetrics::new("retry", process_start);
+    let mut metrics = RunMetrics::new("retry");
     let ctx_t0 = Instant::now();
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
@@ -202,7 +201,6 @@ pub(crate) async fn run_retry_flow(
         cfg,
         state_dir,
         cwd,
-        process_start,
         ..
     } = request;
     let CaptureOutput { cli, ui, .. } = output;
@@ -448,7 +446,6 @@ pub(crate) async fn run_retry_flow(
         cwd: retry_cwd,
         explicit_project: retry_project,
         explicit_instructions: retry_instructions,
-        process_start,
         // Relative dates resolve from when the words were spoken, not from now.
         captured_at: Some(saved_capture_time(capture.path(), meta.as_ref())),
     };

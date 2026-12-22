@@ -45,6 +45,7 @@ use scope::{ProjectArg, Scope};
 use tools::ToolSpec;
 use transport::Session;
 
+#[cfg(test)]
 pub use tools::auto_approved_tool_names;
 
 /// `limit` of `list_todos` and `search_findings` when the caller passes none.

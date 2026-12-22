@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::McpServer;
 use super::tools::{self, TOOLS};
@@ -204,6 +206,7 @@ pub(super) fn read_request_line_blocking<R: std::io::BufRead>(
 }
 
 /// Read one bounded line from an async reader (`None` at EOF).
+#[cfg(test)]
 async fn read_request_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<RequestLine>> {
@@ -348,6 +351,7 @@ impl McpServer {
 
     /// Serve newline-delimited JSON-RPC 2.0 messages (including batch arrays) over arbitrary
     /// async streams (used in production with stdin/stdout and in tests with duplex streams).
+    #[cfg(test)]
     pub async fn serve_streams<R, W>(&self, reader: R, writer: W) -> anyhow::Result<()>
     where
         R: AsyncBufRead + Unpin,
@@ -358,6 +362,7 @@ impl McpServer {
     }
 
     /// Serve newline-delimited JSON-RPC 2.0 messages until EOF or `shutdown` flips to `true`.
+    #[cfg(test)]
     pub async fn serve_streams_with_shutdown<R, W>(
         &self,
         mut reader: R,

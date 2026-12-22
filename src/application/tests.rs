@@ -177,7 +177,7 @@ impl RecordingHarness {
                     input: ProcessingInput::Microphone(Duration::from_millis(100)),
                 },
             },
-            RunMetrics::new("voice", Instant::now()),
+            RunMetrics::new("voice"),
             CaptureOutput {
                 cli: &cli,
                 ui,

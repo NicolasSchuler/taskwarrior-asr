@@ -4,9 +4,10 @@
 use serde_json::Value;
 
 use crate::domain::{ItemKind, Priority, StructuredItem};
+#[cfg(test)]
+use crate::taskwarrior::TwTask;
 use crate::taskwarrior::{
-    DEFAULT_WAIT_TIME, TwTask, normalize_due, sanitize_project, sanitize_tag,
-    validate_task_identifier,
+    DEFAULT_WAIT_TIME, normalize_due, sanitize_project, sanitize_tag, validate_task_identifier,
 };
 
 use super::prompt::AllowedTargets;
@@ -283,6 +284,7 @@ pub fn extract_json_object(raw: &str) -> Option<String> {
 }
 
 /// Parse, clean, and strictly validate LLM JSON into `Vec<StructuredItem>`.
+#[cfg(test)]
 pub fn parse_and_validate_items(
     raw_output: &str,
     default_due_time: &str,
@@ -292,6 +294,7 @@ pub fn parse_and_validate_items(
 
 /// Parse, clean, and validate LLM JSON against the exact scoped `open_tasks` snapshot,
 /// pinning every mutation target ID to its canonical UUID and rejecting targets outside scope.
+#[cfg(test)]
 pub fn parse_and_validate_items_in_snapshot(
     raw_output: &str,
     default_due_time: &str,
@@ -428,6 +431,7 @@ impl RawMeetingPayload {
 }
 
 /// Parse, clean, and strictly validate LLM JSON for a full meeting summary & extracted items.
+#[cfg(test)]
 pub fn parse_and_validate_meeting_analysis(
     raw_output: &str,
     default_due_time: &str,
@@ -437,6 +441,7 @@ pub fn parse_and_validate_meeting_analysis(
 }
 
 /// Parse, clean, and validate meeting LLM JSON while pinning mutation targets to `open_tasks` UUIDs.
+#[cfg(test)]
 pub fn parse_and_validate_meeting_analysis_in_snapshot(
     raw_output: &str,
     default_due_time: &str,

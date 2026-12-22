@@ -89,7 +89,8 @@ pub struct QaAnswer {
 /// Each list is ranked by how many question keywords its tasks contain before it is capped, so
 /// an old finding that matches the question is kept ahead of newer ones that do not. Tasks that
 /// do not make the cut are omitted; `total_*` versus `shown_*` in the payload records how many.
-pub async fn run_qa(
+#[cfg(test)]
+pub(crate) async fn run_qa(
     tw: &TaskwarriorClient,
     llm: &LlmClient,
     question: &str,

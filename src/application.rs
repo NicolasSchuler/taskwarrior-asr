@@ -9,7 +9,6 @@ use crate::ui::UiContext;
 use chrono::{DateTime, FixedOffset, Local, LocalResult, TimeZone};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 pub(crate) mod capture;
 pub(crate) mod commit;
@@ -29,7 +28,6 @@ pub(crate) struct CaptureRequest<'a> {
     pub(crate) cwd: &'a Path,
     pub(crate) explicit_project: Option<&'a str>,
     pub(crate) explicit_instructions: Option<&'a str>,
-    pub(crate) process_start: Instant,
     /// When the words were spoken: `None` for a new capture (now), the saved capture time for
     /// a retry, so relative dates resolve from the speaker's day.
     pub(crate) captured_at: Option<DateTime<FixedOffset>>,

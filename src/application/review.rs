@@ -440,7 +440,7 @@ pub(crate) enum ReviewKey {
     ToggleCommands,
     Edit,
     ReRecord,
-    /// Esc / q: open the "Discard this capture? [y] yes · [Esc] keep reviewing" question.
+    /// Esc / q: open the "Discard this capture? \[y\] yes · \[Esc\] keep reviewing" question.
     AskDiscard,
     /// `n`, or a separate Esc / q press, while the question is open: close it and do nothing
     /// else.

@@ -79,7 +79,8 @@ pub fn sanitize_frame_line(line: &str) -> String {
 }
 
 /// Clip an unselected progress frame to the physical terminal height.
-pub fn clip_frame_to_height(lines: &[String], cols: usize, max_rows: usize) -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn clip_frame_to_height(lines: &[String], cols: usize, max_rows: usize) -> Vec<String> {
     layout(lines, None, cols.max(1), max_rows).lines
 }
 
