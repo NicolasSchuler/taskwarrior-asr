@@ -356,3 +356,266 @@ exec task "$@"
     assert!(String::from_utf8_lossy(&out.stderr).contains("killed.items.json.committing"));
     assert_eq!(env.export().len(), 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// UX-4: a commit that fails partway prints what was saved, says what was not and where it went.
+// ---------------------------------------------------------------------------------------------
+
+const TWO_TODOS: &str = r#"{"items":[
+    {"kind":"todo","description":"First committed task","tags":[]},
+    {"kind":"todo","description":"Second remaining task","tags":[]}
+]}"#;
+
+async fn llm_replying(content: &str) -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(support::chat_reply(content)),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+fn descriptions(env: &IsolatedEnv) -> Vec<String> {
+    let mut all: Vec<String> = env
+        .export()
+        .iter()
+        .map(|t| t["description"].as_str().unwrap().to_string())
+        .collect();
+    all.sort();
+    all
+}
+
+/// Taskwarrior rejects the second item and explains why on stdout only (as `start` on an active
+/// task does): the receipt lists the first, the error gives Taskwarrior's words and the retry path.
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_text_commit_prints_the_receipt_of_what_was_saved_then_the_error() {
+    if !task_installed() {
+        return;
+    }
+    let llm = llm_replying(TWO_TODOS).await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let task = env.task_rejecting(
+        "Second remaining task",
+        "Task 2 'Second remaining task' already started.",
+        support::RejectOn::Stdout,
+    );
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &task)
+        .args(["text", "first and second", "--yes"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stdout.contains("✓ #1"),
+        "receipt for the saved item: {stdout}"
+    );
+    assert!(stdout.contains("First committed task"), "{stdout}");
+    assert!(!stdout.contains("Second remaining task"), "{stdout}");
+    assert!(
+        stderr.contains("Task 2 'Second remaining task' already started."),
+        "Taskwarrior's reason must be shown: {stderr}"
+    );
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(stderr.contains(&saved[0].display().to_string()), "{stderr}");
+    assert!(stderr.contains("taskvoice retry"), "{stderr}");
+    assert_eq!(descriptions(&env), ["First committed task"]);
+}
+
+fn assert_failure_document(
+    doc: &serde_json::Value,
+    saved: &str,
+    not_saved: &str,
+    reason: &str,
+    env: &IsolatedEnv,
+) -> std::path::PathBuf {
+    assert_eq!(doc["items"].as_array().unwrap().len(), 1, "{doc}");
+    assert_eq!(doc["items"][0]["description"], saved, "{doc}");
+    assert!(doc["batch_id"].is_string(), "{doc}");
+    let error = &doc["error"];
+    assert_eq!(error["stage"], "commit_partial", "{doc}");
+    assert!(error["reason"].as_str().unwrap().contains(reason), "{doc}");
+    assert_eq!(error["not_committed"].as_array().unwrap().len(), 1, "{doc}");
+    assert_eq!(error["not_committed"][0]["description"], not_saved, "{doc}");
+    assert_eq!(error["uncertain"], serde_json::json!([]), "{doc}");
+    let path = std::path::PathBuf::from(error["saved_for_retry"].as_str().unwrap());
+    assert!(path.exists(), "{doc}");
+    assert_eq!(env.failed_captures(), std::slice::from_ref(&path));
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        error["retry_command"],
+        format!("taskvoice retry {name}"),
+        "{doc}"
+    );
+    path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_text_commit_with_json_prints_one_document_and_exits_non_zero() {
+    if !task_installed() {
+        return;
+    }
+    let llm = llm_replying(TWO_TODOS).await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let task = env.task_rejecting(
+        "Second remaining task",
+        "simulated rejection",
+        support::RejectOn::Stderr,
+    );
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &task)
+        .args(["text", "first and second", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is exactly one JSON document");
+    assert_failure_document(
+        &doc,
+        "First committed task",
+        "Second remaining task",
+        "simulated rejection",
+        &env,
+    );
+    // The saved part can be undone like any receipt.
+    assert_eq!(doc["undo_available"], true, "{doc}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_file_capture_with_json_prints_one_document() {
+    if !task_installed() {
+        return;
+    }
+    let llm = llm_replying(TWO_TODOS).await;
+    let asr = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/audio/transcriptions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"text": "first and second"})),
+        )
+        .mount(&asr)
+        .await;
+    let env = IsolatedEnv::new(&format!("{}/v1", asr.uri()), &format!("{}/v1", llm.uri()));
+    let wav = env.repo.join("memo.wav");
+    fs::write(
+        &wav,
+        taskvoice::audio::encode_mono_wav_i16(&[0.2_f32; 16_000], 16_000).unwrap(),
+    )
+    .unwrap();
+    let task = env.task_rejecting(
+        "Second remaining task",
+        "simulated rejection",
+        support::RejectOn::Stderr,
+    );
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &task)
+        .args(["--file", wav.to_str().unwrap(), "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_failure_document(
+        &doc,
+        "First committed task",
+        "Second remaining task",
+        "simulated rejection",
+        &env,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_retry_with_json_prints_one_document_and_queues_only_the_rest() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    fs::create_dir_all(&queue).unwrap();
+    let original = queue.join("20261221-101500-000-abcdef.items.json");
+    fs::write(&original, TWO_TODOS).unwrap();
+    let task = env.task_rejecting(
+        "Second remaining task",
+        "simulated rejection",
+        support::RejectOn::Stderr,
+    );
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &task)
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let saved = assert_failure_document(
+        &doc,
+        "First committed task",
+        "Second remaining task",
+        "simulated rejection",
+        &env,
+    );
+    assert!(!original.exists());
+    assert_ne!(saved, original);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_meeting_commit_with_json_prints_the_meeting_and_the_failure() {
+    if !task_installed() {
+        return;
+    }
+    let analysis = serde_json::json!({
+        "title": "Kernel Sync",
+        "summary": "Planned the kernel benchmarks.",
+        "items": [
+            {"kind": "todo", "description": "First committed task"},
+            {"kind": "todo", "description": "Second remaining task"}
+        ]
+    });
+    let llm = llm_replying(&analysis.to_string()).await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let transcript = env.repo.join("sync.txt");
+    fs::write(&transcript, "We will do the first and the second thing.").unwrap();
+    let task = env.task_rejecting(
+        "Second remaining task",
+        "simulated rejection",
+        support::RejectOn::Stderr,
+    );
+    let out = env
+        .cmd()
+        .env("TASKVOICE_TASK_BIN", &task)
+        .args(["meeting", "--transcript", transcript.to_str().unwrap()])
+        .args(["--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["meeting"]["title"], "Kernel Sync", "{doc}");
+    assert!(doc["markdown_path"].is_string(), "{doc}");
+    assert_failure_document(
+        &doc["committed_batch"]
+            .as_object()
+            .map(|batch| {
+                let mut merged = serde_json::Value::Object(batch.clone());
+                merged["error"] = doc["error"].clone();
+                merged
+            })
+            .expect("committed_batch holds the saved part"),
+        "First committed task",
+        "Second remaining task",
+        "simulated rejection",
+        &env,
+    );
+}

@@ -8,7 +8,7 @@ use crate::context::{ResolvedContext, merge_instructions};
 use crate::llm::{LlmClient, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome};
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
-use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem, TaskwarriorClient};
+use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem, TaskwarriorClient, UndoBatch};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     render_meeting_summarizing_frame, render_meeting_summary_card, render_permanent_receipt,
@@ -420,6 +420,7 @@ impl SummaryRun<'_> {
                                 failure,
                                 metrics,
                                 previous_pending,
+                                &md_path,
                             ));
                         }
                     };
@@ -514,6 +515,7 @@ impl SummaryRun<'_> {
         failure: CaptureCommitFailure,
         mut metrics: RunMetrics,
         previous_pending: bool,
+        md_path: &Path,
     ) -> anyhow::Error {
         let MeetingRun {
             cfg,
@@ -544,7 +546,23 @@ impl SummaryRun<'_> {
         );
 
         let _ = renderer.clear();
-        if !cli.json && !committed.is_empty() {
+        if cli.json {
+            // One document, as on success, with the failure beside the committed part.
+            let committed_batch = failure
+                .committed
+                .as_deref()
+                .map(UndoBatch::receipt_json)
+                .transpose()
+                .unwrap_or_default();
+            if let Ok(text) = serde_json::to_string_pretty(&json!({
+                "meeting": record,
+                "markdown_path": md_path,
+                "committed_batch": committed_batch,
+                "error": failure.error_json(),
+            })) {
+                let _ = writeln!(io::stdout().lock(), "{text}");
+            }
+        } else if !committed.is_empty() {
             let receipt = render_permanent_receipt(
                 &committed,
                 &ctx.finding_tag,

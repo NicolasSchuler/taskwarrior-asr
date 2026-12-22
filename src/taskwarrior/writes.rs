@@ -18,15 +18,22 @@ impl TaskwarriorClient {
             return Ok(output);
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let receipt = parse_mutation_receipt(&String::from_utf8_lossy(&output.stdout), &stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let receipt = parse_mutation_receipt(&stdout, &stderr);
         if output.status.code().is_none() || receipt != (None, None) {
             return Err(Error::UnknownWrite {
                 reason: "the process stopped without a reliable final status".into(),
             });
         }
+        // Some rejections (such as starting a task that is already active) are explained on
+        // stdout only; never report an empty reason.
+        let reason = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .unwrap_or("Taskwarrior printed no message");
         Err(Error::CommandFailed {
             code: output.status.code(),
-            stderr: stderr.trim().to_owned(),
+            stderr: reason.to_owned(),
         })
     }
 }

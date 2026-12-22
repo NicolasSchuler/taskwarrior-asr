@@ -76,7 +76,7 @@ error: refusing to structure the text: there is no terminal to review on (stdin 
 
 ## JSON output
 
-The JSON shape depends on the command. Check the exit code and whether stdout is empty before parsing.
+The JSON shape depends on the command. Check the exit code and whether stdout is empty before parsing. A capture that fails after `--yes` prints a [failure document](#when-a-capture-fails) and still exits with code 1.
 
 | Commands | What the JSON holds |
 | --- | --- |
@@ -135,6 +135,22 @@ taskvoice add "Send draft" --due tomorrow --json
 ```
 
 </details>
+
+### When a capture fails
+
+With `--json`, a capture (`taskvoice`, `record`, `text`, `retry`) whose commit fails partway prints one JSON document on stdout and exits with code 1. It holds the receipt fields of the [committed batch](#the-committed-batch) for the items that were saved, so `items` is empty when nothing was saved and `batch_id` is then `null`. An `error` object describes the rest.
+
+| Field of `error` | Meaning |
+| --- | --- |
+| `stage` | `commit` (nothing was saved), `commit_partial` (some items were saved), or `commit_uncertain` (one write has an unknown outcome) |
+| `reason` | Why it failed, in Taskwarrior's words where it gave any. Never empty |
+| `not_committed` | The items that were not written, in the same shape as [saved items](undo-and-retry.md#what-retry-picks-up) |
+| `uncertain` | The item whose write may or may not have happened. [Check it](undo-and-retry.md#if-a-write-might-have-succeeded) before repeating it |
+| `saved_for_retry` | The file `taskvoice retry` picks up, or `null` when nothing could be saved |
+| `retry_command` | The command that retries exactly that file, such as `taskvoice retry 20261221-101500-000-abcdef.items.json` |
+| `check` | Evidence to compare with Taskwarrior for an uncertain write, or `null` |
+
+`meeting --json` prints its usual document with `committed_batch` holding the saved part and the same `error` object beside it. The error also goes to stderr, as for every failure.
 
 ### Undo results
 

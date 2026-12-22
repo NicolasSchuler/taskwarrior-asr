@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 
 use uuid::Uuid;
 
+use crate::capture_commit::CaptureCommitFailure;
 use crate::kitty;
 use crate::taskwarrior::{CommittedItem, CommittedKind};
 
@@ -130,6 +131,44 @@ pub fn summarize_committed_items(
         body.push_str(&format!(" (+{} more)", items.len() - MAX_NOTIFIED_ITEMS));
     }
     (title, body)
+}
+
+/// Title and one-line body for a capture whose commit failed: what was saved (as in
+/// [`summarize_committed_items`]), what was not and whether `taskvoice retry` has it, then
+/// Taskwarrior's reason (last, so truncation never hides where the rest went).
+pub fn summarize_commit_failure(
+    failure: &CaptureCommitFailure,
+    project: Option<&str>,
+) -> (String, String) {
+    let saved = failure.committed_items();
+    let unsaved = failure.not_committed.len();
+    let total = saved.len() + unsaved + usize::from(failure.uncertain_write.is_some());
+    let scope = project.map(|p| format!(" ({p})")).unwrap_or_default();
+    let title = if saved.is_empty() {
+        format!("taskvoice · nothing saved{scope}")
+    } else {
+        format!("taskvoice · saved {} of {total}{scope}", saved.len())
+    };
+    let mut parts = Vec::new();
+    if !saved.is_empty() {
+        parts.push(summarize_committed_items(saved, project).1);
+    }
+    if failure.uncertain_write.is_some() {
+        parts.push("1 write may have happened: check Taskwarrior before repeating it".to_string());
+    }
+    if unsaved > 0 {
+        let rest = if failure.saved_path().is_some() {
+            "kept for `taskvoice retry`"
+        } else {
+            "could NOT be kept for retry"
+        };
+        parts.push(format!("not saved: {unsaved} item(s), {rest}"));
+    }
+    let reason = failure.reason.trim();
+    if !reason.is_empty() {
+        parts.push(reason.to_string());
+    }
+    (title, parts.join(" · "))
 }
 
 fn truncate_notification_text(raw: &str, max_chars: usize) -> String {

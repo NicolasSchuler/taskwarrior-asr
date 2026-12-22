@@ -24,6 +24,8 @@ Here the model matched “the figures” to an existing task. Check the match be
   undo: taskvoice undo · 0.2s
 ```
 
+If Taskwarrior rejects an item partway through, the receipt still lists every item that was saved. The error below it gives Taskwarrior's reason and says where the rest was kept, so `taskvoice retry` saves only those ([What retry picks up](undo-and-retry.md#what-retry-picks-up)).
+
 ### What a capture can propose
 
 A capture can create tasks and findings, complete a task with an optional closing note, add an annotation, start or stop work, or change a description, project, date, priority or tags. “Wait until next week” can become an update to a task’s wait date.

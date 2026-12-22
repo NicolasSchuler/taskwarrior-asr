@@ -158,3 +158,67 @@ record_metrics = true
         serde_json::from_slice(&self.task(&["export"]).stdout).unwrap()
     }
 }
+
+/// Where a [`IsolatedEnv::task_rejecting`] stand-in prints its rejection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RejectOn {
+    Stdout,
+    Stderr,
+}
+
+impl IsolatedEnv {
+    /// A `task` stand-in for `TASKVOICE_TASK_BIN`: it rejects (exit 1, printing `message` on the
+    /// chosen stream) any write whose arguments contain `needle`, and otherwise runs the real
+    /// `task` in this environment's isolated database.
+    #[cfg(unix)]
+    pub fn task_rejecting(&self, needle: &str, message: &str, stream: RejectOn) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let real = Command::new("which")
+            .arg("task")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap();
+        let redirect = match stream {
+            RejectOn::Stdout => "",
+            RejectOn::Stderr => " >&2",
+        };
+        let script = self._tmp.path().join("task-rejecting");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"{message}\"{redirect}; exit 1 ;;\n  esac\ndone\nexec \"{real}\" \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// The captures waiting in `failed/` (not their `.meta.json` sidecars), oldest first.
+    pub fn failed_captures(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(self.state_dir.join("failed")) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                name.ends_with(".txt") || name.ends_with(".wav") || name.ends_with(".items.json")
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// The `.meta.json` sidecar of a saved capture.
+    pub fn failed_meta(&self, capture: &std::path::Path) -> Value {
+        let mut name = capture.file_name().unwrap().to_os_string();
+        name.push(".meta.json");
+        serde_json::from_slice(&fs::read(capture.with_file_name(name)).unwrap()).unwrap()
+    }
+}
+
+/// An OpenAI-compatible chat reply whose message content is `content`.
+pub fn chat_reply(content: &str) -> Value {
+    serde_json::json!({ "choices": [{ "message": { "content": content } }] })
+}

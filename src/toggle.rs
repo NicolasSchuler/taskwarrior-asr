@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::asr::AsrClient;
 use crate::audio::{AudioCapture, AudioCaptureResult};
-use crate::capture_commit::{CaptureOrigin, CaptureReview, commit_capture};
+use crate::capture_commit::{CaptureOrigin, CaptureReview, OriginalAfterFailure, commit_capture};
 use crate::config::Config;
 use crate::context::{
     ResolvedContext, merge_instructions, resolve_context, sync_markdown_if_configured,
@@ -37,7 +37,7 @@ use crate::context::{
 use crate::http::build_http_client;
 use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, StructureOutcome};
-use crate::notify::{send_notification, summarize_committed_items};
+use crate::notify::{send_notification, summarize_commit_failure, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
@@ -1084,28 +1084,31 @@ pub(crate) async fn process_worker_capture(
         Err(failure) => {
             // An uncertain or partially applied transcript cannot be replayed as a unit.
             // Dropping the marked capture keeps it available for reconciliation only.
-            let note = if failure.needs_reconciliation() {
-                drop(in_flight);
-                Some("Check Taskwarrior before manually recovering the original recording.".into())
-            } else if failure.saved_path().is_some() {
-                crate::remove_in_flight(in_flight)
-            } else {
-                if failure.committed.is_none()
-                    && let Some(ref recording) = in_flight
-                {
-                    recording.clear_commit_marker();
+            let note = match failure.original_after_failure() {
+                OriginalAfterFailure::Reconcile => {
+                    drop(in_flight);
+                    Some(
+                        "Check Taskwarrior before manually recovering the original recording."
+                            .into(),
+                    )
                 }
-                Some(preserve_for_retry(
-                    in_flight,
-                    "commit",
-                    no_safety_copy.as_deref(),
-                ))
+                OriginalAfterFailure::Superseded => crate::remove_in_flight(in_flight),
+                OriginalAfterFailure::Keep => {
+                    if let Some(ref recording) = in_flight {
+                        recording.clear_commit_marker();
+                    }
+                    Some(preserve_for_retry(
+                        in_flight,
+                        "commit",
+                        no_safety_copy.as_deref(),
+                    ))
+                }
             };
-            let body = match &note {
+            let logged = match &note {
                 Some(note) => format!("{failure} — {note}"),
                 None => failure.to_string(),
             };
-            log.error(&format!("commit failed: {body}"));
+            log.error(&format!("commit failed: {logged}"));
             metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
             metrics.task_calls += tw.call_count();
             record_perf(
@@ -1113,10 +1116,17 @@ pub(crate) async fn process_worker_capture(
                 cfg.behavior.record_metrics,
                 &metrics.into_record("commit_error"),
             );
-            let notice = WorkerNotice::new(
-                "taskvoice · Taskwarrior error",
-                with_warnings(body, &extra_warnings),
-            );
+            if !failure.committed_items().is_empty()
+                && let Err(err) = sync_markdown_if_configured(ctx, tw)
+            {
+                log.error(&format!("markdown brief sync failed: {err}"));
+            }
+            let (title, summary) = summarize_commit_failure(&failure, ctx.project.as_deref());
+            let body = match &note {
+                Some(note) => format!("{summary} · {note}"),
+                None => summary,
+            };
+            let notice = WorkerNotice::new(&title, with_warnings(body, &extra_warnings));
             let err = anyhow::Error::new(failure);
             return (
                 notice,
@@ -1949,6 +1959,65 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// UX-4: the notification of a partly committed hotkey capture names what was saved, what was
+    /// not, that `retry` has the rest, and Taskwarrior's own reason (printed on stdout only).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_partial_commit_notification_says_what_was_saved_and_where_the_rest_went() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::taskwarrior::task_available_for_tests(
+            "worker_partial_commit_notification_says_what_was_saved_and_where_the_rest_went",
+        ) {
+            return;
+        }
+        let asr = wiremock::MockServer::start().await;
+        let llm = wiremock::MockServer::start().await;
+        mount_transcript(&asr, "email the reviewers and book the train").await;
+        mount(
+            &llm,
+            "/v1/chat/completions",
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": r#"{"items":[
+                    {"kind":"todo","description":"Email the reviewers","tags":[]},
+                    {"kind":"todo","description":"Book the train","tags":[]}
+                ]}"#}}]
+            })),
+        )
+        .await;
+        let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.use_isolated_taskwarrior();
+        let wrapper = harness.state().join("task-rejecting");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Book the train\"*) echo \"Task 2 'Book the train' already started.\"; exit 1 ;;\n  esac\ndone\nexec task \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        harness.tw.task_bin = wrapper;
+
+        let (notice, result) = harness.run().await;
+        assert!(result.is_err());
+        assert_eq!(notice.title, "taskvoice · saved 1 of 2 (paper)");
+        for expected in [
+            "#1 Email the reviewers",
+            "not saved: 1 item(s), kept for `taskvoice retry`",
+            "Task 2 'Book the train' already started.",
+        ] {
+            assert!(
+                notice.body.contains(expected),
+                "{expected}: {}",
+                notice.body
+            );
+        }
+        let saved = list_failed_captures(harness.state());
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            read_failed_items(saved[0].path()).unwrap()[0].description,
+            "Book the train"
+        );
+        assert!(harness.in_flight_dirs().is_empty());
     }
 
     #[tokio::test]
