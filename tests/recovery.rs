@@ -223,7 +223,10 @@ fn timed_out_task_write_only_queues_the_unattempted_suffix() {
         &client,
         &env.state_dir,
         &items,
-        &CommitOptions::default(),
+        &CommitOptions {
+            default_project: Some("paper".into()),
+            ..CommitOptions::default()
+        },
         "text",
         &origin,
         Some("do not replay both"),
@@ -239,7 +242,10 @@ fn timed_out_task_write_only_queues_the_unattempted_suffix() {
         .map(|e| e.unwrap().path())
         .find(|p| p.extension().is_some_and(|ext| ext == "uncertain"))
         .unwrap();
-    assert_eq!(read_failed_items(&evidence).unwrap(), items[..1]);
+    // A person compares this file with Taskwarrior later, so it names the project.
+    let mut landed = items[0].clone();
+    landed.project = Some("paper".into());
+    assert_eq!(read_failed_items(&evidence).unwrap(), [landed]);
     let out = env
         .cmd()
         .args(["retry", "--yes", "--json"])

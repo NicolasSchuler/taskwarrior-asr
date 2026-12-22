@@ -12,8 +12,8 @@ use super::{
     UndoStep, effects, journal, plan::plan_direct,
 };
 use crate::domain::{
-    CommitOptions, CommittedKind, DirectChange, InputError, Operation, PatchField, StructuredItem,
-    TwTask,
+    CommitOptions, CommittedKind, DirectChange, Field, InputError, Operation, PatchField, Priority,
+    StructuredItem, TwTask, tw_timestamp_to_local_iso, tw_utc,
 };
 use crate::planning::plan_batch;
 use crate::taskwarrior::{
@@ -465,7 +465,7 @@ impl TaskwarriorClient {
             let verdict = match &after {
                 // A new task: nobody else has had the chance to annotate it.
                 Some(after) if prior.is_none() => {
-                    if after.annotations.iter().any(|a| effects::has_text(a, note)) {
+                    if after.annotations.iter().any(|a| a.description == note) {
                         WriteVerdict::Applied
                     } else {
                         WriteVerdict::NotApplied
@@ -513,6 +513,10 @@ impl TaskwarriorClient {
                     item.warn("Could not uniquely identify all recorded changes for undo");
                 }
                 item.undo.as_mut().unwrap().steps = steps;
+                let differing = effects::not_as_requested(op, &prior, &after);
+                if !differing.is_empty() {
+                    item.warn(&effects::stored_otherwise(&differing));
+                }
             } else {
                 item.unavailable("Could not verify the resulting task. Undo is unavailable");
             }
@@ -533,7 +537,7 @@ impl TaskwarriorClient {
                 after
                     .annotations
                     .iter()
-                    .any(|annotation| effects::has_text(annotation, note))
+                    .any(|annotation| annotation.description == *note)
             });
             let outcome = if saved {
                 item.annotation.get_or_insert_with(|| note.clone());
@@ -632,6 +636,7 @@ impl TaskwarriorClient {
             if let Some(row) = rows.get(&uuid.to_ascii_lowercase()) {
                 let task = &row.task;
                 item.id = task.id.filter(|id| *id > 0).or(item.id);
+                item.show_stored(task);
                 if row.has_extra_fields() {
                     item.unavailable("Created task has additional native attributes. Automatic deletion is unavailable");
                     continue;
@@ -689,6 +694,47 @@ impl CommittedItem {
             warning.push_str(". ");
         }
         warning.push_str(message);
+    }
+
+    /// Show a new task as it was stored. A value that was requested and is another one now also
+    /// gets a warning; one Taskwarrior's defaults or a hook added to an empty field does not.
+    fn show_stored(&mut self, task: &TwTask) {
+        let mut differing = Vec::new();
+        if self.description != task.description {
+            differing.push(Field::Description.label());
+            self.description.clone_from(&task.description);
+        }
+        if self.project != task.project {
+            if self.project.is_some() {
+                differing.push(Field::Project.label());
+            }
+            self.project.clone_from(&task.project);
+        }
+        for (field, shown, stored) in [
+            (Field::Due, &mut self.due, &task.due),
+            (Field::Wait, &mut self.wait, &task.wait),
+        ] {
+            if shown.as_deref().and_then(tw_utc) != *stored {
+                if shown.is_some() {
+                    differing.push(field.label());
+                }
+                *shown = stored.as_deref().map(tw_timestamp_to_local_iso);
+            }
+        }
+        let priority = task.priority.as_deref();
+        if self.priority.map(|p| p.as_str()) != priority {
+            if self.priority.is_some() {
+                differing.push(Field::Priority.label());
+            }
+            self.priority = priority.and_then(Priority::parse_loose);
+        }
+        if self.tags.iter().any(|tag| !task.tags.contains(tag)) {
+            differing.push("tags");
+            self.tags.clone_from(&task.tags);
+        }
+        if !differing.is_empty() {
+            self.warn(&effects::stored_otherwise(&differing));
+        }
     }
 
     fn unavailable(&mut self, warning: &str) {

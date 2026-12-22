@@ -130,7 +130,7 @@ Review shows the transcript at the top, one card per proposed item, and the keys
 - A skipped item shows `⊘ SKIP`.
 - A field you changed in Review shows `old → new`, such as `due:Mon Dec 28 → Wed Dec 23 · tomorrow`, and a new title shows the old one beneath it.
 - The line above the keys says what <kbd>Enter</kbd> saves, such as `Saves 2 of 3 items.`, and whether the [transcript](#transcript-annotations) goes with the new tasks.
-- Press <kbd>c</kbd> to see the exact `task` commands, and <kbd>?</kbd> for every key.
+- Press <kbd>c</kbd> to see the change as `task` commands, and <kbd>?</kbd> for every key.
 
 ### Commit or skip items
 

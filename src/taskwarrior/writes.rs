@@ -5,7 +5,7 @@
 //! service re-reads the task to decide. Keep the distinction all the way to recovery.
 use super::error::describe_exit_status;
 use super::{TaskwarriorClient, TaskwarriorError as Error};
-use crate::domain::{Field, InputError, Operation, clean_task_text, parse_tw_utc, sanitize_tag};
+use crate::domain::{Operation, clean_task_text};
 use std::process::Output;
 
 /// A write whose `task` process launched and then exited with a non-zero code. Whether the
@@ -125,7 +125,11 @@ pub(crate) struct WriteRun {
 
 impl TaskwarriorClient {
     /// Run a write with `rc.verbose=nothing`, `input` on its standard input when given.
-    fn run_write(&self, args: &[String], input: Option<Vec<u8>>) -> Result<WriteRun, Error> {
+    pub(super) fn run_write(
+        &self,
+        args: &[String],
+        input: Option<Vec<u8>>,
+    ) -> Result<WriteRun, Error> {
         let mut argv = Vec::with_capacity(args.len() + 1);
         argv.push("rc.verbose=nothing".to_owned());
         argv.extend_from_slice(args);
@@ -152,6 +156,7 @@ impl TaskwarriorClient {
     }
 }
 
+use super::edit::Edit;
 use super::{BuiltItemCommand, operation_command};
 
 pub(crate) struct WriteReceipt {
@@ -165,7 +170,8 @@ pub(crate) struct WriteReceipt {
 
 impl TaskwarriorClient {
     /// Write `operation`: a new task or finding together with its notes in one `task import`
-    /// ([`super::import`]), any other change with its own command.
+    /// ([`super::import`]), any other change with its own command, or through an import where
+    /// the command line would alter a value ([`super::edit`]).
     pub(crate) fn apply_operation(&self, operation: &Operation) -> Result<WriteReceipt, Error> {
         let command = operation_command(operation);
         if operation.target().is_none() {
@@ -186,142 +192,17 @@ impl TaskwarriorClient {
                 failed,
             });
         }
-        let WriteRun { failed, .. } = self.run_write(&command.args, None)?;
+        let failed = match operation {
+            Operation::Update { target, patch, .. } => {
+                self.write_edit(target, &Edit::from_patch(patch)?)?
+            }
+            Operation::Annotate { target, note } => self.attach_note(target, note)?,
+            _ => self.run_write(&command.args, None)?.failed,
+        };
         Ok(WriteReceipt {
             command,
             uuid: operation.target().map(str::to_owned),
             failed,
         })
-    }
-
-    /// Add an annotation. `Ok(Some(_))`: `task` exited non-zero, so the caller must check the
-    /// task for the note.
-    pub(crate) fn attach_note(&self, uuid: &str, text: &str) -> Result<Option<FailedExit>, Error> {
-        let run = self.run_write(
-            &[
-                uuid.to_owned(),
-                "annotate".into(),
-                "--".into(),
-                text.to_owned(),
-            ],
-            None,
-        )?;
-        Ok(run.failed)
-    }
-}
-
-/// A single modify invocation for all field and tag changes, plus a separate
-/// denotate command. Accept only valid persisted values as command arguments.
-#[derive(Default)]
-pub(crate) struct Restoration {
-    pub fields: Vec<(Field, Option<String>)>,
-    pub tags: Vec<(String, bool)>,
-    pub annotation: Option<String>,
-}
-
-/// Whether a native Taskwarrior project name can be safely passed back as a single
-/// `project:<value>` argument without whitespace, control characters, quotes, or parens.
-pub(crate) fn is_safe_restorable_project(raw: &str) -> bool {
-    !raw.is_empty()
-        && !raw.starts_with('-')
-        && raw
-            .chars()
-            .all(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '"' | '\'' | '(' | ')'))
-}
-
-impl Restoration {
-    fn modify_args(&self, uuid: &str) -> Result<Option<Vec<String>>, Error> {
-        if self.fields.is_empty() && self.tags.is_empty() {
-            return Ok(None);
-        }
-        let mut args = vec![uuid.to_owned(), "modify".into()];
-        let mut title = None;
-        for (field, value) in &self.fields {
-            let text = value.as_deref().unwrap_or_default();
-            let date = value.is_none() || parse_tw_utc(text).is_some();
-            let key = match field {
-                Field::Status if matches!(text, "pending" | "waiting" | "deleted") => "status",
-                Field::Start if date => "start",
-                Field::Due if date => "due",
-                Field::Wait if date => "wait",
-                Field::Priority if matches!(text, "" | "H" | "M" | "L") => "priority",
-                Field::Project if value.is_none() || is_safe_restorable_project(text) => "project",
-                // An older value may hold control characters that make `task export` invalid
-                // JSON; restore the cleaned text instead.
-                Field::Description
-                    if !clean_task_text(text).trim().is_empty() && !text.contains('\0') =>
-                {
-                    title = Some(clean_task_text(text).trim().to_owned());
-                    continue;
-                }
-                _ => {
-                    return Err(Error::Conflict {
-                        uuid: uuid.to_owned(),
-                        id: None,
-                        reason: format!(
-                            "Cannot safely restore the recorded {} value",
-                            field.label()
-                        ),
-                    });
-                }
-            };
-            args.push(format!("{key}:{text}"));
-        }
-        for (name, add) in &self.tags {
-            if sanitize_tag(name).as_deref() != Some(name.as_str()) {
-                return Err(InputError::InvalidFilter {
-                    field: "tag",
-                    raw: name.clone(),
-                }
-                .into());
-            }
-            args.push(format!("{}{name}", if *add { '+' } else { '-' }));
-        }
-        if let Some(title) = title {
-            args.extend(["--".into(), title]);
-        }
-        Ok(Some(args))
-    }
-}
-
-/// What [`TaskwarriorClient::restore_fields`] did.
-pub(crate) enum Restored {
-    /// No field or tag needed restoring.
-    Nothing,
-    /// Restored (or, in a preview, would restore). `Some` when `task` exited non-zero, so the
-    /// caller must check the task.
-    Changed(Option<FailedExit>),
-}
-
-impl TaskwarriorClient {
-    /// Validate in both modes. Actual changes use a single modify invocation.
-    pub(crate) fn restore_fields(
-        &self,
-        uuid: &str,
-        restore: &Restoration,
-        preview: bool,
-    ) -> Result<Restored, Error> {
-        let Some(args) = restore.modify_args(uuid)? else {
-            return Ok(Restored::Nothing);
-        };
-        if preview {
-            return Ok(Restored::Changed(None));
-        }
-        Ok(Restored::Changed(self.run_write(&args, None)?.failed))
-    }
-
-    /// Remove an annotation. `Ok(Some(_))`: `task` exited non-zero, so the caller must check the
-    /// task.
-    pub(crate) fn remove_note(&self, uuid: &str, text: &str) -> Result<Option<FailedExit>, Error> {
-        let run = self.run_write(
-            &[
-                uuid.to_owned(),
-                "denotate".into(),
-                "--".into(),
-                text.to_owned(),
-            ],
-            None,
-        )?;
-        Ok(run.failed)
     }
 }

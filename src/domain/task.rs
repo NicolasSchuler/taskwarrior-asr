@@ -164,6 +164,22 @@ pub fn parse_tw_utc(raw: &str) -> Option<DateTime<Utc>> {
         .map(|naive| Utc.from_utc_datetime(&naive))
 }
 
+/// A planned due or wait date as Taskwarrior stores it: local `YYYY-MM-DDTHH:MM:SS` (what `due:`
+/// would read in the local time zone), UTC `YYYY-MM-DDTHH:MM:SSZ`, or already compact. `None` when
+/// it is none of these. Planning has refused local times that don't exist and turned ambiguous
+/// ones into UTC ([`crate::domain::normalize_due`]).
+pub(crate) fn tw_utc(raw: &str) -> Option<String> {
+    let naive = |text: &str| NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S").ok();
+    parse_tw_utc(raw)
+        .or_else(|| match raw.strip_suffix('Z') {
+            Some(utc) => naive(utc).map(|time| Utc.from_utc_datetime(&time)),
+            None => naive(raw)
+                .and_then(|time| Local.from_local_datetime(&time).earliest())
+                .map(|local| local.with_timezone(&Utc)),
+        })
+        .map(|date| date.format(TW_UTC_FORMAT).to_string())
+}
+
 /// Convert Taskwarrior compact UTC timestamp (`20261211T225959Z`) to local ISO `YYYY-MM-DDTHH:MM:SS`.
 pub fn tw_timestamp_to_local_iso(raw: &str) -> String {
     if let Some(dt_utc) = parse_tw_utc(raw) {
@@ -173,4 +189,32 @@ pub fn tw_timestamp_to_local_iso(raw: &str) -> String {
             .to_string();
     }
     raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_dates_become_the_utc_time_taskwarrior_would_store() {
+        let local = Local
+            .from_local_datetime(
+                &NaiveDateTime::parse_from_str("2027-06-23T23:59:59", "%Y-%m-%dT%H:%M:%S").unwrap(),
+            )
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc)
+            .format(TW_UTC_FORMAT)
+            .to_string();
+        assert_eq!(tw_utc("2027-06-23T23:59:59").unwrap(), local);
+        assert_eq!(
+            tw_utc("2027-06-23T23:59:59Z").as_deref(),
+            Some("20270623T235959Z")
+        );
+        assert_eq!(
+            tw_utc("20270623T235959Z").as_deref(),
+            Some("20270623T235959Z")
+        );
+        assert_eq!(tw_utc("tomorrow"), None);
+    }
 }

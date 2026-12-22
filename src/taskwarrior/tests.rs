@@ -1209,7 +1209,7 @@ fn completed_since_passes_its_cutoff_to_taskwarrior_with_a_day_of_margin() {
     let args: Vec<&str> = args.lines().collect();
     let filter = "(end.after:1796731200 or entry.after:1796731200)";
     assert!(args.contains(&"status:completed"), "{args:?}");
-    assert!(args.contains(&"+finding"), "{args:?}");
+    assert!(args.contains(&"tags.has:'finding'"), "{args:?}");
     assert_eq!(args[args.len() - 2..], [filter, "export"], "{args:?}");
 
     // Older lookbacks can predate the range of native date expressions.
