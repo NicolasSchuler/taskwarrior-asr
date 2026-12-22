@@ -74,6 +74,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `behavior.annotate_transcript` | Stop adding the raw transcript to new tasks and findings from captures |
 | `behavior.notify` | Turn desktop notifications off |
 | `behavior.notify_task_text` | Show task descriptions in notifications, not only task numbers and counts. See [Notifications](privacy.md#notifications) |
+| `behavior.on_event` | Run your own command when a recording starts or stops and when a capture is committed or fails, for a status bar. Only in your config file. See [Show the recording in a status bar](integrations.md#show-the-recording-in-a-status-bar) |
 | `behavior.remember_spellings` | Stop sending the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add`, without deleting them |
 | `meeting.dir` | Save meeting summaries in a folder of your choice |
 

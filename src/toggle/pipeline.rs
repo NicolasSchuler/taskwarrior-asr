@@ -23,7 +23,10 @@ use crate::domain::{CommitOptions, StructuredItem};
 use crate::history::UndoBatch;
 use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
-use crate::notify::{saved_with_warning_note, summarize_commit_failure, summarize_committed_items};
+use crate::notify::{
+    Event, EventKind, emit_event, saved_with_warning_note, summarize_commit_failure,
+    summarize_committed_items,
+};
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, Warming};
 use crate::recovery::store::{CaptureStage, save_failed_transcript_with_meta};
@@ -96,10 +99,23 @@ pub(crate) async fn process_worker_capture(
         warnings: Vec::new(),
         copy: None,
         no_safety_copy: None,
+        written: None,
     };
-    match run.steps(clients, audio).await {
+    let ended = match run.steps(clients, audio).await {
         Ok(ended) | Err(ended) => ended,
+    };
+    // A silent recording ends without an event: `recording_stopped` already said it ended.
+    let event = match (&ended.1, run.written) {
+        (Err(_), _) => Some((EventKind::Failed, None)),
+        (Ok(()), Some((kind, count))) => Some((kind, Some(count))),
+        (Ok(()), None) => None,
+    };
+    if let Some((kind, count)) = event {
+        let event = Event::new(kind, "hotkey", job.ctx.project.as_deref());
+        let event = count.map_or(event, |n| event.with_count(n));
+        emit_event(&job.cfg.behavior.on_event, &event);
     }
+    ended
 }
 
 /// The state one capture carries through the steps.
@@ -114,6 +130,8 @@ struct Pipeline<'a, 'l> {
     copy: Option<InFlightCapture>,
     /// Why there is no copy, when making one failed.
     no_safety_copy: Option<String>,
+    /// What reached Taskwarrior (or the inbox) and how many changes, for the event command.
+    written: Option<(EventKind, usize)>,
 }
 
 impl Pipeline<'_, '_> {
@@ -565,6 +583,7 @@ impl Pipeline<'_, '_> {
             self.warnings.push(note);
         }
         self.metrics.items = batch.items.len();
+        self.written = Some((EventKind::Committed, batch.items.len()));
         let ids: Vec<String> = batch
             .items
             .iter()

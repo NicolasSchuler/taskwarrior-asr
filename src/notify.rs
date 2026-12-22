@@ -1,4 +1,5 @@
-//! Desktop notifications.
+//! What taskvoice reports outside the terminal: desktop notifications, and the user's own event
+//! command (`behavior.on_event`).
 //!
 //! A desktop notification goes to one [`Notifier`]: Kitty OSC 99 when running in Kitty outside
 //! tmux, otherwise `osascript` on macOS or `notify-send` on Linux (nothing on other systems). They
@@ -9,6 +10,10 @@
 //!
 //! Summaries never carry task text or transcripts unless the user opted in with
 //! `behavior.notify_task_text`: a notification can end up in the system's notification history.
+//!
+//! An [`Event`] runs the command in `behavior.on_event` (argv, no shell) with the event's kind,
+//! project, count and source in `TASKVOICE_*` variables and nothing else, detached and never
+//! waited for, so a slow or failing command cannot hold up or break a capture.
 
 use std::process::{Command, Stdio};
 
@@ -143,6 +148,112 @@ pub fn send_test_notification(title: &str, body: &str) -> Result<Notifier, Strin
         Ok(status) => Err(format!("`{program}` failed ({status})")),
         Err(err) => Err(format!("could not run `{program}` ({err})")),
     }
+}
+
+/// What happened, for the user's `behavior.on_event` command (`TASKVOICE_EVENT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// The microphone opened for a capture.
+    RecordingStarted,
+    /// The recording ended (the capture is now transcribed and structured).
+    RecordingStopped,
+    /// Changes were written to Taskwarrior (`TASKVOICE_COUNT` of them).
+    Committed,
+    /// A capture ended without writing everything it meant to.
+    Failed,
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RecordingStarted => "recording_started",
+            Self::RecordingStopped => "recording_stopped",
+            Self::Committed => "committed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One event for the `behavior.on_event` command. Only these fields reach it: never task text,
+/// transcripts, instructions or paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Event<'a> {
+    pub kind: EventKind,
+    /// The capture's project (`TASKVOICE_PROJECT`, empty when it has none).
+    pub project: Option<&'a str>,
+    /// How many changes were committed or queued (`TASKVOICE_COUNT`), when that is known.
+    pub count: Option<usize>,
+    /// What made the capture (`TASKVOICE_SOURCE`): `hotkey`, `record`, `text`, `retry`, `inbox`
+    /// or `import`.
+    pub source: &'a str,
+}
+
+impl<'a> Event<'a> {
+    pub fn new(kind: EventKind, source: &'a str, project: Option<&'a str>) -> Self {
+        Self {
+            kind,
+            project,
+            count: None,
+            source,
+        }
+    }
+
+    pub fn with_count(self, count: usize) -> Self {
+        Self {
+            count: Some(count),
+            ..self
+        }
+    }
+
+    /// The variables the command gets, in addition to the environment taskvoice runs in.
+    fn variables(&self) -> [(&'static str, String); 4] {
+        [
+            ("TASKVOICE_EVENT", self.kind.as_str().to_string()),
+            (
+                "TASKVOICE_PROJECT",
+                self.project.unwrap_or_default().to_string(),
+            ),
+            (
+                "TASKVOICE_COUNT",
+                self.count.map(|n| n.to_string()).unwrap_or_default(),
+            ),
+            ("TASKVOICE_SOURCE", self.source.to_string()),
+        ]
+    }
+}
+
+/// Run the user's `behavior.on_event` command (`argv`, from their own config file only) for
+/// `event`: without a shell, in a session of its own so a closing terminal does not end it, with
+/// no input or output, and never waited for. Nothing happens when `argv` is empty; a command
+/// that cannot start is ignored.
+pub fn emit_event(argv: &[String], event: &Event<'_>) {
+    if let Some(mut cmd) = event_command(argv, event, std::env::vars_os()) {
+        crate::process::detach_from_terminal(&mut cmd);
+        spawn_and_forget(&mut cmd);
+    }
+}
+
+/// The command for `event`: `argv` with the `inherited` environment minus every `TASKVOICE_*`
+/// variable (the hotkey worker's carry the capture's instructions, and keys can be set that
+/// way), plus the event's own variables. `None` when `argv` names no program.
+fn event_command(
+    argv: &[String],
+    event: &Event<'_>,
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Option<Command> {
+    let (program, args) = argv.split_first()?;
+    if program.trim().is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args).env_clear();
+    cmd.envs(
+        inherited
+            .into_iter()
+            .filter(|(name, _)| !name.to_string_lossy().starts_with("TASKVOICE_")),
+    );
+    cmd.envs(event.variables());
+    Some(cmd)
 }
 
 /// The marker a notification shows for a committed item: its kind and task number.
@@ -738,5 +849,83 @@ mod tests {
                 .any(|b| b.contains("http://asr.example:8081"))
         );
         assert!(described.iter().any(|b| b.contains("/cfg/config.toml")));
+    }
+
+    /// The event command gets the event, project, count and source, and is never waited for.
+    #[cfg(unix)]
+    #[test]
+    fn the_event_command_gets_four_variables_and_runs_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.txt");
+        let go = dir.path().join("go");
+        // The command waits (at most a minute) until the test lets it go, so a caller that
+        // waited for it would never see it finish.
+        let script = format!(
+            "i=0; while [ ! -f '{go}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; \
+             env | grep '^TASKVOICE_' > '{out}.part' && mv '{out}.part' '{out}'",
+            go = go.display(),
+            out = out.display()
+        );
+        let argv = vec!["/bin/sh".to_string(), "-c".to_string(), script];
+        let event = Event::new(EventKind::Committed, "hotkey", Some("paper")).with_count(3);
+        emit_event(&argv, &event);
+        assert!(!out.exists(), "emit_event waited for the command");
+        std::fs::write(&go, "").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !out.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let env = std::fs::read_to_string(&out).unwrap();
+        let mut lines: Vec<&str> = env.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            [
+                "TASKVOICE_COUNT=3",
+                "TASKVOICE_EVENT=committed",
+                "TASKVOICE_PROJECT=paper",
+                "TASKVOICE_SOURCE=hotkey",
+            ]
+        );
+        // Nothing to run, or a program that does not exist: nothing happens.
+        emit_event(&[], &event);
+        emit_event(&["/nonexistent/taskvoice-hook".to_string()], &event);
+    }
+
+    /// The worker's environment carries the capture's instructions (and may carry keys): none of
+    /// taskvoice's own variables reach the command, the rest of the environment does.
+    #[test]
+    fn the_event_command_never_inherits_taskvoice_variables() {
+        let inherited = [
+            ("PATH", "/usr/bin"),
+            ("TASKVOICE_WORKER_INSTRUCTIONS", "Call Marta"),
+            ("TASKVOICE_LLM_API_KEY", "sk-private"),
+            ("TASKVOICE_EVENT", "forged"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        let event = Event::new(EventKind::Failed, "voice", None);
+        let cmd = event_command(&["hook".to_string()], &event, inherited).unwrap();
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let value = |name: &str| {
+            envs.iter()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| v.clone())
+        };
+        assert_eq!(value("PATH").as_deref(), Some("/usr/bin"));
+        assert_eq!(value("TASKVOICE_EVENT").as_deref(), Some("failed"));
+        assert_eq!(value("TASKVOICE_PROJECT").as_deref(), Some(""));
+        assert_eq!(value("TASKVOICE_COUNT").as_deref(), Some(""));
+        assert_eq!(value("TASKVOICE_SOURCE").as_deref(), Some("voice"));
+        assert_eq!(value("TASKVOICE_WORKER_INSTRUCTIONS"), None);
+        assert_eq!(value("TASKVOICE_LLM_API_KEY"), None);
+        assert!(event_command(&[" ".to_string()], &event, []).is_none());
     }
 }

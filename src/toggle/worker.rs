@@ -17,7 +17,7 @@ use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio};
 use crate::capture_commit::CaptureOrigin;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
-use crate::notify::send_notification;
+use crate::notify::{Event, EventKind, emit_event, send_notification};
 use crate::perf::RunMetrics;
 use crate::providers::{Providers, WarmUp};
 use crate::state::{LockGuard, try_acquire_exclusive_lock};
@@ -187,7 +187,7 @@ pub(super) async fn run_capture_worker_with(
             "could not handle the stop signal, so a second hotkey press would lose the recording; not recording",
         );
         let text = format!("{err:#}");
-        give_up(&mut log, notify_enabled, CAPTURE_ERROR, &text, &text);
+        give_up(&mut log, &run, CAPTURE_ERROR, &text, &text);
         err
     })?;
 
@@ -211,7 +211,7 @@ pub(super) async fn run_capture_worker_with(
         }
         Err(err) => {
             let text = format!("{err:#}");
-            give_up(&mut log, notify_enabled, CAPTURE_ERROR, &text, &text);
+            give_up(&mut log, &run, CAPTURE_ERROR, &text, &text);
             return Err(err);
         }
     };
@@ -221,13 +221,7 @@ pub(super) async fn run_capture_worker_with(
     let capture = open_microphone().map_err(|err| {
         let body = err.to_string();
         let logged = format!("microphone error: {body}");
-        give_up(
-            &mut log,
-            notify_enabled,
-            "taskvoice · mic error",
-            &logged,
-            &body,
-        );
+        give_up(&mut log, &run, "taskvoice · mic error", &logged, &body);
         anyhow::Error::from(err)
     })?;
     let device_name = capture.device_name.clone();
@@ -251,15 +245,18 @@ pub(super) async fn run_capture_worker_with(
         // The PID itself is already published, so the worker can still be stopped.
         log.error(&format!("{err:#}; `toggle` may report the start late"));
     }
+    let event = |kind| Event::new(kind, "hotkey", ctx.project.as_deref());
+    emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStarted));
 
     // Record until a stop signal, the length cap, or a lost microphone stream.
     let stop_reason = wait_for_stop_or_limit(&capture, &mut signals).await;
     log.info(&format!("recording stopped ({stop_reason})"));
+    emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
 
     let raw_audio = capture.stop_raw().map_err(|err| {
         let body = err.to_string();
         let logged = format!("capture error: {body}");
-        give_up(&mut log, notify_enabled, CAPTURE_ERROR, &logged, &body);
+        give_up(&mut log, &run, CAPTURE_ERROR, &logged, &body);
         anyhow::Error::from(err)
     })?;
 
@@ -275,13 +272,7 @@ pub(super) async fn run_capture_worker_with(
     let enc_t0 = Instant::now();
     let audio = encode_recording(raw_audio).await.map_err(|err| {
         let logged = format!("could not encode the recording: {err:#}");
-        give_up(
-            &mut log,
-            notify_enabled,
-            CAPTURE_ERROR,
-            &logged,
-            &err.to_string(),
-        );
+        give_up(&mut log, &run, CAPTURE_ERROR, &logged, &err.to_string());
         err
     })?;
     metrics.ms.encode = Some(enc_t0.elapsed().as_millis() as u64);
@@ -330,10 +321,13 @@ fn open_worker_log(run: &WorkerRun<'_>) -> WorkerLog {
     log
 }
 
-/// Log a failure that ends the worker before transcription and say so in a notification.
-fn give_up(log: &mut WorkerLog, notify_enabled: bool, title: &str, logged: &str, body: &str) {
+/// Log a failure that ends the worker before transcription, say so in a notification and tell
+/// the event command.
+fn give_up(log: &mut WorkerLog, run: &WorkerRun<'_>, title: &str, logged: &str, body: &str) {
     log.error(logged);
-    send_notification(notify_enabled, title, body);
+    send_notification(run.notify_enabled, title, body);
+    let event = Event::new(EventKind::Failed, "hotkey", run.explicit_project);
+    emit_event(&run.cfg.behavior.on_event, &event);
 }
 
 /// Resolve the repository context while already recording: project, merged instructions (all

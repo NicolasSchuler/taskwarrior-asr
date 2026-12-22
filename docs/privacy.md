@@ -83,6 +83,10 @@ Set `behavior.notify_task_text = true` to see the descriptions, the meeting's ti
 
 Use `--no-notify` for one run or set `behavior.notify = false` in [your config](configuration.md). See [when notifications appear](integrations.md#desktop-notifications).
 
+## Your event command
+
+`behavior.on_event` runs a command you chose ([details](integrations.md#show-the-recording-in-a-status-bar)). taskvoice reads it only from your own config file: not from a repository's `.taskvoice.toml` and not from an environment variable, so a repository you open cannot make taskvoice run a program. `taskvoice config` shows only the program's name and how many arguments follow it. The command gets the event, the project name, a count and the source of the capture, never task text, your words, an error message, a path or a key; taskvoice removes its own `TASKVOICE_*` variables (such as a capture's instructions) from the command's environment.
+
 ## What is stored on your machine
 
 - **Taskwarrior** stores tasks and findings. Undo history also holds copies of what changed.
@@ -109,7 +113,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `worker.log` | What the hotkey worker did: steps, counts, exit codes and paths. Never transcripts, task text, instructions, keys or Taskwarrior's own messages | Trimmed automatically |
 | `tmp/` | Drafts from the Review screen's editor | Deleted after editing. A draft that failed to parse is kept and deleted automatically later |
 | `status_cooldown/` | Timestamps for `status --cooldown` | Never |
-| `capture.pid` | Exists only while a hotkey recording runs | Removed when the recording ends. A leftover one is removed by the next `toggle` |
+| `capture.pid` | Exists only while a hotkey recording runs: the worker's process ID, when it started, its project and folder. `capture.lock` holds the same while the recording runs, and `status` reads it | Removed when the recording ends. A leftover one is removed by the next `toggle` |
 | `*.lock` | Small files that keep parallel runs from clashing | Never |
 
 Each leaf directory taskvoice creates inside its state directory is private to your user (`0700`) and its files are readable only by you (`0600`), except the `status_cooldown/` stamps, which rely on their private folder. Files written outside it (`sync_markdown`, a repository's `meetings_dir`, a custom `meeting.dir`, or an explicit `-o PATH`) follow your process umask when new and preserve existing Unix permission bits on replacement.

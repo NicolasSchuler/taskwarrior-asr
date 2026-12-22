@@ -1,7 +1,7 @@
 //! Record or load audio, transcribe it, and route text through structuring and Review.
 
 use super::commit::{
-    CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize,
+    CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize, emit_capture_event,
     keep_unstructured_capture,
 };
 use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
@@ -23,7 +23,7 @@ use crate::context::{ResolvedContext, merge_instructions, resolve_context};
 use crate::domain::CommitOptions;
 use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
-use crate::notify::send_notification;
+use crate::notify::{self, EventKind, emit_event, send_notification};
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, WarmUp, Warming};
 use crate::recovery::store::CaptureStage;
@@ -184,11 +184,15 @@ pub(crate) async fn run_voice_flow(
                 // outlasts the recording and transcription.
                 let (ctx, handle) =
                     resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
+                let event = |kind| notify::Event::new(kind, source.label(), ctx.project.as_deref());
+                emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStarted));
 
                 // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
                 let out = tokio::task::block_in_place(|| {
                     capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
-                })?;
+                });
+                emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
+                let out = out?;
                 (ctx, out, handle, Some(device_name), warming)
             };
         metrics.project = ctx.project.clone();
@@ -473,6 +477,7 @@ pub(super) async fn process_recording(
         }
         Err(err) => {
             prefetch_handle.abort();
+            emit_capture_event(&execution, EventKind::Failed, None);
             let failure = preserve_in_flight(in_flight, CaptureStage::Asr, no_safety_copy, err);
             let _ = renderer.clear();
             guard.restore();

@@ -27,6 +27,7 @@ use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
+use crate::toggle::{RecordingNow, current_recording};
 use crate::ui::views::{
     DigestReport, RenderEnv, TodayView, render_digest_markdown, render_findings_table,
     render_today_frame,
@@ -357,6 +358,7 @@ pub fn run_status_flow(
     let now = Utc::now();
     let (ready_tasks, waiting) = export_open_tasks_split(&tw, scope_project, now)?;
     let failed_captures = count_failed_captures(state_dir);
+    let recording = current_recording(state_dir);
 
     let mut active = 0usize;
     let mut overdue = 0usize;
@@ -394,16 +396,26 @@ pub fn run_status_flow(
                 "stale": stale,
                 "waiting": waiting,
                 "failed_captures": failed_captures,
+                "recording": RecordingNow::json(recording.as_ref()),
             }))?
         )?;
         return Ok(());
     }
 
     if args.oneline {
-        if cooldown_secs > 0 && active == 0 && overdue == 0 && ready == 0 && failed_captures == 0 {
+        if cooldown_secs > 0
+            && active == 0
+            && overdue == 0
+            && ready == 0
+            && failed_captures == 0
+            && recording.is_none()
+        {
             return Ok(());
         }
         let mut parts = Vec::new();
+        if recording.is_some() {
+            parts.push(style::red(ui.stdout_color, "● recording"));
+        }
         if active > 0 {
             parts.push(style::green(ui.stdout_color, &format!("▶ {active} active")));
         }
@@ -443,6 +455,19 @@ pub fn run_status_flow(
     writeln!(io::stdout().lock(), "  ready:   {ready}")?;
     writeln!(io::stdout().lock(), "  stale:   {stale} (≥14d untouched)")?;
     writeln!(io::stdout().lock(), "  waiting: {waiting}")?;
+    if let Some(rec) = &recording {
+        let since = rec.since.with_timezone(&Local).format("%H:%M");
+        let project = rec
+            .project
+            .as_deref()
+            .map(|p| format!(" for {}", sanitize_display_text(p)))
+            .unwrap_or_default();
+        writeln!(
+            io::stdout().lock(),
+            "  {} recording{project} since {since} (taskvoice toggle stops it)",
+            style::red(ui.stdout_color, "●")
+        )?;
+    }
     if let Some(hint) = failed_captures_hint(failed_captures) {
         writeln!(
             io::stdout().lock(),

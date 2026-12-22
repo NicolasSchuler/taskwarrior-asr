@@ -44,6 +44,26 @@ Choose how to start a capture from your keyboard and where to see the result.
 
 If a hotkey capture fails, [check for a saved capture](undo-and-retry.md#when-something-fails) before repeating it. `taskvoice doctor` shows the last error the hotkey worker logged.
 
+### Show the recording in a status bar
+
+`taskvoice status --json` has a `recording` object: `{"active": false}`, or while a hotkey recording runs `active`, its `project`, `since` (when it started) and `mic_open`. `status --oneline` starts with `● recording` then.
+
+To react at once instead of polling, set `behavior.on_event` in [your config file](configuration.md) to a command. taskvoice runs it, without a shell and without waiting for it, when a recording starts or stops and when a capture is committed or fails, with these variables:
+
+| Variable | Value |
+| --- | --- |
+| `TASKVOICE_EVENT` | `recording_started`, `recording_stopped`, `committed` or `failed` |
+| `TASKVOICE_PROJECT` | The capture's project, empty when it has none |
+| `TASKVOICE_COUNT` | How many changes were committed, empty for the other events |
+| `TASKVOICE_SOURCE` | `hotkey`, `voice` (`taskvoice` or `record`), `text` or `retry` |
+
+```toml
+[behavior]
+on_event = ["sketchybar", "--trigger", "taskvoice"]
+```
+
+The command gets nothing else from taskvoice: never task text, your words or an error message, and none of the other `TASKVOICE_*` variables of the environment taskvoice runs in ([privacy](privacy.md#your-event-command)). A command that is missing, slow or fails changes nothing about the capture. A silent recording sends only the two recording events.
+
 ## Kitty overlay
 
 In the [Kitty](https://sw.kovidgoyal.net/kitty/) terminal, a key can open taskvoice in an overlay on top of the current window. The overlay starts in that window's directory, so captures go to that window's repository.

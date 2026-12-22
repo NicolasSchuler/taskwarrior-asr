@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::process::is_valid_signal_pid;
+use crate::process::{is_valid_signal_pid, process_is_alive};
 use crate::state::{ensure_private_dir, try_acquire_exclusive_lock, write_private_file_atomic};
 
 /// Environment variable that carries the per-invocation `--instructions` / `--focus` text from
@@ -139,6 +139,45 @@ pub fn is_capture_lock_held(lock_file: &Path) -> bool {
         return false;
     }
     matches!(try_acquire_exclusive_lock(lock_file), Ok(None))
+}
+
+/// A hotkey recording in progress, as `status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordingNow {
+    /// The capture's project, once the worker has resolved it.
+    pub project: Option<String>,
+    /// When the worker started.
+    pub since: DateTime<Utc>,
+    /// The microphone is open (it can take a moment after the start).
+    pub mic_open: bool,
+}
+
+impl RecordingNow {
+    /// The `recording` object of `status --json`: `{"active": false}` when nothing records.
+    pub(crate) fn json(now: Option<&Self>) -> serde_json::Value {
+        match now {
+            None => serde_json::json!({ "active": false }),
+            Some(rec) => serde_json::json!({
+                "active": true,
+                "project": rec.project,
+                "since": rec.since.to_rfc3339(),
+                "mic_open": rec.mic_open,
+            }),
+        }
+    }
+}
+
+/// The hotkey recording in progress: the record a live worker published in `capture.lock`
+/// (written as it takes the lock, cleared as soon as its recording stops). Read only, and it
+/// never tries the lock itself, so polling `status` cannot make a starting worker believe
+/// another one is recording.
+pub(crate) fn current_recording(state_dir: &Path) -> Option<RecordingNow> {
+    let rec = inspect_lock_payload(&default_lock_file(state_dir), process_is_alive)?;
+    Some(RecordingNow {
+        project: rec.project,
+        since: rec.started_at,
+        mic_open: rec.mic_open,
+    })
 }
 
 /// The global flags `toggle` passes on to the capture it starts.

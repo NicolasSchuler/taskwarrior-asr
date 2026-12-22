@@ -260,6 +260,34 @@ fn pid_record(pid: u32) -> CapturePidRecord {
     }
 }
 
+/// A `behavior.on_event` command that appends each event's `TASKVOICE_*` variables, sorted, as
+/// one line to `dir/events.log`.
+fn event_recorder(dir: &Path) -> Vec<String> {
+    let log = dir.join("events.log");
+    let script = format!(
+        "printf '%s\\n' \"$(env | grep '^TASKVOICE_' | sort | tr '\\n' ' ')\" >> '{}'",
+        log.display()
+    );
+    vec!["/bin/sh".into(), "-c".into(), script]
+}
+
+/// The events [`event_recorder`] saw, sorted, waiting up to a minute for `count` of them.
+fn recorded_events(dir: &Path, count: usize) -> Vec<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut events: Vec<String> = fs::read_to_string(dir.join("events.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect();
+        if events.len() >= count || std::time::Instant::now() > deadline {
+            events.sort();
+            return events;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A process this test owns, standing in for a recording worker that a toggle press stops.
 #[cfg(unix)]
 fn spawn_stand_in_worker() -> std::process::Child {
@@ -405,6 +433,8 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
     let mut cfg = Config::default();
     cfg.behavior.auto_detect_repo = false;
     let instructions = "private instruction words";
+    let events = TempDir::new().unwrap();
+    cfg.behavior.on_event = event_recorder(events.path());
     let run = WorkerRun {
         capture: WorkerCapture {
             instructions: Some(instructions),
@@ -442,6 +472,17 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
     assert!(!log.contains(instructions), "{log}");
     // Nothing was recorded, so nothing is offered for retry.
     assert_eq!(count_failed_captures(state), 0);
+    // FEAT-19: the event command heard each step, with only the documented variables (not even
+    // this test's own `TASKVOICE_TEST_WORKER_CHILD`).
+    let project = "TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey";
+    assert_eq!(
+        recorded_events(events.path(), 3),
+        [
+            format!("TASKVOICE_COUNT= TASKVOICE_EVENT=failed {project}"),
+            format!("TASKVOICE_COUNT= TASKVOICE_EVENT=recording_started {project}"),
+            format!("TASKVOICE_COUNT= TASKVOICE_EVENT=recording_stopped {project}"),
+        ]
+    );
 }
 
 #[cfg(unix)]
@@ -1212,9 +1253,17 @@ async fn worker_commits_a_capture_and_leaves_nothing_behind() {
     let mut harness = WorkerHarness::new(&asr, &llm);
     harness.use_isolated_taskwarrior();
     harness.cfg.behavior.record_metrics = true;
+    let events = TempDir::new().unwrap();
+    harness.cfg.behavior.on_event = event_recorder(events.path());
 
     let (notice, result) = harness.run().await;
     result.unwrap();
+    assert_eq!(
+        recorded_events(events.path(), 1),
+        [
+            "TASKVOICE_COUNT=1 TASKVOICE_EVENT=committed TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey"
+        ]
+    );
     let metrics = crate::perf::load_perf_records(harness.state());
     // The worker has no Review cards. Only pending, projects and tags precede commit.
     assert_eq!(metrics[0].task_calls, 3 + harness.tw.call_count());
@@ -1254,11 +1303,17 @@ async fn worker_asr_failure_leaves_a_retryable_capture_and_a_log_entry() {
         wiremock::ResponseTemplate::new(400),
     )
     .await;
-    let harness = WorkerHarness::new(&asr, &llm);
+    let mut harness = WorkerHarness::new(&asr, &llm);
+    let events = TempDir::new().unwrap();
+    harness.cfg.behavior.on_event = event_recorder(events.path());
 
     let (notice, result) = harness.run().await;
     assert!(result.is_err());
     assert_eq!(notice.title, "taskvoice · ASR error");
+    assert_eq!(
+        recorded_events(events.path(), 1),
+        ["TASKVOICE_COUNT= TASKVOICE_EVENT=failed TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey"]
+    );
     let failed = list_failed_captures(harness.state());
     assert_eq!(failed.len(), 1);
     assert!(matches!(failed[0], FailedCapture::AudioWav(_)));

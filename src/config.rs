@@ -870,6 +870,14 @@ pub struct BehaviorConfig {
     /// spoken words reach the system's notification history. Default false.
     /// Env: `TASKVOICE_NOTIFY_TASK_TEXT`.
     pub notify_task_text: bool,
+    /// A command run on capture events, for a status bar or a phone push: the program and its
+    /// arguments, run without a shell and never waited for, with `TASKVOICE_EVENT`
+    /// (`recording_started`, `recording_stopped`, `committed`, `failed`, `queued`),
+    /// `TASKVOICE_PROJECT`, `TASKVOICE_COUNT` and `TASKVOICE_SOURCE` set; never task text or
+    /// what was said. Read only from the user's config file, never from a repository or the
+    /// environment; its arguments are never shown. Default none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on_event: Vec<String>,
 }
 
 impl Default for BehaviorConfig {
@@ -885,6 +893,7 @@ impl Default for BehaviorConfig {
             inbox_tag: None,
             remember_spellings: true,
             notify_task_text: false,
+            on_event: Vec::new(),
         }
     }
 }
@@ -1188,6 +1197,7 @@ impl Config {
                 inbox_tag: Some("inbox".into()),
                 remember_spellings: false,
                 notify_task_text: true,
+                on_event: vec!["sketchybar".into(), "--trigger".into(), "taskvoice".into()],
             },
             meeting: MeetingConfig {
                 dir: Some("~/meetings".into()),
@@ -1793,8 +1803,7 @@ impl Config {
     /// The value of `setting` (a dotted key) for display, with secrets hidden and credentials
     /// in URLs masked. `None` when `setting` is not a setting.
     pub fn display_setting(&self, setting: &str) -> Option<SettingDisplay> {
-        if setting == "asr.command" {
-            let argv = &self.asr.command;
+        if let Some(argv) = self.command_setting(setting) {
             return Some(if argv.is_empty() {
                 SettingDisplay::Unset
             } else {
@@ -1870,6 +1879,19 @@ impl Config {
                 return Err(format!("`asr.command` {problem}"));
             }
             self.asr.command = argv;
+            return Ok(Vec::new());
+        }
+        if setting == "behavior.on_event" {
+            let argv = parse_command(raw).ok_or_else(|| {
+                "`behavior.on_event` must be a list of text in quotes, like [\"sketchybar\", \"--trigger\", \"taskvoice\"], or words separated by spaces".to_string()
+            })?;
+            if argv
+                .first()
+                .is_some_and(|program| program.trim().is_empty())
+            {
+                return Err("`behavior.on_event` needs a program first".to_string());
+            }
+            self.behavior.on_event = argv;
             return Ok(Vec::new());
         }
         let schema = TomlSchema::config();
@@ -1993,6 +2015,18 @@ impl Config {
         }
         table.fields_mut(self).insert(field.to_string(), value);
         Ok(())
+    }
+}
+
+impl Config {
+    /// The value of a setting that holds a command to run (`asr.command`, `behavior.on_event`),
+    /// whose arguments are never shown.
+    fn command_setting(&self, setting: &str) -> Option<&[String]> {
+        match setting {
+            "asr.command" => Some(&self.asr.command),
+            "behavior.on_event" => Some(&self.behavior.on_event),
+            _ => None,
+        }
     }
 }
 

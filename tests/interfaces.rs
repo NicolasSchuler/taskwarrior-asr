@@ -115,6 +115,64 @@ fn invalid_numeric_targets_do_not_fall_back_to_description_search() {
     assert!(task.get("annotations").is_none());
 }
 
+/// FEAT-19: `status` reports the hotkey recording a live worker published in `capture.lock`,
+/// and nothing once the record is cleared or its process is gone.
+#[test]
+fn status_reports_the_hotkey_recording_in_progress() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    assert_eq!(
+        json_result(&env, &["status"])["recording"],
+        json!({ "active": false })
+    );
+    let lock = env.state_dir.join("capture.lock");
+    let record = |pid: u32| {
+        json!({
+            "pid": pid,
+            "started_at": "2026-12-01T09:30:00Z",
+            "project": "paper.ablation",
+            "cwd": env.repo,
+            "mic_open": true,
+        })
+    };
+    // This test's own process stands in for a live worker.
+    fs::write(&lock, record(std::process::id()).to_string()).unwrap();
+    let recording = json_result(&env, &["status"])["recording"].clone();
+    assert_eq!(recording["active"], true);
+    assert_eq!(recording["project"], "paper.ablation");
+    assert_eq!(recording["mic_open"], true);
+    assert!(
+        recording["since"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-12-01T09:30:00")
+    );
+    let oneline = env.cmd().args(["status", "--oneline"]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&oneline.stdout).contains("● recording"),
+        "{oneline:?}"
+    );
+    let text = env.cmd().arg("status").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains("recording for paper.ablation since"),
+        "{text:?}"
+    );
+    // A worker that died without clearing its record is not recording; the file stays as it was.
+    fs::write(&lock, record(u32::MAX >> 2).to_string()).unwrap();
+    assert_eq!(
+        json_result(&env, &["status"])["recording"],
+        json!({ "active": false })
+    );
+    assert!(lock.exists());
+    fs::write(&lock, "").unwrap();
+    assert_eq!(
+        json_result(&env, &["status"])["recording"],
+        json!({ "active": false })
+    );
+}
+
 /// CQ-11: the notification `--overlay` sends on an error says the command failed, never which
 /// task came close or what was asked: both are in the terminal.
 #[cfg(unix)]

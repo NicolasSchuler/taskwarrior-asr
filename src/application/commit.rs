@@ -13,7 +13,7 @@ use crate::history::UndoBatch;
 use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
 use crate::meeting::store::{SessionLock, lock_session};
-use crate::notify::{send_notification, summarize_committed_items};
+use crate::notify::{Event, EventKind, emit_event, send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::presentation::receipt_badge;
 use crate::perf::{RunMetrics, record_perf};
@@ -68,6 +68,22 @@ impl CaptureSource<'_> {
     }
 }
 
+/// Tell the user's `behavior.on_event` command about this capture: the event, its project, the
+/// number of changes and the source, nothing else.
+pub(super) fn emit_capture_event(
+    execution: &CaptureExecution<'_>,
+    kind: EventKind,
+    count: Option<usize>,
+) {
+    let event = Event::new(
+        kind,
+        execution.source.label(),
+        execution.ctx.project.as_deref(),
+    );
+    let event = count.map_or(event, |n| event.with_count(n));
+    emit_event(&execution.cfg.behavior.on_event, &event);
+}
+
 /// Decision D3: keep the words of an unattended capture the language model could not structure
 /// for `taskvoice retry` instead of committing them. The in-flight copy moves to `failed/` at
 /// stage `llm`; without one, `transcript` is saved with the capture's origin; a capture retried
@@ -81,6 +97,7 @@ pub(super) fn keep_unstructured_capture(
     output: CaptureOutput,
     metrics: RunMetrics,
 ) -> anyhow::Error {
+    emit_capture_event(&execution, EventKind::Failed, None);
     let CaptureExecution {
         cfg,
         ctx,
@@ -301,6 +318,7 @@ fn report_commit_failure(
     failed: FailedCommit<'_>,
     mut metrics: RunMetrics,
 ) -> anyhow::Error {
+    emit_capture_event(&execution, EventKind::Failed, None);
     let CaptureExecution {
         cfg,
         ctx,
@@ -434,6 +452,7 @@ fn deliver_receipt(
         cfg.behavior.notify_task_text,
     );
     send_notification(notify_enabled, &title, &body);
+    emit_capture_event(&execution, EventKind::Committed, Some(batch.items.len()));
 
     // The Markdown brief sync runs after the receipt is printed, so it never delays it.
     let sync_t0 = Instant::now();
