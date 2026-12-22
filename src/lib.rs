@@ -338,6 +338,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                 notify_enabled,
                 intent,
                 pressed_at,
+                asr_configured: loaded.configured.asr,
             })?;
             if cli.json {
                 writeln!(

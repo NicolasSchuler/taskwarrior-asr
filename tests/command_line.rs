@@ -5,7 +5,10 @@ use support::{IsolatedEnv, task_installed};
 
 #[test]
 fn words_typed_as_a_command_without_a_terminal_are_a_usage_error_naming_text() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let out = env
         .cmd()
         .arg("send the draft tomorrow")
@@ -79,7 +82,10 @@ fn a_reader_that_stops_early_gets_no_broken_pipe_message() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     env.task(&["add", "project:paper.ablation", "Revisit baseline"]);
     env.task(&[
         "add",
@@ -149,7 +155,10 @@ fn a_reader_that_stops_early_gets_no_broken_pipe_message() {
 
 #[test]
 fn ask_without_a_question_or_a_terminal_refuses_before_the_microphone() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let out = env
         .cmd()
         .arg("ask")

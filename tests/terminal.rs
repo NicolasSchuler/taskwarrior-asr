@@ -1753,7 +1753,10 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let paste = env.clipboard_command("see https://example.org/review-42\n");
     let save_for_later = |words: &str| {
         let mut term =
@@ -2116,7 +2119,10 @@ fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
 
     // No: nothing is captured or sent.
     let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
