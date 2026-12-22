@@ -1699,11 +1699,18 @@ fn a_first_recording_needs_a_speech_to_text_server_that_answers() {
         format!("{err:#}").contains("did not start recording"),
         "{err:#}"
     );
+    assert!(err.is::<super::capture::VoiceNotSetUp>());
+    check_speech_to_text_is_set_up(&cfg, true).unwrap();
+    // Nothing can be sent to this, whoever set it.
+    cfg.asr.base_url = "asr.example/v1".into();
+    let err = check_speech_to_text_is_set_up(&cfg, true).unwrap_err();
     assert!(matches!(
         err.downcast_ref::<crate::asr::AsrError>(),
-        Some(crate::asr::AsrError::ConnectionFailed { .. })
+        Some(crate::asr::AsrError::ConnectionFailed {
+            failure: crate::http::ConnectFailure::InvalidAddress,
+            ..
+        })
     ));
-    check_speech_to_text_is_set_up(&cfg, true).unwrap();
     cfg.asr.command = vec!["whisper-cli".into(), "{file}".into()];
     check_speech_to_text_is_set_up(&cfg, false).unwrap();
 

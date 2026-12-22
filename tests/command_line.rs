@@ -23,6 +23,32 @@ fn words_typed_as_a_command_without_a_terminal_are_a_usage_error_naming_text() {
     );
     assert!(out.stdout.is_empty());
 
+    // Words that resemble a command are named as text all the same.
+    let tips = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let stderr = tips(&["don't forget the PDF"]);
+    assert!(stderr.contains("run `taskvoice text '"), "{stderr}");
+    let stderr = tips(&["buy", "milk"]);
+    assert!(
+        stderr.contains("run `taskvoice text 'buy milk'`"),
+        "{stderr}"
+    );
+    // Two words could be a mistyped command too, so both are named.
+    let stderr = tips(&["fidnings", "diverged"]);
+    assert!(stderr.contains("'findings'"), "{stderr}");
+    assert!(
+        stderr.contains("run `taskvoice text 'fidnings diverged'`"),
+        "{stderr}"
+    );
+
     // A mistyped command keeps clap's suggestion and gets no such tip.
     let out = env.cmd().arg("tody").output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -199,12 +225,107 @@ fn a_missing_task_and_an_undo_conflict_are_named_by_their_number() {
     assert!(stderr.contains("undo conflict for task #1:"), "{stderr}");
     assert!(!stderr.contains(&uuid), "{stderr}");
 
-    // Done tasks have no number: the UUID names them.
+    // Done tasks have no number: their text names them.
     env.task(&[&uuid, "modify", "priority:"]);
     env.task(&[&uuid, "done"]);
     let out = env.cmd().args(["done", &uuid]).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("is already done"), "{stderr}");
+    assert!(
+        stderr.contains("task \"Edited elsewhere\" is already done"),
+        "{stderr}"
+    );
+}
+
+/// What is wrong with the input is said before what the terminal lacks, and a command that only
+/// asks questions says that it needs a terminal instead of printing the first of them.
+#[test]
+fn without_a_terminal_the_actual_problem_is_named() {
+    let env = IsolatedEnv::new("unused", "unused");
+    for (args, code, message) in [
+        (
+            &["inbox", "nosuch"][..],
+            1,
+            "no inbox capture matching `nosuch`",
+        ),
+        (&["inbox"], 0, "The inbox is empty."),
+        (&["text"], 1, "text input cannot be empty"),
+        (&["text", "Buy milk"], 1, "--yes"),
+        (
+            &["init"],
+            1,
+            "`taskvoice init` asks questions, so it needs a terminal",
+        ),
+    ] {
+        let out = env
+            .cmd()
+            .stdin(std::process::Stdio::null())
+            .args(args)
+            .output()
+            .unwrap();
+        let shown = [&out.stdout[..], &out.stderr[..]].concat();
+        let shown = String::from_utf8_lossy(&shown).replace('\n', " ");
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {shown}");
+        assert!(shown.contains(message), "{args:?}: {shown}");
+    }
+}
+
+/// A search that finds nothing repeats what was searched for: there may be other findings.
+#[test]
+fn findings_that_match_nothing_name_the_search() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    for (args, message) in [
+        (
+            &["findings", "learning", "rate"][..],
+            "matches \"learning rate\".",
+        ),
+        (&["findings", "--tag", "opt"], "matches these filters."),
+        (&["findings"], "No logged +finding entries found"),
+    ] {
+        let out = env.cmd().args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains(message), "{out:?}");
+    }
+}
+
+/// On a Friday, `add --due friday` means the Friday a week later.
+#[test]
+fn a_weekday_is_the_next_such_day_and_never_today() {
+    if !task_installed() {
+        return;
+    }
+    use chrono::{Datelike, Days, Local};
+    let env = IsolatedEnv::new("unused", "unused");
+    let before = Local::now().date_naive();
+    let names = [
+        before.weekday().to_string(),
+        format!("{:?}", before.succ_opt().unwrap().weekday()),
+    ];
+    for name in &names {
+        let out = env
+            .cmd()
+            .args(["add", "--due", &name.to_lowercase(), name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    // The day may change while the test runs.
+    if Local::now().date_naive() != before {
+        return;
+    }
+    let tasks = env.export();
+    for (name, days) in names.iter().zip([7, 1]) {
+        let task = tasks.iter().find(|t| t["description"] == **name).unwrap();
+        let due =
+            chrono::NaiveDateTime::parse_from_str(task["due"].as_str().unwrap(), "%Y%m%dT%H%M%SZ")
+                .unwrap()
+                .and_utc()
+                .with_timezone(&Local)
+                .date_naive();
+        assert_eq!(due, before + Days::new(days), "{name}");
+    }
 }
 
 /// Without a terminal `try` refuses, after deleting the practice folder a killed `try`

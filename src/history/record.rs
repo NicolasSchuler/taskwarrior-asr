@@ -237,6 +237,7 @@ impl TaskwarriorClient {
         if !matches!(task.status.as_str(), "pending" | "waiting") {
             return Err(unavailable(UnavailableTarget::Closed {
                 status: task.status,
+                title: task.description,
             }));
         }
         if !scope_ok {

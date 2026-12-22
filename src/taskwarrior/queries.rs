@@ -161,6 +161,11 @@ impl TaskwarriorClient {
         if let Some(tag) = &exact_tag {
             tasks.retain(|t| t.tags.contains(tag));
         }
+        // A closed task keeps its old number until Taskwarrior collects garbage, which this read
+        // turned off; 0 is what it gets then. The old one may already name another task.
+        for task in tasks.iter_mut().filter(|t| t.number().is_none()) {
+            task.id = task.id.and(Some(0));
+        }
         Ok(tasks)
     }
 

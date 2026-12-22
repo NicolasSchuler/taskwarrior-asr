@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{LlmConfig, ResponseFormat, merge_extra_body};
 use crate::http::{
-    ConnectFailure, RequestError, RetryPolicy, build_http_client, diagnostic_origin, open_stream,
-    request,
+    ConnectFailure, MIN_TIMEOUT_SECS, RequestError, RetryPolicy, build_http_client,
+    diagnostic_origin, open_stream, request,
 };
 
 use super::schema::ReplyShape;
@@ -313,7 +313,7 @@ impl LlmClient {
     ) -> Result<ChatChoice, LlmError> {
         let url = self.chat_url();
         let body = self.encode_body(body)?;
-        let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
+        let deadline = Duration::from_secs(self.config.timeout_secs.max(MIN_TIMEOUT_SECS));
         let api_key = self.config.resolve_api_key();
         let response = request(
             &url,
@@ -423,7 +423,7 @@ impl LlmClient {
     ) -> Result<String, LlmError> {
         let url = self.chat_url();
         let encoded = self.encode_body(body)?;
-        let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
+        let deadline = Duration::from_secs(self.config.timeout_secs.max(MIN_TIMEOUT_SECS));
         let api_key = self.config.resolve_api_key();
         let failed = |err| self.request_error(err, &url, deadline);
         let mut response = open_stream(
@@ -662,7 +662,7 @@ impl LlmClient {
             input: inputs,
         })
         .map_err(|_| invalid("request could not be encoded"))?;
-        let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
+        let deadline = Duration::from_secs(self.config.timeout_secs.max(MIN_TIMEOUT_SECS));
         let api_key = self.config.resolve_api_key();
         let response = request(
             &url,

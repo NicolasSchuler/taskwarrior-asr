@@ -816,6 +816,28 @@ async fn a_configured_key_wins_over_credentials_in_the_base_url() {
     );
 }
 
+/// An address nothing can be sent to is called that, not a server that does not answer, and the
+/// words of an unattended capture wait for `retry`.
+#[test]
+fn an_address_without_a_scheme_is_named_as_the_problem() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "localhost:8080");
+    let out = env
+        .cmd()
+        .args(["--yes", "text", "Buy milk"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not an http:// or https:// address with a host, so nothing was sent"),
+        "{stderr}"
+    );
+    assert_eq!(env.failed_captures().len(), 1);
+}
+
 /// The programs taskvoice runs for you get none of its `TASKVOICE_*` variables, where keys and a
 /// capture's instructions can be set: Taskwarrior (and so its hooks), `asr.command`, the
 /// clipboard program and the editor.
@@ -829,11 +851,13 @@ async fn programs_taskvoice_runs_get_none_of_its_variables() {
     mock_transcript(&asr, "from the server").await;
     mock_structuring(&llm, ONE_TODO).await;
     let seen = env._tmp.path().join("seen-variables");
-    let real_task = std::process::Command::new("sh")
-        .args(["-c", "command -v task"])
-        .output()
-        .unwrap();
-    let real_task = String::from_utf8(real_task.stdout).unwrap();
+    let real = |name: &str| {
+        let found = std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {name}")])
+            .output()
+            .unwrap();
+        String::from_utf8(found.stdout).unwrap().trim().to_string()
+    };
     let program = |name: &str, then: &str| {
         let path = env._tmp.path().join(name);
         fs::write(
@@ -847,17 +871,33 @@ async fn programs_taskvoice_runs_get_none_of_its_variables() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
     };
-    let task = program("task", &format!("exec '{}' \"$@\"", real_task.trim()));
+    let task = program("task", &format!("exec '{}' \"$@\"", real("task")));
     let asr_command = program("fake-asr", "echo 'Benchmark RoPE'");
     let clipboard = program("clipboard", "echo 'pasted text'");
     let editor = program("editor", "exit 0");
+    let notifiers = ["osascript", "notify-send"].map(|name| program(name, "exit 0"));
+    program("git", &format!("exec '{}' \"$@\"", real("git")));
+    program("claude", "exit 0");
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(env._tmp.path().to_path_buf()).chain(std::env::split_paths(&inherited)),
+    )
+    .unwrap();
     let argv = json!([asr_command, "{file}"]).to_string();
     config(&env, &["set", "asr.command", &argv]);
     let wav = env.repo.join("memo.wav");
     fs::write(&wav, tone_wav(16_000, 1, 1.0)).unwrap();
 
     let wav = wav.to_str().unwrap();
-    let runs: [&[&str]; 4] = [
+    let runs: [&[&str]; 6] = [
+        &["install", "claude", "--apply"],
+        &[
+            "doctor",
+            "--notify",
+            "--skip-asr",
+            "--skip-llm",
+            "--skip-mic",
+        ],
         &["add", "Buy milk"],
         &["--file", wav, "--yes", "--json"],
         &["--clipboard", "text", "--dry-run", "Benchmark RoPE"],
@@ -870,14 +910,25 @@ async fn programs_taskvoice_runs_get_none_of_its_variables() {
             .env("TASKVOICE_CLIPBOARD_COMMAND", &clipboard)
             .env("TASKVOICE_LLM_API_KEY", "sk-from-the-environment")
             .env("VISUAL", &editor)
-            .arg("--no-notify")
+            .env("PATH", &path)
+            .env("TERM", "dumb")
+            .env_remove("KITTY_WINDOW_ID")
+            .env(
+                "TASKVOICE_NOTIFY",
+                if args[0] == "doctor" { "true" } else { "false" },
+            )
             .args(args)
             .output()
             .unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
     }
     let seen = fs::read_to_string(&seen).unwrap();
-    for name in ["task", "fake-asr", "clipboard", "editor"] {
+    let notifier = notifiers
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str())
+        .find(|name| seen.contains(&format!("{name} ran")));
+    assert!(notifier.is_some(), "{seen}");
+    for name in ["task", "fake-asr", "clipboard", "editor", "git", "claude"] {
         assert!(seen.contains(&format!("{name} ran")), "{seen}");
     }
     assert!(!seen.contains("TASKVOICE_"), "{seen}");

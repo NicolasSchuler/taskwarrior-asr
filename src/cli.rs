@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::bail;
-use chrono::{DateTime, Days, Local, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Utc, Weekday};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -1045,13 +1045,13 @@ pub struct QuickAddArgs {
     #[arg(value_name = "TEXT")]
     pub text: Vec<String>,
 
-    /// Due date: `today`, `tomorrow`, `+Nd` (N days), `+Nw` (N weeks), `YYYY-MM-DD` or
-    /// `YYYY-MM-DDTHH:MM[:SS]` (a bare date gets `behavior.default_due_time`).
+    /// Due date: `today`, `tomorrow`, a weekday such as `fri` or `friday` (the next one, never
+    /// today), `+Nd` (N days), `+Nw` (N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]` (a bare
+    /// date gets `behavior.default_due_time`).
     #[arg(long, value_name = "DATE", value_parser = parse_date_flag)]
     pub due: Option<String>,
 
-    /// Hide the task until this date: `today`, `tomorrow`, `+Nd` (N days), `+Nw` (N weeks),
-    /// `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]` (a bare date means 09:00).
+    /// Hide the task until this date, in the same forms as `--due` (a bare date means 09:00).
     #[arg(long, value_name = "DATE", value_parser = parse_date_flag)]
     pub wait: Option<String>,
 
@@ -1627,8 +1627,9 @@ pub struct InstallArgs {
 
     /// Make the change instead of printing it: append free keys to kitty.conf (`kitty`), run the
     /// agent's own `mcp add` command (`claude`, `codex`, `gemini`, `agy`) or add one entry to its
-    /// JSON settings, keeping the rest and a backup (`cursor`, `vscode`, `claude-desktop`). The
-    /// other targets only print text.
+    /// JSON settings, keeping the rest and a backup (`cursor`, `vscode`, `claude-desktop`), or
+    /// add the session-end hook the same way (`claude-harvest`, `codex-harvest`). The other
+    /// targets only print text.
     #[arg(long)]
     pub apply: bool,
 
@@ -1639,7 +1640,7 @@ pub struct InstallArgs {
 }
 
 /// The date forms `--due` / `--wait` accept, for error messages.
-pub const CLI_DATE_FORMS: &str = "`today`, `tomorrow`, `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`";
+pub const CLI_DATE_FORMS: &str = "`today`, `tomorrow`, a weekday such as `fri` or `friday` (the next one, never today), `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`";
 
 /// Clap value parser for `--due` / `--wait`: rejects a value [`resolve_cli_date`] cannot read
 /// while parsing arguments, naming the flag and the accepted forms. The value is resolved again
@@ -1649,10 +1650,30 @@ pub fn parse_date_flag(raw: &str) -> Result<String, String> {
     resolve_cli_date_or_reason(raw, "12:00:00").map(|_| raw.trim().to_string())
 }
 
-/// Resolve shorthand dates (`today`, `tomorrow`, `+7d`, `+2w`) or ISO dates for CLI flags.
+/// Resolve shorthand dates (`today`, `tomorrow`, `friday`, `+7d`, `+2w`) or ISO dates for CLI
+/// flags.
 pub fn resolve_cli_date(raw: &str, default_due_time: &str) -> anyhow::Result<String> {
     resolve_cli_date_or_reason(raw, default_due_time)
         .map_err(|reason| anyhow::anyhow!("invalid date `{}`: {reason}", raw.trim()))
+}
+
+/// How many days after `today` the next `name` (`mon` or `monday`, in lower case) is: 1 to 7, so
+/// the name of today's weekday means a week from now. `None` for anything else.
+fn days_until_weekday(name: &str, today: Weekday) -> Option<u64> {
+    const NAMES: [&str; 7] = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    let wanted = NAMES
+        .iter()
+        .position(|day| *day == name || day[..3] == *name)?;
+    let ahead = (wanted + 7 - today.num_days_from_monday() as usize) % 7;
+    Some(if ahead == 0 { 7 } else { ahead as u64 })
 }
 
 /// [`resolve_cli_date`], with the reason a value is rejected.
@@ -1685,7 +1706,7 @@ fn resolve_cli_date_or_reason(raw: &str, default_due_time: &str) -> Result<Strin
                     })?,
             )
         }
-        _ => None,
+        name => days_until_weekday(name, today.weekday()),
     };
     let candidate = match days {
         Some(days) => today
@@ -2035,7 +2056,7 @@ fn subcommand_paths(cmd: &clap::Command) -> Vec<Vec<String>> {
 
 /// The global options the help of the command at `path` lists: its entry in [`GLOBALS_SHOWN`],
 /// else its parent's.
-fn globals_shown(path: &[String]) -> &'static [&'static str] {
+pub(crate) fn globals_shown(path: &[String]) -> &'static [&'static str] {
     (1..=path.len())
         .rev()
         .find_map(|len| {
@@ -2131,7 +2152,7 @@ impl Cli {
                 return Err(without.try_get_matches_from_mut(&args).err().unwrap_or(err));
             }
             Err(err) => {
-                let err = with_general_usage(err, &mut cmd, &args);
+                let err = with_general_usage(with_one_suggestion(err), &mut cmd, &args);
                 return Err(explain_empty_config_env(err, &mut cmd));
             }
         };
@@ -2412,6 +2433,12 @@ pub(crate) struct FreeText {
     pub(crate) text: String,
     /// The same command line with `text` in front of the words.
     pub(crate) as_text_command: Vec<OsString>,
+    /// The command clap finds closest to the first of several words, in case it was meant. Never
+    /// for a sentence in quotes.
+    pub(crate) closest: Option<String>,
+    /// Two words of which the first resembles a command are as likely a typo as a task: they
+    /// get both tips and no question.
+    pub(crate) may_be_a_typo: bool,
 }
 
 impl FreeText {
@@ -2443,14 +2470,23 @@ fn shell_word(text: &str) -> String {
     }
 }
 
-/// The free text in `args` that `err` (from parsing `args`) refused as an unknown command, or
-/// `None` when it is a mistyped command: clap suggested a command, the word stands alone, or it
-/// starts a list of flags. A sentence in one argument (it has a space) counts, as do three or
-/// more plain words.
-pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText> {
-    if err.kind() != ErrorKind::InvalidSubcommand
-        || err.get(ContextKind::SuggestedSubcommand).is_some()
+/// `err` with only the best of the commands clap suggests: for `tody` it lists `try` before
+/// `today`, the closest last.
+fn with_one_suggestion(mut err: clap::Error) -> clap::Error {
+    if let Some(ContextValue::Strings(names)) = err.get(ContextKind::SuggestedSubcommand)
+        && let Some(best) = names.last().cloned()
     {
+        err.insert(ContextKind::SuggestedSubcommand, ContextValue::String(best));
+    }
+    err
+}
+
+/// The free text in `args` that `err` (from parsing `args`) refused as an unknown command, or
+/// `None` when it is a mistyped command: the word stands alone or starts a list of flags. A
+/// sentence in one argument (it has a space) counts, as do two or more plain words, even when
+/// the first resembles a command: `send`, `start` and `don't forget` all do.
+pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText> {
+    if err.kind() != ErrorKind::InvalidSubcommand {
         return None;
     }
     let Some(ContextValue::String(first)) = err.get(ContextKind::InvalidSubcommand) else {
@@ -2467,9 +2503,13 @@ pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText
         .take_while(|word| !word.starts_with('-'))
         .count();
     let sentence = first.trim().contains(char::is_whitespace);
-    if !sentence && plain_words < 3 {
+    if !sentence && plain_words < 2 {
         return None;
     }
+    let closest = match err.get(ContextKind::SuggestedSubcommand) {
+        Some(ContextValue::String(name)) if !sentence => Some(name.clone()),
+        _ => None,
+    };
     let text = words[..plain_words.max(1)].join(" ");
     let mut as_text_command = args[..at].to_vec();
     as_text_command.push("text".into());
@@ -2477,6 +2517,8 @@ pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText
     Some(FreeText {
         text,
         as_text_command,
+        may_be_a_typo: closest.is_some() && plain_words == 2,
+        closest,
     })
 }
 
@@ -2741,6 +2783,18 @@ mod tests {
         assert!(w.ends_with("T09:00:00"));
         let wk = resolve_cli_date("+2w", "09:00:00").unwrap();
         assert!(wk.ends_with("T09:00:00"));
+
+        for (name, days) in [("thu", 1), ("sunday", 4), ("tue", 6), ("wednesday", 7)] {
+            assert_eq!(days_until_weekday(name, Weekday::Wed), Some(days), "{name}");
+        }
+        assert_eq!(days_until_weekday("mon", Weekday::Sun), Some(1));
+        for other in ["", "m", "frid", "fridays", "today"] {
+            assert_eq!(days_until_weekday(other, Weekday::Mon), None, "{other}");
+        }
+        assert_eq!(
+            resolve_cli_date(" Friday ", "09:00:00").unwrap(),
+            resolve_cli_date("fri", "09:00:00").unwrap()
+        );
     }
 
     #[test]
@@ -2752,7 +2806,7 @@ mod tests {
         for flag in ["--due", "--wait"] {
             let err = rejection(&["add", "x", flag, "next friday"]);
             assert!(err.contains(flag), "{err}");
-            for form in ["today", "tomorrow", "+Nd", "+Nw", "YYYY-MM-DD"] {
+            for form in ["today", "tomorrow", "friday", "+Nd", "+Nw", "YYYY-MM-DD"] {
                 assert!(err.contains(form), "{flag} error lacks {form}: {err}");
             }
         }
@@ -3090,7 +3144,21 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // Global flags before it stay; three plain words count as a sentence too.
+        // Words that resemble a command are a sentence all the same: `don't` is close to `done`,
+        // `send` to `standup`. Unquoted, the closest command is named in case it was meant.
+        let found = free_text_of(&["don't forget the PDF"]).unwrap();
+        assert_eq!(found.closest, None);
+        let found = free_text_of(&["send", "the", "draft", "tomorrow"]).unwrap();
+        assert_eq!(found.text, "send the draft tomorrow");
+        assert_eq!(found.closest.as_deref(), Some("standup"));
+        assert!(!found.may_be_a_typo);
+        let found = free_text_of(&["buy", "milk"]).unwrap();
+        assert_eq!((found.closest, found.may_be_a_typo), (None, false));
+        let found = free_text_of(&["fidnings", "diverged"]).unwrap();
+        assert_eq!(found.closest.as_deref(), Some("findings"));
+        assert!(found.may_be_a_typo);
+
+        // Global flags before it stay; plain words count as a sentence too.
         let found = free_text_of(&["-p", "paper", "email", "the", "reviewers"]).unwrap();
         assert_eq!(found.text, "email the reviewers");
         let cli = Cli::try_parse_validated_from(&found.as_text_command).unwrap();
@@ -3098,20 +3166,19 @@ mod tests {
         assert!(matches!(cli.command, Some(Command::Text(_))));
 
         // A mistyped command keeps clap's suggestion and is never sent anywhere.
-        for typo in [
-            &["tody"][..],
-            &["tody", "--all"],
-            &["standpu"],
-            &["fidnings", "lr", "diverged"],
-            &["xyz"],
-            &["xyz", "abc"],
-        ] {
+        for typo in [&["tody"][..], &["tody", "--all"], &["standpu"], &["xyz"]] {
             assert_eq!(free_text_of(typo), None, "{typo:?}");
         }
-        let err = Cli::try_parse_validated_from(args(&["tody"]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("'today'"), "{err}");
+        // Only the closest command is suggested, not every similar one.
+        for (typo, meant) in [("tody", "today"), ("undoo", "undo"), ("meetign", "meeting")] {
+            let err = Cli::try_parse_validated_from(args(&[typo]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("a similar subcommand exists: '{meant}'")),
+                "{err}"
+            );
+        }
     }
 
     #[test]

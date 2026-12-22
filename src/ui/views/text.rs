@@ -137,6 +137,42 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// `text` broken between words for a terminal `width` columns wide. The first line starts after
+/// `used` columns (a label), the others are indented by two. Unlike [`wrap_words`], a command
+/// in backquotes and a path or address longer than a line are never broken, so they can be
+/// copied whole: the terminal wraps those. Only the spaces at a break go; every other one stays.
+pub(crate) fn wrap_prose(text: &str, width: usize, used: usize) -> String {
+    const INDENT: &str = "  ";
+    let mut pieces: Vec<String> = Vec::new();
+    let mut in_quotes = false;
+    for word in text.split(' ') {
+        match pieces.last_mut() {
+            Some(piece) if in_quotes => {
+                piece.push(' ');
+                piece.push_str(word);
+            }
+            _ => pieces.push(word.to_string()),
+        }
+        in_quotes ^= word.matches('`').count() % 2 == 1;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut column = used;
+    for (at, piece) in pieces.iter().enumerate() {
+        let piece_width = display_width(piece);
+        if at > 0 && column + 1 + piece_width > width {
+            out.push('\n');
+            out.push_str(INDENT);
+            column = INDENT.len();
+        } else if at > 0 {
+            out.push(' ');
+            column += 1;
+        }
+        out.push_str(piece);
+        column += piece_width;
+    }
+    out
+}
+
 /// A piece of a row drawn in one style, for [`flow`].
 #[derive(Clone, Copy)]
 pub(crate) struct Run<'a> {

@@ -16,7 +16,7 @@ pub use plain::plain_item_line;
 
 use super::RenderEnv;
 use super::capture::{CaptureInput, PipelineStage, render_header};
-use super::hints::{REVIEW_DISCARD_NOTICE, fit_notice};
+use super::hints::{LeavingReview, fit_notice};
 use super::text::{Run, flow, quote_rows, viewport_window, wrap_words};
 use crate::domain::CommitOptions;
 use crate::planning::{BatchPlan, plan_batch};
@@ -40,8 +40,11 @@ pub struct ReviewViewState {
     /// Where the capture's words came from, for the header's first steps (`Rec` or `File`, then
     /// `Transcribe`; none for typed text and saved transcripts or items).
     pub input: CaptureInput,
-    /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? \[y\] yes".
+    /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? \[y\] yes",
+    /// or what [`Self::leaving`] says.
     pub confirm_discard: bool,
+    /// What becomes of the capture when Review ends without a commit.
+    pub leaving: LeavingReview,
     /// `?` was pressed: the help overlay shows until the next key.
     pub help_open: bool,
     /// `v` was pressed: the whole transcript shows until the next key.
@@ -76,6 +79,7 @@ impl ReviewViewState {
             max_visible_cards: None,
             input: CaptureInput::Microphone,
             confirm_discard: false,
+            leaving: LeavingReview::default(),
             help_open: false,
             transcript_open: false,
             header: None,
@@ -296,7 +300,7 @@ pub fn render_review_selection(
         lines.extend(flow("  ", &runs, 2, width, color));
     }
     lines.push(if state.confirm_discard {
-        fit_notice(&REVIEW_DISCARD_NOTICE, width, color)
+        fit_notice(state.leaving.question(), width, color)
     } else if state.form.is_some() {
         form::form_key_bar(width, color)
     } else {

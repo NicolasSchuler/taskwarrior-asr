@@ -12,7 +12,8 @@ use std::process::ExitCode;
 
 use taskvoice::{
     AsrError, AudioError, ConfigError, ConfirmationRequired, ConnectFailure, LlmError, NewerFormat,
-    TaskwarriorError, UnavailableTarget, default_config_path, sanitize_display_text, style,
+    TaskwarriorError, UnavailableTarget, VoiceNotSetUp, config_edit_command, default_config_path,
+    sanitize_display_text, style, wrap_for_stderr,
 };
 
 #[tokio::main]
@@ -33,18 +34,21 @@ async fn main() -> ExitCode {
 
     match taskvoice::run(cli, &mut notify_enabled).await {
         Ok(()) => ExitCode::SUCCESS,
-        // Nobody reads the output any more (`| head -1`), or the tour of `try` said why it
-        // ended: a message helps no one.
+        // Nobody reads the output any more (`| head -1`), or the command said how it ended: a
+        // message helps no one.
         Err(err) if taskvoice::ends_quietly(&err) => ExitCode::FAILURE,
         Err(err) => {
-            let safe_err = sanitize_display_text(&err.to_string());
-            eprintln!("{} {safe_err}", style::red(use_color, "error:"));
+            let print = |indent: &str, label: &str, paint: fn(bool, &str) -> String, text: &str| {
+                let used = indent.len() + label.len() + 1;
+                let text = wrap_for_stderr(&sanitize_display_text(text), used);
+                eprintln!("{indent}{} {text}", paint(use_color, label));
+            };
+            print("", "error:", style::red, &err.to_string());
             for cause in causes_to_show(&err) {
-                let safe_cause = sanitize_display_text(&cause);
-                eprintln!("  {} {safe_cause}", style::dim(use_color, "caused by:"));
+                print("  ", "caused by:", style::dim, &cause);
             }
             if let Some(hint) = actionable_hint(&err, missing_default_config.as_deref()) {
-                eprintln!("  {} {hint}", style::cyan(use_color, "hint:"));
+                print("  ", "hint:", style::cyan, &hint);
             }
             if overlay {
                 taskvoice::send_notification(
@@ -82,7 +86,9 @@ fn causes_to_show(err: &anyhow::Error) -> Vec<String> {
 /// given), which explains a connection failure to the built-in localhost endpoints.
 fn actionable_hint(err: &anyhow::Error, missing_default_config: Option<&Path>) -> Option<String> {
     err.chain().find_map(|cause| {
-        if let Some(e) = cause.downcast_ref::<AsrError>() {
+        if cause.downcast_ref::<VoiceNotSetUp>().is_some() {
+            Some(voice_hint(missing_default_config.is_some()))
+        } else if let Some(e) = cause.downcast_ref::<AsrError>() {
             asr_hint(e, missing_default_config)
         } else if let Some(e) = cause.downcast_ref::<LlmError>() {
             llm_hint(e, missing_default_config)
@@ -105,6 +111,16 @@ fn actionable_hint(err: &anyhow::Error, missing_default_config: Option<&Path>) -
     })
 }
 
+/// What works without a speech-to-text server, and how to set one up. Without any config
+/// (`nothing_set_up`) there is no language model for `taskvoice text` either.
+fn voice_hint(nothing_set_up: bool) -> String {
+    if nothing_set_up {
+        "take the tour with `taskvoice try`, which needs no server, save a task as you type it with `taskvoice add \"…\"`, or set up your servers with `taskvoice init`".to_string()
+    } else {
+        "type instead with `taskvoice text \"…\"`, or add a speech-to-text server with `taskvoice init`; `taskvoice try` is a short tour".to_string()
+    }
+}
+
 fn config_hint(err: &ConfigError) -> Option<String> {
     match err {
         ConfigError::ReadFailed { path, source } if source.kind() == ErrorKind::NotFound => {
@@ -113,9 +129,14 @@ fn config_hint(err: &ConfigError) -> Option<String> {
                 path.display()
             ))
         }
-        ConfigError::InvalidValue { .. } => Some(
-            "fix the value in the config file (or remove the key to use the default)".to_string(),
-        ),
+        ConfigError::ParseFailed { path, .. } => Some(format!(
+            "fix it with `{}`, or name another file with `--config`",
+            config_edit_command(path)
+        )),
+        ConfigError::InvalidValue { path, .. } => Some(format!(
+            "fix the value with `{}` (or remove the key to use the default)",
+            config_edit_command(path)
+        )),
         _ => None,
     }
 }
@@ -169,13 +190,18 @@ fn connect_hint(
     section: &str,
     missing_default_config: Option<&Path>,
 ) -> String {
-    if let Some(path) = missing_default_config {
+    if let Some(path) = missing_default_config
+        && failure != ConnectFailure::InvalidAddress
+    {
         return format!(
             "no config file was found at {}, so taskvoice used its built-in endpoints (local servers on 127.0.0.1) unless `TASKVOICE_*` variables override them; run `taskvoice init` to configure your ASR and LLM servers",
             path.display()
         );
     }
     match failure {
+        ConnectFailure::InvalidAddress => format!(
+            "give `{section}.base_url` a whole address, such as `http://127.0.0.1:8080/v1`, with `taskvoice config set {section}.base_url ADDRESS`"
+        ),
         ConnectFailure::Refused { local: true } => {
             "start your local ASR/LLM server or run `taskvoice doctor` to inspect endpoints"
                 .to_string()
@@ -494,6 +520,29 @@ mod tests {
 
         let err = anyhow::anyhow!("disk full").context("could not save the capture");
         assert_eq!(causes_to_show(&err), ["disk full"]);
+    }
+
+    /// A newcomer without a server is told what works without one, first.
+    #[test]
+    fn voice_without_a_server_names_what_works_without_it() {
+        let path = PathBuf::from("/home/me/.config/taskvoice/config.toml");
+        let err: anyhow::Error = VoiceNotSetUp.into();
+        let hint = actionable_hint(&err, Some(&path)).unwrap();
+        assert!(
+            hint.starts_with("take the tour with `taskvoice try`"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("taskvoice add") && hint.contains("taskvoice init"),
+            "{hint}"
+        );
+        // With a language model set up, typing works.
+        let hint = actionable_hint(&err, None).unwrap();
+        assert!(
+            hint.starts_with("type instead with `taskvoice text"),
+            "{hint}"
+        );
+        assert!(causes_to_show(&err).is_empty());
     }
 
     #[test]

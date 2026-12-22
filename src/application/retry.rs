@@ -7,10 +7,10 @@ use super::review::{ReviewDecision, ReviewExtras, ReviewRequest, review_items_in
 use super::workspace::{export_open_tasks_and_findings, workspace_warning};
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin};
 use crate::application::workspace::emit_context_warning;
-use crate::application::{ConfirmationRequired, require_confirmation_possible};
+use crate::application::{ConfirmationRequired, OutputMode, require_confirmation_possible};
 use crate::capture_commit::{CaptureOrigin, CaptureReview};
 use crate::cli::{AskArgs, RetryArgs};
-use crate::config::Config;
+use crate::config::{Config, shell_arg};
 use crate::context::resolve_context;
 use crate::domain::CommitOptions;
 use crate::in_flight::promote_orphaned_captures;
@@ -28,7 +28,7 @@ use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{display_width, fit_width};
-use crate::ui::{TerminalGuard, sanitize_display_text, style};
+use crate::ui::{TerminalGuard, sanitize_display_text, style, wrap_for_stderr};
 use anyhow::bail;
 use chrono::{DateTime, FixedOffset, Local};
 use serde_json::json;
@@ -113,7 +113,10 @@ pub(crate) fn run_saved_items_flow(
             ui,
             allow_rerecord: false,
             audio_stages: false,
-            extras: ReviewExtras::default(),
+            extras: ReviewExtras {
+                leaving: source.leaving(),
+                ..ReviewExtras::default()
+            },
         },
     );
 
@@ -259,6 +262,11 @@ pub(crate) async fn run_retry_flow(
     if !question {
         require_confirmation_possible(mode, ui, "retry the saved capture")?;
     }
+    let clipboard = if question {
+        None
+    } else {
+        saved_clipboard(&capture, meta.as_ref(), mode)?
+    };
     let scope = retry_scope(&request, meta.as_ref());
     if !mode.json {
         eprintln!(
@@ -282,7 +290,7 @@ pub(crate) async fn run_retry_flow(
         &retry_cfg,
         saved_capture_time(capture.path(), meta.as_ref()),
     );
-    saved.clipboard = saved_clipboard(meta.as_ref(), question, output);
+    saved.clipboard = clipboard;
     let result = match &capture {
         FailedCapture::AudioWav(path) if question => {
             let ask = AskArgs {
@@ -322,13 +330,12 @@ pub(crate) async fn run_retry_flow(
             // Cancelling Review, or a saved question before its answer, keeps the capture. A dry
             // run's preview already said nothing was written.
             if !mode.json && !mode.dry_run {
-                eprintln!(
-                    "  {}",
-                    style::dim(
-                        ui.color,
-                        "Kept saved capture intact (run `taskvoice retry` again anytime)."
-                    )
+                let name = shell_arg(Path::new(&file_name(capture.path())));
+                let kept = format!(
+                    "Kept the saved capture: `taskvoice retry {name}` opens it again, `taskvoice retry {name} --drop` deletes it."
                 );
+                let kept = wrap_for_stderr(&sanitize_display_text(&kept), 2);
+                eprintln!("  {}", style::dim(ui.color, &kept));
             }
             Ok(())
         }
@@ -637,23 +644,21 @@ fn drop_summary(saved: SavedCapture<'_>) -> String {
 }
 
 /// The `--clipboard` text a capture was kept with before its commit, for Review to show and the
-/// new tasks to get. `--yes` skips Review, so it leaves the text out and says so.
-fn saved_clipboard(
-    meta: Option<&FailedCaptureMeta>,
-    question: bool,
-    output: CaptureOutput,
-) -> Option<&str> {
-    let clipboard = meta
-        .and_then(|meta| meta.clipboard.as_deref())
-        .filter(|_| !question)?;
-    if output.mode.yes {
-        eprintln!(
-            "{} The clipboard text saved with this capture is left out: `--yes` skips Review, which has to show it first. Retry without `--yes` to attach it.",
-            style::amber(output.ui.color, "⚠")
+/// new tasks to get. `--yes` skips Review, so such a capture is refused and stays queued:
+/// committing it without the text would lose the text with the saved capture.
+fn saved_clipboard<'a>(
+    capture: &FailedCapture,
+    meta: Option<&'a FailedCaptureMeta>,
+    mode: OutputMode,
+) -> anyhow::Result<Option<&'a str>> {
+    let clipboard = meta.and_then(|meta| meta.clipboard.as_deref());
+    if clipboard.is_some() && mode.yes {
+        let name = sanitize_display_text(&file_name(capture.path()));
+        bail!(
+            "`{name}` was saved with clipboard text, which only Review can attach, so `--yes` left it in the queue: run `taskvoice retry {name}` without `--yes`"
         );
-        return None;
     }
-    Some(clipboard)
+    Ok(clipboard)
 }
 
 /// Where and for which project a saved capture is replayed.

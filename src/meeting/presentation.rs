@@ -407,14 +407,16 @@ pub fn render_meeting_summary_card(
     }
 
     lines.push(String::new());
-    lines.push(format!(
-        "  {} {}",
-        style::dim(color, "saved:"),
-        style::cyan(
-            color,
-            &sanitize_display_text(&markdown_path.display().to_string())
-        )
-    ));
+    // The path stays whole to be copied, on a row of its own when it does not fit beside its
+    // label.
+    let label = format!("  {}", style::dim(color, "saved:"));
+    let path = sanitize_display_text(&crate::config::display_path(markdown_path));
+    let gap = if display_width(&label) + 1 + display_width(&path) > width {
+        "\n  "
+    } else {
+        " "
+    };
+    lines.push(format!("{label}{gap}{}", style::cyan(color, &path)));
     lines.join("\n")
 }
 

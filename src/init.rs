@@ -64,13 +64,17 @@ pub async fn run_init(explicit_config: Option<&Path>, color: bool) -> anyhow::Re
         None => default_config_path()?,
     };
     let stdin = io::stdin();
-    let terminal = stdin.is_terminal();
+    if !(stdin.is_terminal() && io::stdout().is_terminal()) {
+        anyhow::bail!(
+            "`taskvoice init` asks questions, so it needs a terminal; `taskvoice config set SETTING VALUE` changes one setting without one"
+        );
+    }
     let mut input = io::BufReader::new(stdin);
     let mut output = io::stdout();
     let mut prompter = Prompter {
         input: &mut input,
         out: &mut output,
-        terminal,
+        terminal: true,
         color,
     };
     let env = InitEnvironment {
@@ -564,9 +568,14 @@ impl Wizard<'_, '_> {
             let f = fields(&mut self.d.cfg, s);
             let had_key = f.key.is_some() || f.env.is_some();
             let changed = replace_provider_url(f.url, next_url, f.key, f.env);
-            if let Choice::Preset(k) = choice
-                && let Some(model) = PRESETS[k].model(s)
-            {
+            // The provider's own model for this. A server that stays the same keeps its model,
+            // unless the preset itself was chosen.
+            let preset = match choice {
+                Choice::Preset(k) => Some(&PRESETS[k]),
+                Choice::SameAsLlm if changed => servers::preset_at(f.url),
+                _ => None,
+            };
+            if let Some(model) = preset.and_then(|preset| preset.model(s)) {
                 *f.model = model.to_string();
             }
             if choice == Choice::SameAsLlm && f.key.is_none() && f.env.is_none() {
@@ -807,12 +816,14 @@ impl Wizard<'_, '_> {
 
     fn language(&mut self) -> io::Result<Nav> {
         let mut current = self.d.cfg.asr.language.clone().unwrap_or_default();
-        if let Some(Choice::Preset(k)) = self.d.choice.asr
-            && !PRESETS[k].language_field
+        let asr = &self.d.cfg.asr;
+        if let Some(preset) = servers::preset_at(&asr.base_url)
+            && !preset.language_field
+            && preset.asr_model == Some(asr.model.as_str())
         {
+            let model = asr.model.clone();
             self.note(&format!(
-                "{} takes no `language` field, so leave this blank.",
-                PRESETS[k].asr_model.unwrap_or("This model")
+                "{model} takes no `language` field, so leave this blank."
             ))?;
             current.clear();
         }
