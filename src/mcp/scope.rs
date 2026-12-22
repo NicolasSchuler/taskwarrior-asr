@@ -138,30 +138,17 @@ impl McpServer {
         {
             return Err("Invalid Taskwarrior project name".into());
         }
-        let lock = self.options.lock_project.as_deref();
-        if let Some(lock) = lock {
-            match project {
-                ProjectArg::Omitted => {}
-                ProjectArg::Named(name) if project_matches_scope(Some(name), lock) => {}
-                _ => return Err(locked_out(lock, "the `project` argument")),
-            }
+        let cwd = cwd.map(existing_dir).transpose()?;
+        if let Some(lock) = self.options.lock_project.as_deref() {
+            return self.locked_scope(lock, cwd, project);
         }
         let named = match project {
             ProjectArg::Named(name) => Some(name),
             _ => None,
         };
 
-        if let Some(cwd) = cwd {
-            let dir = Path::new(cwd);
-            if !dir.is_dir() {
-                return Err("Field `cwd` must name an existing directory".into());
-            }
+        if let Some(dir) = cwd {
             let ctx = resolve_context(&self.config, dir, &self.state_dir, named, false, false);
-            if let Some(lock) = lock
-                && !project_matches_scope(ctx.project.as_deref(), lock)
-            {
-                return Err(locked_out(lock, &format!("`cwd` {}", dir.display())));
-            }
             let source = if named.is_some() {
                 ScopeSource::ProjectArgument
             } else {
@@ -183,9 +170,6 @@ impl McpServer {
                 source: ScopeSource::ProjectArgument,
                 directory: None,
             });
-        }
-        if let Some(lock) = lock {
-            return Ok(self.locked_scope(lock, &dir));
         }
         if let Some(startup) = self.default_project.as_deref() {
             let ctx = resolve_context(
@@ -216,25 +200,65 @@ impl McpServer {
         })
     }
 
-    /// The locked project, with repository settings only from a directory that belongs to it.
-    fn locked_scope(&self, lock: &str, dir: &Path) -> Scope {
-        let here = resolve_context(&self.config, dir, &self.state_dir, None, false, false);
-        if here.project.as_deref() == Some(lock) {
-            return Scope {
-                ctx: here,
-                source: ScopeSource::LockedProject,
-                directory: Some(dir.to_path_buf()),
-            };
+    /// Every call on a server started with `--lock-project`. A directory (the call's `cwd`, or
+    /// the client or start folder) lends its repository settings only when that repository's
+    /// own project is inside the lock: another repository's tags, Git reference, finding tag
+    /// and Markdown mirror must not leak in, even when the call names a project inside the
+    /// lock. An explicit `cwd` elsewhere is refused; an implicit folder elsewhere is ignored.
+    /// `last_repo` is never read.
+    fn locked_scope(
+        &self,
+        lock: &str,
+        cwd: Option<&Path>,
+        project: ProjectArg<'_>,
+    ) -> Result<Scope, String> {
+        let (named, source) = match project {
+            ProjectArg::Named(name) if project_matches_scope(Some(name), lock) => {
+                (Some(name), ScopeSource::ProjectArgument)
+            }
+            ProjectArg::Named(_) | ProjectArg::Global => {
+                return Err(locked_out(lock, "the `project` argument"));
+            }
+            ProjectArg::Omitted if cwd.is_some() => (None, ScopeSource::CwdArgument),
+            // `with_options` keeps a startup `-p` inside the lock.
+            ProjectArg::Omitted => match self.default_project.as_deref() {
+                Some(startup) => (Some(startup), ScopeSource::StartupProject),
+                None => (None, ScopeSource::LockedProject),
+            },
+        };
+        let dir = match cwd {
+            Some(dir) => dir.to_path_buf(),
+            None => self.client_or_start_dir().0,
+        };
+        let ctx = resolve_context(&self.config, &dir, &self.state_dir, named, false, false);
+        let inside = ctx.repo_root.is_some()
+            && project_matches_scope(ctx.repo_default_project.as_deref(), lock);
+        if inside {
+            // Without a named project the repository's own (inside the lock) applies.
+            return Ok(Scope {
+                ctx,
+                source,
+                directory: Some(dir),
+            });
         }
-        // Another repository's tags, Git reference and Markdown mirror must not leak in.
+        if cwd.is_some() {
+            return Err(locked_out(lock, "the `cwd` directory"));
+        }
         let mut no_repo = self.config.clone();
         no_repo.behavior.auto_detect_repo = false;
-        let ctx = resolve_context(&no_repo, dir, &self.state_dir, Some(lock), false, false);
-        Scope {
+        let ctx = resolve_context(
+            &no_repo,
+            &dir,
+            &self.state_dir,
+            Some(named.unwrap_or(lock)),
+            false,
+            false,
+        );
+        Ok(Scope {
             ctx,
-            source: ScopeSource::LockedProject,
+            source,
             directory: None,
-        }
+        })
     }
 
     /// The client's project folder, then its first root, then the start directory.
@@ -269,6 +293,16 @@ impl McpServer {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// The call's `cwd`, which must be an existing directory.
+fn existing_dir(cwd: &str) -> Result<&Path, String> {
+    let dir = Path::new(cwd);
+    if dir.is_dir() {
+        Ok(dir)
+    } else {
+        Err("Field `cwd` must name an existing directory".into())
     }
 }
 

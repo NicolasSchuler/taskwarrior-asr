@@ -138,9 +138,13 @@ claude mcp add taskvoice -- taskvoice mcp --read-only --lock-project paper
 ```
 
 - `--read-only` lists only the six read tools. A call to a write tool is refused, and nothing changes.
-- `--lock-project paper` confines every call to `paper` and its subprojects (such as `paper.figures`). A `project` or `cwd` argument for another project, `all_projects: true`, `any_project: true`, an ID or UUID of a task in another project, moving a task out of `paper` and saving without a project are all refused. `list_projects_summary` shows only `paper`. Starting it with `-p` for a different project is an error.
+- `--lock-project paper` confines every call to `paper` and its subprojects (such as `paper.figures`, but not `paper2`). A `project` or `cwd` argument for another project, `all_projects: true`, `any_project: true`, moving a task out of `paper` and saving without a project are all refused. A task or meeting in another project reads exactly like one that does not exist. `list_projects_summary` shows only `paper`. Starting it with `-p` for a different project is an error.
 
 The server's `instructions` tell the agent about both limits.
+
+The lock decides what this server uses and returns. It does not use another repository's settings, even when a call names `paper`: a `cwd`, client folder or root counts as part of `paper` only when its own repository's project (from its `.taskvoice.toml` or folder name) is `paper` or a subproject. Otherwise a `cwd` is refused, and the client folder is ignored. Tasks without a project are outside the lock, and text inside `paper`'s own tasks, such as an annotation that names another project, is returned as written.
+
+The lock is not a sandbox. An agent that can run shell commands can still run `task` or `taskvoice` itself, read Taskwarrior's data files or start another server. To keep an agent out of other projects, also deny it those commands in your client's permission settings.
 
 ## How tool calls behave
 

@@ -1500,6 +1500,51 @@ async fn client_project_folder_and_roots_pick_the_project_and_say_why() {
     assert_eq!(listed["project"], "rootproj", "{listed}");
     assert_eq!(listed["scope"]["source"], "client_root");
 
+    // A locked server follows roots that change during the session, but a root outside the
+    // lock lends it nothing: not its project, settings or path.
+    let server = isolated_server(&tmp, None)
+        .with_options(McpOptions {
+            lock_project: Some("envproj".into()),
+            ..McpOptions::default()
+        })
+        .unwrap();
+    let env_uri = format!("file://{}", env_repo.to_str().unwrap().replace(' ', "%20"));
+    let call = |id: u64| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"list_todos","arguments":{}}});
+    let responses = exchange(
+        &server,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true}}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":"taskvoice-roots-1","result":{"roots":[{"uri": env_uri}]}}),
+            call(2),
+            json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
+            json!({"jsonrpc":"2.0","id":"taskvoice-roots-2","result":{"roots":[{"uri": root_uri}]}}),
+            call(3),
+        ],
+    )
+    .await;
+    let results: Vec<&Value> = responses
+        .iter()
+        .filter(|r| r["id"] == 2 || r["id"] == 3)
+        .map(|r| &r["result"]["structuredContent"])
+        .collect();
+    assert_eq!(results.len(), 2, "{responses:?}");
+    assert_eq!(results[0]["scope"]["source"], "locked_project");
+    assert!(
+        results[0]["scope"]["directory"]
+            .as_str()
+            .is_some_and(|d| d.ends_with("from-env")),
+        "{}",
+        results[0]
+    );
+    assert_eq!(results[1]["project"], "envproj", "{}", results[1]);
+    assert_eq!(results[1]["scope"]["directory"], Value::Null);
+    let text = results[1].to_string();
+    assert!(
+        !text.contains("rootproj") && !text.contains("from-root"),
+        "{text}"
+    );
+
     // Without roots support nothing is requested, and the start directory applies.
     let server = isolated_server(&tmp, None);
     let responses = initialize(

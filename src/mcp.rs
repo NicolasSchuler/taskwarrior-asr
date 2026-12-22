@@ -524,6 +524,7 @@ impl McpServer {
     /// Look up the task a mutation tool targets (`id_or_uuid`). When the resolved context has a
     /// project, a task outside it (and its subprojects) is refused unless the caller passes
     /// `any_project: true`, so a stale working-set ID from another repository cannot change it.
+    /// On a locked server a task outside the lock reads exactly like a missing one.
     fn confined_target<'a>(
         &self,
         id_or_uuid: &str,
@@ -532,11 +533,17 @@ impl McpServer {
         action: &str,
     ) -> Result<(TwTask, Option<&'a str>), String> {
         let scope = ctx.query_scope(any_project).map_err(|e| e.to_string())?;
+        let not_found = || format!("Failed to {action}: task `{id_or_uuid}` not found");
         let task = self
             .tw
             .fetch_task(id_or_uuid)
             .map_err(|e| format!("Failed to {action}: {e}"))?
-            .ok_or_else(|| format!("Failed to {action}: task `{id_or_uuid}` not found"))?;
+            .ok_or_else(not_found)?;
+        if let Some(lock) = self.options.lock_project.as_deref()
+            && !project_matches_scope(task.project.as_deref(), lock)
+        {
+            return Err(not_found());
+        }
         if let Some(scope) = scope.project()
             && !project_matches_scope(task.project.as_deref(), scope)
         {
@@ -550,8 +557,10 @@ impl McpServer {
                 .as_deref()
                 .map(|p| format!("project `{p}`"))
                 .unwrap_or_else(|| "no project".to_string());
+            // Inside the lock but outside a narrower active project, such as a subproject's
+            // repository: only another `cwd` reaches it.
             let hint = if self.options.lock_project.is_some() {
-                "This server is locked to its project (taskvoice mcp --lock-project)."
+                "Pass a `cwd` in the task's project to change it."
             } else {
                 "Pass `any_project: true` to change it anyway."
             };
@@ -714,7 +723,11 @@ impl McpServer {
             .query_scope(args.all_projects)
             .map_err(|e| e.to_string())?
             .project();
-        let record = load_meeting_session_scoped(&self.state_dir, id, scope_project)
+        let id = match (self.options.lock_project.as_deref(), scope_project) {
+            (Some(_), Some(project)) => self.locked_meeting_id(id, project)?,
+            _ => id.to_string(),
+        };
+        let record = load_meeting_session_scoped(&self.state_dir, &id, scope_project)
             .map_err(|e| format!("Failed to load meeting `{id}`: {e}"))?;
         // The transcript is returned once, in `transcript`, not again inside `markdown`.
         let markdown = render_meeting_markdown(&record, false);
@@ -736,6 +749,42 @@ impl McpServer {
             "transcript": include_transcript.then_some(record.transcript),
             "markdown": markdown
         }))
+    }
+
+    /// On a locked server, the meeting that `id` (`latest`, an ID or an ID prefix) names among
+    /// the project's own meetings only, so a meeting elsewhere reads exactly like a missing one.
+    fn locked_meeting_id(&self, id: &str, project: &str) -> Result<String, String> {
+        let entries = list_meeting_entries(&self.state_dir, Some(project), 0);
+        let missing = || {
+            format!(
+                "Failed to load meeting `{id}`: no meeting `{id}` in project `{project}` (list_meetings shows the IDs)"
+            )
+        };
+        if id.eq_ignore_ascii_case("latest") {
+            return entries.first().map(|m| m.id.clone()).ok_or_else(missing);
+        }
+        if let Some(exact) = entries.iter().find(|m| m.id == id) {
+            return Ok(exact.id.clone());
+        }
+        let matches: Vec<&str> = entries
+            .iter()
+            .map(|m| m.id.as_str())
+            .filter(|m| m.starts_with(id))
+            .collect();
+        match matches.as_slice() {
+            [] => Err(missing()),
+            [one] => Ok((*one).to_string()),
+            several => Err(format!(
+                "Failed to load meeting `{id}`: the prefix matches {} meetings ({}); pass a longer prefix",
+                several.len(),
+                several
+                    .iter()
+                    .take(5)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
     }
 }
 
