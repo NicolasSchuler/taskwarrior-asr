@@ -351,13 +351,12 @@ pub fn render_review_selection(
                 existing
             };
             let detail = match item.kind {
-                ItemKind::Complete | ItemKind::Annotate if !safe_desc.is_empty() => {
-                    Some(format!("note: {safe_desc}"))
+                ItemKind::Complete | ItemKind::Annotate => {
+                    (!safe_desc.is_empty()).then(|| format!("note: {safe_desc}"))
                 }
-                ItemKind::Update if !safe_desc.is_empty() && safe_desc != title => {
-                    Some(format!("rename: {safe_desc}"))
-                }
-                _ => None,
+                ItemKind::Update => (!safe_desc.is_empty() && safe_desc != title)
+                    .then(|| format!("rename: {safe_desc}")),
+                ItemKind::Todo | ItemKind::Finding | ItemKind::Start | ItemKind::Stop => None,
             };
             (title, detail)
         } else {
@@ -367,7 +366,7 @@ pub fn render_review_selection(
                     ItemKind::Start => "(start active timer)".to_string(),
                     ItemKind::Stop => "(stop active timer)".to_string(),
                     ItemKind::Update => "(update task metadata)".to_string(),
-                    _ => safe_desc,
+                    ItemKind::Todo | ItemKind::Finding | ItemKind::Annotate => safe_desc,
                 }
             } else {
                 safe_desc
@@ -488,34 +487,25 @@ fn build_metadata_pills(
     color: bool,
 ) -> Vec<String> {
     let mut pills = Vec::new();
-    match item.kind {
-        ItemKind::Todo | ItemKind::Finding => match item.project.as_deref() {
-            Some("") => pills.push(style::cyan(color, "proj:global")),
-            Some(p) => pills.push(style::purple(
-                color,
-                &format!("proj:{}", sanitize_display_text(p)),
-            )),
-            None => {
-                if let Some(p) = opts.default_project.as_deref() {
-                    pills.push(style::purple(
-                        color,
-                        &format!("proj:{}", sanitize_display_text(p)),
-                    ));
-                }
-            }
-        },
-        ItemKind::Update => match item.project.as_deref() {
+    if item.kind.accepts_project() {
+        // A new task without a project goes to the default one; an update leaves it alone.
+        let project = item.project.as_deref().or(item
+            .kind
+            .creates_task()
+            .then_some(opts.default_project.as_deref())
+            .flatten());
+        match project {
+            Some("") if item.kind.creates_task() => pills.push(style::cyan(color, "proj:global")),
             Some("") => pills.push(style::cyan(color, "proj:(clear)")),
             Some(p) => pills.push(style::purple(
                 color,
                 &format!("proj:{}", sanitize_display_text(p)),
             )),
             None => {}
-        },
-        _ => {}
+        }
     }
 
-    if matches!(item.kind, ItemKind::Todo | ItemKind::Update)
+    if item.kind.accepts_schedule()
         && let Some(due) = item.due.as_deref()
     {
         let pill = format_dated_due_pill(due, now);
@@ -524,7 +514,7 @@ fn build_metadata_pills(
             &format!("due:{}", sanitize_display_text(&pill)),
         ));
     }
-    if matches!(item.kind, ItemKind::Todo | ItemKind::Update)
+    if item.kind.accepts_schedule()
         && let Some(wait) = item.wait.as_deref()
     {
         let pill = format_dated_due_pill(wait, now);
@@ -533,7 +523,7 @@ fn build_metadata_pills(
             &format!("wait:{}", sanitize_display_text(&pill)),
         ));
     }
-    if matches!(item.kind, ItemKind::Todo | ItemKind::Update)
+    if item.kind.accepts_schedule()
         && let Some(prio) = item.priority
     {
         let label = format!("P:{}", prio.as_str());
@@ -549,7 +539,7 @@ fn build_metadata_pills(
     if item.kind == ItemKind::Finding {
         all_tags.push(opts.finding_tag.clone());
     }
-    if matches!(item.kind, ItemKind::Todo | ItemKind::Finding) {
+    if item.kind.creates_task() {
         if let Some(extra) = opts.extra_tag.as_deref()
             && !all_tags.iter().any(|t| t == extra)
         {
