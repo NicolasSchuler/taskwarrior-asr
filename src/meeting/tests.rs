@@ -722,7 +722,7 @@ fn a_lost_microphone_ends_the_meeting_recording_and_keeps_what_was_recorded() {
     // One second of speech, then the headset disappears.
     callback.ingest(&[0.3_f32; 8_000], |s| s);
     drop(callback);
-    capture.report_stream_error_for_tests(cpal::StreamError::DeviceNotAvailable);
+    capture.report_microphone_lost_for_tests();
 
     let progress = Arc::new(Mutex::new(LiveProgress::default()));
     let t0 = Instant::now();

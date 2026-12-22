@@ -534,7 +534,7 @@ fn a_lost_microphone_ends_the_recording_and_keeps_what_was_captured() {
     let ui = UiContext::plain_for_tests(80);
     let mut renderer = InlineRenderer::new(ui);
     let capture = AudioCapture::without_device_for_tests(vec![0.2; 16_000], 16_000);
-    capture.report_stream_error_for_tests(cpal::StreamError::DeviceNotAvailable);
+    capture.report_microphone_lost_for_tests();
     let (_level_tx, mut level_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let t0 = Instant::now();

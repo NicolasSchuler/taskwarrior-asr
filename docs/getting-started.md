@@ -121,6 +121,8 @@ If you installed taskvoice with Homebrew, `.deb`, `.rpm`, or Nix, or if `task` a
    cargo install --locked --path .
    ```
 
+   Optional: on a machine without a microphone, such as a server that only runs the MCP server, add `--no-default-features`. That build needs no ALSA headers; it reads audio files and typed text, and reports that recording is unavailable.
+
 5. Check that the command prints a version number.
 
    ```bash

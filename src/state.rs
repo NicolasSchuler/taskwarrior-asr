@@ -144,7 +144,11 @@ mod tests {
     }
 
     fn open_rw(path: &Path) -> File {
-        OpenOptions::new().read(true).write(true).open(path).unwrap()
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
     }
 
     #[test]
@@ -155,11 +159,17 @@ mod tests {
         // A new holder keeps an old contender out, until it lets go.
         let held = try_acquire_exclusive_lock(&path).unwrap().unwrap();
         let old = open_rw(&path);
-        assert!(!old_try_lock(&old), "an old version got in beside a new holder");
+        assert!(
+            !old_try_lock(&old),
+            "an old version got in beside a new holder"
+        );
         assert!(try_acquire_exclusive_lock(&path).unwrap().is_none());
         assert!(try_lock_existing(&path).unwrap().is_none());
         drop(held);
-        assert!(old_try_lock(&old), "the new holder's lock outlived its guard");
+        assert!(
+            old_try_lock(&old),
+            "the new holder's lock outlived its guard"
+        );
 
         // An old holder keeps every new entry point out, until it lets go.
         assert!(try_acquire_exclusive_lock(&path).unwrap().is_none());
@@ -183,7 +193,10 @@ mod tests {
             std::thread::spawn(move || acquire_blocking_lock(&path).map(|_| ()))
         };
         std::thread::sleep(Duration::from_millis(150));
-        assert!(!waiter.is_finished(), "the wait did not respect the old lock");
+        assert!(
+            !waiter.is_finished(),
+            "the wait did not respect the old lock"
+        );
         old_unlock(&old);
         waiter.join().unwrap().unwrap();
     }

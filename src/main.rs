@@ -209,6 +209,9 @@ fn audio_hint(err: &AudioError) -> Option<String> {
         AudioError::NoInputDevice => Some(
             "connect a microphone or pass `--file <audio.wav>` / use `taskvoice text`".to_string(),
         ),
+        AudioError::NoMicrophoneSupport => Some(
+            "pass `--file <audio.wav>` / use `taskvoice text`, or install a build with the default features to record".to_string(),
+        ),
         _ => None,
     }
 }
