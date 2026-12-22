@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::context::ResolvedContext;
-use crate::domain::{CommitOptions, StructuredItem};
+use crate::domain::{CommitOptions, ItemKind, StructuredItem};
 use crate::history::{CommittedItem, UndoBatch};
 use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
@@ -46,6 +46,25 @@ impl CommitOptions {
         transcript: Option<&str>,
     ) -> Self {
         Self {
+            // Runs `git` once for the commit, also for a capture without findings: the items
+            // are not known yet.
+            git_ref: cfg
+                .behavior
+                .attach_git_context
+                .then(|| ctx.git_ref.resolve())
+                .flatten(),
+            ..Self::from_context(cfg, ctx, review, transcript)
+        }
+    }
+
+    /// [`Self::for_capture`] without the Git reference.
+    fn from_context(
+        cfg: &Config,
+        ctx: &ResolvedContext,
+        review: CaptureReview,
+        transcript: Option<&str>,
+    ) -> Self {
+        Self {
             default_project: ctx.project.clone(),
             default_tags: ctx.default_tags.clone(),
             default_due_time: cfg.behavior.default_due_time.clone(),
@@ -56,11 +75,8 @@ impl CommitOptions {
                 .then(|| transcript.map(ToString::to_string))
                 .flatten(),
             source_annotation: None,
-            git_ref: cfg
-                .behavior
-                .attach_git_context
-                .then(|| ctx.git_ref.clone())
-                .flatten(),
+            git_ref: None,
+            code_refs: Vec::new(),
             extra_tag: match review {
                 CaptureReview::Confirmed => None,
                 CaptureReview::Unreviewed => cfg.behavior.inbox_tag.clone(),
@@ -73,20 +89,35 @@ impl CommitOptions {
 /// command line and the MCP server cannot drift apart (a test in `tests/interfaces.rs` rejects
 /// struct literals elsewhere).
 impl CommitOptions {
-    /// Items created directly, without a transcript or Review (`add`, `note`, MCP `add_todo` and
-    /// `log_finding`): the repository's project, default tags and Git reference. An explicitly
-    /// global item (`project: ""`, `--global`) takes nothing from the repository.
-    pub fn for_direct(cfg: &Config, ctx: &ResolvedContext, explicit_global: bool) -> Self {
-        let confirmed = Self::for_capture(cfg, ctx, CaptureReview::Confirmed, None);
+    /// An item of `kind` created directly, without a transcript or Review (`add`, `note`, MCP
+    /// `add_todo` and `log_finding`): the repository's project, default tags and, for a finding,
+    /// Git reference. An explicitly global item (`project: ""`, `--global`) takes nothing from
+    /// the repository.
+    pub fn for_direct(
+        cfg: &Config,
+        ctx: &ResolvedContext,
+        kind: ItemKind,
+        explicit_global: bool,
+    ) -> Self {
         if explicit_global {
             Self {
                 default_project: None,
                 default_tags: Vec::new(),
-                git_ref: None,
-                ..confirmed
+                ..Self::from_context(cfg, ctx, CaptureReview::Confirmed, None)
             }
+        } else if kind == ItemKind::Finding {
+            Self::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
         } else {
-            confirmed
+            Self::from_context(cfg, ctx, CaptureReview::Confirmed, None)
+        }
+    }
+
+    /// These options with `refs` (checked `ref:` annotations from `context::code_ref`) for the
+    /// finding they create (`note --ref`, MCP `log_finding.refs`).
+    pub(crate) fn with_code_refs(self, refs: Vec<String>) -> Self {
+        Self {
+            code_refs: refs,
+            ..self
         }
     }
 
@@ -833,7 +864,7 @@ mod tests {
             finding_tag: "finding".into(),
             sync_markdown: None,
             meetings_dir: None,
-            git_ref: Some("main@abc1234".into()),
+            git_ref: crate::context::GitRef::known("main@abc1234"),
             config_warning: None,
             source: ContextSource::Global,
         }
@@ -987,7 +1018,7 @@ mod tests {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nexport TASKRC=\"{}\" TASKDATA=\"{}\"\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"simulated failure\" >&2; exit 1 ;;\n  esac\ndone\nexec task \"$@\"\n",
+                "#!/bin/sh\nexport TASKRC=\"{}\" TASKDATA=\"{}\"\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"{needle}\"*) echo \"simulated failure\" >&2; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | task \"$@\"; exit $?; fi\nexec task \"$@\"\n",
                 taskrc.display(),
                 data.display()
             ),

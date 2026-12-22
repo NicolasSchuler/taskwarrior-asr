@@ -20,7 +20,7 @@ mod tests;
 mod tools;
 mod transport;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{Local, NaiveDateTime};
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 use crate::cli::resolve_cli_date;
 use crate::config::Config;
+use crate::context::code_ref::code_ref_annotations;
 use crate::context::{
     BriefFinding, BriefTask, GitCache, ProjectBrief, ResolvedContext, build_project_brief,
     render_brief_markdown, sync_markdown_if_configured,
@@ -374,7 +375,7 @@ impl McpServer {
             priority: args.priority,
             tags: args.tags,
         };
-        let mut result = self.create_item(args.cwd.as_deref(), item)?;
+        let mut result = self.create_item(args.cwd.as_deref(), item, &[])?;
         add_wait_warning(&mut result, wait.as_deref());
         Ok(result)
     }
@@ -390,10 +391,17 @@ impl McpServer {
             priority: None,
             tags: args.tags,
         };
-        self.create_item(args.cwd.as_deref(), item)
+        self.create_item(args.cwd.as_deref(), item, &args.refs)
     }
 
-    fn create_item(&self, cwd: Option<&str>, item: StructuredItem) -> Result<Value, String> {
+    /// Create `item`; a finding gets a `ref:` note per entry of `refs`, each checked against the
+    /// repository of the call's scope and looked up from its folder, then from the root.
+    fn create_item(
+        &self,
+        cwd: Option<&str>,
+        item: StructuredItem,
+        refs: &[String],
+    ) -> Result<Value, String> {
         let is_finding = item.kind == ItemKind::Finding;
         let project = ProjectArg::from_create(item.project.as_deref());
         // An empty project saves the item without one; it must not pull settings from
@@ -401,12 +409,21 @@ impl McpServer {
         let explicit_global = matches!(project, ProjectArg::Global);
         let scope = self.resolve_scope(cwd, project)?;
         let ctx = &scope.ctx;
-        let opts = CommitOptions::for_direct(&self.config, ctx, explicit_global);
         let action = if is_finding {
             "log finding"
         } else {
             "add task"
         };
+        let base = scope
+            .directory
+            .as_deref()
+            .or(ctx.repo_root.as_deref())
+            .unwrap_or_else(|| Path::new("."));
+        let code_refs =
+            code_ref_annotations(refs, base, ctx, self.config.behavior.attach_git_context)
+                .map_err(|e| format!("Failed to {action}: {e}"))?;
+        let opts = CommitOptions::for_direct(&self.config, ctx, item.kind, explicit_global)
+            .with_code_refs(code_refs);
         let batch = self
             .tw
             .commit_batch_with_source(&[item], &opts, &self.state_dir, Some("mcp"))

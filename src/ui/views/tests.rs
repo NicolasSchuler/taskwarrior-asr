@@ -558,6 +558,7 @@ fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
         raw_transcript: Some("benchmark rope and lr diverged".into()),
         source_annotation: None,
         git_ref: Some("main@abc1234".into()),
+        code_refs: Vec::new(),
         extra_tag: None,
     };
 

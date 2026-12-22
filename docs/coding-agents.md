@@ -123,7 +123,7 @@ A search is exact and ignores letter case. Every word must appear in the descrip
 | Tool | What it does |
 | --- | --- |
 | `add_todo` | Adds a task, optionally with a due date, wait date, priority and tags |
-| `log_finding` | Logs a finding. Inside a Git repository it is annotated with the branch and commit (`behavior.attach_git_context`), like `taskvoice note` |
+| `log_finding` | Logs a finding. Inside a Git repository it is annotated with the branch and commit (`behavior.attach_git_context`), like `taskvoice note`. `refs` (up to 10, such as `src/x.rs:40-52`, relative to `cwd` or the repository root) add `ref: PATH:LINE@COMMIT` notes, like `note --ref` |
 | `update_todo` | Changes a task's description, project, due date, wait date, priority or tags, or adds an annotation |
 | `complete_todo` | Marks a task done |
 | `start_todo` | Starts a task |

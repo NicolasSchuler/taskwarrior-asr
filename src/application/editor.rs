@@ -3,7 +3,7 @@
 use super::workspace::pin_review_targets;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
 use crate::planning::plan_batch;
-use crate::state::{ensure_private_dir, write_private_file_atomic};
+use crate::state::{Durability, FileAccess, ensure_private_dir, write_file_atomic_with};
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -112,7 +112,13 @@ pub(super) fn edit_items_in_editor(
     ensure_private_dir(&tmp_dir)?;
     remove_stale_editor_drafts(&tmp_dir, KEPT_EDITOR_DRAFT_MAX_AGE);
     let tmp_path = tmp_dir.join(format!("edit-{}.toml", Uuid::new_v4()));
-    write_private_file_atomic(&tmp_path, body.as_bytes(), true)?;
+    // Generated again by the next edit; the editor saves the user's changes itself.
+    write_file_atomic_with(
+        &tmp_path,
+        body.as_bytes(),
+        FileAccess::Private,
+        Durability::Crash,
+    )?;
 
     let editor = ["VISUAL", "EDITOR"]
         .into_iter()

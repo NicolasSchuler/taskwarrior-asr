@@ -448,7 +448,7 @@ fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
         repo_name: Some("repo".into()),
         repo_default_project: Some("demo".into()),
         repo_project_unresolved: false,
-        git_ref: None,
+        git_ref: Default::default(),
         default_tags: Vec::new(),
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
@@ -508,7 +508,7 @@ fn sync_markdown_rejects_swapped_intermediate_symlink_without_creating_dirs_outs
         repo_name: Some("repo".into()),
         repo_default_project: Some("demo".into()),
         repo_project_unresolved: false,
-        git_ref: None,
+        git_ref: Default::default(),
         default_tags: Vec::new(),
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
@@ -626,4 +626,34 @@ fn repository_text_for_models_is_used_only_as_approved() {
     // A file without text for models needs no decision.
     fs::write(&toml, "project = \"paper\"\nvocabulary = [\"  \"]\n").unwrap();
     assert_eq!(repo_trust(&repo, &state).unwrap(), None);
+}
+
+#[test]
+fn last_repo_is_rewritten_only_when_the_repository_or_project_changes() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let repo = tmp.path().join("paper");
+    fs::create_dir_all(&repo).unwrap();
+    let path = state.join("last_repo");
+    let inode = || fs::metadata(&path).unwrap().ino();
+
+    write_last_repo(&state, &repo, Some("paper"));
+    let first = inode();
+    let written = read_last_repo(&state).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    // The same repository and project: the file is left alone (no replacement, no new time).
+    write_last_repo(&state, &repo, Some("paper"));
+    assert_eq!(inode(), first);
+    assert_eq!(
+        read_last_repo(&state).unwrap().updated_at,
+        written.updated_at
+    );
+    // Another project for the same repository is recorded.
+    write_last_repo(&state, &repo, Some("paper.figures"));
+    assert_ne!(inode(), first);
+    assert_eq!(
+        read_last_repo(&state).unwrap().project.as_deref(),
+        Some("paper.figures")
+    );
 }

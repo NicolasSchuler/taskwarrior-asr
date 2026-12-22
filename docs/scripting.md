@@ -105,7 +105,7 @@ Captures, `add`, `note` and `done` print the batch they committed. Use the field
 | `project` | The batch's default project, or `null` for global. Single items can name their own |
 | `items` | The committed items, in commit order |
 | `items[].kind` | `todo`, `finding`, `complete`, `update`, `annotate`, `start` or `stop` |
-| `items[].id` | The task's working ID at commit time, or `null` for findings or when unknown. IDs change later |
+| `items[].id` | The task's working ID after the commit, as `task list` shows it next, or `null` for findings or when unknown. When the batch completed or deleted a task, Taskwarrior has already renumbered the open tasks (as its next report would), and a closed task keeps the number it had. IDs change later |
 | `items[].uuid` | The task's UUID, or `null` if Taskwarrior did not report one (with an item-level `warning`). Use it to refer to the task later |
 | `items[].description` | The new task's or finding’s text, or for a change, the target task's description |
 | `undo_available` | Whether the entire batch has recorded undo information. If false, inspect the item warnings before taking further action |

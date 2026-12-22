@@ -1,4 +1,5 @@
-//! Keyboard input from the terminal, and what happens when the terminal goes away.
+//! Keyboard input from the terminal, its window size, and what happens when the terminal goes
+//! away.
 //!
 //! Every interactive screen reads keys through [`poll_event`] and [`read_event`] instead of
 //! `crossterm::event::{poll, read}`. crossterm (0.29) reads the terminal in a loop that ends only
@@ -68,6 +69,18 @@ pub(crate) fn watch_for_hangup() {
     imp::watch_for_hangup();
 }
 
+/// The terminal's columns and rows. Like `crossterm::terminal::size`, it asks the controlling
+/// terminal first, but then the terminals on standard error, output and input, and then the
+/// `COLUMNS` and `LINES` variables, instead of running `tput cols` and `tput lines` (two
+/// processes on every command started without a terminal: by a hotkey daemon, an agent's
+/// shell, the MCP server or cron). `None` when nothing knows the size.
+pub(crate) fn size() -> Option<(u16, u16)> {
+    imp::window_size().or_else(|| {
+        let var = |name| std::env::var(name).ok()?.trim().parse::<u16>().ok();
+        Some((var("COLUMNS")?, var("LINES")?)).filter(|&(cols, rows)| cols > 0 && rows > 0)
+    })
+}
+
 /// For the prompt reader: `revents` from polling standard input with `POLLIN` reported a
 /// hang-up of the terminal (not just the end of piped input). Handles it as described in the
 /// module documentation and returns true.
@@ -115,6 +128,25 @@ mod imp {
             return None;
         }
         (st.st_mode & libc::S_IFMT == libc::S_IFCHR).then_some(st.st_rdev)
+    }
+
+    /// The window size the controlling terminal or a terminal on fd 2, 1 or 0 reports.
+    pub(super) fn window_size() -> Option<(u16, u16)> {
+        let ask = |fd: libc::c_int| {
+            // SAFETY: an all-zero `winsize` is a valid out-parameter.
+            let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+            // SAFETY: TIOCGWINSZ only writes `size`, which is valid for the call.
+            let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) };
+            (rc == 0 && size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
+        };
+        let controlling = std::fs::File::open("/dev/tty")
+            .ok()
+            .and_then(|tty| ask(std::os::fd::AsRawFd::as_raw_fd(&tty)));
+        controlling.or_else(|| {
+            [libc::STDERR_FILENO, libc::STDOUT_FILENO, libc::STDIN_FILENO]
+                .into_iter()
+                .find_map(ask)
+        })
     }
 
     pub(super) fn watch_for_hangup() {

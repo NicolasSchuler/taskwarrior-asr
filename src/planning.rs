@@ -150,6 +150,9 @@ fn plan_one(item: &mut StructuredItem, opts: &CommitOptions) -> Result<Operation
             if finding && let Some(reference) = nonempty(opts.git_ref.as_deref()) {
                 annotations.push(format!("git: {reference}"));
             }
+            if finding {
+                annotations.extend(opts.code_refs.iter().cloned());
+            }
             let mut annotations = annotations
                 .iter()
                 .map(|text| normalize_text(text))

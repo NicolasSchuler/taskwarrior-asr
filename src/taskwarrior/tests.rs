@@ -221,27 +221,6 @@ fn finding_routes_to_log_without_priority_and_configurable_tag() {
 }
 
 #[test]
-fn receipt_parser_extracts_id_and_uuid() {
-    let (id, uuid) = parse_mutation_receipt(
-        "Created task 42.\nCreated task 123e4567-e89b-12d3-a456-426614174000.\n",
-        "",
-    );
-    assert_eq!(id, Some(42));
-    assert_eq!(
-        uuid.as_deref(),
-        Some("123e4567-e89b-12d3-a456-426614174000")
-    );
-
-    let (id2, uuid2) =
-        parse_mutation_receipt("Logged task 987e6543-e21b-12d3-a456-426614174000.\n", "");
-    assert_eq!(id2, None);
-    assert_eq!(
-        uuid2.as_deref(),
-        Some("987e6543-e21b-12d3-a456-426614174000")
-    );
-}
-
-#[test]
 fn undo_history_exact_batch_removal_and_corrupt_tail_tolerance() {
     let tmp = TempDir::new().unwrap();
     let batch1 = UndoBatch {
@@ -1411,6 +1390,45 @@ fn hung_task_binary_times_out_within_the_deadline() {
 
 #[cfg(unix)]
 #[test]
+fn a_task_that_closes_its_output_and_keeps_running_times_out() {
+    let tmp = TempDir::new().unwrap();
+    // Both pipes reach end of file at once, but the process itself goes on: the wait for its
+    // exit must still end at the deadline.
+    let script = write_script(tmp.path(), "task", "exec >&- 2>&-\nsleep 2");
+    let tw = TaskwarriorClient {
+        task_bin: script,
+        timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let err = tw.check_ready().unwrap_err();
+    assert!(matches!(err, TaskwarriorError::TimedOut { .. }), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exit_codes_and_output_arrive_from_short_lived_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_script(tmp.path(), "task", "echo out\necho err >&2\nexit 7");
+    let tw = TaskwarriorClient {
+        task_bin: script,
+        ..Default::default()
+    };
+    for _ in 0..20 {
+        let out = tw.run_raw(&[]).unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr, b"err\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn large_output_on_both_pipes_does_not_deadlock() {
     let tmp = TempDir::new().unwrap();
     // Fill stderr before stdout: draining only stdout first would block on a full pipe.
@@ -1441,7 +1459,7 @@ fn partial_batch_error_carries_the_committed_items() {
     let failing = write_script(
         tmp.path(),
         "task-failing",
-        "for arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Third fails\"*) echo \"simulated failure\" >&2; exit 1 ;;\n  esac\ndone\nexec task \"$@\"",
+        "input=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"Third fails\"*) echo \"simulated failure\" >&2; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | task \"$@\"; exit $?; fi\nexec task \"$@\"",
     );
     let tw = TaskwarriorClient::with_isolated_store(failing, &taskrc, &data);
     let items = [

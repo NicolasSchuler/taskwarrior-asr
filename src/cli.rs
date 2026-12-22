@@ -96,6 +96,14 @@ Examples:
   taskvoice status --oneline --cooldown 60m   For a shell hook (`taskvoice install shell`)
   taskvoice status --json";
 
+const PAUSE_EXAMPLES: &str = "\
+Examples:
+  taskvoice pause \"Baseline passed. Next: compare the two tokenizer outputs\"
+  taskvoice resume                            The note, your task then and what changed since
+  taskvoice resume --clear                    Show the note once more and delete it
+
+The note stays in the state directory, readable only by you; nothing reads it but `resume`.";
+
 const CONFIG_EXAMPLES: &str = "\
 Examples:
   taskvoice config path                       Which file taskvoice reads
@@ -309,6 +317,14 @@ pub enum Command {
     /// Print a plain brief of open tasks and recent findings, for you or a coding agent.
     Context(ContextArgs),
 
+    /// Save a note on where you left off in this project before you switch to other work.
+    #[command(after_help = PAUSE_EXAMPLES)]
+    Pause(PauseArgs),
+
+    /// Show this project's pause note with the task you were on and what changed since.
+    #[command(after_help = PAUSE_EXAMPLES)]
+    Resume(ResumeArgs),
+
     /// Run the MCP server that lets coding agents read and update your tasks and findings.
     #[command(after_help = MCP_EXAMPLES)]
     Mcp(McpArgs),
@@ -513,6 +529,8 @@ impl Command {
             | Self::Context(_)
             | Self::Spellings(_)
             | Self::Install(_) => CommandPolicy::PLAIN,
+            // A private file in the state directory, written atomically; no task changes.
+            Self::Pause(_) | Self::Resume(_) => CommandPolicy::PLAIN,
         }
     }
 }
@@ -723,6 +741,12 @@ pub struct QuickNoteArgs {
     /// Log as a global finding (no project) even when inside a Git repository.
     #[arg(long)]
     pub global: bool,
+
+    /// Code the finding is about: a file or folder in the repository, relative to the current
+    /// folder or the repository root, optionally with a line or range (`src/x.rs:42`,
+    /// `src/x.rs:40-52`). Saved as a `ref: PATH:LINE@COMMIT` annotation (repeatable, up to 10).
+    #[arg(long = "ref", value_name = "PATH[:LINE[-END]]")]
+    pub refs: Vec<String>,
 }
 
 #[derive(Debug, Args, Default)]
@@ -1070,6 +1094,20 @@ pub struct ContextArgs {
     /// Maximum number of recent findings to include.
     #[arg(long, default_value_t = 15)]
     pub findings_limit: usize,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct PauseArgs {
+    /// What you were doing and what comes next (reads stdin if omitted and stdin is piped).
+    #[arg(value_name = "NOTE")]
+    pub note: Vec<String>,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct ResumeArgs {
+    /// Delete the note after showing it.
+    #[arg(long)]
+    pub clear: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
