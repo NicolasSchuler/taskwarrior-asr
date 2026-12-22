@@ -678,14 +678,23 @@ async fn run_capture_worker_with(
 
     // Signal handlers go in before the PID is published, so a fast second hotkey press stops the
     // recording instead of killing the worker. A signal that arrives while the microphone is
-    // still opening is kept and ends the recording at once.
+    // still opening is kept and ends the recording at once. Without them a press would kill the
+    // worker and lose the recording, so the worker stops before it records anything.
     #[cfg(unix)]
-    let mut signals = {
-        use tokio::signal::unix::{SignalKind, signal};
-        (
-            signal(SignalKind::terminate()).ok(),
-            signal(SignalKind::interrupt()).ok(),
-        )
+    let mut signals = match register_stop_signals() {
+        Ok(signals) => signals,
+        Err(err) => {
+            let err = anyhow::Error::new(err).context(
+                "could not handle the stop signal, so a second hotkey press would lose the recording; not recording",
+            );
+            log.error(&format!("{err:#}"));
+            send_notification(
+                notify_enabled,
+                "taskvoice · capture error",
+                &format!("{err:#}"),
+            );
+            return Err(err);
+        }
     };
 
     // `capture.lock` is taken and the PID published before opening the microphone, which can
@@ -770,7 +779,7 @@ async fn run_capture_worker_with(
 
     // Record until a stop signal, the length cap, or a lost microphone stream.
     #[cfg(unix)]
-    let stop_reason = wait_for_stop_or_limit(&capture, &mut signals.0, &mut signals.1).await;
+    let stop_reason = wait_for_stop_or_limit(&capture, &mut signals).await;
     #[cfg(not(unix))]
     let stop_reason = wait_for_stop_or_limit(&capture).await;
     log.info(&format!("recording stopped ({stop_reason})"));
@@ -1220,32 +1229,44 @@ fn capture_end_reason(capture: &AudioCapture) -> Option<&'static str> {
     }
 }
 
+/// The worker's handlers for the stop (SIGTERM, sent by `toggle`) and interrupt signals.
 #[cfg(unix)]
-async fn wait_for_stop_or_limit(
-    capture: &AudioCapture,
-    sigterm: &mut Option<tokio::signal::unix::Signal>,
-    sigint: &mut Option<tokio::signal::unix::Signal>,
-) -> &'static str {
+struct StopSignals {
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+#[cfg(all(unix, test))]
+thread_local! {
+    /// Makes [`register_stop_signals`] fail on this thread, as it would without file descriptors.
+    static FAIL_SIGNAL_REGISTRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(unix)]
+fn register_stop_signals() -> std::io::Result<StopSignals> {
+    use tokio::signal::unix::{SignalKind, signal};
+    #[cfg(test)]
+    if FAIL_SIGNAL_REGISTRATION.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other(
+            "injected signal registration failure",
+        ));
+    }
+    Ok(StopSignals {
+        terminate: signal(SignalKind::terminate())?,
+        interrupt: signal(SignalKind::interrupt())?,
+    })
+}
+
+#[cfg(unix)]
+async fn wait_for_stop_or_limit(capture: &AudioCapture, signals: &mut StopSignals) -> &'static str {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         if let Some(reason) = capture_end_reason(capture) {
             return reason;
         }
         tokio::select! {
-            _ = async {
-                if let Some(s) = sigterm.as_mut() {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => return "stop signal",
-            _ = async {
-                if let Some(s) = sigint.as_mut() {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => return "interrupt signal",
+            _ = signals.terminate.recv() => return "stop signal",
+            _ = signals.interrupt.recv() => return "interrupt signal",
             _ = tick.tick() => {}
         }
     }
@@ -1509,6 +1530,43 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_without_stop_signal_handlers_stops_before_the_microphone_opens() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path();
+        let mut cfg = Config::default();
+        cfg.behavior.auto_detect_repo = false;
+        FAIL_SIGNAL_REGISTRATION.with(|fail| fail.set(true));
+        let result = run_capture_worker_with(
+            &cfg,
+            state,
+            state,
+            Some("paper"),
+            None,
+            None,
+            false,
+            || -> Result<AudioCapture, crate::audio::AudioError> {
+                panic!("the microphone must not open without stop-signal handlers")
+            },
+        )
+        .await;
+        FAIL_SIGNAL_REGISTRATION.with(|fail| fail.set(false));
+
+        let err = result.expect_err("a worker that cannot be stopped must not record");
+        assert!(format!("{err:#}").contains("stop signal"), "{err:#}");
+        // Nothing was published, so `toggle` never signals this worker.
+        assert!(!default_pid_file(state).exists());
+        assert!(!is_capture_lock_held(&default_lock_file(state)));
+        let log = fs::read_to_string(worker_log_path(state)).unwrap();
+        assert!(
+            log.contains("could not handle the stop signal")
+                && log.contains("injected signal registration failure")
+                && !log.contains("PID published"),
+            "{log}"
+        );
     }
 
     #[cfg(unix)]
