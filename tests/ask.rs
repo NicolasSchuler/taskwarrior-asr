@@ -41,7 +41,7 @@ async fn answering(content: &str) -> MockServer {
     llm
 }
 
-/// P10: the answer's references are checked against what was sent. Real ones become `sources`
+/// The answer's references are checked against what was sent. Real ones become `sources`
 /// with the words they were sent with; an invented one is marked in the answer and listed.
 #[tokio::test(flavor = "multi_thread")]
 async fn ask_json_lists_the_cited_sources_and_marks_an_invented_reference() {

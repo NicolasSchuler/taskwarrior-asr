@@ -669,7 +669,7 @@ fn a_discovery_probe_leaves_the_legacy_handshake_open() {
     client.finish_cleanly();
 }
 
-// --- FEAT-10: prompts, resource templates and completion ---
+// --- Prompts, resource templates and completion ---
 
 const OWN: &str = "paper.ablation";
 const OWN_UUID: &str = "00000000-0000-4000-8000-000000000001";
@@ -1086,7 +1086,7 @@ enum Start {
     OwnWithForeignClient,
 }
 
-/// FEAT-10 under `--lock-project`: no prompt, resource, template or completion uses or reveals
+/// Under `--lock-project`: no prompt, resource, template or completion uses or reveals
 /// anything outside the project, whichever folder the server starts in or the client names;
 /// a task or meeting outside reads exactly like a missing one, and nothing is written.
 fn assert_a_locked_server_keeps_prompts_resources_and_completions_inside(
@@ -1270,7 +1270,7 @@ fn a_locked_server_lends_nothing_to_a_client_folder_in_another_repository() {
     );
 }
 
-/// FEAT-10 with `--read-only`: the prompt that asks to log a finding is neither listed nor
+/// With `--read-only`: the prompt that asks to log a finding is neither listed nor
 /// served nor completed, and planning asks for suggestions instead of changes.
 #[test]
 fn a_read_only_server_offers_no_prompt_that_changes_tasks() {

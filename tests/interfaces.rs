@@ -1146,7 +1146,7 @@ fn done_never_completes_a_weak_match_without_asking() {
     );
 }
 
-/// P3: the inbox never writes without Review: `--yes` and a missing terminal are refused and
+/// The inbox never writes without Review: `--yes` and a missing terminal are refused and
 /// leave the capture; `--drop` needs a name or a confirmation; `status` counts what waits.
 #[test]
 fn the_inbox_opens_only_in_review_and_drops_only_what_is_named() {
@@ -1340,7 +1340,7 @@ fn findings_carry_checked_code_references_from_the_cli_and_mcp() {
     assert_eq!(env.export().len(), before, "nothing refused was saved");
 }
 
-/// P6: `pause` keeps a private note per project with the task you were on; `resume` shows it
+/// `pause` keeps a private note per project with the task you were on; `resume` shows it
 /// with that task's settled number and what changed since, and `--clear` deletes it.
 #[test]
 fn pause_and_resume_bring_back_the_note_the_task_and_what_changed() {

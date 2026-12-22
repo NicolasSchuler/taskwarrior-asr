@@ -3152,7 +3152,7 @@ fn yes_json_includes_llm_fallback_warning() {
     );
     let out = env
         .cmd()
-        // `--yes` alone keeps the capture for `retry` instead (decision D3).
+        // `--yes` alone keeps the capture for `retry` instead.
         .args([
             "text",
             "Fallback warning check",
@@ -3256,7 +3256,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
     .unwrap();
     let retry_no_proj = env
         .cmd()
-        // The LLM is unreachable: commit the raw words, as before decision D3.
+        // The LLM is unreachable: commit the raw words, as 0.1.1 did.
         .args([
             "retry",
             "--no-project",

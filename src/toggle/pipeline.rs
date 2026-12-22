@@ -348,7 +348,7 @@ impl Pipeline<'_, '_> {
     }
 
     /// Have the LLM turn the transcript into items. When it cannot, the words are kept for
-    /// `taskvoice retry` (decision D3) unless `--allow-fallback` commits them as one task.
+    /// `taskvoice retry` unless `--allow-fallback` commits them as one task.
     async fn structure(
         &mut self,
         llm: &LlmClient,

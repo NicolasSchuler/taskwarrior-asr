@@ -642,7 +642,7 @@ async fn partial_meeting_commit_with_json_prints_the_meeting_and_the_failure() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// UX-17 / DX-7 (decision D3): an unattended capture never turns raw words into a task with exit 0
+// An unattended capture never turns raw words into a task with exit 0
 // when the model cannot structure them.
 // ---------------------------------------------------------------------------------------------
 

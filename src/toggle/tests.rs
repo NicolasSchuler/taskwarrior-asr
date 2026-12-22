@@ -1761,7 +1761,7 @@ fn failed_captures_are_counted_without_metadata_or_stray_files() {
     );
 }
 
-/// P3: in inbox mode the hotkey records, transcribes and structures, then queues the proposals
+/// In inbox mode the hotkey records, transcribes and structures, then queues the proposals
 /// for Review: a spoken "done" leaves the task open, the entry holds the target's UUID and its
 /// state at capture, the recording is retired, the notification says where it went (no task
 /// text), and the event command hears `queued` with the count.
@@ -1839,7 +1839,7 @@ async fn inbox_mode_queues_a_spoken_done_without_touching_taskwarrior() {
     );
 }
 
-/// P3: in inbox mode, words the model could not structure wait in the inbox too, instead of
+/// In inbox mode, words the model could not structure wait in the inbox too, instead of
 /// the retry queue, and opening them structures them then.
 #[tokio::test]
 async fn inbox_mode_queues_the_words_when_the_model_is_unavailable() {

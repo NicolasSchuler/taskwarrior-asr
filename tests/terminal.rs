@@ -1112,7 +1112,9 @@ fn interactive_capture_asks_once_about_the_repository_text() {
                 .args(["--plain", "--no-notify", "text", "buy oat milk"]),
         );
     let frame = term.wait_until("[y/N]");
-    assert!(frame.contains("changed since you last decided"), "{frame}");
+    // Where the sentence wraps depends on the length of the path in it.
+    let words = frame.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("changed since you last decided"), "{frame}");
     term.master().write_all(b"n\n").unwrap();
     let frame = term.wait_until("Commit?");
     assert!(frame.contains("Declined"), "{frame}");
@@ -1551,7 +1553,7 @@ fn an_answer_is_shown_while_it_arrives() {
     let (status, output) = term.output_until_exit();
     assert!(status.success(), "{output:?}");
     assert!(output.contains("Second line"), "{output:?}");
-    // P10: a terminal gets the scope searched after the answer.
+    // A terminal gets the scope searched after the answer.
     assert!(output.contains("Searched 0 of 0 open tasks"), "{output:?}");
     let answer = &shown[shown.find("First line").unwrap()..];
     assert!(
@@ -1647,7 +1649,7 @@ fn the_drop_question_shows_the_words_it_would_drop() {
     assert!(path.exists());
 }
 
-/// P11: correcting a misheard term in the editor offers to remember its spelling with `m`;
+/// Correcting a misheard term in the editor offers to remember its spelling with `m`;
 /// nothing is remembered without that key.
 #[test]
 fn correcting_a_misheard_term_in_the_editor_offers_to_remember_it() {
@@ -1788,7 +1790,7 @@ fn queue_in_inbox(env: &IsolatedEnv, name: &str, body: &str) -> std::path::PathB
     path
 }
 
-/// P3: `taskvoice inbox` opens the oldest capture in Review, commits it once and leaves the
+/// `taskvoice inbox` opens the oldest capture in Review, commits it once and leaves the
 /// rest waiting; the list shows when, where from and the words; a target changed since the
 /// capture is flagged, and cancelling keeps the capture.
 #[test]
@@ -1889,7 +1891,7 @@ fn the_inbox_reviews_the_oldest_capture_and_lets_the_rest_wait() {
     );
 }
 
-/// P3: an inbox capture a newer taskvoice wrote is listed with a warning and never opened, a
+/// An inbox capture a newer taskvoice wrote is listed with a warning and never opened, a
 /// claim left by a crash is a pending check rather than a capture to open again, and closing
 /// the terminal in the inbox's Review keeps the capture.
 #[test]
@@ -1949,7 +1951,7 @@ fn the_inbox_refuses_newer_entries_reports_claims_and_survives_a_closed_terminal
     assert!(env.export().is_empty());
 }
 
-/// P3: words queued without proposals are structured when opened; when the model is still
+/// Words queued without proposals are structured when opened; when the model is still
 /// unavailable, saving them for later keeps them in the inbox, not the retry queue.
 #[test]
 fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
@@ -2156,7 +2158,7 @@ fn exported(local: chrono::NaiveDateTime) -> String {
         .to_string()
 }
 
-/// P1: Tab opens the selected card's fields in place. A date that the command line would refuse
+/// Tab opens the selected card's fields in place. A date that the command line would refuse
 /// keeps the field open with the reason; a valid one is saved and committed as typed.
 #[test]
 fn a_due_date_typed_into_a_card_is_checked_then_committed() {
@@ -2224,7 +2226,7 @@ fn the_field_being_typed_in_stays_on_a_small_screen() {
     );
 }
 
-/// P1: a skip, a change typed into another card and `u` work together: undo takes back the last
+/// A skip, a change typed into another card and `u` work together: undo takes back the last
 /// change only, and the summary says what will be saved.
 #[test]
 fn skips_and_card_edits_survive_each_other_and_u_takes_back_the_last() {
@@ -2259,7 +2261,7 @@ fn skips_and_card_edits_survive_each_other_and_u_takes_back_the_last() {
     assert_eq!(titles, ["Second plan", "Third draft"]);
 }
 
-/// P11: a corrected name typed into a card is remembered only when `m` is pressed.
+/// A corrected name typed into a card is remembered only when `m` is pressed.
 #[test]
 fn m_remembers_a_spelling_corrected_in_a_card() {
     if !task_installed() {
@@ -2314,7 +2316,7 @@ fn closing_the_terminal_with_a_card_open_or_help_showing_ends_review() {
     }
 }
 
-/// P1: the line above the keys says what a commit saves and whether the transcript goes with
+/// The line above the keys says what a commit saves and whether the transcript goes with
 /// it; after a skip the whole transcript stays off the other tasks, as the commit then does.
 #[tokio::test(flavor = "multi_thread")]
 async fn review_says_whether_the_transcript_is_attached_and_a_skip_leaves_it_off() {
@@ -2558,7 +2560,7 @@ async fn plain_review_shows_the_clipboard_before_it_is_attached() {
     );
 }
 
-/// P5: `a` turns a new item that looks like an open task into a note on that task; the commit
+/// `a` turns a new item that looks like an open task into a note on that task; the commit
 /// adds the note instead of a new task, and `undo` takes it back like any other change.
 #[test]
 fn a_adds_a_new_item_to_the_matching_open_task_as_a_note() {
@@ -2591,7 +2593,7 @@ fn a_adds_a_new_item_to_the_matching_open_task_as_a_note() {
     assert!(env.export()[0].get("annotations").is_none());
 }
 
-/// P5: pressed twice, `a` makes the item a change to the matching open task: its title and dates
+/// Pressed twice, `a` makes the item a change to the matching open task: its title and dates
 /// go to that task, and no new task is created.
 #[test]
 fn a_twice_updates_the_matching_open_task_instead() {
@@ -2621,7 +2623,7 @@ fn a_twice_updates_the_matching_open_task_instead() {
     assert_eq!(tasks[0]["priority"], "H");
 }
 
-/// P1, UX-30: the editor gets the skip marks, and cards that come back unchanged keep their skip
+/// The editor gets the skip marks, and cards that come back unchanged keep their skip
 /// and the changes made in Review; `u` brings back the cards from before the editor.
 #[test]
 fn the_editor_round_trip_keeps_skips_and_card_changes() {

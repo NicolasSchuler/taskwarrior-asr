@@ -65,7 +65,7 @@ pub enum CaptureStage {
     /// `ask_asr`: the transcription of a spoken `taskvoice ask` question failed. Older versions
     /// know a question only by this stage, so it is still written for questions.
     AskAsr,
-    /// `llm`: the language model could not structure the words (decision D3).
+    /// `llm`: the language model could not structure the words.
     Llm,
     /// `review`: Review failed.
     Review,

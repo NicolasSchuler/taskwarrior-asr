@@ -129,7 +129,7 @@ async fn a_failed_summary_is_never_logged_as_a_finding_or_allowed_to_block_recov
     let llm = MockServer::start().await;
     let env = meeting_environment(&llm);
     // An unmounted local endpoint returns HTTP 404. Unattended, a meeting without a summary
-    // fails (decision D3) but keeps its session for `meeting reprocess`.
+    // fails but keeps its session for `meeting reprocess`.
     let failed = env
         .cmd()
         .args([

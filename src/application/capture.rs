@@ -1236,7 +1236,7 @@ enum StructureStep {
     /// Review (or `--yes`) decided; the warnings shown so far, for `--json`.
     Reviewed(ReviewDecision, Vec<String>),
     /// Unattended (`--yes` without `--allow-fallback`), and the model could not structure the
-    /// words: keep them for `taskvoice retry` (decision D3).
+    /// words: keep them for `taskvoice retry`.
     ModelUnavailable(LlmError),
 }
 
