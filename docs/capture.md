@@ -182,7 +182,10 @@ The LLM may be unreachable, reject your API key or time out. Its reply may also 
 
 ```text
 ⚠ LLM unreachable (127.0.0.1:8080): kept your words as one task · [e] edit
+    ↳ taskvoice doctor checks the LLM server and says what to change
 ```
+
+The line beneath names what usually fixes it. For an unusable reply that is `llm.response_format = "json_schema"` and `llm.disable_thinking = true` (those not yet set); for a timeout, thinking off or a longer `llm.timeout_secs`.
 
 Press <kbd>e</kbd> to fix the draft, keep it as it is or discard it. No copy waits in `retry` for this fallback. The item counts as unreviewed for the [inbox tag](#captures-without-review), even if you confirm it. Its receipt says `saved word for word`. See [Troubleshooting](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
 

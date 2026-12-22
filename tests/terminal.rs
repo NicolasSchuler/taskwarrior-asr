@@ -1388,3 +1388,35 @@ fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
         exported(tomorrow.and_hms_opt(23, 59, 59).unwrap())
     );
 }
+
+/// FEAT-34: when the model's reply stays unusable and Review offers the words as one task, it
+/// names the settings that usually fix that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_single_task_fallback_names_the_settings_that_fix_it() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "I would rather chat about it."}}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(env.cmd().args(["text", "send the draft"]));
+        let frame = term.wait_until("llm.disable_thinking = true");
+        assert!(frame.contains("LLM reply was unusable"), "{frame}");
+        assert!(
+            frame.contains("llm.response_format = \"json_schema\""),
+            "{frame}"
+        );
+        term.master().write_all(b"\x03").unwrap();
+        assert_eq!(term.wait_exit().code(), Some(0));
+    });
+    assert!(env.export().is_empty());
+}

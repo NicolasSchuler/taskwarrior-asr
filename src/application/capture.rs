@@ -4,7 +4,7 @@ use super::commit::{
     CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize,
     keep_unstructured_capture,
 };
-use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
+use super::review::{ReviewDecision, ReviewExtras, ReviewRequest, review_items_interactive};
 use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
     CaptureOutput, CaptureRequest, FlowOutcome, capture_clock, capture_origin, preserve_in_flight,
@@ -1137,6 +1137,7 @@ async fn run_structure_and_review(
     metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
 
     // A fallback keeps the detailed warning for `--json` and shows one line to people.
+    let mut fallback = None;
     let (items, llm_warning, llm_notice) = match outcome {
         StructureOutcome::Structured {
             items,
@@ -1161,6 +1162,7 @@ async fn run_structure_and_review(
                 return Ok(StructureStep::ModelUnavailable(error));
             }
             let notice = fallback_notice(&error, mode, ui);
+            fallback = Some(error);
             (items, Some(warning), Some(notice))
         }
     };
@@ -1205,6 +1207,9 @@ async fn run_structure_and_review(
             ui,
             allow_rerecord,
             audio_stages,
+            extras: ReviewExtras {
+                fallback: fallback.as_ref(),
+            },
         },
     )?;
     if llm_fell_back && let ReviewDecision::Commit { review, .. } = &mut decision {

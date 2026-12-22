@@ -474,6 +474,7 @@ impl SummaryRun<'_> {
                 ui,
                 allow_rerecord: false,
                 audio_stages: record.source != "transcript",
+                extras: crate::application::review::ReviewExtras::default(),
             },
         )?;
         match decision {

@@ -4,6 +4,7 @@
 use super::super::editor::{DraftEntry, edit_items_in_editor};
 use super::super::workspace::{pin_resolvable_targets, pin_review_targets};
 use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
+use super::fallback::fallback_fix;
 use super::fields::{apply_field, field_hint, field_input};
 use super::keys::{ReviewKey, is_ctrl_c, review_key};
 use super::summary::{Saving, TranscriptFate};
@@ -252,6 +253,13 @@ impl<'a> Session<'a> {
             None => (self.request.combined_warning, false),
         };
         self.view.informational = informational;
+        // The fix goes under the fallback warning, not under a notice that replaced it.
+        self.view.warning_hint = self
+            .request
+            .extras
+            .fallback
+            .filter(|_| self.notice.is_none())
+            .and_then(|error| fallback_fix(error, &self.request.cfg.llm));
 
         let extras: Vec<CardExtras> = self
             .cards

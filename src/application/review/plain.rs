@@ -4,6 +4,7 @@
 //! change each field), then asks again.
 
 use super::cards::{ReviewCard, canonical};
+use super::fallback::fallback_fix;
 use super::fields::{apply_field, field_hint, field_input};
 use super::summary::{Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
@@ -49,6 +50,13 @@ pub(super) fn confirm_plain_commit(
 ) -> anyhow::Result<ReviewDecision> {
     if let Some(w) = request.combined_warning {
         eprintln!("warning: {}", sanitize_display_text(w));
+    }
+    if let Some(fix) = request
+        .extras
+        .fallback
+        .and_then(|error| fallback_fix(error, &request.cfg.llm))
+    {
+        eprintln!("  {fix}");
     }
     let mut cards = ReviewCard::deal(items, &[], request.open_tasks, request.recent_findings);
     loop {

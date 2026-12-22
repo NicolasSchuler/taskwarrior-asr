@@ -3,7 +3,7 @@
 use super::capture::{run_text_string_flow, run_voice_flow};
 use super::commit::{CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize};
 use super::questions::run_ask_flow;
-use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
+use super::review::{ReviewDecision, ReviewExtras, ReviewRequest, review_items_interactive};
 use super::workspace::{export_open_tasks_and_findings, workspace_warning};
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin};
 use crate::application::workspace::emit_context_warning;
@@ -101,6 +101,7 @@ fn run_items_retry_flow(
             ui,
             allow_rerecord: false,
             audio_stages: false,
+            extras: ReviewExtras::default(),
         },
     );
 

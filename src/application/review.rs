@@ -5,6 +5,7 @@
 //! ([`session`]), where each card can be changed in place ([`fields`]) and undone.
 
 mod cards;
+mod fallback;
 mod fields;
 mod keys;
 mod plain;
@@ -25,6 +26,7 @@ use crate::capture_commit::CaptureReview;
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
+use crate::llm::LlmError;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
 use std::path::Path;
@@ -53,6 +55,16 @@ pub(crate) struct ReviewRequest<'a> {
     pub(crate) ui: UiContext,
     pub(crate) allow_rerecord: bool,
     pub(crate) audio_stages: bool,
+    /// What the workflow adds to Review besides the items; `ReviewExtras::default()` for none.
+    pub(crate) extras: ReviewExtras<'a>,
+}
+
+/// What a workflow adds to Review besides the items.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ReviewExtras<'a> {
+    /// The model could not structure the capture: the items are its words as one task, and
+    /// Review names the settings that usually fix that under the warning.
+    pub(crate) fallback: Option<&'a LlmError>,
 }
 
 pub(crate) fn review_items_interactive(

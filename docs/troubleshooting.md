@@ -240,6 +240,7 @@ Check the warning in Review. The receipt shows `saved word for word`. With `--ye
 
 ```text
 ⚠ LLM reply was unusable: kept your words as one task · [e] edit
+    ↳ To get usable replies, set llm.response_format = "json_schema" and llm.disable_thinking = true (taskvoice config edit)
 ```
 
 ```text
