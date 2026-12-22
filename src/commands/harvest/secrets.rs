@@ -6,19 +6,19 @@
 //!
 //! - PEM private key blocks, `-----BEGIN … PRIVATE KEY-----` to the `END` line (to the end of the
 //!   text when it has none).
-//! - The user information of a URL: `postgres://user:pass@host`, `https://token@host`, and a
-//!   password with `/`, `?` or `#` in it (`redis://:pa?ss@host`).
+//! - The user information of a URL whose host part holds a `:` or `@`, up to the URL's last `@`:
+//!   `postgres://user:pass@host`, `https://token@host`, `redis://:pa?ss@host`.
 //! - The value after a name that names a secret: `password = x`, `api_key : x`, `"password":"b"`
 //!   inside a longer word, `environ["DB_PASSWORD"] = x`, `?api_key=…&token=…`, `--password x`,
 //!   `**Password:** x`, and `\"token\":\"x\"` in quoted JSON. A name names a secret when one of
-//!   its parts (split at `_`, `-`, `.`, camelCase and after a run of capitals) ends in a word of
+//!   its parts (split at `_`, `-`, `.`, camelCase and after a run of capitals, or only at `_`, `-`
+//!   and `.` with the name in lower case) ends in a word of
 //!   [`SECRET_ENDINGS`] (`PGPASSWORD_FILE`, `SECRET_KEY_BASE`, `clientSecret`) or in `key`
 //!   (`sshkey`, `SSHKey`, but not the [`KEY_WORDS`] such as `hotkey`), when a part after the first
 //!   is one of [`SECRET_LATER_PARTS`] (`DB_PASS`, `OPENAI_API_KEY`, `primary_key`), or, in a URL
 //!   query, when a part is one of [`SECRET_QUERY_NAMES`] (`?key=…`). A quoted value goes whole, up
 //!   to its closing quote even on a later line. An unquoted one goes to the end of the line when
-//!   a space follows the `:` or `=`, and otherwise to the next space (see [`word_end`] for `&`,
-//!   `;` and `,`). A trailing `\` carries a value onto the next line. A value left empty, or
+//!   a space follows the `:` or `=`, and otherwise to the next space (see [`word_end`]). A trailing `\` carries a value onto the next line. A value left empty, or
 //!   YAML's `|` or `>`, takes the following lines indented deeper than the name, or the fenced
 //!   code block that follows.
 //! - `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` headers to the end of the
@@ -39,8 +39,8 @@
 //!
 //! Git commit hashes (40 hex digits) and UUIDs are kept on purpose: they name commits and tasks.
 //! When unsure, the scanner replaces: a lost word costs little, a sent password does not. So
-//! `token_count: 3`, `primary_key: id`, `Token: …` in prose and SHA-256 digests are replaced too;
-//! only a part `tokens` (`max_tokens: 4096`) is deliberately kept: it counts, it isn't a secret.
+//! `max_tokens: 4096`, `primary_key: id`, `Token: …` in prose, the rest of a line after
+//! `Server=db;Password=x;` and SHA-256 digests are replaced too.
 
 use std::ops::Range;
 
@@ -77,7 +77,7 @@ const KEY_PREFIXES: [&str; 24] = [
 ];
 
 /// Words that make a name secret at the end of any of its parts (`pgpassword`, `clientsecret`).
-const SECRET_ENDINGS: [&str; 14] = [
+const SECRET_ENDINGS: [&str; 15] = [
     "password",
     "passwords",
     "passwd",
@@ -86,6 +86,7 @@ const SECRET_ENDINGS: [&str; 14] = [
     "secret",
     "secrets",
     "token",
+    "tokens",
     "credential",
     "credentials",
     "apikey",
@@ -188,9 +189,10 @@ fn private_keys(text: &str, found: &mut Vec<Range<usize>>) {
     }
 }
 
-/// The user information of each URL: what stands before the last `@` of its host part or, when
-/// that part has no `@` but a `:` followed by something other than a port (a password with `/`,
-/// `?` or `#` in it), before the last `@` up to the next space or quote.
+/// The user information of each URL whose part before the first `/`, `?` or `#` holds a `:` or an
+/// `@`: everything up to the last `@` of the URL, which ends at a space or quote. So a password
+/// with `/`, `?`, `#` or `@` in it goes whole, and so may a host with a port (`host:8080/x@y`);
+/// `https://medium.com/@user` is kept.
 fn url_user_info(text: &str, found: &mut Vec<Range<usize>>) {
     let end_from = |start: usize, stops: &str| {
         text[start..]
@@ -199,18 +201,13 @@ fn url_user_info(text: &str, found: &mut Vec<Range<usize>>) {
     };
     for (scheme_end, _) in text.match_indices("://") {
         let start = scheme_end + 3;
-        let host = &text[start..end_from(start, "/?#\"'`<>")];
-        let user_end = match host.rfind('@') {
-            Some(at) => Some(at),
-            None if host.rsplit_once(':').is_some_and(|(_, port)| {
-                !port.bytes().all(|b| b.is_ascii_digit()) || port.is_empty()
-            }) =>
-            {
-                text[start..end_from(start, "\"'`<>")].rfind('@')
-            }
-            None => None,
-        };
-        if let Some(at) = user_end.filter(|&at| at > 0) {
+        if !text[start..end_from(start, "/?#\"'`<>")].contains([':', '@']) {
+            continue;
+        }
+        if let Some(at) = text[start..end_from(start, "\"'`<>")]
+            .rfind('@')
+            .filter(|&at| at > 0)
+        {
             found.push(start..start + at);
         }
     }
@@ -312,43 +309,16 @@ fn named_value(text: &str, name: Range<usize>) -> Option<Range<usize>> {
 }
 
 /// Where an unquoted value that no space follows the separator of ends: at a space or the quote
-/// the name stands in; at `&` or `#` in a URL query; at `;` or `,` only when another `name=` or
-/// `name:` follows (`Server=db;Password=x;User=a`). Closing punctuation at the very end of the
-/// word stays (`f(password=x)`, `password=x.`).
+/// the name stands in, and at `&` in a URL query. Closing punctuation at the very end of the word
+/// stays (`f(password=x)`, `password=x.`).
 fn word_end(bytes: &[u8], start: usize, in_query: bool, enclosing: Option<u8>) -> usize {
-    let mut end = start;
-    while let Some(&b) = bytes.get(end) {
-        let stops = b.is_ascii_whitespace()
-            || Some(b) == enclosing
-            || (in_query && matches!(b, b'&' | b'#'))
-            || (matches!(b, b';' | b',') && pair_follows(bytes, end + 1));
-        if stops {
-            break;
-        }
-        end += 1;
-    }
+    let mut end = run_end(bytes, start, |b| {
+        !(b.is_ascii_whitespace() || Some(b) == enclosing || (in_query && b == b'&'))
+    });
     while end > start && b")]}>,.;:'\"`".contains(&bytes[end - 1]) {
         end -= 1;
     }
     end
-}
-
-/// Whether a `name=` or `name:` starts at `at`, after blanks and an optional quote.
-fn pair_follows(bytes: &[u8], at: usize) -> bool {
-    let mut start = skip_blanks(bytes, at);
-    let quote = bytes
-        .get(start)
-        .copied()
-        .filter(|b| matches!(b, b'"' | b'\''));
-    start += usize::from(quote.is_some());
-    let mut end = run_end(bytes, start, is_name_byte);
-    if end == start {
-        return false;
-    }
-    if quote.is_some() && bytes.get(end).copied() == quote {
-        end += 1;
-    }
-    separator(bytes, skip_blanks(bytes, end)).is_some()
 }
 
 /// What `word`, a name with its leading dashes taken off, announces, if anything.
@@ -359,12 +329,20 @@ fn classify(word: &str, in_query: bool) -> Option<Named> {
     {
         return Some(Named::Header);
     }
-    let secret = name_parts(word).iter().enumerate().any(|(i, part)| {
-        SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
-            || (part.len() > 3 && part.ends_with("key") && !KEY_WORDS.contains(&part.as_str()))
-            || (i > 0 && SECRET_LATER_PARTS.contains(&part.as_str()))
-            || (in_query && SECRET_QUERY_NAMES.contains(&part.as_str()))
-    });
+    // The parts as written, and those of the name in lower case, which capitals don't split
+    // (`PASSWORDs`, `PASSword`).
+    let secret = [name_parts(word), name_parts(&word.to_ascii_lowercase())]
+        .iter()
+        .any(|parts| {
+            parts.iter().enumerate().any(|(i, part)| {
+                SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
+                    || (part.len() > 3
+                        && part.ends_with("key")
+                        && !KEY_WORDS.contains(&part.as_str()))
+                    || (i > 0 && SECRET_LATER_PARTS.contains(&part.as_str()))
+                    || (in_query && SECRET_QUERY_NAMES.contains(&part.as_str()))
+            })
+        });
     secret.then_some(Named::Secret)
 }
 
@@ -719,9 +697,14 @@ mod tests {
             ("Set password=hunter2.", "Set password=[redacted]."),
             (
                 "Server=db;Password=hunter2;User=a",
-                "Server=db;Password=[redacted];User=a",
+                "Server=db;Password=[redacted]",
             ),
-            ("token=abc,'user':b", "token=[redacted],'user':b"),
+            ("API_KEYS=alice:abc,bob:hunter2", "API_KEYS=[redacted]"),
+            ("TOKENS=ab==,hunter2=", "TOKENS=[redacted]"),
+            (
+                "{\"password\":\"a\",\"user\":\"b\"}",
+                "{\"password\":\"[redacted]\",\"user\":\"b\"}",
+            ),
             // Names that don't end in a listed word.
             ("DB_PASS=hunter2 rest", "DB_PASS=[redacted] rest"),
             ("pwd: hunter2", "pwd: [redacted]"),
@@ -749,6 +732,9 @@ mod tests {
             ("SSHKey=hunter2", "SSHKey=[redacted]"),
             ("APIKey=hunter2", "APIKey=[redacted]"),
             ("masterKey = hunter2", "masterKey = [redacted]"),
+            ("PASSWORDs: hunter2", "PASSWORDs: [redacted]"),
+            ("PASSword=hunter2", "PASSword=[redacted]"),
+            ("SECRETs: hunter2", "SECRETs: [redacted]"),
             // URLs.
             (
                 "postgres://user:pass@host/db",
@@ -764,10 +750,17 @@ mod tests {
             ),
             ("https://user:pa#hunter2@host/", "https://[redacted]@host/"),
             ("redis://:pa?hunter2@host", "redis://[redacted]@host"),
+            ("https://user:hunter2@host/a@b", "https://[redacted]@b"),
             (
-                "https://user:hunter2@host/a@b",
-                "https://[redacted]@host/a@b",
+                "postgres://u:123/hunter2@host",
+                "postgres://[redacted]@host",
             ),
+            ("redis://:123#hunter2@host", "redis://[redacted]@host"),
+            (
+                "postgres://user:p@ss/hunter2@host/db",
+                "postgres://[redacted]@host/db",
+            ),
+            ("'http://localhost:8080/x@y' z", "'http://[redacted]@y' z"),
             (
                 "https://host/x?api_key=abc123&token=def456&page=2",
                 "https://host/x?api_key=[redacted]&token=[redacted]&page=2",
@@ -907,7 +900,7 @@ mod tests {
             "keyboard: qwerty",
             "https://host/path@v2?x=1",
             "see https://medium.com/@user/post",
-            "http://localhost:8080/x@y",
+            "http://localhost:8080/x",
             "cargo add tokio@1.2",
             "std::fs::read",
             "Meet at 12:30, then 14:00.",
@@ -915,7 +908,6 @@ mod tests {
             "See https://example.com/a/very/long/path/that/is/not/a/key123456",
             "commit 3f2c1a9 and 0123456789abcdef0123456789abcdef01234567",
             "task 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
-            "max_tokens: 4096",
             "The tokenizer: BPE",
             "keyId: 7",
             "Tests pass: 12 of 12",
