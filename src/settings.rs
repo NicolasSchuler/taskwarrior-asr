@@ -686,10 +686,11 @@ pub(crate) fn shell_arg(path: &Path) -> String {
 }
 
 /// Ask about the repository text before an interactive capture in the current repository starts
-/// (the commands whose policy has `asks_about_repository_text`), once per text: approve sends it from now on, decline leaves it out without asking again, and
-/// no answer leaves it out of this run only. Non-interactive runs and dry runs never ask; they get the notice
-/// from [`report_withheld_repository_text`]. Retries and reprocessed meetings run in the
-/// repository they were captured in, so they are reported, not asked about.
+/// (the commands whose policy has `asks_about_repository_text`), once per text: approve sends it
+/// from now on, decline leaves it out without asking again, and no answer leaves it out of this
+/// run only. Non-interactive runs and dry runs never ask; they get the notice from
+/// [`report_withheld_repository_text`]. Retries and reprocessed meetings run in the repository
+/// they were captured in, so they are reported, not asked about.
 pub(crate) fn confirm_repository_text(
     cfg: &Config,
     mode: OutputMode,

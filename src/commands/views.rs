@@ -278,6 +278,9 @@ enum Input {
     Undo,
     ConfirmDelete,
     Change(ViewAction),
+    /// A capital letter that is no key here (every key but `W` is lower case): it does nothing,
+    /// but the screen says so once, since Caps Lock would otherwise silence every key.
+    CapitalLetter,
     Ignore,
 }
 
@@ -313,6 +316,7 @@ fn interpret_key(view: View, key: KeyEvent, can_act: bool) -> Input {
         KeyCode::Enter if view.is_triage() => return Input::Keep,
         KeyCode::Char('n') if view.is_triage() => return Input::Keep,
         KeyCode::Enter => return Input::Details,
+        KeyCode::Char(c) if c.is_ascii_uppercase() && c != 'W' => return Input::CapitalLetter,
         _ if !can_act => return Input::Ignore,
         _ => {}
     }
@@ -337,6 +341,10 @@ fn interpret_key(view: View, key: KeyEvent, can_act: bool) -> Input {
         _ => Input::Ignore,
     }
 }
+
+/// The status line after a capital letter, which acts on nothing (letters must not act with Caps
+/// Lock on, where every key arrives in capitals).
+const CAPITAL_LETTER_NOTICE: &str = "Capital letters do nothing here: is Caps Lock on?";
 
 /// What the screen is waiting for besides its normal keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -780,6 +788,9 @@ impl Screen<'_> {
         match input {
             Input::Quit => return Ok(false),
             Input::Ignore => {}
+            Input::CapitalLetter => {
+                self.status = Some(StatusMessage::information(CAPITAL_LETTER_NOTICE));
+            }
             Input::Help => self.mode = Mode::Help,
             Input::Previous => {
                 self.status = None;
@@ -1139,9 +1150,13 @@ mod tests {
             let wait = |until| Input::Change(ViewAction::Snooze { until });
             assert_eq!(k(press('w')), wait(in_a_week));
             assert_eq!(k(press('W')), wait(in_a_month));
-            // `K` kept a Triage task in 0.1.1; no capital letter but `W` does anything now.
-            for c in ['K', 'D', 'X', 'P', 'S', 'A', 'U'] {
-                assert_eq!(k(press(c)), Input::Ignore, "{view:?} {c}");
+            // `K` kept a Triage task in 0.1.1; no capital letter but `W` does anything now, and
+            // the screen says why (Caps Lock), also on a selection out of sight.
+            for c in ['K', 'J', 'Q', 'D', 'X', 'P', 'S', 'A', 'U'] {
+                assert_eq!(k(press(c)), Input::CapitalLetter, "{view:?} {c}");
+                let shifted = KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
+                assert_eq!(k(shifted), Input::CapitalLetter, "{view:?} {c}");
+                assert_eq!(interpret_key(view, press(c), false), Input::CapitalLetter);
             }
         }
         assert_eq!(
@@ -1248,6 +1263,38 @@ mod tests {
             Some(StatusMessage::information("No note added."))
         );
         assert_eq!(tw.call_count(), 0);
+    }
+
+    #[test]
+    fn a_capital_letter_says_caps_lock_may_be_on_and_changes_nothing() {
+        let tw = TaskwarriorClient::default();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let opts = CommitOptions::default();
+        for view in [TODAY, View::Triage] {
+            let mut screen = screen(
+                view,
+                writes(&tw, tmp.path(), &opts),
+                vec![task("u1", "Alpha"), task("u2", "Beta")],
+            );
+            for c in ['D', 'X', 'Q', 'J'] {
+                assert!(
+                    screen.on_key(press(c), true).unwrap(),
+                    "{c} left the screen"
+                );
+                assert_eq!(screen.mode, Mode::Browse);
+                assert_eq!(screen.selected, 0);
+                assert_eq!(
+                    screen.status,
+                    Some(StatusMessage::information(CAPITAL_LETTER_NOTICE))
+                );
+            }
+            // The next real key replaces the line.
+            assert!(screen.on_key(press('j'), true).unwrap());
+            assert_eq!(screen.status, None);
+        }
+        assert_eq!(tw.call_count(), 0);
+        // One status line, also on a narrow terminal's row.
+        assert!(CAPITAL_LETTER_NOTICE.chars().count() <= 50);
     }
 
     /// The prompt is the Review form's line editor: the cursor moves, typing goes where it is,

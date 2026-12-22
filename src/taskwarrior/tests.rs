@@ -1882,6 +1882,7 @@ fn failed_writes_quote_stderr_then_stdout_and_logs_get_only_the_exit_code() {
         InputError::NoOpUpdate { id: secret.into() }.into(),
         TaskwarriorError::Conflict {
             uuid: "00000000-0000-4000-8000-000000000001".into(),
+            id: Some(4),
             reason: secret.into(),
         },
         TaskwarriorError::MutationUnknown {

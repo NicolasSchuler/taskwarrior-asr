@@ -67,6 +67,8 @@ Use this in a terminal to skip transcription and open Review.
 taskvoice text "Send the draft tomorrow. The editor needs a PDF."
 ```
 
+Typing the words without `text` (`taskvoice "Send the draft tomorrow"`) asks first whether to capture them as text; Enter agrees. A mistyped command (`taskvoice tody`) only gets the suggestion of the command you meant, and nothing is sent. Without a terminal to ask on, the words are an error that names the `taskvoice text` command to run (exit code 2).
+
 > **Piped input saves automatically.** With no text arguments, `taskvoice text` reads from standard input. A pipe requires `--yes`, which lets the model’s proposals change Taskwarrior without your review. See [running without a terminal](scripting.md#running-without-a-terminal).
 
 ## Capture from an audio file
@@ -104,6 +106,7 @@ taskvoice text --clipboard "Reply to the reviewers"
 
 - taskvoice reads the clipboard once, when the capture starts. It removes line breaks and control characters and keeps at most 2000 characters.
 - Review shows the text under the transcript, and the line above the keys says whether it is attached. When you save, each new task and finding gets it as a `clipboard: …` annotation. Changes to existing tasks do not.
+- When the capture is saved for `taskvoice retry` (the model is down, or you press `s`), the clipboard text is saved with it. `retry` shows it in Review again and attaches it. `retry --yes` skips Review, so it leaves the text out and says so.
 - The capture never sends the clipboard to the speech or language model. Once saved, it is an annotation like any other, so a later `taskvoice ask` can include it with the task. See [Privacy](privacy.md#what-leaves-your-machine).
 - It works with bare `taskvoice`, `record` and `text`. `--yes` refuses it, because Review must show the text first; `--dry-run` [shows the annotation](scripting.md#preview-a-capture) instead.
 - On macOS taskvoice runs `pbpaste`. On Linux it runs `wl-paste` under Wayland, otherwise `xclip` or `xsel`. To use another program, set `TASKVOICE_CLIPBOARD_COMMAND` to its path; taskvoice runs it without arguments and reads what it prints. If nothing can be read, or the clipboard holds no text, the capture stops before recording.

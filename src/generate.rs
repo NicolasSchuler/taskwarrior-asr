@@ -15,14 +15,15 @@ use clap::CommandFactory;
 use clap_complete::Shell;
 use clap_mangen::Man;
 
-use crate::cli::Cli;
+use crate::cli::{self, Cli};
 
 const BIN_NAME: &str = "taskvoice";
 
 /// The command tree man pages describe: the real [`Cli`] without clap's `help` subcommand
 /// (`--help` covers it), with a one-line `about` for the NAME section (the full text goes to
-/// DESCRIPTION), and with every subcommand's binary name set, so the page for `meeting list`
-/// is named `taskvoice-meeting-list`.
+/// DESCRIPTION), with every subcommand's binary name set, so the page for `meeting list` is
+/// named `taskvoice-meeting-list`, and with each page listing the global options of its command
+/// only ([`cli::with_help_layout`]).
 fn man_command() -> clap::Command {
     let cli = Cli::command();
     let description = cli
@@ -30,13 +31,12 @@ fn man_command() -> clap::Command {
         .or(cli.get_about())
         .cloned()
         .unwrap_or_default();
-    let mut cmd = cli
-        .about(env!("CARGO_PKG_DESCRIPTION"))
-        .long_about(description)
-        .bin_name(BIN_NAME)
-        .disable_help_subcommand(true);
-    cmd.build();
-    cmd
+    cli::with_help_layout(
+        cli.about(env!("CARGO_PKG_DESCRIPTION"))
+            .long_about(description)
+            .bin_name(BIN_NAME)
+            .disable_help_subcommand(true),
+    )
 }
 
 /// The man page of `cmd`. Every page names taskvoice and its version as the source (clap_mangen
@@ -52,7 +52,8 @@ fn man_page(cmd: clap::Command) -> Man {
 /// completion generators list hidden subcommands too, and the internal hotkey worker must not
 /// be offered on Tab. clap cannot remove a subcommand, so the root is rebuilt from
 /// the parts completions use: its arguments (global ones still propagate) and its visible
-/// subcommands.
+/// subcommands. Unlike `--help`, a command completes every global option it accepts, also
+/// those [`cli::with_help_layout`] leaves out of its help.
 fn completion_command() -> clap::Command {
     let cli = Cli::command();
     clap::Command::new(BIN_NAME)

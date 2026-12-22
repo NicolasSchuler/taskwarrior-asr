@@ -97,14 +97,15 @@ pub(super) fn emit_capture_event(
 
 /// Decision D3: keep the words of an unattended capture the language model could not structure
 /// for `taskvoice retry` instead of committing them. The in-flight copy moves to `failed/` at
-/// stage `llm`; without one, `transcript` is saved with the capture's origin; a capture retried
-/// from the queue stays where it is. With `--json`, prints the failure document. Returns the
-/// error to exit with.
+/// stage `llm`; without one, `transcript` is saved with the capture's origin and its `--clipboard`
+/// text (an in-flight recording already carries it); a capture retried from the queue stays where
+/// it is. With `--json`, prints the failure document. Returns the error to exit with.
 pub(super) fn keep_unstructured_capture(
     error: LlmError,
     in_flight: Option<InFlightCapture>,
     execution: CaptureExecution<'_>,
     transcript: &str,
+    clipboard: Option<&str>,
     output: CaptureOutput,
     metrics: RunMetrics,
 ) -> anyhow::Error {
@@ -128,7 +129,7 @@ pub(super) fn keep_unstructured_capture(
             match save_failed_transcript_with_meta(
                 state_dir,
                 transcript,
-                Some(&origin.failed_meta(CaptureStage::Llm)),
+                Some(&origin.failed_meta_with_clipboard(CaptureStage::Llm, clipboard)),
             ) {
                 Ok(path) => KeptWords::Saved(path),
                 Err(err) => KeptWords::NotKept(err.to_string()),

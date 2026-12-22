@@ -148,6 +148,7 @@ pub struct Config {
     pub behavior: BehaviorConfig,
     pub meeting: MeetingConfig,
     pub ask: AskConfig,
+    pub agents: AgentsConfig,
 }
 
 /// `[asr]`: the OpenAI-compatible speech-to-text endpoint (`POST {base_url}/audio/transcriptions`).
@@ -745,6 +746,14 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE",
     ),
     ("ask.context_chars", "TASKVOICE_ASK_CONTEXT_CHARS"),
+    (
+        "agents.harvest_sessions",
+        "TASKVOICE_AGENTS_HARVEST_SESSIONS",
+    ),
+    (
+        "agents.harvest_max_chars",
+        "TASKVOICE_AGENTS_HARVEST_MAX_CHARS",
+    ),
 ];
 
 /// Variables whose blank value deliberately clears a setting (every other blank variable counts
@@ -1060,6 +1069,48 @@ impl AskConfig {
     }
 }
 
+/// `[agents]`: what taskvoice does with coding agents' sessions (`taskvoice harvest`). Only in
+/// your own config file: a repository's `.taskvoice.toml` cannot turn it on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgentsConfig {
+    /// Let `taskvoice harvest`, run by a coding agent's session-end hook (`taskvoice install
+    /// claude-harvest`), send the end of the session's conversation to your LLM and queue the
+    /// findings and tasks it proposes in the inbox for Review. Off by default: the conversation
+    /// leaves your computer when the LLM is remote. Env: `TASKVOICE_AGENTS_HARVEST_SESSIONS`.
+    pub harvest_sessions: bool,
+    /// Characters of conversation `harvest` sends: the newest messages of you and the agent, without
+    /// tool calls or tool output, with known forms of keys and passwords replaced. Between
+    /// [`MIN_HARVEST_CHARS`] and [`MAX_HARVEST_CHARS`]; values outside count as the nearer one.
+    /// Default 12000. Env: `TASKVOICE_AGENTS_HARVEST_MAX_CHARS`.
+    pub harvest_max_chars: u64,
+}
+
+/// The smallest `agents.harvest_max_chars` taken into account.
+pub const MIN_HARVEST_CHARS: u64 = 1_000;
+/// The largest `agents.harvest_max_chars` taken into account.
+pub const MAX_HARVEST_CHARS: u64 = 50_000;
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            harvest_sessions: false,
+            harvest_max_chars: 12_000,
+        }
+    }
+}
+
+impl AgentsConfig {
+    /// `harvest_max_chars`, kept between [`MIN_HARVEST_CHARS`] and [`MAX_HARVEST_CHARS`].
+    pub fn harvest_budget(&self) -> usize {
+        usize::try_from(
+            self.harvest_max_chars
+                .clamp(MIN_HARVEST_CHARS, MAX_HARVEST_CHARS),
+        )
+        .unwrap_or(usize::MAX)
+    }
+}
+
 /// Resolves the XDG-consistent config directory (`~/.config/taskvoice`).
 pub fn config_dir() -> Result<PathBuf, ConfigError> {
     config_dir_with(|k| std::env::var(k).ok(), home_dir()?)
@@ -1310,6 +1361,10 @@ impl Config {
             ask: AskConfig {
                 context_chars: 8_000,
             },
+            agents: AgentsConfig {
+                harvest_sessions: true,
+                harvest_max_chars: 20_000,
+            },
         }
     }
 
@@ -1353,275 +1408,322 @@ impl Config {
     /// expected form, never the value (some variables hold secrets).
     #[must_use = "an override that could not be read is reported only through the returned warnings"]
     pub fn apply_env_with(&mut self, env_lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
-        const SECONDS: &str = "a whole number of seconds";
-        const BOOL: &str = "true/false, yes/no, on/off or 1/0";
-        let mut warnings = Vec::new();
-        let lookup: &dyn Fn(&str) -> Option<String> = &env_lookup;
-        let w = &mut warnings;
-
-        let trimmed_env = |name: &str| {
-            env_lookup(name)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+        let mut env = EnvOverrides {
+            lookup: &env_lookup,
+            warnings: Vec::new(),
         };
+        env.asr(&mut self.asr);
+        env.llm(&mut self.llm);
+        env.audio(&mut self.audio);
+        env.ui(&mut self.ui);
+        env.behavior(&mut self.behavior);
+        env.vocabulary(&mut self.vocabulary);
+        env.meeting(&mut self.meeting);
+        env.ask(&mut self.ask);
+        env.agents(&mut self.agents);
+        self.normalize();
+        env.warnings
+    }
+}
 
-        if let Some(v) = trimmed_env("TASKVOICE_ASR_BASE_URL") {
+/// Reads the `TASKVOICE_*` overrides of [`Config::apply_env_with`], one settings table at a
+/// time, and collects a warning for each value that cannot be read (which is then ignored).
+struct EnvOverrides<'a> {
+    lookup: &'a dyn Fn(&str) -> Option<String>,
+    warnings: Vec<String>,
+}
+
+const SECONDS: &str = "a whole number of seconds";
+
+/// Replace `setting` with the override, if there is one.
+fn set<T>(setting: &mut T, value: Option<T>) {
+    if let Some(value) = value {
+        *setting = value;
+    }
+}
+
+impl EnvOverrides<'_> {
+    /// The trimmed value of `name`; unset and blank are both no override.
+    fn text(&self, name: &str) -> Option<String> {
+        (self.lookup)(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// The override of an optional setting: a blank value clears it (`Some(None)`).
+    fn optional_text(&self, name: &str) -> Option<Option<String>> {
+        (self.lookup)(name).map(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+    }
+
+    /// The value of `name` read by `parse`; one it cannot read is ignored with a warning that
+    /// names the `expected` form.
+    fn parsed<T>(
+        &mut self,
+        name: &str,
+        expected: &str,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Option<T> {
+        read_env(self.lookup, &mut self.warnings, name, expected, parse)
+    }
+
+    fn flag(&mut self, name: &str) -> Option<bool> {
+        self.parsed(name, "true/false, yes/no, on/off or 1/0", parse_bool)
+    }
+
+    fn seconds(&mut self, name: &str) -> Option<u64> {
+        self.parsed(name, SECONDS, parse_u64)
+    }
+
+    fn asr(&mut self, asr: &mut AsrConfig) {
+        if let Some(url) = self.text("TASKVOICE_ASR_BASE_URL") {
             replace_provider_url(
-                &mut self.asr.base_url,
-                v,
-                &mut self.asr.api_key,
-                &mut self.asr.api_key_env,
+                &mut asr.base_url,
+                url,
+                &mut asr.api_key,
+                &mut asr.api_key_env,
             );
         }
-        if let Some(v) = trimmed_env("TASKVOICE_ASR_MODEL") {
-            self.asr.model = v;
-        }
-        if let Some(v) = trimmed_env("TASKVOICE_ASR_API_KEY_ENV") {
-            self.asr.api_key_env = Some(v);
-        }
-        if let Some(v) = trimmed_env("TASKVOICE_ASR_LANGUAGE") {
-            self.asr.language = Some(v);
-        }
-        if let Some(secs) = read_env(lookup, w, "TASKVOICE_ASR_TIMEOUT_SECS", SECONDS, parse_u64) {
-            self.asr.timeout_secs = secs;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_ASR_SEND_PROMPT", BOOL, parse_bool) {
-            self.asr.send_prompt = v;
-        }
+        set(&mut asr.model, self.text("TASKVOICE_ASR_MODEL"));
+        set(
+            &mut asr.api_key_env,
+            self.text("TASKVOICE_ASR_API_KEY_ENV").map(Some),
+        );
+        set(
+            &mut asr.language,
+            self.text("TASKVOICE_ASR_LANGUAGE").map(Some),
+        );
+        set(
+            &mut asr.timeout_secs,
+            self.seconds("TASKVOICE_ASR_TIMEOUT_SECS"),
+        );
+        set(&mut asr.send_prompt, self.flag("TASKVOICE_ASR_SEND_PROMPT"));
+    }
 
-        if let Some(v) = trimmed_env("TASKVOICE_LLM_BASE_URL") {
+    fn llm(&mut self, llm: &mut LlmConfig) {
+        if let Some(url) = self.text("TASKVOICE_LLM_BASE_URL") {
             replace_provider_url(
-                &mut self.llm.base_url,
-                v,
-                &mut self.llm.api_key,
-                &mut self.llm.api_key_env,
+                &mut llm.base_url,
+                url,
+                &mut llm.api_key,
+                &mut llm.api_key_env,
             );
         }
-        if let Some(v) = trimmed_env("TASKVOICE_LLM_MODEL") {
-            self.llm.model = v;
-        }
-        if let Some(v) = trimmed_env("TASKVOICE_LLM_API_KEY_ENV") {
-            self.llm.api_key_env = Some(v);
-        }
-        if let Some(secs) = read_env(lookup, w, "TASKVOICE_LLM_TIMEOUT_SECS", SECONDS, parse_u64) {
-            self.llm.timeout_secs = secs;
-        }
-        if let Some(v) = trimmed_env("TASKVOICE_LLM_REASONING_EFFORT") {
-            self.llm.reasoning_effort = Some(v);
-        }
-        if let Some(v) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_LLM_DISABLE_THINKING",
-            BOOL,
-            parse_bool,
-        ) {
-            self.llm.disable_thinking = v;
-        }
-        if let Some(v) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_LLM_RESPONSE_FORMAT",
-            "off, json_object or json_schema",
-            ResponseFormat::parse,
-        ) {
-            self.llm.response_format = v;
-        }
-        if let Some(v) = env_lookup("TASKVOICE_LLM_INSTRUCTIONS") {
-            let trimmed = v.trim();
-            self.llm.instructions = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-        if let Some(v) = env_lookup("TASKVOICE_LLM_EMBEDDING_MODEL") {
-            let trimmed = v.trim();
-            self.llm.embedding_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
+        set(&mut llm.model, self.text("TASKVOICE_LLM_MODEL"));
+        set(
+            &mut llm.api_key_env,
+            self.text("TASKVOICE_LLM_API_KEY_ENV").map(Some),
+        );
+        set(
+            &mut llm.timeout_secs,
+            self.seconds("TASKVOICE_LLM_TIMEOUT_SECS"),
+        );
+        set(
+            &mut llm.reasoning_effort,
+            self.text("TASKVOICE_LLM_REASONING_EFFORT").map(Some),
+        );
+        set(
+            &mut llm.disable_thinking,
+            self.flag("TASKVOICE_LLM_DISABLE_THINKING"),
+        );
+        set(
+            &mut llm.response_format,
+            self.parsed(
+                "TASKVOICE_LLM_RESPONSE_FORMAT",
+                "off, json_object or json_schema",
+                ResponseFormat::parse,
+            ),
+        );
+        set(
+            &mut llm.instructions,
+            self.optional_text("TASKVOICE_LLM_INSTRUCTIONS"),
+        );
+        set(
+            &mut llm.embedding_model,
+            self.optional_text("TASKVOICE_LLM_EMBEDDING_MODEL"),
+        );
+    }
 
-        if let Some(v) = trimmed_env("TASKVOICE_AUDIO_DEVICE") {
-            self.audio.device = Some(v);
-        }
-        if let Some(rate) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_AUDIO_SAMPLE_RATE",
-            "a whole number of samples per second (Hz)",
-            |s| s.parse::<u32>().ok(),
-        ) {
-            self.audio.sample_rate = rate;
-        }
-        if let Some(secs) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_AUDIO_MAX_DURATION_SECS",
-            SECONDS,
-            parse_u64,
-        ) {
-            self.audio.max_duration_secs = secs;
-        }
-        if let Some(secs) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_AUDIO_STOP_AFTER_SILENCE_SECS",
-            SECONDS,
-            parse_u64,
-        ) {
-            self.audio.stop_after_silence_secs = secs;
-        }
+    fn audio(&mut self, audio: &mut AudioConfig) {
+        set(
+            &mut audio.device,
+            self.text("TASKVOICE_AUDIO_DEVICE").map(Some),
+        );
+        set(
+            &mut audio.sample_rate,
+            self.parsed(
+                "TASKVOICE_AUDIO_SAMPLE_RATE",
+                "a whole number of samples per second (Hz)",
+                |s| s.parse::<u32>().ok(),
+            ),
+        );
+        set(
+            &mut audio.max_duration_secs,
+            self.seconds("TASKVOICE_AUDIO_MAX_DURATION_SECS"),
+        );
+        set(
+            &mut audio.stop_after_silence_secs,
+            self.seconds("TASKVOICE_AUDIO_STOP_AFTER_SILENCE_SECS"),
+        );
+    }
 
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_UI_ANIMATIONS", BOOL, parse_bool) {
-            self.ui.animations = v;
-        }
-        if let Some(v) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_UI_OVERLAY_EXIT",
-            "notify, pause or instant",
-            OverlayExit::parse,
-        ) {
-            self.ui.overlay_exit = v;
-        }
-        if let Some(v) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_UI_SHOW_RAW_COMMANDS",
-            BOOL,
-            parse_bool,
-        ) {
-            self.ui.show_raw_commands = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_PLAIN", BOOL, parse_bool) {
-            self.ui.plain = v;
-        }
+    fn ui(&mut self, ui: &mut UiConfig) {
+        set(&mut ui.animations, self.flag("TASKVOICE_UI_ANIMATIONS"));
+        set(
+            &mut ui.overlay_exit,
+            self.parsed(
+                "TASKVOICE_UI_OVERLAY_EXIT",
+                "notify, pause or instant",
+                OverlayExit::parse,
+            ),
+        );
+        set(
+            &mut ui.show_raw_commands,
+            self.flag("TASKVOICE_UI_SHOW_RAW_COMMANDS"),
+        );
+        set(&mut ui.plain, self.flag("TASKVOICE_PLAIN"));
+    }
 
-        if let Some(v) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_DEFAULT_DUE_TIME",
-            TIME_OF_DAY_FORMS,
-            |s| parse_time_of_day(s).map(|_| s.to_string()),
-        ) {
-            self.behavior.default_due_time = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_AUTO_DETECT_REPO", BOOL, parse_bool) {
-            self.behavior.auto_detect_repo = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_NOTIFY", BOOL, parse_bool) {
-            self.behavior.notify = v;
-        }
-        if let Some(v) = env_lookup("TASKVOICE_FINDING_TAG").filter(|s| !s.trim().is_empty()) {
-            self.behavior.finding_tag = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_ANNOTATE_TRANSCRIPT", BOOL, parse_bool) {
-            self.behavior.annotate_transcript = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_RECORD_METRICS", BOOL, parse_bool) {
-            self.behavior.record_metrics = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_ATTACH_GIT_CONTEXT", BOOL, parse_bool) {
-            self.behavior.attach_git_context = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_REMEMBER_SPELLINGS", BOOL, parse_bool) {
-            self.behavior.remember_spellings = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_NOTIFY_TASK_TEXT", BOOL, parse_bool) {
-            self.behavior.notify_task_text = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_HOTKEY_INBOX", BOOL, parse_bool) {
-            self.behavior.hotkey_inbox = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_SINGLE_ACTIVE", BOOL, parse_bool) {
-            self.behavior.single_active = v;
-        }
-        if let Some(v) = env_lookup("TASKVOICE_INBOX_TAG") {
-            let trimmed = v.trim();
-            self.behavior.inbox_tag = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-        if let Some(v) = env_lookup("TASKVOICE_VOCABULARY") {
-            for term in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if !self
-                    .vocabulary
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(term))
-                {
-                    self.vocabulary.push(term.to_string());
-                }
+    fn behavior(&mut self, behavior: &mut BehaviorConfig) {
+        set(
+            &mut behavior.default_due_time,
+            self.parsed("TASKVOICE_DEFAULT_DUE_TIME", TIME_OF_DAY_FORMS, |s| {
+                parse_time_of_day(s).map(|_| s.to_string())
+            }),
+        );
+        set(
+            &mut behavior.auto_detect_repo,
+            self.flag("TASKVOICE_AUTO_DETECT_REPO"),
+        );
+        set(&mut behavior.notify, self.flag("TASKVOICE_NOTIFY"));
+        set(
+            &mut behavior.finding_tag,
+            (self.lookup)("TASKVOICE_FINDING_TAG").filter(|tag| !tag.trim().is_empty()),
+        );
+        set(
+            &mut behavior.annotate_transcript,
+            self.flag("TASKVOICE_ANNOTATE_TRANSCRIPT"),
+        );
+        set(
+            &mut behavior.record_metrics,
+            self.flag("TASKVOICE_RECORD_METRICS"),
+        );
+        set(
+            &mut behavior.attach_git_context,
+            self.flag("TASKVOICE_ATTACH_GIT_CONTEXT"),
+        );
+        set(
+            &mut behavior.remember_spellings,
+            self.flag("TASKVOICE_REMEMBER_SPELLINGS"),
+        );
+        set(
+            &mut behavior.notify_task_text,
+            self.flag("TASKVOICE_NOTIFY_TASK_TEXT"),
+        );
+        set(
+            &mut behavior.hotkey_inbox,
+            self.flag("TASKVOICE_HOTKEY_INBOX"),
+        );
+        set(
+            &mut behavior.single_active,
+            self.flag("TASKVOICE_SINGLE_ACTIVE"),
+        );
+        set(
+            &mut behavior.inbox_tag,
+            self.optional_text("TASKVOICE_INBOX_TAG"),
+        );
+    }
+
+    /// `TASKVOICE_VOCABULARY` adds its comma-separated terms to the list, skipping those already
+    /// in it (letter case aside).
+    fn vocabulary(&mut self, vocabulary: &mut Vec<String>) {
+        let Some(terms) = (self.lookup)("TASKVOICE_VOCABULARY") else {
+            return;
+        };
+        for term in terms.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !vocabulary
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(term))
+            {
+                vocabulary.push(term.to_string());
             }
         }
+    }
 
-        if let Some(v) = env_lookup("TASKVOICE_MEETING_DIR") {
-            let trimmed = v.trim();
-            self.meeting.dir = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-        if let Some(secs) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_MEETING_CHUNK_SECS",
-            SECONDS,
-            parse_u64,
-        ) {
-            self.meeting.chunk_secs = secs;
-        }
-        if let Some(secs) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_MEETING_MAX_DURATION_SECS",
-            SECONDS,
-            parse_u64,
-        ) {
-            self.meeting.max_duration_secs = secs;
-        }
-        if let Some(v) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_MEETING_LIVE_TRANSCRIBE",
-            BOOL,
-            parse_bool,
-        ) {
-            self.meeting.live_transcribe = v;
-        }
-        if let Some(v) = read_env(lookup, w, "TASKVOICE_MEETING_KEEP_AUDIO", BOOL, parse_bool) {
-            self.meeting.keep_audio = v;
-        }
-        if let Some(secs) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_MEETING_LLM_TIMEOUT_SECS",
-            SECONDS,
-            parse_u64,
-        ) {
-            self.meeting.llm_timeout_secs = secs;
-        }
-        if let Some(requests) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_MEETING_ASR_CONCURRENCY",
-            "a whole number of requests",
-            parse_u64,
-        ) {
-            self.meeting.asr_concurrency = usize::try_from(requests).unwrap_or(usize::MAX);
-        }
-        if let Some(v) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_MEETING_SPEAKERS",
-            "off, diarized_json or diarize",
-            SpeakerLabels::parse,
-        ) {
-            self.meeting.speakers = v;
-        }
-        if let Some(v) = trimmed_env("TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE") {
-            self.meeting.system_audio_device = Some(v);
-        }
-        if let Some(chars) = read_env(
-            lookup,
-            w,
-            "TASKVOICE_ASK_CONTEXT_CHARS",
-            "a whole number of characters",
-            parse_u64,
-        ) {
-            self.ask.context_chars = chars;
-        }
-        self.normalize();
-        warnings
+    fn meeting(&mut self, meeting: &mut MeetingConfig) {
+        set(
+            &mut meeting.dir,
+            self.optional_text("TASKVOICE_MEETING_DIR"),
+        );
+        set(
+            &mut meeting.chunk_secs,
+            self.seconds("TASKVOICE_MEETING_CHUNK_SECS"),
+        );
+        set(
+            &mut meeting.max_duration_secs,
+            self.seconds("TASKVOICE_MEETING_MAX_DURATION_SECS"),
+        );
+        set(
+            &mut meeting.live_transcribe,
+            self.flag("TASKVOICE_MEETING_LIVE_TRANSCRIBE"),
+        );
+        set(
+            &mut meeting.keep_audio,
+            self.flag("TASKVOICE_MEETING_KEEP_AUDIO"),
+        );
+        set(
+            &mut meeting.llm_timeout_secs,
+            self.seconds("TASKVOICE_MEETING_LLM_TIMEOUT_SECS"),
+        );
+        set(
+            &mut meeting.asr_concurrency,
+            self.parsed(
+                "TASKVOICE_MEETING_ASR_CONCURRENCY",
+                "a whole number of requests",
+                parse_u64,
+            )
+            .map(|requests| usize::try_from(requests).unwrap_or(usize::MAX)),
+        );
+        set(
+            &mut meeting.speakers,
+            self.parsed(
+                "TASKVOICE_MEETING_SPEAKERS",
+                "off, diarized_json or diarize",
+                SpeakerLabels::parse,
+            ),
+        );
+        set(
+            &mut meeting.system_audio_device,
+            self.text("TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE").map(Some),
+        );
+    }
+
+    fn agents(&mut self, agents: &mut AgentsConfig) {
+        set(
+            &mut agents.harvest_sessions,
+            self.flag("TASKVOICE_AGENTS_HARVEST_SESSIONS"),
+        );
+        set(
+            &mut agents.harvest_max_chars,
+            self.parsed(
+                "TASKVOICE_AGENTS_HARVEST_MAX_CHARS",
+                "a whole number of characters",
+                parse_u64,
+            ),
+        );
+    }
+
+    fn ask(&mut self, ask: &mut AskConfig) {
+        set(
+            &mut ask.context_chars,
+            self.parsed(
+                "TASKVOICE_ASK_CONTEXT_CHARS",
+                "a whole number of characters",
+                parse_u64,
+            ),
+        );
     }
 }
 
@@ -2659,6 +2761,27 @@ mod tests {
             cfg.meeting.system_audio_device.as_deref(),
             Some("Monitor of Speakers")
         );
+    }
+
+    /// A blank variable clears an optional setting, leaves a required one and a number alone,
+    /// and is no warning.
+    #[test]
+    fn a_blank_override_clears_only_optional_settings() {
+        let mut cfg = Config::all_fields_exemplar();
+        let before = cfg.clone();
+        let blank = |name: &str| name.starts_with("TASKVOICE_").then(|| "  ".to_string());
+        let warnings = cfg.apply_env_with(blank);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.llm.instructions, None);
+        assert_eq!(cfg.llm.embedding_model, None);
+        assert_eq!(cfg.behavior.inbox_tag, None);
+        assert_eq!(cfg.meeting.dir, None);
+        assert_eq!(cfg.llm.model, before.llm.model);
+        assert_eq!(cfg.asr.base_url, before.asr.base_url);
+        assert_eq!(cfg.asr.language, before.asr.language);
+        assert_eq!(cfg.behavior.finding_tag, before.behavior.finding_tag);
+        assert_eq!(cfg.asr.timeout_secs, before.asr.timeout_secs);
+        assert_eq!(cfg.vocabulary, before.vocabulary);
     }
 
     #[test]

@@ -92,6 +92,7 @@ fn failed_capture_preservation_sidecar_meta_and_removal() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -277,6 +278,7 @@ fn press(state: &Path, intent: ToggleIntent) -> ToggleRequest<'_> {
         notify_enabled: false,
         intent,
         pressed_at: Utc::now(),
+        asr_configured: true,
     }
 }
 
@@ -705,6 +707,48 @@ fn a_stop_without_a_recording_does_nothing_and_cancels_the_start_it_overtook() {
         format!("{err:#}").contains("background capture worker"),
         "{err:#}"
     );
+}
+
+/// DX-8: with no speech-to-text server set up and nothing answering at the built-in address, a
+/// press that would start records nothing and says why; a press that stops still stops.
+#[cfg(unix)]
+#[test]
+fn a_press_without_a_speech_to_text_server_starts_nothing_but_still_stops() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut cfg = Config::default();
+    cfg.asr.base_url = crate::test_net::unreachable_url();
+    let unset_up = |intent| ToggleRequest {
+        cfg: &cfg,
+        asr_configured: false,
+        ..press(state, intent)
+    };
+    for intent in [ToggleIntent::Toggle, ToggleIntent::Start] {
+        let err = run_toggle(unset_up(intent)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no speech-to-text server is set up"),
+            "{err:#}"
+        );
+        assert!(matches!(
+            err.downcast_ref::<crate::asr::AsrError>(),
+            Some(crate::asr::AsrError::ConnectionFailed { .. })
+        ));
+        assert!(!default_pid_file(state).exists());
+        assert!(!is_capture_lock_held(&default_lock_file(state)));
+    }
+
+    let mut worker = spawn_stand_in_worker();
+    let slot = claim_capture_slot(
+        &default_lock_file(state),
+        &default_pid_file(state),
+        &pid_record(worker.id()),
+    )
+    .unwrap()
+    .expect("the slot is free");
+    let outcome = run_toggle(unset_up(ToggleIntent::Toggle)).unwrap();
+    assert_eq!(outcome.action, "stopped");
+    assert_stopped_by_sigterm(&mut worker);
+    drop(slot);
 }
 
 #[cfg(unix)]
@@ -1530,7 +1574,7 @@ async fn worker_without_llm_keeps_the_capture_for_retry_and_notifies() {
     assert!(
         notice
             .body
-            .starts_with("LLM rejected the API key: nothing saved to Taskwarrior"),
+            .starts_with("LLM rejected the API key, so nothing was written to Taskwarrior."),
         "{}",
         notice.body
     );
@@ -1693,6 +1737,7 @@ fn failed_captures_are_counted_without_metadata_or_stray_files() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };

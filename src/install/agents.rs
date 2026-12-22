@@ -561,7 +561,7 @@ fn add_to_file(
 }
 
 /// `mcp.json` → `mcp.json.taskvoice.bak`, next to it.
-fn backup_path(path: &Path) -> PathBuf {
+pub(super) fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".taskvoice.bak");
     path.with_file_name(name)

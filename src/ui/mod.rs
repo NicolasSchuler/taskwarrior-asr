@@ -179,15 +179,18 @@ impl UiContext {
 pub use crate::text::count_noun;
 
 /// Sanitize untrusted display text (speech transcripts, LLM output, Taskwarrior descriptions)
-/// by stripping ANSI CSI/OSC sequences and C0/C1 control characters so external text can never
-/// inject escape codes, fake frames, or extra line breaks into inline terminal rendering.
+/// by stripping ANSI CSI/OSC sequences, C0/C1 control characters and the Unicode controls that
+/// reorder text (`text::is_bidi_control`), so external text can never inject escape codes, fake
+/// frames, extra line breaks or a reversed row into inline terminal rendering. Line and paragraph
+/// separators (U+2028, U+2029) become spaces like line breaks; joiners and variation selectors stay,
+/// since emoji need them.
 pub fn sanitize_display_text(raw: &str) -> String {
     let stripped = crate::text::strip_ansi(raw);
     let mut out = String::with_capacity(stripped.len());
     for c in stripped.chars() {
         match c {
-            '\n' | '\r' | '\t' => out.push(' '),
-            c if c.is_control() => {}
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() || crate::text::is_bidi_control(c) => {}
             c => out.push(c),
         }
     }
@@ -514,5 +517,15 @@ mod tests {
     fn sanitize_display_text_strips_ansi_and_controls() {
         let dirty = "hello\x1b[31m world\x1b]0;title\x07\r\n\x08next\tline";
         assert_eq!(sanitize_display_text(dirty), "hello world  next line");
+    }
+
+    #[test]
+    fn sanitize_display_text_drops_controls_that_reorder_a_row() {
+        // An override would show "Pay invoice #12 gnirts" reversed on screen.
+        let reordering = "Pay \u{202e}gnirts\u{202c} \u{2066}x\u{2069}\u{200f}\u{61c}\u{2028}y";
+        assert_eq!(sanitize_display_text(reordering), "Pay gnirts x y");
+        // Emoji sequences keep their joiners and variation selectors.
+        let family = "👩\u{200d}👩\u{200d}👧 ❤\u{fe0f}";
+        assert_eq!(sanitize_display_text(family), family);
     }
 }

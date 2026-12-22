@@ -71,6 +71,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `meeting.system_audio_device` | Take what the computer plays from another output (macOS) or a monitor input (Linux) when a meeting records it with `--system-audio`. See [Record what the computer plays](meetings.md#record-what-the-computer-plays) |
 | `ask.context_chars` | Send more or less task data with an [`ask` question](daily-use.md#ask-questions): more covers more tasks, less answers sooner on a slow local model |
 | `llm.embedding_model` | Let `ask` find tasks and findings [by meaning](daily-use.md#search-by-meaning) with an embedding model on your LLM server (off by default) |
+| `agents.harvest_sessions`, `agents.harvest_max_chars` | Let a coding agent's session-end hook propose findings and tasks from the end of each session in the inbox (off by default; only in your own config). See [Keep what a session found](coding-agents.md#keep-what-a-session-found) |
 | `audio.device` | Record from a microphone other than the system default |
 | `audio.stop_after_silence_secs` | End a recording by itself after this many seconds of quiet once you have spoken (off by default). See [Stop after silence](capture.md#stop-after-silence) |
 | `behavior.finding_tag` | Mark findings with another tag |

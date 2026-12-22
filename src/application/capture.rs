@@ -18,7 +18,7 @@ use crate::audio;
 use crate::audio::endpoint::{SilenceState, SilenceStop};
 use crate::audio::speech::{MIN_SPEECH_DURATION_MS, heard_nothing};
 use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_speech_file};
-use crate::capture_commit::{CaptureOrigin, CaptureReview};
+use crate::capture_commit::CaptureReview;
 use crate::cli::TextArgs;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
@@ -28,7 +28,7 @@ use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::{self, EventKind, emit_event, send_notification};
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, WarmUp, Warming};
-use crate::recovery::store::CaptureStage;
+use crate::recovery::store::{CaptureStage, FailedCaptureMeta};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::tty;
@@ -244,7 +244,7 @@ pub(crate) async fn run_voice_flow(
                 let secured = secure_recording(
                     cfg,
                     state_dir,
-                    &origin,
+                    &origin.failed_meta_with_clipboard(CaptureStage::Processing, clipboard),
                     raw,
                     stopped_by_signal,
                     &mut metrics,
@@ -411,13 +411,13 @@ pub(super) enum Secured {
     Interrupted(anyhow::Error),
 }
 
-/// Encode a microphone recording on the blocking pool and keep it on disk before transcription
-/// and before anything touches the terminal again, so closing the terminal, a kill or an error
-/// from here on cannot lose it.
+/// Encode a microphone recording on the blocking pool and keep it on disk, with `meta`, before
+/// transcription and before anything touches the terminal again, so closing the terminal, a kill
+/// or an error from here on cannot lose it.
 pub(super) async fn secure_recording(
     cfg: &Config,
     state_dir: &Path,
-    origin: &CaptureOrigin,
+    meta: &FailedCaptureMeta,
     raw: RawCapturedAudio,
     stopped_by_signal: bool,
     metrics: &mut RunMetrics,
@@ -433,17 +433,14 @@ pub(super) async fn secure_recording(
         return Ok(Secured::NothingHeard);
     }
 
-    let (in_flight, no_safety_copy) = match InFlightCapture::begin_with_audio(
-        state_dir,
-        &encoded.wav_bytes,
-        &origin.failed_meta(CaptureStage::Processing),
-    ) {
-        Ok(capture) => (Some(capture), None),
-        Err(err) => (
-            None,
-            Some(format!("the recording has no safety copy ({err})")),
-        ),
-    };
+    let (in_flight, no_safety_copy) =
+        match InFlightCapture::begin_with_audio(state_dir, &encoded.wav_bytes, meta) {
+            Ok(capture) => (Some(capture), None),
+            Err(err) => (
+                None,
+                Some(format!("the recording has no safety copy ({err})")),
+            ),
+        };
     if stopped_by_signal || termination_requested() {
         return Ok(Secured::Interrupted(preserve_in_flight(
             in_flight,
@@ -673,6 +670,7 @@ pub(super) async fn process_recording(
                 in_flight,
                 execution,
                 &transcript,
+                clipboard,
                 output,
                 metrics,
             ))
@@ -864,7 +862,7 @@ pub(super) async fn run_text_string_flow(
             let _ = renderer.clear();
             guard.restore();
             Err(keep_unstructured_capture(
-                error, None, execution, trimmed, output, metrics,
+                error, None, execution, trimmed, clipboard, output, metrics,
             ))
         }
         Ok(StructureStep::Reviewed(

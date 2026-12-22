@@ -154,3 +154,14 @@ speakers = "off"
 # Characters of task data sent with an `ask` question (about four per token; at least 2000): the
 # most urgent open tasks, then what matches the question, then the rest while there is room.
 context_chars = 16000
+
+[agents]
+# Let `taskvoice harvest`, run by a coding agent's session-end hook (`taskvoice install
+# claude-harvest` or `codex-harvest`), send the end of each session's conversation to your LLM
+# and queue the findings and tasks it proposes in the inbox for Review. Off by default: the
+# conversation leaves your computer when the LLM is remote. Only here, never in .taskvoice.toml.
+harvest_sessions = false
+# Characters of conversation sent (1000 to 50000): your and the agent's newest messages, without
+# tool calls or tool output, with known forms of keys and passwords replaced. That list is not
+# complete: a password written in ordinary prose ("the password is …") is sent as written.
+harvest_max_chars = 12000
