@@ -89,6 +89,7 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `ask` | The question, its scope, the answer as Markdown, and counts of what was sent and what is in scope. `sources` lists the tasks and findings the answer cites (`ref`, `uuid`, `kind`, `description`, and `project`, `due`, `date` and `annotations` when set); `unverified_references`, present only when there are any, lists references that match nothing sent, which the answer marks `(unverified)` |
 | `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its `name`, `status` (`pass`, `warn`, `fail` or `skip`), `detail`, `required` (false for a server you have not set up, the microphone without voice capture, and the optional rows) and `next_steps`: one `{"text", "command"}` per problem, where `command` can be `null` |
 | `toggle` | Whether the press started or stopped a recording, and the worker's process ID |
+| `spellings`, `spellings add`, `spellings remove` | The list (`enabled`, the current `project` and `spellings`, each with `spelling`, `added_at`, `applies_here`, and `heard` and `project` when set), the spelling remembered, or the number `removed` |
 | `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success |
 | `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
 

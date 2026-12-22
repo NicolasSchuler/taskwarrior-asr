@@ -87,6 +87,7 @@ mod qa;
 mod recovery;
 mod settings;
 mod shutdown;
+mod spellings;
 mod state;
 mod taskwarrior;
 mod text;
@@ -292,6 +293,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         }
         Some(Command::Ask(args)) => run_ask_flow(request, output, args).await.map(|_| ()),
         Some(Command::Findings(args)) => commands::run_findings_flow(request, output, args),
+        Some(Command::Spellings(args)) => commands::run_spellings_flow(request, output, args),
         Some(Command::Status(args)) => commands::run_status_flow(request, output, args),
         Some(Command::Digest(args)) => commands::run_digest_flow(request, output, args).await,
         Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),

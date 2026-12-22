@@ -25,6 +25,8 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 
 With `asr.command` set, recordings go to that program on your computer instead of the speech-to-text server. Fields you add to `[asr.extra_fields]` or `[llm.extra_body]` go with every request to that server, and `asr.send_prompt = false` leaves the vocabulary hint out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting).
 
+Your vocabulary includes the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add` for the capture's project, not the words they were heard as. Review only suggests that command, and `behavior.remember_spellings = false` stops sending them.
+
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 
 Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries, listing, showing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
@@ -93,6 +95,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `history.jsonl` | Undo history: each change and the earlier state of the tasks it touched | Trimmed automatically, oldest first |
 | `perf.jsonl` | Timings, counts, model names and project names, never transcripts or task text. Off with `behavior.record_metrics = false` | Trimmed automatically |
 | `last_repo` | Path and project of the last repository you used | Overwritten each time |
+| `spellings.json` | Spellings you remembered with `taskvoice spellings add`: the spelling, what it was heard as if you said, its project and when | Never. `taskvoice spellings remove` forgets one; at most 200 are kept |
 | `repo_trust.json` | Your decisions about repositories' `.taskvoice.toml` text: the file's path, a SHA-256 digest of the text (not the text), approved or declined, and when | Never. `taskvoice trust --revoke` removes one |
 | `processing/` | Recordings and transcripts in progress, including captures with a `commit-started` marker | Removed after success or cancellation. The next retry picks up an interrupted recording only when no write could have started. Cleanup failures can leave a `.consumed` directory, which the next `taskvoice retry` deletes once the process that owned it has exited. |
 | `failed/` | Captures waiting for `taskvoice retry`: a recording, a transcript or unsaved items, with their project and any instructions given for that capture | Never. Kept until a successful retry or `taskvoice retry NAME --drop` |

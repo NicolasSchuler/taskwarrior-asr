@@ -96,6 +96,9 @@ attach_git_context = true
 # or as LLM-fallback output (even when confirmed in Review). Never added by `add`, `note`, MCP
 # tools or changes to existing tasks. Unset adds none.
 # inbox_tag = "inbox"
+# Add the spellings you remembered with `taskvoice spellings add` to the vocabulary of captures in
+# their project. Nothing is remembered without that command.
+remember_spellings = true
 
 [meeting]
 # Directory for meeting Markdown notes; unset means <state dir>/meetings. `~` is expanded.

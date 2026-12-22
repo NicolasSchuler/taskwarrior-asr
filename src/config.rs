@@ -662,6 +662,10 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "TASKVOICE_ATTACH_GIT_CONTEXT",
     ),
     ("behavior.inbox_tag", "TASKVOICE_INBOX_TAG"),
+    (
+        "behavior.remember_spellings",
+        "TASKVOICE_REMEMBER_SPELLINGS",
+    ),
     ("meeting.dir", "TASKVOICE_MEETING_DIR"),
     ("meeting.chunk_secs", "TASKVOICE_MEETING_CHUNK_SECS"),
     (
@@ -847,6 +851,10 @@ pub struct BehaviorConfig {
     /// fallback). Default none (no tag). Env: `TASKVOICE_INBOX_TAG` (blank clears it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inbox_tag: Option<String>,
+    /// Add the spellings remembered with `taskvoice spellings add` to the vocabulary of captures
+    /// in their project (see [`crate::spellings`]). Nothing is remembered without that command.
+    /// Default true. Env: `TASKVOICE_REMEMBER_SPELLINGS`.
+    pub remember_spellings: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -860,6 +868,7 @@ impl Default for BehaviorConfig {
             record_metrics: true,
             attach_git_context: true,
             inbox_tag: None,
+            remember_spellings: true,
         }
     }
 }
@@ -1160,6 +1169,7 @@ impl Config {
                 record_metrics: false,
                 attach_git_context: false,
                 inbox_tag: Some("inbox".into()),
+                remember_spellings: false,
             },
             meeting: MeetingConfig {
                 dir: Some("~/meetings".into()),
@@ -1364,6 +1374,9 @@ impl Config {
         }
         if let Some(v) = read_env(lookup, w, "TASKVOICE_ATTACH_GIT_CONTEXT", BOOL, parse_bool) {
             self.behavior.attach_git_context = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_REMEMBER_SPELLINGS", BOOL, parse_bool) {
+            self.behavior.remember_spellings = v;
         }
         if let Some(v) = env_lookup("TASKVOICE_INBOX_TAG") {
             let trimmed = v.trim();

@@ -960,3 +960,36 @@ fn esc_stops_a_streamed_answer() {
     drop(release);
     server.join().unwrap();
 }
+
+/// P11: correcting a misheard term in the editor suggests the command that remembers its
+/// spelling; nothing is remembered unless the user runs it.
+#[test]
+fn correcting_a_misheard_term_in_the_editor_suggests_remembering_it() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("review.items.json"),
+        r#"{"items":[{"kind":"todo","description":"Fine-tune Laura on the benchmark"}]}"#,
+    )
+    .unwrap();
+    write(
+        env.repo.join("editor.sh"),
+        "sed 's/Laura/LoRA/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
+    term.wait_until("Fine-tune Laura");
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("Keep this spelling: taskvoice spellings add LoRA --heard Laura");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(
+        env.export()[0]["description"],
+        "Fine-tune LoRA on the benchmark"
+    );
+    assert!(!env.state_dir.join("spellings.json").exists());
+}

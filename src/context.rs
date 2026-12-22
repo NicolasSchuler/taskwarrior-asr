@@ -10,7 +10,8 @@
 //! Invariants: paths taken from `.taskvoice.toml` are confined to the repository root (no absolute
 //! paths, `..`, `.git/` or symlinked components, see [`resolve_safe_repo_path`]); its
 //! `instructions` and `vocabulary` reach a model only once the user approved that exact text
-//! (see `trust`); `git` calls run under `GIT_METADATA_TIMEOUT`; a `-p` override for another
+//! (see `trust`), while the user's remembered spellings (`crate::spellings`) join the vocabulary
+//! without approval; `git` calls run under `GIT_METADATA_TIMEOUT`; a `-p` override for another
 //! project never writes that project's tasks into this repository's `sync_markdown` file.
 
 mod brief;
@@ -35,6 +36,7 @@ use crate::config::{
     Config, TomlSchema, describe_toml_error, unknown_keys, unknown_settings_warning,
 };
 use crate::domain::{sanitize_project, sanitize_tag};
+use crate::spellings;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::output_with_deadline;
 
@@ -184,7 +186,8 @@ pub struct ResolvedContext {
     pub repo_project_unresolved: bool,
     /// Valid tags from `.taskvoice.toml` `tags`.
     pub default_tags: Vec<String>,
-    /// Global and (approved) repository vocabulary, deduplicated case-insensitively.
+    /// Global vocabulary, the spellings remembered for this project (see [`crate::spellings`])
+    /// and the (approved) repository vocabulary, deduplicated case-insensitively.
     pub vocabulary: Vec<String>,
     /// Global and (approved) repository LLM instructions joined by newlines; per-invocation
     /// instructions are merged in by the caller.
@@ -703,7 +706,6 @@ pub(crate) fn resolve_context_using(
         .filter_map(|t| sanitize_tag(t))
         .collect();
 
-    let vocabulary = merge_vocabulary(&cfg.vocabulary, &repo_cfg.vocabulary);
     let instructions = merge_instructions(&[
         cfg.llm.instructions.as_deref(),
         repo_cfg.instructions.as_deref(),
@@ -785,6 +787,15 @@ pub(crate) fn resolve_context_using(
     } else {
         (None, ContextSource::Global)
     };
+
+    // The user's own remembered spellings for this project join the vocabulary (no approval:
+    // they come from `taskvoice spellings add`, not from the repository).
+    let remembered = if cfg.behavior.remember_spellings {
+        spellings::active_terms(state_dir, project.as_deref())
+    } else {
+        Vec::new()
+    };
+    let vocabulary = merge_vocabulary(&cfg.vocabulary, &[remembered, repo_cfg.vocabulary].concat());
 
     let repo_project_unresolved = effective_root.is_some() && project.is_none();
     if repo_project_unresolved && warning.is_none() {
