@@ -8,7 +8,6 @@ license = "MIT"
 readme = "README.md"
 repository = "https://github.com/NicolasSchuler/taskwarrior-asr"
 homepage = "https://nicolasschuler.github.io/taskwarrior-asr/"
-documentation = "https://nicolasschuler.github.io/taskwarrior-asr/"
 keywords = ["taskwarrior", "voice", "asr", "llm", "mcp"]
 categories = ["command-line-utilities"]
 # Keep config.example.toml and docs/*.md so `cargo test` inside a packaged crate passes,
