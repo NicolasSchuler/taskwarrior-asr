@@ -1530,7 +1530,7 @@ async fn worker_without_llm_keeps_the_capture_for_retry_and_notifies() {
     assert!(
         notice
             .body
-            .starts_with("LLM rejected the API key: nothing saved to Taskwarrior"),
+            .starts_with("LLM rejected the API key, so nothing was written to Taskwarrior."),
         "{}",
         notice.body
     );

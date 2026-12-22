@@ -598,17 +598,37 @@ impl ModelUnavailable {
     }
 }
 
+impl ModelUnavailable {
+    /// The short form of [`fmt::Display`] for a notification (the hotkey): the same first
+    /// sentence and the same words about where the capture is, without its path and options.
+    pub fn notice_body(&self) -> String {
+        match &self.kept {
+            KeptWords::Saved(_) | KeptWords::StillQueued(_) => {
+                format!("{} {KEPT_FOR_RETRY}.", self.headline())
+            }
+            _ => self.to_string(),
+        }
+    }
+
+    fn headline(&self) -> String {
+        format!(
+            "{}, so nothing was written to Taskwarrior.",
+            self.error.summary()
+        )
+    }
+}
+
+/// How every capture surface (an interactive `--yes` capture, `retry`, the hotkey) says that
+/// the words wait in the retry queue.
+const KEPT_FOR_RETRY: &str = "Your words are kept for `taskvoice retry`";
+
 impl fmt::Display for ModelUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}, so nothing was written to Taskwarrior. ",
-            self.error.summary()
-        )?;
+        write!(f, "{} ", self.headline())?;
         match &self.kept {
             KeptWords::Saved(path) => write!(
                 f,
-                "Your words are kept at {}: run `taskvoice retry` once the model works, or add `--allow-fallback` to save them as one task, word for word",
+                "{KEPT_FOR_RETRY} at {}: run it once the model works, or add `--allow-fallback` to save them as one task, word for word",
                 path.display()
             ),
             KeptWords::StillQueued(path) => write!(
@@ -876,6 +896,29 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn the_hotkey_and_a_terminal_say_the_same_about_words_kept_for_retry() {
+        let failure = |kept| ModelUnavailable {
+            error: LlmError::Unauthorized {
+                hint: "set KEY".into(),
+            },
+            kept,
+        };
+        let saved = failure(KeptWords::Saved(PathBuf::from("/state/failed/a.txt")));
+        let terminal = saved.to_string();
+        let notice = saved.notice_body();
+        let shared = "LLM rejected the API key, so nothing was written to Taskwarrior. Your words are kept for `taskvoice retry`";
+        assert!(terminal.starts_with(shared), "{terminal}");
+        assert!(terminal.contains("/state/failed/a.txt"), "{terminal}");
+        assert_eq!(notice, format!("{shared}."));
+        let lost = failure(KeptWords::NotKept("disk full".into()));
+        assert_eq!(lost.notice_body(), lost.to_string());
+        assert!(
+            lost.notice_body()
+                .contains("could NOT be kept for retry (disk full)")
+        );
+    }
     use crate::context::ContextSource;
     use crate::domain::ItemKind;
     use crate::recovery::store::{

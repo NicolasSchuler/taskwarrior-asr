@@ -567,21 +567,11 @@ impl Pipeline<'_, '_> {
             }
         ));
         self.record_perf("llm_error");
-        let summary = failure.error.summary();
-        let notice = match &failure.kept {
-            KeptWords::NotKept(why) => WorkerNotice::new(
-                "taskvoice · not saved, NOT kept for retry",
-                format!(
-                    "{summary}: nothing saved to Taskwarrior, and your words could NOT be kept for retry ({why})"
-                ),
-            ),
-            _ => WorkerNotice::new(
-                "taskvoice · not saved, kept for retry",
-                format!(
-                    "{summary}: nothing saved to Taskwarrior. Your words are kept for `taskvoice retry` ({kept_at})"
-                ),
-            ),
+        let title = match &failure.kept {
+            KeptWords::NotKept(_) => "taskvoice · not saved, NOT kept for retry",
+            _ => "taskvoice · not saved, kept for retry",
         };
+        let notice = WorkerNotice::new(title, failure.notice_body());
         (notice, Err(anyhow::Error::new(failure)))
     }
 
