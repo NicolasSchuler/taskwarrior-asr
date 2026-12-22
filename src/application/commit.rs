@@ -428,7 +428,11 @@ fn deliver_receipt(
         );
     }
 
-    let (title, body) = summarize_committed_items(&batch.items, ctx.project.as_deref());
+    let (title, body) = summarize_committed_items(
+        &batch.items,
+        ctx.project.as_deref(),
+        cfg.behavior.notify_task_text,
+    );
     send_notification(notify_enabled, &title, &body);
 
     // The Markdown brief sync runs after the receipt is printed, so it never delays it.

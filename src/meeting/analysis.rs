@@ -585,7 +585,11 @@ impl SummaryRun<'_> {
             writeln!(io::stdout().lock(), "\n{receipt}")?;
         }
 
-        let (title, body) = summarize_committed_items(&batch.items, ctx.project.as_deref());
+        let (title, body) = summarize_committed_items(
+            &batch.items,
+            ctx.project.as_deref(),
+            self.request.cfg.behavior.notify_task_text,
+        );
         send_notification(notify_enabled, &title, &body);
 
         let sync_t0 = Instant::now();
@@ -611,11 +615,13 @@ impl SummaryRun<'_> {
             ),
             None => format!("Saved summary to {}", md_path.display()),
         };
-        send_notification(
-            self.output.notify_enabled,
-            &format!("taskvoice meeting · {}", record.title),
-            &body,
-        );
+        // The title comes from what was said: shown only with `behavior.notify_task_text`.
+        let title = if self.request.cfg.behavior.notify_task_text {
+            format!("taskvoice meeting · {}", record.title)
+        } else {
+            "taskvoice meeting · saved".to_string()
+        };
+        send_notification(self.output.notify_enabled, &title, &body);
     }
 
     /// Print the `--json` document, record the run, and exit with the model's error when the

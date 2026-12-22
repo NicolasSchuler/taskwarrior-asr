@@ -913,38 +913,62 @@ async fn worker_partial_commit_notification_says_what_was_saved_and_where_the_re
         })),
     )
     .await;
-    let mut harness = WorkerHarness::new(&asr, &llm);
-    harness.use_isolated_taskwarrior();
-    let wrapper = harness.state().join("task-rejecting");
-    fs::write(
+    // By default the notification carries task numbers and counts, never task text (CQ-11);
+    // `behavior.notify_task_text` brings the descriptions and Taskwarrior's reason back.
+    for task_text in [false, true] {
+        let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.cfg.behavior.notify_task_text = task_text;
+        harness.use_isolated_taskwarrior();
+        let wrapper = harness.state().join("task-rejecting");
+        fs::write(
             &wrapper,
             "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Book the train\"*) echo \"Task 2 'Book the train' is locked by policy.\"; exit 1 ;;\n  esac\ndone\nexec task \"$@\"\n",
         )
         .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    harness.tw.task_bin = wrapper;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        harness.tw.task_bin = wrapper;
 
-    let (notice, result) = harness.run().await;
-    assert!(result.is_err());
-    assert_eq!(notice.title, "taskvoice · saved 1 of 2 (paper)");
-    for expected in [
-        "#1 Email the reviewers",
-        "not saved: 1 item(s), kept for `taskvoice retry`",
-        "Task 2 'Book the train' is locked by policy.",
-    ] {
-        assert!(
-            notice.body.contains(expected),
-            "{expected}: {}",
-            notice.body
+        let (notice, result) = harness.run().await;
+        assert!(result.is_err());
+        assert_eq!(notice.title, "taskvoice · saved 1 of 2 (paper)");
+        let (shown, hidden): (&[&str], &[&str]) = if task_text {
+            (
+                &[
+                    "#1 Email the reviewers",
+                    "Task 2 'Book the train' is locked by policy.",
+                ],
+                &[],
+            )
+        } else {
+            (
+                &[
+                    "1 new task (#1)",
+                    "Taskwarrior refused a change; `taskvoice retry` shows why",
+                ],
+                &["Email the reviewers", "Book the train"],
+            )
+        };
+        for expected in shown
+            .iter()
+            .chain(&["not saved: 1 item(s), kept for `taskvoice retry`"])
+        {
+            assert!(
+                notice.body.contains(expected),
+                "{expected}: {}",
+                notice.body
+            );
+        }
+        for private in hidden {
+            assert!(!notice.body.contains(private), "{private}: {}", notice.body);
+        }
+        let saved = list_failed_captures(harness.state());
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            read_failed_items(saved[0].path()).unwrap()[0].description,
+            "Book the train"
         );
+        assert!(harness.in_flight_dirs().is_empty());
     }
-    let saved = list_failed_captures(harness.state());
-    assert_eq!(saved.len(), 1);
-    assert_eq!(
-        read_failed_items(saved[0].path()).unwrap()[0].description,
-        "Book the train"
-    );
-    assert!(harness.in_flight_dirs().is_empty());
 }
 
 /// Taskwarrior names the task it refuses to change. That title is in neither the transcript
@@ -960,18 +984,27 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
     }
     const TITLE: &str = "Renew the lab license";
     const TRANSCRIPT: &str = "get going on the renewal thing";
-    for (kind, word, redirect, message) in [
+    for (kind, word, redirect, message, task_text) in [
         (
             "start",
             "start",
             "",
             "Task 1 'Renew the lab license' is locked by policy.",
+            false,
+        ),
+        (
+            "start",
+            "start",
+            "",
+            "Task 1 'Renew the lab license' is locked by policy.",
+            true,
         ),
         (
             "done",
             "done",
             " >&2",
             "Task 1 'Renew the lab license' cannot be completed now.",
+            true,
         ),
         // A hook quoting the capture's `transcript:` annotation.
         (
@@ -979,6 +1012,7 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
             "done",
             " >&2",
             "hook refused: transcript: get going on the renewal thing",
+            true,
         ),
     ] {
         let asr = wiremock::MockServer::start().await;
@@ -995,6 +1029,7 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
         )
         .await;
         let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.cfg.behavior.notify_task_text = task_text;
         harness.use_isolated_taskwarrior();
         let seeded = std::process::Command::new("task")
             .args(&harness.tw.extra_rc)
@@ -1015,8 +1050,17 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
 
         let (notice, result) = harness.run().await;
         assert!(result.is_err(), "{kind}");
-        let shown = message.replace(TRANSCRIPT, "[your words]");
-        assert!(notice.body.contains(&shown), "{kind}: {}", notice.body);
+        if task_text {
+            let shown = message.replace(TRANSCRIPT, "[your words]");
+            assert!(notice.body.contains(&shown), "{kind}: {}", notice.body);
+        } else {
+            assert!(!notice.body.contains(TITLE), "{kind}: {}", notice.body);
+            assert!(
+                notice.body.contains("Taskwarrior refused a change"),
+                "{kind}: {}",
+                notice.body
+            );
+        }
         assert!(!notice.body.contains(TRANSCRIPT), "{kind}: {}", notice.body);
         let log = harness.log();
         assert!(log.contains("ERROR commit failed"), "{kind}: {log}");
@@ -1089,7 +1133,10 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
             ),
         ),
     ];
-    for (case, reply, (hook, script), unknown, (title, body)) in cases {
+    for ((case, reply, (hook, script), unknown, (title, body)), task_text) in cases
+        .iter()
+        .flat_map(|case| [(*case, true), (*case, false)])
+    {
         let asr = wiremock::MockServer::start().await;
         let llm = wiremock::MockServer::start().await;
         mount_transcript(&asr, TRANSCRIPT).await;
@@ -1102,6 +1149,7 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
         )
         .await;
         let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.cfg.behavior.notify_task_text = task_text;
         harness.use_isolated_taskwarrior();
         let hook_path = harness.state().join("hooks").join(hook);
         fs::write(&hook_path, script).unwrap();
@@ -1121,8 +1169,27 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
             "{case}: {result:?}"
         );
         assert!(notice.title.contains(title), "{case}: {}", notice.title);
+        // Without the opt-in a saved item is a task number, and a hook's words stay out.
+        let body = match (task_text, case) {
+            (false, "saved with a warning") => "1 new task (#1)",
+            _ => body,
+        };
         assert!(notice.body.contains(body), "{case}: {}", notice.body);
-        assert!(notice.body.contains(TITLE), "{case}: {}", notice.body);
+        assert_eq!(
+            notice.body.contains(TITLE),
+            task_text,
+            "{case}: {}",
+            notice.body
+        );
+        if !task_text && case == "saved with a warning" {
+            assert!(
+                notice
+                    .body
+                    .contains("Taskwarrior saved 1 change but reported an error"),
+                "{case}: {}",
+                notice.body
+            );
+        }
         assert!(!notice.body.contains(TRANSCRIPT), "{case}: {}", notice.body);
         let log = harness.log();
         for private in [TITLE, TRANSCRIPT, "clashes with", "sync failed"] {

@@ -158,7 +158,7 @@ The scripts and pages come from the installed version, so generate them again af
 
 ## Desktop notifications
 
-Notifications can show task text. Your system may keep it in its [notification history](privacy.md#notifications). Use `--no-notify` for one run or set `behavior.notify = false` in your [config](configuration.md) to turn them off.
+Notifications name the project and say what kind of change was saved with its task number, never the task text ([why](privacy.md#notifications)); `behavior.notify_task_text = true` shows the descriptions too. Use `--no-notify` for one run or set `behavior.notify = false` in your [config](configuration.md) to turn them off.
 
 taskvoice sends notifications after task commits and saved meeting summaries (including `--no-tasks`). The hotkey also reports starts, stops, failures and silence. With `--overlay` you’ll hear about failed commands and silent recordings.
 

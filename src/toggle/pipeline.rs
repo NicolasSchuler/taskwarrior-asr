@@ -23,7 +23,7 @@ use crate::domain::{CommitOptions, StructuredItem};
 use crate::history::UndoBatch;
 use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
-use crate::notify::{summarize_commit_failure, summarize_committed_items, without_words};
+use crate::notify::{saved_with_warning_note, summarize_commit_failure, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, Warming};
 use crate::recovery::store::{CaptureStage, save_failed_transcript_with_meta};
@@ -512,8 +512,12 @@ impl Pipeline<'_, '_> {
             self.log
                 .error(&format!("markdown brief sync failed: {}", error_fact(&err)));
         }
-        let (title, summary) =
-            summarize_commit_failure(&failure, ctx.project.as_deref(), Some(transcript));
+        let (title, summary) = summarize_commit_failure(
+            &failure,
+            ctx.project.as_deref(),
+            Some(transcript),
+            self.job.cfg.behavior.notify_task_text,
+        );
         let body = match &note {
             Some(note) => format!("{summary} · {note}"),
             None => summary,
@@ -549,17 +553,16 @@ impl Pipeline<'_, '_> {
             .iter()
             .filter_map(|item| item.warning.as_deref())
             .collect();
-        if let Some(first) = item_warnings.first() {
+        if let Some(note) = saved_with_warning_note(
+            &item_warnings,
+            transcript,
+            self.job.cfg.behavior.notify_task_text,
+        ) {
             self.log.error(&format!(
                 "Taskwarrior saved {} change(s) with a warning",
                 item_warnings.len()
             ));
-            let more = match item_warnings.len() {
-                1 => String::new(),
-                n => format!(" (and {} more)", n - 1),
-            };
-            self.warnings
-                .push(format!("{}{more}", without_words(first, transcript)));
+            self.warnings.push(note);
         }
         self.metrics.items = batch.items.len();
         let ids: Vec<String> = batch
@@ -578,7 +581,11 @@ impl Pipeline<'_, '_> {
         ));
 
         let total_secs = (self.metrics.ms.total_machine_ms() as f64) / 1000.0;
-        let (base_title, body) = summarize_committed_items(&batch.items, ctx.project.as_deref());
+        let (base_title, body) = summarize_committed_items(
+            &batch.items,
+            ctx.project.as_deref(),
+            self.job.cfg.behavior.notify_task_text,
+        );
         let notice = WorkerNotice::new(
             &format!("{base_title} · {total_secs:.1}s"),
             with_warnings(body, &self.warnings),

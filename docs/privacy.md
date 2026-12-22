@@ -77,7 +77,9 @@ Server failure messages use the endpoint origin, status and a short error catego
 
 ## Notifications
 
-Notifications can show saved task descriptions. A meeting with only a summary can show the title and file path. When Taskwarrior refuses a change, or saves it but reports an error, the notification shows its message (or a hook's), which can name a task. Your spoken words are cut out of that message. Your system may keep a history of these messages.
+Notifications say what kind of change was saved, its task number and the project, for example `taskvoice · saved 2 (paper)` with `1 new task (#42) · 1 done (#7)`. They never show task descriptions, your words or a message from Taskwarrior or one of its hooks (which can name a task): a refused change says only that Taskwarrior refused it and that `taskvoice retry` shows why. A meeting with only a summary names its Markdown file, whose name comes from the meeting's title.
+
+Set `behavior.notify_task_text = true` to see the descriptions, the meeting's title and Taskwarrior's reason for a refused change, with your spoken words cut out of that reason. Your system may keep a history of these messages, and on a shared screen others can read them. `add`, `note` and `done` always show task numbers only.
 
 Use `--no-notify` for one run or set `behavior.notify = false` in [your config](configuration.md). See [when notifications appear](integrations.md#desktop-notifications).
 

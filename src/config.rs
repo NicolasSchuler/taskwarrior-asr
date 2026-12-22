@@ -675,6 +675,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "behavior.remember_spellings",
         "TASKVOICE_REMEMBER_SPELLINGS",
     ),
+    ("behavior.notify_task_text", "TASKVOICE_NOTIFY_TASK_TEXT"),
     ("meeting.dir", "TASKVOICE_MEETING_DIR"),
     ("meeting.chunk_secs", "TASKVOICE_MEETING_CHUNK_SECS"),
     (
@@ -864,6 +865,11 @@ pub struct BehaviorConfig {
     /// in their project (see [`crate::spellings`]). Nothing is remembered without that command.
     /// Default true. Env: `TASKVOICE_REMEMBER_SPELLINGS`.
     pub remember_spellings: bool,
+    /// Show task descriptions, and Taskwarrior's reason for refusing a change, in desktop
+    /// notifications. Off, they show kinds, task numbers and counts only, so no task text or
+    /// spoken words reach the system's notification history. Default false.
+    /// Env: `TASKVOICE_NOTIFY_TASK_TEXT`.
+    pub notify_task_text: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -878,6 +884,7 @@ impl Default for BehaviorConfig {
             attach_git_context: true,
             inbox_tag: None,
             remember_spellings: true,
+            notify_task_text: false,
         }
     }
 }
@@ -1180,6 +1187,7 @@ impl Config {
                 attach_git_context: false,
                 inbox_tag: Some("inbox".into()),
                 remember_spellings: false,
+                notify_task_text: true,
             },
             meeting: MeetingConfig {
                 dir: Some("~/meetings".into()),
@@ -1391,6 +1399,9 @@ impl Config {
         }
         if let Some(v) = read_env(lookup, w, "TASKVOICE_REMEMBER_SPELLINGS", BOOL, parse_bool) {
             self.behavior.remember_spellings = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_NOTIFY_TASK_TEXT", BOOL, parse_bool) {
+            self.behavior.notify_task_text = v;
         }
         if let Some(v) = env_lookup("TASKVOICE_INBOX_TAG") {
             let trimmed = v.trim();

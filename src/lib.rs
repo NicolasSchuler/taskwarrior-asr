@@ -117,7 +117,7 @@ pub use crate::cli::Cli;
 pub use crate::config::{ConfigError, default_config_path};
 pub use crate::http::ConnectFailure;
 pub use crate::llm::LlmError;
-pub use crate::notify::send_notification;
+pub use crate::notify::{error_notification_body, send_notification};
 pub use crate::state::format::NewerFormat;
 pub use crate::taskwarrior::TaskwarriorError;
 pub use crate::ui::overlay::handle_overlay_error;

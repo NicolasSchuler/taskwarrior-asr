@@ -88,6 +88,9 @@ default_due_time = "23:59:59"
 auto_detect_repo = true
 # Desktop / Kitty notifications.
 notify = true
+# Show task descriptions (and Taskwarrior's reason for a refused change) in notifications. Off,
+# they show kinds, task numbers and counts only, so no task text reaches the notification history.
+notify_task_text = false
 # Tag that marks findings (notes).
 finding_tag = "finding"
 # Annotate a task with the raw transcript when it differs from the task description.
