@@ -599,6 +599,79 @@ fn undo_in_today_reverts_its_own_change_and_not_a_later_one_from_another_termina
     }
     let env = IsolatedEnv::new("unused", "unused");
     env.task(&["add", "project:paper.ablation", "priority:H", "Send draft"]);
+/// The `done` picker lists matches by their own number, and that number is the answer: it never
+/// means a row of the list. Another number, or an Esc typed before Enter, completes nothing.
+#[test]
+fn the_done_picker_takes_the_number_of_the_task_itself() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Unrelated"]);
+    for n in 2..=11 {
+        env.task(&["add", "project:paper.ablation", &format!("Send draft {n}")]);
+    }
+    let answer = |typed: &str| {
+        let mut term = Terminal::launch(env.cmd().args(["done", "draft"]));
+        let shown = term.wait_until("(Enter cancels): ");
+        assert!(shown.contains("  #2  Send draft 2"), "{shown}");
+        assert!(shown.contains("… and 2 more"), "{shown}");
+        assert!(!shown.contains("[1]"), "{shown}");
+        term.master().write_all(typed.as_bytes()).unwrap();
+        term.output_until_exit()
+    };
+    let done = || -> Vec<String> {
+        env.export()
+            .iter()
+            .filter(|t| t["status"] == "completed")
+            .map(|t| t["description"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let (status, output) = answer("1\n");
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(output.contains("nothing was completed"), "{output}");
+    for cancel in ["\n", "\u{1b}\n"] {
+        let (status, output) = answer(cancel);
+        assert!(status.success(), "{output}");
+        assert!(output.contains("Cancelled."), "{output}");
+    }
+    assert!(done().is_empty(), "{:?}", done());
+
+    let (status, output) = answer("3\n");
+    assert!(status.success(), "{output}");
+    assert_eq!(done(), ["Send draft 3"]);
+}
+
+/// A match beyond the ones listed can still be named, with `#` too.
+#[test]
+fn the_done_picker_takes_a_match_it_did_not_list() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    for n in 1..=9 {
+        env.task(&["add", "project:paper.ablation", &format!("Send draft {n}")]);
+    }
+    let mut term = Terminal::launch(env.cmd().args(["done", "draft"]));
+    let shown = term.wait_until("(Enter cancels): ");
+    let hidden = (1..=9)
+        .find(|n| !shown.contains(&format!("  #{n}  ")))
+        .unwrap();
+    term.master()
+        .write_all(format!("#{hidden}\n").as_bytes())
+        .unwrap();
+    let (status, output) = term.output_until_exit();
+    assert!(status.success(), "{output}");
+    let tasks = env.export();
+    let done: Vec<_> = tasks
+        .iter()
+        .filter(|t| t["status"] == "completed")
+        .collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["description"], format!("Send draft {hidden}"));
+}
+
     env.task(&["add", "project:paper.ablation", "Book room"]);
     let mut term = Terminal::launch(env.cmd().arg("today"));
     term.wait_until("Book room");

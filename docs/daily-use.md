@@ -64,7 +64,7 @@ If no task contains every word, `done` never guesses. Suppose you type `taskvoic
 <details>
 <summary>What happens if several tasks match?</summary>
 
-In a terminal, choose a numbered match or press <kbd>Enter</kbd> on its own to cancel. Without a terminal, or with `--json` or `--yes`, the command lists the matches with their project and due date and exits with code 1. Adding `--first` completes the highest-ranked match without asking; it never picks a task that is missing some of the words. A number on its own must still be a valid ID.
+In a terminal, type the number of the task you mean, such as `#5` or `5`, or press <kbd>Enter</kbd> on its own to cancel. When there are more matches than the list shows, the number of any of them works. Without a terminal, or with `--json` or `--yes`, the command lists the matches with their project and due date and exits with code 1. Adding `--first` completes the highest-ranked match without asking; it never picks a task that is missing some of the words. A number on its own must still be a valid ID.
 
 Example output from a script running `taskvoice done test` in a test repository follows.
 

@@ -92,5 +92,7 @@ All are optional; [config.example.toml](config.example.toml) lists each with its
 - Git's files in a repository, the brief and meeting notes are read with size limits, and taskvoice no longer waits on one that is not a regular file.
 - A `base_url` with a query string keeps the query after the endpoint path; requests went to the wrong path. The connection warm-up no longer carries a user name, password or query from `base_url`.
 - An MCP code reference outside the repository gets the same refusal whether or not the file exists.
+- When several tasks match, `done` asks for the number of the task. It asked for the position in its list, printed next to the task numbers, so typing the number of one task could complete another.
+- `undo` names each task by the number it has now. The number from the time of the change could belong to another task since. It also names the project when a change was made in another one.
 - `config set`, `config unset` and `init` keep a config file that is a symbolic link (into a dotfiles folder, say) a link and change the file it points to.
 - A setting name with a value typed into it, such as `llm.api_key=…`, is refused without repeating the value.

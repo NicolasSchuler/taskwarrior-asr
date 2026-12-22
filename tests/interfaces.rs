@@ -959,6 +959,32 @@ fn standup_reports_done_findings_today_and_blocked() {
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
 }
 
+/// Taskwarrior exports a completed task with its old number until its next report, when an open
+/// task gets it: the reports that list completed tasks never show it.
+#[test]
+fn standup_gives_no_number_to_a_completed_task() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Email the co-authors"]);
+    env.task(&["add", "project:paper.ablation", "start:now", "Rerun it"]);
+    env.task(&["1", "done"]);
+    let old_number = |status: &str| {
+        let out = env.task(&["rc.gc=0", &format!("status:{status}"), "export"]);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()[0]["id"].clone()
+    };
+    assert_eq!(old_number("completed"), 1, "the number is still there");
+
+    let out = env.cmd().args(["standup", "--since", "1d"]).output();
+    let markdown = String::from_utf8(out.unwrap().stdout).unwrap();
+    assert!(markdown.contains("` Email the co-authors\n"), "{markdown}");
+    assert!(markdown.contains("- ▶ #2 Rerun it"), "{markdown}");
+    let report = json_result(&env, &["standup", "--since", "1d"]);
+    assert_eq!(report["done"][0]["id"], 0, "{report}");
+    assert_eq!(report["active"][0]["id"], 2, "{report}");
+}
+
 // --- 1d CLI: findings filters and done matching ---
 
 fn findings_json(env: &IsolatedEnv, args: &[&str]) -> Vec<String> {

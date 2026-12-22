@@ -381,7 +381,7 @@ fn task_label(task: &TwTask) -> String {
         .map_or_else(|| task.uuid.clone(), |n| format!("#{n}"))
 }
 
-/// List up to [`SHOWN_CANDIDATES`] candidates on stderr, without numbers.
+/// List up to [`SHOWN_CANDIDATES`] candidates on stderr, and how many more there are.
 fn list_candidates(
     matches: &[TaskMatch<'_>],
     query: &SearchQuery,
@@ -389,57 +389,61 @@ fn list_candidates(
 ) -> io::Result<()> {
     let mut err = io::stderr().lock();
     for m in matches.iter().take(SHOWN_CANDIDATES) {
-        for line in render_done_candidate(None, m, query, ui.color) {
+        for line in render_done_candidate(m, query, ui.color) {
             writeln!(err, "{line}")?;
         }
     }
     if matches.len() > SHOWN_CANDIDATES {
-        writeln!(err, "  … and {} more", matches.len() - SHOWN_CANDIDATES)?;
+        writeln!(
+            err,
+            "  … and {} more: add words to narrow it down",
+            matches.len() - SHOWN_CANDIDATES
+        )?;
     }
     Ok(())
 }
 
-/// Offer `matches` on stderr and read the choice: `y` for a single candidate, a number for
-/// several. Enter on its own cancels.
+/// Offer `matches` on stderr and read the choice: `y` for a single candidate, the task's own
+/// number for several, so the same number never means one task in the list and another to
+/// Taskwarrior. A match beyond the ones shown can be named too. Enter on its own, or an Esc
+/// typed before it, cancels.
 fn select_candidate(
     matches: &[TaskMatch<'_>],
     query: &SearchQuery,
     ui: UiContext,
 ) -> anyhow::Result<Option<String>> {
-    let shown = matches.len().min(SHOWN_CANDIDATES);
-    let single = shown == 1;
+    let single = matches.len() == 1;
+    list_candidates(matches, query, ui)?;
     {
         let mut err = io::stderr().lock();
-        for (idx, m) in matches.iter().take(shown).enumerate() {
-            let number = (!single).then_some(idx + 1);
-            for line in render_done_candidate(number, m, query, ui.color) {
-                writeln!(err, "{line}")?;
-            }
-        }
         if single {
             write!(err, "Complete it? [y/N] ")?;
         } else {
-            write!(err, "Select task number [1-{shown}] (or Enter to cancel): ")?;
+            write!(
+                err,
+                "Which one is done? Type its number, such as {} (Enter cancels): ",
+                task_label(matches[0].task)
+            )?;
         }
         err.flush()?;
     }
     let choice = crate::ui::input::read_prompt_line()?;
-    let trimmed = choice.trim();
-    let picked = if single {
-        matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes").then_some(0)
-    } else if trimmed.is_empty() {
+    let typed = choice.trim();
+    let picked = if typed.contains('\u{1b}') {
+        None
+    } else if single {
+        matches!(typed.to_ascii_lowercase().as_str(), "y" | "yes").then_some(&matches[0])
+    } else if typed.is_empty() {
         None
     } else {
-        let num: usize = trimmed
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid selection `{trimmed}`"))?;
-        if num == 0 || num > shown {
-            bail!("selection {num} out of range");
+        let named = matches.iter().find(|m| is_named(m.task, typed));
+        if named.is_none() {
+            bail!("`{typed}` is not the number of a matching task, so nothing was completed");
         }
-        Some(num - 1)
+        named
     };
     match picked {
-        Some(i) => Ok(Some(matches[i].task.uuid.clone())),
+        Some(m) => Ok(Some(m.task.uuid.clone())),
         None => {
             writeln!(
                 io::stderr().lock(),
@@ -451,20 +455,25 @@ fn select_candidate(
     }
 }
 
-/// The lines describing one `done` candidate: optional selection number, ID, description with
-/// the query's words highlighted, project and due date. A weak match gets a second line naming
-/// the words found and missing.
+/// Whether `typed` names `task`: its number, with or without `#`, or its UUID for a task
+/// without one (see [`task_label`]).
+fn is_named(task: &TwTask, typed: &str) -> bool {
+    match task.id.filter(|&n| n > 0) {
+        Some(id) => typed.strip_prefix('#').unwrap_or(typed).trim().parse() == Ok(id),
+        None => task.uuid.eq_ignore_ascii_case(typed),
+    }
+}
+
+/// The lines describing one `done` candidate: ID, description with the query's words
+/// highlighted, project and due date. A weak match gets a second line naming the words found and
+/// missing.
 fn render_done_candidate(
-    number: Option<usize>,
     candidate: &TaskMatch<'_>,
     query: &SearchQuery,
     color: bool,
 ) -> Vec<String> {
     let task = candidate.task;
     let mut head = String::from("  ");
-    if let Some(n) = number {
-        head.push_str(&format!("[{n}] "));
-    }
     head.push_str(&style::cyan(color, &task_label(task)));
     head.push_str("  ");
     head.push_str(&highlight_matches(
@@ -485,9 +494,8 @@ fn render_done_candidate(
     }
     let mut lines = vec![head];
     if candidate.strength == MatchStrength::Weak {
-        let indent = if number.is_some() { "      " } else { "    " };
         lines.push(format!(
-            "{indent}{}",
+            "    {}",
             style::dim(
                 color,
                 &format!(
@@ -530,17 +538,11 @@ mod tests {
         let matches = rank_task_matches(&tasks, &query);
         assert_eq!(matches[0].strength, MatchStrength::Weak);
 
-        let plain = render_done_candidate(Some(1), &matches[0], &query, false);
-        assert_eq!(
-            plain[0],
-            "  [1] #3  Send manuscript  · paper · due 2099-12-24"
-        );
-        assert_eq!(plain[1], "      matched: send · missing: invoice");
-        let listed = render_done_candidate(None, &matches[0], &query, false);
+        let listed = render_done_candidate(&matches[0], &query, false);
         assert_eq!(listed[0], "  #3  Send manuscript  · paper · due 2099-12-24");
         assert_eq!(listed[1], "    matched: send · missing: invoice");
 
-        let styled = render_done_candidate(None, &matches[0], &query, true);
+        let styled = render_done_candidate(&matches[0], &query, true);
         let highlighted = format!("{} manuscript", style::paint(true, "1;4", "Send"));
         assert!(styled[0].contains(&highlighted), "{styled:?}");
         assert_eq!(crate::text::strip_ansi(&styled[0]), listed[0]);
@@ -550,7 +552,7 @@ mod tests {
         let matches = rank_task_matches(&strong, &query);
         assert_eq!(matches[0].strength, MatchStrength::Strong);
         assert_eq!(
-            render_done_candidate(None, &matches[0], &query, false),
+            render_done_candidate(&matches[0], &query, false),
             ["  #4  Send the invoice"]
         );
     }

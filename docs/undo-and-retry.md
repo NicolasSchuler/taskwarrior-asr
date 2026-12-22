@@ -26,12 +26,12 @@ Undo acts on the **newest recorded batch across all projects**. It runs without 
 
    ```text
    Preview: undo would revert 3 changes from your typed capture (just now):
-     - reopen #1: Fix the tokenizer test
+     - reopen task: Fix the tokenizer test
      - remove finding: LoRA rank 16 matched full fine-tuning
      - delete task: Submit camera-ready by Friday
    ```
 
-   Each line says what undo would do to one change. A change that left its task as it was says "nothing to revert". Add `--verbose` to also see the batch ID.
+   Each line says what undo would do to one change. A number is the one the task has now; a completed task has none until it is open again. If a change is in another project than the one you are in, the first line names it, as in `1 change in paper`. A change that left its task as it was says "nothing to revert". Add `--verbose` to also see the batch ID.
 
 2. Only if the preview matches what you want to reverse, apply the undo.
 
