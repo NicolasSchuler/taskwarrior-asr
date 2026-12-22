@@ -172,6 +172,7 @@ impl RecordingHarness {
                 prefetch_handle: prefetch,
                 allow_rerecord: true,
                 allow_fallback: cli.allow_fallback,
+                clipboard: None,
                 recording: Recording {
                     bytes: wav,
                     filename: "audio.wav".into(),

@@ -1,5 +1,6 @@
 //! Record or load audio, transcribe it, and route text through structuring and Review.
 
+use super::clipboard;
 use super::commit::{
     CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize,
     keep_unstructured_capture,
@@ -128,6 +129,7 @@ pub(crate) async fn run_voice_flow(
         cwd,
         explicit_instructions,
         allow_fallback,
+        clipboard,
         captured_at,
         ..
     } = request;
@@ -334,6 +336,7 @@ pub(crate) async fn run_voice_flow(
                 recording,
                 allow_rerecord: audio_file.is_none(),
                 allow_fallback,
+                clipboard,
             },
             metrics,
             output,
@@ -417,6 +420,8 @@ pub(super) struct RecordingInput<'a> {
     pub(super) allow_rerecord: bool,
     /// `--allow-fallback`, see [`CaptureRequest::allow_fallback`].
     pub(super) allow_fallback: bool,
+    /// `--clipboard`, see [`CaptureRequest::clipboard`].
+    pub(super) clipboard: Option<&'a str>,
 }
 
 pub(super) async fn process_recording(
@@ -441,6 +446,7 @@ pub(super) async fn process_recording(
         recording,
         allow_rerecord,
         allow_fallback,
+        clipboard,
     } = input;
     let Recording {
         bytes,
@@ -511,6 +517,7 @@ pub(super) async fn process_recording(
             allow_rerecord,
             audio_stages: true,
             allow_fallback,
+            clipboard,
         },
         output,
         &mut metrics,
@@ -549,7 +556,7 @@ pub(super) async fn process_recording(
                     annotation_transcript: edited_transcript.as_deref(),
                     fallback_transcript: Some(&transcript),
                     in_flight,
-                    source_annotation: None,
+                    source_annotation: clipboard.map(clipboard::annotation).as_deref(),
                     warnings: &capture_warnings,
                 },
                 output,
@@ -648,6 +655,7 @@ pub(super) async fn run_text_string_flow(
         explicit_instructions,
         allow_fallback,
         captured_at,
+        clipboard,
         ..
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
@@ -694,6 +702,7 @@ pub(super) async fn run_text_string_flow(
             allow_rerecord: false,
             audio_stages: false,
             allow_fallback,
+            clipboard,
         },
         output,
         &mut metrics,
@@ -736,7 +745,7 @@ pub(super) async fn run_text_string_flow(
                     annotation_transcript: edited_transcript.as_deref(),
                     fallback_transcript: matches!(source, CaptureSource::Text).then_some(trimmed),
                     in_flight: None,
-                    source_annotation: None,
+                    source_annotation: clipboard.map(clipboard::annotation).as_deref(),
                     warnings: &capture_warnings,
                 },
                 output,
@@ -1025,6 +1034,8 @@ struct StructureRequest<'a> {
     audio_stages: bool,
     /// `--allow-fallback`: with `--yes`, save words the model could not structure as one task.
     allow_fallback: bool,
+    /// `--clipboard`: shown in Review and attached to the new tasks.
+    clipboard: Option<&'a str>,
 }
 
 /// How structuring a capture ended.
@@ -1055,6 +1066,7 @@ async fn run_structure_and_review(
         allow_rerecord,
         audio_stages,
         allow_fallback,
+        clipboard,
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
     let repo_badge = ctx.badge_label();
@@ -1194,7 +1206,8 @@ async fn run_structure_and_review(
     } else {
         CaptureReview::Confirmed
     };
-    let commit_opts = CommitOptions::for_capture(cfg, ctx, preview_review, Some(transcript));
+    let commit_opts = CommitOptions::for_capture(cfg, ctx, preview_review, Some(transcript))
+        .with_source_annotation(clipboard.map(clipboard::annotation));
 
     let mut decision = review_items_interactive(
         renderer,
@@ -1216,6 +1229,7 @@ async fn run_structure_and_review(
             extras: ReviewExtras {
                 fallback: fallback.as_ref(),
                 from_file: input == CaptureInput::File,
+                clipboard,
                 ..ReviewExtras::default()
             },
         },

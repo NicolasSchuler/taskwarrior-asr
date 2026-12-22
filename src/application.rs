@@ -11,6 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod capture;
+pub(crate) mod clipboard;
 pub(crate) mod commit;
 pub(crate) mod editor;
 pub(crate) mod questions;
@@ -38,6 +39,9 @@ pub(crate) struct CaptureRequest<'a> {
     /// When the words were spoken: `None` for a new capture (now), the saved capture time for
     /// a retry, so relative dates resolve from the speaker's day.
     pub(crate) captured_at: Option<DateTime<FixedOffset>>,
+    /// `--clipboard`: the clipboard's text, read when the command started ([`clipboard::read`]).
+    /// Review shows it and the new tasks get it as a note; the capture never sends it to a model.
+    pub(crate) clipboard: Option<&'a str>,
 }
 
 /// How results are shown and confirmed, chosen once from the command line.

@@ -7,7 +7,7 @@ use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
 use super::fallback::fallback_fix;
 use super::fields::{apply_field, field_hint, field_input};
 use super::keys::{ReviewKey, is_ctrl_c, review_key};
-use super::summary::{Saving, TranscriptFate};
+use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
 use crate::capture_commit::CaptureReview;
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
@@ -169,6 +169,7 @@ impl<'a> Session<'a> {
             (true, false) => CaptureInput::Microphone,
             (true, true) => CaptureInput::File,
         };
+        view.clipboard = request.extras.clipboard.map(ToString::to_string);
         let notice = (!unresolved.is_empty()).then(|| {
             (
                 "Some targets are no longer open in this workspace: skip them with Space or \
@@ -233,6 +234,7 @@ impl<'a> Session<'a> {
             total: self.cards.len(),
             kept: plan.items().len(),
             transcript,
+            clipboard: ClipboardFate::of(&plan, self.request.extras.clipboard),
         })
     }
 

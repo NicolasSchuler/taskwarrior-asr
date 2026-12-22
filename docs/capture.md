@@ -85,6 +85,20 @@ It is added after your standing instructions from the config file and the reposi
 
 Descriptions stay in the language you spoke or typed. To write a repository's tasks in one language whatever you speak, set [`language`](projects.md#per-repository-settings) in its `.taskvoice.toml`, or ask for it in your instructions.
 
+### Attach the clipboard
+
+Add `--clipboard` to attach what you copied, such as a link or an error message, to the new tasks of this capture.
+
+```bash
+taskvoice text --clipboard "Reply to the reviewers"
+```
+
+- taskvoice reads the clipboard once, when the capture starts. It removes line breaks and control characters and keeps at most 2000 characters.
+- Review shows the text under the transcript, and the line above the keys says whether it is attached. When you save, each new task and finding gets it as a `clipboard: …` annotation. Changes to existing tasks do not.
+- The capture never sends the clipboard to the speech or language model. Once saved, it is an annotation like any other, so a later `taskvoice ask` can include it with the task. See [Privacy](privacy.md#what-leaves-your-machine).
+- It works with bare `taskvoice`, `record` and `text`. `--yes` refuses it, because Review must show the text first; `--dry-run` [shows the annotation](scripting.md#preview-a-capture) instead.
+- On macOS taskvoice runs `pbpaste`. On Linux it runs `wl-paste` under Wayland, otherwise `xclip` or `xsel`. To use another program, set `TASKVOICE_CLIPBOARD_COMMAND` to its path; taskvoice runs it without arguments and reads what it prints. If nothing can be read, or the clipboard holds no text, the capture stops before recording.
+
 ## The Review screen
 
 Review shows the transcript at the top, one card per proposed item, and the keys at the bottom. Read each card’s label to see what will change.
@@ -243,5 +257,6 @@ By default, taskvoice can attach your words as a `transcript: …` annotation to
 - A batch spanning multiple projects suppresses the transcript to avoid sharing text between projects.
 - Press <kbd>e</kbd> to edit or clear the transcript before saving. Deliberately edited text can still be attached when you skip an item. Clear the field to omit it.
 - To disable transcript annotations by default, set `annotate_transcript = false` under `[behavior]` in [your config](configuration.md).
+- [`--clipboard`](#attach-the-clipboard) adds a `clipboard: …` annotation next to it. A skip does not remove it, because you chose it for the capture.
 
 Next: [Keyboard reference](keys.md) · [Undo changes and recover failed captures](undo-and-retry.md) · [Daily commands](daily-use.md)

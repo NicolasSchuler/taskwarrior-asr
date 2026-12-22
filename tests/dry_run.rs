@@ -418,3 +418,79 @@ fn retry_dry_run_previews_a_saved_capture_and_keeps_it_and_interrupted_ones_queu
     }
     assert!(orphan.join("audio.wav").exists());
 }
+
+/// FEAT-21: a dry run shows the clipboard note each new task would get; the model never sees
+/// it; and `--clipboard` is refused where Review cannot show it or nothing can be read.
+#[tokio::test]
+async fn the_clipboard_note_is_previewed_and_refused_where_review_cannot_show_it() {
+    if !task_installed() {
+        return;
+    }
+    let llm = llm_proposing(PROPOSAL).await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    add_open_task(&env);
+    let paste = env.clipboard_command("spec at https://example.org/s7\r\n");
+    let before = written(&env);
+
+    let out = env
+        .cmd()
+        .env("TASKVOICE_CLIPBOARD_COMMAND", &paste)
+        .args([
+            "text",
+            "--clipboard",
+            "--dry-run",
+            "--json",
+            "send the draft",
+        ])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    let commands = |at: usize| doc["items"][at]["commands"].to_string();
+    assert!(
+        commands(0).contains("clipboard: spec at https://example.org/s7"),
+        "{doc}"
+    );
+    assert!(!commands(1).contains("clipboard"), "{doc}");
+    let asked = llm.received_requests().await.unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(!String::from_utf8_lossy(&asked[0].body).contains("example.org/s7"));
+
+    // `--yes` skips Review, which must show the clipboard first; other commands do not attach it.
+    for args in [
+        &["text", "--clipboard", "--yes", "send the draft"][..],
+        &["--clipboard", "today"],
+    ] {
+        let out = env
+            .cmd()
+            .env("TASKVOICE_CLIPBOARD_COMMAND", &paste)
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}\n{stdout}\n{stderr}");
+        assert!(stderr.contains("`--clipboard`"), "{stderr}");
+    }
+
+    // A clipboard that cannot be read, or holds no text, stops the capture before the model.
+    let empty = env.clipboard_command(" \n\t");
+    for (program, error) in [
+        (None, "`false` could not read the clipboard"),
+        (Some(&empty), "the clipboard holds no text"),
+    ] {
+        let mut cmd = env.cmd();
+        if let Some(program) = program {
+            cmd.env("TASKVOICE_CLIPBOARD_COMMAND", program);
+        }
+        let out = cmd
+            .args(["text", "--clipboard", "--dry-run", "send the draft"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+        assert!(stderr.contains(error), "{stderr}");
+    }
+    assert_eq!(llm.received_requests().await.unwrap().len(), 1);
+    assert_eq!(written(&env), before);
+}

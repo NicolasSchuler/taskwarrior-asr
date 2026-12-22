@@ -1221,6 +1221,62 @@ async fn review_says_whether_the_transcript_is_attached_and_a_skip_leaves_it_off
     assert!(tasks[0].get("annotations").is_none(), "{:?}", tasks[0]);
 }
 
+/// FEAT-21: `--clipboard` shows the clipboard in Review, says it goes with the new tasks, and the
+/// commit attaches it as a note. The model never sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_model() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content":
+                    r#"{"items":[{"kind":"todo","description":"Reply to the reviewers"}]}"#
+                }}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let paste = env.clipboard_command("see https://example.org/review-42\n\x1b[31msecond line\n");
+    tokio::task::block_in_place(|| {
+        let mut term =
+            Terminal::launch(env.cmd().env("TASKVOICE_CLIPBOARD_COMMAND", &paste).args([
+                "text",
+                "--clipboard",
+                "reply to the reviewers",
+            ]));
+        term.wait_until_all(&[
+            "clipboard: see https://example.org/review-42 second line",
+            "The transcript and the clipboard text are attached",
+        ]);
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let notes: Vec<&str> = tasks[0]["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note["description"].as_str().unwrap())
+        .collect();
+    assert!(
+        notes.contains(&"clipboard: see https://example.org/review-42 second line"),
+        "{notes:?}"
+    );
+    for request in llm.received_requests().await.unwrap() {
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(
+            !body.contains("review-42"),
+            "the model saw the clipboard: {body}"
+        );
+    }
+}
+
 /// P5: `a` turns a new item that looks like an open task into a note on that task; the commit
 /// adds the note instead of a new task, and `undo` takes it back like any other change.
 #[test]

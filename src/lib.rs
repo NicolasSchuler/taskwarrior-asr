@@ -207,6 +207,11 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         return Err(stopped_by_signal_error());
     }
 
+    // Read once, before anything is recorded or sent (`--clipboard` only goes with a capture).
+    let clipboard = cli
+        .clipboard
+        .then(application::clipboard::read)
+        .transpose()?;
     let request = CaptureRequest {
         cfg: &cfg,
         state_dir: &state,
@@ -216,6 +221,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         explicit_instructions: cli.instructions.as_deref(),
         allow_fallback: cli.allow_fallback,
         captured_at: None,
+        clipboard: clipboard.as_deref(),
     };
     let output = CaptureOutput {
         mode,

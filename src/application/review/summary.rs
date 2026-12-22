@@ -1,5 +1,5 @@
 //! The line above Review's keys that says what a commit saves: how many items, and whether the
-//! transcript goes with the new tasks, and why not.
+//! transcript and the clipboard text go with the new tasks, and why not.
 
 use crate::domain::CommitOptions;
 use crate::planning::BatchPlan;
@@ -47,12 +47,36 @@ impl TranscriptFate {
     }
 }
 
+/// Whether the `--clipboard` text goes with the new tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClipboardFate {
+    /// No `--clipboard`.
+    Absent,
+    /// Attached to each new task.
+    Attached,
+    /// No item creates a task to attach it to.
+    NoNewTask,
+}
+
+impl ClipboardFate {
+    pub(super) fn of(plan: &BatchPlan, clipboard: Option<&str>) -> Self {
+        if clipboard.is_none() {
+            Self::Absent
+        } else if plan.items().iter().any(|item| item.kind.creates_task()) {
+            Self::Attached
+        } else {
+            Self::NoNewTask
+        }
+    }
+}
+
 /// What a commit would save.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Saving {
     pub(super) total: usize,
     pub(super) kept: usize,
     pub(super) transcript: TranscriptFate,
+    pub(super) clipboard: ClipboardFate,
 }
 
 impl Saving {
@@ -72,8 +96,14 @@ impl Saving {
         } else {
             format!("{verb} {} of {} items.", self.kept, self.total)
         };
+        if self.transcript == TranscriptFate::Attached && self.clipboard == ClipboardFate::Attached
+        {
+            return format!(
+                "{count} The transcript and the clipboard text are attached to each new task."
+            );
+        }
         let transcript = match self.transcript {
-            TranscriptFate::Silent => return count,
+            TranscriptFate::Silent => "",
             TranscriptFate::Attached => "The transcript is attached to each new task.",
             TranscriptFate::SettingOff => {
                 "The transcript is not attached (behavior.annotate_transcript is off)."
@@ -85,7 +115,18 @@ impl Saving {
                 "The transcript is left off because the items go to different projects."
             }
         };
-        format!("{count} {transcript}")
+        let clipboard = match self.clipboard {
+            ClipboardFate::Absent => "",
+            ClipboardFate::Attached => "The clipboard text is attached to each new task.",
+            ClipboardFate::NoNewTask => {
+                "The clipboard text is not attached: no item is a new task."
+            }
+        };
+        [count.as_str(), transcript, clipboard]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -99,6 +140,7 @@ mod tests {
             total: 3,
             kept,
             transcript,
+            clipboard: ClipboardFate::Absent,
         };
         assert_eq!(saving(3, TranscriptFate::Silent).line(), "Saves 3 items.");
         assert_eq!(
@@ -110,6 +152,26 @@ mod tests {
             saving(3, TranscriptFate::Attached)
                 .line()
                 .ends_with("attached to each new task.")
+        );
+        let with_clipboard = |clipboard| Saving {
+            clipboard,
+            ..saving(3, TranscriptFate::Silent)
+        };
+        assert_eq!(
+            with_clipboard(ClipboardFate::Attached).would_line(),
+            "A commit would save 3 items. The clipboard text is attached to each new task."
+        );
+        assert_eq!(
+            with_clipboard(ClipboardFate::NoNewTask).line(),
+            "Saves 3 items. The clipboard text is not attached: no item is a new task."
+        );
+        assert_eq!(
+            Saving {
+                clipboard: ClipboardFate::Attached,
+                ..saving(3, TranscriptFate::Attached)
+            }
+            .line(),
+            "Saves 3 items. The transcript and the clipboard text are attached to each new task."
         );
     }
 }

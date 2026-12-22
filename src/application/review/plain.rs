@@ -6,7 +6,7 @@
 use super::cards::{ReviewCard, canonical};
 use super::fallback::fallback_fix;
 use super::fields::{apply_field, field_hint, field_input};
-use super::summary::{Saving, TranscriptFate};
+use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
 use crate::capture_commit::CaptureReview;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem};
@@ -58,6 +58,9 @@ pub(super) fn confirm_plain_commit(
     {
         eprintln!("  {fix}");
     }
+    if let Some(clipboard) = request.extras.clipboard {
+        eprintln!("Clipboard: {}", sanitize_display_text(clipboard));
+    }
     let mut cards = ReviewCard::deal(items, &[], request.open_tasks, request.recent_findings);
     loop {
         let opts = effective_review_commit_opts(
@@ -86,6 +89,7 @@ pub(super) fn confirm_plain_commit(
                     request.transcript_preview,
                     cards.iter().any(|card| card.skipped),
                 ),
+                clipboard: ClipboardFate::of(&plan, request.extras.clipboard),
             };
             eprintln!("{}", saving.line());
         }

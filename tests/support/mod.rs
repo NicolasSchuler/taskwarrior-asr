@@ -144,8 +144,32 @@ record_metrics = true
             .env("TASKVOICE_STATE_DIR", &self.state_dir)
             .env("TASKRC", &self.taskrc)
             .env("TASKDATA", &self.taskdata)
-            .env("NO_COLOR", "1");
+            .env("NO_COLOR", "1")
+            // `--clipboard` never reads the developer's clipboard: this command fails, and a test
+            // that needs clipboard text names its own program (`clipboard_command`).
+            .env("TASKVOICE_CLIPBOARD_COMMAND", "false");
         c
+    }
+
+    /// A program for `TASKVOICE_CLIPBOARD_COMMAND` that prints `text` as the clipboard.
+    #[cfg(unix)]
+    pub fn clipboard_command(&self, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let clipboard = self._tmp.path().join("clipboard.txt");
+        fs::write(&clipboard, text).unwrap();
+        let program = self._tmp.path().join("paste");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh
+exec cat '{}'
+",
+                clipboard.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        program
     }
 
     /// Install an executable Taskwarrior hook script (for example `on-exit.sync`) in this

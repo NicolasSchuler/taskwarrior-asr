@@ -73,6 +73,9 @@ pub(crate) struct ReviewExtras<'a> {
     /// The workflow's own header row, drawn at the frame's width, instead of the capture stepper
     /// (a meeting keeps its stepper through Review).
     pub(crate) header: Option<&'a dyn Fn(RenderEnv) -> String>,
+    /// `--clipboard`: the clipboard text the new tasks get as a note (already in the commit
+    /// options' `source_annotation`), shown above the cards.
+    pub(crate) clipboard: Option<&'a str>,
 }
 
 pub(crate) fn review_items_interactive(

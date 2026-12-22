@@ -662,6 +662,7 @@ mod tests {
             explicit_instructions: None,
             allow_fallback: false,
             captured_at: None,
+            clipboard: None,
         }
     }
 

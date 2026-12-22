@@ -157,6 +157,7 @@ Some variables have special behavior or control paths.
 | `TASKVOICE_CONFIG` | Path of the config file, the same as `--config`. An empty value is an error that names the variable (exit code 2): unset it to use the default file. Whitespace is treated as part of the path |
 | `TASKVOICE_STATE_DIR` | The state directory, where taskvoice keeps undo history, saved captures, meetings and logs. Default: `$XDG_STATE_HOME/taskvoice`, else `~/.local/state/taskvoice`. [Privacy and your data](privacy.md) lists what is inside |
 | `TASKVOICE_TASK_BIN` | Path of the Taskwarrior binary. Without it, taskvoice runs `task` from your `PATH`, then looks in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin` |
+| `TASKVOICE_CLIPBOARD_COMMAND` | Path of a program that prints the clipboard, for [`--clipboard`](capture.md#attach-the-clipboard). It runs without arguments. Without it, taskvoice runs `pbpaste` on macOS, else `wl-paste`, `xclip` or `xsel`. Empty counts as not set |
 | `TASKVOICE_DOCTOR_SKIP_MIC` | The same as `doctor --skip-mic` when it is a yes value (see [Accepted values](#accepted-values)). Empty counts as not set. Any other value also skips the microphone check, with a warning in the Configuration row |
 
 ### Accepted values

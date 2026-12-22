@@ -5,7 +5,7 @@
 use super::cards::ReviewCard;
 use super::fallback::fallback_fix;
 use super::plain::card_lines;
-use super::summary::{Saving, TranscriptFate};
+use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewRequest, effective_review_commit_opts};
 use crate::application::workspace::pin_review_targets;
 use crate::domain::{StructuredItem, TwTask};
@@ -52,6 +52,7 @@ pub(super) fn print_preview(
         total: cards.len(),
         kept: cards.len(),
         transcript: TranscriptFate::of(&plan, commit_opts, transcript_preview, false),
+        clipboard: ClipboardFate::of(&plan, extras.clipboard),
     };
     let warnings: Vec<String> = combined_warning
         .map(ToString::to_string)
