@@ -1306,18 +1306,7 @@ async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_mo
     if !task_installed() {
         return;
     }
-    let llm = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path("/v1/chat/completions"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"content":
-                    r#"{"items":[{"kind":"todo","description":"Reply to the reviewers"}]}"#
-                }}]
-            })),
-        )
-        .mount(&llm)
-        .await;
+    let llm = reply_to_the_reviewers_llm().await;
     let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
     let paste = env.clipboard_command("see https://example.org/review-42\n\x1b[31msecond line\n");
     tokio::task::block_in_place(|| {
@@ -1353,6 +1342,69 @@ async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_mo
             "the model saw the clipboard: {body}"
         );
     }
+}
+
+/// An LLM endpoint that proposes one task, "Reply to the reviewers".
+async fn reply_to_the_reviewers_llm() -> wiremock::MockServer {
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content":
+                    r#"{"items":[{"kind":"todo","description":"Reply to the reviewers"}]}"#
+                }}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    llm
+}
+
+/// FEAT-21, FEAT-26: plain Review prints the tidied clipboard text before it asks, and Enter
+/// attaches it to the new task.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_review_shows_the_clipboard_before_it_is_attached() {
+    if !task_installed() {
+        return;
+    }
+    let llm = reply_to_the_reviewers_llm().await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let paste = env.clipboard_command("see https://example.org/review-42\n\x1b[31msecond line\n");
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(
+            env.cmd()
+                .env("TASKVOICE_CLIPBOARD_COMMAND", &paste)
+                .env("TASKVOICE_PLAIN", "1")
+                .args(["text", "--clipboard", "reply to the reviewers"]),
+        );
+        let frame = term.wait_until("Commit? [Y/n/e]");
+        assert!(
+            frame.contains("Clipboard: see https://example.org/review-42 second line"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("The transcript and the clipboard text are attached"),
+            "{frame}"
+        );
+        assert!(
+            !frame.contains('\x1b'),
+            "no colour or cursor codes: {frame:?}"
+        );
+        term.master().write_all(b"\n").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(
+        tasks[0]["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note["description"]
+                == "clipboard: see https://example.org/review-42 second line"),
+        "{tasks:?}"
+    );
 }
 
 /// P5: `a` turns a new item that looks like an open task into a note on that task; the commit
