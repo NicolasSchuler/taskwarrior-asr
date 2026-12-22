@@ -210,6 +210,9 @@ fn audio_hint(err: &AudioError) -> Option<String> {
         AudioError::NoMicrophoneSupport => Some(
             "pass `--file <audio.wav>` / use `taskvoice text`, or install a build with the default features to record".to_string(),
         ),
+        AudioError::SystemAudio(_) => Some(
+            "set `meeting.system_audio_device` (see `taskvoice config example`), or record without `--system-audio`".to_string(),
+        ),
         _ => None,
     }
 }
@@ -357,6 +360,11 @@ mod tests {
                 "no microphone",
                 AudioError::NoInputDevice.into(),
                 "connect a microphone",
+            ),
+            (
+                "system audio device unusable",
+                AudioError::SystemAudio("`Speakers` is the microphone".into()).into(),
+                "meeting.system_audio_device",
             ),
             (
                 "confirmation needed",

@@ -47,6 +47,7 @@ Examples:
 const MEETING_EXAMPLES: &str = "\
 Examples:
   taskvoice meeting --title \"Weekly sync\" -a \"Ana,Ben\"   Record live; Enter stops
+  taskvoice meeting --system-audio                       Record a call: you and the computer
   taskvoice meeting --file call.wav                      Summarize a recording
   taskvoice meeting --transcript notes.txt --no-tasks    Summary only, no tasks
   taskvoice meeting list
@@ -598,6 +599,12 @@ pub struct MeetingArgs {
     /// `diarized_json` (OpenAI style) or `diarize` (Mistral style); overrides `meeting.speakers`.
     #[arg(long, value_name = "MODE", value_parser = parse_speaker_labels, conflicts_with = "transcript")]
     pub speakers: Option<SpeakerLabels>,
+
+    /// Also record what this computer plays (the other side of a call), mixed with the
+    /// microphone. Off unless given; tell everyone in the call. The source is
+    /// `meeting.system_audio_device` (macOS: default output when unset).
+    #[arg(long, conflicts_with_all = ["file", "transcript"])]
+    pub system_audio: bool,
 
     /// Save the meeting summary Markdown only; skip interactive Taskwarrior task review/commit.
     #[arg(long)]
@@ -1717,6 +1724,27 @@ mod tests {
         assert!(err.contains("cannot be used with"), "{err}");
         let err = rejection(&["retry", "--list", "abc"]);
         assert!(err.contains("cannot be used with"), "{err}");
+    }
+
+    #[test]
+    fn system_audio_is_off_unless_asked_for_and_only_for_a_live_recording() {
+        let meeting = |args: &[&str]| match parse(args).unwrap().command {
+            Some(Command::Meeting(meeting)) => meeting,
+            other => panic!("{args:?}: {other:?}"),
+        };
+        assert!(!meeting(&["meeting"]).system_audio);
+        assert!(!meeting(&["meeting", "--file", "x.wav"]).system_audio);
+        assert!(meeting(&["meeting", "--system-audio", "-a", "Ana"]).system_audio);
+        for args in [
+            &["meeting", "--system-audio", "--file", "x.wav"][..],
+            &["meeting", "--transcript", "t.txt", "--system-audio"],
+        ] {
+            assert!(rejection(args).contains("cannot be used with"), "{args:?}");
+        }
+        assert!(
+            rejection(&["meeting", "--system-audio", "list"]).contains("`--system-audio`"),
+            "a nested subcommand does not take it"
+        );
     }
 
     #[test]

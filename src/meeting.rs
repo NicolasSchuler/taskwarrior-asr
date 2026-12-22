@@ -157,6 +157,10 @@ async fn run_meeting_capture_flow(
     let mut record = new_meeting_record(request, args, &ctx, keep_audio);
     let session = SessionLock::start(state_dir, &record.id)?;
 
+    if args.system_audio {
+        // Before raw mode, so the reminder stays on the screen as printed.
+        eprintln!("{}", system_audio_reminder(ui.color));
+    }
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
 
@@ -425,12 +429,22 @@ impl Transcribing<'_> {
             .then(|| Duration::from_secs(cfg.meeting.max_duration_secs));
 
         let mic_t0 = Instant::now();
-        let (capture, mut level_rx, chunk_rx) = ChunkedAudioCapture::start(
-            preferred_device,
-            cfg.audio.sample_rate,
-            chunk_secs,
-            max_dur,
-        )?;
+        let (capture, mut level_rx, chunk_rx) = if args.system_audio {
+            ChunkedAudioCapture::start_with_system_audio(
+                preferred_device,
+                cfg.meeting.system_audio_device.as_deref(),
+                cfg.audio.sample_rate,
+                chunk_secs,
+                max_dur,
+            )?
+        } else {
+            ChunkedAudioCapture::start(
+                preferred_device,
+                cfg.audio.sample_rate,
+                chunk_secs,
+                max_dur,
+            )?
+        };
         metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
 
         session.save(record)?;
@@ -558,6 +572,15 @@ impl Transcribing<'_> {
             }
         }
     }
+}
+
+/// What `meeting --system-audio` says before it opens anything: the others in a call will be in
+/// the recording, so they should know and agree.
+fn system_audio_reminder(color: bool) -> String {
+    format!(
+        "{} Recording what this computer plays as well as your microphone: the other people in the call will be in the recording. Tell them, and record only with their consent.",
+        style::amber(color, "⚠")
+    )
 }
 
 /// The context of the workspace a meeting was recorded in (`source_cwd`) when it still exists, so

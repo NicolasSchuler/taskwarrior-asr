@@ -44,6 +44,23 @@ A meeting uses the [project](projects.md#how-the-project-is-chosen) you start it
 
 </details>
 
+### Record what the computer plays
+
+For a call on this computer, `--system-audio` records what the computer plays, such as the other people in the call, together with your microphone, mixed into one recording:
+
+```bash
+taskvoice meeting --system-audio -a "Ana,Ben"
+```
+
+- It is off unless you pass it, for each meeting. Before recording starts, taskvoice reminds you that the others will be in the recording: tell them, and record only with their consent. See [Other people's voices](privacy.md#other-peoples-voices).
+- The recording screen shows where the computer's sound comes from. When none has come for 10 seconds, it says so: macOS gives a program that may not record system audio nothing but silence, which also happens while nobody in the call speaks. The meeting's warnings say so too when no sound came at all.
+- **macOS 14.6 or later:** taskvoice records the default output, or the output named in `meeting.system_audio_device`. macOS may ask the first time whether the terminal you run taskvoice in may record system audio; you can change the answer later in System Settings › Privacy & Security › Screen & System Audio Recording. The default output is refused when it has a microphone of its own (a headset, a speakerphone), because that microphone would be recorded instead of what it plays. Set `meeting.system_audio_device` to an output without one, or to a loopback device the call plays to, such as BlackHole: a named device with an input is recorded through that input.
+- **Linux:** set `meeting.system_audio_device` to an input that records the output, such as PulseAudio's or PipeWire's `Monitor of ...` source. There is no default.
+- The device you record from with `--device` or `audio.device` is never also the computer's side, so your voice is not recorded twice.
+- Your microphone sets the pace. When the two devices run at different rates, at slightly different speeds, or one starts late or goes quiet, the computer's side is resampled and fitted to it. If the computer's side stops, the microphone records on alone.
+
+Not yet tried with real devices: the macOS loopback, BlackHole, and Linux monitor sources were not tested on hardware. The mixing is tested with generated sound only.
+
 ## Summarize a recording or a transcript
 
 ### Start with notes
@@ -247,6 +264,6 @@ With `meeting show --json`, check the chunk entries and `progress` alongside `st
 
 ## More options
 
-`meeting` also takes `--device` (another microphone), `--chunk-secs`, `--no-live-transcribe`, `--keep-audio`, `--speakers` and `-o`. `reprocess` accepts `--title`, `-a`, `-o`, `--no-tasks`, `--log-summary` and `--section` to change a saved meeting. Run `taskvoice meeting --help` or, for a specific action, a command such as `taskvoice meeting reprocess --help`.
+`meeting` also takes `--device` (another microphone), `--system-audio`, `--chunk-secs`, `--no-live-transcribe`, `--keep-audio`, `--speakers` and `-o`. `reprocess` accepts `--title`, `-a`, `-o`, `--no-tasks`, `--log-summary` and `--section` to change a saved meeting. Run `taskvoice meeting --help` or, for a specific action, a command such as `taskvoice meeting reprocess --help`.
 
 Next: [Daily commands](daily-use.md) · [Undo changes and recover failed captures](undo-and-retry.md) · [How taskvoice picks a project](projects.md)

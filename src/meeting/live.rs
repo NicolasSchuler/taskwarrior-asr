@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use super::asr_queue::{ChunkAsr, ChunkRunner};
-use super::presentation::{MeetingRecordingStatus, render_meeting_recording_frame};
+use super::presentation::{
+    MeetingRecordingStatus, render_meeting_recording_frame, system_silence_notice,
+};
 use super::store::SessionLock;
 use super::{
     ChunkStatus, MeetingChunkRecord, MeetingRecord, assemble_chunks_transcript,
@@ -486,6 +488,14 @@ pub(super) fn live_capture_warnings(
     if capture.buffer_limit_hit {
         warns.push("recording stopped early because the disk writer could not keep up".into());
     }
+    if capture.system_audio_heard == Some(false) {
+        warns.push(
+            "no sound came from the computer during the recording (`--system-audio`): if a call was playing, taskvoice may not be allowed to record system audio".into(),
+        );
+    }
+    if let Some(err) = &capture.system_audio_error {
+        warns.push(format!("computer sound warning: {err}"));
+    }
     if capture.lost_secs > 0.0 {
         warns.push(format!(
             "{:.1}s of audio could not be saved because the chunk writer had stopped",
@@ -608,8 +618,24 @@ fn record_without_terminal(
 ) -> anyhow::Result<LiveRecordingResult> {
     let bookmarks: Vec<MeetingBookmark> = Vec::new();
     eprintln!("Recording meeting… press Enter to finish or send SIGTERM/Ctrl+C.");
+    if let Some(source) = capture.system_audio_source() {
+        eprintln!(
+            "Computer sound from {}.",
+            crate::ui::sanitize_display_text(source)
+        );
+    }
     level_rx.close();
+    // Say once per silence when the computer gives no sound (with `--system-audio`).
+    let mut silence_told = false;
     while !meeting_capture_must_stop(&capture) {
+        match system_silence_notice(capture.system_audio_silent_secs()) {
+            Some(notice) if !silence_told => {
+                eprintln!("Warning: {notice}.");
+                silence_told = true;
+            }
+            Some(_) => {}
+            None => silence_told = false,
+        }
         if crate::ui::input::poll_prompt_line()? {
             let _ = crate::ui::input::read_prompt_line()?;
             break;
@@ -646,6 +672,8 @@ struct LiveRecording {
     last_cancel_key: LastCancelKey,
     status_flash: Option<(String, Instant)>,
     rendered_static: bool,
+    /// The last frame had a notice about the computer's sound (`--system-audio`).
+    system_notice_shown: bool,
 }
 
 impl LiveRecording {
@@ -663,6 +691,7 @@ impl LiveRecording {
             last_cancel_key: LastCancelKey::default(),
             status_flash: None,
             rendered_static: false,
+            system_notice_shown: false,
         }
     }
 
@@ -700,6 +729,16 @@ impl LiveRecording {
         }
 
         let stream_warn = capture.stream_error();
+        let system_silent_secs = capture.system_audio_silent_secs();
+        let system_error = capture.system_audio_error();
+        // Without animations a frame is drawn only after a change: a notice about the computer's
+        // sound appearing or going is one.
+        let system_notice =
+            system_error.is_some() || system_silence_notice(system_silent_secs).is_some();
+        if system_notice != self.system_notice_shown {
+            self.system_notice_shown = system_notice;
+            self.rendered_static = false;
+        }
         let p = screen
             .progress
             .lock()
@@ -722,6 +761,9 @@ impl LiveRecording {
                 last_error: p.last_error.as_deref(),
                 stream_warning: stream_warn.as_deref(),
                 disk_writer_behind: capture.handoff_overrun(),
+                system_source: capture.system_audio_source(),
+                system_silent_secs,
+                system_audio_error: system_error.as_deref(),
                 bookmark_input: self.bookmark_input.as_ref().map(|(_, s)| s.as_str()),
                 confirm_discard: self.confirm_discard,
                 flash_message: self.status_flash.as_ref().map(|(m, _)| m.as_str()),

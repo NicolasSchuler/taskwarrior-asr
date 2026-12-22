@@ -15,7 +15,7 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 | When | Sent to | What is sent |
 | --- | --- | --- |
 | Voice capture (`taskvoice`, `record`, the hotkey, retrying a saved recording) and a spoken `ask` question | Speech-to-text | The recording (a WAV `--file` converted to 16 kHz mono) and its file name (such as `audio.wav` or the `--file` name), the model name, the language hint if you set one, and your vocabulary as a spelling hint |
-| A meeting recording or meeting audio file | Speech-to-text | The audio (live recordings and WAV files in chunks) and chunk/file name, with your vocabulary, the attendee names and the end of the previous chunk's transcript as hints. With [speaker labels](meetings.md#speakers) on (off by default), also the request to tell speakers apart; `diarized_json` sends no hints |
+| A meeting recording or meeting audio file | Speech-to-text | The audio (live recordings and WAV files in chunks) and chunk/file name, with your vocabulary, the attendee names and the end of the previous chunk's transcript as hints. With [`--system-audio`](meetings.md#record-what-the-computer-plays) (off unless you pass it), the audio also holds what the computer played, such as the other people in a call. With [speaker labels](meetings.md#speakers) on (off by default), also the request to tell speakers apart; `diarized_json` sends no hints |
 | Voice or text capture, including the hotkey and retries from audio or a transcript | LLM | Text, date, time, a short calendar, project, finding and repository tags, the repository's `language` if set, vocabulary, instructions, project and tag names, and relevant open tasks (ID, description, due date) |
 | `ask` | LLM | The question, plus a selection of open tasks, recently completed tasks and findings, with their annotations, up to `ask.context_chars` characters: the most urgent open tasks, then those matching the question's keywords, then the rest while there is room |
 | `ask` with `llm.embedding_model` set (off by default), when not everything fits in `ask.context_chars` | LLM server's `/embeddings` | The question and, unless already cached, the description and annotations of every open task, recently completed task and finding in scope (at most 256 per question), with the embedding model's name. See [Search by meaning](daily-use.md#search-by-meaning) |
@@ -31,6 +31,10 @@ Your vocabulary includes the spellings you [remembered](capture.md#remember-corr
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 
 Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `standup`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries, listing, showing, sharing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
+
+### Other people's voices
+
+A meeting records the people in the room through your microphone. With `meeting --system-audio`, it also records what the computer plays: everyone else in a call, a video, a notification sound. That sound goes into the chunks, the transcript, the summary and the note like your own words. It is off unless you pass the flag, for one meeting at a time, and taskvoice reminds you before it starts to tell the others and record only with their consent. Recording people without it can be against the law where you or they are.
 
 ### Current limits
 

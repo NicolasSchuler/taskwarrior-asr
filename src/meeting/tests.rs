@@ -1154,6 +1154,44 @@ fn the_buffer_limit_is_reported_as_an_early_stop() {
 }
 
 #[test]
+fn a_recording_with_the_computers_sound_warns_when_none_came_or_its_stream_failed() {
+    // Without `--system-audio` nothing is said about it.
+    assert!(live_capture_warnings(&ChunkedCaptureSummary::default(), 0).is_empty());
+    let heard = ChunkedCaptureSummary {
+        system_audio_heard: Some(true),
+        ..Default::default()
+    };
+    assert!(live_capture_warnings(&heard, 0).is_empty());
+
+    let silent = ChunkedCaptureSummary {
+        system_audio_heard: Some(false),
+        system_audio_error: Some("device disconnected".into()),
+        ..Default::default()
+    };
+    let warnings = live_capture_warnings(&silent, 0);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[0].contains("no sound came from the computer")
+            && warnings[0].contains("may not be allowed"),
+        "{warnings:?}"
+    );
+    assert_eq!(warnings[1], "computer sound warning: device disconnected");
+}
+
+#[test]
+fn recording_the_computers_sound_is_announced_with_a_consent_reminder() {
+    let reminder = super::system_audio_reminder(false);
+    assert!(
+        reminder.contains("as well as your microphone"),
+        "{reminder}"
+    );
+    assert!(
+        reminder.contains("Tell them") && reminder.contains("consent"),
+        "{reminder}"
+    );
+}
+
+#[test]
 fn save_meeting_session_rejects_stale_record_even_with_newer_updated_at() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path();

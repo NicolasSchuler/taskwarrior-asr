@@ -7,7 +7,8 @@
 //!   and hotkey); `max_duration` bounds its memory.
 //! - [`ChunkedAudioCapture`] is for meetings: it cuts the stream into silence-aligned chunks and
 //!   hands each to a consumer (the meeting spooler) through a bounded channel, so memory stays
-//!   bounded however long the meeting runs.
+//!   bounded however long the meeting runs. With `meeting --system-audio`, `mix` (private) adds
+//!   what the computer plays from a second stream, with the microphone as the clock.
 //! - The WAV and DSP helpers ([`encode_mono_wav_i16`], [`wav::resample_linear`],
 //!   [`split_wav_file_into_chunks`], ...) are pure functions on samples and bytes.
 //!
@@ -26,6 +27,7 @@ mod device;
 #[cfg(not(feature = "microphone"))]
 #[path = "audio/no_device.rs"]
 mod device;
+mod mix;
 pub(crate) mod speech;
 mod wav;
 
@@ -87,4 +89,9 @@ pub enum AudioError {
     /// This build has no microphone support (built without the `microphone` feature).
     #[error("this taskvoice was built without microphone support")]
     NoMicrophoneSupport,
+
+    /// What the computer plays cannot be recorded with the device chosen or found
+    /// (`meeting --system-audio`).
+    #[error("cannot record what the computer plays: {0}")]
+    SystemAudio(String),
 }

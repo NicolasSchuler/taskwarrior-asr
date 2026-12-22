@@ -732,6 +732,10 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "TASKVOICE_MEETING_ASR_CONCURRENCY",
     ),
     ("meeting.speakers", "TASKVOICE_MEETING_SPEAKERS"),
+    (
+        "meeting.system_audio_device",
+        "TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE",
+    ),
     ("ask.context_chars", "TASKVOICE_ASK_CONTEXT_CHARS"),
 ];
 
@@ -963,6 +967,14 @@ pub struct MeetingConfig {
     /// style) or `diarize` (Mistral style); see [`SpeakerLabels`]. `meeting --speakers`
     /// overrides it for one meeting. Default `off`. Env: `TASKVOICE_MEETING_SPEAKERS`.
     pub speakers: SpeakerLabels,
+    /// Where `meeting --system-audio` takes what the computer plays from, matched like
+    /// `audio.device`. On macOS an output device (unset: the default output, which must not have
+    /// a microphone of its own); a named device that has an input, such as a loopback device, is
+    /// recorded through that input. On Linux an input that records the output (a monitor
+    /// source), which must be set. Only used with `--system-audio`. Default none.
+    /// Env: `TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_audio_device: Option<String>,
 }
 
 impl Default for MeetingConfig {
@@ -976,6 +988,7 @@ impl Default for MeetingConfig {
             llm_timeout_secs: 180,
             asr_concurrency: 2,
             speakers: SpeakerLabels::Off,
+            system_audio_device: None,
         }
     }
 }
@@ -1249,6 +1262,7 @@ impl Config {
                 llm_timeout_secs: 90,
                 asr_concurrency: 4,
                 speakers: SpeakerLabels::Diarize,
+                system_audio_device: Some("BlackHole 2ch".into()),
             },
             ask: AskConfig {
                 context_chars: 8_000,
@@ -1532,6 +1546,9 @@ impl Config {
             SpeakerLabels::parse,
         ) {
             self.meeting.speakers = v;
+        }
+        if let Some(v) = trimmed_env("TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE") {
+            self.meeting.system_audio_device = Some(v);
         }
         if let Some(chars) = read_env(
             lookup,
@@ -2536,6 +2553,10 @@ mod tests {
             ("TASKVOICE_MEETING_LLM_TIMEOUT_SECS", "240"),
             ("TASKVOICE_MEETING_ASR_CONCURRENCY", "3"),
             ("TASKVOICE_MEETING_SPEAKERS", "Diarized_JSON"),
+            (
+                "TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE",
+                " Monitor of Speakers ",
+            ),
         ]
         .into_iter()
         .collect();
@@ -2549,6 +2570,10 @@ mod tests {
         assert_eq!(cfg.meeting.llm_timeout_secs, 240);
         assert_eq!(cfg.meeting.asr_concurrency, 3);
         assert_eq!(cfg.meeting.speakers, SpeakerLabels::DiarizedJson);
+        assert_eq!(
+            cfg.meeting.system_audio_device.as_deref(),
+            Some("Monitor of Speakers")
+        );
     }
 
     #[test]
