@@ -197,14 +197,15 @@ Examples:
 
 const TRUST_EXAMPLES: &str = "\
 Examples:
-  taskvoice trust              Approve this repository's text for your models
+  taskvoice trust              Approve this repository's settings that need it
   taskvoice trust ~/src/paper  The same for another repository
-  taskvoice trust --list       Every decision and whether the text changed
-  taskvoice trust --revoke     Stop sending it; interactive captures ask again
+  taskvoice trust --list       Every decision and whether the settings changed
+  taskvoice trust --revoke     Stop using them; interactive captures ask again
 
-Only `instructions` and `vocabulary` need approval: they are sent to your
-models. `project`, `tags` and the other settings in `.taskvoice.toml` apply
-without it.";
+`instructions` and `vocabulary` need approval because they are sent to your
+models, and `sync_markdown` and `meetings_dir` because they write your tasks
+and meeting notes into the repository. `project`, `tags` and the other
+settings in `.taskvoice.toml` apply without it.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -344,10 +345,11 @@ pub enum Command {
     #[command(after_help = CONFIG_EXAMPLES)]
     Config(ConfigArgs),
 
-    /// Approve the text a repository's `.taskvoice.toml` sends to models.
+    /// Approve the settings of a repository's `.taskvoice.toml` that need it.
     ///
     /// Approve, list or revoke the `instructions` and `vocabulary` a repository's
-    /// `.taskvoice.toml` sends to your models.
+    /// `.taskvoice.toml` sends to your models, and its `sync_markdown` and `meetings_dir`, which
+    /// write into the repository.
     #[command(after_help = TRUST_EXAMPLES)]
     Trust(TrustArgs),
 
@@ -641,7 +643,8 @@ pub(crate) struct CommandPolicy {
     /// `-i/--instructions` and `--allow-fallback` affect.
     pub(crate) runs_model_pass: bool,
     /// Sends a repository's `.taskvoice.toml` text (`instructions`, `vocabulary`) to a model, so
-    /// its approval matters and withheld text is reported afterwards.
+    /// its approval matters and what was withheld is reported afterwards (with `sync_markdown`
+    /// and `meetings_dir`; commands that only refresh the brief report it when they do).
     pub(crate) sends_repository_text: bool,
     /// Asks, before it starts, whether to send a repository's new or changed text.
     pub(crate) asks_about_repository_text: bool,
@@ -1468,11 +1471,12 @@ pub struct TrustArgs {
     #[arg(value_name = "PATH", conflicts_with = "list")]
     pub path: Option<PathBuf>,
 
-    /// List every approval and refusal, and whether the text changed since.
+    /// List every approval and refusal, and whether the settings changed since.
     #[arg(long, conflicts_with = "revoke")]
     pub list: bool,
 
-    /// Forget the decision: the text is no longer sent, and interactive captures ask again.
+    /// Forget the decision: the settings are no longer used, and interactive captures ask
+    /// again.
     #[arg(long)]
     pub revoke: bool,
 }

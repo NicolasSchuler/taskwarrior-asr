@@ -629,7 +629,7 @@ fn configuration_check(opts: &DoctorOptions) -> Verdict {
     if !opts.unapproved_repository_text.is_empty() {
         steps.push(NextStep {
             text:
-                "review the repository's instructions and vocabulary, then approve or decline them"
+                "review the repository's settings that need approval, then approve or decline them"
                     .to_string(),
             command: Some("taskvoice trust".to_string()),
         });
