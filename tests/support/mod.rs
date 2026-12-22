@@ -52,7 +52,19 @@ impl IsolatedEnv {
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         fs::create_dir_all(&taskdata).unwrap();
-        fs::write(&taskrc, format!("data.location={}\n", taskdata.display())).unwrap();
+        // An explicit, empty hook directory: Taskwarrior would otherwise run the hooks in the
+        // developer's own `~/.task/hooks` against this disposable store.
+        let hooks = tmp.path().join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(
+            &taskrc,
+            format!(
+                "data.location={}\nhooks.location={}\n",
+                taskdata.display(),
+                hooks.display()
+            ),
+        )
+        .unwrap();
 
         let status = Command::new("git")
             .args(["init", "-q"])
@@ -167,6 +179,21 @@ record_metrics = true
             .env("TASKDATA", &self.taskdata)
             .env("NO_COLOR", "1");
         c
+    }
+
+    /// Install an executable Taskwarrior hook script (for example `on-exit.sync`) in this
+    /// store's private hook directory.
+    #[cfg(unix)]
+    pub fn install_hook(&self, name: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self._tmp.path().join("hooks").join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Remove a hook installed with [`Self::install_hook`].
+    pub fn remove_hook(&self, name: &str) {
+        fs::remove_file(self._tmp.path().join("hooks").join(name)).unwrap();
     }
 
     /// Invoke native Taskwarrior in the same disposable database as the CLI.

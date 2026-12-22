@@ -214,13 +214,17 @@ pub(crate) fn load_metadata(path: &Path) -> std::io::Result<Option<FailedCapture
     Ok(Some(meta))
 }
 
-pub fn read_failed_meta(capture_path: &Path) -> Option<FailedCaptureMeta> {
-    load_metadata(&meta_path_for(capture_path)).ok().flatten()
+/// Test helper: a capture's metadata, or `None` when it has no sidecar. Panics on an unreadable
+/// or invalid sidecar so a test never mistakes corrupt metadata for missing metadata.
+#[cfg(test)]
+pub(crate) fn read_failed_meta(capture_path: &Path) -> Option<FailedCaptureMeta> {
+    load_metadata(&meta_path_for(capture_path)).expect("capture metadata should be readable")
 }
 
-pub fn remove_failed_capture(capture_path: &Path) {
-    let _ = fs::remove_file(capture_path);
-    let _ = fs::remove_file(meta_path_for(capture_path));
+/// Test helper: delete a capture and its sidecar, panicking when that fails.
+#[cfg(test)]
+pub(crate) fn remove_failed_capture(capture_path: &Path) {
+    delete_failed_capture(capture_path).expect("saved capture should be deletable");
 }
 
 /// Remove a saved capture and its optional metadata sidecar, reporting an error if the capture

@@ -652,9 +652,19 @@ pub struct RetryArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct UndoArgs {
-    /// Preview which batch and items would be reverted without modifying Taskwarrior.
+    /// Preview which changes would be reverted without modifying Taskwarrior.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Revert what can still be reverted and drop the changes that conflict with a task's
+    /// current state (for example a task you edited since) from undo history, so the next
+    /// `undo` reaches older changes. Without it, nothing is dropped.
+    #[arg(long)]
+    pub skip_conflicts: bool,
+
+    /// Also show the batch ID (`--json` always includes it).
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
 }
 
 #[derive(Debug, Args, Default)]
