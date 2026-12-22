@@ -38,7 +38,7 @@ pub use capture::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     render_unstructured_choice_frame, responsive_waveform_width,
 };
-pub use help::{HelpGroup, render_help};
+pub use help::{HelpGroup, HelpOverlay};
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
 pub use inbox::{InboxRow, render_inbox_list};
 pub use lists::{

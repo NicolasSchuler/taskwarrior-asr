@@ -43,8 +43,6 @@ pub struct ReviewViewState {
     pub input: CaptureInput,
     /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? \[y\] yes".
     pub confirm_discard: bool,
-    /// `?` was pressed: the help overlay shows until the next key.
-    pub help_open: bool,
     /// `v` was pressed: the whole transcript shows until the next key.
     pub transcript_open: bool,
     /// The header row drawn by the workflow, when it is not the capture stepper (a meeting keeps
@@ -77,7 +75,6 @@ impl ReviewViewState {
             max_visible_cards: None,
             input: CaptureInput::Microphone,
             confirm_discard: false,
-            help_open: false,
             transcript_open: false,
             header: None,
             summary: None,

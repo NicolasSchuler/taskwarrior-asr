@@ -32,7 +32,7 @@ use crate::ui::input::drain_pending_key_events;
 use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    HelpGroup, PromptLine, RenderEnv, Severity, StatusMessage, TodayView, TriageView, render_help,
+    HelpGroup, HelpOverlay, PromptLine, RenderEnv, Severity, StatusMessage, TodayView, TriageView,
     render_today_selection, render_triage_selection, today_viewport_rows,
 };
 use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
@@ -361,8 +361,8 @@ enum Mode {
         uuid: String,
         draft: LineEdit,
     },
-    /// The `?` overlay, until the next key.
-    Help,
+    /// The `?` overlay, until a key closes it.
+    Help(HelpOverlay),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,9 +633,10 @@ impl Screen<'_> {
         Ok(self.session)
     }
 
-    fn draw(&self, renderer: &mut InlineRenderer, cols: usize, rows: usize) -> io::Result<()> {
-        if self.mode == Mode::Help {
-            return renderer.render(&self.help(cols));
+    fn draw(&mut self, renderer: &mut InlineRenderer, cols: usize, rows: usize) -> io::Result<()> {
+        let (title, groups) = self.help();
+        if let Mode::Help(overlay) = &mut self.mode {
+            return renderer.render(&overlay.render(title, &groups, (cols, rows), self.ui.color));
         }
         let env = RenderEnv::new(self.ui, cols);
         let label;
@@ -683,9 +684,9 @@ impl Screen<'_> {
         renderer.render_selection(&frame)
     }
 
-    /// The `?` overlay: every key this screen takes, in words short enough to fit a small
-    /// terminal.
-    fn help(&self, width: usize) -> Vec<String> {
+    /// The `?` overlay's title and groups: every key this screen takes, in words short enough to
+    /// fit a small terminal.
+    fn help(&self) -> (&'static str, [HelpGroup<'static>; 3]) {
         let triage = self.view.is_triage();
         let moves = if triage {
             vec![
@@ -714,14 +715,13 @@ impl Screen<'_> {
             ("e", "Edit the title"),
             ("x", "Delete (y confirms)"),
         ];
-        let leave = vec![("u", "Undo this screen's last change"), ("Esc, q", "Leave")];
+        let leave = vec![("u", "Undo the last change"), ("Esc, q", "Leave")];
         let groups = [
             HelpGroup::new("Move", moves),
             HelpGroup::new("Change the task", change),
             HelpGroup::new("Undo or leave", leave),
         ];
-        let title = if triage { "Triage" } else { "Today" };
-        render_help(title, &groups, width, self.ui.color)
+        (if triage { "Triage" } else { "Today" }, groups)
     }
 
     fn position(&self, uuid: &str) -> Option<usize> {
@@ -736,8 +736,13 @@ impl Screen<'_> {
     fn on_key(&mut self, key: KeyEvent, can_act: bool) -> anyhow::Result<bool> {
         match std::mem::replace(&mut self.mode, Mode::Browse) {
             Mode::Browse => {}
-            // Any key closes the overlay; Ctrl+C still leaves.
-            Mode::Help => return Ok(!is_ctrl_c(&key)),
+            Mode::Help(mut overlay) => {
+                // Ctrl+C still leaves.
+                if overlay.key(&key) {
+                    self.mode = Mode::Help(overlay);
+                }
+                return Ok(!is_ctrl_c(&key));
+            }
             Mode::ConfirmDelete { uuid } => {
                 if key.kind != KeyEventKind::Press {
                     self.mode = Mode::ConfirmDelete { uuid };
@@ -791,7 +796,7 @@ impl Screen<'_> {
             Input::CapitalLetter => {
                 self.status = Some(StatusMessage::information(CAPITAL_LETTER_NOTICE));
             }
-            Input::Help => self.mode = Mode::Help,
+            Input::Help => self.mode = Mode::Help(HelpOverlay::default()),
             Input::Previous => {
                 self.status = None;
                 if self.view.is_triage() {

@@ -60,7 +60,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>v</kbd> | Show the whole transcript when it is longer than the two lines above the items |
 | <kbd>c</kbd> | Show or hide the `task` commands that will run |
 | <kbd>r</kbd> | Re-record (microphone captures only) |
-| <kbd>?</kbd> | List every key; the next key closes the list |
+| <kbd>?</kbd> | List every key; the next key closes the list (in a small window <kbd>↑</kbd>/<kbd>↓</kbd> scroll it) |
 | <kbd>Esc</kbd> or <kbd>q</kbd> | Ask whether to discard, then <kbd>y</kbd> discards ([Discarding](#discarding)) |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard at once |
 
@@ -107,7 +107,7 @@ Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, `+3d`, 
 | <kbd>e</kbd> | Change the title: <kbd>Enter</kbd> saves it, <kbd>Esc</kbd> keeps the old one |
 | <kbd>x</kbd>, then <kbd>y</kbd> | Delete. Only <kbd>y</kbd> deletes; any other key, <kbd>Esc</kbd> and <kbd>q</kbd> included, keeps the task |
 | <kbd>u</kbd> | Undo this screen's last change, then the one before |
-| <kbd>?</kbd> | List every key; the next key closes the list |
+| <kbd>?</kbd> | List every key; the next key closes the list (in a small window <kbd>↑</kbd>/<kbd>↓</kbd> scroll it) |
 | <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit |
 
 While you type a note or title, the line edits like [a field in Review](#changing-an-item-in-place): <kbd>←</kbd>/<kbd>→</kbd> and <kbd>Home</kbd>/<kbd>End</kbd> (or <kbd>Ctrl</kbd>+<kbd>A</kbd>/<kbd>E</kbd>) move, <kbd>Backspace</kbd> removes a character, <kbd>Ctrl</kbd>+<kbd>W</kbd> a word and <kbd>Ctrl</kbd>+<kbd>U</kbd> everything before the cursor.
@@ -129,7 +129,7 @@ While you type a note or title, the line edits like [a field in Review](#changin
 | <kbd>a</kbd>, <kbd>e</kbd> | Type a note, or change the title, as in Today |
 | <kbd>x</kbd>, then <kbd>y</kbd> | Delete. Only <kbd>y</kbd> deletes; any other key keeps the task |
 | <kbd>u</kbd> | Undo this screen's last change, then the one before |
-| <kbd>?</kbd> | List every key; the next key closes the list |
+| <kbd>?</kbd> | List every key; the next key closes the list (in a small window <kbd>↑</kbd>/<kbd>↓</kbd> scroll it) |
 | <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit |
 
 After the last card, Triage waits on a closing card: <kbd>Enter</kbd> or <kbd>q</kbd> finishes, <kbd>k</kbd> goes back and <kbd>u</kbd> still undoes. A card you changed stays in the list with its new state.

@@ -121,6 +121,19 @@ impl Terminal {
         (term, ended)
     }
 
+    /// Resize the window, which tells the program with `SIGWINCH`.
+    fn resize(&mut self, cols: u16, rows: u16) {
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: this is the test's own open PTY and a valid window size.
+        let result = unsafe { libc::ioctl(self.master().as_raw_fd(), libc::TIOCSWINSZ, &size) };
+        support::assert_os_ok(result, "ioctl(TIOCSWINSZ)");
+    }
+
     fn master(&mut self) -> &mut File {
         self.master.as_mut().expect("master pty open")
     }
@@ -865,15 +878,7 @@ fn shrinking_the_terminal_prevents_completing_a_hidden_task() {
     env.task(&["add", "project:paper.ablation", "Visible before resize"]);
     let mut term = Terminal::launch(env.cmd().arg("today"));
     term.wait_until("Visible before resize");
-    let size = libc::winsize {
-        ws_row: 4,
-        ws_col: 48,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: this is the test's own open PTY and a valid window size.
-    let result = unsafe { libc::ioctl(term.master().as_raw_fd(), libc::TIOCSWINSZ, &size) };
-    support::assert_os_ok(result, "ioctl(TIOCSWINSZ)");
+    term.resize(48, 4);
     term.wait_until("Enlarge terminal to act");
     term.master().write_all(b"dq").unwrap();
     assert!(term.wait_exit().success());
@@ -1749,13 +1754,41 @@ fn question_mark_shows_the_review_keys_and_the_next_key_only_closes_them() {
     term.master().write_all(b"?").unwrap();
     let help = term.wait_until("any key to close");
     assert!(help.contains("Review · keys"), "{help}");
-    assert!(help.contains("Skip the selected item"), "{help}");
+    assert!(help.contains("Skip, or bring back"), "{help}");
     // `x` closes the overlay without skipping anything.
     term.master().write_all(b"x").unwrap();
     term.wait_until("Draft two");
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(env.export().len(), 2);
+}
+
+/// In a window with room for only half of the keys, ↓ reaches the rest; every other key closes
+/// the list and does nothing else.
+#[test]
+fn the_list_of_keys_scrolls_in_a_window_too_small_for_it() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Send draft"]);
+    let mut term = Terminal::launch(env.cmd().arg("today"));
+    term.wait_until("Send draft");
+    term.resize(40, 12);
+    term.master().write_all(b"?").unwrap();
+    let top = term.wait_until("↑/↓ scroll");
+    assert!(top.contains("Today · keys"), "{top}");
+    assert!(!top.contains("Esc, q"), "{top}");
+    // More presses than there are rows: it stops at the last one.
+    for _ in 0..30 {
+        term.master().write_all(b"\x1b[B").unwrap();
+    }
+    term.wait_until("Esc, q");
+    term.master().write_all(b"d").unwrap();
+    term.wait_until("Send draft");
+    term.master().write_all(b"q").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.export()[0]["status"], "pending");
 }
 
 #[tokio::test(flavor = "multi_thread")]

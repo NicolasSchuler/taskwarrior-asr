@@ -21,7 +21,7 @@ use crate::ui::input::{LastCancelKey, drain_pending_key_events, is_discard_key};
 use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    CaptureInput, CardField, FormView, RenderEnv, ReviewViewState, render_review_help,
+    CaptureInput, CardField, FormView, HelpOverlay, RenderEnv, ReviewViewState, render_review_help,
     render_review_selection, render_transcript_overlay, review_transcript_is_cut,
     review_visible_cards,
 };
@@ -46,6 +46,8 @@ struct Session<'a> {
     request: ReviewRequest<'a>,
     cards: Vec<ReviewCard>,
     view: ReviewViewState,
+    /// The `?` overlay while it is open.
+    help: Option<HelpOverlay>,
     /// A one-line message in the status row, and whether it is information rather than a
     /// warning.
     notice: Option<(String, bool)>,
@@ -78,15 +80,14 @@ pub(super) fn run(
     drain_pending_key_events(ui);
 
     let mut session = Session::new(items, &unresolved, request);
-    let (mut cols, rows) = ui.current_size();
-    session.view.max_visible_cards = Some(review_visible_cards(rows));
+    let mut size = ui.current_size();
     let mut last_cancel_key = LastCancelKey::default();
 
     loop {
         if termination_requested() {
             return Ok(ReviewDecision::Cancel);
         }
-        session.draw(renderer, cols)?;
+        session.draw(renderer, size)?;
 
         while !tty::poll_event(Duration::from_millis(50))? {
             if termination_requested() {
@@ -96,9 +97,7 @@ pub(super) fn run(
         let key = match tty::read_event()? {
             Event::Key(key) => key,
             Event::Resize(new_cols, new_rows) => {
-                let (new_cols, new_rows) = usable_size(new_cols, new_rows);
-                cols = new_cols;
-                session.view.max_visible_cards = Some(review_visible_cards(new_rows));
+                size = usable_size(new_cols, new_rows);
                 continue;
             }
             _ => continue,
@@ -106,12 +105,15 @@ pub(super) fn run(
         if is_ctrl_c(&key) {
             return Ok(ReviewDecision::Cancel);
         }
-        if session.view.help_open || session.view.transcript_open {
-            // An overlay closes on the next key press, which does nothing else.
-            if key.kind == KeyEventKind::Press {
-                session.view.help_open = false;
-                session.view.transcript_open = false;
+        // The key press that closes an overlay does nothing else.
+        if let Some(help) = &mut session.help {
+            if !help.key(&key) {
+                session.help = None;
             }
+            continue;
+        }
+        if session.view.transcript_open {
+            session.view.transcript_open = key.kind != KeyEventKind::Press;
             continue;
         }
         if session.view.form.is_some() {
@@ -141,15 +143,13 @@ pub(super) fn run(
                 *guard = TerminalGuard::enter(ui)?;
                 drain_pending_key_events(ui);
                 // The terminal may have been resized while the editor had it.
-                let (new_cols, new_rows) = ui.current_size();
-                cols = new_cols;
-                session.view.max_visible_cards = Some(review_visible_cards(new_rows));
+                size = ui.current_size();
             }
             ReviewKey::ReRecord if visible => return Ok(ReviewDecision::ReRecord),
             ReviewKey::Discard => return Ok(ReviewDecision::Cancel),
             ReviewKey::AskDiscard => session.view.confirm_discard = true,
             ReviewKey::KeepReviewing => session.view.confirm_discard = false,
-            ReviewKey::Help => session.view.help_open = true,
+            ReviewKey::Help => session.help = Some(HelpOverlay::default()),
             // Keys that act on a card wait until the cards are on screen.
             _ if !visible => {}
             other => session.card_key(other),
@@ -187,6 +187,7 @@ impl<'a> Session<'a> {
             request,
             cards,
             view,
+            help: None,
             notice,
             undo: Vec::new(),
             transcript_edited: false,
@@ -242,8 +243,10 @@ impl<'a> Session<'a> {
         })
     }
 
-    fn draw(&mut self, renderer: &mut InlineRenderer, cols: usize) -> anyhow::Result<()> {
+    fn draw(&mut self, renderer: &mut InlineRenderer, size: (usize, usize)) -> anyhow::Result<()> {
         let ui = self.request.ui;
+        let (cols, rows) = size;
+        self.view.max_visible_cards = Some(review_visible_cards(rows));
         let opts = self.effective_opts();
         self.view.can_undo = !self.undo.is_empty();
         self.view.spelling_offered = self.spelling.is_some();
@@ -283,8 +286,10 @@ impl<'a> Session<'a> {
                 view
             })
             .collect();
-        if self.view.help_open {
-            renderer.render(&render_review_help(&self.view, &card_views, cols, ui.color))?;
+        if let Some(mut help) = self.help.clone() {
+            let lines = render_review_help(&mut help, &self.view, &card_views, size, ui.color);
+            self.help = Some(help);
+            renderer.render(&lines)?;
             return Ok(());
         }
         if self.view.transcript_open
