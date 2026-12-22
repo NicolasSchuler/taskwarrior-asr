@@ -4,7 +4,7 @@ Choose the screen you’re on to find a shortcut or check what happens when you 
 
 [Recording](#recording) · [Processing](#transcribing-and-structuring) · [Review](#review) · [Meeting](#meeting-recording) · [Today](#today) · [Triage](#triage) · [Plain mode](#plain-mode) · [Discarding](#discarding)
 
-A `…` at the end of the key bar means some shortcuts are hidden. Make the terminal wider to see more. In a very narrow terminal (about 30 columns) the bar keeps only the main action and cancel, written short, such as `Enter commit · Esc cancel`. Long tasks wrap beneath their own text, and Today, Triage and Review keep the selection in view as they wrap. If actions are unavailable, enlarge the window.
+A `…` at the end of the key bar means some shortcuts are hidden. Make the terminal wider to see more, or press <kbd>?</kbd> in Review to list every key. In a very narrow terminal (about 30 columns) the bar keeps only the main action and cancel, written short, such as `Enter commit · Esc cancel`. Long tasks wrap beneath their own text, and Today, Triage and Review keep the selection in view as they wrap. If actions are unavailable, enlarge the window.
 
 > In **Review**, <kbd>Enter</kbd> saves every unskipped item, including those outside the visible area. In **Today**, <kbd>d</kbd> completes a task immediately. The same key in Review only shows the proposed commands.
 
@@ -45,6 +45,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>d</kbd> | Show or hide the `task` commands that will run |
 | <kbd>e</kbd> | Edit all items and the transcript in `$VISUAL` or `$EDITOR` (default `vi`) |
 | <kbd>r</kbd> | Re-record (microphone captures only) |
+| <kbd>?</kbd> | List every key; the next key closes the list |
 | <kbd>Esc</kbd> or <kbd>q</kbd> | Ask whether to discard, then <kbd>y</kbd> discards ([Discarding](#discarding)) |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard at once |
 

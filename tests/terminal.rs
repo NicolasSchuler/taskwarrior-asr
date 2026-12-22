@@ -994,3 +994,42 @@ fn correcting_a_misheard_term_in_the_editor_suggests_remembering_it() {
     );
     assert!(!env.state_dir.join("spellings.json").exists());
 }
+
+/// Open Review on a saved batch of `items` (JSON array entries) through `retry`, which needs no
+/// servers, with `VISUAL` running `editor.sh` in the repository when a test writes one.
+fn review_saved_items(env: &IsolatedEnv, items: &str, shown: &str) -> Terminal {
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("review.items.json"),
+        format!(r#"{{"items":[{items}]}}"#),
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
+    term.wait_until(shown);
+    term
+}
+
+/// UX-38: `?` shows every Review key in an overlay; the next key only closes it.
+#[test]
+fn question_mark_shows_the_review_keys_and_the_next_key_only_closes_them() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"}"#,
+        "Draft two",
+    );
+    term.master().write_all(b"?").unwrap();
+    let help = term.wait_until("any key to close");
+    assert!(help.contains("Review · keys"), "{help}");
+    assert!(help.contains("Skip the selected item"), "{help}");
+    // `x` closes the overlay without skipping anything.
+    term.master().write_all(b"x").unwrap();
+    term.wait_until("Draft two");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.export().len(), 2);
+}
