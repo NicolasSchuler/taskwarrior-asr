@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(
             render_answer_line("- *Kept v1*, not **v2**", true),
             format!(
-                "  \u{1b}[1;32m•\u{1b}[0m {}, not \u{1b}[1;39mv2\u{1b}[0m",
+                "  \u{1b}[32m•\u{1b}[0m {}, not \u{1b}[1;39mv2\u{1b}[0m",
                 italic("Kept v1")
             )
         );
