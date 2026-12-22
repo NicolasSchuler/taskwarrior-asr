@@ -74,7 +74,7 @@ fn configure(env: &IsolatedEnv) {
     writeln!(
         rc,
         "uda.client.type=string\nuda.estimate.type=numeric\nuda.size.type=string\n\
-         uda.size.default=big\nuda.priority.default=M\ndefault.project=inbox\ndefault.due=eom"
+         uda.size.default=big\nuda.issue-ref.type=string\nuda.issue-ref.default=none\nuda.priority.default=M\ndefault.project=inbox\ndefault.due=eom"
     )
     .unwrap();
 }

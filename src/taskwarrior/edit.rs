@@ -152,6 +152,9 @@ impl Edit {
                 Field::Description => description = Some(value),
                 _ => args.push(format!("{}:{value}", attribute(*field))),
             }
+            if *field == Field::Status && reopens(value) {
+                args.push("end:".into());
+            }
         }
         for (tag, add) in &self.tags {
             args.push(format!("{}{tag}", if *add { '+' } else { '-' }));
@@ -169,6 +172,9 @@ impl Edit {
                 Some(value) => task.insert(attribute(*field).into(), json!(value)),
                 None => task.remove(attribute(*field)),
             };
+            if *field == Field::Status && value.as_deref().is_some_and(reopens) {
+                task.remove("end");
+            }
             // `modify wait:` also ends the waiting status that older versions store.
             if (*field, value) == (Field::Wait, &None)
                 && task.get("status").is_some_and(|status| status == "waiting")
@@ -266,6 +272,12 @@ fn is_restorable(field: Field, value: Option<&str>) -> bool {
     }
 }
 
+/// Whether a task with this status is open. Taskwarrior 2.6 keeps the end date of a waiting task
+/// that is reopened, so it is cleared by name.
+fn reopens(status: &str) -> bool {
+    matches!(status, "pending" | "waiting")
+}
+
 /// Taskwarrior's name for `field`.
 fn attribute(field: Field) -> &'static str {
     match field {
@@ -350,13 +362,19 @@ impl TaskwarriorClient {
     /// Overrides that switch off every default value the user has configured. An import gives
     /// them to each attribute the task lacks, so it would fill in a project or due date that was
     /// cleared, or an attribute this change has nothing to do with.
+    ///
+    /// Taskwarrior takes an override whose name has another character than these (a user-defined
+    /// `issue-ref`) for a file to import, so such a default stays on. It only matters for a task
+    /// that was added before the default was configured.
     fn without_defaults(&self) -> Result<Vec<String>, Error> {
         Ok(self
             .run_read_query("_show")?
             .lines()
             .filter_map(|line| line.split_once('='))
             .filter(|(key, value)| {
+                let overridable = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_');
                 !value.is_empty()
+                    && key.chars().all(overridable)
                     && (key.starts_with("default.")
                         || (key.starts_with("uda.") && key.ends_with(".default")))
             })
