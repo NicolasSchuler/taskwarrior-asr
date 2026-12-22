@@ -170,6 +170,10 @@ fn render_report(report: &UndoBatchReport, view: ReportView, ui: UiContext) -> S
     let when = time_ago(batch.timestamp, now);
     let mut text = match (preview, incomplete) {
         (true, _) => format!("Preview: undo would revert {amount}{origin} ({when})"),
+        // No tick: the lines below say why nothing was done.
+        (false, false) if reverted == 0 && dropped == 0 => {
+            format!("Nothing to revert{origin} ({when})")
+        }
         (false, false) => format!(
             "{} Reverted {amount}{origin} ({when})",
             style::green(ui.stdout_color, "✓")

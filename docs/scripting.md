@@ -158,7 +158,7 @@ taskvoice text --dry-run --json "Send the draft by Thursday, the tokenizer test 
 | `project` | The capture's default project, or `null` for global |
 | `items` | The proposals in commit order, in the same shape as [saved items](undo-and-retry.md#what-retry-picks-up) once checked: dates are complete and targets are UUIDs |
 | `items[].task` | For a change, the open task it acts on (`id`, `uuid`, `description`), otherwise `null` |
-| `items[].commands` | The `task` commands a commit runs for the item |
+| `items[].commands` | The change as `task` commands, to read rather than to run: a commit stores text, tags and projects exactly, while Taskwarrior's command line alters some of them (`\t` becomes a tab) |
 | `transcript_attached` | Whether the transcript would be attached to each new task |
 | `warnings` | A list of messages, such as a single-task fallback and the setting that may fix it, present only when there is something to report |
 

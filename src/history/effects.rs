@@ -2,9 +2,8 @@
 //! Only include fields the operation owns. Hooks or concurrent tools can touch others.
 //! The same comparison decides what a write whose `task` process failed actually did.
 use super::{Field, UndoStep};
-use crate::domain::{Operation, PatchField, TW_UTC_FORMAT, TaskPatch, TwAnnotation, TwTask};
-use crate::taskwarrior::is_safe_restorable_project;
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+use crate::domain::{Operation, TwAnnotation, TwTask};
+use crate::taskwarrior::{Edit, is_restorable_project};
 
 /// What a write did, judged from the task before it and the task read again afterwards. Used
 /// only when `task` exited non-zero, which Taskwarrior also does when a hook fails after the
@@ -57,7 +56,7 @@ pub(crate) fn verify_write(op: &Operation, before: &TwTask, after: &TwTask) -> W
         Operation::Snooze { wait, .. } => {
             if after.wait != before.wait {
                 Applied
-            } else if as_tw_utc(wait).is_some_and(|wait| before.wait.as_deref() == Some(&*wait)) {
+            } else if Edit::waiting_until(wait).is_ok_and(|edit| edit.unmet(before).is_empty()) {
                 AlreadyInPlace
             } else {
                 NotApplied
@@ -66,10 +65,10 @@ pub(crate) fn verify_write(op: &Operation, before: &TwTask, after: &TwTask) -> W
         Operation::Update { patch, .. } => {
             if !changes(op, before, after, None).is_empty() {
                 Applied
-            } else if patch_changes(patch, before) {
-                NotApplied
-            } else {
+            } else if Edit::from_patch(patch).is_ok_and(|edit| edit.unmet(before).is_empty()) {
                 AlreadyInPlace
+            } else {
+                NotApplied
             }
         }
         Operation::Create { .. } | Operation::Log(_) => {
@@ -86,7 +85,7 @@ pub(crate) fn verify_note(
 ) -> WriteVerdict {
     let mut added = after
         .iter()
-        .filter(|note| has_text(note, text) && !before.contains(note));
+        .filter(|note| note.description == text && !before.contains(note));
     match (added.next(), added.next()) {
         (Some(_), None) => WriteVerdict::Applied,
         _ if after == before => WriteVerdict::NotApplied,
@@ -94,82 +93,51 @@ pub(crate) fn verify_note(
     }
 }
 
-/// Whether a note reads `text`, or `text` without the outer quotes Taskwarrior's parser strips.
-/// Never "the only new note": that one could have been added by someone else.
-pub(crate) fn has_text(note: &TwAnnotation, text: &str) -> bool {
-    let unquoted = text
-        .strip_prefix('"')
-        .and_then(|t| t.strip_suffix('"'))
-        .or_else(|| text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')));
-    note.description == text || unquoted.is_some_and(|t| note.description == t)
+/// The warning for a write that Taskwarrior accepted but that shows other values than requested;
+/// `fields` names them.
+pub(super) fn stored_otherwise(fields: &[&str]) -> String {
+    format!(
+        "Taskwarrior now shows another {} than requested. A hook or another program may have changed it",
+        joined(fields)
+    )
 }
 
-/// Whether applying `patch` to `task` would change any of its values.
-fn patch_changes(patch: &TaskPatch, task: &TwTask) -> bool {
-    fn differs(field: &PatchField<String>, current: Option<&str>, tw_utc: bool) -> bool {
-        match field {
-            PatchField::Unchanged => false,
-            PatchField::Clear => current.is_some(),
-            PatchField::Set(value) if tw_utc => as_tw_utc(value).as_deref() != current,
-            PatchField::Set(value) => current != Some(value.as_str()),
-        }
+/// "project", "project and tags", "description, project and tags".
+pub(super) fn joined(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
-    let priority = match patch.priority {
-        PatchField::Unchanged => false,
-        PatchField::Clear => task.priority.is_some(),
-        PatchField::Set(value) => task.priority.as_deref() != Some(value.as_str()),
+}
+
+/// What a finished targeted write asked for and the task read back (`after`) does not show, by
+/// name: a hook or another program changed it. A description the write left alone counts too when
+/// it is not the one from `before`.
+pub(super) fn not_as_requested(
+    op: &Operation,
+    before: &TwTask,
+    after: &TwTask,
+) -> Vec<&'static str> {
+    let mut differing = match op {
+        Operation::Update { patch, .. } => Edit::from_patch(patch),
+        Operation::Snooze { wait, .. } => Edit::waiting_until(wait),
+        _ => Ok(Edit::default()),
+    }
+    .map_or_else(|_| Vec::new(), |edit| edit.unmet(after));
+    let renames = matches!(op, Operation::Update { patch, .. } if patch.description.is_some());
+    if !renames && before.description != after.description {
+        differing.push(Field::Description.label());
+    }
+    let notes = match op {
+        Operation::Annotate { note, .. } => std::slice::from_ref(note),
+        _ => op.follow_up_notes(),
     };
-    patch
-        .description
-        .as_deref()
-        .is_some_and(|text| text != task.description)
-        || differs(&patch.project, task.project.as_deref(), false)
-        || differs(&patch.due, task.due.as_deref(), true)
-        || differs(&patch.wait, task.wait.as_deref(), true)
-        || priority
-        || patch.add_tags.iter().any(|tag| !task.tags.contains(tag))
-        || patch.remove_tags.iter().any(|tag| task.tags.contains(tag))
-}
-
-/// A normalized due or wait value (`YYYY-MM-DDTHH:MM:SS` local, or with `Z`) as Taskwarrior
-/// stores it (`20261225T080000Z`), or `None` if it cannot be converted.
-fn as_tw_utc(value: &str) -> Option<String> {
-    let utc = match value.strip_suffix('Z') {
-        Some(utc) => NaiveDateTime::parse_from_str(utc, "%Y-%m-%dT%H:%M:%S")
-            .ok()
-            .map(|naive| Utc.from_utc_datetime(&naive)),
-        None => NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S")
-            .ok()
-            .and_then(|naive| Local.from_local_datetime(&naive).single())
-            .map(|local| local.with_timezone(&Utc)),
-    };
-    utc.map(|time: DateTime<Utc>| time.format(TW_UTC_FORMAT).to_string())
-}
-
-impl Field {
-    pub(super) fn value(self, task: &TwTask) -> Option<String> {
-        match self {
-            Self::Description => Some(task.description.clone()),
-            Self::Status => Some(task.status.clone()),
-            Self::Priority => task.priority.clone(),
-            Self::Start => task.start.clone(),
-            Self::Project => task.project.clone(),
-            Self::Due => task.due.clone(),
-            Self::Wait => task.wait.clone(),
-        }
+    let missing = |text: &String| after.annotations.iter().all(|a| a.description != *text);
+    if notes.iter().any(missing) && after.annotations.len() > before.annotations.len() {
+        differing.push("note");
     }
-
-    pub(super) fn restore(self, task: &mut TwTask, value: Option<String>) {
-        match self {
-            Self::Description => task.description = value.unwrap_or_default(),
-            Self::Status => task.status = value.unwrap_or_default(),
-            Self::Priority => task.priority = value,
-            Self::Start => task.start = value,
-            Self::Project => task.project = value,
-            Self::Due => task.due = value,
-            Self::Wait => task.wait = value,
-        }
-    }
+    differing
 }
 
 pub(super) fn changes(
@@ -185,7 +153,7 @@ pub(super) fn changes(
         if before != after {
             if field == Field::Project
                 && let Some(ref prior_project) = before
-                && !is_safe_restorable_project(prior_project)
+                && !is_restorable_project(prior_project)
             {
                 steps.push(UndoStep::Unavailable);
                 return;
@@ -241,7 +209,7 @@ pub(super) fn changes(
 }
 
 /// Locate the annotation added by this operation so undo can denotate it safely.
-/// Falls back to a uniquely added annotation when Taskwarrior strips outer quotes via `Lexer::dequote`.
+/// Falls back to the only annotation that is new when a hook changed its text.
 pub(super) fn find_added_annotation(
     before: &TwTask,
     after: &TwTask,

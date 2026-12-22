@@ -4,10 +4,8 @@ use super::effects::WriteVerdict;
 use super::{
     CommittedItem, CreationSnapshot, Field, UndoBatchReport, UndoOutcome, UndoStep, journal,
 };
-use crate::domain::{InputError, TwTask, clean_task_text};
-use crate::taskwarrior::{
-    ExportedTask, Restoration, Restored, TaskwarriorClient, TaskwarriorError as Error,
-};
+use crate::domain::{InputError, TwTask};
+use crate::taskwarrior::{Edit, ExportedTask, TaskwarriorClient, TaskwarriorError as Error};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
@@ -111,6 +109,7 @@ impl TaskwarriorClient {
         };
         let mut failure = None;
         let mut conflicts = 0;
+        let mut done = Reversed::default();
         for original in report.batch.items.iter().rev() {
             let mut item = original.clone();
             let normalized_uuid = item.uuid.as_deref().map(canonical_uuid_key);
@@ -126,11 +125,7 @@ impl TaskwarriorClient {
                     conflict,
                 )),
                 None => self
-                    .reverse(
-                        &mut item,
-                        preview.then_some(&mut simulated),
-                        &mut report.warnings,
-                    )
+                    .reverse(&mut item, preview.then_some(&mut simulated), &mut done)
                     .map_err(|err| {
                         let conflict = is_conflict(&err);
                         (err, conflict)
@@ -157,6 +152,8 @@ impl TaskwarriorClient {
         if preview {
             return Ok(Some(report));
         }
+        self.check_restored(&mut done);
+        report.warnings.append(&mut done.warnings);
         let id = report.batch.batch_id.clone();
         if let Some(reason) = failure {
             remaining.reverse();
@@ -181,12 +178,12 @@ impl TaskwarriorClient {
     }
 
     /// Revert one change, or in a preview (`simulation`) check it against the snapshot. A write
-    /// that Taskwarrior saved but reported an error for adds a line to `warnings`.
-    pub(super) fn reverse(
+    /// that Taskwarrior saved but reported an error for adds a warning to `done`.
+    fn reverse(
         &self,
         item: &mut CommittedItem,
         simulation: Option<&mut HashMap<String, ExportedTask>>,
-        warnings: &mut Vec<String>,
+        done: &mut Reversed,
     ) -> Result<UndoOutcome, Error> {
         let Some(uuid) = &item.uuid else {
             return Ok(UndoOutcome::Skipped {
@@ -218,7 +215,7 @@ impl TaskwarriorClient {
             })?,
         };
         let current = row.task.clone();
-        let mut inverse = Restoration::default();
+        let mut inverse = Inverse::default();
         for step in &effect.steps {
             if matches!(step, UndoStep::Created { .. })
                 && row.task.status != "deleted"
@@ -231,8 +228,10 @@ impl TaskwarriorClient {
             }
             check_step(step, &mut row.task, &mut inverse)?;
         }
-        let restored = self.restore_fields(&uuid, &inverse, simulation.is_some())?;
-        if matches!(restored, Restored::Nothing) && inverse.annotation.is_none() {
+        let Inverse { edit, annotation } = inverse;
+        // Checked in a preview too, so it promises nothing undo would refuse.
+        let edit = edit.restoring(&uuid)?;
+        if edit.is_empty() && annotation.is_none() {
             if effect.steps.contains(&UndoStep::Unavailable) {
                 return Ok(UndoOutcome::Skipped {
                     reason: "Insufficient information for a safe reversal".into(),
@@ -245,9 +244,11 @@ impl TaskwarriorClient {
             return Ok(UndoOutcome::Ready);
         }
         let mut reported = None;
-        if let Restored::Changed(Some(failed)) = restored {
+        if !edit.is_empty()
+            && let Some(failed) = self.write_edit(&uuid, &edit)?
+        {
             let after = self.read_back_after(&uuid, &failed)?;
-            match restoration_verdict(&inverse, &current, &after) {
+            match restoration_verdict(&edit, &current, &after) {
                 WriteVerdict::Applied | WriteVerdict::AlreadyInPlace => reported = Some(failed),
                 WriteVerdict::NotApplied => return Err(failed.rejected()),
                 WriteVerdict::Unknown(why) => return Err(failed.uncertain(why)),
@@ -258,24 +259,85 @@ impl TaskwarriorClient {
         effect
             .steps
             .retain(|step| matches!(step, UndoStep::Annotation { .. }));
-        if let Some(note) = inverse.annotation
-            && let Some(failed) = self.remove_note(&uuid, &note)?
+        if let Some(note) = &annotation
+            && let Some(failed) = self.remove_note(&uuid, note)?
         {
             let after = self.read_back_after(&uuid, &failed)?;
-            if after.annotations.iter().any(|a| a.description == note) {
+            if after.annotations.iter().any(|a| a.description == *note) {
                 return Err(failed.rejected());
             }
             reported = Some(failed);
         }
         if let Some(failed) = reported {
-            warnings.push(format!(
+            done.warnings.push(format!(
                 "\"{}\" was reverted, but Taskwarrior reported an error ({})",
                 item.description,
                 failed.summary()
             ));
         }
+        done.tasks.push(RestoredTask {
+            uuid,
+            description: item.description.clone(),
+            edit,
+        });
         Ok(UndoOutcome::Reverted)
     }
+
+    /// Read every reverted task once more and add a warning for each that does not show what
+    /// undo put back. The writes themselves succeeded, so a failed read changes nothing.
+    fn check_restored(&self, done: &mut Reversed) {
+        let uuids: HashSet<&String> = done.tasks.iter().map(|task| &task.uuid).collect();
+        if uuids.is_empty() {
+            return;
+        }
+        let Ok(rows) = self.fetch_by_uuids(&Vec::from_iter(uuids.into_iter().cloned())) else {
+            return;
+        };
+        // Several changes to one task are undone newest first, so the last value put back into a
+        // field or tag is the one that must be there now.
+        let mut checked: HashMap<&str, Edit> = HashMap::new();
+        for task in &done.tasks {
+            let last = checked.entry(&task.uuid).or_default();
+            for (field, value) in &task.edit.fields {
+                last.fields.retain(|(other, _)| other != field);
+                last.fields.push((*field, value.clone()));
+            }
+            for (tag, add) in &task.edit.tags {
+                last.tags.retain(|(other, _)| other != tag);
+                last.tags.push((tag.clone(), *add));
+            }
+        }
+        for task in &done.tasks {
+            let Some(edit) = checked.remove(task.uuid.as_str()) else {
+                continue;
+            };
+            let differing = rows
+                .get(&task.uuid)
+                .map(|row| edit.unmet(&row.task))
+                .unwrap_or_default();
+            if !differing.is_empty() {
+                done.warnings.push(format!(
+                    "\"{}\" was reverted, but Taskwarrior now shows another {} than before the change. A hook or another program may have changed it",
+                    task.description,
+                    super::effects::joined(&differing)
+                ));
+            }
+        }
+    }
+}
+
+/// What the reversals of one undo wrote, for its warnings and the check afterwards.
+#[derive(Default)]
+struct Reversed {
+    warnings: Vec<String>,
+    tasks: Vec<RestoredTask>,
+}
+
+struct RestoredTask {
+    uuid: String,
+    /// The task's title in the journal.
+    description: String,
+    edit: Edit,
 }
 
 /// A reversal that can never succeed as recorded: the task changed since, or the journal holds
@@ -289,38 +351,27 @@ fn is_conflict(err: &Error) -> bool {
     )
 }
 
-/// What a restoring `modify` that exited non-zero did, from the task before (`before`) and
-/// after it.
-fn restoration_verdict(inverse: &Restoration, before: &TwTask, after: &TwTask) -> WriteVerdict {
-    let values = |task: &TwTask| -> Vec<Option<String>> {
-        inverse
-            .fields
-            .iter()
-            .map(|(field, _)| field.value(task))
-            .collect()
-    };
-    let tags = |task: &TwTask| -> Vec<bool> {
-        inverse
+/// What reverses one recorded change: fields and tags in one write, then the annotation.
+#[derive(Default)]
+struct Inverse {
+    edit: Edit,
+    annotation: Option<String>,
+}
+
+/// What a restoring write that exited non-zero did, from the task before (`before`) and after it.
+fn restoration_verdict(edit: &Edit, before: &TwTask, after: &TwTask) -> WriteVerdict {
+    let shown = |task: &TwTask| {
+        let fields: Vec<_> = edit.fields.iter().map(|(f, _)| f.value(task)).collect();
+        let tags: Vec<_> = edit
             .tags
             .iter()
             .map(|(name, _)| task.tags.contains(name))
-            .collect()
+            .collect();
+        (fields, tags)
     };
-    let wanted: Vec<Option<String>> = inverse
-        .fields
-        .iter()
-        .map(|(field, value)| match field {
-            // Restored as cleaned text (see `Restoration`).
-            Field::Description => value
-                .as_deref()
-                .map(|text| clean_task_text(text).trim().to_owned()),
-            _ => value.clone(),
-        })
-        .collect();
-    let wanted_tags: Vec<bool> = inverse.tags.iter().map(|(_, add)| *add).collect();
-    if values(after) == wanted && tags(after) == wanted_tags {
+    if edit.unmet(after).is_empty() {
         WriteVerdict::Applied
-    } else if values(after) == values(before) && tags(after) == tags(before) {
+    } else if shown(after) == shown(before) {
         WriteVerdict::NotApplied
     } else {
         WriteVerdict::Unknown("the task shows only part of the restored values")
@@ -334,7 +385,7 @@ fn canonical_uuid_key(raw: &str) -> String {
 }
 
 /// Update a private copy for preview of earlier changes to the same UUID.
-fn check_step(step: &UndoStep, task: &mut TwTask, inverse: &mut Restoration) -> Result<(), Error> {
+fn check_step(step: &UndoStep, task: &mut TwTask, inverse: &mut Inverse) -> Result<(), Error> {
     let conflict = |reason: &str| Error::Conflict {
         uuid: task.uuid.clone(),
         reason: reason.to_owned(),
@@ -351,7 +402,10 @@ fn check_step(step: &UndoStep, task: &mut TwTask, inverse: &mut Restoration) -> 
                 ));
             }
             task.status = "deleted".into();
-            inverse.fields.push((Field::Status, Some("deleted".into())));
+            inverse
+                .edit
+                .fields
+                .push((Field::Status, Some("deleted".into())));
         }
         UndoStep::Field {
             field,
@@ -368,8 +422,8 @@ fn check_step(step: &UndoStep, task: &mut TwTask, inverse: &mut Restoration) -> 
                     field.label()
                 )));
             }
-            field.restore(task, before.clone());
-            inverse.fields.push((*field, before.clone()));
+            field.set(task, before.clone());
+            inverse.edit.fields.push((*field, before.clone()));
         }
         UndoStep::Tag { name, added } => {
             if task.tags.contains(name) == *added {
@@ -378,7 +432,7 @@ fn check_step(step: &UndoStep, task: &mut TwTask, inverse: &mut Restoration) -> 
                 } else {
                     task.tags.push(name.clone());
                 }
-                inverse.tags.push((name.clone(), !*added));
+                inverse.edit.tags.push((name.clone(), !*added));
             }
         }
         UndoStep::Annotation { note } => {
