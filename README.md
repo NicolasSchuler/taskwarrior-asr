@@ -53,6 +53,12 @@ brew install NicolasSchuler/tap/taskvoice
 
 Or install via Cargo (`cargo install --locked taskvoice` / `cargo binstall taskvoice`), download a `.tar.gz`, `.deb`, or `.rpm` from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases), use Nix, or [build from source](docs/getting-started.md#build-taskvoice) (requires [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x and Rust 1.89+). See [Getting started](docs/getting-started.md) for details.
 
+Run Taskwarrior once and answer `yes` if it asks to create `~/.taskrc`. Until that file exists, Taskwarrior cannot save anything, and neither can taskvoice. `taskvoice init` checks this and offers to do it for you.
+
+```bash
+task
+```
+
 <a name="quick-start"></a>
 
 Open a terminal in a Git repository you work on. List its ready tasks without a microphone or model server.
@@ -70,8 +76,8 @@ Look for the project name in brackets. An empty list is fine.
 
 - [Manage tasks directly](docs/daily-use.md#quick-commands-no-ai-needed) with `taskvoice add` and `taskvoice note`. Both save immediately and need no model.
 - [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. Your language model proposes changes for Review.
-- [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. Connect speech-to-text and a language model first. You can also [summarize meetings](docs/meetings.md).
-- [Connect a coding agent](docs/coding-agents.md) over MCP, or print a project brief with `taskvoice context`. Neither requires a model server in taskvoice.
+- [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. Connect speech-to-text and a language model first: `taskvoice init` lists servers running on this computer and common providers, and tests the connection before saving. You can also [summarize meetings](docs/meetings.md).
+- [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), or print a project brief with `taskvoice context`. Neither requires a model server in taskvoice.
 
 For typed or voice captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` skip Review.
 

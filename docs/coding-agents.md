@@ -18,37 +18,38 @@ Check the heading, ready tasks and recent findings. You can [share a smaller bri
 
 ## Connect your agent
 
-Choose one method. Each starts `taskvoice mcp` as a local process communicating over standard input and output (stdio).
+Each method starts `taskvoice mcp` as a local process communicating over standard input and output (stdio). `taskvoice install AGENT` prints what to add or run; `--apply` does it for you.
 
-### Claude Code
+| Agent | Command | What `--apply` does |
+| --- | --- | --- |
+| Claude Code | `taskvoice install claude` | Runs `claude mcp add --scope user taskvoice -- …/taskvoice mcp` |
+| Codex | `taskvoice install codex` | Runs `codex mcp add taskvoice -- …/taskvoice mcp` |
+| Gemini CLI | `taskvoice install gemini` | Runs `gemini mcp add -s user taskvoice …/taskvoice mcp` |
+| Antigravity CLI | `taskvoice install agy` | Runs `agy mcp add taskvoice …/taskvoice mcp` |
+| Cursor | `taskvoice install cursor` | Adds the entry to `~/.cursor/mcp.json` |
+| VS Code (GitHub Copilot) | `taskvoice install vscode` | Adds the entry to `~/.copilot/mcp-config.json` (or `$COPILOT_HOME`) |
+| Claude Desktop | `taskvoice install claude-desktop` | Adds the entry to `claude_desktop_config.json` |
+| Zed | `taskvoice install zed` | Nothing: add the printed `context_servers` entry to Zed's `settings.json` |
 
-1. From your repository, register the server with the default [local scope](https://code.claude.com/docs/en/mcp#local-scope).
+- The server is registered for all your projects; tool calls follow the repository the agent works in ([How tool calls behave](#how-tool-calls-behave)).
+- The command uses the absolute path of `taskvoice` (the one on your `PATH` when it is this binary), so agents started from a desktop launcher find it.
+- `--apply` changes nothing when the agent already runs taskvoice's server, and refuses to replace a different server named `taskvoice`: remove or rename it first. Running it again is safe.
+- A JSON file keeps its comments, order and other entries; the previous version is saved next to it as `FILE.taskvoice.bak`.
+- If the agent's command is not installed, `--apply` stops and prints the command to run yourself.
+- `install claude` also prints an optional allowlist for the read-only tools and a `SessionStart` hook that adds `taskvoice context` to each session; `install agy` prints the Antigravity allowlist. Both print lines for your `AGENTS.md`.
 
-   ```bash
-   claude mcp add taskvoice -- taskvoice mcp
-   ```
+Formats and commands were checked against each agent's documentation in December 2026 ([Claude Code](https://code.claude.com/docs/en/mcp), [Codex](https://learn.chatgpt.com/docs/extend/mcp), [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/), [Antigravity](https://antigravity.google/docs/mcp), [Cursor](https://docs.grok.com/build/agents-window/mcp), [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration), [Zed](https://zed.dev/docs/ai/mcp), [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)). **The project's tests use fake agent commands and temporary files; none of these setups has been tried with the real agent.**
 
-   This makes the server available to you in this project. For all your repositories, add `--scope user` immediately after `add`.
+### Claude Code plugin
 
-2. Check that taskvoice appears in the list.
+Instead of `install claude`, Claude Code can install taskvoice as a plugin: the MCP server, the session brief and a skill with the agent instructions. `taskvoice` must be on your `PATH`.
 
-   ```bash
-   claude mcp list
-   ```
+```bash
+claude plugin marketplace add NicolasSchuler/taskwarrior-asr
+claude plugin install taskvoice@taskvoice
+```
 
-### Antigravity CLI
-
-1. Preview the registration command, optional read-tool allowlist and instructions for `AGENTS.md`.
-
-   ```bash
-   taskvoice install agy
-   ```
-
-2. To register the server, run the command below. It runs the registration command shown in the preview. You choose whether to add the allowlist and instructions separately.
-
-   ```bash
-   taskvoice install agy --apply
-   ```
+The plugin's tools are named `mcp__plugin_taskvoice_taskvoice__TOOL` in Claude Code's permissions. `claude plugin validate` accepts the plugin and its marketplace; installing it from GitHub is not tested yet.
 
 ### Other MCP clients
 

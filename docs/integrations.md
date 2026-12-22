@@ -1,15 +1,15 @@
-# Hotkey, Kitty and shell
+# Hotkey, terminals and shell
 
 Choose how to start a capture from your keyboard and where to see the result.
 
 | I want to… | Use |
 | --- | --- |
-| Review changes in the current terminal directory | [Kitty overlay](#kitty-overlay) |
+| Review changes in the current terminal directory | [Kitty overlay](#kitty-overlay), or [tmux, Zellij or WezTerm](#tmux-zellij-and-wezterm) |
 | Capture in the background without Review | [Global hotkey](#global-hotkey) |
 | Remember the last repository and see a reminder | [Shell hook](#shell-aliases-and-the-repository-hook) |
 | Change what appears on my desktop | [Notifications](#desktop-notifications) |
 
-`taskvoice install TARGET` prints the current snippet. Replace `TARGET` with `hotkey`, `kitty` or `shell` to preview it.
+`taskvoice install TARGET` prints the current snippet. Replace `TARGET` with `hotkey`, `kitty`, `tmux`, `zellij`, `wezterm` or `shell` to preview it. Only `kitty` (and the [coding agents](coding-agents.md#connect-your-agent)) can `--apply`; the others print text for you to add.
 
 ## Global hotkey
 
@@ -32,7 +32,7 @@ Choose how to start a capture from your keyboard and where to see the result.
    taskvoice install hotkey
    ```
 
-   On macOS it shows skhd and Hammerspoon bindings, on Linux Hyprland and Sway/i3 bindings, and on other systems all of them. Each binding calls taskvoice by its absolute path, because hotkey daemons do not use your shell's `PATH`.
+   On macOS it shows recipes for the Shortcuts app, a Raycast script command (which also takes typed text for `taskvoice add`), skhd (and skhd.zig), Hammerspoon and Karabiner-Elements, bound to <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Cmd</kbd>+<kbd>V</kbd>; earlier versions suggested <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>, which browsers and editors often use. On Linux it shows GNOME, KDE Plasma, Hyprland (Lua and the older `hyprland.conf`) and Sway/i3, bound to <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>. Other systems get all of them. Each recipe calls taskvoice by its absolute path, because hotkey daemons do not use your shell's `PATH`. The recipes follow each tool's documentation ([skhd](https://github.com/koekeishiya/skhd), [Hammerspoon](https://www.hammerspoon.org/docs/hs.hotkey.html), [Raycast](https://github.com/raycast/script-commands/blob/master/documentation/ARGUMENTS.md), [Karabiner](https://karabiner-elements.pqrs.org/docs/json/complex-modifications-manipulator-definition/to/shell-command/), [Hyprland](https://wiki.hypr.land/configuring/core/binds/)); **the project has not tried them with the real tools**.
 
 2. Copy the binding into your hotkey tool's config file and reload the tool.
 3. Give the daemon the environment taskvoice needs. Hotkey daemons may not read your shell’s startup files.
@@ -60,7 +60,7 @@ In the [Kitty](https://sw.kovidgoyal.net/kitty/) terminal, a key can open taskvo
    ```
 
    This appends to `$XDG_CONFIG_HOME/kitty/kitty.conf` (by default `~/.config/kitty/kitty.conf`). It reads that file and the files it includes, and skips any key you already mapped (also as the start of a sequence, with `kitty_mod` taken into account). It names each skipped key with the line that maps it and shows the line to add for another key. It does nothing if a taskvoice overlay mapping exists already. `taskvoice init` offers the same step when you run it inside Kitty.
-3. Reload Kitty's configuration.
+3. Kitty reloads `kitty.conf` by itself when the file existed at its start (`auto_reload_config`). Otherwise reload it with <kbd>Ctrl</kbd>+<kbd>Cmd</kbd>+<kbd>,</kbd> on macOS or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd> elsewhere.
 
 > **Set up the overlay with an earlier taskvoice?** Earlier versions suggested <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd>, which are Kitty's paste and the start of its background-opacity keys. taskvoice never rewrites your `kitty.conf`. `taskvoice install kitty --apply` and the Integrations row of `taskvoice doctor` name the lines that still use those keys. Change `ctrl+shift+v` to `ctrl+shift+d` and `ctrl+shift+a` to `ctrl+shift+i` on them, then reload Kitty.
 
@@ -75,21 +75,39 @@ In the [Kitty](https://sw.kovidgoyal.net/kitty/) terminal, a key can open taskvo
 - `ask` waits for a key so you can read the answer, unless the mode is `instant`.
 - After an error or a silent recording, the overlay stays open until you press a key, and a notification is sent.
 
+## tmux, Zellij and WezTerm
+
+The same overlay works in other terminals: each binding opens `taskvoice --overlay` over the current pane, so captures go to that pane's repository. Each command prints a binding to add to your configuration.
+
+| Terminal | Command | Key | Tested |
+| --- | --- | --- | --- |
+| tmux | `taskvoice install tmux` | prefix <kbd>V</kbd>, a popup in the pane's directory | Loaded into tmux 3.8; the popup starts in the pane's directory |
+| Zellij | `taskvoice install zellij` | <kbd>Alt</kbd>+<kbd>D</kbd>, a floating pane that closes when taskvoice exits | `zellij setup --check` accepts it (0.46); whether the pane starts in the focused pane's directory is **not tested** |
+| WezTerm | `taskvoice install wezterm` | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd>, a split below the current pane | **Not tested**; WezTerm uses the pane's directory when it knows it ([SpawnCommand](https://wezterm.org/config/lua/SpawnCommand.html)) |
+
+`ui.overlay_exit` applies as in Kitty. Notifications come from the OS notifier, as outside Kitty.
+
 ## Shell aliases and the repository hook
 
-1. Preview the aliases and shell hook.
+The shell setup adds short aliases and a hook that records the Git repository you are in as the last one used, so [hotkey captures](#global-hotkey) and agents started elsewhere go to it.
 
-   ```bash
-   taskvoice install shell
-   ```
+1. Load it from your shell's startup file. Each line prints a setup that is active once loaded.
 
-   It contains short aliases, such as `alias tv='taskvoice'`, and a hook function that records the Git repository you are in as the last repository used.
-2. Paste it into `~/.zshrc` or `~/.bashrc`.
-3. Register the hook. The end of the snippet has one line for zsh and one for bash. Uncomment the line for your shell.
-4. Optional: for a reminder when you enter a repository, uncomment the `taskvoice status --oneline --cooldown 60m` line inside the hook, or call that command from your prompt.
-5. Open a new shell.
+   | Shell | Add this line | Tested |
+   | --- | --- | --- |
+   | zsh | `eval "$(taskvoice install shell --shell zsh)"` in `~/.zshrc` | Yes |
+   | bash | `eval "$(taskvoice install shell --shell bash)"` in `~/.bashrc` | Yes |
+   | fish | `taskvoice install shell --shell fish \| source` in `~/.config/fish/config.fish` | **Not tested** |
+   | nushell | Save the output once: `taskvoice install shell --shell nu \| save --force ($nu.user-autoload-dirs \| first \| path join taskvoice.nu)` (create the folder with `mkdir ($nu.user-autoload-dirs \| first)`) | **Not tested** |
 
-The reminder prints one line, at most once per cooldown per project, and nothing when there is nothing to do. Here’s a reminder from a fresh demo repository.
+   "Tested" means the project's tests run the hook in that shell and check that taskvoice then finds the repository.
+2. Open a new shell.
+
+The aliases are `tv` (taskvoice), `tvt` (`text`), `tvd` (`today`), `tvn` (`note`), `tva` (`ask`), `tvf` (`findings`) and `tvu` (`undo`). Each is defined only when no command of that name exists, so the `tv` of the television fuzzy finder, for example, stays as it is; nushell leaves `tv` out.
+
+Without `--shell`, `taskvoice install shell` prints the zsh and bash setup to paste instead, with the line that registers the hook left for you to uncomment.
+
+For a reminder when you enter a repository, uncomment the `taskvoice status --oneline --cooldown 60m` line inside the hook (for nushell, add it to the hook), or call that command from your prompt. The reminder prints one line, at most once per cooldown per project, and nothing when there is nothing to do. Here’s a reminder from a fresh demo repository.
 
 ```text
 [paper] 4 ready
@@ -110,12 +128,12 @@ taskvoice sends notifications after task commits and saved meeting summaries (in
 | Elsewhere on Linux | `notify-send` |
 | Other systems | No notifications |
 
-If a notifier is missing or fails, taskvoice continues silently.
+If a notifier is missing or fails, taskvoice continues silently. To check, run `taskvoice doctor --notify`: it sends one test notification and says which notifier took it, or why none could be sent. On macOS, `osascript` notifications appear under Script Editor in System Settings → Notifications, where they may need to be allowed first.
 
 ## Coding agents
 
-`taskvoice install agy` prints the command that registers taskvoice with the Antigravity CLI, and `--apply` runs it. That and other agents are covered in [Connect your agent](coding-agents.md#connect-your-agent).
+`taskvoice install claude`, `codex`, `gemini`, `agy`, `cursor`, `vscode`, `claude-desktop` and `zed` register taskvoice's MCP server with a coding agent. See [Connect your agent](coding-agents.md#connect-your-agent).
 
-`taskvoice doctor` lists the agents whose configuration registers taskvoice's MCP server in its Integrations row. It reads the user-level files of Claude Code (`~/.claude.json`, for all projects or one), Codex (`~/.codex/config.toml`, or `$CODEX_HOME`), Gemini CLI (`~/.gemini/settings.json`), Antigravity (`~/.gemini/config/mcp_config.json`), Cursor (`~/.cursor/mcp.json`), VS Code (its user `mcp.json`) and Claude Desktop. A server counts when it is named `taskvoice` or its command is `taskvoice`. A project's own `.mcp.json` is not read. Kitty keys and agents are optional, so nothing set up is shown as ○, never as a warning.
+`taskvoice doctor` lists the agents whose configuration registers taskvoice's MCP server in its Integrations row. It reads the user-level files of Claude Code (`~/.claude.json`, for all projects or one), Codex (`~/.codex/config.toml`, or `$CODEX_HOME`), Gemini CLI (`~/.gemini/settings.json`), Antigravity (`~/.gemini/config/mcp_config.json`), Cursor (`~/.cursor/mcp.json`), VS Code (`~/.copilot/mcp-config.json` or `$COPILOT_HOME`, and its older user `mcp.json`), Claude Desktop and Zed (`~/.config/zed/settings.json`). A server counts when it is named `taskvoice` or its command is `taskvoice`. A project's own `.mcp.json` is not read. Kitty keys and agents are optional, so nothing set up is shown as ○, never as a warning.
 
 Next: [How taskvoice picks a project](projects.md) · [Daily commands](daily-use.md) · [Share tasks with your coding agent](coding-agents.md)
