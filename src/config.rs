@@ -1405,8 +1405,9 @@ impl Config {
         })?;
         // Always write config.toml with owner-only `0600` permissions so credentials or
         // private endpoints/vocabulary are never world-readable; through a link, as `save` does.
-        write_private_file_atomic(&crate::state::resolve_link(path), body.as_bytes(), true).map_err(
-            |source| ConfigError::WriteFailed {
+        crate::state::resolve_link(path)
+            .and_then(|target| write_private_file_atomic(&target, body.as_bytes(), true))
+            .map_err(|source| ConfigError::WriteFailed {
                 path: path.to_path_buf(),
                 source,
             },
@@ -1852,7 +1853,11 @@ impl ConfigDocument {
     pub fn save(&self) -> Result<(), ConfigError> {
         let body = self.render();
         Config::parse_file_contents(&body, &self.path)?;
-        let target = crate::state::resolve_link(&self.path);
+        let target =
+            crate::state::resolve_link(&self.path).map_err(|source| ConfigError::WriteFailed {
+                path: self.path.clone(),
+                source,
+            })?;
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -2497,6 +2502,19 @@ fn display_base_url(url: &str) -> String {
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("***"));
     }
+    // Some servers take their key in the path (`/v1/KEY/chat`).
+    let hidden: Vec<String> = parsed
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(
+            |segment| match crate::text::secrets::holds_secret(segment) {
+                true => "***".to_string(),
+                false => segment.to_string(),
+            },
+        )
+        .collect();
+    parsed.set_path(&hidden.join("/"));
     if parsed.query().is_some() {
         parsed.set_query(Some("***"));
     }

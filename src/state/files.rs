@@ -39,15 +39,36 @@ pub enum FileAccess {
 }
 
 /// The file `path` names: the file a symbolic link points to (followed to the end), so that a
-/// replacement written there keeps the link, or `path` itself when it is not a link or the link
-/// leads nowhere.
-pub(crate) fn resolve_link(path: &Path) -> std::path::PathBuf {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+/// replacement written there keeps the link, or `path` itself when it is not a link. The file a
+/// link points to need not exist yet, but its folder must: a missing one is more likely a drive
+/// that is not there than a folder to create, so that is an error, and the link stays as it is.
+pub(crate) fn resolve_link(path: &Path) -> io::Result<std::path::PathBuf> {
+    /// As many links as the systems taskvoice runs on follow at most.
+    const MAX_LINKS: usize = 40;
+    let mut file = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        match fs::symlink_metadata(&file) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&file)?;
+                file = file.parent().unwrap_or(Path::new("")).join(target);
+            }
+            _ if file == path => return Ok(file),
+            _ => {
+                let folder = file.parent().filter(|p| !p.as_os_str().is_empty());
+                if folder.is_none_or(Path::is_dir) {
+                    return Ok(file);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "it is a link to {}, whose folder does not exist",
+                        file.display()
+                    ),
+                ));
+            }
         }
-        _ => path.to_path_buf(),
     }
+    Err(io::Error::other("it is a link that leads back to itself"))
 }
 
 /// Write via a temporary file in the same directory. With `restrict_0600`, only the owner

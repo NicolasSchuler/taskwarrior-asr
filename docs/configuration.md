@@ -34,13 +34,13 @@ taskvoice config unset llm.base_url         # back to the default
 taskvoice config edit                       # open it in $VISUAL or $EDITOR, then check it
 ```
 
-- `config get` without a setting lists every setting in effect and marks those an environment variable sets. It never shows an API key, a key pasted into `api_key_env` or a model setting, or a user name, password or query in a server address. Add `--json` for scripts.
+- `config get` without a setting lists every setting in effect and marks those an environment variable sets. It never shows an API key, a key pasted into `api_key_env` or a model setting, or a user name, password, query or key in the path of a server address. Add `--json` for scripts.
 - `config set` checks the value as the file is checked and refuses one that would not load. `vocabulary` takes comma-separated terms (`"RoPE, FlashAttention-3"`).
 - `config set SETTING -` reads the value from standard input, not shown on a terminal, so a key stays out of your shell history: `taskvoice config set llm.api_key -`, then paste it. A setting name with a value typed into it (`llm.api_key=…`) is refused without repeating the value.
 - Pointing a server at another scheme, host or port with `config set`, or returning it to the default address with `config unset`, removes the `api_key` and `api_key_env` saved for the old server, so its key is not sent elsewhere. The command names what it removed.
 - `config edit` keeps what you write. If you point a server at another address and leave its key in place, it warns that the key will now be sent there.
 - `config` works while the file does not load, so you can use it to fix the file.
-- A config file that is a symbolic link (into a dotfiles folder, say) stays one: `config set`, `config unset` and the setup wizard change the file it points to.
+- A config file that is a symbolic link (into a dotfiles folder, say) stays one: `config set`, `config unset` and the setup wizard change the file it points to, or create it when only its folder exists.
 
 To start from the full example, with every setting, its default and a comment, print it into place. This replaces the file, so do it only when you have none yet.
 

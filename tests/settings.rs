@@ -160,6 +160,41 @@ fn a_linked_config_stays_a_link_and_changes_reach_the_file_it_points_to() {
     assert_eq!(stdout, "60\n");
 }
 
+/// A link to a file that does not exist yet makes that file; one into a folder that does not
+/// exist (a drive that is not there) is refused. Neither is replaced by a regular file.
+#[cfg(unix)]
+#[test]
+fn a_linked_config_whose_file_is_missing_is_created_where_the_link_points() {
+    let env = env();
+    let dotfiles = env._tmp.path().join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+    let is_link = |path: &std::path::Path| fs::symlink_metadata(path).unwrap().is_symlink();
+    let linked = env._tmp.path().join("linked.toml");
+    // Two links in a row, the second relative to its own folder.
+    std::os::unix::fs::symlink(dotfiles.join("current.toml"), &linked).unwrap();
+    std::os::unix::fs::symlink("taskvoice.toml", dotfiles.join("current.toml")).unwrap();
+    let set = ["config", "set", "llm.model", "some-model"];
+    let named = |path: &std::path::Path| {
+        let mut args = vec!["--config", path.to_str().unwrap()];
+        args.extend(set);
+        run(&env, &args)
+    };
+    let (ok, _, stderr) = named(&linked);
+    assert!(ok, "{stderr}");
+    assert!(is_link(&linked) && is_link(&dotfiles.join("current.toml")));
+    assert_eq!(
+        fs::read_to_string(dotfiles.join("taskvoice.toml")).unwrap(),
+        "[llm]\nmodel = \"some-model\"\n"
+    );
+
+    let astray = env._tmp.path().join("astray.toml");
+    std::os::unix::fs::symlink("no-such-folder/taskvoice.toml", &astray).unwrap();
+    let (ok, _, stderr) = named(&astray);
+    assert!(!ok);
+    assert!(stderr.contains("whose folder does not exist"), "{stderr}");
+    assert!(is_link(&astray));
+}
+
 /// JSON output escapes the C1 controls (U+009B acts like `ESC [` on a terminal), and the value
 /// read back is the same.
 #[test]
