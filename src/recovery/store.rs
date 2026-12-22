@@ -47,9 +47,140 @@ pub struct FailedItemsPayload {
     pub items: Vec<StructuredItem>,
 }
 
-/// [`FailedCaptureMeta::stage`] of a spoken `taskvoice ask` question whose transcription failed:
-/// `retry` asks it again rather than structuring it into tasks.
-pub const ASK_ASR_STAGE: &str = "ask_asr";
+/// Where processing of a capture stopped ([`FailedCaptureMeta::stage`]), serialized as the
+/// strings earlier versions wrote. A stage this version does not know (a newer version wrote it)
+/// is kept as [`CaptureStage::Other`] and written back unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum CaptureStage {
+    /// `processing`: still in flight (the `meta.json` of `processing/<id>/`).
+    Processing,
+    /// `asr`: transcription failed; retry starts with it.
+    Asr,
+    /// `ask_asr`: the transcription of a spoken `taskvoice ask` question failed. Older versions
+    /// know a question only by this stage, so it is still written for questions.
+    AskAsr,
+    /// `llm`: the language model could not structure the words (decision D3).
+    Llm,
+    /// `review`: Review failed.
+    Review,
+    /// `commit`: Taskwarrior refused the capture and nothing was written.
+    Commit,
+    /// `commit_partial`: the items a partially committed batch did not commit.
+    CommitPartial,
+    /// `error`: an unexpected error, or an owner that let go of the capture unresolved.
+    Error,
+    /// `interrupted`: cut short by a termination signal, or its process died.
+    Interrupted,
+    /// A stage a newer version wrote, kept as it was.
+    Other(String),
+}
+
+impl CaptureStage {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Processing => "processing",
+            Self::Asr => "asr",
+            Self::AskAsr => "ask_asr",
+            Self::Llm => "llm",
+            Self::Review => "review",
+            Self::Commit => "commit",
+            Self::CommitPartial => "commit_partial",
+            Self::Error => "error",
+            Self::Interrupted => "interrupted",
+            Self::Other(stage) => stage,
+        }
+    }
+}
+
+impl From<String> for CaptureStage {
+    fn from(stage: String) -> Self {
+        match stage.as_str() {
+            "processing" => Self::Processing,
+            "asr" => Self::Asr,
+            "ask_asr" => Self::AskAsr,
+            "llm" => Self::Llm,
+            "review" => Self::Review,
+            "commit" => Self::Commit,
+            "commit_partial" => Self::CommitPartial,
+            "error" => Self::Error,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Other(stage),
+        }
+    }
+}
+
+impl From<&str> for CaptureStage {
+    fn from(stage: &str) -> Self {
+        Self::from(stage.to_string())
+    }
+}
+
+impl From<CaptureStage> for String {
+    fn from(stage: CaptureStage) -> Self {
+        match stage {
+            CaptureStage::Other(stage) => stage,
+            known => known.as_str().to_string(),
+        }
+    }
+}
+
+impl PartialEq<&str> for CaptureStage {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl std::fmt::Display for CaptureStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a saved capture is for ([`FailedCaptureMeta::kind`]). Missing in captures saved by
+/// taskvoice 0.1.1 or earlier, which are tasks unless their stage is [`CaptureStage::AskAsr`].
+/// A kind this version does not know (a newer version wrote it) is kept as
+/// [`CaptureKind::Other`] and never replayed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum CaptureKind {
+    /// `tasks`: words to turn into tasks.
+    #[default]
+    Tasks,
+    /// `question`: a spoken `taskvoice ask` question; `retry` asks it again.
+    Question,
+    /// A kind a newer version wrote, kept as it was.
+    Other(String),
+}
+
+impl CaptureKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Tasks => "tasks",
+            Self::Question => "question",
+            Self::Other(kind) => kind,
+        }
+    }
+}
+
+impl From<String> for CaptureKind {
+    fn from(kind: String) -> Self {
+        match kind.as_str() {
+            "tasks" => Self::Tasks,
+            "question" => Self::Question,
+            _ => Self::Other(kind),
+        }
+    }
+}
+
+impl From<CaptureKind> for String {
+    fn from(kind: CaptureKind) -> Self {
+        match kind {
+            CaptureKind::Other(kind) => kind,
+            known => known.as_str().to_string(),
+        }
+    }
+}
 
 /// The `<capture>.meta.json` sidecar of a capture in `failed/`, and the `meta.json` of an
 /// in-flight capture in `processing/<id>/` (see [`crate::in_flight`]). Pretty JSON.
@@ -64,12 +195,9 @@ pub struct FailedCaptureMeta {
     /// Directory `retry` resolves context in (the repository root when there was one); ignored
     /// when it no longer exists.
     pub cwd: PathBuf,
-    /// Where processing stopped, for `retry --list`: `processing` while in flight, then `asr`,
-    /// `review`, `commit`, `commit_partial`, `ASK_ASR_STAGE`, `error` or
-    /// [`crate::in_flight::INTERRUPTED_STAGE`]. The capture's file extension decides how `retry`
-    /// resumes, except that a recording at `ASK_ASR_STAGE` is answered as a question again
-    /// instead of being turned into tasks.
-    pub stage: String,
+    /// Where processing stopped, for `retry --list`. The capture's file extension decides how
+    /// `retry` resumes, and [`Self::kind`] what it is for.
+    pub stage: CaptureStage,
     pub created_at: DateTime<Utc>,
     /// Instructions given for this capture only; config and repository instructions are
     /// resolved again on retry.
@@ -87,6 +215,18 @@ pub struct FailedCaptureMeta {
     /// `created_at`, then the time stamp in the file name, then the file's modification time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_at: Option<DateTime<FixedOffset>>,
+    /// What the capture is for: tasks, or a question `retry` asks again. Read it with
+    /// [`Self::is_question`], which also knows the questions older versions saved.
+    #[serde(default)]
+    pub kind: CaptureKind,
+}
+
+impl FailedCaptureMeta {
+    /// A spoken `taskvoice ask` question, which `retry` answers again instead of turning it
+    /// into tasks. Versions up to 0.1.1 marked one only with the stage `ask_asr`.
+    pub fn is_question(&self) -> bool {
+        self.kind == CaptureKind::Question || self.stage == CaptureStage::AskAsr
+    }
 }
 
 /// When the capture at `path` was made: the saved capture time, else (captures saved by earlier
@@ -353,4 +493,69 @@ pub fn acquire_retry_lock(state_dir: &Path) -> std::io::Result<RetryLockGuard> {
 pub(crate) fn try_retry_lock(state_dir: &Path) -> std::io::Result<Option<RetryLockGuard>> {
     Ok(try_acquire_exclusive_lock(&state_dir.join("retry.lock"))?
         .map(|lock| RetryLockGuard { _lock: lock }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stage or kind written by a newer version is read and written back unchanged, so an
+    /// older version that moves the capture never changes what it is (ARCH-14).
+    #[test]
+    fn unknown_stages_and_kinds_survive_a_rewrite() {
+        let raw = r#"{
+  "project": "paper",
+  "cwd": "/tmp/repo",
+  "stage": "inbox_review",
+  "created_at": "2026-12-01T10:15:00Z",
+  "kind": "inbox"
+}"#;
+        let meta: FailedCaptureMeta = serde_json::from_str(raw).unwrap();
+        assert_eq!(meta.stage, CaptureStage::Other("inbox_review".into()));
+        assert_eq!(meta.kind, CaptureKind::Other("inbox".into()));
+        assert!(!meta.is_question());
+        let written: serde_json::Value = serde_json::to_value(&meta).unwrap();
+        assert_eq!(written["stage"], "inbox_review");
+        assert_eq!(written["kind"], "inbox");
+
+        for stage in [
+            CaptureStage::Processing,
+            CaptureStage::Asr,
+            CaptureStage::AskAsr,
+            CaptureStage::Llm,
+            CaptureStage::Review,
+            CaptureStage::Commit,
+            CaptureStage::CommitPartial,
+            CaptureStage::Error,
+            CaptureStage::Interrupted,
+        ] {
+            let text = serde_json::to_string(&stage).unwrap();
+            assert_eq!(text, format!("\"{}\"", stage.as_str()));
+            assert_eq!(serde_json::from_str::<CaptureStage>(&text).unwrap(), stage);
+        }
+    }
+
+    /// Questions saved by 0.1.1 carry only the stage `ask_asr`; new ones also say `question`,
+    /// and still use that stage so 0.1.1 retries them as questions.
+    #[test]
+    fn questions_are_known_by_kind_or_by_the_stage_older_versions_wrote() {
+        let old = r#"{"project":null,"cwd":"/tmp","stage":"ask_asr","created_at":"2026-12-01T10:15:00Z"}"#;
+        let meta: FailedCaptureMeta = serde_json::from_str(old).unwrap();
+        assert_eq!(meta.kind, CaptureKind::Tasks);
+        assert!(meta.is_question());
+
+        let new = FailedCaptureMeta {
+            kind: CaptureKind::Question,
+            stage: CaptureStage::AskAsr,
+            ..meta
+        };
+        let written: serde_json::Value = serde_json::to_value(&new).unwrap();
+        assert_eq!(written["stage"], "ask_asr");
+        assert_eq!(written["kind"], "question");
+
+        let tasks = r#"{"project":"paper","cwd":"/tmp","stage":"commit","created_at":"2026-12-01T10:15:00Z"}"#;
+        let meta: FailedCaptureMeta = serde_json::from_str(tasks).unwrap();
+        assert_eq!(meta.stage, CaptureStage::Commit);
+        assert!(!meta.is_question());
+    }
 }

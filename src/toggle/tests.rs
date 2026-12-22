@@ -93,6 +93,7 @@ fn failed_capture_preservation_sidecar_meta_and_removal() {
         meeting_id: None,
         source_annotation: None,
         captured_at: None,
+        kind: Default::default(),
     };
     let wav = save_failed_audio_with_meta(tmp.path(), b"RIFFdemo", Some(&meta)).unwrap();
     assert!(wav.exists());
@@ -1368,6 +1369,7 @@ fn failed_captures_are_counted_without_metadata_or_stray_files() {
         meeting_id: None,
         source_annotation: None,
         captured_at: None,
+        kind: Default::default(),
     };
     save_failed_audio_with_meta(tmp.path(), b"RIFFdemo", Some(&meta)).unwrap();
     save_failed_transcript(tmp.path(), "saved thought").unwrap();

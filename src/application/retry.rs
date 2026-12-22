@@ -15,7 +15,7 @@ use crate::domain::{CommitOptions, StructuredItem};
 use crate::in_flight::promote_orphaned_captures;
 use crate::perf::RunMetrics;
 use crate::recovery::store::{
-    ASK_ASR_STAGE, FailedCapture, FailedCaptureMeta, acquire_retry_lock, delete_failed_capture,
+    FailedCapture, FailedCaptureMeta, acquire_retry_lock, delete_failed_capture,
     find_latest_failed_capture, list_failed_captures, load_metadata, meta_path_for,
     read_failed_items, saved_capture_time, try_retry_lock,
 };
@@ -177,10 +177,10 @@ fn select_failed_capture(
     }
 }
 
-/// Whether a saved capture is a spoken `ask` question (a recording at [`ASK_ASR_STAGE`]) rather
-/// than a capture for tasks.
+/// Whether a saved capture is a spoken `ask` question rather than a capture for tasks.
 fn is_saved_question(capture: &FailedCapture, meta: Option<&FailedCaptureMeta>) -> bool {
-    matches!(capture, FailedCapture::AudioWav(_)) && meta.is_some_and(|m| m.stage == ASK_ASR_STAGE)
+    matches!(capture, FailedCapture::AudioWav(_))
+        && meta.is_some_and(FailedCaptureMeta::is_question)
 }
 
 /// What `retry --list` calls a saved capture: `question` for a spoken `ask` question, else its
@@ -334,7 +334,7 @@ pub(crate) async fn run_retry_flow(
                 .unwrap_or_else(|| capture.path().display().to_string());
             let mut details = vec![capture.kind_label().to_string()];
             if let Some(ref m) = meta {
-                details.push(format!("stage:{}", sanitize_display_text(&m.stage)));
+                details.push(format!("stage:{}", sanitize_display_text(m.stage.as_str())));
                 if let Some(ref p) = m.project {
                     details.push(format!("proj:{}", sanitize_display_text(p)));
                 }

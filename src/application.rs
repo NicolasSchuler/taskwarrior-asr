@@ -4,7 +4,7 @@ use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::in_flight::InFlightCapture;
-use crate::recovery::store::FailedCapture;
+use crate::recovery::store::{CaptureStage, FailedCapture};
 use crate::ui::UiContext;
 use chrono::{DateTime, FixedOffset, Local, LocalResult, TimeZone};
 use std::io;
@@ -173,7 +173,7 @@ pub(crate) enum FlowOutcome {
 /// that the recording has no copy).
 pub(super) fn preserve_in_flight(
     in_flight: Option<InFlightCapture>,
-    stage: &str,
+    stage: CaptureStage,
     no_safety_copy: Option<String>,
     err: anyhow::Error,
 ) -> anyhow::Error {

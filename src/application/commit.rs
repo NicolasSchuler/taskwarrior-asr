@@ -9,13 +9,13 @@ use crate::capture_commit::{
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, StructuredItem};
-use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::presentation::receipt_badge;
 use crate::perf::{RunMetrics, record_perf};
-use crate::recovery::store::{FailedCapture, save_failed_transcript_with_meta};
+use crate::recovery::store::{CaptureStage, FailedCapture, save_failed_transcript_with_meta};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
@@ -90,7 +90,7 @@ pub(super) fn keep_unstructured_capture(
     } = execution;
     let kept = match (source, in_flight) {
         (CaptureSource::Retry(path), _) => KeptWords::StillQueued(path.to_path_buf()),
-        (_, Some(capture)) => match capture.move_to_failed("llm") {
+        (_, Some(capture)) => match capture.move_to_failed(CaptureStage::Llm) {
             Ok(saved) => KeptWords::Saved(saved.path().to_path_buf()),
             Err(err) => KeptWords::NotKept(err.to_string()),
         },
@@ -98,7 +98,7 @@ pub(super) fn keep_unstructured_capture(
             match save_failed_transcript_with_meta(
                 state_dir,
                 transcript,
-                Some(&origin.failed_meta("llm")),
+                Some(&origin.failed_meta(CaptureStage::Llm)),
             ) {
                 Ok(path) => KeptWords::Saved(path),
                 Err(err) => KeptWords::NotKept(err.to_string()),
@@ -160,7 +160,7 @@ pub(super) fn commit_and_finalize(
         let _ = renderer.clear();
         return Err(preserve_in_flight(
             in_flight,
-            INTERRUPTED_STAGE,
+            CaptureStage::Interrupted,
             None,
             stopped_by_signal_error(),
         ));
@@ -181,14 +181,24 @@ pub(super) fn commit_and_finalize(
         Ok(session) => session,
         Err(err) => {
             let _ = renderer.clear();
-            return Err(preserve_in_flight(in_flight, "commit", None, err));
+            return Err(preserve_in_flight(
+                in_flight,
+                CaptureStage::Commit,
+                None,
+                err,
+            ));
         }
     };
     if let Some(recording) = &in_flight
         && let Err(err) = recording.begin_commit()
     {
         let _ = renderer.clear();
-        return Err(preserve_in_flight(in_flight, "commit", None, err.into()));
+        return Err(preserve_in_flight(
+            in_flight,
+            CaptureStage::Commit,
+            None,
+            err.into(),
+        ));
     }
     let claim = match source {
         CaptureSource::Retry(path) => match recovery::RetryClaim::begin(path) {
@@ -198,7 +208,12 @@ pub(super) fn commit_and_finalize(
                     recording.clear_commit_marker();
                 }
                 let _ = renderer.clear();
-                return Err(preserve_in_flight(in_flight, "commit", None, err.into()));
+                return Err(preserve_in_flight(
+                    in_flight,
+                    CaptureStage::Commit,
+                    None,
+                    err.into(),
+                ));
             }
         },
         _ => None,

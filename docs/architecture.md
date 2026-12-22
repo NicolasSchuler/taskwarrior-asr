@@ -54,7 +54,7 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 | [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement, and exclusive `File::lock` guards; format-agnostic. |
 | [journal](../src/history/journal.rs) and [undo](../src/history/undo.rs) | `history.jsonl`, expected values, inverse steps, and conflict-aware partial reversals. |
 | [in_flight](../src/in_flight.rs) | `processing/<id>/`, owner lock, audio, transcript, and the write-started marker. |
-| [recovery](../src/recovery.rs) and [store](../src/recovery/store.rs) | `failed/`, `.meta.json` sidecars, and `.committing` claim transitions before external writes. |
+| [recovery](../src/recovery.rs) and [store](../src/recovery/store.rs) | `failed/`, `.meta.json` sidecars, and `.committing` claim transitions before external writes. A sidecar's `stage` and `kind` are closed enums (`CaptureStage`, `CaptureKind`) serialized as plain strings; one a newer version wrote is kept unchanged when the sidecar is written again. |
 | [session](../src/meeting/session.rs) and [notes](../src/meeting/notes.rs) | `meeting_sessions/`, chunk metadata, pending task work, and exported Markdown ownership. |
 | [toggle](../src/toggle.rs), its [launcher](../src/toggle/launcher.rs), [worker](../src/toggle/worker.rs) and [pipeline](../src/toggle/pipeline.rs), and [worker_log](../src/worker_log.rs) | `capture.pid`, `capture.lock` and `toggle.lock`: hotkey worker launch, PID/lock coordination, startup timeout, and private diagnostics. |
 | [perf](../src/perf.rs) and [presentation](../src/perf/presentation.rs) | `perf.jsonl` timing records, bounded rotation, filtering, and report formatting. |

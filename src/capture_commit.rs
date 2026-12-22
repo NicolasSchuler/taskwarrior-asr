@@ -18,7 +18,8 @@ use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
 use crate::recovery::RetryClaim;
 use crate::recovery::store::{
-    FailedCapture, FailedCaptureMeta, save_failed_items_with_meta, save_failed_transcript_with_meta,
+    CaptureKind, CaptureStage, FailedCapture, FailedCaptureMeta, save_failed_items_with_meta,
+    save_failed_transcript_with_meta,
 };
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
 
@@ -136,16 +137,17 @@ pub struct CaptureOrigin {
 
 impl CaptureOrigin {
     /// Metadata for a capture saved at `stage` (e.g. `asr`, `commit`, `commit_partial`).
-    pub fn failed_meta(&self, stage: &str) -> FailedCaptureMeta {
+    pub fn failed_meta(&self, stage: CaptureStage) -> FailedCaptureMeta {
         FailedCaptureMeta {
             project: self.project.clone(),
             cwd: self.cwd.clone(),
-            stage: stage.to_string(),
+            stage,
             created_at: Utc::now(),
             instructions: self.instructions.clone(),
             meeting_id: self.meeting_id.clone(),
             source_annotation: None,
             captured_at: Some(self.captured_at),
+            kind: CaptureKind::Tasks,
         }
     }
 }
@@ -425,7 +427,7 @@ pub(crate) fn resolve_after_commit(
         (Some(OriginalAfterFailure::Keep), Original::InFlight(Some(copy))) => {
             copy.clear_commit_marker();
             after.pending_retry = true;
-            after.fate = match copy.move_to_failed("commit") {
+            after.fate = match copy.move_to_failed(CaptureStage::Commit) {
                 Ok(saved) => OriginalFate::Requeued(Some(saved)),
                 Err(err) => OriginalFate::NotRequeued(err),
             };
@@ -743,7 +745,7 @@ pub fn commit_capture(
                 Some(text) => {
                     let meta = FailedCaptureMeta {
                         source_annotation: opts.source_annotation.clone(),
-                        ..origin.failed_meta("commit")
+                        ..origin.failed_meta(CaptureStage::Commit)
                     };
                     match save_failed_transcript_with_meta(state_dir, text, Some(&meta)) {
                         Ok(path) => SavedRemainder::Saved(path),
@@ -773,7 +775,7 @@ fn save_remaining(
 ) -> SavedRemainder {
     let meta = FailedCaptureMeta {
         source_annotation: opts.source_annotation.clone(),
-        ..origin.failed_meta("commit_partial")
+        ..origin.failed_meta(CaptureStage::CommitPartial)
     };
     match save_failed_items_with_meta(state_dir, items, Some(&meta)) {
         Ok(path) => SavedRemainder::Saved(path),
@@ -1114,7 +1116,7 @@ mod tests {
         let copy = InFlightCapture::begin_with_audio(
             state,
             b"RIFF",
-            &origin(state).failed_meta("processing"),
+            &origin(state).failed_meta(CaptureStage::Processing),
         )
         .unwrap();
         copy.save_transcript("Email the reviewers").unwrap();
@@ -1192,7 +1194,7 @@ mod tests {
             crate::recovery::store::save_failed_transcript_with_meta(
                 state,
                 "Email the reviewers",
-                Some(&origin(state).failed_meta("commit")),
+                Some(&origin(state).failed_meta(CaptureStage::Commit)),
             )
             .unwrap()
         };

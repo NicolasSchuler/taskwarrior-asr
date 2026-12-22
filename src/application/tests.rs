@@ -6,9 +6,10 @@ use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
 use crate::domain::{ItemKind, Priority, StructuredItem};
-use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::in_flight::InFlightCapture;
 use crate::perf::RunMetrics;
 use crate::providers::{Providers, WarmUp};
+use crate::recovery::store::CaptureStage;
 use crate::recovery::store::{FailedCapture, list_failed_captures, read_failed_meta};
 use crate::shutdown::TEST_TERMINATION_REQUESTED;
 use crate::taskwarrior::{TaskwarriorClient, TwTask};
@@ -142,7 +143,7 @@ impl RecordingHarness {
         let in_flight = InFlightCapture::begin_with_audio(
             self.state(),
             &wav,
-            &self.origin.failed_meta("processing"),
+            &self.origin.failed_meta(CaptureStage::Processing),
         )
         .unwrap();
         let prefetch = spawn_workspace_prefetch_at(
@@ -243,7 +244,7 @@ async fn signal_during_transcription_moves_the_recording_into_failed_and_ends_pr
     assert_eq!(failed.len(), 1);
     assert!(matches!(failed[0], FailedCapture::AudioWav(_)));
     let meta = read_failed_meta(failed[0].path()).unwrap();
-    assert_eq!(meta.stage, INTERRUPTED_STAGE);
+    assert_eq!(meta.stage, CaptureStage::Interrupted);
     assert_eq!(meta.project.as_deref(), Some("paper"));
     assert_eq!(meta.instructions.as_deref(), Some("focus on deadlines"));
     assert!(harness.in_flight_dirs().is_empty());
@@ -295,7 +296,7 @@ async fn signal_after_transcription_moves_the_transcript_not_the_recording_into_
     );
     assert_eq!(
         read_failed_meta(failed[0].path()).unwrap().stage,
-        INTERRUPTED_STAGE
+        CaptureStage::Interrupted
     );
     assert!(harness.in_flight_dirs().is_empty());
     assert!(format!("{:#}", failure).contains("stopped by"));

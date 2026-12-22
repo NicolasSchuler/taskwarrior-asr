@@ -21,11 +21,12 @@ use crate::cli::TextArgs;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
 use crate::domain::CommitOptions;
-use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, WarmUp, Warming};
+use crate::recovery::store::CaptureStage;
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::tty;
@@ -295,7 +296,7 @@ pub(crate) async fn run_voice_flow(
                 let (in_flight, no_safety_copy) = match InFlightCapture::begin_with_audio(
                     state_dir,
                     &encoded.wav_bytes,
-                    &origin.failed_meta("processing"),
+                    &origin.failed_meta(CaptureStage::Processing),
                 ) {
                     Ok(capture) => (Some(capture), None),
                     Err(err) => (
@@ -307,7 +308,7 @@ pub(crate) async fn run_voice_flow(
                     prefetch_handle.abort();
                     let failure = preserve_in_flight(
                         in_flight,
-                        INTERRUPTED_STAGE,
+                        CaptureStage::Interrupted,
                         no_safety_copy,
                         stopped_by_signal_error(),
                     );
@@ -463,7 +464,7 @@ pub(super) async fn process_recording(
         }
         Err(err) => {
             prefetch_handle.abort();
-            let failure = preserve_in_flight(in_flight, "asr", no_safety_copy, err);
+            let failure = preserve_in_flight(in_flight, CaptureStage::Asr, no_safety_copy, err);
             let _ = renderer.clear();
             guard.restore();
             metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
@@ -556,7 +557,7 @@ pub(super) async fn process_recording(
             end_before_commit(renderer, guard, in_flight, no_safety_copy, mode, ui)
         }
         Err(err) => {
-            let failure = preserve_in_flight(in_flight, "review", no_safety_copy, err);
+            let failure = preserve_in_flight(in_flight, CaptureStage::Review, no_safety_copy, err);
             let _ = renderer.clear();
             guard.restore();
             Err(failure)
@@ -577,7 +578,7 @@ fn end_before_commit(
     if termination_requested() {
         let failure = preserve_in_flight(
             in_flight,
-            INTERRUPTED_STAGE,
+            CaptureStage::Interrupted,
             no_safety_copy,
             stopped_by_signal_error(),
         );

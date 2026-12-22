@@ -26,7 +26,7 @@ use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::{summarize_commit_failure, summarize_committed_items, without_words};
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, Warming};
-use crate::recovery::store::save_failed_transcript_with_meta;
+use crate::recovery::store::{CaptureStage, save_failed_transcript_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::worker_log::{WorkerLog, error_fact};
 
@@ -183,7 +183,7 @@ impl Pipeline<'_, '_> {
         match InFlightCapture::begin_with_audio(
             self.job.state_dir,
             &audio.wav_bytes,
-            &self.job.origin.failed_meta("processing"),
+            &self.job.origin.failed_meta(CaptureStage::Processing),
         ) {
             Ok(copy) => {
                 self.log
@@ -201,7 +201,7 @@ impl Pipeline<'_, '_> {
 
     /// Move the in-flight copy into `failed/` at `stage` and say where it went, for the failure
     /// notification.
-    fn keep_for_retry(&mut self, stage: &str) -> String {
+    fn keep_for_retry(&mut self, stage: CaptureStage) -> String {
         match self.copy.take() {
             Some(copy) => match copy.move_to_failed(stage) {
                 Ok(saved) => format!(
@@ -242,7 +242,7 @@ impl Pipeline<'_, '_> {
         let Providers { asr, llm, .. } = match providers.map_or_else(|| Providers::new(cfg), Ok) {
             Ok(providers) => providers,
             Err(err) => {
-                let note = self.keep_for_retry("asr");
+                let note = self.keep_for_retry(CaptureStage::Asr);
                 self.log
                     .error(&format!("could not set up the HTTP client: {err} — {note}"));
                 return Err((
@@ -270,7 +270,7 @@ impl Pipeline<'_, '_> {
             Ok(transcript) => transcript,
             Err(err) => {
                 prefetch.abort();
-                let note = self.keep_for_retry("asr");
+                let note = self.keep_for_retry(CaptureStage::Asr);
                 self.log
                     .error(&format!("transcription failed: {err} — {note}"));
                 self.record_perf("asr_error");
@@ -297,7 +297,7 @@ impl Pipeline<'_, '_> {
         let workspace = match prefetch.await {
             Ok(workspace) => workspace,
             Err(err) => {
-                let note = self.keep_for_retry("error");
+                let note = self.keep_for_retry(CaptureStage::Error);
                 self.log
                     .error(&format!("reading Taskwarrior crashed: {err} — {note}"));
                 return Err((
@@ -379,14 +379,14 @@ impl Pipeline<'_, '_> {
     /// the notification. Ends with [`ModelUnavailable`], so the worker exits non-zero.
     fn queue_unstructured(&mut self, error: LlmError, transcript: &str) -> Ended {
         let kept = match self.copy.take() {
-            Some(copy) => match copy.move_to_failed("llm") {
+            Some(copy) => match copy.move_to_failed(CaptureStage::Llm) {
                 Ok(saved) => KeptWords::Saved(saved.path().to_path_buf()),
                 Err(err) => KeptWords::NotKept(err.to_string()),
             },
             None => match save_failed_transcript_with_meta(
                 self.job.state_dir,
                 transcript,
-                Some(&self.job.origin.failed_meta("llm")),
+                Some(&self.job.origin.failed_meta(CaptureStage::Llm)),
             ) {
                 Ok(path) => KeptWords::Saved(path),
                 Err(err) => KeptWords::NotKept(format!("{err}; {}", self.no_safety_copy_note())),
