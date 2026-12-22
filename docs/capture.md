@@ -67,7 +67,7 @@ Use this in a terminal to skip transcription and open Review.
 taskvoice text "Send the draft tomorrow. The editor needs a PDF."
 ```
 
-Typing the words without `text` (`taskvoice "Send the draft tomorrow"`) asks first whether to capture them as text; Enter agrees. A mistyped command (`taskvoice tody`) only gets the suggestion of the command you meant, and nothing is sent. Without a terminal to ask on, the words are an error that names the `taskvoice text` command to run (exit code 2).
+Typing the words without `text` (`taskvoice "Send the draft tomorrow"`) asks first whether to capture them as text; Enter agrees. It works without the quotes too, and then the question names a command the first word resembles. A mistyped command (`taskvoice tody`) only gets the suggestion of the command you meant, and nothing is sent. Without a terminal to ask on, the words are an error that names the `taskvoice text` command to run (exit code 2).
 
 > **Piped input saves automatically.** With no text arguments, `taskvoice text` reads from standard input. A pipe requires `--yes`, which lets the model’s proposals change Taskwarrior without your review. See [running without a terminal](scripting.md#running-without-a-terminal).
 
@@ -106,7 +106,7 @@ taskvoice text --clipboard "Reply to the reviewers"
 
 - taskvoice reads the clipboard once, when the capture starts. It removes line breaks and control characters and keeps at most 2000 characters.
 - Review shows the text under the transcript, and the line above the keys says whether it is attached. When you save, each new task and finding gets it as a `clipboard: …` annotation. Changes to existing tasks do not.
-- When the capture is saved for `taskvoice retry` (the model is down, or you press `s`), the clipboard text is saved with it. `retry` shows it in Review again and attaches it. `retry --yes` skips Review, so it leaves the text out and says so.
+- When the capture is saved for `taskvoice retry` (the model is down, or you press `s`), the clipboard text is saved with it. `retry` shows it in Review again and attaches it. `retry --yes` skips Review, so it leaves such a capture queued and exits with code 1.
 - The capture never sends the clipboard to the speech or language model. Once saved, it is an annotation like any other, so a later `taskvoice ask` can include it with the task. See [Privacy](privacy.md#what-leaves-your-machine).
 - It works with bare `taskvoice`, `record` and `text`. `--yes` refuses it, because Review must show the text first; `--dry-run` [shows the annotation](scripting.md#preview-a-capture) instead.
 - On macOS taskvoice runs `pbpaste`. On Linux it runs `wl-paste` under Wayland, otherwise `xclip` or `xsel`. To use another program, set `TASKVOICE_CLIPBOARD_COMMAND` to its path; taskvoice runs it without arguments and reads what it prints. If nothing can be read, or the clipboard holds no text, the capture stops before recording.
@@ -215,7 +215,7 @@ The LLM may be unreachable, reject your API key or time out. Its reply may also 
 Enter review as one task · s save for later · Esc discard
 ```
 
-- <kbd>s</kbd> keeps the words for `taskvoice retry` (stage `llm`) and exits with code 1. Retry starts again at structuring once the model answers, without recording or transcribing again. Closing the terminal at this question does the same.
+- <kbd>s</kbd> keeps the words for `taskvoice retry` (stage `llm`), says so and exits with code 1, because nothing was written to Taskwarrior. Retry starts again at structuring once the model answers, without recording or transcribing again. Closing the terminal at this question does the same.
 - <kbd>Esc</kbd> discards them.
 - <kbd>Enter</kbd> opens Review with the **entire transcript as one task**, with one line saying why and one beneath it naming what usually fixes it:
 
@@ -280,7 +280,7 @@ taskvoice inbox --list
 
 Here `taskvoice import -p paper` queued two phone recordings for the `paper` project. Their words are transcribed but not structured yet.
 
-`taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in, with relative dates such as "tomorrow" counted from when you spoke. The rest keep waiting. If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number. Confirming writes the capture and removes it from the inbox; discarding Review, or closing the terminal, leaves it there. `taskvoice inbox NAME --drop` discards one (without a name it asks first).
+`taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in, with relative dates such as "tomorrow" counted from when you spoke. The rest keep waiting. If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number. Confirming writes the capture and removes it from the inbox; leaving Review with <kbd>Esc</kbd> and <kbd>y</kbd>, or closing the terminal, keeps it there. `taskvoice inbox NAME --drop` discards one (without a name it asks first).
 
 The inbox opens only in Review: it needs a terminal and refuses `--yes`. Only one inbox or `retry` opens a capture at a time; a second one waits. `taskvoice status` counts the captures waiting. The inbox is not the [inbox tag](#captures-without-review), which marks tasks that reached Taskwarrior without Review.
 

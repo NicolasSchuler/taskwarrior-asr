@@ -571,6 +571,7 @@ pub(super) async fn process_recording(
         cfg,
         ctx,
         state_dir,
+        source,
         ..
     } = execution;
     let CaptureOutput { mode, ui, .. } = output;
@@ -654,6 +655,7 @@ pub(super) async fn process_recording(
             audio_stages: true,
             allow_fallback,
             clipboard,
+            source,
         },
         output,
         &mut metrics,
@@ -840,6 +842,7 @@ pub(super) async fn run_text_string_flow(
             audio_stages: false,
             allow_fallback,
             clipboard,
+            source,
         },
         output,
         &mut metrics,
@@ -1210,6 +1213,7 @@ struct StructureRequest<'a> {
     allow_fallback: bool,
     /// `--clipboard`: shown in Review and attached to the new tasks.
     clipboard: Option<&'a str>,
+    source: CaptureSource<'a>,
 }
 
 /// How structuring a capture ended.
@@ -1241,6 +1245,7 @@ async fn run_structure_and_review(
         audio_stages,
         allow_fallback,
         clipboard,
+        source,
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
     let repo_badge = ctx.badge_label();
@@ -1427,6 +1432,7 @@ async fn run_structure_and_review(
                 fallback: fallback.as_ref(),
                 from_file: input == CaptureInput::File,
                 clipboard,
+                leaving: source.leaving(),
                 ..ReviewExtras::default()
             },
         },

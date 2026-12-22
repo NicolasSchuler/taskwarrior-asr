@@ -165,13 +165,43 @@ pub(super) const RECORDING_DISCARD_NOTICE: [&str; 5] = [
     SHORTEST_DISCARD_NOTICE,
 ];
 
-/// The question that replaces Review's key hints after the first cancel key.
-pub(super) const REVIEW_DISCARD_NOTICE: [&str; 4] = [
-    "⚠ Discard this capture? [y] yes · [Esc] keep reviewing",
-    "⚠ Discard this capture? [y] yes · [Esc] no",
-    "⚠ Discard? [y] yes · [Esc] no",
-    SHORTEST_DISCARD_NOTICE,
-];
+/// What becomes of a capture when Review is left without a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LeavingReview {
+    /// The words are gone (a new capture).
+    #[default]
+    Discards,
+    /// It waits in `taskvoice inbox`, where it came from.
+    KeepsInInbox,
+    /// It waits for `taskvoice retry`, where it came from.
+    KeepsSaved,
+}
+
+impl LeavingReview {
+    /// The question that replaces Review's key hints after the first cancel key.
+    pub(super) fn question(self) -> &'static [&'static str] {
+        match self {
+            Self::Discards => &[
+                "⚠ Discard this capture? [y] yes · [Esc] keep reviewing",
+                "⚠ Discard this capture? [y] yes · [Esc] no",
+                "⚠ Discard? [y] yes · [Esc] no",
+                SHORTEST_DISCARD_NOTICE,
+            ],
+            Self::KeepsInInbox => &[
+                "⚠ Leave Review? It stays in the inbox. [y] yes · [Esc] keep reviewing",
+                "⚠ Leave? It stays in the inbox. [y] yes · [Esc] no",
+                "⚠ Leave it in inbox? y yes · Esc no",
+                "⚠ Leave it? y yes · Esc no",
+            ],
+            Self::KeepsSaved => &[
+                "⚠ Leave Review? The capture stays saved. [y] yes · [Esc] keep reviewing",
+                "⚠ Leave? The capture stays saved. [y] yes · [Esc] no",
+                "⚠ Leave it saved? y yes · Esc no",
+                "⚠ Leave it? y yes · Esc no",
+            ],
+        }
+    }
+}
 
 /// The question shown below the transcribing or structuring progress after the first Esc, while
 /// a long recording is processed.

@@ -130,7 +130,7 @@ pub use crate::notify::{error_notification_body, send_notification};
 pub use crate::state::format::NewerFormat;
 pub use crate::taskwarrior::{TaskwarriorError, UnavailableTarget};
 pub use crate::ui::overlay::handle_overlay_error;
-pub use crate::ui::{sanitize_display_text, style};
+pub use crate::ui::{sanitize_display_text, style, wrap_for_stderr};
 
 /// What the integration tests under `tests/` use. Hidden from the documentation and not a stable
 /// API: it changes whenever the tests need something else.
@@ -186,7 +186,7 @@ use std::path::{Path, PathBuf};
 /// output (`--help`, `--version`). Words typed where a command belongs (`taskvoice "send the
 /// draft tomorrow"`) go to `taskvoice text` once the user agrees on a terminal; without one they
 /// stay a usage error, with a tip naming that command. A mistyped command keeps clap's
-/// suggestion and is never sent to a model.
+/// suggestion and is never sent to a model without that answer.
 pub fn parse_command_line() -> Cli {
     let args: Vec<OsString> = env::args_os().collect();
     let err = match Cli::try_parse_validated_from(&args) {
@@ -196,10 +196,10 @@ pub fn parse_command_line() -> Cli {
     let Some(free) = cli::free_text(&err, &args) else {
         err.exit()
     };
-    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+    if free.may_be_a_typo || !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
         free.with_hint(err).exit()
     }
-    match ask_to_capture_free_text(&free.text) {
+    match ask_to_capture_free_text(&free) {
         Ok(true) => {
             Cli::try_parse_validated_from(&free.as_text_command).unwrap_or_else(|err| err.exit())
         }
@@ -210,15 +210,19 @@ pub fn parse_command_line() -> Cli {
     }
 }
 
-/// Ask whether `text`, typed where a command belongs, should be captured with `taskvoice text`.
+/// Ask whether `free`, typed where a command belongs, should be captured with `taskvoice text`.
 /// Enter or yes agrees; anything else, the end of input or a closed terminal declines.
-fn ask_to_capture_free_text(text: &str) -> io::Result<bool> {
+fn ask_to_capture_free_text(free: &cli::FreeText) -> io::Result<bool> {
+    let closest = match &free.closest {
+        Some(command) => format!(" (the closest is `{command}`)"),
+        None => String::new(),
+    };
+    let question = format!(
+        "\"{}\" is not a command{closest}. Turn it into tasks with `taskvoice text`? [Y/n]",
+        sanitize_display_text(&free.text)
+    );
     let mut err = io::stderr().lock();
-    write!(
-        err,
-        "\"{}\" is not a command. Turn it into tasks with `taskvoice text`? [Y/n] ",
-        sanitize_display_text(text)
-    )?;
+    write!(err, "{} ", wrap_for_stderr(&question, 0))?;
     err.flush()?;
     drop(err);
     let answer = ui::input::read_prompt_line()?;
@@ -580,9 +584,12 @@ fn install_command(args: &cli::InstallArgs) -> anyhow::Result<()> {
 
 /// Whether the binary ends with `err` without a message: it comes from writing results to a
 /// standard output nobody reads any more (the end of `| head -1`), where there is nobody to tell,
-/// or it is the end of a `taskvoice try` tour, which already said why it ended.
+/// or the command already said how it ended: a `taskvoice try` tour, or a capture whose words the
+/// user chose to save for later.
 pub fn ends_quietly(err: &anyhow::Error) -> bool {
-    stdout_closed(err) || err.is::<commands::tour::TourEnded>()
+    stdout_closed(err)
+        || err.is::<commands::tour::TourEnded>()
+        || err.is::<application::commit::SavedForLater>()
 }
 
 /// Whether `err` comes from writing results to a standard output nobody reads any more.

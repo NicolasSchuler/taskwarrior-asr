@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use taskvoice::{
     AsrError, AudioError, ConfigError, ConfirmationRequired, ConnectFailure, LlmError, NewerFormat,
     TaskwarriorError, UnavailableTarget, default_config_path, sanitize_display_text, style,
+    wrap_for_stderr,
 };
 
 #[tokio::main]
@@ -33,18 +34,21 @@ async fn main() -> ExitCode {
 
     match taskvoice::run(cli, &mut notify_enabled).await {
         Ok(()) => ExitCode::SUCCESS,
-        // Nobody reads the output any more (`| head -1`), or the tour of `try` said why it
-        // ended: a message helps no one.
+        // Nobody reads the output any more (`| head -1`), or the command said how it ended: a
+        // message helps no one.
         Err(err) if taskvoice::ends_quietly(&err) => ExitCode::FAILURE,
         Err(err) => {
-            let safe_err = sanitize_display_text(&err.to_string());
-            eprintln!("{} {safe_err}", style::red(use_color, "error:"));
+            let print = |indent: &str, label: &str, paint: fn(bool, &str) -> String, text: &str| {
+                let used = indent.len() + label.len() + 1;
+                let text = wrap_for_stderr(&sanitize_display_text(text), used);
+                eprintln!("{indent}{} {text}", paint(use_color, label));
+            };
+            print("", "error:", style::red, &err.to_string());
             for cause in causes_to_show(&err) {
-                let safe_cause = sanitize_display_text(&cause);
-                eprintln!("  {} {safe_cause}", style::dim(use_color, "caused by:"));
+                print("  ", "caused by:", style::dim, &cause);
             }
             if let Some(hint) = actionable_hint(&err, missing_default_config.as_deref()) {
-                eprintln!("  {} {hint}", style::cyan(use_color, "hint:"));
+                print("  ", "hint:", style::cyan, &hint);
             }
             if overlay {
                 taskvoice::send_notification(

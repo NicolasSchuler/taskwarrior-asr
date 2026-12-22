@@ -23,6 +23,32 @@ fn words_typed_as_a_command_without_a_terminal_are_a_usage_error_naming_text() {
     );
     assert!(out.stdout.is_empty());
 
+    // Words that resemble a command are named as text all the same.
+    let tips = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let stderr = tips(&["don't forget the PDF"]);
+    assert!(stderr.contains("run `taskvoice text '"), "{stderr}");
+    let stderr = tips(&["buy", "milk"]);
+    assert!(
+        stderr.contains("run `taskvoice text 'buy milk'`"),
+        "{stderr}"
+    );
+    // Two words could be a mistyped command too, so both are named.
+    let stderr = tips(&["fidnings", "diverged"]);
+    assert!(stderr.contains("'findings'"), "{stderr}");
+    assert!(
+        stderr.contains("run `taskvoice text 'fidnings diverged'`"),
+        "{stderr}"
+    );
+
     // A mistyped command keeps clap's suggestion and gets no such tip.
     let out = env.cmd().arg("tody").output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");

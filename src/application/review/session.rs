@@ -170,6 +170,7 @@ impl<'a> Session<'a> {
             (true, true) => CaptureInput::File,
         };
         view.clipboard = request.extras.clipboard.map(ToString::to_string);
+        view.leaving = request.extras.leaving;
         let notice = (!unresolved.is_empty()).then(|| {
             (
                 "Some targets are no longer open in this workspace: skip them with Space or \

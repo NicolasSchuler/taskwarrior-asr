@@ -34,7 +34,10 @@ use crate::context::{
     detect_git_root, repo_trust, revoke, take_withheld,
 };
 use crate::text::{to_json, to_json_pretty};
-use crate::ui::{UiContext, reveal_hidden_characters, sanitize_display_text, style};
+use crate::ui::views::{RenderEnv, wrap_prose};
+use crate::ui::{
+    UiContext, reveal_hidden_characters, sanitize_display_text, style, wrap_for_stderr,
+};
 use crate::worker_log;
 
 /// Run `taskvoice config <action>` on `config_path` (from `--config` / `TASKVOICE_CONFIG`), else
@@ -485,13 +488,14 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         }
         return Ok(());
     }
+    let width = RenderEnv::stdout(ui).width;
     let decision = if mode.yes {
         if !mode.json {
-            write!(out, "{}", describe_repository_text(&trust, ui))?;
+            write!(out, "{}", describe_repository_text(&trust, ui, width))?;
         }
         Some(TrustDecision::Approved)
     } else if ui.can_prompt && !mode.json {
-        ask_to_send(&trust, ui, &mut out)?
+        ask_to_send(&trust, ui, width, &mut out)?
     } else {
         return Err(ConfirmationRequired(format!(
             "approving the text from {} needs a terminal to show it and ask, or --yes to approve it without asking",
@@ -505,7 +509,7 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
     if mode.json {
         writeln!(out, "{}", to_json(&trust_json(&trust, decision))?)?;
     } else {
-        writeln!(out, "{}", decision_receipt(&trust, decision, ui))?;
+        writeln!(out, "{}", decision_receipt(&trust, decision, ui, width))?;
     }
     Ok(())
 }
@@ -613,19 +617,24 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
 /// The settings `trust` would apply, as the user approves them: every line of the text for
 /// models, with nothing left out ([`reveal_hidden_characters`], because a model also reads what a
 /// terminal would not show), and in words what each file setting writes where.
-fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
+///
+/// The sentences wrap at `width` columns. The text itself is shown exactly as it is, so the
+/// terminal wraps it.
+fn describe_repository_text(trust: &RepoTrust, ui: UiContext, width: usize) -> String {
+    let prose = |text: &str| format!("{}\n", wrap_prose(text, width, 0));
+    let setting = |text: &str| format!("  {}\n", wrap_prose(text, width, 2));
     let file = sanitize_display_text(&display_path(&trust.file));
     let settings = &trust.settings;
-    let mut text = match (trust.status, settings.writes_files()) {
+    let mut text = prose(&match (trust.status, settings.writes_files()) {
         (TrustStatus::Changed, false) => format!(
-            "The text in {file} for your models changed since you last decided on it. It is now:\n"
+            "The text in {file} for your models changed since you last decided on it. It is now:"
         ),
         (TrustStatus::Changed, true) => format!(
-            "The settings in {file} that need your approval changed since you last decided on them. They are now:\n"
+            "The settings in {file} that need your approval changed since you last decided on them. They are now:"
         ),
-        (_, false) => format!("{file} adds this text to what taskvoice sends to your models:\n"),
-        (_, true) => format!("{file} has settings that need your approval:\n"),
-    };
+        (_, false) => format!("{file} adds this text to what taskvoice sends to your models:"),
+        (_, true) => format!("{file} has settings that need your approval:"),
+    });
     let mut any_hidden = false;
     let mut reveal = |raw: &str| {
         let (shown, hidden) = reveal_hidden_characters(raw);
@@ -657,33 +666,38 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
             None => "its recent findings".to_owned(),
         };
         let target = reveal(target);
-        text.push_str(&match &settings.project {
+        text.push_str(&setting(&match &settings.project {
             Some(project) => format!(
-                "  sync_markdown: writes the open tasks of project `{}` and its subprojects, with their notes, and {findings} to {target} in this repository after every change\n",
+                "sync_markdown: writes the open tasks of project `{}` and its subprojects, with their notes, and {findings} to {target} in this repository after every change",
                 reveal(project)
             ),
             None => format!(
-                "  sync_markdown: would write a project's tasks to {target} in this repository, but no project name can be made for it, so nothing is written\n"
+                "sync_markdown: would write a project's tasks to {target} in this repository, but no project name can be made for it, so nothing is written"
             ),
-        });
+        }));
     }
     if let Some(dir) = &settings.meetings_dir {
-        text.push_str(&format!(
-            "  meetings_dir: keeps the notes of every meeting you record in this repository, with full transcripts, in {} here instead of your meeting folder\n",
+        text.push_str(&setting(&format!(
+            "meetings_dir: keeps the notes of every meeting you record in this repository, with full transcripts, in {} here instead of your meeting folder",
             reveal(dir)
-        ));
+        )));
     }
     if any_hidden {
         text.push_str(&format!(
-            "{} This text contains hidden characters, shown here as codes like \\u{{200b}}. Your terminal would not show them, but a model reads them.\n",
-            style::amber(ui.color, "⚠")
+            "{} {}\n",
+            style::amber(ui.color, "⚠"),
+            wrap_prose(
+                "This text contains hidden characters, shown here as codes like \\u{200b}. Your terminal would not show them, but a model reads them.",
+                width,
+                2
+            )
         ));
     }
-    text.push_str(if settings.writes_files() {
-        "A repository's settings can steer how your captures become tasks and write your tasks into files it may publish: approve them only if you trust the repository.\n"
+    text.push_str(&prose(if settings.writes_files() {
+        "A repository's settings can steer how your captures become tasks and write your tasks into files it may publish: approve them only if you trust the repository."
     } else {
-        "A repository's text can steer how your captures become tasks: approve it only if you trust the repository.\n"
-    });
+        "A repository's text can steer how your captures become tasks: approve it only if you trust the repository."
+    }));
     text
 }
 
@@ -692,6 +706,7 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
 fn ask_to_send(
     trust: &RepoTrust,
     ui: UiContext,
+    width: usize,
     out: &mut dyn Write,
 ) -> anyhow::Result<Option<TrustDecision>> {
     let question = if trust.settings.writes_files() {
@@ -702,7 +717,7 @@ fn ask_to_send(
     write!(
         out,
         "{}{question} [y/N] ",
-        describe_repository_text(trust, ui)
+        describe_repository_text(trust, ui, width)
     )?;
     out.flush()?;
     let answer = crate::ui::input::read_prompt_line()?;
@@ -719,16 +734,30 @@ fn ask_to_send(
     ))
 }
 
-fn decision_receipt(trust: &RepoTrust, decision: Option<TrustDecision>, ui: UiContext) -> String {
+fn decision_receipt(
+    trust: &RepoTrust,
+    decision: Option<TrustDecision>,
+    ui: UiContext,
+    width: usize,
+) -> String {
     let repo = shell_arg(&trust.repo_root);
     match decision {
-        Some(TrustDecision::Approved) => format!(
-            "{} Approved: taskvoice uses these settings in this repository; `taskvoice trust --revoke {repo}` withdraws them",
-            style::green(ui.color, "✓")
-        ),
-        Some(TrustDecision::Declined) => format!(
-            "Declined: taskvoice leaves these settings out in this repository without asking again; `taskvoice trust {repo}` approves them later"
-        ),
+        Some(TrustDecision::Approved) => {
+            let text = format!(
+                "Approved: taskvoice uses these settings in this repository; `taskvoice trust --revoke {repo}` withdraws them"
+            );
+            format!(
+                "{} {}",
+                style::green(ui.color, "✓"),
+                wrap_prose(&text, width, 2)
+            )
+        }
+        Some(TrustDecision::Declined) => {
+            let text = format!(
+                "Declined: taskvoice leaves these settings out in this repository without asking again; `taskvoice trust {repo}` approves them later"
+            );
+            wrap_prose(&text, width, 0)
+        }
         None => "Not decided: these settings are left out".to_string(),
     }
 }
@@ -768,11 +797,12 @@ pub(crate) fn confirm_repository_text(
     }
     acknowledge(&trust.file);
     let mut err = io::stderr().lock();
-    let decision = ask_to_send(&trust, ui, &mut err)?;
+    let width = ui.current_width();
+    let decision = ask_to_send(&trust, ui, width, &mut err)?;
     if let Some(decision) = decision {
         decide(state, &trust, decision)?;
     }
-    writeln!(err, "{}", decision_receipt(&trust, decision, ui))?;
+    writeln!(err, "{}", decision_receipt(&trust, decision, ui, width))?;
     Ok(())
 }
 
@@ -848,11 +878,12 @@ fn print_withheld(withheld: &[RepoTrust], ui: UiContext) {
     };
     let mut err = io::stderr().lock();
     for trust in withheld {
+        let notice = wrap_for_stderr(&sanitize_display_text(&withheld_notice(trust)), 2);
         let _ = write!(
             err,
             "{} {}{eol}",
             style::amber(ui.color, "⚠"),
-            sanitize_display_text(&withheld_notice(trust))
+            notice.replace('\n', eol)
         );
     }
 }

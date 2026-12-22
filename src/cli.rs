@@ -2131,7 +2131,7 @@ impl Cli {
                 return Err(without.try_get_matches_from_mut(&args).err().unwrap_or(err));
             }
             Err(err) => {
-                let err = with_general_usage(err, &mut cmd, &args);
+                let err = with_general_usage(with_one_suggestion(err), &mut cmd, &args);
                 return Err(explain_empty_config_env(err, &mut cmd));
             }
         };
@@ -2412,6 +2412,12 @@ pub(crate) struct FreeText {
     pub(crate) text: String,
     /// The same command line with `text` in front of the words.
     pub(crate) as_text_command: Vec<OsString>,
+    /// The command clap finds closest to the first of several words, in case it was meant. Never
+    /// for a sentence in quotes.
+    pub(crate) closest: Option<String>,
+    /// Two words of which the first resembles a command are as likely a typo as a task: they
+    /// get both tips and no question.
+    pub(crate) may_be_a_typo: bool,
 }
 
 impl FreeText {
@@ -2443,14 +2449,23 @@ fn shell_word(text: &str) -> String {
     }
 }
 
-/// The free text in `args` that `err` (from parsing `args`) refused as an unknown command, or
-/// `None` when it is a mistyped command: clap suggested a command, the word stands alone, or it
-/// starts a list of flags. A sentence in one argument (it has a space) counts, as do three or
-/// more plain words.
-pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText> {
-    if err.kind() != ErrorKind::InvalidSubcommand
-        || err.get(ContextKind::SuggestedSubcommand).is_some()
+/// `err` with only the best of the commands clap suggests: for `tody` it lists `try` before
+/// `today`, the closest last.
+fn with_one_suggestion(mut err: clap::Error) -> clap::Error {
+    if let Some(ContextValue::Strings(names)) = err.get(ContextKind::SuggestedSubcommand)
+        && let Some(best) = names.last().cloned()
     {
+        err.insert(ContextKind::SuggestedSubcommand, ContextValue::String(best));
+    }
+    err
+}
+
+/// The free text in `args` that `err` (from parsing `args`) refused as an unknown command, or
+/// `None` when it is a mistyped command: the word stands alone or starts a list of flags. A
+/// sentence in one argument (it has a space) counts, as do two or more plain words, even when
+/// the first resembles a command: `send`, `start` and `don't forget` all do.
+pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText> {
+    if err.kind() != ErrorKind::InvalidSubcommand {
         return None;
     }
     let Some(ContextValue::String(first)) = err.get(ContextKind::InvalidSubcommand) else {
@@ -2467,9 +2482,13 @@ pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText
         .take_while(|word| !word.starts_with('-'))
         .count();
     let sentence = first.trim().contains(char::is_whitespace);
-    if !sentence && plain_words < 3 {
+    if !sentence && plain_words < 2 {
         return None;
     }
+    let closest = match err.get(ContextKind::SuggestedSubcommand) {
+        Some(ContextValue::String(name)) if !sentence => Some(name.clone()),
+        _ => None,
+    };
     let text = words[..plain_words.max(1)].join(" ");
     let mut as_text_command = args[..at].to_vec();
     as_text_command.push("text".into());
@@ -2477,6 +2496,8 @@ pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText
     Some(FreeText {
         text,
         as_text_command,
+        may_be_a_typo: closest.is_some() && plain_words == 2,
+        closest,
     })
 }
 
@@ -3090,7 +3111,21 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // Global flags before it stay; three plain words count as a sentence too.
+        // Words that resemble a command are a sentence all the same: `don't` is close to `done`,
+        // `send` to `standup`. Unquoted, the closest command is named in case it was meant.
+        let found = free_text_of(&["don't forget the PDF"]).unwrap();
+        assert_eq!(found.closest, None);
+        let found = free_text_of(&["send", "the", "draft", "tomorrow"]).unwrap();
+        assert_eq!(found.text, "send the draft tomorrow");
+        assert_eq!(found.closest.as_deref(), Some("standup"));
+        assert!(!found.may_be_a_typo);
+        let found = free_text_of(&["buy", "milk"]).unwrap();
+        assert_eq!((found.closest, found.may_be_a_typo), (None, false));
+        let found = free_text_of(&["fidnings", "diverged"]).unwrap();
+        assert_eq!(found.closest.as_deref(), Some("findings"));
+        assert!(found.may_be_a_typo);
+
+        // Global flags before it stay; plain words count as a sentence too.
         let found = free_text_of(&["-p", "paper", "email", "the", "reviewers"]).unwrap();
         assert_eq!(found.text, "email the reviewers");
         let cli = Cli::try_parse_validated_from(&found.as_text_command).unwrap();
@@ -3098,20 +3133,19 @@ mod tests {
         assert!(matches!(cli.command, Some(Command::Text(_))));
 
         // A mistyped command keeps clap's suggestion and is never sent anywhere.
-        for typo in [
-            &["tody"][..],
-            &["tody", "--all"],
-            &["standpu"],
-            &["fidnings", "lr", "diverged"],
-            &["xyz"],
-            &["xyz", "abc"],
-        ] {
+        for typo in [&["tody"][..], &["tody", "--all"], &["standpu"], &["xyz"]] {
             assert_eq!(free_text_of(typo), None, "{typo:?}");
         }
-        let err = Cli::try_parse_validated_from(args(&["tody"]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("'today'"), "{err}");
+        // Only the closest command is suggested, not every similar one.
+        for (typo, meant) in [("tody", "today"), ("undoo", "undo"), ("meetign", "meeting")] {
+            let err = Cli::try_parse_validated_from(args(&[typo]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("a similar subcommand exists: '{meant}'")),
+                "{err}"
+            );
+        }
     }
 
     #[test]

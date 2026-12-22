@@ -22,6 +22,7 @@ use super::workspace::pin_resolvable_targets;
 use super::{CaptureOutput, CaptureRequest, FlowOutcome};
 use crate::capture_commit::CaptureOrigin;
 use crate::cli::InboxArgs;
+use crate::config::shell_arg;
 use crate::domain::{StructuredItem, TwTask};
 use crate::recovery::inbox::{
     InboxPayload, InboxSource, TargetState, entry_name, list_entries, read_entry, save_entry,
@@ -33,7 +34,7 @@ use crate::recovery::store::{
 };
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::views::{InboxRow, render_inbox_list};
-use crate::ui::{sanitize_display_text, style};
+use crate::ui::{sanitize_display_text, style, wrap_for_stderr};
 
 /// A capture to queue for Review.
 pub(crate) struct QueueRequest<'a> {
@@ -187,13 +188,14 @@ pub(crate) async fn run_inbox_flow(
             )
         ),
         FlowOutcome::Committed => {}
-        FlowOutcome::Cancelled => eprintln!(
-            "  {}",
-            style::dim(
-                ui.color,
-                "Kept in the inbox (`taskvoice inbox` opens it again)."
-            )
-        ),
+        FlowOutcome::Cancelled => {
+            let name = shell_arg(Path::new(&entry_name(&path)));
+            let kept = format!(
+                "Kept in the inbox: `taskvoice inbox {name}` opens it again, `taskvoice inbox {name} --drop` deletes it."
+            );
+            let kept = wrap_for_stderr(&sanitize_display_text(&kept), 2);
+            eprintln!("  {}", style::dim(ui.color, &kept));
+        }
     }
     Ok(())
 }

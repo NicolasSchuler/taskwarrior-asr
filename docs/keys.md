@@ -194,7 +194,7 @@ The following keys apply to the interactive screens. In [plain mode](#plain-mode
 
 While recording a capture or a spoken question, and in Review, <kbd>q</kbd> works like <kbd>Esc</kbd>.
 
-When taskvoice asks first, a question replaces the key bar, such as "Discard this capture? [y] yes · [Esc] keep reviewing". Recording, transcription and structuring continue meanwhile.
+When taskvoice asks first, a question replaces the key bar, such as "Discard this capture? [y] yes · [Esc] keep reviewing". For a capture from the inbox or the retry queue it asks whether to leave Review and says that the capture stays. Recording, transcription and structuring continue meanwhile.
 
 - To discard, press <kbd>y</kbd>.
 - To carry on, press <kbd>n</kbd>, or the cancel key again. Holding the key down or tapping it twice quickly leaves the question open, so a repeated key never discards.
@@ -208,7 +208,7 @@ When taskvoice asks first, a question replaces the key bar, such as "Discard thi
 | Meeting recording | taskvoice discards the local session. Chunks may already have reached the server |
 | Audio file (`--file`) | The file stays where it is |
 | Typed text | The text may remain in shell history |
-| Capture you are retrying | It stays saved for the next `taskvoice retry` |
+| Capture you are retrying, or one from the inbox | It stays saved or in the inbox; `--drop` with its name deletes it |
 | Meeting Review | Tasks stay unchanged. The summary stays saved |
 
 A discard ends the command with exit code 0 ([Scripting](scripting.md)).
