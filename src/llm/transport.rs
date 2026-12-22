@@ -189,6 +189,12 @@ impl LlmClient {
         self
     }
 
+    /// `GET {base_url}/models`, used only to open a connection early (see
+    /// [`crate::providers::Providers::warm_up`]).
+    pub(crate) fn models_url(&self) -> String {
+        format!("{}/models", self.config.base_url.trim_end_matches('/'))
+    }
+
     pub fn chat_url(&self) -> String {
         format!(
             "{}/chat/completions",

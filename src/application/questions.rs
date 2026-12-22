@@ -12,7 +12,7 @@ use crate::cli::AskArgs;
 use crate::config::OverlayExit;
 use crate::context::resolve_context;
 use crate::perf::{RunMetrics, format_timings_waterfall, record_perf};
-use crate::providers::Providers;
+use crate::providers::{Providers, WarmUp};
 use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
@@ -60,13 +60,20 @@ pub(crate) async fn run_ask_flow(
         emit_context_warning(&ctx, cli, ui);
         (ctx, args.question.join(" "))
     } else {
-        let (ctx, audio_out, device_name) = if let Some(path) = args.file.as_deref() {
+        // Kept until the end of this block, after the transcription.
+        let (ctx, audio_out, device_name, _warming) = if let Some(path) = args.file.as_deref() {
+            let warming = providers.warm_up(WarmUp::LanguageModel);
             let ctx_t0 = Instant::now();
             let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
             emit_context_warning(&ctx, cli, ui);
             let (bytes, filename) = load_speech_file(path)?;
-            (ctx, CaptureStageOutput::File { bytes, filename }, None)
+            (
+                ctx,
+                CaptureStageOutput::File { bytes, filename },
+                None,
+                warming,
+            )
         } else {
             let max_dur = (cfg.audio.max_duration_secs > 0)
                 .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
@@ -78,6 +85,7 @@ pub(crate) async fn run_ask_flow(
             )?;
             metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
             let device_name = capture.device_name.clone();
+            let warming = providers.warm_up(WarmUp::Both);
             let ctx_t0 = Instant::now();
             let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
@@ -86,7 +94,7 @@ pub(crate) async fn run_ask_flow(
             let out = tokio::task::block_in_place(|| {
                 capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
             })?;
-            (ctx, out, Some(device_name))
+            (ctx, out, Some(device_name), warming)
         };
 
         let (bytes, filename, from_mic) = match audio_out {

@@ -25,7 +25,7 @@ use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
-use crate::providers::Providers;
+use crate::providers::{Providers, WarmUp, Warming};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
@@ -153,62 +153,68 @@ pub(crate) async fn run_voice_flow(
 
         // Recording. The microphone opens before context resolution (`git rev-parse`), and the
         // Taskwarrior workspace is fetched while the user speaks.
-        let (ctx, audio_output, prefetch_handle, device_name) = if let Some(path) = audio_file {
-            let ctx_t0 = Instant::now();
-            let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
-            ctx.instructions =
-                merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-            metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-            emit_context_warning(&ctx, cli, ui);
-            let handle = spawn_workspace_prefetch_at(
-                tw.clone(),
-                ctx.clone(),
-                cfg.behavior.default_due_time.clone(),
-                capture_clock(captured_at),
-                ui.is_tty && !cli.yes,
-            );
-            let (bytes, filename) = load_speech_file(path)?;
-            (
-                ctx,
-                CaptureStageOutput::File { bytes, filename },
-                handle,
-                None,
-            )
-        } else {
-            let max_dur = (cfg.audio.max_duration_secs > 0)
-                .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
-            let mic_t0 = Instant::now();
-            let (capture, mut level_rx) = AudioCapture::start_with_limit(
-                cfg.audio.device.as_deref(),
-                cfg.audio.sample_rate,
-                max_dur,
-            )?;
-            metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
-            let device_name = capture.device_name.clone();
+        let (ctx, audio_output, prefetch_handle, device_name, warming) =
+            if let Some(path) = audio_file {
+                // The file's transcription starts at once; the language model comes next.
+                let warming = providers.warm_up(WarmUp::LanguageModel);
+                let ctx_t0 = Instant::now();
+                let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+                ctx.instructions =
+                    merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+                metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+                emit_context_warning(&ctx, cli, ui);
+                let handle = spawn_workspace_prefetch_at(
+                    tw.clone(),
+                    ctx.clone(),
+                    cfg.behavior.default_due_time.clone(),
+                    capture_clock(captured_at),
+                    ui.is_tty && !cli.yes,
+                );
+                let (bytes, filename) = load_speech_file(path)?;
+                (
+                    ctx,
+                    CaptureStageOutput::File { bytes, filename },
+                    handle,
+                    None,
+                    warming,
+                )
+            } else {
+                let max_dur = (cfg.audio.max_duration_secs > 0)
+                    .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
+                let mic_t0 = Instant::now();
+                let (capture, mut level_rx) = AudioCapture::start_with_limit(
+                    cfg.audio.device.as_deref(),
+                    cfg.audio.sample_rate,
+                    max_dur,
+                )?;
+                metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
+                let device_name = capture.device_name.clone();
+                // Connections to both servers open while the user speaks.
+                let warming = providers.warm_up(WarmUp::Both);
 
-            let ctx_t0 = Instant::now();
-            let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
-            ctx.instructions =
-                merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-            metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-            emit_context_warning(&ctx, cli, ui);
+                let ctx_t0 = Instant::now();
+                let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+                ctx.instructions =
+                    merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+                metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+                emit_context_warning(&ctx, cli, ui);
 
-            // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
-            // outlasts the recording and transcription.
-            let handle = spawn_workspace_prefetch_at(
-                tw.clone(),
-                ctx.clone(),
-                cfg.behavior.default_due_time.clone(),
-                capture_clock(captured_at),
-                ui.is_tty && !cli.yes,
-            );
+                // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
+                // outlasts the recording and transcription.
+                let handle = spawn_workspace_prefetch_at(
+                    tw.clone(),
+                    ctx.clone(),
+                    cfg.behavior.default_due_time.clone(),
+                    capture_clock(captured_at),
+                    ui.is_tty && !cli.yes,
+                );
 
-            // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
-            let out = tokio::task::block_in_place(|| {
-                capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
-            })?;
-            (ctx, out, handle, Some(device_name))
-        };
+                // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
+                let out = tokio::task::block_in_place(|| {
+                    capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
+                })?;
+                (ctx, out, handle, Some(device_name), warming)
+            };
         metrics.project = ctx.project.clone();
         let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
 
@@ -349,6 +355,7 @@ pub(crate) async fn run_voice_flow(
             },
             RecordingInput {
                 providers: &providers,
+                warming,
                 prefetch_handle,
                 recording,
                 allow_rerecord: audio_file.is_none(),
@@ -391,6 +398,8 @@ pub(super) enum RecordingOutcome {
 /// transcript, once there is one) when anything fails or a termination signal arrives.
 pub(super) struct RecordingInput<'a> {
     pub(super) providers: &'a Providers,
+    /// Stopped once the transcription is done.
+    pub(super) warming: Warming,
     pub(super) prefetch_handle: tokio::task::JoinHandle<PrefetchedWorkspace>,
     pub(super) recording: Recording,
     pub(super) allow_rerecord: bool,
@@ -413,6 +422,7 @@ pub(super) async fn process_recording(
     let CaptureOutput { cli, ui, .. } = output;
     let RecordingInput {
         providers,
+        warming,
         prefetch_handle,
         recording,
         allow_rerecord,
@@ -438,6 +448,7 @@ pub(super) async fn process_recording(
         &mut cancel,
     )
     .await;
+    drop(warming);
     let transcript = match transcribed {
         Ok(StageResult::Ready(text)) => {
             metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);

@@ -91,7 +91,7 @@ struct MeetingRun<'a> {
 }
 
 fn meeting_clients(cfg: &Config) -> anyhow::Result<(AsrClient, LlmClient)> {
-    let Providers { asr, llm } = Providers::for_meeting(cfg)?;
+    let Providers { asr, llm, .. } = Providers::for_meeting(cfg)?;
     Ok((asr, llm))
 }
 

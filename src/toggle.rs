@@ -43,7 +43,7 @@ use crate::process::{
     detach_from_terminal, is_no_such_process, is_valid_signal_pid, process_is_alive,
     send_stop_signal,
 };
-use crate::providers::Providers;
+use crate::providers::{Providers, WarmUp};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
@@ -729,6 +729,12 @@ async fn run_capture_worker_with(
     };
     let device_name = capture.device_name.clone();
     metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
+    // Connections to both servers open while the user speaks; a client that cannot be built is
+    // reported after the recording, which is kept for `taskvoice retry`.
+    let providers = Providers::new(cfg).ok();
+    let warming = providers
+        .as_ref()
+        .map(|providers| providers.warm_up(WarmUp::Both));
     log.info(&format!(
         "microphone open: {device_name} ({} ms)",
         mic_t0.elapsed().as_millis()
@@ -822,6 +828,7 @@ async fn run_capture_worker_with(
         &ctx,
         &origin,
         &tw,
+        WorkerProviders { providers, warming },
         audio,
         &device_name,
         metrics,
@@ -858,6 +865,13 @@ fn with_warnings(body: String, warnings: &[String]) -> String {
     }
 }
 
+/// The clients built when the recording started, if they could be, and their connection
+/// warm-up, which ends once the transcription is done.
+pub(crate) struct WorkerProviders {
+    pub(crate) providers: Option<Providers>,
+    pub(crate) warming: Option<crate::providers::Warming>,
+}
+
 /// Everything the worker does after recording stops: skip a silent recording, keep the
 /// recording in the in-flight spool, transcribe, structure, commit, clean up and record perf.
 /// Returns the notification to send and the outcome. Separate from the microphone half so it
@@ -869,6 +883,7 @@ pub(crate) async fn process_worker_capture(
     ctx: &ResolvedContext,
     origin: &CaptureOrigin,
     tw: &TaskwarriorClient,
+    clients: WorkerProviders,
     audio: AudioCaptureResult,
     device_name: &str,
     mut metrics: RunMetrics,
@@ -939,7 +954,9 @@ pub(crate) async fn process_worker_capture(
     }
 
     // One HTTP client for ASR and LLM; the Taskwarrior workspace is read while ASR runs.
-    let Providers { asr, llm } = match Providers::new(cfg) {
+    let WorkerProviders { providers, warming } = clients;
+    let built = providers.map_or_else(|| Providers::new(cfg), Ok);
+    let Providers { asr, llm, .. } = match built {
         Ok(providers) => providers,
         Err(err) => {
             let note = preserve_for_retry(in_flight, "asr", no_safety_copy.as_deref());
@@ -982,6 +999,7 @@ pub(crate) async fn process_worker_capture(
         }
     };
     metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
+    drop(warming);
     log.redact(&transcript);
     log.info(&format!(
         "transcribed {} characters",
@@ -2089,6 +2107,10 @@ mod tests {
                 &self.ctx,
                 &self.origin,
                 &self.tw,
+                WorkerProviders {
+                    providers: None,
+                    warming: None,
+                },
                 audio,
                 "Test Microphone",
                 RunMetrics::new("toggle", Instant::now()),
