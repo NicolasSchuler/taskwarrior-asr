@@ -1,8 +1,8 @@
 //! Contract tests using only synthetic stores.
 use crate::domain::{
-    CommitOptions, CommittedKind, DirectChange, InputError, ItemKind, Priority, StructuredItem,
-    TW_UTC_FORMAT, TaskUpdate, TwTask, clean_task_text, normalize_due, normalize_due_in_tz,
-    sanitize_project, sanitize_tag, validate_task_identifier,
+    CommitOptions, CommittedKind, DirectChange, InputError, ItemKind, PatchField, Priority,
+    StructuredItem, TW_UTC_FORMAT, TaskPatch, TaskUpdate, TwTask, clean_task_text, normalize_due,
+    normalize_due_in_tz, sanitize_project, sanitize_tag, validate_task_identifier,
 };
 use crate::history::journal::{
     HISTORY_TRIM_MARGIN, MAX_HISTORY_LINES, append_undo_batch, pop_last_undo_batch,
@@ -858,17 +858,23 @@ fn undo_an_update_leaves_an_independent_native_edit_intact() {
         .uuid
         .unwrap();
     let change = DirectChange::Update(TaskUpdate {
-        priority: Some(Some(Priority::H)),
-        ..Default::default()
+        patch: TaskPatch {
+            priority: PatchField::Set(Priority::H),
+            ..TaskPatch::default()
+        },
+        note: None,
     });
     tw.apply_recorded_change(&uuid, &change, &opts, &state, "priority")
         .unwrap();
     tw.update_task(
         &uuid,
         &TaskUpdate {
-            description: Some("Later title".into()),
-            add_tags: vec!["later".into()],
-            ..Default::default()
+            patch: TaskPatch {
+                description: Some("Later title".into()),
+                add_tags: vec!["later".into()],
+                ..TaskPatch::default()
+            },
+            note: None,
         },
         &opts.default_due_time,
     )
@@ -1833,4 +1839,55 @@ fn rejected_values_read_as_before() {
         assert_eq!(wrapped.to_string(), message);
         assert_eq!(wrapped.log_summary(), summary);
     }
+}
+
+/// An update item clears a field with an empty or blank string (its durable wire format, also
+/// used by editor drafts and saved captures). Planning turns that into `PatchField::Clear`, the
+/// same operation a `TaskUpdate` asking for a clear plans to, and Review gets `""` back.
+#[test]
+fn an_empty_string_in_an_update_item_plans_to_a_clear() {
+    let item = StructuredItem {
+        kind: ItemKind::Update,
+        description: String::new(),
+        target: Some("7".into()),
+        project: Some(String::new()),
+        due: Some(String::new()),
+        wait: Some(" ".into()),
+        priority: Some(Priority::L),
+        tags: vec![],
+    };
+    let opts = CommitOptions::default();
+    let plan = plan_batch(std::slice::from_ref(&item), &opts).unwrap();
+    let crate::domain::Operation::Update { patch, note, .. } = &plan.operations()[0] else {
+        panic!("{:?}", plan.operations());
+    };
+    assert_eq!(patch.project, PatchField::Clear);
+    assert_eq!(patch.due, PatchField::Clear);
+    assert_eq!(patch.wait, PatchField::Clear);
+    assert_eq!(patch.priority, PatchField::Set(Priority::L));
+    assert_eq!(*note, None);
+    let planned = &plan.items()[0];
+    assert_eq!(
+        (
+            planned.project.as_deref(),
+            planned.due.as_deref(),
+            planned.wait.as_deref()
+        ),
+        (Some(""), Some(""), Some(""))
+    );
+
+    let direct = DirectChange::Update(TaskUpdate {
+        patch: TaskPatch {
+            project: PatchField::Clear,
+            due: PatchField::Clear,
+            wait: PatchField::Clear,
+            priority: PatchField::Set(Priority::L),
+            ..TaskPatch::default()
+        },
+        note: None,
+    });
+    assert_eq!(
+        crate::planning::plan_direct("7", &direct, &opts).unwrap(),
+        plan.operations()[0]
+    );
 }

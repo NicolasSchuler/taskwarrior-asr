@@ -12,7 +12,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::load_today_tasks;
 use crate::domain::{
-    CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, TwTask,
+    CommitOptions, DirectChange, ItemKind, PatchField, Priority, StructuredItem, TaskPatch,
+    TaskUpdate, TwTask,
 };
 use crate::history::UndoBatch;
 use crate::shutdown::termination_requested;
@@ -86,8 +87,11 @@ fn apply_view_action(
         ),
         ViewAction::Promote => change(
             DirectChange::Update(TaskUpdate {
-                priority: Some(Some(Priority::H)),
-                ..Default::default()
+                patch: TaskPatch {
+                    priority: PatchField::Set(Priority::H),
+                    ..TaskPatch::default()
+                },
+                note: None,
             }),
             "promote",
         ),
