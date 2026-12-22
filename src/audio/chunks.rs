@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use super::AudioError;
 use super::capture::{AudioCaptureResult, AudioLevel, InputSink, StreamErrorState, append_mono};
 use super::device::{InputDevice, InputStream};
+use super::mix::{MixingSink, SystemAudio, SystemFeed, SystemSink};
 use super::wav::{encode_mono_wav_i16, resample_for_wav};
 use crate::config::MIN_AUDIO_SAMPLE_RATE;
 
@@ -184,6 +185,10 @@ pub struct ChunkedCaptureSummary {
     pub buffer_limit_hit: bool,
     /// Seconds of audio that could not be handed to the spooler at all.
     pub lost_secs: f64,
+    /// With system audio mixed in: whether any sound came from the computer.
+    pub system_audio_heard: Option<bool>,
+    /// With system audio mixed in: the last error its stream reported.
+    pub system_audio_error: Option<String>,
 }
 
 /// Bounded-memory streaming microphone capture for long meetings.
@@ -194,6 +199,8 @@ pub struct ChunkedCaptureSummary {
 /// every 1/30 s of input frames (at most one per callback).
 pub struct ChunkedAudioCapture {
     stream: Option<InputStream>,
+    /// What the computer plays, mixed in (`meeting --system-audio`).
+    system: Option<SystemAudio>,
     state: Arc<Mutex<ChunkIngestState>>,
     paused: Arc<AtomicBool>,
     limit_hit: Arc<AtomicBool>,
@@ -239,6 +246,66 @@ impl ChunkedAudioCapture {
         capture.stream = Some(stream);
 
         Ok((capture, level_rx, chunks))
+    }
+
+    /// [`Self::start`], mixing in what the computer plays (see `mix`): on macOS the output
+    /// `system_device` names (else the default output) through a loopback, or the input of a
+    /// named device that has one (a loopback device such as BlackHole); elsewhere the input
+    /// `system_device` names (a monitor of the output). The microphone is the clock; the system
+    /// side's errors never end the recording.
+    pub fn start_with_system_audio(
+        preferred_device: Option<&str>,
+        system_device: Option<&str>,
+        target_sample_rate: u32,
+        chunk_secs: u64,
+        max_duration: Option<Duration>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<AudioLevel>, ChunkReceiver), AudioError> {
+        let device = InputDevice::open(preferred_device)?;
+        let (system, source) = InputDevice::open_system_output(system_device, device.name())?;
+        let (mut capture, callback, level_rx, chunks) = Self::without_stream(
+            1,
+            device.sample_rate(),
+            target_sample_rate,
+            chunk_secs,
+            max_duration,
+        );
+        let feed = SystemFeed::new(system.sample_rate());
+        let errors = Arc::new(StreamErrorState::default());
+        let sink = SystemSink::new(Arc::clone(&feed), system.channels());
+        let system_stream = system.start(Arc::clone(&errors), sink)?;
+        let mixing = MixingSink::new(
+            callback,
+            Arc::clone(&feed),
+            device.channels(),
+            device.sample_rate(),
+        );
+        let stream = device.start(Arc::clone(&capture.stream_errors), mixing)?;
+        capture.stream = Some(stream);
+        capture.system = Some(SystemAudio {
+            _stream: system_stream,
+            source,
+            feed,
+            errors,
+        });
+        Ok((capture, level_rx, chunks))
+    }
+
+    /// With system audio mixed in, for how many seconds it has been silent: nothing but exact
+    /// zeros (what an app gets that may not record it), or nothing at all.
+    pub fn system_audio_silent_secs(&self) -> Option<f64> {
+        self.system.as_ref().map(|system| system.feed.silent_secs())
+    }
+
+    /// Where the system audio comes from, for the user (`the output \`Speakers\``).
+    pub fn system_audio_source(&self) -> Option<&str> {
+        self.system.as_ref().map(|system| system.source.as_str())
+    }
+
+    /// The last error the system audio stream reported, if any.
+    pub fn system_audio_error(&self) -> Option<String> {
+        self.system
+            .as_ref()
+            .and_then(|system| system.errors.message())
     }
 
     /// The capture's state, channels and audio callback without an audio device: [`Self::start`]
@@ -312,6 +379,7 @@ impl ChunkedAudioCapture {
         };
         let capture = Self {
             stream: None,
+            system: None,
             state,
             paused,
             limit_hit,
@@ -373,6 +441,11 @@ impl ChunkedAudioCapture {
     /// chunk channel. The last slot is reserved so stopping never waits for disk space.
     pub fn stop(mut self) -> ChunkedCaptureSummary {
         self.stream.take();
+        // The system side stops when its stream is dropped, at the end of the closure.
+        let system = self
+            .system
+            .take()
+            .map(|system| (system.feed.heard(), system.errors.message()));
         let sr = self.source_sample_rate.max(1) as f64;
         let mut active_secs = 0.0;
         let mut last_chunk = None;
@@ -411,12 +484,15 @@ impl ChunkedAudioCapture {
             handoff_overrun: self.handoff.overrun.load(Ordering::Relaxed),
             buffer_limit_hit: self.buffer_limit_hit(),
             lost_secs: (self.handoff.lost_samples.load(Ordering::Relaxed) as f64) / sr,
+            system_audio_heard: system.as_ref().map(|(heard, _)| *heard),
+            system_audio_error: system.and_then(|(_, error)| error),
         }
     }
 
     /// Cancel capture without emitting the remaining tail.
     pub fn cancel(mut self) {
         self.stream.take();
+        self.system.take();
         self.chunk_tx.take();
     }
 }

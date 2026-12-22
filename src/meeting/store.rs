@@ -8,12 +8,12 @@ mod session;
 
 pub use model::{
     AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingListEntry, MeetingProgress,
-    MeetingRecord, MeetingStatus, assemble_chunks_transcript, format_human_duration,
-    format_offset_ts,
+    MeetingRecord, MeetingStatus, SavedTask, SpeakerSegment, assemble_chunks_transcript,
+    format_human_duration, format_offset_ts,
 };
 pub(crate) use session::{
-    SessionLock, check_directory, is_safe_single_component, lock_selected, lock_session,
-    lock_session_for_drop, newer_meeting_ids,
+    MeetingScan, SessionLock, check_directory, is_safe_single_component, lock_selected,
+    lock_session, lock_session_for_drop, scan_meetings,
 };
 pub use session::{
     generate_meeting_id, list_meeting_entries, list_meeting_sessions, load_meeting_session,
