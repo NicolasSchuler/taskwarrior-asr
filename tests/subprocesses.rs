@@ -123,3 +123,59 @@ fn only_findings_read_the_commit_for_their_git_annotation() {
         .collect();
     assert_eq!(notes, [format!("git: main@{}", head.trim())]);
 }
+
+#[test]
+fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+    if !task_installed() {
+        return;
+    }
+    // The repository's `.taskvoice.toml` asks for a mirror in `.taskvoice/TASKS.md`.
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let gate = env.state_dir.join("release-mirror");
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v task"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    // A `task` that holds the mirror's read of pending tasks until the test releases it.
+    let script = env.state_dir.join("task-holding-the-mirror");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = status:pending ]; then\n    n=0; while [ ! -e '{gate}' ] && [ $n -lt 500 ]; do sleep 0.02; n=$((n+1)); done\n  fi\ndone\nexec '{real}' \"$@\"\n",
+            gate = gate.display(),
+            real = real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = env
+        .cmd()
+        .args(["add", "Check the receipt order"])
+        .env("TASKVOICE_TASK_BIN", &script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let _ = tx.send(line.unwrap());
+        }
+    });
+    let receipt = rx.recv_timeout(Duration::from_secs(5));
+    std::fs::write(&gate, "").unwrap();
+    let receipt = receipt.expect("the receipt arrives while the mirror is still waiting");
+    assert!(receipt.contains("Check the receipt order"), "{receipt}");
+    assert!(child.wait().unwrap().success());
+    let mirror = std::fs::read_to_string(env.repo.join(".taskvoice/TASKS.md")).unwrap();
+    assert!(mirror.contains("Check the receipt order"), "{mirror}");
+}

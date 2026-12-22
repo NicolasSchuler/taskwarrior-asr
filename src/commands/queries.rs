@@ -111,10 +111,13 @@ pub fn run_today_flow(
         opts: &view_opts,
     };
     let session = views::interact(tasks, view, writes, ui)?;
-    if session.modified {
+    let modified = session.modified;
+    let finished = session.finish(view, ui);
+    // After the summary, so the Markdown mirror never delays it.
+    if modified {
         sync_markdown_warn(&ctx, &tw, mode, ui);
     }
-    session.finish(view, ui)?;
+    finished?;
     Ok(())
 }
 
@@ -205,10 +208,13 @@ pub fn run_triage_flow(
         opts: &view_opts,
     };
     let session = views::interact(stale, view, writes, ui)?;
-    if session.modified {
+    let modified = session.modified;
+    let finished = session.finish(view, ui);
+    // After the summary, so the Markdown mirror never delays it.
+    if modified {
         sync_markdown_warn(&ctx, &tw, mode, ui);
     }
-    session.finish(view, ui)?;
+    finished?;
     Ok(())
 }
 

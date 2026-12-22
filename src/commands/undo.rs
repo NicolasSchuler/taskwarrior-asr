@@ -57,11 +57,30 @@ pub fn run_undo_flow(
         Err(err) => return Err(err.into()),
     };
     emit_warnings(&report, mode, ui);
+    let delivery = write_undo_report(&report, incomplete.is_some(), args, mode, ui);
+    // After the report, so the Markdown mirror never delays it.
     if !args.dry_run {
         let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
         sync_markdown_warn(&ctx, &tw, mode, ui);
     }
+    delivery?;
+    if let Some(err) = incomplete {
+        return Err(err.into());
+    }
+    if !args.dry_run {
+        crate::shutdown::mark_work_completed();
+    }
+    Ok(())
+}
 
+/// Print the undo report (or preview) on stdout.
+fn write_undo_report(
+    report: &UndoBatchReport,
+    incomplete: bool,
+    args: &UndoArgs,
+    mode: OutputMode,
+    ui: UiContext,
+) -> anyhow::Result<()> {
     let map_write_err = |error: io::Error| {
         if args.dry_run {
             anyhow::Error::from(error)
@@ -87,25 +106,19 @@ pub fn run_undo_flow(
             value
         } else {
             let mut value = report.receipt_json()?;
-            value["complete"] = json!(incomplete.is_none());
+            value["complete"] = json!(!incomplete);
             value
         };
         writeln!(out, "{}", serde_json::to_string_pretty(&value)?).map_err(map_write_err)?;
     } else {
         let view = ReportView {
             preview: args.dry_run,
-            incomplete: incomplete.is_some(),
+            incomplete,
             verbose: args.verbose,
             now: Utc::now(),
         };
-        let text = render_report(&report, view, ui);
+        let text = render_report(report, view, ui);
         out.write_all(text.as_bytes()).map_err(map_write_err)?;
-    }
-    if let Some(err) = incomplete {
-        return Err(err.into());
-    }
-    if !args.dry_run {
-        crate::shutdown::mark_work_completed();
     }
     Ok(())
 }

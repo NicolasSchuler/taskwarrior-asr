@@ -48,13 +48,6 @@ fn finish_change(
     notify_enabled: bool,
     sync_mirror: bool,
 ) -> anyhow::Result<()> {
-    // The change is durable even if the caller has closed the output pipe.
-    if sync_mirror {
-        sync_markdown_warn(ctx, tw, mode, ui);
-    }
-    let (title, body) = summarize_committed_items(&batch.items, batch.project.as_deref());
-    send_notification(notify_enabled, &title, &body);
-
     let receipt = if mode.json {
         serde_json::to_string_pretty(&batch.receipt_json()?)?
     } else {
@@ -66,8 +59,15 @@ fn finish_change(
             ui.stdout_color,
         )
     };
-    writeln!(io::stdout().lock(), "{receipt}")
-        .map_err(|error| anyhow::anyhow!("Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."))?;
+    let delivery = writeln!(io::stdout().lock(), "{receipt}");
+    // The Markdown mirror is refreshed after the receipt, so it never delays it, and also when
+    // the caller has closed the output pipe: the change is saved either way.
+    if sync_mirror {
+        sync_markdown_warn(ctx, tw, mode, ui);
+    }
+    let (title, body) = summarize_committed_items(&batch.items, batch.project.as_deref());
+    send_notification(notify_enabled, &title, &body);
+    delivery.map_err(|error| anyhow::anyhow!("Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."))?;
     crate::shutdown::mark_work_completed();
     Ok(())
 }
