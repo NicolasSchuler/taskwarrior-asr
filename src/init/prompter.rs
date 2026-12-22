@@ -117,8 +117,28 @@ impl Prompter<'_> {
         options: &[String],
         default: usize,
     ) -> io::Result<Option<usize>> {
+        let width = if self.terminal {
+            crossterm::terminal::size()
+                .map(|(cols, _)| usize::from(cols))
+                .unwrap_or(80)
+        } else {
+            usize::MAX
+        };
         for (i, option) in options.iter().enumerate() {
-            writeln!(self.out, "   [{}] {option}", i + 1)?;
+            let number = format!("[{}] ", i + 1);
+            let indent = 3 + number.len();
+            let lines = if width == usize::MAX {
+                vec![option.clone()]
+            } else {
+                crate::ui::views::wrap_words(option, width.saturating_sub(indent + 1).max(20))
+            };
+            for (j, line) in lines.iter().enumerate() {
+                if j == 0 {
+                    writeln!(self.out, "   {number}{line}")?;
+                } else {
+                    writeln!(self.out, "{:indent$}{line}", "")?;
+                }
+            }
         }
         let default = (default + 1).to_string();
         self.ask_valid(label, &default, |answer| {
@@ -130,6 +150,45 @@ impl Prompter<'_> {
                 .map(|n| n - 1)
                 .ok_or_else(|| format!("enter a number from 1 to {}", options.len()))
         })
+    }
+
+    /// Print `text` indented and painted with `paint`, wrapped at word boundaries to the
+    /// terminal's width (on a terminal; piped output keeps one line per message).
+    pub fn say(&mut self, text: &str, paint: fn(bool, &str) -> String) -> io::Result<()> {
+        let lines = if self.terminal {
+            let width = crossterm::terminal::size()
+                .map(|(cols, _)| usize::from(cols))
+                .unwrap_or(80);
+            crate::ui::views::wrap_words(text, width.saturating_sub(4).max(20))
+        } else {
+            vec![text.to_string()]
+        };
+        for line in lines {
+            writeln!(self.out, "   {}", paint(self.color, &line))?;
+        }
+        Ok(())
+    }
+
+    /// Print a summary row: `name:` padded to a column, then `value`, wrapped like
+    /// [`Self::say`] with later lines starting under the value.
+    pub fn say_row(&mut self, name: &str, value: &str) -> io::Result<()> {
+        const INDENT: usize = 3 + 16;
+        let lines = if self.terminal {
+            let width = crossterm::terminal::size()
+                .map(|(cols, _)| usize::from(cols))
+                .unwrap_or(80);
+            crate::ui::views::wrap_words(value, width.saturating_sub(INDENT + 1).max(20))
+        } else {
+            vec![value.to_string()]
+        };
+        for (i, line) in lines.iter().enumerate() {
+            if i == 0 {
+                writeln!(self.out, "   {:<16}{line}", format!("{name}:"))?;
+            } else {
+                writeln!(self.out, "{:INDENT$}{line}", "")?;
+            }
+        }
+        Ok(())
     }
 
     /// Say what was wrong with an answer.

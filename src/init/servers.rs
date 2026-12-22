@@ -182,11 +182,19 @@ impl Found {
             Models::Unlisted => "lists no models".to_string(),
         };
         format!(
-            "{} on this computer · {} · {models}",
+            "{} (running, {}, {models})",
             self.label,
-            crate::http::diagnostic_origin(&self.base_url)
+            host_and_port(&self.base_url)
         )
     }
+}
+
+/// `127.0.0.1:11434` for `http://127.0.0.1:11434/v1`: the origin without its scheme, for menus.
+pub(crate) fn host_and_port(url: &str) -> String {
+    let origin = crate::http::diagnostic_origin(url);
+    origin
+        .split_once("://")
+        .map_or(origin.clone(), |(_, rest)| rest.to_string())
 }
 
 /// How long the search waits for one port: connecting to a closed port on this computer fails

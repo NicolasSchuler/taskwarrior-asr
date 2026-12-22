@@ -220,7 +220,7 @@ async fn a_server_found_on_this_computer_offers_its_models_and_is_tested_without
     );
     // A not-running preset at this computer's usual port is still offered.
     assert!(
-        out.contains("Ollama (this computer · http://127.0.0.1:11434 · not running now)"),
+        out.contains("Ollama (not running, 127.0.0.1:11434)"),
         "{out}"
     );
 }
@@ -242,7 +242,7 @@ async fn the_test_asks_first_and_never_sends_the_old_servers_key() {
     let (result, out) = run_scripted(&config, &environment(&tmp, false), &script).await;
     result.unwrap();
     assert!(out.contains("Test the connection now?"), "{out}");
-    assert!(out.contains("and no text of yours"), "{out}");
+    assert!(out.contains("and none of your text"), "{out}");
     assert!(!out.contains("sk-synthetic-old"), "{out}");
     assert!(out.contains("no key · test passed"), "{out}");
     let requests = server.received_requests().await.unwrap();

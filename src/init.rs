@@ -207,7 +207,8 @@ pub async fn run_init_with(
     env: &InitEnvironment,
 ) -> anyhow::Result<()> {
     let color = p.color;
-    let existing_file = config_path.exists();
+    // An empty file has nothing to keep, so it is set up like a new one.
+    let existing_file = std::fs::metadata(config_path).is_ok_and(|meta| meta.len() > 0);
     let mut document = match ConfigDocument::open(config_path) {
         Ok(document) => document,
         Err(err) => {
@@ -233,16 +234,9 @@ pub async fn run_init_with(
     )?;
 
     if existing_file {
-        writeln!(
-            p.out,
-            "   {}",
-            style::amber(
-                color,
-                &format!(
-                    "{} already exists. Saving changes only the settings you answer differently; its comments and other settings stay as they are.",
-                    config_path.display()
-                )
-            )
+        p.say(
+            "This file already exists. Saving changes only the settings you answer differently; its comments and other settings stay as they are.",
+            style::amber,
         )?;
         if p.confirm("   Update it? [y/N]", false)? != Some(true) {
             writeln!(p.out, "No changes written.")?;
@@ -252,13 +246,9 @@ pub async fn run_init_with(
     }
 
     let taskwarrior_needs_setup = report_taskwarrior(p, &env.taskwarrior)?;
-    writeln!(
-        p.out,
-        "   {}",
-        style::dim(
-            color,
-            "Enter keeps the value in [brackets] · Esc goes back · Ctrl+C cancels without saving"
-        )
+    p.say(
+        "Enter keeps the value in [brackets] · Esc goes back · Ctrl+C cancels without saving",
+        style::dim,
     )?;
 
     let configured = PerServer {
@@ -380,13 +370,9 @@ fn next_steps(p: &mut Prompter<'_>, env: &InitEnvironment, mode: Mode) -> io::Re
             )?;
         }
     }
-    writeln!(
-        p.out,
-        "   {}",
-        style::dim(
-            color,
-            "More: `taskvoice install shell`, `install hotkey`, `install kitty`, `install tmux`."
-        )
+    p.say(
+        "More: `taskvoice install shell`, `install hotkey`, `install kitty`, `install tmux`.",
+        style::dim,
     )
 }
 
@@ -455,12 +441,13 @@ impl Wizard<'_, '_> {
     }
 
     fn note(&mut self, text: &str) -> io::Result<()> {
-        writeln!(self.p.out, "   {}", style::dim(self.p.color, text))
+        self.p.say(text, style::dim)
     }
 
     fn taskwarrior(&mut self) -> io::Result<Nav> {
+        self.note("Taskwarrior can create it after saving; it asks you first.")?;
         let Some(yes) = self.p.confirm(
-            "   Let Taskwarrior create its configuration file after saving? It asks you first [Y/n]",
+            "   Let Taskwarrior create its configuration file? [Y/n]",
             true,
         )?
         else {
@@ -544,13 +531,11 @@ impl Wizard<'_, '_> {
             if preset.model(s).is_none() || running {
                 continue;
             }
+            let host = servers::host_and_port(preset.base_url);
             let where_ = if preset.cloud {
-                format!("cloud · {}", diagnostic_origin(preset.base_url))
+                format!("cloud, {host}")
             } else {
-                format!(
-                    "this computer · {} · not running now",
-                    diagnostic_origin(preset.base_url)
-                )
+                format!("not running, {host}")
             };
             options.push((format!("{} ({where_})", preset.label), Choice::Preset(i)));
         }
@@ -757,13 +742,10 @@ impl Wizard<'_, '_> {
                 ProviderSection::Asr => "one second of silence",
                 ProviderSection::Llm => "a one-line test prompt",
             };
-            let Some(yes) = self.p.confirm(
-                &format!(
-                    "   Test the connection now? It sends {what} to {origin} with the key you chose, and no text of yours [Y/n]"
-                ),
-                true,
-            )?
-            else {
+            self.note(&format!(
+                "The test sends {what} to {origin} with the key you chose, and none of your text."
+            ))?;
+            let Some(yes) = self.p.confirm("   Test the connection now? [Y/n]", true)? else {
                 return Ok(Nav::Back);
             };
             if !yes {
@@ -780,11 +762,10 @@ impl Wizard<'_, '_> {
         *self.d.tests.get_mut(s) = Some(result.clone());
         match result {
             TestResult::Passed(summary) => {
-                writeln!(
-                    self.p.out,
-                    "   {} {}",
-                    style::green(self.p.color, "✓"),
-                    sanitize_display_text(&summary)
+                let mark = style::green(self.p.color, "✓");
+                self.p.say(
+                    &format!("{mark} {}", sanitize_display_text(&summary)),
+                    plain,
                 )?;
                 Ok(if found_here {
                     Nav::Pass(next)
@@ -793,19 +774,18 @@ impl Wizard<'_, '_> {
                 })
             }
             TestResult::Failed { summary, next_step } => {
-                writeln!(
-                    self.p.out,
-                    "   {} {}",
-                    style::amber(self.p.color, "✗"),
-                    sanitize_display_text(&summary)
+                let mark = style::amber(self.p.color, "✗");
+                self.p.say(
+                    &format!("{mark} {}", sanitize_display_text(&summary)),
+                    plain,
                 )?;
                 if let Some(step) = next_step {
                     self.note(&format!("To fix: {}", sanitize_display_text(&step)))?;
                 }
-                let Some(keep) = self.p.confirm(
-                    "   Keep these settings anyway? n chooses the server again [Y/n]",
-                    true,
-                )?
+                self.note("Keep them anyway, or answer n to choose the server again.")?;
+                let Some(keep) = self
+                    .p
+                    .confirm("   Keep these settings anyway? [Y/n]", true)?
                 else {
                     return Ok(Nav::Back);
                 };
@@ -831,7 +811,7 @@ impl Wizard<'_, '_> {
             current.clear();
         }
         let Some(lang) = self.p.ask(
-            "   Spoken language hint (e.g. en, de; blank lets the server detect it)",
+            "   Spoken language (e.g. en, de; blank: detected)",
             &current,
         )?
         else {
@@ -871,7 +851,7 @@ impl Wizard<'_, '_> {
             .clone()
             .unwrap_or_else(|| "default".into());
         let Some(device) = self.p.ask_valid(
-            "   Device number or name ('default' for the system default)",
+            "   Device (number, name or 'default')",
             &current,
             |answer| parse_device_choice(answer, &devices),
         )?
@@ -927,11 +907,12 @@ impl Wizard<'_, '_> {
     }
 
     fn kitty_keys(&mut self) -> io::Result<Nav> {
+        self.note(&format!(
+            "Kitty overlay keys: {}; any you already use are skipped.",
+            install::kitty_keys()
+        ))?;
         let Some(yes) = self.p.confirm(
-            &format!(
-                "   Append Kitty overlay keys ({}, skipping any you already use) to kitty.conf after saving? [y/N]",
-                install::kitty_keys()
-            ),
+            "   Append them to kitty.conf after saving? [y/N]",
             self.d.install_kitty,
         )?
         else {
@@ -981,7 +962,7 @@ impl Wizard<'_, '_> {
             ));
         }
         for (name, value) in rows {
-            writeln!(self.p.out, "   {:<16}{value}", format!("{name}:"))?;
+            self.p.say_row(name, &value)?;
         }
         let Some(save) = self.p.confirm("   Save these settings? [Y/n]", true)? else {
             return Ok(Nav::Back);
@@ -1013,10 +994,14 @@ impl Wizard<'_, '_> {
     }
 }
 
+/// Text as it is, for [`Prompter::say`] with marks painted in already.
+fn plain(_color: bool, text: &str) -> String {
+    text.to_string()
+}
+
 /// Say whether Taskwarrior is installed and ready. A missing one does not stop the setup.
 /// Returns whether Taskwarrior is installed but has no configuration file yet.
 fn report_taskwarrior(p: &mut Prompter<'_>, tw: &TaskwarriorClient) -> io::Result<bool> {
-    let color = p.color;
     let (text, needs_setup) = match tw.version() {
         Ok(version) => {
             let at = tw
@@ -1025,10 +1010,9 @@ fn report_taskwarrior(p: &mut Prompter<'_>, tw: &TaskwarriorClient) -> io::Resul
                 .unwrap_or_default();
             match tw.check_ready() {
                 Ok(()) => {
-                    writeln!(
-                        p.out,
-                        "   {}",
-                        style::dim(color, &format!("Taskwarrior: task {version}{at} (ready)"))
+                    p.say(
+                        &format!("Taskwarrior: task {version}{at} (ready)"),
+                        style::dim,
                     )?;
                     return Ok(false);
                 }
@@ -1061,7 +1045,7 @@ fn report_taskwarrior(p: &mut Prompter<'_>, tw: &TaskwarriorClient) -> io::Resul
             false,
         ),
     };
-    writeln!(p.out, "   {}", style::amber(color, &text))?;
+    p.say(&text, style::amber)?;
     Ok(needs_setup)
 }
 
@@ -1188,15 +1172,11 @@ fn ask_auth(
     } else {
         "Enter saves no key"
     };
-    writeln!(
-        p.out,
-        "   {}",
-        style::dim(
-            p.color,
-            &format!(
-                "Key: the name of an environment variable that holds it, or the key itself (not shown as you type). {blank}; 'none' removes it."
-            )
-        )
+    p.say(
+        &format!(
+            "Key: the name of an environment variable that holds it, or the key itself (not shown as you type). {blank}; 'none' removes it."
+        ),
+        style::dim,
     )?;
     let Some(answer) = p.ask_secret("   API key", &default)? else {
         return Ok(None);
