@@ -1,7 +1,7 @@
 //! Review on a terminal: the cards, the keys that change them, the fields opened in place with
 //! Tab, undo with `u`, and the round trip through the editor with `e`.
 
-use super::super::editor::edit_items_in_editor;
+use super::super::editor::{DraftEntry, edit_items_in_editor};
 use super::super::workspace::{pin_resolvable_targets, pin_review_targets};
 use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
 use super::fields::{apply_field, field_hint, field_input};
@@ -649,14 +649,22 @@ impl<'a> Session<'a> {
         self.offer_spelling(&before.description, &after);
     }
 
-    /// `e`: every item and the transcript in the editor. Cards that come back unchanged keep
-    /// what Review knew about them; skips start over.
+    /// `e`: every item, its skip mark and the transcript in the editor. Cards that come back
+    /// unchanged keep what Review knew about them.
     fn edit_in_editor(&mut self) {
         let cfg = self.request.cfg;
-        let items: Vec<StructuredItem> = self.cards.iter().map(|card| card.item.clone()).collect();
+        let entries: Vec<DraftEntry> = self
+            .cards
+            .iter()
+            .map(|card| DraftEntry {
+                item: &card.item,
+                skipped: card.skipped,
+                target: card.target.as_ref(),
+            })
+            .collect();
         match edit_items_in_editor(
             self.request.state_dir,
-            &items,
+            &entries,
             self.transcript.as_deref(),
             cfg.behavior.annotate_transcript,
             &cfg.behavior.default_due_time,
@@ -671,14 +679,16 @@ impl<'a> Session<'a> {
                 }
                 self.transcript = edited.transcript;
                 self.base_opts.raw_transcript = self.attached_transcript();
-                let returned = edited.items.into_iter().map(|item| (item, false)).collect();
+                let mut items = edited.items;
+                let unresolved = pin_resolvable_targets(&mut items, self.request.open_tasks);
+                let returned = items.into_iter().zip(edited.skipped).collect();
                 let before = std::mem::take(&mut self.cards);
                 self.cards = after_editor(
                     &before,
                     returned,
+                    &unresolved,
                     &opts,
-                    self.request.open_tasks,
-                    self.request.recent_findings,
+                    (self.request.open_tasks, self.request.recent_findings),
                 );
                 self.view.clamp_selection(self.cards.len());
                 self.notice = None;

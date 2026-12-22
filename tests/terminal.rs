@@ -1266,3 +1266,45 @@ fn a_twice_updates_the_matching_open_task_instead() {
     assert_eq!(tasks[0]["description"], "Rerun the baseline with seed 42");
     assert_eq!(tasks[0]["priority"], "H");
 }
+
+/// P1, UX-30: the editor gets the skip marks, and cards that come back unchanged keep their skip
+/// and the changes made in Review; `u` brings back the cards from before the editor.
+#[test]
+fn the_editor_round_trip_keeps_skips_and_card_changes() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    write(
+        env.repo.join("editor.sh"),
+        "grep -q 'skip = true' \"$1\" || exit 1\n\
+         sed 's/Third draft/Third final/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    )
+    .unwrap();
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"First draft"},{"kind":"todo","description":"Second draft"},{"kind":"todo","description":"Third draft"}"#,
+        "Third draft",
+    );
+    term.master().write_all(b" ").unwrap();
+    term.wait_until("Saves 2 of 3 items.");
+    term.master().write_all(b"j\t\x15Second plan\r").unwrap();
+    term.wait_until("was “Second draft”");
+    term.master().write_all(b"e").unwrap();
+    let back = term.wait_until("Third final");
+    assert!(back.contains("Saves 2 of 3 items."), "{back}");
+    assert!(back.contains("was “Second draft”"), "{back}");
+    term.master().write_all(b"u").unwrap();
+    term.wait_until("Third draft");
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("Third final");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let mut titles: Vec<String> = env
+        .export()
+        .iter()
+        .map(|task| task["description"].as_str().unwrap().to_string())
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["Second plan", "Third final"]);
+}

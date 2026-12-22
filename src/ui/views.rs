@@ -41,9 +41,9 @@ pub use lists::{
     today_viewport_rows,
 };
 pub use review::{
-    CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, render_review_help,
-    render_review_selection, render_transcript_overlay, review_transcript_is_cut,
-    review_visible_cards,
+    CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, kind_label,
+    render_review_help, render_review_selection, render_transcript_overlay,
+    review_transcript_is_cut, review_visible_cards,
 };
 pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
 pub(crate) use text::{

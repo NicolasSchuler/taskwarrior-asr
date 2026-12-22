@@ -349,17 +349,17 @@ impl CardExtras {
 /// The cards after the editor returned `edited` (each with its `skip` mark from the draft): a
 /// card whose item came back unchanged at the same place keeps everything Review knew about it
 /// (its proposal, merge and hint); a changed item at the same place, of the same kind and target,
-/// keeps its proposal so the card still shows `old → new`; anything else is a new proposal. Every
-/// target was pinned by the editor, so none is unresolved.
+/// keeps its proposal so the card still shows `old → new`; anything else is a new proposal.
+/// `unresolved` lists the items whose target is not open (only a skipped item may keep one).
 pub(crate) fn after_editor(
     before: &[ReviewCard],
     edited: Vec<(StructuredItem, bool)>,
+    unresolved: &[usize],
     opts: &CommitOptions,
-    open_tasks: &[TwTask],
-    recent_findings: &[TwTask],
+    (open_tasks, recent_findings): (&[TwTask], &[TwTask]),
 ) -> Vec<ReviewCard> {
     let items: Vec<StructuredItem> = edited.iter().map(|(item, _)| item.clone()).collect();
-    let mut fresh = ReviewCard::deal(items, &[], open_tasks, recent_findings);
+    let mut fresh = ReviewCard::deal(items, unresolved, open_tasks, recent_findings);
     for (at, (card, (item, skip))) in fresh.iter_mut().zip(edited).enumerate() {
         card.skipped = skip;
         let Some(old) = before.get(at) else {

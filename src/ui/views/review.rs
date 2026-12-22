@@ -8,7 +8,7 @@ mod keys;
 #[cfg(test)]
 mod tests;
 
-pub use card::{CardView, ReviewTargetInfo};
+pub use card::{CardView, ReviewTargetInfo, kind_label};
 pub use form::{CardField, FormView};
 pub use keys::render_review_help;
 

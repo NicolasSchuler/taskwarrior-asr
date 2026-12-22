@@ -71,6 +71,19 @@ pub(super) fn badge(kind: ItemKind, color: bool) -> String {
     }
 }
 
+/// The label of a kind in words, as the badges and plain Review write it.
+pub fn kind_label(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Todo => "TODO",
+        ItemKind::Finding => "FINDING",
+        ItemKind::Complete => "DONE",
+        ItemKind::Update => "EDIT",
+        ItemKind::Annotate => "NOTE",
+        ItemKind::Start => "START",
+        ItemKind::Stop => "STOP",
+    }
+}
+
 /// `#12` for a target with a working ID, else the first 8 characters of the UUID in brackets;
 /// empty for a new task.
 pub(super) fn target_label(item: &StructuredItem, info: Option<&ReviewTargetInfo>) -> String {

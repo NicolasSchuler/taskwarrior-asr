@@ -1360,7 +1360,7 @@ description = ""
 
 #[test]
 fn editable_draft_includes_and_roundtrips_raw_transcript() {
-    let items = vec![StructuredItem {
+    let items = [StructuredItem {
         kind: ItemKind::Todo,
         description: "Run final eval".into(),
         target: None,
@@ -1371,18 +1371,19 @@ fn editable_draft_includes_and_roundtrips_raw_transcript() {
         tags: vec!["eval".into()],
     }];
 
+    let entries: Vec<_> = items.iter().map(DraftEntry::of).collect();
     let rendered = format_editable_draft(
-        &items,
+        &entries,
         Some("Remember to run the final eval by Saturday"),
         true,
     )
     .unwrap();
     assert!(rendered.contains("transcript = \"Remember to run the final eval by Saturday\""));
     assert!(rendered.contains("[[items]]"));
-    // The kind list is built from `ItemKind`; it reads as it did when it was written by hand.
+    // The kind list is built from `ItemKind`, with `done` as the CLI and Review say it (UX-30).
     assert!(rendered.starts_with(
         "# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
-         # kind = \"todo\" | \"finding\" | \"complete\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n"
+         # kind = \"todo\" | \"finding\" | \"done\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n"
     ));
 
     let parsed = parse_edited_document(&rendered, "23:59:59").unwrap();
@@ -1401,8 +1402,74 @@ fn editable_draft_includes_and_roundtrips_raw_transcript() {
     assert_eq!(parsed_cleared.transcript, None);
 
     // When no transcript exists (e.g. meeting review), `transcript` is omitted.
-    let no_tx = format_editable_draft(&items, None, true).unwrap();
+    let no_tx = format_editable_draft(&entries, None, true).unwrap();
     assert!(!no_tx.contains("transcript ="));
+}
+
+/// UX-30: the draft names a target by its working ID with the task's title beside it, says
+/// `done` for completing a task, marks skipped items, and reads all of it back.
+#[test]
+fn the_editor_draft_names_targets_and_marks_skipped_items() {
+    let uuid = "8045d1d7-aaaa-4bbb-8ccc-dddddddddddd";
+    let done = StructuredItem {
+        kind: ItemKind::Complete,
+        description: String::new(),
+        target: Some(uuid.into()),
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    };
+    let todo = StructuredItem {
+        kind: ItemKind::Todo,
+        description: "Buy a present".into(),
+        target: None,
+        ..done.clone()
+    };
+    let figures = crate::ui::views::ReviewTargetInfo {
+        id: Some(5),
+        description: "Prepare figures".into(),
+    };
+    let entries = [
+        DraftEntry {
+            item: &done,
+            skipped: false,
+            target: Some(&figures),
+        },
+        DraftEntry {
+            item: &todo,
+            skipped: true,
+            target: None,
+        },
+    ];
+    let rendered = format_editable_draft(&entries, None, true).unwrap();
+    assert!(
+        rendered.contains("# 1. DONE #5 Prepare figures\n[[items]]\nkind = \"done\"\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("target = \"#5\"  # Prepare figures\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("# 2. TODO Buy a present (skipped)\n"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("skip = true"), "{rendered}");
+    assert!(!rendered.contains(uuid), "{rendered}");
+
+    let parsed = parse_edited_document(&rendered, "23:59:59").unwrap();
+    assert_eq!(parsed.items[0].kind, ItemKind::Complete);
+    assert_eq!(parsed.items[0].target.as_deref(), Some("5"));
+    assert_eq!(parsed.skipped, [false, true]);
+    let unmarked = rendered.replace("skip = true\n", "");
+    assert_eq!(
+        parse_edited_document(&unmarked, "23:59:59")
+            .unwrap()
+            .skipped,
+        [false, false]
+    );
 }
 
 #[test]

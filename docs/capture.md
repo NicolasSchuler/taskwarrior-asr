@@ -134,6 +134,24 @@ If a change corrected a misheard name or term, for example “Laura” to “LoR
 2. Change any field or kind, delete items, or add new ones. To omit the [transcript annotation](#transcript-annotations), clear the `transcript` field.
 3. Save and close the editor. Review shows the edited items; <kbd>u</kbd> brings back the items as they were before.
 
+Each item starts with a comment that numbers and names it like its card. A change to an existing task names it by its number, with its title beside it, and completing a task is `kind = "done"`. A skipped item carries `skip = true`: delete that line to bring it back, or add it to skip another. Items you did not change come back with their skips and the changes you made in Review.
+
+```toml
+# 1. DONE #5 Prepare figures
+[[items]]
+kind = "done"
+description = "sent to the editor"
+target = "#5"  # Prepare figures
+tags = []
+
+# 2. TODO Buy a present (skipped)
+[[items]]
+kind = "todo"
+description = "Buy a present"
+tags = []
+skip = true
+```
+
 Here too, if your edit corrected a misheard name or term, press <kbd>m</kbd> to remember its spelling.
 
 The model can change only tasks included in the prompt it received. The same restriction applies to a repaired reply. In the editor you can target any open task in the current Review snapshot. Taskvoice resolves a working ID to its UUID before confirmation, so renumbering cannot redirect the action. It checks the task status and project again before writing.
