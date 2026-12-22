@@ -135,16 +135,16 @@ pub fn run_toggle(
 
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, true, true);
     let exe = std::env::current_exe()?;
-    let mut cmd = capture_worker_command(
-        &exe,
+    let mut cmd = capture_worker_command(&WorkerLaunch {
+        exe: &exe,
         config_path,
-        ctx.project.as_deref(),
-        cfg.behavior.auto_detect_repo,
+        project: ctx.project.as_deref(),
+        auto_detect_repo: cfg.behavior.auto_detect_repo,
         notify_enabled,
         capture,
         cwd,
-        &pid_file,
-    );
+        pid_file: &pid_file,
+    });
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
     wait_for_startup(&mut child, state_dir, MIC_READY_WAIT)?;
@@ -301,21 +301,38 @@ pub(super) fn worker_exited_early_error(
     }
 }
 
+/// What a press passes on to the worker it starts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorkerLaunch<'a> {
+    /// This executable.
+    pub(crate) exe: &'a Path,
+    /// `--config`, when one was given.
+    pub(crate) config_path: Option<&'a Path>,
+    /// The project the press resolved, passed as `--project`.
+    pub(crate) project: Option<&'a str>,
+    /// `false` passes `--no-project` when no project was resolved.
+    pub(crate) auto_detect_repo: bool,
+    pub(crate) notify_enabled: bool,
+    pub(crate) capture: WorkerCapture<'a>,
+    pub(crate) cwd: &'a Path,
+    pub(crate) pid_file: &'a Path,
+}
+
 /// The command `toggle` starts the background worker with: arguments, environment and detached
 /// stdio. Everything that shapes a capture is forwarded here, so a new global flag in
 /// `src/cli.rs` that matters to the worker must be added here too. The per-invocation
 /// instructions travel in [`WORKER_INSTRUCTIONS_ENV`], never on the command line.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn capture_worker_command(
-    exe: &Path,
-    config_path: Option<&Path>,
-    project: Option<&str>,
-    auto_detect_repo: bool,
-    notify_enabled: bool,
-    capture: WorkerCapture<'_>,
-    cwd: &Path,
-    pid_file: &Path,
-) -> Command {
+pub(crate) fn capture_worker_command(launch: &WorkerLaunch<'_>) -> Command {
+    let WorkerLaunch {
+        exe,
+        config_path,
+        project,
+        auto_detect_repo,
+        notify_enabled,
+        capture,
+        cwd,
+        pid_file,
+    } = *launch;
     let mut cmd = Command::new(exe);
     if let Some(cfg_p) = config_path {
         cmd.arg("--config").arg(cfg_p);

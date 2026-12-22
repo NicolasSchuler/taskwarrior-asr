@@ -272,21 +272,21 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
             // `toggle` forwards its `--instructions` in the environment (see
             // `toggle::launcher::capture_worker_command`), never on the command line.
             let forwarded_instructions = env::var(toggle::WORKER_INSTRUCTIONS_ENV).ok();
-            toggle::run_capture_worker(
-                &cfg,
-                &state,
-                effective_cwd,
-                cli.project.as_deref(),
-                toggle::WorkerCapture {
+            toggle::run_capture_worker(toggle::WorkerRun {
+                cfg: &cfg,
+                state_dir: &state,
+                cwd: effective_cwd,
+                explicit_project: cli.project.as_deref(),
+                capture: toggle::WorkerCapture {
                     instructions: cli
                         .instructions
                         .as_deref()
                         .or(forwarded_instructions.as_deref()),
                     allow_fallback: cli.allow_fallback,
                 },
-                args.pid_file.as_deref(),
+                pid_file: args.pid_file.as_deref(),
                 notify_enabled,
-            )
+            })
             .await
         }
         Some(Command::Ask(args)) => run_ask_flow(request, output, args).await.map(|_| ()),

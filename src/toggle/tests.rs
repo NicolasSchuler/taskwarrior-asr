@@ -1,6 +1,7 @@
 //! Tests of the launcher, the worker and its pipeline.
 
 use super::launcher::*;
+use super::pipeline::*;
 use super::worker::*;
 use super::*;
 use crate::application::capture::NOTHING_HEARD_TITLE;
@@ -155,19 +156,19 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
             .collect()
     };
 
-    let cmd = capture_worker_command(
+    let cmd = capture_worker_command(&WorkerLaunch {
         exe,
-        Some(Path::new("/cfg/config.toml")),
-        Some("paper"),
-        true,
-        false,
-        WorkerCapture {
+        config_path: Some(Path::new("/cfg/config.toml")),
+        project: Some("paper"),
+        auto_detect_repo: true,
+        notify_enabled: false,
+        capture: WorkerCapture {
             instructions: Some("  focus on deadlines  "),
             allow_fallback: false,
         },
         cwd,
-        pid,
-    );
+        pid_file: pid,
+    });
     assert_eq!(cmd.get_program(), exe.as_os_str());
     assert_eq!(
         args(&cmd),
@@ -192,19 +193,19 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
     assert_eq!(cmd.get_envs().count(), 1);
 
     // Without instructions an inherited value is removed, not passed on.
-    let cmd = capture_worker_command(
+    let cmd = capture_worker_command(&WorkerLaunch {
         exe,
-        None,
-        None,
-        false,
-        true,
-        WorkerCapture {
+        config_path: None,
+        project: None,
+        auto_detect_repo: false,
+        notify_enabled: true,
+        capture: WorkerCapture {
             instructions: Some("  "),
             allow_fallback: true,
         },
         cwd,
-        pid,
-    );
+        pid_file: pid,
+    });
     assert_eq!(
         args(&cmd),
         [
@@ -272,6 +273,19 @@ fn assert_stopped_by_sigterm(child: &mut std::process::Child) {
 }
 
 #[cfg(unix)]
+/// A worker started for project `paper` in `state` (also its directory), without notifications.
+fn worker_run<'a>(cfg: &'a Config, state: &'a Path) -> WorkerRun<'a> {
+    WorkerRun {
+        cfg,
+        state_dir: state,
+        cwd: state,
+        explicit_project: Some("paper"),
+        capture: WorkerCapture::default(),
+        pid_file: None,
+        notify_enabled: false,
+    }
+}
+
 #[tokio::test]
 async fn worker_without_stop_signal_handlers_stops_before_the_microphone_opens() {
     let tmp = TempDir::new().unwrap();
@@ -280,13 +294,7 @@ async fn worker_without_stop_signal_handlers_stops_before_the_microphone_opens()
     cfg.behavior.auto_detect_repo = false;
     FAIL_SIGNAL_REGISTRATION.with(|fail| fail.set(true));
     let result = run_capture_worker_with(
-        &cfg,
-        state,
-        state,
-        Some("paper"),
-        WorkerCapture::default(),
-        None,
-        false,
+        worker_run(&cfg, state),
         || -> Result<AudioCapture, crate::audio::AudioError> {
             panic!("the microphone must not open without stop-signal handlers")
         },
@@ -337,31 +345,22 @@ async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
     cfg.behavior.record_metrics = true;
     cfg.behavior.auto_detect_repo = false;
     for fail_open in [true, false] {
-        let run = run_capture_worker_with(
-            &cfg,
-            state,
-            state,
-            Some("paper"),
-            WorkerCapture::default(),
-            None,
-            false,
-            || {
-                let PidState::Running(record) = inspect_pid_file(&pid, |p| p == std::process::id())
-                else {
-                    panic!("worker must publish its own PID before starting audio");
-                };
-                assert!(!record.mic_open && is_capture_lock_held(&lock));
-                if fail_open {
-                    return Err(crate::audio::AudioError::NoInputDevice);
-                }
-                send_stop_signal(std::process::id()).unwrap();
-                // Too short to enter transcription or touch Taskwarrior.
-                Ok(AudioCapture::without_device_for_tests(
-                    vec![0.0; 160],
-                    16_000,
-                ))
-            },
-        );
+        let run = run_capture_worker_with(worker_run(&cfg, state), || {
+            let PidState::Running(record) = inspect_pid_file(&pid, |p| p == std::process::id())
+            else {
+                panic!("worker must publish its own PID before starting audio");
+            };
+            assert!(!record.mic_open && is_capture_lock_held(&lock));
+            if fail_open {
+                return Err(crate::audio::AudioError::NoInputDevice);
+            }
+            send_stop_signal(std::process::id()).unwrap();
+            // Too short to enter transcription or touch Taskwarrior.
+            Ok(AudioCapture::without_device_for_tests(
+                vec![0.0; 160],
+                16_000,
+            ))
+        });
         let result = tokio::time::timeout(Duration::from_secs(5), run)
             .await
             .unwrap();
@@ -700,23 +699,20 @@ impl WorkerHarness {
         let mut log = WorkerLog::new(self.state());
         // As `run_capture_worker` does once the instructions are known.
         log.redact(INSTRUCTIONS);
-        process_worker_capture(
-            &self.cfg,
-            self.state(),
-            &self.ctx,
-            &self.origin,
-            &self.tw,
-            WorkerProviders {
-                providers: None,
-                warming: None,
-            },
-            audio,
-            "Test Microphone",
-            RunMetrics::new("toggle"),
-            &mut log,
-            self.allow_fallback,
-        )
-        .await
+        let job = WorkerJob {
+            cfg: &self.cfg,
+            state_dir: self.state(),
+            ctx: &self.ctx,
+            origin: &self.origin,
+            tw: &self.tw,
+            device_name: "Test Microphone",
+            allow_fallback: self.allow_fallback,
+        };
+        let clients = WorkerProviders {
+            providers: None,
+            warming: None,
+        };
+        process_worker_capture(job, clients, audio, RunMetrics::new("toggle"), &mut log).await
     }
 
     async fn run(&self) -> (WorkerNotice, anyhow::Result<()>) {

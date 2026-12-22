@@ -7,7 +7,8 @@
 //! desktop notifications and [`crate::worker_log`] only: its stdio is `/dev/null`.
 //!
 //! `launcher` handles a press (stop the running worker or start one); `worker` is the background
-//! process (stop signals, `capture.lock`, the microphone) and what it does with a recording.
+//! process (stop signals, `capture.lock`, the microphone); `pipeline` is what it does with a
+//! recording: transcribe, structure, then commit or keep the capture for `taskvoice retry`.
 //! This file holds what both sides read: the PID record and the lock and PID file paths.
 //!
 //! Files in the state directory owned here:
@@ -22,12 +23,13 @@
 //! [`crate::capture_commit::commit_capture`] like every other flow.
 
 mod launcher;
+mod pipeline;
 #[cfg(test)]
 mod tests;
 mod worker;
 
 pub use launcher::run_toggle;
-pub use worker::run_capture_worker;
+pub use worker::{WorkerRun, run_capture_worker};
 
 use std::fs;
 use std::path::{Path, PathBuf};
