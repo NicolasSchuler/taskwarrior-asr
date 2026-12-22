@@ -29,7 +29,7 @@ use crate::context::{
     REPO_SETTINGS_FILE, RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions,
     detect_git_root, repo_trust, revoke, take_withheld,
 };
-use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::ui::{UiContext, reveal_hidden_characters, sanitize_display_text, style};
 use crate::{ConfirmationRequired, split_editor_command, worker_log};
 
 /// Run `taskvoice config <action>` on the file named by `--config` / `TASKVOICE_CONFIG`, else
@@ -529,7 +529,8 @@ fn list_decisions(state: &Path, cli: &Cli, ui: UiContext) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The text `trust` would send, as the user approves it: every line, sanitized.
+/// The text `trust` would send, as the user approves it: every line, with nothing left out
+/// ([`reveal_hidden_characters`]), because a model also reads what a terminal would not show.
 fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
     let file = sanitize_display_text(&display_path(&trust.file));
     let mut text = match trust.status {
@@ -538,13 +539,19 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
         ),
         _ => format!("{file} adds this text to what taskvoice sends to your models:\n"),
     };
+    let mut any_hidden = false;
+    let mut reveal = |raw: &str| {
+        let (shown, hidden) = reveal_hidden_characters(raw);
+        any_hidden |= hidden;
+        shown
+    };
     if let Some(instructions) = &trust.text.instructions {
         text.push_str("  instructions, for the language model:\n");
         for line in instructions.lines() {
             text.push_str(&format!(
                 "    {} {}\n",
                 style::dim(ui.color, "│"),
-                sanitize_display_text(line)
+                reveal(line)
             ));
         }
     }
@@ -553,10 +560,16 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
             .text
             .vocabulary
             .iter()
-            .map(|term| sanitize_display_text(term))
+            .map(|term| reveal(term))
             .collect();
         text.push_str("  vocabulary, for speech-to-text and the language model:\n");
         text.push_str(&format!("    {}\n", terms.join(", ")));
+    }
+    if any_hidden {
+        text.push_str(&format!(
+            "{} This text contains hidden characters, shown here as codes like \\u{{200b}}. Your terminal would not show them, but a model reads them.\n",
+            style::amber(ui.color, "⚠")
+        ));
     }
     text.push_str(
         "A repository's text can steer how your captures become tasks: approve it only if you trust the repository.\n",

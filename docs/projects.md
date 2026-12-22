@@ -108,7 +108,7 @@ instructions = "Keep task descriptions short."
 
 - An interactive capture in the repository (`taskvoice`, `record`, `text`, `ask` or a new `meeting`) shows the text once and asks `[y/N]`. Yes sends it from then on. Any other answer leaves it out and is remembered, so it does not ask again. If you close the prompt without answering, this run leaves it out and the next one asks again.
 - Every other run leaves the text out and says so once, naming the command that approves it. That covers `--yes`, `--json`, piped input, `retry`, `meeting reprocess` and the hotkey (whose notice goes to its [log](troubleshooting.md#the-hotkey-does-nothing-or-its-capture-fails)). Text you declined is left out without a notice.
-- `taskvoice trust` shows this repository's text and asks. Pass a path for another repository, `--yes` to approve without asking, `--list` to see every decision, and `--revoke` to withdraw one.
+- `taskvoice trust` shows this repository's text and asks. Hidden characters, which a model reads but a terminal does not show, appear as codes such as `\u{200b}`. Pass a path for another repository, `--yes` to approve without asking, `--list` to see every decision, and `--revoke` to withdraw one.
 - When you change `instructions` or `vocabulary`, taskvoice asks again. Changing other keys does not.
 - `taskvoice doctor` lists text that waits for a decision in its Configuration row.
 - The MCP server never sends repository text to a model.
