@@ -44,6 +44,12 @@ The new digest also matched the ordered task and finding UUIDs from a full expor
 
 Two component measurements help explain the changes to Review and receipt rendering. After checking that the hints matched, timing ten proposals against 1,000 open tasks gave medians of 42.7 ms before and 3.2 ms after across 11 paired samples. Preparing the badge from a log with 5,000 records took 6.8 ms before and 0.4 ms after across 17 paired samples. For 20 records both paths took about 0.02 ms. JSON receipts skip this work.
 
+### TLS provider
+
+HTTPS goes through `reqwest` with `rustls` and its default cryptography, `aws-lc-rs`. A December 2026 comparison with `ring` on Apple Silicon (Rust 1.100, two build jobs, without `sccache`, alternating builds) measured a stripped release binary of 8.9 MB with `aws-lc-rs` and 7.5 MB with `ring`, 1.4 MB or 16 % smaller. Whole clean builds varied from 114 to 336 seconds with machine load, so they gave no usable comparison; per crate, `aws-lc-sys` took 35 to 39 seconds against 5 to 11 seconds for `ring`, about 30 seconds per clean build. Both are inside the licences allowed by [deny.toml](../deny.toml) and need at most Rust 1.71, both work on macOS and Linux, and both compile C, so neither makes the build C-free.
+
+taskvoice keeps `aws-lc-rs`. With it, `rustls` offers the post-quantum key exchange X25519MLKEM768 by default, while `rustls` 0.23 marks its `ring` provider as deprecated for lacking post-quantum support. Switching would also need the provider installed by hand before the first client, because `reqwest` without a built-in provider panics otherwise. 1.4 MB and half a minute per clean build do not outweigh that.
+
 ## Test feedback
 
 The Today listing test now seeds 14 tasks in one native import and uses the CLI to add one ready and one waiting task. The isolated test took a median of 2.89 seconds before and 0.56 seconds after across five paired runs with warm binaries.
