@@ -6,10 +6,12 @@ use std::error::Error as StdError;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
+// The standard clock, except in tests that pause tokio's.
+use tokio::time::Instant;
 
 /// Build a shared HTTP client with a short TCP connect timeout so ASR and LLM requests
 /// reuse TLS sessions and keep-alive connections across the pipeline. Transcription and chat
@@ -680,7 +682,9 @@ pub(crate) mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), MAX_ATTEMPTS);
     }
 
-    #[tokio::test]
+    /// On tokio's paused clock, which only moves when every task waits for it: the elapsed time
+    /// is the time the retries waited, however busy the machine is.
+    #[tokio::test(start_paused = true)]
     async fn retries_never_wait_past_the_deadline_or_beyond_the_retry_after_cap() {
         // A Retry-After that would end after the deadline is not waited for.
         let started = Instant::now();
@@ -696,7 +700,7 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(result, Err(1));
-        assert!(started.elapsed() < Duration::from_millis(300));
+        assert_eq!(started.elapsed(), Duration::ZERO);
 
         // Nor is one longer than the cap, however long the deadline.
         let result: Result<(), u32> =
