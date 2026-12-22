@@ -2064,6 +2064,8 @@ fn the_list_of_keys_scrolls_in_a_window_too_small_for_it() {
     let mut term = Terminal::launch(env.cmd().arg("today"));
     term.wait_until("Send draft");
     term.resize(40, 12);
+    // crossterm can hold a key back until the next one when it arrives together with a resize.
+    term.wait_until("Send draft");
     term.master().write_all(b"?").unwrap();
     let top = term.wait_until("↑/↓ scroll");
     assert!(top.contains("Today · keys"), "{top}");
