@@ -1467,6 +1467,67 @@ fn pause_and_resume_bring_back_the_note_the_task_and_what_changed() {
     }
 }
 
+/// Whether a file outside the repository exists cannot be learned from a code reference: an
+/// absolute path, a path leaving through `..` and a link in the repository that leads out are
+/// all refused with the same message, whether or not they name something, also by an agent on
+/// a server locked to the project.
+#[cfg(unix)]
+#[test]
+fn a_code_reference_outside_the_repository_reveals_nothing_about_it() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let outside = env._tmp.path().join("outside.txt");
+    let absent = env._tmp.path().join("absent.txt");
+    fs::write(&outside, "not in the repository\n").unwrap();
+    for (link, target) in [
+        ("there", outside.clone()),
+        ("nowhere", absent.clone()),
+        ("up", "../outside.txt".into()),
+        ("upmissing", "../absent.txt".into()),
+    ] {
+        std::os::unix::fs::symlink(target, env.repo.join(link)).unwrap();
+    }
+    let pairs = [
+        (outside.display().to_string(), absent.display().to_string()),
+        ("../outside.txt".to_owned(), "../absent.txt".to_owned()),
+        (
+            "src/../../outside.txt".to_owned(),
+            "src/../../absent.txt".to_owned(),
+        ),
+        ("there".to_owned(), "nowhere".to_owned()),
+        ("up".to_owned(), "upmissing".to_owned()),
+    ];
+    let cwd = env.repo.to_str().unwrap().to_owned();
+    let calls: Vec<(&str, Value)> = pairs
+        .iter()
+        .flat_map(|(exists, missing)| [exists, missing])
+        .map(|reference| {
+            (
+                "log_finding",
+                json!({"description": "Refused", "cwd": cwd, "refs": [reference]}),
+            )
+        })
+        .collect();
+    let mut command = env.cmd();
+    command.args(["mcp", "--lock-project", "paper.ablation"]);
+    let results = support::mcp_calls(command, "2025-11-25", &calls);
+    for (pair, answers) in pairs.iter().zip(results.chunks(2)) {
+        let [(exists, true), (missing, true)] = answers else {
+            panic!("{pair:?}: {answers:?}");
+        };
+        let exists = exists.to_string().replace(&pair.0, "REF");
+        let missing = missing.to_string().replace(&pair.1, "REF");
+        assert_eq!(exists, missing, "{pair:?}");
+        assert!(exists.contains("outside the repository"), "{exists}");
+    }
+    assert!(env.export().is_empty());
+}
+
 /// Characters that reorder text on screen (and line separators) are not stored with a new task.
 /// A task stored with them before is still found by its words, completed and undone without a
 /// change to its text; the Markdown brief leaves them out, and JSON output escapes C1 controls
