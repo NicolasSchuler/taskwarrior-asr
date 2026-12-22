@@ -26,7 +26,7 @@ Check `scope` and the `ready` array. For example, an empty project called `unuse
 
 ## Output modes
 
-- `--plain` turns off animations and color and gives line-oriented output. On a terminal, Review becomes a `Commit? [Y/n]` prompt ([Keyboard reference](keys.md)).
+- `--plain` turns off animations and color and gives line-oriented output. On a terminal, Review becomes a `Commit? [Y/n/e]` prompt ([Keyboard reference](keys.md#plain-mode)). `ui.plain = true` in the config file, or `TASKVOICE_PLAIN=1`, makes it permanent.
 - `NO_COLOR` set to any value turns off color. `--json` does too.
 - Color is only used on streams that are terminals, so piped output never contains escape codes.
 - Color uses the terminal's default text color and its 16 standard colors, so it follows the terminal's light or dark theme. Colored accents are never bold, so terminals that show bold text in bright colors keep them readable on a light background, and warnings color only their `⚠`.
@@ -166,7 +166,7 @@ A `--yes` capture that the LLM could not structure also prints this document, wi
 
 | Code | When |
 | --- | --- |
-| 0 | Success. Also when you discard in the full-screen UI or answer no at the `Commit? [Y/n]` prompt, and when a recording is dropped as silent ("Nothing heard") |
+| 0 | Success. Also when you discard in the full-screen UI or answer no at the `Commit? [Y/n/e]` prompt, and when a recording is dropped as silent ("Nothing heard") |
 | 1 | Any error, including a refusal to commit without `--yes`, a `--yes` capture or meeting the LLM could not structure (without `--allow-fallback`) and a failing `doctor` check. Also an interactive command stopped by SIGTERM, SIGHUP or SIGINT, or by closing its terminal (see below) |
 | 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`). Also an empty `TASKVOICE_CONFIG` |
 

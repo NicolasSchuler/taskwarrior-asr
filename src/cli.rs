@@ -139,7 +139,8 @@ pub struct Cli {
     #[arg(short = 'y', long, global = true, help_heading = GLOBAL)]
     pub yes: bool,
 
-    /// Disable animations and ANSI styling (clean line-oriented output).
+    /// Disable animations and ANSI styling (clean line-oriented output). `ui.plain = true` in the
+    /// config (or TASKVOICE_PLAIN=1) makes it permanent.
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub plain: bool,
 

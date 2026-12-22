@@ -1,108 +1,227 @@
-//! Review without the full-screen cards (`--plain` on a terminal): the items as lines of text,
-//! then a `[Y/n]` question on stderr.
+//! Review as lines of text (`--plain`, or `ui.plain`, on a terminal): the items with the same
+//! labels and dates as the cards, what a commit saves, then `Commit? [Y/n/e]` on stderr. Enter
+//! commits everything as it always did; `e` walks through the items one by one (keep, skip or
+//! change each field), then asks again.
 
-use super::super::workspace::resolve_review_targets;
-use super::ReviewDecision;
+use super::cards::{ReviewCard, canonical};
+use super::fields::{apply_field, field_hint, field_input};
+use super::summary::{Saving, TranscriptFate};
+use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
 use crate::capture_commit::CaptureReview;
-use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
-use crate::taskwarrior::short_id;
+use crate::domain::{CommitOptions, ItemKind, StructuredItem};
+use crate::planning::plan_batch;
 use crate::ui::input::read_prompt_line;
+use crate::ui::views::{CardField, plain_item_line};
 use crate::ui::{count_noun, sanitize_display_text};
+use chrono::Local;
 use std::io::{self, Write};
 
+/// An answer to one of the prompts.
+enum Answer {
+    /// Enter alone.
+    Default,
+    /// Anything else, trimmed.
+    Text(String),
+    /// End of input, or the command is ending: nothing is committed.
+    Closed,
+}
+
+fn ask(prompt: &str) -> anyhow::Result<Answer> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let line = read_prompt_line()?;
+    if line.is_empty() {
+        return Ok(Answer::Closed);
+    }
+    Ok(match line.trim() {
+        "" => Answer::Default,
+        text => Answer::Text(text.to_string()),
+    })
+}
+
+fn is_one_of(text: &str, words: &[&str]) -> bool {
+    words.contains(&text.to_ascii_lowercase().as_str())
+}
+
 pub(super) fn confirm_plain_commit(
-    items: &[StructuredItem],
-    open_tasks: &[TwTask],
-    transcript: Option<String>,
-    commit_opts: &CommitOptions,
-    warning: Option<&str>,
+    items: Vec<StructuredItem>,
+    request: &ReviewRequest<'_>,
 ) -> anyhow::Result<ReviewDecision> {
-    if let Some(w) = warning {
+    if let Some(w) = request.combined_warning {
         eprintln!("warning: {}", sanitize_display_text(w));
     }
-    let plan = crate::planning::plan_batch(items, commit_opts)?;
-    let items = plan.items();
-    let commit_opts = plan.options();
-    let resolved_targets = resolve_review_targets(items, open_tasks);
-    eprintln!("Proposed {}:", count_noun(items.len(), "item", "items"));
-    for (idx, item) in items.iter().enumerate() {
-        let proj = match item.project.as_deref() {
-            Some("") => "global",
-            Some(p) => p,
-            None => commit_opts.default_project.as_deref().unwrap_or("global"),
-        };
-        let mut details = vec![format!("proj:{}", sanitize_display_text(proj))];
-        let target_info = resolved_targets.get(idx).and_then(|t| t.as_ref());
-        if target_info.is_none()
-            && let Some(ref target) = item.target
-        {
-            details.push(format!("target:{}", sanitize_display_text(target)));
-        }
-        if let Some(ref due) = item.due {
-            details.push(format!("due:{}", sanitize_display_text(due)));
-        }
-        if let Some(ref wait) = item.wait {
-            details.push(format!("wait:{}", sanitize_display_text(wait)));
-        }
-        if let Some(prio) = item.priority {
-            details.push(format!("P:{}", prio.as_str()));
-        }
-        if !item.tags.is_empty() {
-            let safe_tags: Vec<String> = item
-                .tags
-                .iter()
-                .map(|t| format!("+{}", sanitize_display_text(t)))
-                .collect();
-            details.push(safe_tags.join(" "));
-        }
-        let summary = if let Some(info) = target_info {
-            let id_label = info
-                .id
-                .map(|n| format!("#{n} "))
-                .or_else(|| {
-                    item.target
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|t| format!("[{}] ", short_id(t)))
-                })
-                .unwrap_or_default();
-            let existing = sanitize_display_text(info.description.trim());
-            let proposed = sanitize_display_text(item.description.trim());
-            let change = match item.kind {
-                ItemKind::Complete | ItemKind::Annotate => {
-                    (!proposed.is_empty()).then(|| format!(" (note: {proposed})"))
-                }
-                ItemKind::Update => (!proposed.is_empty() && proposed != existing)
-                    .then(|| format!(" -> {proposed}")),
-                ItemKind::Todo | ItemKind::Finding | ItemKind::Start | ItemKind::Stop => None,
-            };
-            format!("{id_label}{existing}{}", change.unwrap_or_default())
-        } else {
-            sanitize_display_text(&item.description)
-        };
-        eprintln!(
-            "  {}. [{:?}] {} ({})",
-            idx + 1,
-            item.kind,
-            summary,
-            details.join(" · ")
+    let mut cards = ReviewCard::deal(items, &[], request.open_tasks, request.recent_findings);
+    loop {
+        let opts = effective_review_commit_opts(
+            request.commit_opts,
+            cards.iter().map(|card| &card.item),
+            cards.iter().any(|card| card.skipped),
+            request.open_tasks,
+            false,
         );
+        let kept: Vec<StructuredItem> = cards
+            .iter()
+            .filter(|card| !card.skipped)
+            .map(|card| card.item.clone())
+            .collect();
+        let plan = plan_batch(&kept, &opts)?;
+        print_items(&cards, &opts);
+        if kept.is_empty() {
+            eprintln!("All items are skipped: answer e to bring one back, or n to leave.");
+        } else {
+            let saving = Saving {
+                total: cards.len(),
+                kept: kept.len(),
+                transcript: transcript_fate(&cards, &plan.options, request),
+            };
+            eprintln!("{}", saving.line());
+        }
+        let commit = match ask("Commit? [Y/n/e]: ")? {
+            Answer::Default => true,
+            Answer::Text(text) if is_one_of(&text, &["y", "yes"]) => true,
+            Answer::Text(text) if is_one_of(&text, &["e", "edit"]) => {
+                if !walk(&mut cards, &opts, request)? {
+                    return Ok(ReviewDecision::Cancel);
+                }
+                false
+            }
+            Answer::Text(_) | Answer::Closed => return Ok(ReviewDecision::Cancel),
+        };
+        if commit && !kept.is_empty() {
+            return Ok(ReviewDecision::Commit {
+                items: plan.items,
+                transcript: plan.options.raw_transcript,
+                review: CaptureReview::Confirmed,
+            });
+        }
     }
-    eprint!("Commit? [Y/n]: ");
-    let _ = io::stderr().flush();
-    let answer = read_prompt_line()?;
-    if answer.is_empty() {
-        return Ok(ReviewDecision::Cancel);
+}
+
+/// The numbered items, as on the cards.
+fn print_items(cards: &[ReviewCard], opts: &CommitOptions) {
+    let now = Local::now();
+    eprintln!("Proposed {}:", count_noun(cards.len(), "item", "items"));
+    for (at, card) in cards.iter().enumerate() {
+        let original = card.comparable_original(opts);
+        let item = canonical(&card.item, opts).unwrap_or_else(|| card.item.clone());
+        let line = plain_item_line(&item, card.target.as_ref(), original.as_ref(), opts, now);
+        let skipped = if card.skipped { "(skipped) " } else { "" };
+        eprintln!("  {}. {skipped}{line}", at + 1);
+        if let Some(hint) = card.hint.as_deref().filter(|_| !card.skipped) {
+            eprintln!("     {hint}");
+        }
     }
-    let trimmed = answer.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed == "y" || trimmed == "yes" {
-        Ok(ReviewDecision::Commit {
-            items: items.to_vec(),
-            transcript,
-            review: CaptureReview::Confirmed,
-        })
+}
+
+fn transcript_fate(
+    cards: &[ReviewCard],
+    planned: &CommitOptions,
+    request: &ReviewRequest<'_>,
+) -> TranscriptFate {
+    let new_tasks = cards
+        .iter()
+        .any(|card| !card.skipped && card.item.kind.creates_task());
+    let has_transcript = request
+        .transcript_preview
+        .is_some_and(|text| !text.trim().is_empty());
+    if !new_tasks || !has_transcript {
+        TranscriptFate::Silent
+    } else if planned.raw_transcript.is_some() {
+        TranscriptFate::Attached
+    } else if request.commit_opts.raw_transcript.is_none() {
+        TranscriptFate::SettingOff
+    } else if cards.iter().any(|card| card.skipped) {
+        TranscriptFate::Skipped
     } else {
-        Ok(ReviewDecision::Cancel)
+        TranscriptFate::Projects
+    }
+}
+
+/// Ask about each item in turn: keep it, skip it, or change its fields. `false` when the input
+/// closed.
+fn walk(
+    cards: &mut [ReviewCard],
+    opts: &CommitOptions,
+    request: &ReviewRequest<'_>,
+) -> anyhow::Result<bool> {
+    let total = cards.len();
+    let now = Local::now();
+    for (at, card) in cards.iter_mut().enumerate() {
+        let line = plain_item_line(&card.item, card.target.as_ref(), None, opts, now);
+        eprintln!("{}/{total} {line}", at + 1);
+        loop {
+            let answer = match ask("Keep? [Y/n/e]: ")? {
+                Answer::Closed => return Ok(false),
+                Answer::Default => "y".to_string(),
+                Answer::Text(text) => text.to_ascii_lowercase(),
+            };
+            match answer.as_str() {
+                "y" | "yes" => card.skipped = false,
+                "n" | "no" => card.skipped = true,
+                "e" | "edit" => {
+                    card.skipped = false;
+                    if !change_fields(&mut card.item, opts, request)? {
+                        return Ok(false);
+                    }
+                }
+                _ => {
+                    eprintln!("Answer y to keep it, n to skip it or e to change it.");
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    Ok(true)
+}
+
+/// Ask for each field the item's kind uses, showing its value; Enter keeps it. A value that does
+/// not fit is refused with the reason and asked for again.
+fn change_fields(
+    item: &mut StructuredItem,
+    opts: &CommitOptions,
+    request: &ReviewRequest<'_>,
+) -> anyhow::Result<bool> {
+    let default_due_time = &request.cfg.behavior.default_due_time;
+    eprintln!("  Enter keeps a value as shown; - clears it.");
+    for field in CardField::offered(item.kind) {
+        let label = field.label(item.kind);
+        // What may be typed; what an empty field means is said above.
+        let hint = field_hint(field, item.kind, opts);
+        if let Some(forms) = hint.split(" · ").next().filter(|forms| !forms.is_empty()) {
+            eprintln!("  {label}: {forms}");
+        }
+        loop {
+            let current = match field_input(field, item, default_due_time) {
+                typed if typed.is_empty() => unset_label(field, item, opts),
+                typed => sanitize_display_text(&typed),
+            };
+            let typed = match ask(&format!("  {label} [{current}]: "))? {
+                Answer::Closed => return Ok(false),
+                Answer::Default => break,
+                // `-` clears a note or a new title, as it clears the other fields.
+                Answer::Text(text) if field == CardField::Text && text == "-" => String::new(),
+                Answer::Text(text) => text,
+            };
+            match apply_field(field, item, &typed, opts) {
+                Ok(()) => break,
+                Err(error) => eprintln!("  {}", sanitize_display_text(&error)),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// What an empty field stands for, in the prompt: the repository's project, `unchanged` for a
+/// change to an existing task, else `none`.
+fn unset_label(field: CardField, item: &StructuredItem, opts: &CommitOptions) -> String {
+    if item.kind == ItemKind::Update {
+        return "unchanged".to_string();
+    }
+    match (field, opts.default_project.as_deref()) {
+        (CardField::Project, Some(project)) => {
+            format!("{}, this repository", sanitize_display_text(project))
+        }
+        _ => "none".to_string(),
     }
 }

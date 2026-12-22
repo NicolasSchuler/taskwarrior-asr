@@ -1308,3 +1308,83 @@ fn the_editor_round_trip_keeps_skips_and_card_changes() {
     titles.sort();
     assert_eq!(titles, ["Second plan", "Third final"]);
 }
+
+/// FEAT-26, UX-20, D9: `TASKVOICE_PLAIN` makes `--plain` permanent. Plain Review shows the
+/// cards' labels and dates, and Enter alone still commits every item.
+#[test]
+fn plain_review_reads_like_the_cards_and_enter_still_commits_everything() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("plain.items.json"),
+        r#"{"items":[{"kind":"todo","description":"Send the plots","due":"2026-12-28","priority":"M"},{"kind":"finding","description":"Rank 16 matched"}]}"#,
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().arg("retry").env("TASKVOICE_PLAIN", "1"));
+    let frame = term.wait_until("Commit? [Y/n/e]");
+    assert!(frame.contains("1. TODO  Send the plots"), "{frame}");
+    assert!(frame.contains("due:Mon Dec 28"), "{frame}");
+    assert!(!frame.contains("2026-12-28"), "{frame}");
+    assert!(frame.contains("2. FINDING  Rank 16 matched"), "{frame}");
+    assert!(frame.contains("Saves 2 items."), "{frame}");
+    assert!(
+        !frame.contains('\x1b'),
+        "no colour or cursor codes: {frame:?}"
+    );
+    term.master().write_all(b"\n").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.export().len(), 2);
+}
+
+/// FEAT-26: `e` at the plain prompt walks through the items: keep, skip, or change each field
+/// with the same date parser as everywhere; a refused date is asked for again.
+#[test]
+fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("plain.items.json"),
+        r#"{"items":[{"kind":"todo","description":"Send the plots","due":"2026-12-28"},{"kind":"todo","description":"Book a room"}]}"#,
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "retry"]));
+    term.wait_until("Commit? [Y/n/e]");
+    term.master().write_all(b"e\n").unwrap();
+    term.wait_until("Keep? [Y/n/e]");
+    term.master().write_all(b"e\n").unwrap();
+    term.wait_until("title [Send the plots]");
+    term.master().write_all(b"\n").unwrap();
+    term.wait_until("due [2026-12-28]");
+    term.master().write_all(b"friday\n").unwrap();
+    term.wait_until("invalid date `friday`");
+    term.master().write_all(b"tomorrow\n").unwrap();
+    for field in ["wait [none]", "priority [none]", "project [", "tags [none]"] {
+        term.wait_until(field);
+        term.master().write_all(b"\n").unwrap();
+    }
+    term.wait_until("2/2 TODO  Book a room");
+    term.master().write_all(b"n\n").unwrap();
+    let summary = term.wait_until("Commit? [Y/n/e]");
+    assert!(
+        summary.contains("2. (skipped) TODO  Book a room"),
+        "{summary}"
+    );
+    assert!(summary.contains("Saves 1 of 2 items."), "{summary}");
+    term.master().write_all(b"y\n").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let tomorrow = chrono::Local::now().date_naive() + chrono::Days::new(1);
+    assert_eq!(
+        tasks[0]["due"],
+        exported(tomorrow.and_hms_opt(23, 59, 59).unwrap())
+    );
+}

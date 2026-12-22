@@ -5,12 +5,14 @@
 mod card;
 mod form;
 mod keys;
+mod plain;
 #[cfg(test)]
 mod tests;
 
 pub use card::{CardView, ReviewTargetInfo, kind_label};
 pub use form::{CardField, FormView};
 pub use keys::render_review_help;
+pub use plain::plain_item_line;
 
 use super::RenderEnv;
 use super::capture::{PipelineStage, render_header};

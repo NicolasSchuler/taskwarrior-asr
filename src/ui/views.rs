@@ -41,7 +41,7 @@ pub use lists::{
     today_viewport_rows,
 };
 pub use review::{
-    CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, kind_label,
+    CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, kind_label, plain_item_line,
     render_review_help, render_review_selection, render_transcript_overlay,
     review_transcript_is_cut, review_visible_cards,
 };

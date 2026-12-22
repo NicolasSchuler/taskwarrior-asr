@@ -188,8 +188,12 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     }
     let state = state_dir()?;
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let ui = UiContext::detect(cli.plain, cli.json, cfg.ui.animations);
-    let mode = OutputMode::of(&cli);
+    let plain = cli.plain || cfg.ui.plain;
+    let ui = UiContext::detect(plain, cli.json, cfg.ui.animations);
+    let mode = OutputMode {
+        plain,
+        ..OutputMode::of(&cli)
+    };
     report_config_warnings(&loaded.warnings, &cli, &state, ui);
     let notify_enabled = cfg.behavior.notify && !cli.no_notify;
     *notify_out = notify_enabled;

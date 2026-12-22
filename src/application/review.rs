@@ -97,18 +97,12 @@ pub(crate) fn review_items_interactive(
 
     // How confirmation is asked for:
     // - Full TUI (`ui.is_tty`) → interactive review cards.
-    // - `--plain` on an interactive terminal (`ui.can_prompt && !mode.json`) → `[Y/n]` prompt.
+    // - `--plain` on an interactive terminal (`ui.can_prompt && !mode.json`) → the items as text
+    //   and a `Commit? [Y/n/e]` prompt.
     // - No terminal, or `--json`, without `--yes` → refuse to commit, with an actionable error.
     if !ui.is_tty {
         if ui.can_prompt && !mode.json {
-            let opts = effective_review_commit_opts(commit_opts, &items, false, open_tasks, false);
-            return plain::confirm_plain_commit(
-                &items,
-                open_tasks,
-                opts.raw_transcript.clone(),
-                &opts,
-                combined_warning,
-            );
+            return plain::confirm_plain_commit(items, &request);
         }
         return Err(ConfirmationRequired(format!(
             "refusing to commit {} without confirmation in non-interactive mode (pass --yes to commit automatically)",

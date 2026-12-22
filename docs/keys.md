@@ -112,18 +112,18 @@ Each change in `today` and `triage` is its own step for `taskvoice undo` (keepin
 
 ## Plain mode
 
-With `--plain`, prompts use lines of text.
+With `--plain`, prompts use lines of text. To have that every time, for a screen reader or a log that should stay readable, set `ui.plain = true` in the [config file](configuration.md) or `TASKVOICE_PLAIN=1`.
 
 | Screen | What to type |
 | --- | --- |
 | Recording | <kbd>Enter</kbd> stops. There is no pause or discard key. <kbd>Ctrl</kbd>+<kbd>C</kbd> interrupts the process. A non-silent capture can be saved for retry. |
-| Review | A numbered list and a `Commit? [Y/n]` prompt. <kbd>Enter</kbd>, `y` or `yes` commits every item. Any other answer discards them. Items cannot be changed. |
+| Review | A numbered list with the same labels and dates as the cards, what a commit saves, and a `Commit? [Y/n/e]` prompt. <kbd>Enter</kbd>, `y` or `yes` commits every item that is not skipped. `e` goes through the items one by one: at `Keep? [Y/n/e]`, <kbd>Enter</kbd> keeps the item, `n` skips it and `e` asks for each of its fields (<kbd>Enter</kbd> keeps a value, `-` clears it, and a date that does not fit is asked for again); then the list and the prompt come back. Any other answer discards the items. |
 | Meeting recording | <kbd>Enter</kbd> finishes. |
 | Today, triage | They print a list without shortcuts. |
 
 After interrupting a microphone capture in plain mode, check [`taskvoice retry --list`](undo-and-retry.md#retry-a-saved-capture) for saved audio. Interrupting a spoken `ask` question drops the recording.
 
-To try the plain prompt, use a terminal. Type `n` and press <kbd>Enter</kbd> at `Commit? [Y/n]` to leave without saving.
+To try the plain prompt, use a terminal. Type `n` and press <kbd>Enter</kbd> at `Commit? [Y/n/e]` to leave without saving.
 
 ```bash
 taskvoice --plain text "Send the draft tomorrow."
