@@ -11,8 +11,9 @@ use std::process::{Command, Stdio};
 use uuid::Uuid;
 
 use crate::capture_commit::CaptureCommitFailure;
+use crate::domain::CommittedKind;
+use crate::history::CommittedItem;
 use crate::kitty;
-use crate::taskwarrior::{CommittedItem, CommittedKind};
 
 /// Longest notification title, in characters (an ellipsis replaces the excess).
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;

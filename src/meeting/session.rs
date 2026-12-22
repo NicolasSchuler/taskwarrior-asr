@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{MeetingListEntry, MeetingRecord};
+use crate::history::CommittedItem;
 use crate::state::{LockGuard, acquire_blocking_lock, try_acquire_exclusive_lock};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
-use crate::taskwarrior::{CommittedItem, project_matches_scope};
+use crate::taskwarrior::project_matches_scope;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;

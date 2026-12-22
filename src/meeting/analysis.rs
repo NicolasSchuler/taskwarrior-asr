@@ -9,12 +9,15 @@ use crate::capture_commit::{
     CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, commit_capture,
 };
 use crate::context::{ResolvedContext, merge_instructions};
+use crate::domain::{CommitOptions, ItemKind, StructuredItem};
+use crate::history::UndoBatch;
 use crate::llm::{
     LlmClient, LlmError, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome,
 };
 use crate::notify::{send_notification, summarize_committed_items};
-use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
-use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem, TaskwarriorClient, UndoBatch};
+use crate::perf::presentation::format_timings_waterfall;
+use crate::perf::{RunMetrics, receipt_badge, record_perf};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{

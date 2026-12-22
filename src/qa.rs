@@ -284,7 +284,7 @@ fn match_score(task: &TwTask, query_tokens: &[String]) -> usize {
 mod tests {
     use super::*;
     use crate::config::LlmConfig;
-    use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem};
+    use crate::domain::{CommitOptions, ItemKind, StructuredItem};
     use serde_json::json;
     use std::fs;
     use tempfile::TempDir;

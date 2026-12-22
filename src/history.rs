@@ -10,7 +10,6 @@ mod record;
 mod undo;
 #[allow(deprecated)]
 pub use journal::{append_undo_batch, history_path, peek_last_undo_batch, pop_last_undo_batch};
-pub use plan::{BatchPlan, format_transcript_annotation, plan_batch, resolve_item_project};
 pub use undo::UndoRequest;
 
 use crate::domain::{CommittedKind, Field, Priority};

@@ -622,7 +622,7 @@ fn mcp_mutations_are_recorded_and_undo_reverts_exactly_them() {
     let target = add_in_project(&server, "Ablate warmup", "alpha");
     // The earlier unrelated batch: a second `add_todo`, recorded as `mcp`.
     let earlier = add_in_project(&server, "Earlier capture", "alpha");
-    let earlier_batch = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+    let earlier_batch = crate::history::peek_last_undo_batch(&server.state_dir)
         .unwrap()
         .unwrap()
         .batch;
@@ -662,7 +662,7 @@ fn mcp_mutations_are_recorded_and_undo_reverts_exactly_them() {
             assert!(completed.annotations.is_empty());
         }
 
-        let peeked = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+        let peeked = crate::history::peek_last_undo_batch(&server.state_dir)
             .unwrap()
             .unwrap()
             .batch;
@@ -691,7 +691,7 @@ fn mcp_mutations_are_recorded_and_undo_reverts_exactly_them() {
             restored.annotations
         );
 
-        let top = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+        let top = crate::history::peek_last_undo_batch(&server.state_dir)
             .unwrap()
             .unwrap()
             .batch;
@@ -707,7 +707,7 @@ fn mcp_mutations_are_recorded_and_undo_reverts_exactly_them() {
         .invoke("stop_todo", json!({ "id_or_uuid": target.uuid }))
         .unwrap();
     assert_eq!(result["stopped"], true);
-    let peeked = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+    let peeked = crate::history::peek_last_undo_batch(&server.state_dir)
         .unwrap()
         .unwrap()
         .batch;
@@ -726,7 +726,7 @@ fn mcp_mutations_are_recorded_and_undo_reverts_exactly_them() {
             .unwrap()
             .is_active()
     );
-    let top = crate::taskwarrior::peek_last_undo_batch(&server.state_dir)
+    let top = crate::history::peek_last_undo_batch(&server.state_dir)
         .unwrap()
         .unwrap()
         .batch;

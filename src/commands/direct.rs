@@ -7,15 +7,16 @@ use anyhow::bail;
 use chrono::Local;
 use serde_json::json;
 
-use super::{emit_context_warning, sync_markdown_warn};
+use crate::application::workspace::{emit_context_warning, sync_markdown_warn};
 use crate::cli::{Cli, DoneArgs, QuickAddArgs, QuickNoteArgs, resolve_cli_date};
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
+use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
+use crate::history::UndoBatch;
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::shutdown::termination_requested;
 use crate::taskwarrior::{
-    CommitOptions, DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TaskwarriorClient,
-    TwTask, UndoBatch, sanitize_tag, validate_task_identifier,
+    DEFAULT_WAIT_TIME, TaskwarriorClient, TwTask, sanitize_tag, validate_task_identifier,
 };
 use crate::text::search::{MatchStrength, SearchQuery, TaskMatch, rank_task_matches};
 use crate::ui::views::{highlight_matches, render_permanent_receipt};

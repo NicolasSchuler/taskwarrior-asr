@@ -11,6 +11,7 @@ use crate::application::{ConfirmationRequired, require_confirmation_possible};
 use crate::capture_commit::{CaptureOrigin, CaptureReview};
 use crate::cli::{AskArgs, RetryArgs};
 use crate::context::resolve_context;
+use crate::domain::{CommitOptions, StructuredItem};
 use crate::in_flight::promote_orphaned_captures;
 use crate::perf::RunMetrics;
 use crate::recovery::store::{
@@ -18,7 +19,7 @@ use crate::recovery::store::{
     find_latest_failed_capture, list_failed_captures, load_metadata, meta_path_for,
     read_failed_items, saved_capture_time, try_retry_lock,
 };
-use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::{TerminalGuard, sanitize_display_text, style};

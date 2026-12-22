@@ -7,9 +7,9 @@ use crate::capture_commit::CaptureReview;
 use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::ResolvedContext;
+use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
 use crate::shutdown::termination_requested;
-use crate::taskwarrior;
-use crate::taskwarrior::{CommitOptions, ItemKind, Priority, StructuredItem, TwTask, short_id};
+use crate::taskwarrior::{TwTask, short_id};
 use crate::text::tokenize_lower;
 use crate::tty;
 use crate::ui::input::read_prompt_line;
@@ -308,7 +308,7 @@ pub(crate) fn review_items_interactive(
                     inline_notice = Some(format!("Edit or skip the invalid item. {error}"));
                     continue;
                 }
-                let plan = match taskwarrior::plan_batch(&selected_items, &effective_opts) {
+                let plan = match crate::planning::plan_batch(&selected_items, &effective_opts) {
                     Ok(plan) => plan,
                     Err(error) => {
                         inline_notice = Some(format!("Edit or skip the invalid item. {error}"));
@@ -513,7 +513,7 @@ fn effective_review_commit_opts(
         let mut scopes = Vec::new();
         match item.kind {
             ItemKind::Todo | ItemKind::Finding => {
-                scopes.push(taskwarrior::resolve_item_project(item, &opts));
+                scopes.push(crate::planning::resolve_item_project(item, &opts));
             }
             _ => {
                 if let Some(target) = item.target.as_deref()
@@ -530,7 +530,7 @@ fn effective_review_commit_opts(
                     scopes.push(opts.default_project.clone());
                 }
                 if item.kind == ItemKind::Update && item.project.is_some() {
-                    scopes.push(taskwarrior::resolve_item_project(item, &opts));
+                    scopes.push(crate::planning::resolve_item_project(item, &opts));
                 }
             }
         }
@@ -554,7 +554,7 @@ fn confirm_plain_commit(
     if let Some(w) = warning {
         eprintln!("warning: {}", sanitize_display_text(w));
     }
-    let plan = taskwarrior::plan_batch(items, commit_opts)?;
+    let plan = crate::planning::plan_batch(items, commit_opts)?;
     let items = plan.items();
     let commit_opts = plan.options();
     let resolved_targets = resolve_review_targets(items, open_tasks);

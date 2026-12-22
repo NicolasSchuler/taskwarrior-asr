@@ -8,13 +8,15 @@ use crate::capture_commit::{
 };
 use crate::config::Config;
 use crate::context::ResolvedContext;
+use crate::domain::{CommitOptions, StructuredItem};
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::llm::LlmError;
 use crate::notify::{send_notification, summarize_committed_items};
-use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
+use crate::perf::presentation::format_timings_waterfall;
+use crate::perf::{RunMetrics, receipt_badge, record_perf};
 use crate::recovery::store::save_failed_transcript_with_meta;
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
-use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::style;
 use crate::ui::views::render_permanent_receipt;

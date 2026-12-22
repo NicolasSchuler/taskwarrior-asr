@@ -15,9 +15,8 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
-use crate::taskwarrior::{
-    Priority, TaskwarriorError, normalize_due, sanitize_project, sanitize_tag,
-};
+use crate::domain::Priority;
+use crate::taskwarrior::{TaskwarriorError, normalize_due, sanitize_project, sanitize_tag};
 use crate::text::search::parse_date_bound;
 
 /// Heading under which every subcommand's help lists the options shared by all commands, so they

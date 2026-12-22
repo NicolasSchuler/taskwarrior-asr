@@ -1,8 +1,9 @@
 //! Unrecorded public methods retained for existing external callers. First-party
 //! workflows use the locked, recorded entry points. Tests may seed a disposable
 //! store through these methods without polluting its undo history.
-use super::{CommittedItem, plan, plan_batch};
+use super::{CommittedItem, plan};
 use crate::domain::{CommitOptions, DirectChange, Operation, StructuredItem, TaskUpdate};
+use crate::planning::plan_batch;
 use crate::taskwarrior::{
     FailedExit, TaskActionReceipt, TaskwarriorClient, TaskwarriorError as Error, clean_task_text,
     validate_task_identifier,

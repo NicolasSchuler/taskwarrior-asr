@@ -21,7 +21,7 @@ use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
 use taskvoice::audio::encode_mono_wav_i16;
-use taskvoice::toggle::{FailedCaptureMeta, meta_path_for, save_failed_audio_with_meta};
+use taskvoice::testing::{FailedCaptureMeta, meta_path_for, save_failed_audio_with_meta};
 
 struct BodyBytesContains(Vec<u8>);
 
@@ -1936,7 +1936,7 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
     assert_eq!(retry_json[0]["meta"]["project"], "paper.ablation");
     assert_eq!(retry_json[0]["meta"]["meeting_id"], meeting_id.as_str());
     let saved = PathBuf::from(retry_json[0]["path"].as_str().unwrap());
-    let saved_descriptions: Vec<String> = taskvoice::toggle::read_failed_items(&saved)
+    let saved_descriptions: Vec<String> = taskvoice::testing::read_failed_items(&saved)
         .unwrap()
         .into_iter()
         .map(|i| i.description)
@@ -2864,7 +2864,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         source_annotation: None,
         captured_at: None,
     };
-    let saved = taskvoice::toggle::save_failed_transcript_with_meta(
+    let saved = taskvoice::testing::save_failed_transcript_with_meta(
         &env.state_dir,
         "Check unnamed drop confirmation",
         Some(&meta),
@@ -2910,7 +2910,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
     assert!(!saved.exists());
 
     // `retry --no-project` overrides a saved project.
-    let _saved_proj = taskvoice::toggle::save_failed_transcript_with_meta(
+    let _saved_proj = taskvoice::testing::save_failed_transcript_with_meta(
         &env.state_dir,
         "Retry without project override",
         Some(&meta),
@@ -2950,7 +2950,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         source_annotation: None,
         captured_at: None,
     };
-    let _saved_global = taskvoice::toggle::save_failed_transcript_with_meta(
+    let _saved_global = taskvoice::testing::save_failed_transcript_with_meta(
         &env.state_dir,
         "Retry stays global",
         Some(&global_meta),

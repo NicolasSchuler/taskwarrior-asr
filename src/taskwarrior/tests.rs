@@ -1,8 +1,15 @@
 //! Contract tests using only synthetic stores.
+use crate::domain::{
+    CommitOptions, CommittedKind, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate,
+};
 use crate::history::journal::{
     HISTORY_TRIM_MARGIN, MAX_HISTORY_LINES, append_undo_batch, pop_last_undo_batch,
     read_history_lines, remove_undo_batch_unlocked,
 };
+use crate::history::{
+    CommittedItem, UndoBatch, UndoBatchReport, UndoEffect, history_path, peek_last_undo_batch,
+};
+use crate::planning::{build_item_args, format_transcript_annotation, plan_batch};
 use crate::state::ensure_private_dir;
 use chrono::{Local, NaiveDateTime, TimeZone, Utc};
 use std::collections::HashSet;

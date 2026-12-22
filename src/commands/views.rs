@@ -11,11 +11,10 @@ use chrono::{Days, Local, NaiveDate};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::load_today_tasks;
+use crate::domain::{CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate};
+use crate::history::UndoBatch;
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{
-    CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, TaskwarriorClient,
-    TaskwarriorError, TwTask, UndoBatch, short_id,
-};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, TwTask, short_id};
 use crate::tty;
 use crate::ui::input::{drain_pending_key_events, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
@@ -462,7 +461,7 @@ fn interact_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::taskwarrior::peek_last_undo_batch;
+    use crate::history::peek_last_undo_batch;
     use chrono::{Duration as ChronoDuration, Utc};
     use std::fs;
 
@@ -513,7 +512,8 @@ mod tests {
 
     #[test]
     fn a_view_action_with_task_warnings_is_reported_as_a_warning() {
-        use crate::taskwarrior::{CommittedItem, CommittedKind};
+        use crate::domain::CommittedKind;
+        use crate::history::CommittedItem;
         let item = |warning: Option<&str>| CommittedItem {
             kind: CommittedKind::Snooze,
             id: Some(3),

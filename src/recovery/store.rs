@@ -6,11 +6,11 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::domain::StructuredItem;
 use crate::state::{
     LockGuard, acquire_interruptible_lock, ensure_private_dir, try_acquire_exclusive_lock,
     write_private_file_atomic,
 };
-use crate::taskwarrior::StructuredItem;
 
 /// A capture saved in `failed/` for `taskvoice retry`, by how far processing got.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,9 +65,9 @@ pub struct FailedCaptureMeta {
     /// when it no longer exists.
     pub cwd: PathBuf,
     /// Where processing stopped, for `retry --list`: `processing` while in flight, then `asr`,
-    /// `review`, `commit`, `commit_partial`, [`ASK_ASR_STAGE`], `error` or
+    /// `review`, `commit`, `commit_partial`, `ASK_ASR_STAGE`, `error` or
     /// [`crate::in_flight::INTERRUPTED_STAGE`]. The capture's file extension decides how `retry`
-    /// resumes, except that a recording at [`ASK_ASR_STAGE`] is answered as a question again
+    /// resumes, except that a recording at `ASK_ASR_STAGE` is answered as a question again
     /// instead of being turned into tasks.
     pub stage: String,
     pub created_at: DateTime<Utc>,
@@ -127,7 +127,8 @@ pub fn meta_path_for(capture_path: &Path) -> PathBuf {
 }
 
 /// Persist raw WAV audio (mode `0600`) when ASR fails so offline captures are never lost.
-pub fn save_failed_audio(state_dir: &Path, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn save_failed_audio(state_dir: &Path, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
     save_failed_audio_with_meta(state_dir, wav_bytes, None)
 }
 
@@ -140,7 +141,11 @@ pub fn save_failed_audio_with_meta(
 }
 
 /// Persist raw transcript text (mode `0600`) when Taskwarrior or structuring fails.
-pub fn save_failed_transcript(state_dir: &Path, transcript: &str) -> std::io::Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn save_failed_transcript(
+    state_dir: &Path,
+    transcript: &str,
+) -> std::io::Result<PathBuf> {
     save_failed_transcript_with_meta(state_dir, transcript, None)
 }
 

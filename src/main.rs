@@ -228,7 +228,7 @@ mod tests {
     }
 
     fn undo_incomplete(conflicts: usize) -> TaskwarriorError {
-        let batch: taskvoice::taskwarrior::UndoBatch = serde_json::from_value(serde_json::json!({
+        let batch: taskvoice::testing::UndoBatch = serde_json::from_value(serde_json::json!({
             "batch_id": "b", "timestamp": "2026-12-22T10:00:00Z", "project": null,
             "finding_tag": "finding", "items": []
         }))
@@ -237,7 +237,7 @@ mod tests {
             reason: "undo conflict".into(),
             history_warnings: Vec::new(),
             conflicts,
-            report: Box::new(taskvoice::taskwarrior::UndoBatchReport {
+            report: Box::new(taskvoice::testing::UndoBatchReport {
                 batch,
                 history_warnings: Vec::new(),
                 warnings: Vec::new(),

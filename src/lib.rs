@@ -7,7 +7,7 @@
 //! 1. Recording: the microphone ([`audio`]) is captured and encoded as a mono 16-bit WAV.
 //! 2. Transcription: the WAV is sent to the ASR endpoint ([`asr`]).
 //! 3. Structuring: the transcript plus a snapshot of the user's open tasks, projects and tags
-//!    goes to the LLM ([`llm`]), which proposes [`taskwarrior::StructuredItem`]s. When it
+//!    goes to the LLM ([`llm`]), which proposes [`domain::StructuredItem`]s. When it
 //!    returns nothing usable, the transcript is kept as one unreviewed todo.
 //! 4. Review: the items are shown for confirmation and editing ([`ui`]), or as a `[Y/n]`
 //!    prompt with `--plain`. In interactive flows only `--yes` skips it, and without a terminal
@@ -88,6 +88,23 @@ mod application;
 #[cfg(test)]
 #[path = "../tests/support/git.rs"]
 pub(crate) mod test_git;
+
+/// What the integration tests under `tests/` use. Hidden from the documentation and not a stable
+/// API: it changes whenever the tests need something else.
+#[doc(hidden)]
+pub mod testing {
+    pub use crate::domain::{
+        CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate,
+    };
+    pub use crate::history::{
+        AnnotationOutcome, UndoBatch, UndoBatchReport, UndoOutcome, history_path,
+        peek_last_undo_batch,
+    };
+    pub use crate::recovery::store::{
+        FailedCaptureMeta, list_failed_captures, meta_path_for, read_failed_items,
+        save_failed_audio_with_meta, save_failed_items_with_meta, save_failed_transcript_with_meta,
+    };
+}
 
 use application::{CaptureOutput, CaptureRequest};
 

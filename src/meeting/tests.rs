@@ -5,8 +5,8 @@ use super::live::{
 };
 use super::*;
 use crate::audio::ChunkedCaptureSummary;
+use crate::domain::{ItemKind, StructuredItem};
 use crate::llm::{MeetingAnalysis, MeetingBookmark};
-use crate::taskwarrior::{ItemKind, StructuredItem};
 use crate::ui::input::LastCancelKey;
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -85,8 +85,8 @@ fn holding_esc_or_ctrl_c_never_discards_a_meeting_recording_and_only_y_does() {
         ConfirmDiscardKey::Ignore
     );
 }
+use crate::domain::Priority;
 use crate::llm::MeetingTopic;
-use crate::taskwarrior::Priority;
 use tempfile::TempDir;
 
 #[test]
@@ -827,8 +827,8 @@ fn meeting_markdown_isolation_concurrent_titles_and_scoped_lookup() {
     );
 
     // Committing records the count and the UUIDs together, without duplicating UUIDs.
-    let committed = |uuid: &str| crate::taskwarrior::CommittedItem {
-        kind: crate::taskwarrior::CommittedKind::Todo,
+    let committed = |uuid: &str| crate::history::CommittedItem {
+        kind: crate::domain::CommittedKind::Todo,
         id: None,
         uuid: Some(uuid.into()),
         description: "t".into(),

@@ -9,11 +9,12 @@ use uuid::Uuid;
 use super::effects::WriteVerdict;
 use super::{
     AnnotationOutcome, CommittedItem, CreationSnapshot, PriorTaskState, UndoBatch, UndoEffect,
-    UndoStep, effects, journal, plan::plan_direct, plan_batch,
+    UndoStep, effects, journal, plan::plan_direct,
 };
 use crate::domain::{
     CommitOptions, CommittedKind, DirectChange, Operation, PatchField, StructuredItem,
 };
+use crate::planning::plan_batch;
 use crate::taskwarrior::{
     ExportedTask, FailedExit, TaskwarriorClient, TaskwarriorError as Error, TwTask,
     project_matches_scope,

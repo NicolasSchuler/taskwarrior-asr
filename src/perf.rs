@@ -15,8 +15,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
-mod presentation;
-pub use presentation::{format_receipt_perf_badge, format_timings_waterfall, render_perf_report};
+pub(crate) mod presentation;
+use presentation::format_receipt_perf_badge;
 
 /// Maximum size of the log including the next record.
 const MAX_PERF_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -454,6 +454,7 @@ pub fn percentile(values: &[u64], pct: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::presentation::render_perf_report;
     use super::*;
     use tempfile::TempDir;
 

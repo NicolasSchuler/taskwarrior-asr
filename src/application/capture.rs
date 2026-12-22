@@ -19,13 +19,14 @@ use crate::capture_commit::CaptureReview;
 use crate::cli::{Cli, TextArgs};
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
+use crate::domain::CommitOptions;
 use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
-use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::tty;
 use crate::ui::input::{
     DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, is_discard_key,

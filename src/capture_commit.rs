@@ -12,13 +12,13 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::context::ResolvedContext;
+use crate::domain::{CommitOptions, StructuredItem};
+use crate::history::{CommittedItem, UndoBatch};
 use crate::llm::LlmError;
 use crate::recovery::store::{
     FailedCaptureMeta, save_failed_items_with_meta, save_failed_transcript_with_meta,
 };
-use crate::taskwarrior::{
-    CommitOptions, CommittedItem, StructuredItem, TaskwarriorClient, TaskwarriorError, UndoBatch,
-};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
 
 /// Whether a person confirmed a capture's items before they were committed. Unreviewed captures
 /// get the configured `inbox_tag` so they can be found and checked later.
@@ -667,10 +667,10 @@ mod tests {
 
     use super::*;
     use crate::context::ContextSource;
+    use crate::domain::ItemKind;
     use crate::recovery::store::{
         FailedCapture, list_failed_captures, read_failed_items, read_failed_meta,
     };
-    use crate::taskwarrior::ItemKind;
 
     fn todo(description: &str) -> StructuredItem {
         StructuredItem {

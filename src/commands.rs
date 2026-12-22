@@ -25,12 +25,6 @@ pub use queries::{
 };
 pub use undo::run_undo_flow;
 
-// Keep the original public parser paths available to library callers.
-pub use crate::cli::{
-    CLI_DATE_FORMS, parse_cooldown_flag, parse_cooldown_secs, parse_date_flag, resolve_cli_date,
-};
-
-pub use crate::application::workspace::{emit_context_warning, sync_markdown_warn};
 use crate::recovery::failed_captures_hint;
 
 /// The scope's open tasks that are ready now, and how many are waiting (a future `wait:` date),

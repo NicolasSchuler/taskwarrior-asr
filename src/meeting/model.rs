@@ -1,7 +1,7 @@
 //! Persistent session records, chunk metadata and public list rows.
 
+use crate::history::CommittedItem;
 use crate::llm::{MeetingAnalysis, MeetingBookmark};
-use crate::taskwarrior::CommittedItem;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

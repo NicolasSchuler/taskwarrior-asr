@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
 
-use super::{StructuredItem, UndoBatch, UndoBatchReport};
+use crate::domain::StructuredItem;
+use crate::history::{UndoBatch, UndoBatchReport};
+
 #[derive(Debug, Error)]
 pub enum TaskwarriorError {
     #[error("cancelled before writing to Taskwarrior")]

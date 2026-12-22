@@ -6,15 +6,14 @@ use std::path::Path;
 use chrono::{DateTime, Local, Utc};
 use serde_json::json;
 
-use super::sync_markdown_warn;
+use crate::application::workspace::sync_markdown_warn;
 use crate::cli::{Cli, UndoArgs};
 use crate::config::Config;
 use crate::context::resolve_context;
+use crate::domain::CommittedKind;
+use crate::history::{CommittedItem, UndoBatchReport, UndoOutcome, UndoRequest};
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{
-    CommittedItem, CommittedKind, TaskwarriorClient, TaskwarriorError, UndoBatchReport,
-    UndoOutcome, UndoRequest,
-};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
 use crate::ui::{UiContext, sanitize_display_text, style};
 
 pub fn run_undo_flow(

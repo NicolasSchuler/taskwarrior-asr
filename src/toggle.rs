@@ -40,13 +40,15 @@ use crate::config::Config;
 use crate::context::{
     ResolvedContext, merge_instructions, resolve_context, sync_markdown_if_configured,
 };
+use crate::domain::CommitOptions;
 use crate::http::build_http_client;
 use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::{send_notification, summarize_commit_failure, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
+use crate::recovery::store::save_failed_transcript_with_meta;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
-use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
 
 /// Environment variable that carries the per-invocation `--instructions` / `--focus` text from
@@ -106,10 +108,6 @@ pub struct ToggleOutcome {
     pub recovered_stale_pid: Option<u32>,
     pub project: Option<String>,
 }
-
-// Compatibility for callers that used the storage API before recovery
-// became independent of the hotkey worker.
-pub use crate::recovery::store::*;
 
 pub fn default_pid_file(state_dir: &Path) -> PathBuf {
     state_dir.join("capture.pid")
@@ -1480,6 +1478,7 @@ async fn wait_for_stop_or_limit(capture: &AudioCapture) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::store::*;
     use tempfile::TempDir;
 
     #[test]

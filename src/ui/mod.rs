@@ -181,7 +181,7 @@ pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
 /// by stripping ANSI CSI/OSC sequences and C0/C1 control characters so external text can never
 /// inject escape codes, fake frames, or extra line breaks into inline terminal rendering.
 pub fn sanitize_display_text(raw: &str) -> String {
-    let stripped = layout::strip_ansi(raw);
+    let stripped = crate::text::strip_ansi(raw);
     let mut out = String::with_capacity(stripped.len());
     for c in stripped.chars() {
         match c {

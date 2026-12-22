@@ -16,13 +16,16 @@ use chrono::{DateTime, Local};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::domain::{CommitOptions, CommittedKind, ItemKind, Priority, StructuredItem};
+use crate::history::CommittedItem;
 use crate::meeting::{MeetingListEntry, MeetingRecord, format_human_duration};
+use crate::planning::plan_batch;
 use crate::taskwarrior::{
-    CommitOptions, CommittedItem, CommittedKind, ItemKind, Priority, StructuredItem, TwTask,
-    format_dated_due_pill, format_due_pill, plan_batch, preview_operation, short_id,
+    TwTask, format_dated_due_pill, format_due_pill, preview_operation, short_id,
 };
 use crate::text::search::SearchQuery;
-use crate::ui::renderer::{SelectionFrame, strip_ansi};
+use crate::text::strip_ansi;
+use crate::ui::renderer::SelectionFrame;
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -2235,7 +2238,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use crate::taskwarrior::TwAnnotation;
-    use crate::ui::renderer::strip_ansi;
 
     #[test]
     fn typed_input_header_shows_only_the_stages_that_happen() {
