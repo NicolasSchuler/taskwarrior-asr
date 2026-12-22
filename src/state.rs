@@ -5,6 +5,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 mod files;
+pub(crate) mod format;
 pub use files::*;
 
 fn open_lock_file(path: &Path) -> std::io::Result<File> {

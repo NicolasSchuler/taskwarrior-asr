@@ -38,9 +38,9 @@ use crate::domain::{
     TaskPatch, TaskUpdate, TwTask, sanitize_tag,
 };
 use crate::history::CommittedItem;
-use crate::meeting::{
+use crate::meeting::render_meeting_markdown;
+use crate::meeting::store::{
     MeetingListEntry, list_meeting_entries, list_meeting_sessions, load_meeting_session_scoped,
-    render_meeting_markdown,
 };
 use crate::taskwarrior::{TaskwarriorClient, project_matches_scope, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, parse_date_bound};

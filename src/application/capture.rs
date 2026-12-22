@@ -21,11 +21,12 @@ use crate::cli::TextArgs;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
 use crate::domain::CommitOptions;
-use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, WarmUp, Warming};
+use crate::recovery::store::CaptureStage;
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::tty;
@@ -36,13 +37,13 @@ use crate::ui::input::{
 use crate::ui::input::{poll_prompt_line, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    render_recording_frame, render_structuring_frame, render_transcribing_frame,
-    responsive_waveform_width,
+    Progress, RecordingStatus, RenderEnv, render_recording_frame, render_structuring_frame,
+    render_transcribing_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
 use anyhow::bail;
-use chrono::Local;
+use chrono::{DateTime, FixedOffset, Local};
 use crossterm::event::{Event, KeyCode, KeyEventKind};
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
@@ -125,7 +126,6 @@ pub(crate) async fn run_voice_flow(
         cfg,
         state_dir,
         cwd,
-        explicit_project,
         explicit_instructions,
         allow_fallback,
         captured_at,
@@ -156,19 +156,8 @@ pub(crate) async fn run_voice_flow(
             if let Some(path) = audio_file {
                 // The file's transcription starts at once; the language model comes next.
                 let warming = providers.warm_up(WarmUp::LanguageModel);
-                let ctx_t0 = Instant::now();
-                let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
-                ctx.instructions =
-                    merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-                metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-                emit_context_warning(&ctx, mode, ui);
-                let handle = spawn_workspace_prefetch_at(
-                    tw.clone(),
-                    ctx.clone(),
-                    cfg.behavior.default_due_time.clone(),
-                    capture_clock(captured_at),
-                    ui.is_tty && !mode.yes,
-                );
+                let (ctx, handle) =
+                    resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
                 let (bytes, filename) = load_speech_file(path)?;
                 (
                     ctx,
@@ -191,22 +180,10 @@ pub(crate) async fn run_voice_flow(
                 // Connections to both servers open while the user speaks.
                 let warming = providers.warm_up(WarmUp::Both);
 
-                let ctx_t0 = Instant::now();
-                let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
-                ctx.instructions =
-                    merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-                metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-                emit_context_warning(&ctx, mode, ui);
-
                 // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
                 // outlasts the recording and transcription.
-                let handle = spawn_workspace_prefetch_at(
-                    tw.clone(),
-                    ctx.clone(),
-                    cfg.behavior.default_due_time.clone(),
-                    capture_clock(captured_at),
-                    ui.is_tty && !mode.yes,
-                );
+                let (ctx, handle) =
+                    resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
 
                 // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
                 let out = tokio::task::block_in_place(|| {
@@ -244,12 +221,9 @@ pub(crate) async fn run_voice_flow(
             } => {
                 let repo_badge = ctx.badge_label();
                 let initial = render_transcribing_frame(
-                    0,
-                    &cfg.asr.model,
-                    Duration::ZERO,
+                    Progress::start(&cfg.asr.model),
                     repo_badge.as_deref(),
-                    ui.color,
-                    ui.animations,
+                    RenderEnv::current(ui),
                 );
                 let _ = renderer.render(&initial);
 
@@ -295,7 +269,7 @@ pub(crate) async fn run_voice_flow(
                 let (in_flight, no_safety_copy) = match InFlightCapture::begin_with_audio(
                     state_dir,
                     &encoded.wav_bytes,
-                    &origin.failed_meta("processing"),
+                    &origin.failed_meta(CaptureStage::Processing),
                 ) {
                     Ok(capture) => (Some(capture), None),
                     Err(err) => (
@@ -307,7 +281,7 @@ pub(crate) async fn run_voice_flow(
                     prefetch_handle.abort();
                     let failure = preserve_in_flight(
                         in_flight,
-                        INTERRUPTED_STAGE,
+                        CaptureStage::Interrupted,
                         no_safety_copy,
                         stopped_by_signal_error(),
                     );
@@ -370,6 +344,42 @@ pub(crate) async fn run_voice_flow(
             RecordingOutcome::ReRecord => continue,
         }
     }
+}
+
+/// Resolve the repository context (with this capture's instructions merged in), show its warning,
+/// and start fetching the Taskwarrior workspace for Review.
+fn resolve_and_prefetch(
+    request: &CaptureRequest<'_>,
+    output: CaptureOutput,
+    tw: &TaskwarriorClient,
+    captured_at: DateTime<FixedOffset>,
+    metrics: &mut RunMetrics,
+) -> (
+    ResolvedContext,
+    tokio::task::JoinHandle<PrefetchedWorkspace>,
+) {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        explicit_instructions,
+        ..
+    } = *request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx_t0 = Instant::now();
+    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+    metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+    emit_context_warning(&ctx, mode, ui);
+    let handle = spawn_workspace_prefetch_at(
+        tw.clone(),
+        ctx.clone(),
+        cfg.behavior.default_due_time.clone(),
+        capture_clock(captured_at),
+        ui.is_tty && !mode.yes,
+    );
+    (ctx, handle)
 }
 
 /// An encoded recording on its way through transcription, Review and commit.
@@ -463,7 +473,7 @@ pub(super) async fn process_recording(
         }
         Err(err) => {
             prefetch_handle.abort();
-            let failure = preserve_in_flight(in_flight, "asr", no_safety_copy, err);
+            let failure = preserve_in_flight(in_flight, CaptureStage::Asr, no_safety_copy, err);
             let _ = renderer.clear();
             guard.restore();
             metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
@@ -556,7 +566,7 @@ pub(super) async fn process_recording(
             end_before_commit(renderer, guard, in_flight, no_safety_copy, mode, ui)
         }
         Err(err) => {
-            let failure = preserve_in_flight(in_flight, "review", no_safety_copy, err);
+            let failure = preserve_in_flight(in_flight, CaptureStage::Review, no_safety_copy, err);
             let _ = renderer.clear();
             guard.restore();
             Err(failure)
@@ -577,7 +587,7 @@ fn end_before_commit(
     if termination_requested() {
         let failure = preserve_in_flight(
             in_flight,
-            INTERRUPTED_STAGE,
+            CaptureStage::Interrupted,
             no_safety_copy,
             stopped_by_signal_error(),
         );
@@ -881,13 +891,14 @@ pub(super) fn capture_microphone_loop(
         if ui.animations || !rendered_static {
             let frame = render_recording_frame(
                 &meter,
-                active_elapsed,
-                paused,
+                &RecordingStatus {
+                    elapsed: active_elapsed,
+                    paused,
+                    stream_warning: stream_warn.as_deref(),
+                    confirm_discard,
+                },
                 repo_badge.as_deref(),
-                stream_warn.as_deref(),
-                confirm_discard,
-                cols,
-                ui.color,
+                RenderEnv::new(ui, cols),
             );
             renderer.render(&frame)?;
             rendered_static = true;
@@ -960,12 +971,9 @@ pub(super) async fn run_transcribing_stage(
     let mut tick = 0usize;
 
     let initial = render_transcribing_frame(
-        0,
-        model,
-        Duration::ZERO,
+        Progress::start(model),
         repo_badge.as_deref(),
-        ui.color,
-        ui.animations,
+        RenderEnv::current(ui),
     );
     let _ = renderer.render(&cancel.with_notice(initial, ui));
 
@@ -991,14 +999,7 @@ pub(super) async fn run_transcribing_stage(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_transcribing_frame(
-                        tick,
-                        model,
-                        started.elapsed(),
-                        repo_badge.as_deref(),
-                        ui.color,
-                        ui.animations,
-                    );
+                    let frame = render_transcribing_frame(Progress { tick, model, elapsed: started.elapsed() }, repo_badge.as_deref(), RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1056,14 +1057,11 @@ async fn run_structure_and_review(
 
     // Immediately show the raw transcript in dimmed text while awaiting prefetched snapshot + LLM.
     let initial_frame = render_structuring_frame(
-        0,
+        Progress::start(&cfg.llm.model),
         transcript,
-        &cfg.llm.model,
-        Duration::ZERO,
         repo_badge.as_deref(),
-        ui.color,
-        ui.animations,
         audio_stages,
+        RenderEnv::current(ui),
     );
     let _ = renderer.render(&cancel.with_notice(initial_frame, ui));
 
@@ -1086,16 +1084,7 @@ async fn run_structure_and_review(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_structuring_frame(
-                        tick,
-                        transcript,
-                        &cfg.llm.model,
-                        started.elapsed(),
-                        repo_badge.as_deref(),
-                        ui.color,
-                        ui.animations,
-                        audio_stages,
-                    );
+                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), audio_stages, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1139,16 +1128,7 @@ async fn run_structure_and_review(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_structuring_frame(
-                        tick,
-                        transcript,
-                        &cfg.llm.model,
-                        started.elapsed(),
-                        repo_badge.as_deref(),
-                        ui.color,
-                        ui.animations,
-                        audio_stages,
-                    );
+                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), audio_stages, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }

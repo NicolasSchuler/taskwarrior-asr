@@ -259,6 +259,7 @@ mod tests {
             sync_markdown: None,
             meetings_dir: None,
             instructions: None,
+            language: None,
             source: super::super::ContextSource::GitRepo,
             config_warning: None,
         };

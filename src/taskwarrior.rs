@@ -20,12 +20,6 @@ pub use process::*;
 pub(crate) use queries::retry_alone;
 
 #[cfg(test)]
-pub(crate) use crate::domain::TwAnnotation;
-/// Only for `src/ui/views.rs`, which still imports these from here; they belong to `domain`.
-/// Remove once it imports them from there.
-pub(crate) use crate::domain::TwTask;
-
-#[cfg(test)]
 use std::{
     io::Write,
     process::{Command, Stdio},

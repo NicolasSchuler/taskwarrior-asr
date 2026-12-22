@@ -2,13 +2,15 @@
 use serde_json::json;
 use std::io::{self, Write};
 
-use super::session::lock_selected;
+use super::notes::delete_session;
+use super::presentation::render_meetings_table;
+use super::store::{lock_selected, newer_meeting_ids};
 use super::{list_meeting_entries, load_meeting_session_scoped, render_meeting_markdown};
 use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest};
 use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShowArgs};
 use crate::context::resolve_context;
-use crate::ui::views::{render_markdown_answer, render_meetings_table};
+use crate::ui::views::render_markdown_answer;
 use crate::ui::{sanitize_display_text, style};
 
 pub(super) fn run_meeting_list(
@@ -29,6 +31,16 @@ pub(super) fn run_meeting_list(
 
     let scope_project = ctx.query_scope(args.all)?.project();
     let entries = list_meeting_entries(state_dir, scope_project, args.limit);
+    // Not listed, but not hidden either: only the newer taskvoice can read them.
+    let newer = newer_meeting_ids(state_dir);
+    if !newer.is_empty() {
+        eprintln!(
+            "{} {} meeting(s) saved by a newer taskvoice are not listed: {}",
+            style::amber(ui.color, "⚠"),
+            newer.len(),
+            sanitize_display_text(&newer.join(", "))
+        );
+    }
 
     if mode.json {
         writeln!(
@@ -135,7 +147,7 @@ pub(super) fn run_meeting_delete(
     if crate::shutdown::termination_requested() {
         return Ok(());
     }
-    let md_deleted = session.delete(&target, args.delete_markdown)?;
+    let md_deleted = delete_session(&session, &target, args.delete_markdown)?;
     if mode.json {
         writeln!(
             io::stdout().lock(),

@@ -150,9 +150,31 @@ The branch comes from the `git:` annotation that `note` adds inside a repository
 taskvoice ask "What format did the editor ask for?"
 ```
 
-With a large project, taskvoice favors entries that match the question. It renders the answer in the terminal or prints Markdown when piped. Check important details against the original findings.
+taskvoice sends up to 16,000 characters of task data (about 4,000 tokens; change it with `ask.context_chars` in [your config](configuration.md#all-settings)): the five most urgent open tasks, then the tasks and findings that share words with the question, then the rest by urgency and date while there is room. The answer says when nothing matched among what was sent. Check important details against the original findings.
+
+In a terminal the answer appears line by line as your model writes it, and <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it. A server that does not stream shows it all at once. Reasoning a model writes inside `<think>` tags is never shown. Piped, with `--plain` or with `--json`, taskvoice prints the whole answer once it is complete: Markdown, plain text or JSON. If the connection breaks while the answer arrives, the part already shown stays and the command ends with an error.
 
 To speak your question, run `taskvoice ask` and press <kbd>Enter</kbd> to stop recording. To use a file, pass `--file` followed by its path. If microphone transcription fails, [check for a saved question](undo-and-retry.md#retry-a-saved-capture).
+
+### Check the sources of an answer
+
+Every task and finding sent with the question carries a reference: `#12` for an open task, the first eight characters of its UUID (such as `1a2b3c4d`) for a finding or completed task. The model is asked to cite them in brackets, and taskvoice checks each one against what it sent:
+
+- In a terminal, a **Sources** list follows the answer, one line per cited task or finding, and a last line says how many open tasks, recent completions and findings were searched in which project.
+- A reference that matches nothing sent is marked `(unverified)` in the answer and named below it. Treat that part of the answer as unsupported.
+- `--sources` shows each cited record in full instead, with every annotation, its dates and its UUID, also when the output is piped. Open one in Taskwarrior with `task UUID info`.
+
+```bash
+taskvoice ask --sources "Why did we keep the old tokenizer?"
+```
+
+### Search by meaning
+
+Keywords miss a finding worded differently from your question: “Why did we drop the old tokenizer?” shares no word with “Kept v1 because of BPE merges”. If your LLM server also runs an embedding model, name it in `llm.embedding_model` (for example `nomic-embed-text` on Ollama, or the model a llama.cpp server started with `--embeddings` serves). When not everything fits in `ask.context_chars`, taskvoice then sends the tasks and findings closest in meaning to the question after those that share its words, and the line under the sources says so.
+
+- It is off by default. When on, it sends the text of tasks and findings in scope to the server's `/embeddings` endpoint: see [what leaves your machine](privacy.md#what-leaves-your-machine).
+- Their vectors are kept in `embeddings.bin` in the state directory, so later questions only send the question itself and new or changed tasks. At most 256 texts are embedded per question, and no new request starts after 15 seconds; the rest follow with later questions.
+- If the embedding request fails, `ask` chooses by keywords as before and says why on stderr (`retrieval_note` with `--json`). `findings` always searches exact words.
 
 ## Status and digest
 

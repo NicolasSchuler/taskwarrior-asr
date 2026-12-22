@@ -1,0 +1,1649 @@
+use std::time::Duration;
+
+use chrono::Local;
+
+use super::answer::*;
+use super::capture::*;
+use super::hints::*;
+use super::lists::*;
+use super::review::*;
+use super::text::*;
+use super::*;
+use crate::domain::{
+    CommitOptions, CommittedKind, ItemKind, Priority, StructuredItem, TwAnnotation, TwTask,
+};
+use crate::history::CommittedItem;
+use crate::text::search::SearchQuery;
+use crate::text::strip_ansi;
+use crate::ui::renderer::SelectionFrame;
+use crate::ui::style;
+use crate::ui::waveform::WaveformMeter;
+
+#[test]
+fn typed_input_header_shows_only_the_stages_that_happen() {
+    let typed = render_structuring_frame(
+        Progress {
+            tick: 0,
+            model: "m",
+            elapsed: Duration::ZERO,
+        },
+        "fix bug",
+        None,
+        false,
+        RenderEnv::plain(80),
+    );
+    assert_eq!(typed[0], "● Structure ▸ Commit");
+    let spoken = render_structuring_frame(
+        Progress {
+            tick: 0,
+            model: "m",
+            elapsed: Duration::ZERO,
+        },
+        "fix bug",
+        None,
+        true,
+        RenderEnv::plain(80),
+    );
+    assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
+
+    let mut state = ReviewViewState::new(false, false);
+    state.audio_stages = false;
+    let review = render_review_frame(
+        Some("fix bug"),
+        &[],
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        RenderEnv::plain(160),
+    );
+    assert_eq!(review[0], "✓ Structure ▸ ● Review");
+}
+
+/// UX-31: the stepper gives up one piece at a time as the terminal narrows, and the active
+/// stage always stays.
+#[test]
+fn headers_shrink_one_step_at_a_time_to_the_width() {
+    let header = |stage, width| {
+        render_header(
+            stage,
+            Some("taskvoice"),
+            false,
+            true,
+            RenderEnv::plain(width),
+        )
+    };
+    let structuring = [
+        (
+            62,
+            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit  [repo: taskvoice]",
+        ),
+        (
+            61,
+            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit  [taskvoice]",
+        ),
+        (55, "✓ ▸ ✓ ▸ ● Structure ▸ Commit  [taskvoice]"),
+        (40, "✓ ▸ ✓ ▸ ● Structure  [taskvoice]"),
+        (31, "✓ ▸ ● Structure  [taskvoice]"),
+        (27, "● Structure  [taskvoice]"),
+        (23, "● Structure  [taskvoi…]"),
+        (20, "● Structure  [task…]"),
+        (18, "● Structure"),
+    ];
+    for (width, expected) in structuring {
+        assert_eq!(
+            header(PipelineStage::Structuring, width),
+            expected,
+            "{width}"
+        );
+    }
+    assert_eq!(
+        header(PipelineStage::Recording, 120),
+        "● REC ▸ Transcribe ▸ Structure ▸ Commit  [repo: taskvoice]"
+    );
+    assert_eq!(
+        header(PipelineStage::Recording, 50),
+        "● REC ▸ Transcribe ▸ Structure  [taskvoice]"
+    );
+    assert_eq!(header(PipelineStage::Recording, 30), "● REC  [taskvoice]");
+    assert_eq!(
+        header(PipelineStage::Review, 30),
+        "✓ ▸ ✓ ▸ ● Review  [taskvoice]"
+    );
+
+    for stage in [
+        PipelineStage::Recording,
+        PipelineStage::Transcribing,
+        PipelineStage::Structuring,
+        PipelineStage::Review,
+    ] {
+        let mut previous = 0;
+        for width in 20..=80 {
+            for color in [false, true] {
+                let env = RenderEnv {
+                    color,
+                    ..RenderEnv::plain(width)
+                };
+                let line = render_header(stage, Some("taskvoice"), true, true, env);
+                assert!(
+                    display_width(&line) <= width,
+                    "{stage:?} at {width}: {line:?}"
+                );
+            }
+            // A wider terminal never shows less.
+            let shown = display_width(&header(stage, width));
+            assert!(shown >= previous, "{stage:?} at {width}");
+            previous = shown;
+        }
+    }
+}
+
+/// UX-31: every row of the recording, transcribing, structuring and `ask` frames apart from the
+/// key hints (which fit from 30 columns) fits the terminal from 20 columns, with or without
+/// colour, and the VU meter makes room for the waveform below 50 columns.
+#[test]
+fn capture_progress_rows_fit_narrow_terminals() {
+    for width in [20, 30, 40, 50, 80, 120] {
+        for color in [false, true] {
+            let env = RenderEnv {
+                color,
+                ..RenderEnv::plain(width)
+            };
+            let meter = WaveformMeter::new(responsive_waveform_width(width));
+            let progress = Progress {
+                tick: 3,
+                model: "whisper-large-v3-turbo-with-a-long-name",
+                elapsed: Duration::from_millis(1234),
+            };
+            let recording = render_recording_frame(
+                &meter,
+                &RecordingStatus {
+                    elapsed: Duration::from_secs(75),
+                    paused: false,
+                    stream_warning: Some("the input device went away"),
+                    confirm_discard: false,
+                },
+                Some("taskvoice"),
+                env,
+            );
+            let mut rows = recording[..2].to_vec();
+            rows.extend(render_transcribing_frame(progress, Some("taskvoice"), env));
+            let structuring =
+                render_structuring_frame(progress, "fix it", Some("taskvoice"), true, env);
+            rows.extend(structuring);
+            rows.extend(render_thinking_frame(
+                progress,
+                "what did I decide about the baselines last week?",
+                "paper",
+                env,
+            ));
+            for row in &rows {
+                assert!(display_width(row) <= width, "{width}: {row:?}");
+            }
+            let wave = strip_ansi(&rows[1]);
+            assert_eq!(wave.contains('▱'), width >= 50, "{width}: {wave:?}");
+            assert!(
+                wave.contains("01:15.0") && wave.contains("mi"),
+                "{width}: {wave:?}"
+            );
+        }
+    }
+    let wide = render_transcribing_frame(
+        Progress {
+            tick: 0,
+            model: "whisper-large-v3",
+            elapsed: Duration::from_millis(400),
+        },
+        None,
+        RenderEnv::plain(80),
+    );
+    assert_eq!(wide[1], "  · Transcribing · whisper-large-v3 · 0.4s");
+    let narrow = render_transcribing_frame(
+        Progress {
+            tick: 0,
+            model: "whisper-large-v3",
+            elapsed: Duration::from_millis(400),
+        },
+        None,
+        RenderEnv::plain(30),
+    );
+    assert_eq!(narrow[1], "  · Transcribing · 0.4s");
+}
+
+const LONG_TASK: &str = "Write the related work section for the workshop paper draft";
+
+/// UX-16: a long Review card wraps beneath its own text, every row of every view fits from 30
+/// columns, and the transcript above the cards takes at most two rows.
+#[test]
+fn long_review_cards_wrap_under_their_own_text() {
+    let mut item = todo(LONG_TASK);
+    item.project = Some("paper".into());
+    item.priority = Some(Priority::H);
+    item.tags = vec!["writing".into()];
+    let mut note = todo("Asked the reviewers about the camera ready deadline for the workshop");
+    note.kind = ItemKind::Annotate;
+    note.target = Some("12".into());
+    let items = [item, note];
+    let mut views = cards(&items);
+    views[0].hint = Some("Looks like #7 Write the related work section for the workshop");
+    let mut state = ReviewViewState::new(true, true);
+    state.show_raw_commands = true;
+    let transcript = "add a task to write the related work section for the workshop paper \
+                      draft and note on twelve that I asked the reviewers about the deadline";
+
+    let frame = render_review_frame(
+        Some(transcript),
+        &views,
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        RenderEnv::plain(50),
+    );
+    let title = frame
+        .iter()
+        .position(|l| l.starts_with("▸ + TODO"))
+        .unwrap();
+    assert_eq!(
+        frame[title..title + 3],
+        [
+            "▸ + TODO     Write the related work section for",
+            "             the workshop paper draft",
+            "             proj:paper  P:H  #writing",
+        ]
+    );
+    assert_eq!(
+        frame[title + 3..title + 5],
+        [
+            "             ↳ Looks like #7 Write the related",
+            "               work section for the workshop",
+        ]
+    );
+    // The transcript wraps beneath its opening quote and stops after two rows.
+    assert_eq!(
+        frame[1..3],
+        [
+            "  “add a task to write the related work section",
+            "   for the workshop paper draft and note on twelv…",
+        ]
+    );
+
+    for width in [30, 50, 80, 120] {
+        for color in [false, true] {
+            let env = RenderEnv {
+                color,
+                ..RenderEnv::plain(width)
+            };
+            let frame = render_review_frame(
+                Some(transcript),
+                &views,
+                &CommitOptions::default(),
+                Some("taskvoice"),
+                &state,
+                None,
+                env,
+            );
+            for row in &frame {
+                assert!(display_width(row) <= width, "{width}: {row:?}");
+            }
+            // Every row of a card after its title starts under the card's text.
+            let plain_rows: Vec<String> = frame.iter().map(|r| strip_ansi(r)).collect();
+            let first = plain_rows
+                .iter()
+                .position(|l| l.starts_with("▸ + TODO"))
+                .unwrap();
+            assert!(
+                plain_rows[first + 1].starts_with(&" ".repeat(13)),
+                "{width}: {plain_rows:?}"
+            );
+        }
+    }
+}
+
+/// UX-16: Today and Triage rows and the receipt wrap beneath their own text in the terminal;
+/// the printed Today list and a receipt written to a pipe keep one row per task.
+#[test]
+fn long_task_rows_wrap_in_the_terminal_and_stay_whole_when_printed() {
+    let mut task = stale_task(3);
+    task.description = LONG_TASK.into();
+    task.priority = Some("H".into());
+    task.tags = vec!["writing".into()];
+    let tasks = vec![task, stale_task(4)];
+    let view = |selected| TodayView {
+        tasks: &tasks,
+        waiting_count: 0,
+        scope: "paper",
+        selected,
+        show_project: false,
+        status: None,
+        viewport_rows: 12,
+    };
+    let today = render_today_frame(&view(Some(0)), RenderEnv::plain(50));
+    let row = today.iter().position(|l| l.starts_with('▸')).unwrap();
+    assert_eq!(
+        today[row..row + 3],
+        [
+            "▸   #3   Write the related work section for the",
+            "         workshop paper draft  P:H  #writing",
+            "    #4   Task number 4",
+        ]
+    );
+    let printed = render_today_frame(&view(None), RenderEnv::plain(50));
+    assert!(
+        printed.contains(
+            &"    #3   Write the related work section for the workshop paper draft  P:H  #writing"
+                .to_string()
+        ),
+        "{printed:?}"
+    );
+
+    let triage = render_triage_frame(&tasks[0], 0, 2, "paper", None, RenderEnv::plain(50));
+    let row = triage.iter().position(|l| l.starts_with("  #3")).unwrap();
+    assert_eq!(
+        triage[row..row + 3],
+        [
+            "  #3  Write the related work section for the",
+            "      workshop paper draft",
+            "      proj:paper  P:H  #writing",
+        ]
+    );
+
+    let committed = [CommittedItem {
+        kind: CommittedKind::Todo,
+        id: Some(42),
+        uuid: None,
+        description: LONG_TASK.into(),
+        project: Some("paper".into()),
+        due: None,
+        wait: None,
+        priority: Some(Priority::H),
+        tags: vec![],
+        annotation: None,
+        warning: None,
+        prior_state: None,
+        undo: None,
+    }];
+    let receipt = render_permanent_receipt(&committed, "finding", None, RenderEnv::plain(50));
+    assert_eq!(
+        receipt.lines().take(2).collect::<Vec<_>>(),
+        [
+            "✓ #42  Write the related work section for the",
+            "       workshop paper draft  proj:paper  P:H",
+        ]
+    );
+    let piped = RenderEnv {
+        width: usize::MAX,
+        ..RenderEnv::plain(50)
+    };
+    assert_eq!(
+        render_permanent_receipt(&committed, "finding", None, piped)
+            .lines()
+            .next(),
+        Some("✓ #42  Write the related work section for the workshop paper draft  proj:paper  P:H")
+    );
+
+    for width in [30, 50, 80, 120] {
+        for color in [false, true] {
+            let env = RenderEnv {
+                color,
+                ..RenderEnv::plain(width)
+            };
+            let mut rows = render_today_frame(&view(Some(0)), env);
+            rows.extend(render_triage_frame(&tasks[0], 0, 2, "paper", None, env));
+            rows.extend(
+                render_permanent_receipt(&committed, "finding", None, env)
+                    .lines()
+                    .map(str::to_string),
+            );
+            for row in &rows {
+                assert!(display_width(row) <= width, "{width}: {row:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn flow_keeps_pills_whole_and_starts_after_a_lead_that_leaves_no_room() {
+    let runs = [
+        Run::words("alpha beta", plain).gap(0),
+        Run::pill("proj:paper", plain),
+    ];
+    assert_eq!(
+        flow("> ", &runs, 2, 14, false),
+        ["> alpha beta", "  proj:paper"]
+    );
+    // A lead as wide as the row puts the text on the next one.
+    assert_eq!(
+        flow("0123456789 ", &runs, 2, 12, false),
+        ["0123456789 ", "  alpha beta", "  proj:paper"]
+    );
+    // A pill longer than a row is cut; a word longer than a row is split.
+    assert_eq!(
+        flow(
+            "",
+            &[Run::pill("proj:a-very-long-name", plain)],
+            0,
+            10,
+            false
+        ),
+        ["proj:a-ve…"]
+    );
+    assert_eq!(
+        flow("", &[Run::words("abcdefghijkl", plain)], 0, 5, false),
+        ["abcde", "fghij", "kl"]
+    );
+    assert_eq!(flow("lead", &[], 2, 10, false), ["lead"]);
+}
+
+/// P4a: Review names the resolved day, so a capture retried days later shows which date
+/// "tomorrow" became.
+#[test]
+fn review_cards_name_the_day_even_for_today_and_tomorrow() {
+    let items = vec![StructuredItem {
+        kind: ItemKind::Todo,
+        description: "Submit the camera-ready".into(),
+        target: None,
+        project: None,
+        due: Some("2026-12-07T23:59:59".into()),
+        wait: Some("2026-12-06T09:00:00".into()),
+        priority: None,
+        tags: vec![],
+    }];
+    let now = chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 6, 10, 0, 0)
+        .single()
+        .unwrap();
+    let state = ReviewViewState::new(false, false);
+    let frame = render_review_frame(
+        None,
+        &cards(&items),
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        RenderEnv {
+            now,
+            width: 160,
+            color: false,
+            animations: false,
+        },
+    )
+    .join("\n");
+    assert!(frame.contains("due:Mon Dec 07 · tomorrow"), "{frame}");
+    assert!(frame.contains("wait:Sun Dec 06 09:00 · today"), "{frame}");
+}
+
+/// The FINDING badge already says what the finding tag would: its pill is left out there, and
+/// only there.
+#[test]
+fn the_finding_badge_replaces_the_finding_tag_pill() {
+    let finding = StructuredItem {
+        tags: vec!["training".into(), "finding".into()],
+        ..todo("lr=3e-4 diverged")
+    };
+    let finding = StructuredItem {
+        kind: ItemKind::Finding,
+        ..finding
+    };
+    let tagged_todo = StructuredItem {
+        tags: vec!["finding".into()],
+        ..todo("Write up the divergence")
+    };
+    let opts = CommitOptions {
+        finding_tag: "finding".into(),
+        default_tags: vec!["finding".into()],
+        ..CommitOptions::default()
+    };
+    let items = [finding, tagged_todo];
+    let frame = render_review_frame(
+        None,
+        &cards(&items),
+        &opts,
+        None,
+        &ReviewViewState::new(false, false),
+        None,
+        RenderEnv::plain(120),
+    );
+    let pills_after = |title: &str| {
+        let at = frame.iter().position(|l| l.contains(title)).unwrap();
+        frame[at + 1].clone()
+    };
+    let finding_pills = pills_after("lr=3e-4 diverged");
+    assert!(finding_pills.contains("#training"), "{frame:#?}");
+    assert!(!finding_pills.contains("#finding"), "{frame:#?}");
+    assert!(
+        pills_after("Write up the divergence").contains("#finding"),
+        "{frame:#?}"
+    );
+}
+
+#[test]
+fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
+    let items = vec![
+        StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Benchmark RoPE".into(),
+            target: None,
+            project: None,
+            due: Some("2026-12-11T23:59:59".into()),
+            wait: Some("2026-12-08T09:00:00".into()),
+            priority: Some(Priority::H),
+            tags: vec!["perf".into()],
+        },
+        StructuredItem {
+            kind: ItemKind::Finding,
+            description: "lr=3e-4 diverged".into(),
+            target: None,
+            project: Some(String::new()),
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Complete,
+            description: "Send rebuttal".into(),
+            target: Some("42".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+    ];
+    let opts = CommitOptions {
+        default_project: Some("my-paper".into()),
+        default_tags: vec![],
+        default_due_time: "23:59:59".into(),
+        finding_tag: "finding".into(),
+        raw_transcript: Some("benchmark rope and lr diverged".into()),
+        source_annotation: None,
+        git_ref: Some("main@abc1234".into()),
+        code_refs: Vec::new(),
+        extra_tag: None,
+    };
+
+    let mut state = ReviewViewState::new(false, true);
+    let mut card_views = cards(&items);
+    card_views[0].hint = Some("similar to #11 \"Benchmark RoPE kernels\"");
+
+    let plain_closed = render_review_frame(
+        Some("benchmark rope and lr diverged"),
+        &card_views,
+        &opts,
+        Some("my-paper"),
+        &state,
+        None,
+        RenderEnv::plain(160),
+    )
+    .join("\n");
+    assert!(plain_closed.contains("+ TODO"));
+    assert!(plain_closed.contains("◆ FINDING"));
+    assert!(plain_closed.contains("✓ DONE"));
+    assert!(plain_closed.contains("#42 Send rebuttal"));
+    assert!(plain_closed.contains("proj:my-paper"));
+    assert!(plain_closed.contains("proj:global"));
+    assert!(plain_closed.contains("wait:"));
+    assert!(plain_closed.contains("P:H"));
+    assert!(plain_closed.contains("similar to #11"));
+    assert!(plain_closed.contains("[g] global"));
+    assert!(plain_closed.contains("[p] prio"));
+    assert!(!plain_closed.contains("$ task add"));
+
+    // Skip second item and open command drawer.
+    state.select_next(items.len());
+    card_views[state.selected].skipped = true;
+    state.show_raw_commands = true;
+    let plain_open = render_review_frame(
+        None,
+        &card_views,
+        &opts,
+        Some("my-paper"),
+        &state,
+        None,
+        RenderEnv::plain(160),
+    )
+    .join("\n");
+    assert!(plain_open.contains("$ task add project:my-paper"));
+    assert!(
+        plain_open
+            .contains("$ task <new> annotate -- 'transcript: benchmark rope and lr diverged'")
+    );
+    assert!(plain_open.contains("⊘ SKIP"));
+    assert!(plain_open.contains("[Enter] commit (2/3)"));
+}
+
+#[test]
+fn receipt_is_compact_and_shows_ids_perf_badge_and_undo_hint() {
+    let committed = vec![
+        CommittedItem {
+            kind: CommittedKind::Todo,
+            id: Some(42),
+            uuid: Some("11111111-1111-4111-8111-111111111111".into()),
+            description: "Finish ablation table".into(),
+            project: Some("my-paper".into()),
+            due: Some("2026-12-11T23:59:59".into()),
+            wait: None,
+            priority: Some(Priority::H),
+            tags: vec![],
+            annotation: None,
+            warning: None,
+            prior_state: None,
+            undo: Some(crate::history::UndoEffect::fixture()),
+        },
+        CommittedItem {
+            kind: CommittedKind::Finding,
+            id: None,
+            uuid: Some("22222222-2222-4222-8222-222222222222".into()),
+            description: "Cosine warmup already tested".into(),
+            project: Some("my-paper".into()),
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec!["finding".into()],
+            annotation: None,
+            warning: Some("annotation failed".into()),
+            prior_state: None,
+            undo: Some(crate::history::UndoEffect::fixture()),
+        },
+    ];
+
+    let receipt =
+        render_permanent_receipt(&committed, "finding", Some("1.2s"), RenderEnv::plain(80));
+    let lines: Vec<&str> = receipt.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].contains("✓ #42"));
+    assert!(lines[1].contains("◆ logged (+finding)"));
+    assert!(lines[2].contains("⚠ annotation failed"));
+    assert!(lines[3].contains("undo: taskvoice undo · 1.2s"));
+
+    let mut unidentified = committed;
+    unidentified[0].uuid = None;
+    let receipt =
+        render_permanent_receipt(&unidentified, "finding", Some("1.2s"), RenderEnv::plain(80));
+    assert!(receipt.contains("1.2s") && !receipt.contains("taskvoice undo"));
+    assert!(!render_permanent_receipt(&[], "finding", None, RenderEnv::plain(80)).contains("undo"));
+}
+
+/// Pills are separated by two spaces in every view; ` · ` only joins the parts of one pill
+/// (`due:Fri Dec 11 · in 5d`).
+#[test]
+fn pills_are_separated_by_two_spaces_in_every_view() {
+    let receipt = render_permanent_receipt(
+        &[CommittedItem {
+            kind: CommittedKind::Todo,
+            id: Some(42),
+            uuid: None,
+            description: "Finish ablation table".into(),
+            project: Some("my-paper".into()),
+            due: Some("2026-12-11T23:59:59".into()),
+            wait: None,
+            priority: Some(Priority::H),
+            tags: vec![],
+            annotation: None,
+            warning: None,
+            prior_state: None,
+            undo: None,
+        }],
+        "finding",
+        None,
+        RenderEnv::plain(120),
+    );
+    let first = receipt.lines().next().unwrap();
+    assert!(
+        first.contains("Finish ablation table  proj:my-paper  due:"),
+        "{first}"
+    );
+    assert!(
+        first.ends_with("  P:H") && !first.contains("· P:"),
+        "{first}"
+    );
+
+    let mut task = stale_task(1);
+    task.priority = Some("H".into());
+    task.tags = vec!["a".into(), "b".into()];
+    let today = render_today_frame(
+        &TodayView {
+            tasks: std::slice::from_ref(&task),
+            waiting_count: 0,
+            scope: "all projects",
+            selected: None,
+            show_project: true,
+            status: None,
+            viewport_rows: 5,
+        },
+        RenderEnv::plain(200),
+    )
+    .join("\n");
+    assert!(
+        today.contains("Task number 1  proj:paper  P:H  #a  #b"),
+        "{today}"
+    );
+
+    let mut finding = stale_task(2);
+    finding.tags = vec!["finding".into(), "a".into(), "b".into()];
+    let table = render_findings_table(&[finding], "paper", "finding", false, false, None, false);
+    assert!(table.contains("Task number 2  #a  #b"), "{table}");
+}
+
+#[test]
+fn markdown_answer_handles_unmatched_delimiters_safely() {
+    let styled = render_markdown_answer(
+        "- Formula 2 * 3 = 6 and stray `backtick plus **bold** and #42",
+        "paper",
+        true,
+    );
+    // Unmatched backtick must remain literal and not swallow **bold** or #42 styling.
+    let stripped = strip_ansi(&styled);
+    assert!(stripped.contains("Formula 2 * 3 = 6 and stray `backtick plus bold and #42"));
+    assert!(styled.contains("\x1b[1;39mbold\x1b[0m"));
+    assert!(styled.contains("\x1b[32m#42\x1b[0m"));
+}
+
+#[test]
+fn findings_table_today_triage_and_digest_views_render_cleanly() {
+    assert_eq!(
+        render_findings_table(&[], "my-repo", "note", false, false, None, false),
+        "No logged +note entries found in my-repo."
+    );
+
+    let sample = vec![TwTask {
+        id: Some(7),
+        uuid: "11111111-1111-4111-8111-111111111111".into(),
+        description: "AdamW lr=1e-2 diverged".into(),
+        status: "completed".into(),
+        project: Some("paper".into()),
+        due: None,
+        wait: None,
+        scheduled: None,
+        start: None,
+        entry: Some("20261206T080000Z".into()),
+        end: Some("20261206T080000Z".into()),
+        modified: None,
+        priority: Some("H".into()),
+        tags: vec!["finding".into(), "opt".into()],
+        annotations: vec![TwAnnotation {
+            entry: None,
+            description: "git: main@abc1234".into(),
+        }],
+        depends: vec![],
+        urgency: Some(5.0),
+    }];
+    let table = render_findings_table(&sample, "all projects", "finding", true, true, None, false);
+    assert!(table.contains("◆ Findings (+finding) [all projects] · 1 entry"));
+    assert!(table.contains("AdamW lr=1e-2 diverged"));
+    assert!(table.contains("#opt"));
+    assert!(table.contains("git: main@abc1234"));
+
+    // Matches are bold and underlined only with colour, and the annotation keeps its style
+    // after a highlighted word.
+    let query = SearchQuery::parse("lr=1e-2 main").unwrap();
+    let plain = render_findings_table(&sample, "p", "finding", false, true, Some(&query), false);
+    assert!(!plain.contains('\x1b'), "{plain:?}");
+    assert!(plain.contains("AdamW lr=1e-2 diverged"));
+    let styled = render_findings_table(&sample, "p", "finding", false, true, Some(&query), true);
+    let mark = |s: &str| style::paint(true, "1;4", s);
+    assert!(
+        styled.contains(&format!("AdamW {} diverged", mark("lr=1e-2"))),
+        "{styled:?}"
+    );
+    let annotation = [
+        style::cyan(true, "    ↳ git: "),
+        style::cyan(true, &mark("main")),
+        style::cyan(true, "@abc1234"),
+    ]
+    .concat();
+    assert!(styled.contains(&annotation), "{styled:?}");
+    assert_eq!(strip_ansi(&styled), plain);
+
+    let today = render_today_frame(
+        &TodayView {
+            tasks: &sample,
+            waiting_count: 2,
+            scope: "paper",
+            selected: Some(0),
+            show_project: false,
+            status: None,
+            viewport_rows: 12,
+        },
+        RenderEnv::plain(160),
+    )
+    .join("\n");
+    assert!(today.contains("◆ taskvoice today"));
+    assert!(today.contains("2 waiting"));
+    assert!(today.contains("#7"));
+
+    let triage =
+        render_triage_frame(&sample[0], 0, 3, "paper", None, RenderEnv::plain(160)).join("\n");
+    assert!(triage.contains("taskvoice triage"));
+    assert!(triage.contains("1/3"));
+
+    let digest = render_digest_markdown(&DigestReport {
+        completed: &sample,
+        findings: &sample,
+        active_count: 1,
+        ready_count: 3,
+        stale_count: 1,
+        scope: "paper",
+        since_days: 7,
+        finding_tag: "finding",
+        summary: Some("Good progress on ablation runs."),
+    });
+    assert!(digest.contains("# Digest — paper (last 7d)"));
+    assert!(digest.contains("Good progress on ablation runs."));
+    assert!(digest.contains("git: main@abc1234"));
+
+    assert_eq!(responsive_waveform_width(50), 12);
+    assert_eq!(responsive_waveform_width(120), 36);
+}
+
+#[test]
+fn today_plain_renders_15_rows_review_resets_skip_and_digest_sanitizes_summary() {
+    let tasks: Vec<TwTask> = (1..=15)
+        .map(|n| TwTask {
+            id: Some(n),
+            uuid: format!("{n:08}-1111-4111-8111-111111111111"),
+            description: format!("Task number {n}"),
+            status: "pending".into(),
+            project: Some("paper".into()),
+            due: None,
+            wait: None,
+            scheduled: None,
+            start: None,
+            entry: None,
+            end: None,
+            modified: None,
+            priority: None,
+            tags: vec![],
+            annotations: vec![],
+            depends: vec![],
+            urgency: Some(1.0),
+        })
+        .collect();
+
+    // The plain render (`selected: None`) does not panic on more than 12 tasks and shows all 15.
+    let plain = render_today_frame(
+        &TodayView {
+            tasks: &tasks,
+            waiting_count: 1,
+            scope: "paper",
+            selected: None,
+            show_project: false,
+            status: None,
+            viewport_rows: 12,
+        },
+        RenderEnv::plain(80),
+    )
+    .join("\n");
+    for n in 1..=15 {
+        assert!(
+            plain.contains(&format!("Task number {n}")),
+            "missing task {n} in plain today frame"
+        );
+    }
+
+    // After an edit the cards are dealt again; the selection stays on one of them.
+    let mut rv = ReviewViewState::new(false, false);
+    rv.selected = 2;
+    rv.clamp_selection(2);
+    assert_eq!(rv.selected, 1);
+
+    // `render_digest_markdown` strips ANSI control escapes from LLM summary while keeping newlines.
+    let digest = render_digest_markdown(&DigestReport {
+        completed: &[],
+        findings: &[],
+        active_count: 0,
+        ready_count: 0,
+        stale_count: 0,
+        scope: "paper",
+        since_days: 7,
+        finding_tag: "finding",
+        summary: Some("- \x1b[31mRed bullet\x1b[0m\n- Second bullet"),
+    });
+    assert!(!digest.contains('\x1b'));
+    assert!(digest.contains("- Red bullet\n- Second bullet"));
+}
+
+fn stale_task(n: u64) -> TwTask {
+    TwTask {
+        id: Some(n),
+        uuid: format!("{n:08}-1111-4111-8111-111111111111"),
+        description: format!("Task number {n}"),
+        status: "pending".into(),
+        project: Some("paper".into()),
+        due: None,
+        wait: None,
+        scheduled: None,
+        start: None,
+        entry: None,
+        end: None,
+        modified: None,
+        priority: None,
+        tags: vec![],
+        annotations: vec![],
+        depends: vec![],
+        urgency: Some(1.0),
+    }
+}
+
+/// A fresh Review card for each item.
+fn cards(items: &[StructuredItem]) -> Vec<CardView<'_>> {
+    items.iter().map(CardView::new).collect()
+}
+
+fn todo(description: &str) -> StructuredItem {
+    StructuredItem {
+        kind: ItemKind::Todo,
+        description: description.into(),
+        target: None,
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    }
+}
+
+fn measured_selection(frame: &SelectionFrame, size: (u16, u16)) -> String {
+    let layout = frame.layout(size);
+    let actual: usize = layout
+        .lines
+        .iter()
+        .map(|line| crate::ui::renderer::visual_rows(line, usize::from(size.0)))
+        .sum();
+    assert_eq!(actual, layout.rows, "{size:?} {:?}", layout.lines);
+    assert!(actual < usize::from(size.1), "{size:?} {:?}", layout.lines);
+    assert!(layout.can_act);
+    strip_ansi(&layout.lines.join("\n"))
+}
+
+#[test]
+fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
+    let tasks: Vec<_> = (1..=16)
+        .map(|i| {
+            let mut task = stale_task(i);
+            task.description = format!("Target {i} {}", "漢e\u{301}".repeat(30));
+            task
+        })
+        .collect();
+    let question = StatusMessage::confirmation("[y] delete selected task?");
+    for selected in [15, 14, 8, 0] {
+        let task = &tasks[selected];
+        let today = render_today_selection(
+            &TodayView {
+                tasks: &tasks,
+                waiting_count: 0,
+                scope: "paper",
+                selected: Some(selected),
+                show_project: true,
+                status: Some(&question),
+                viewport_rows: today_viewport_rows(24),
+            },
+            RenderEnv {
+                now: Local::now(),
+                width: 80,
+                color: true,
+                animations: false,
+            },
+        );
+        let triage = render_triage_selection(
+            task,
+            selected,
+            tasks.len(),
+            "paper",
+            Some(&question),
+            RenderEnv {
+                now: Local::now(),
+                width: 80,
+                color: true,
+                animations: false,
+            },
+        );
+        // Long descriptions wrap onto rows of their own, so the name ends its row.
+        let number = (selected + 1).to_string();
+        let names = |line: &str| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            words.windows(2).any(|w| w == ["Target", number.as_str()])
+        };
+        for size in [(80, 24), (40, 8), (24, 6), (50, 20)] {
+            let list = measured_selection(&today, size);
+            let card = measured_selection(&triage, size);
+            assert!(
+                list.lines()
+                    .any(|line| line.starts_with('▸') && names(line)),
+                "{list}"
+            );
+            assert!(card.lines().any(names), "{card}");
+            assert!(list.contains("[y]") && card.contains("[y]"));
+        }
+        for size in [(10, 4), (80, 2), (23, 12)] {
+            assert!(!today.layout(size).can_act);
+            assert!(!triage.layout(size).can_act);
+        }
+    }
+}
+
+#[test]
+fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_commands() {
+    let mut items: Vec<_> = (1..=7)
+        .map(|i| todo(&format!("Target {i} {}", "漢".repeat(90))))
+        .collect();
+    items[0].project = Some("home".into());
+    let opts = CommitOptions {
+        default_project: Some("work".into()),
+        raw_transcript: Some("synthetic capture".into()),
+        ..Default::default()
+    };
+    let mut state = ReviewViewState::new(true, false);
+    state.selected = items.len() - 1;
+    state.max_visible_cards = Some(5);
+    let mut skipped = vec![false; items.len()];
+    let render = |skipped: &[bool], items: &[StructuredItem]| {
+        let mut card_views = cards(items);
+        for (card, &skip) in card_views.iter_mut().zip(skipped) {
+            card.skipped = skip;
+        }
+        render_review_selection(
+            Some("transcript"),
+            &card_views,
+            &opts,
+            Some("repo"),
+            &state,
+            Some("warning"),
+            RenderEnv {
+                now: Local::now(),
+                width: 80,
+                color: true,
+                animations: false,
+            },
+        )
+    };
+    let frame = render(&skipped, &items);
+    assert!(
+        !frame
+            .lines
+            .join("\n")
+            .contains("transcript: synthetic capture")
+    );
+    for size in [(80, 24), (40, 8), (24, 6)] {
+        let display = measured_selection(&frame, size);
+        assert!(
+            display
+                .lines()
+                .any(|l| l.starts_with('▸') && l.contains("Target 7")),
+            "{display}"
+        );
+        assert!(
+            display.contains("warning") && display.contains("[Enter]"),
+            "{display}"
+        );
+    }
+    skipped[0] = true;
+    let frame = render(&skipped, &items);
+    assert!(
+        frame
+            .lines
+            .join("\n")
+            .contains("transcript: synthetic capture")
+    );
+    items[6].project = Some("🎉".into());
+    let invalid = render(&skipped, &items);
+    assert!(!invalid.layout((80, 24)).can_act);
+    assert!(invalid.lines.join("\n").contains("Cannot commit"));
+    assert!(!invalid.lines.join("\n").contains("[Enter] commit"));
+}
+
+/// The key-hint bar of each view at `width`, with the texts that must always be in it.
+fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
+    let meter = WaveformMeter::new(responsive_waveform_width(width));
+    let last = |lines: Vec<String>| lines.last().cloned().unwrap();
+    let mut bars = Vec::new();
+    for paused in [false, true] {
+        bars.push((
+            "recording",
+            last(render_recording_frame(
+                &meter,
+                &RecordingStatus {
+                    elapsed: Duration::from_secs(3),
+                    paused,
+                    stream_warning: None,
+                    confirm_discard: false,
+                },
+                Some("paper"),
+                RenderEnv::plain(width),
+            )),
+            vec!["Enter send", "Esc", "cancel"],
+        ));
+    }
+    let items = [todo("one"), todo("two"), todo("three")];
+    let state = ReviewViewState::new(true, true);
+    let mut card_views = cards(&items);
+    card_views[1].skipped = true;
+    for (name, card_views) in [
+        ("review", &card_views[..]),
+        ("review single", &card_views[..1]),
+    ] {
+        bars.push((
+            name,
+            last(render_review_frame(
+                None,
+                card_views,
+                &CommitOptions::default(),
+                None,
+                &state,
+                None,
+                RenderEnv::plain(width),
+            )),
+            vec!["Enter", "commit", "Esc", "cancel"],
+        ));
+    }
+    let tasks: Vec<TwTask> = (1..=3).map(stale_task).collect();
+    bars.push((
+        "today",
+        last(render_today_frame(
+            &TodayView {
+                tasks: &tasks,
+                waiting_count: 0,
+                scope: "paper",
+                selected: Some(0),
+                show_project: false,
+                status: None,
+                viewport_rows: 12,
+            },
+            RenderEnv::plain(width),
+        )),
+        vec!["done", "quit"],
+    ));
+    bars.push((
+        "triage",
+        last(render_triage_frame(
+            &tasks[0],
+            0,
+            3,
+            "paper",
+            None,
+            RenderEnv::plain(width),
+        )),
+        vec!["done", "keep", "quit"],
+    ));
+    bars
+}
+
+#[test]
+fn key_hint_bars_fit_one_row_and_keep_the_primary_action_and_cancel() {
+    for width in [30, 50, 60, 80, 120] {
+        for (view, bar, required) in hint_bars(width) {
+            assert!(!bar.contains('\n'), "{view} at {width}: {bar:?}");
+            assert!(
+                display_width(&bar) <= width,
+                "{view} at {width} is {} columns: {bar:?}",
+                display_width(&bar)
+            );
+            for key in required {
+                assert!(bar.contains(key), "{view} at {width} lacks {key}: {bar:?}");
+            }
+        }
+    }
+    // At 30 columns the bars keep only their essential keys, in the short form.
+    let narrow: Vec<String> = hint_bars(30).into_iter().map(|(_, bar, _)| bar).collect();
+    assert_eq!(
+        narrow,
+        [
+            "  Enter send · Esc cancel · …",
+            "  Enter send · Esc cancel · …",
+            "  Enter commit · Esc cancel",
+            "  Enter commit · Esc cancel",
+            "  [d] done · [q] quit · …",
+            "  d done · k keep · q quit · …",
+        ]
+    );
+    // At 120 columns the recording, Today and Triage bars show every hint.
+    for (view, bar, _) in hint_bars(120) {
+        if !view.starts_with("review") {
+            assert!(!bar.ends_with(MORE_KEYS), "{view}: {bar:?}");
+        }
+    }
+}
+
+#[test]
+fn fit_key_hints_shortens_then_drops_the_least_important_hints_first() {
+    let hints = [
+        KeyHint::new("[Enter] commit", ESSENTIAL),
+        KeyHint::new("[a] alpha", 2).or_short("[a] a"),
+        KeyHint::new("[b] bravo", 1),
+        KeyHint::new("[c] charlie", 3).or_short("[c] c"),
+        KeyHint::new("[Esc] cancel", ESSENTIAL),
+    ];
+    let full = "  [Enter] commit · [a] alpha · [b] bravo · [c] charlie · [Esc] cancel";
+    assert_eq!(fit_key_hints(&hints, 200), full);
+    assert_eq!(fit_key_hints(&hints, display_width(full)), full);
+    // One column less: the least important hint is shortened first.
+    assert_eq!(
+        fit_key_hints(&hints, display_width(full) - 1),
+        "  [Enter] commit · [a] alpha · [b] bravo · [c] c · [Esc] cancel"
+    );
+    assert_eq!(
+        fit_key_hints(&hints, 60),
+        "  [Enter] commit · [a] a · [b] bravo · [c] c · [Esc] cancel"
+    );
+    // Then hints are dropped, least important first, and the bar says so.
+    assert_eq!(
+        fit_key_hints(&hints, 55),
+        "  [Enter] commit · [a] a · [b] bravo · [Esc] cancel · …"
+    );
+    assert_eq!(
+        fit_key_hints(&hints, 50),
+        "  [Enter] commit · [b] bravo · [Esc] cancel · …"
+    );
+    assert_eq!(
+        fit_key_hints(&hints, 40),
+        "  [Enter] commit · [Esc] cancel · …"
+    );
+    // Below that the `…` goes, so the bar still fits one row; essential hints stay even when
+    // they do not fit.
+    assert_eq!(fit_key_hints(&hints, 33), "  [Enter] commit · [Esc] cancel");
+    assert_eq!(fit_key_hints(&hints, 10), "  [Enter] commit · [Esc] cancel");
+
+    // Essential hints with short forms switch to them together, before the `…` goes.
+    let hints = [
+        KeyHint::new("[Enter] commit", ESSENTIAL).or_short("Enter commit"),
+        KeyHint::new("[x] skip", 1),
+        KeyHint::new("[Esc/q] cancel", ESSENTIAL).or_short("Esc cancel"),
+    ];
+    assert_eq!(
+        fit_key_hints(&hints, 40),
+        "  [Enter] commit · [Esc/q] cancel · …"
+    );
+    assert_eq!(fit_key_hints(&hints, 35), "  Enter commit · Esc cancel · …");
+    assert_eq!(fit_key_hints(&hints, 28), "  Enter commit · Esc cancel");
+}
+
+#[test]
+fn discard_notices_replace_the_hints_and_fit_the_width() {
+    let meter = WaveformMeter::new(16);
+    for width in [30, 40, 60, 80, 120] {
+        let recording = render_recording_frame(
+            &meter,
+            &RecordingStatus {
+                elapsed: Duration::from_secs(30),
+                paused: false,
+                stream_warning: None,
+                confirm_discard: true,
+            },
+            None,
+            RenderEnv::plain(width),
+        );
+        let notice = recording.last().unwrap();
+        assert!(
+            notice.contains("Discard") && notice.contains("y yes") || notice.contains("[y] yes"),
+            "{notice}"
+        );
+        assert!(notice.contains("Esc"), "{notice}");
+        assert!(display_width(notice) <= width, "{width}: {notice:?}");
+        assert!(!notice.contains("Space pause"));
+
+        let mut state = ReviewViewState::new(false, false);
+        state.confirm_discard = true;
+        let one = todo("one");
+        let review = render_review_frame(
+            None,
+            &[CardView::new(&one)],
+            &CommitOptions::default(),
+            None,
+            &state,
+            None,
+            RenderEnv::plain(width),
+        );
+        let notice = review.last().unwrap();
+        assert!(
+            notice.contains("Discard") && notice.contains("y yes") || notice.contains("[y] yes"),
+            "{notice}"
+        );
+        assert!(notice.contains("Esc"), "{notice}");
+        assert!(display_width(notice) <= width, "{width}: {notice:?}");
+        assert!(!notice.contains("[Enter] commit"));
+    }
+    let wide = render_recording_frame(
+        &meter,
+        &RecordingStatus {
+            elapsed: Duration::from_secs(30),
+            paused: false,
+            stream_warning: None,
+            confirm_discard: true,
+        },
+        None,
+        RenderEnv::plain(120),
+    );
+    assert_eq!(
+        wide.last().unwrap(),
+        "  ⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it"
+    );
+}
+
+#[test]
+fn the_processing_discard_question_fits_the_width_and_names_only_esc() {
+    for width in [30, 40, 60, 80, 120] {
+        let notice = render_processing_discard_notice(width, false);
+        assert!(
+            notice.contains("Discard") && notice.contains("yes") && notice.contains("Esc"),
+            "{notice}"
+        );
+        assert!(display_width(&notice) <= width, "{width}: {notice:?}");
+        assert!(!notice.contains('q'), "q does not cancel here: {notice}");
+    }
+    assert_eq!(
+        render_processing_discard_notice(80, false),
+        "  ⚠ Discard the recording? [y] yes · [Esc] keep it (processing continues)"
+    );
+    assert_eq!(
+        render_processing_discard_notice(60, false),
+        "  ⚠ Discard the recording? [y] yes · [Esc] keep it"
+    );
+    assert_eq!(
+        render_processing_discard_notice(45, false),
+        "  ⚠ Discard recording? [y] yes · [Esc] no"
+    );
+    assert_eq!(
+        render_processing_discard_notice(40, false),
+        "  ⚠ Discard? [y] yes · [Esc] no"
+    );
+    assert_eq!(
+        render_processing_discard_notice(30, false),
+        "  ⚠ Discard? y yes · Esc no"
+    );
+}
+
+#[test]
+fn layout_follows_the_terminal_size() {
+    assert_eq!(review_visible_cards(10), 2);
+    assert_eq!(review_visible_cards(24), 5);
+    assert_eq!(review_visible_cards(60), 17);
+    assert_eq!(today_viewport_rows(10), 3);
+    assert_eq!(today_viewport_rows(24), 16);
+    assert_eq!(today_viewport_rows(50), 42);
+    // Below 50 columns the VU meter is left out and the waveform takes its room.
+    assert_eq!(responsive_waveform_width(20), 4);
+    assert_eq!(responsive_waveform_width(30), 4);
+    assert_eq!(responsive_waveform_width(40), 14);
+    assert_eq!(responsive_waveform_width(50), 12);
+    assert_eq!(responsive_waveform_width(60), 22);
+
+    // The Today view shows as many tasks as its viewport holds, and fits the terminal.
+    let tasks: Vec<TwTask> = (1..=60).map(stale_task).collect();
+    for rows in [10, 24, 50] {
+        let frame = render_today_frame(
+            &TodayView {
+                tasks: &tasks,
+                waiting_count: 0,
+                scope: "paper",
+                selected: Some(0),
+                show_project: false,
+                status: Some(&StatusMessage::information("✓ completed Task number 0")),
+                viewport_rows: today_viewport_rows(rows),
+            },
+            RenderEnv::plain(80),
+        );
+        let shown = frame
+            .iter()
+            .filter(|l| l.contains("Task number") && !l.contains("completed"))
+            .count();
+        assert_eq!(shown, today_viewport_rows(rows), "{rows} rows");
+        if rows >= 24 {
+            assert!(frame.len() < rows, "{rows} rows: {} lines", frame.len());
+        }
+    }
+}
+
+#[test]
+fn status_line_severity_shows_without_colour() {
+    let render = |msg: StatusMessage| render_status_line(&msg, false);
+    assert_eq!(
+        render(StatusMessage::information("✓ completed Write intro")),
+        "  ✓ completed Write intro"
+    );
+    assert_eq!(
+        render(StatusMessage::warning("deferred (annotation failed)")),
+        "  ⚠ deferred (annotation failed)"
+    );
+    assert_eq!(
+        render(StatusMessage::error("task exited with 1")),
+        "  error: task exited with 1"
+    );
+    assert_eq!(
+        render(StatusMessage::confirmation(
+            "Delete #3? Press [y] to confirm"
+        )),
+        "  ? Delete #3? Press [y] to confirm"
+    );
+    // With colour each severity has its own colour too.
+    let coloured: Vec<String> = [
+        StatusMessage::information("x"),
+        StatusMessage::warning("x"),
+        StatusMessage::error("x"),
+        StatusMessage::confirmation("x"),
+    ]
+    .into_iter()
+    .map(|m| render_status_line(&m, true))
+    .collect();
+    assert!(coloured[0].contains("\x1b[39mx"));
+    assert!(coloured[1].contains("\x1b[33m⚠\x1b[0m \x1b[39mx"));
+    assert!(coloured[2].contains("\x1b[31merror:\x1b[0m \x1b[39mx"));
+    assert!(coloured[3].contains("\x1b[36m?\x1b[0m \x1b[1;39mx"));
+    // A leading glyph carries the colour of information; the sentence does not.
+    assert_eq!(
+        render_status_line(&StatusMessage::information("✓ completed #3"), true),
+        "  \x1b[32m✓\x1b[0m \x1b[39mcompleted #3\x1b[0m"
+    );
+}
+
+/// On a light background bright yellow, green and cyan are hard to read, and terminals that
+/// draw bold text in the bright colours make every bold accent bright. So accents are never
+/// bold, a warning or question colours only its mark, and a key-hint bar draws its keys in the
+/// default foreground with only the descriptions faint.
+#[test]
+fn accents_are_never_bold_and_sentences_keep_the_default_foreground() {
+    for paint in [
+        style::red,
+        style::green,
+        style::amber,
+        style::cyan,
+        style::purple,
+    ] {
+        let styled = paint(true, "x");
+        assert!(!styled.starts_with("\x1b[1;"), "{styled:?}");
+    }
+    let hints = [
+        KeyHint::new("[Enter] commit", ESSENTIAL),
+        KeyHint::new("[x] skip", 1),
+        KeyHint::new("[Esc/q] cancel", ESSENTIAL),
+    ];
+    assert_eq!(
+        render_key_hints(&hints, 80, true),
+        "  \x1b[39m[Enter]\x1b[0m \x1b[2mcommit\x1b[0m\x1b[2m · \x1b[0m\x1b[39m[x]\x1b[0m \
+         \x1b[2mskip\x1b[0m\x1b[2m · \x1b[0m\x1b[39m[Esc/q]\x1b[0m \x1b[2mcancel\x1b[0m"
+    );
+    assert_eq!(
+        render_key_hints(&hints, 80, false),
+        fit_key_hints(&hints, 80)
+    );
+    assert_eq!(
+        strip_ansi(&render_key_hints(&hints, 30, true)),
+        fit_key_hints(&hints, 30)
+    );
+    assert_eq!(
+        fit_notice(&REVIEW_DISCARD_NOTICE, 80, true),
+        "  \x1b[33m⚠\x1b[0m \x1b[1;39mDiscard this capture? [y] yes · [Esc] keep reviewing\x1b[0m"
+    );
+}
+
+#[test]
+fn wrap_words_breaks_between_words_and_after_slashes() {
+    assert_eq!(wrap_words("", 10), vec![String::new()]);
+    assert_eq!(wrap_words("one two three", 7), vec!["one two", "three"]);
+    assert_eq!(wrap_words("one  two", 20), vec!["one two"]);
+    // A path wider than the line breaks after a `/`, never inside a directory name.
+    assert_eq!(
+        wrap_words("see /a/very/long/path/name now", 10),
+        vec!["see", "/a/very/", "long/path/", "name now"]
+    );
+    assert_eq!(
+        wrap_words("~/.config/taskvoice/config.toml", 12),
+        vec!["~/.config/", "taskvoice/", "config.toml"]
+    );
+    // A word without a separator is still split where the line ends.
+    assert_eq!(wrap_words("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+    assert_eq!(wrap_words("漢字漢字", 5), vec!["漢字", "漢字"]);
+}
+
+#[test]
+fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
+    let make_task = |id: Option<u64>, uuid: &str, desc: &str| TwTask {
+        id,
+        uuid: uuid.into(),
+        description: desc.into(),
+        status: "pending".into(),
+        project: Some("paper".into()),
+        due: None,
+        wait: None,
+        priority: None,
+        urgency: None,
+        tags: vec![],
+        annotations: vec![],
+        entry: None,
+        modified: None,
+        end: None,
+        start: None,
+        depends: vec![],
+        scheduled: None,
+    };
+    let open_tasks = [
+        make_task(
+            Some(3),
+            "8045d1d7-aaaa-bbbb-cccc-dddddddddddd",
+            "Fix the tokenizer test",
+        ),
+        make_task(
+            None,
+            "99990000-1111-2222-3333-444444444444",
+            "Waiting benchmark",
+        ),
+    ];
+    let items = vec![
+        StructuredItem {
+            kind: ItemKind::Complete,
+            description: "Fixed on main".into(),
+            target: Some("8045d1d7-aaaa-bbbb-cccc-dddddddddddd".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Start,
+            description: String::new(),
+            target: Some("8045d1d7-aaaa-bbbb-cccc-dddddddddddd".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Update,
+            description: "Fix tokenizer UTF-8 edge case".into(),
+            target: Some("3".into()),
+            project: None,
+            due: Some("2026-12-20".into()),
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Annotate,
+            description: "Waiting on review".into(),
+            target: Some("99990000-1111-2222-3333-444444444444".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+        StructuredItem {
+            kind: ItemKind::Stop,
+            description: String::new(),
+            target: Some("deadbeef-0000-0000-0000-000000000000".into()),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        },
+    ];
+
+    let state = ReviewViewState::new(false, false);
+    // What application::workspace::resolve_review_targets finds for these items.
+    let info = |task: &TwTask| ReviewTargetInfo {
+        id: task.id,
+        description: task.description.clone(),
+    };
+    let targets = [
+        Some(info(&open_tasks[0])),
+        Some(info(&open_tasks[0])),
+        Some(info(&open_tasks[0])),
+        Some(info(&open_tasks[1])),
+        None,
+    ];
+    let mut card_views = cards(&items);
+    for (card, target) in card_views.iter_mut().zip(&targets) {
+        card.target = target.as_ref();
+    }
+    let opts = CommitOptions::default();
+    let frame = render_review_frame(
+        None,
+        &card_views,
+        &opts,
+        None,
+        &state,
+        None,
+        RenderEnv::plain(100),
+    );
+    let joined = frame.join("\n");
+
+    // Resolved UUID shows #3 + existing description, with closing note below (no UUID prefix).
+    assert!(
+        joined.contains("✓ DONE     #3 Fix the tokenizer test"),
+        "{joined}"
+    );
+    assert!(joined.contains("↳ note: Fixed on main"), "{joined}");
+    assert!(!joined.contains("[8045d1d7]"), "{joined}");
+
+    // A resolved Start shows #3 + existing description (not "(start active timer)").
+    assert!(
+        joined.contains("▶ START    #3 Fix the tokenizer test"),
+        "{joined}"
+    );
+    assert!(!joined.contains("(start active timer)"), "{joined}");
+
+    // Numeric-ID Update shows existing description + rename subline.
+    assert!(
+        joined.contains("✎ EDIT     #3 Fix the tokenizer test"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("↳ rename: Fix tokenizer UTF-8 edge case"),
+        "{joined}"
+    );
+
+    // Waiting task without numeric ID still shows its description alongside [short-uuid].
+    assert!(
+        joined.contains("✎ NOTE     [99990000] Waiting benchmark"),
+        "{joined}"
+    );
+    assert!(joined.contains("↳ note: Waiting on review"), "{joined}");
+
+    // Unknown target falls back cleanly to [short-uuid] + placeholder.
+    assert!(
+        joined.contains("■ STOP     [deadbeef] (stop active timer)"),
+        "{joined}"
+    );
+}

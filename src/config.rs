@@ -147,6 +147,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub behavior: BehaviorConfig,
     pub meeting: MeetingConfig,
+    pub ask: AskConfig,
 }
 
 /// `[asr]`: the OpenAI-compatible speech-to-text endpoint (`POST {base_url}/audio/transcriptions`).
@@ -274,6 +275,13 @@ pub struct LlmConfig {
     pub extra_body: BTreeMap<String, serde_json::Value>,
     /// See [`ResponseFormat`]. Default `off`. Env: `TASKVOICE_LLM_RESPONSE_FORMAT`.
     pub response_format: ResponseFormat,
+    /// Embedding model of the same server (`POST {base_url}/embeddings`). When set, `ask`
+    /// prefers the tasks and findings closest in meaning to the question when not all of them
+    /// fit in `ask.context_chars`, and sends their text to that endpoint to compare them (see
+    /// `qa::semantic`). Default none: off, nothing more is sent. Env:
+    /// `TASKVOICE_LLM_EMBEDDING_MODEL` (blank clears it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
 }
 
 /// Whether structuring and meeting requests ask the server for JSON (`llm.response_format`).
@@ -326,6 +334,7 @@ impl Default for LlmConfig {
             instructions: None,
             extra_body: BTreeMap::new(),
             response_format: ResponseFormat::Off,
+            embedding_model: None,
         }
     }
 }
@@ -638,6 +647,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
     ("llm.disable_thinking", "TASKVOICE_LLM_DISABLE_THINKING"),
     ("llm.instructions", "TASKVOICE_LLM_INSTRUCTIONS"),
     ("llm.response_format", "TASKVOICE_LLM_RESPONSE_FORMAT"),
+    ("llm.embedding_model", "TASKVOICE_LLM_EMBEDDING_MODEL"),
     ("audio.device", "TASKVOICE_AUDIO_DEVICE"),
     ("audio.sample_rate", "TASKVOICE_AUDIO_SAMPLE_RATE"),
     (
@@ -661,6 +671,10 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "TASKVOICE_ATTACH_GIT_CONTEXT",
     ),
     ("behavior.inbox_tag", "TASKVOICE_INBOX_TAG"),
+    (
+        "behavior.remember_spellings",
+        "TASKVOICE_REMEMBER_SPELLINGS",
+    ),
     ("meeting.dir", "TASKVOICE_MEETING_DIR"),
     ("meeting.chunk_secs", "TASKVOICE_MEETING_CHUNK_SECS"),
     (
@@ -676,6 +690,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "meeting.llm_timeout_secs",
         "TASKVOICE_MEETING_LLM_TIMEOUT_SECS",
     ),
+    ("ask.context_chars", "TASKVOICE_ASK_CONTEXT_CHARS"),
 ];
 
 /// Variables whose blank value deliberately clears a setting (every other blank variable counts
@@ -845,6 +860,10 @@ pub struct BehaviorConfig {
     /// fallback). Default none (no tag). Env: `TASKVOICE_INBOX_TAG` (blank clears it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inbox_tag: Option<String>,
+    /// Add the spellings remembered with `taskvoice spellings add` to the vocabulary of captures
+    /// in their project (see [`crate::spellings`]). Nothing is remembered without that command.
+    /// Default true. Env: `TASKVOICE_REMEMBER_SPELLINGS`.
+    pub remember_spellings: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -858,6 +877,7 @@ impl Default for BehaviorConfig {
             record_metrics: true,
             attach_git_context: true,
             inbox_tag: None,
+            remember_spellings: true,
         }
     }
 }
@@ -899,6 +919,35 @@ impl Default for MeetingConfig {
             keep_audio: false,
             llm_timeout_secs: 180,
         }
+    }
+}
+
+/// `[ask]`: questions about your tasks (`taskvoice ask`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AskConfig {
+    /// Characters of task data sent with a question, about four per token: the most urgent open
+    /// tasks, then tasks and findings that match the question, then the rest by urgency and
+    /// date while there is room. Values below [`MIN_ASK_CONTEXT_CHARS`] count as that.
+    /// Default 16000. Env: `TASKVOICE_ASK_CONTEXT_CHARS`.
+    pub context_chars: u64,
+}
+
+/// The smallest `ask.context_chars` taken into account.
+pub const MIN_ASK_CONTEXT_CHARS: u64 = 2_000;
+
+impl Default for AskConfig {
+    fn default() -> Self {
+        Self {
+            context_chars: 16_000,
+        }
+    }
+}
+
+impl AskConfig {
+    /// `context_chars`, raised to [`MIN_ASK_CONTEXT_CHARS`].
+    pub fn context_budget(&self) -> usize {
+        usize::try_from(self.context_chars.max(MIN_ASK_CONTEXT_CHARS)).unwrap_or(usize::MAX)
     }
 }
 
@@ -1109,6 +1158,7 @@ impl Config {
                 instructions: Some("only deadlines".into()),
                 extra_body: BTreeMap::from([("top_p".into(), serde_json::json!(0.9))]),
                 response_format: ResponseFormat::JsonSchema,
+                embedding_model: Some("embedder".into()),
             },
             audio: AudioConfig {
                 device: Some("USB mic".into()),
@@ -1129,6 +1179,7 @@ impl Config {
                 record_metrics: false,
                 attach_git_context: false,
                 inbox_tag: Some("inbox".into()),
+                remember_spellings: false,
             },
             meeting: MeetingConfig {
                 dir: Some("~/meetings".into()),
@@ -1137,6 +1188,9 @@ impl Config {
                 live_transcribe: false,
                 keep_audio: true,
                 llm_timeout_secs: 90,
+            },
+            ask: AskConfig {
+                context_chars: 8_000,
             },
         }
     }
@@ -1259,6 +1313,10 @@ impl Config {
             let trimmed = v.trim();
             self.llm.instructions = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
+        if let Some(v) = env_lookup("TASKVOICE_LLM_EMBEDDING_MODEL") {
+            let trimmed = v.trim();
+            self.llm.embedding_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
 
         if let Some(v) = trimmed_env("TASKVOICE_AUDIO_DEVICE") {
             self.audio.device = Some(v);
@@ -1331,6 +1389,9 @@ impl Config {
         if let Some(v) = read_env(lookup, w, "TASKVOICE_ATTACH_GIT_CONTEXT", BOOL, parse_bool) {
             self.behavior.attach_git_context = v;
         }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_REMEMBER_SPELLINGS", BOOL, parse_bool) {
+            self.behavior.remember_spellings = v;
+        }
         if let Some(v) = env_lookup("TASKVOICE_INBOX_TAG") {
             let trimmed = v.trim();
             self.behavior.inbox_tag = (!trimmed.is_empty()).then(|| trimmed.to_string());
@@ -1389,6 +1450,15 @@ impl Config {
             parse_u64,
         ) {
             self.meeting.llm_timeout_secs = secs;
+        }
+        if let Some(chars) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_ASK_CONTEXT_CHARS",
+            "a whole number of characters",
+            parse_u64,
+        ) {
+            self.ask.context_chars = chars;
         }
         self.normalize();
         warnings

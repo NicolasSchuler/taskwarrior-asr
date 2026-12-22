@@ -12,7 +12,9 @@
 //!
 //! Doctor reads state but does not change it: no task is written and no file in the state
 //! directory is created or removed. The live checklist is drawn on stderr; the final table and
-//! its next steps, or the `--json` report, go to stdout.
+//! its next steps, or the `--json` report, go to stdout. Both are drawn by [`presentation`].
+
+mod presentation;
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -37,9 +39,10 @@ use crate::recovery::store::count_failed_captures;
 use crate::taskwarrior::{FALLBACK_TASK_DIRS, TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{render_doctor_checks, wrap_words};
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
+use crate::ui::views::RenderEnv;
+use crate::ui::{TerminalGuard, UiContext};
 use crate::worker_log::{last_run_error, worker_log_path};
+use presentation::{render_doctor_checks, render_next_steps};
 
 /// Row names, in the order the rows appear (also the `name` of each check in `--json`).
 pub const CONFIG_ROW: &str = "Configuration";
@@ -508,7 +511,12 @@ pub async fn run_doctor_with_options(
         writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
     } else {
         let width = ui.current_width();
-        let table = render_doctor_checks(&report.checks, 0, ui.stdout_color, false, width);
+        let env = RenderEnv {
+            color: ui.stdout_color,
+            animations: false,
+            ..RenderEnv::new(ui, width)
+        };
+        let table = render_doctor_checks(&report.checks, 0, env);
         let steps = render_next_steps(&report.checks, ui.stdout_color, width);
         for line in table.iter().chain(&steps) {
             writeln!(out, "{line}")?;
@@ -551,40 +559,6 @@ fn notification_check(send: NotificationSender) -> Verdict {
             None,
         ),
     }
-}
-
-/// The "Next steps" block under the table: what to do about each failure, then each warning,
-/// with the command on a line of its own. Empty when there is nothing to do.
-pub(crate) fn render_next_steps(
-    checks: &[DoctorCheckResult],
-    color: bool,
-    width: usize,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    let in_order = [CheckStatus::Fail, CheckStatus::Warn]
-        .into_iter()
-        .flat_map(|status| checks.iter().filter(move |check| check.status == status));
-    let text_width = width.saturating_sub(4).max(20);
-    for check in in_order {
-        for step in &check.next_steps {
-            if lines.is_empty() {
-                lines.push(String::new());
-                lines.push(style::white_bold(color, "Next steps"));
-            }
-            let text = sanitize_display_text(&format!("{}: {}", check.name, step.text));
-            for (i, line) in wrap_words(&text, text_width).iter().enumerate() {
-                let bullet = if i == 0 { "  • " } else { "    " };
-                lines.push(format!("{bullet}{line}"));
-            }
-            if let Some(command) = &step.command {
-                lines.push(format!(
-                    "    {}",
-                    style::cyan(color, &sanitize_display_text(command))
-                ));
-            }
-        }
-    }
-    lines
 }
 
 /// The configuration row: the file in use (or that built-in defaults are), the `TASKVOICE_*`
@@ -1028,6 +1002,8 @@ fn llm_failure(e: &LlmError, cfg: &LlmConfig) -> Verdict {
             let (text, command) = connect_fix(SECTION, *failure);
             verdict.fix(text, command)
         }
+        // Doctor's probe is never streamed.
+        LlmError::Interrupted { .. } => verdict,
         LlmError::InvalidSchema(_) => verdict.fix(
             format!(
                 "the server answered, but model `{}` did not return the requested JSON object; taskvoice needs a model that follows JSON instructions — try another `llm.model`",
@@ -1267,7 +1243,7 @@ where
     F: Future<Output = T>,
 {
     if let Some(r) = renderer.as_mut() {
-        let frame = render_doctor_checks(rows, *tick, ui.color, ui.animations, ui.current_width());
+        let frame = render_doctor_checks(rows, *tick, RenderEnv::current(ui));
         let _ = r.render(&frame);
     }
     if crate::shutdown::termination_requested() {
@@ -1289,7 +1265,7 @@ where
                 if ui.animations {
                     *tick = tick.wrapping_add(1);
                     if let Some(r) = renderer.as_mut() {
-                        let frame = render_doctor_checks(rows, *tick, ui.color, true, ui.current_width());
+                        let frame = render_doctor_checks(rows, *tick, RenderEnv::current(ui));
                         let _ = r.render(&frame);
                     }
                 }

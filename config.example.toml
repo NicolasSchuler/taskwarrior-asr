@@ -58,6 +58,10 @@ disable_thinking = false
 # Ask the server for JSON with `response_format`: "off", "json_object" or "json_schema" (the shape
 # of each reply). "doctor" shows whether the server follows it. See docs/connect-servers.md.
 response_format = "off"
+# Embedding model on the same server (POST <base_url>/embeddings). When set, `ask` picks the tasks
+# and findings closest in meaning to the question when not all fit in ask.context_chars, and sends
+# their text to that endpoint. Unset (the default) sends nothing more. See docs/privacy.md.
+# embedding_model = "nomic-embed-text"
 
 [audio]
 # Input device name; unset uses the system default input.
@@ -96,6 +100,9 @@ attach_git_context = true
 # or as LLM-fallback output (even when confirmed in Review). Never added by `add`, `note`, MCP
 # tools or changes to existing tasks. Unset adds none.
 # inbox_tag = "inbox"
+# Add the spellings you remembered with `taskvoice spellings add` to the vocabulary of captures in
+# their project. Nothing is remembered without that command.
+remember_spellings = true
 
 [meeting]
 # Directory for meeting Markdown notes; unset means <state dir>/meetings. `~` is expanded.
@@ -110,3 +117,8 @@ live_transcribe = true
 keep_audio = false
 # LLM timeout in seconds for meeting summaries (the larger of this and llm.timeout_secs is used).
 llm_timeout_secs = 180
+
+[ask]
+# Characters of task data sent with an `ask` question (about four per token; at least 2000): the
+# most urgent open tasks, then what matches the question, then the rest while there is room.
+context_chars = 16000

@@ -29,7 +29,7 @@ Check `scope` and the `ready` array. For example, an empty project called `unuse
 - `--plain` turns off animations and color and gives line-oriented output. On a terminal, Review becomes a `Commit? [Y/n]` prompt ([Keyboard reference](keys.md)).
 - `NO_COLOR` set to any value turns off color. `--json` does too.
 - Color is only used on streams that are terminals, so piped output never contains escape codes.
-- Color uses the terminal's default text color and its 16 standard colors, so it follows the terminal's light or dark theme.
+- Color uses the terminal's default text color and its 16 standard colors, so it follows the terminal's light or dark theme. Colored accents are never bold, so terminals that show bold text in bright colors keep them readable on a light background, and warnings color only their `⚠`.
 - `today` and `triage` print a plain list instead of their interactive view when stdout is not a terminal, and with `--plain`.
 
 ## Input from stdin
@@ -86,9 +86,10 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `retry --list`, `retry NAME --drop` (or `retry --drop --yes`) | The saved captures with their stage and project, or the dropped capture |
 | `today`, `triage`, `findings`, `status`, `digest`, `context` | The same information as the normal output |
 | `perf` | A `summary` and matching `records`, newest first. An empty selection has zero runs and an empty array |
-| `ask` | The question, its scope, the answer as Markdown, and counts |
+| `ask` | The question, its scope, the answer as Markdown, and counts of what was sent and what is in scope. `sources` lists the tasks and findings the answer cites (`ref`, `uuid`, `kind`, `description`, and `project`, `due`, `date` and `annotations` when set); `unverified_references`, present only when there are any, lists references that match nothing sent, which the answer marks `(unverified)`. `retrieval` says how the tasks sent were chosen: `everything` (all fitted), `keywords` or `embeddings` ([by meaning](daily-use.md#search-by-meaning)); `retrieval_note`, present only then, says why semantic search set up in `llm.embedding_model` was not used |
 | `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its `name`, `status` (`pass`, `warn`, `fail` or `skip`), `detail`, `required` (false for a server you have not set up, the microphone without voice capture, and the optional rows) and `next_steps`: one `{"text", "command"}` per problem, where `command` can be `null` |
 | `toggle` | Whether the press started or stopped a recording, and the worker's process ID |
+| `spellings`, `spellings add`, `spellings remove` | The list (`enabled`, the current `project` and `spellings`, each with `spelling`, `added_at`, `applies_here`, and `heard` and `project` when set), the spelling remembered, or the number `removed` |
 | `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success |
 | `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
 

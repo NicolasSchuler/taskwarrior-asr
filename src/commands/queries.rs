@@ -23,12 +23,15 @@ use crate::context::{
 };
 use crate::domain::{CommitOptions, sanitize_tag};
 use crate::perf::presentation::render_perf_report;
-use crate::perf::{load_perf_records, select_perf_records, summarize_selected};
+use crate::perf::{PerfLog, load_perf_log, select_perf_records, summarize_selected};
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, retry_alone, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
-use crate::ui::views::{render_digest_markdown, render_findings_table, render_today_frame};
+use crate::ui::views::{
+    DigestReport, RenderEnv, TodayView, render_digest_markdown, render_findings_table,
+    render_today_frame,
+};
 use crate::ui::{sanitize_display_text, style};
 use views::View;
 
@@ -72,16 +75,19 @@ pub fn run_today_flow(
     // the interactive view.
     if !ui.interactive_lists || tasks.is_empty() {
         let mut lines = render_today_frame(
-            &tasks,
-            waiting_count,
-            scope_label,
-            None,
-            scope_project.is_none(),
-            None,
-            Local::now(),
-            tasks.len(),
-            ui.width,
-            ui.stdout_color,
+            &TodayView {
+                tasks: &tasks,
+                waiting_count,
+                scope: scope_label,
+                selected: None,
+                show_project: scope_project.is_none(),
+                status: None,
+                viewport_rows: tasks.len(),
+            },
+            RenderEnv {
+                color: ui.stdout_color,
+                ..RenderEnv::new(ui, ui.width)
+            },
         );
         // Drop the trailing blank line and key-hint bar: without the interactive view no key
         // does anything.
@@ -92,8 +98,8 @@ pub fn run_today_flow(
         if let Some(hint) = failed_captures_hint(count_failed_captures(state_dir)) {
             writeln!(
                 io::stdout().lock(),
-                "{}",
-                style::amber(ui.stdout_color, &format!("⚠ {hint}"))
+                "{} {hint}",
+                style::amber(ui.stdout_color, "⚠")
             )?;
         }
         return Ok(());
@@ -448,7 +454,7 @@ pub fn run_status_flow(
     writeln!(
         io::stdout().lock(),
         "{} {}",
-        style::cyan_bold(ui.stdout_color, "◆ taskvoice status"),
+        style::cyan(ui.stdout_color, "◆ taskvoice status"),
         style::purple(ui.stdout_color, &format!("[{scope_label}]"))
     )?;
     writeln!(io::stdout().lock(), "  active:  {active}")?;
@@ -459,8 +465,8 @@ pub fn run_status_flow(
     if let Some(hint) = failed_captures_hint(failed_captures) {
         writeln!(
             io::stdout().lock(),
-            "  {}",
-            style::amber(ui.stdout_color, &format!("⚠ {hint}"))
+            "  {} {hint}",
+            style::amber(ui.stdout_color, "⚠")
         )?;
     }
     Ok(())
@@ -604,17 +610,17 @@ pub async fn run_digest_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            render_digest_markdown(
-                &completed,
-                &findings,
+            render_digest_markdown(&DigestReport {
+                completed: &completed,
+                findings: &findings,
                 active_count,
                 ready_count,
                 stale_count,
-                scope_label,
-                args.since,
-                &ctx.finding_tag,
-                summary.as_deref()
-            )
+                scope: scope_label,
+                since_days: args.since,
+                finding_tag: &ctx.finding_tag,
+                summary: summary.as_deref(),
+            })
         )?;
         if let Some(warning) = &summary_warning {
             let _ = writeln!(
@@ -634,12 +640,12 @@ async fn summarize_digest(
 ) -> anyhow::Result<String> {
     let llm = crate::providers::Providers::new(cfg)?.llm;
     let (text, _) = llm
-        .answer_question(
-            "Synthesize a crisp 3-5 bullet weekly lab-meeting summary highlighting shipped work, key experimental findings/dead ends, and any stalled open items.",
-            payload,
+        .answer_question(crate::llm::AnswerPrompt {
+            question: "Synthesize a crisp 3-5 bullet weekly lab-meeting summary highlighting shipped work, key experimental findings/dead ends, and any stalled open items.",
+            context_json: payload,
             scope_label,
-            Local::now(),
-        )
+            now: Local::now(),
+        })
         .await?;
     Ok(text)
 }
@@ -652,14 +658,24 @@ pub fn run_perf_flow(
     let CaptureRequest { state_dir, .. } = request;
     let CaptureOutput { mode, ui, .. } = output;
     let cutoff = args.since.map(lookback_cutoff).transpose()?;
-    let records = load_perf_records(state_dir);
+    let PerfLog { records, newer } = load_perf_log(state_dir);
     let selected = select_perf_records(&records, cutoff, (args.last > 0).then_some(args.last));
     let summary = summarize_selected(&selected);
+    if newer > 0 && !mode.json {
+        eprintln!(
+            "{} {newer} record(s) written by a newer taskvoice are not included",
+            style::amber(ui.color, "⚠")
+        );
+    }
     let text = if mode.json {
-        serde_json::to_string_pretty(&json!({
+        let mut doc = json!({
             "summary": summary,
             "records": selected,
-        }))?
+        });
+        if newer > 0 {
+            doc["newer_records_not_included"] = json!(newer);
+        }
+        serde_json::to_string_pretty(&doc)?
     } else {
         let recent_totals: Vec<_> = selected
             .iter()

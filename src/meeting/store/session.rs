@@ -6,8 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{MeetingListEntry, MeetingRecord};
+use super::model::{MEETING_FORMAT, MeetingListEntry, MeetingRecord};
 use crate::history::CommittedItem;
+use crate::state::format::{NewerFormat, ReadError, from_json, to_json_pretty, to_json_vec};
 use crate::state::{LockGuard, acquire_blocking_lock, try_acquire_exclusive_lock};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::project_matches_scope;
@@ -28,7 +29,7 @@ pub fn session_chunks_dir(state_dir: &Path, id: &str) -> PathBuf {
 }
 
 /// Validate that a session ID or chunk filename is a single safe path component (no `/`, `..`, NUL).
-pub(super) fn is_safe_single_component(raw: &str) -> bool {
+pub(crate) fn is_safe_single_component(raw: &str) -> bool {
     if raw.is_empty() || raw.contains(['\0', '/', '\\']) {
         return false;
     }
@@ -63,7 +64,7 @@ pub fn save_meeting_session(state_dir: &Path, record: &MeetingRecord) -> anyhow:
     lock.save(record)
 }
 
-pub(super) fn check_directory(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn check_directory(path: &Path) -> anyhow::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => bail!(
@@ -80,10 +81,10 @@ fn persist(state_dir: &Path, record: &MeetingRecord) -> anyhow::Result<()> {
     check_directory(&meeting_sessions_dir(state_dir))?;
     check_directory(&dir)?;
     ensure_private_dir(&dir)?;
-    let json_bytes = serde_json::to_vec_pretty(record)?;
+    let json_bytes = to_json_pretty(record, MEETING_FORMAT)?;
     write_private_file_atomic(&dir.join("session.json"), &json_bytes, true)?;
     let meta = MeetingListEntry::from(record);
-    let meta_bytes = serde_json::to_vec(&meta)?;
+    let meta_bytes = to_json_vec(&meta, MEETING_FORMAT)?;
     write_private_file_atomic(&dir.join("meta.json"), &meta_bytes, true)?;
     if !record.transcript.is_empty() {
         write_private_file_atomic(
@@ -96,20 +97,44 @@ fn persist(state_dir: &Path, record: &MeetingRecord) -> anyhow::Result<()> {
 }
 
 /// Read lightweight meeting metadata entries (avoiding deserializing multi-MB transcripts),
-/// falling back to `session.json` for legacy sessions that predate `meta.json`.
+/// falling back to `session.json` for legacy sessions that predate `meta.json`. Sessions a
+/// newer taskvoice wrote are not listed; [`newer_meeting_ids`] names them.
 pub fn list_meeting_entries(
     state_dir: &Path,
     project_filter: Option<&str>,
     limit: usize,
 ) -> Vec<MeetingListEntry> {
+    scan_sessions(state_dir, project_filter, limit).0
+}
+
+/// The IDs of the sessions a newer taskvoice wrote, which this version neither lists nor opens.
+pub fn newer_meeting_ids(state_dir: &Path) -> Vec<String> {
+    scan_sessions(state_dir, None, 0)
+        .1
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// A session a newer taskvoice wrote: its ID and why it is refused.
+type NewerSession = (String, NewerFormat);
+
+/// The sessions this version can read (newest first, at most `limit` unless 0) and those a newer
+/// taskvoice wrote (by ID).
+fn scan_sessions(
+    state_dir: &Path,
+    project_filter: Option<&str>,
+    limit: usize,
+) -> (Vec<MeetingListEntry>, Vec<NewerSession>) {
     let root = meeting_sessions_dir(state_dir);
     if check_directory(&root).is_err() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let Ok(entries) = fs::read_dir(&root) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut rows = Vec::new();
+    let mut newer = Vec::new();
     for entry in entries.flatten() {
         let dir_path = entry.path();
         if !fs::symlink_metadata(&dir_path).is_ok_and(|md| md.is_dir()) {
@@ -122,15 +147,31 @@ pub fn list_meeting_entries(
             continue;
         }
         let meta_path = dir_path.join("meta.json");
-        let meta_opt = fs::symlink_metadata(&meta_path)
+        let listed = fs::symlink_metadata(&meta_path)
             .ok()
             .filter(|md| md.is_file())
-            .and_then(|_| fs::read_to_string(meta_path).ok())
-            .and_then(|s| serde_json::from_str::<MeetingListEntry>(&s).ok())
-            .filter(|m| m.id == dir_name)
-            .or_else(|| {
-                load_verified_session_file(&dir_path, dir_name).map(|r| MeetingListEntry::from(&r))
-            });
+            .and_then(|_| fs::read(&meta_path).ok())
+            .map(|raw| from_json::<MeetingListEntry>(&raw, MEETING_FORMAT));
+        let meta_opt = match listed {
+            Some(Err(ReadError::Newer(found))) => {
+                let why = NewerFormat::version(
+                    meta_path,
+                    format!("meeting `{dir_name}`"),
+                    found,
+                    MEETING_FORMAT,
+                );
+                newer.push((dir_name.to_string(), why));
+                continue;
+            }
+            Some(Ok(m)) if m.id == dir_name => Some(m),
+            _ => match load_verified_session_file(&dir_path, dir_name) {
+                Ok(record) => record.map(|r| MeetingListEntry::from(&r)),
+                Err(why) => {
+                    newer.push((dir_name.to_string(), why));
+                    continue;
+                }
+            },
+        };
         if let Some(m) = meta_opt {
             if let Some(proj) = project_filter
                 && !project_matches_scope(m.project.as_deref(), proj)
@@ -148,21 +189,31 @@ pub fn list_meeting_entries(
     if limit > 0 && rows.len() > limit {
         rows.truncate(limit);
     }
-    rows
+    newer.sort_by(|a, b| b.0.cmp(&a.0));
+    (rows, newer)
 }
 
-fn load_verified_session_file(dir_path: &Path, expected_id: &str) -> Option<MeetingRecord> {
-    if !fs::symlink_metadata(dir_path.parent()?).ok()?.is_dir()
-        || !fs::symlink_metadata(dir_path).ok()?.is_dir()
-    {
-        return None;
-    }
-    let session_file = dir_path.join("session.json");
-    if !fs::symlink_metadata(&session_file).ok()?.is_file() {
-        return None;
-    }
-    let raw = fs::read_to_string(&session_file).ok()?;
-    let mut rec: MeetingRecord = serde_json::from_str(&raw).ok()?;
+/// A session's `session.json`: `Ok(None)` when it is missing or cannot be read, an error when a
+/// newer taskvoice wrote it.
+fn load_verified_session_file(
+    dir_path: &Path,
+    expected_id: &str,
+) -> Result<Option<MeetingRecord>, NewerFormat> {
+    let Some(raw) = read_session_file(dir_path) else {
+        return Ok(None);
+    };
+    let mut rec: MeetingRecord = match from_json(&raw, MEETING_FORMAT) {
+        Ok(rec) => rec,
+        Err(ReadError::Newer(found)) => {
+            return Err(NewerFormat::version(
+                dir_path.join("session.json"),
+                format!("meeting `{expected_id}`"),
+                found,
+                MEETING_FORMAT,
+            ));
+        }
+        Err(ReadError::Invalid) => return Ok(None),
+    };
     // Bind session identity to the enumerated directory name (never trust tampered internal ID).
     rec.id = expected_id.to_string();
     // Sanitize chunk filenames against path traversal.
@@ -173,7 +224,21 @@ fn load_verified_session_file(dir_path: &Path, expected_id: &str) -> Option<Meet
             c.audio_filename = None;
         }
     }
-    Some(rec)
+    Ok(Some(rec))
+}
+
+/// The bytes of `session.json` in a real (not symlinked) session directory.
+fn read_session_file(dir_path: &Path) -> Option<Vec<u8>> {
+    if !fs::symlink_metadata(dir_path.parent()?).ok()?.is_dir()
+        || !fs::symlink_metadata(dir_path).ok()?.is_dir()
+    {
+        return None;
+    }
+    let session_file = dir_path.join("session.json");
+    if !fs::symlink_metadata(&session_file).ok()?.is_file() {
+        return None;
+    }
+    fs::read(&session_file).ok()
 }
 
 /// List full saved meeting sessions sorted newest-first, optionally filtered by exact project scope.
@@ -208,7 +273,7 @@ pub fn load_meeting_session_scoped(
             && !fs::symlink_metadata(&candidate_dir)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(true)
-            && let Some(rec) = load_verified_session_file(&candidate_dir, query)
+            && let Some(rec) = load_verified_session_file(&candidate_dir, query)?
         {
             if let Some(proj) = project_scope
                 && !project_matches_scope(rec.project.as_deref(), proj)
@@ -222,7 +287,20 @@ pub fn load_meeting_session_scoped(
         }
     }
 
-    let entries = list_meeting_entries(state_dir, project_scope, 0);
+    let (entries, newer) = scan_sessions(state_dir, project_scope, 0);
+    // Never pick an older meeting because the one meant was written by a newer taskvoice: the
+    // newest session for `latest`, any session the prefix matches otherwise.
+    let latest = query.eq_ignore_ascii_case("latest");
+    let newest_readable = entries.first().map(|e| e.id.as_str());
+    if let Some((_, why)) = newer.into_iter().find(|(id, _)| {
+        if latest {
+            newest_readable.is_none_or(|newest| id.as_str() > newest)
+        } else {
+            id.starts_with(query)
+        }
+    }) {
+        return Err(why.into());
+    }
     if entries.is_empty() {
         if let Some(proj) = project_scope {
             bail!(
@@ -263,42 +341,18 @@ pub fn load_meeting_session(state_dir: &Path, id_or_latest: &str) -> anyhow::Res
     load_meeting_session_scoped(state_dir, id_or_latest, None)
 }
 
-/// Delete a saved meeting session directory (and optionally its exported Markdown file if absolute).
-/// Returns `(deleted_record, markdown_removed)`.
-#[cfg(test)]
-pub fn delete_meeting_session_scoped(
-    state_dir: &Path,
-    id_or_prefix: &str,
-    project_scope: Option<&str>,
-    delete_markdown: bool,
-) -> anyhow::Result<(MeetingRecord, bool)> {
-    let (lock, record) = lock_selected(state_dir, id_or_prefix, project_scope)?;
-    let removed = lock.delete(&record, delete_markdown)?;
-    Ok((record, removed))
-}
-
-#[cfg(test)]
-pub fn delete_meeting_session(
-    state_dir: &Path,
-    id_or_prefix: &str,
-    delete_markdown: bool,
-) -> anyhow::Result<MeetingRecord> {
-    let (rec, _) = delete_meeting_session_scoped(state_dir, id_or_prefix, None, delete_markdown)?;
-    Ok(rec)
-}
-
 /// A lock outside the removable session directory. Always acquire the retry
 /// lock (if needed) first and Taskwarrior history last. Contenders fail fast.
 #[derive(Clone)]
 pub(crate) struct SessionLock {
     _guard: Arc<LockGuard>,
-    pub(super) state_dir: PathBuf,
+    pub(crate) state_dir: PathBuf,
     id: String,
     revision: Arc<AtomicU64>,
 }
 
 impl SessionLock {
-    pub(super) fn acquire(state_dir: &Path, id: &str) -> anyhow::Result<Self> {
+    pub(crate) fn acquire(state_dir: &Path, id: &str) -> anyhow::Result<Self> {
         if !is_safe_single_component(id) {
             bail!("invalid meeting session id `{id}`");
         }
@@ -316,7 +370,7 @@ impl SessionLock {
         })
     }
 
-    pub(super) fn start(state_dir: &Path, id: &str) -> anyhow::Result<Self> {
+    pub(crate) fn start(state_dir: &Path, id: &str) -> anyhow::Result<Self> {
         let lock = Self::acquire(state_dir, id)?;
         if session_dir(state_dir, id).try_exists()? {
             bail!("meeting `{id}` already exists");
@@ -324,7 +378,7 @@ impl SessionLock {
         Ok(lock)
     }
 
-    pub(super) fn save(&self, record: &MeetingRecord) -> anyhow::Result<()> {
+    pub(crate) fn save(&self, record: &MeetingRecord) -> anyhow::Result<()> {
         if record.id != self.id {
             bail!("meeting identity changed while saving");
         }
@@ -340,7 +394,7 @@ impl SessionLock {
         Ok(())
     }
 
-    pub(super) fn chunks_dir(&self) -> anyhow::Result<PathBuf> {
+    pub(crate) fn chunks_dir(&self) -> anyhow::Result<PathBuf> {
         let path = session_chunks_dir(&self.state_dir, &self.id);
         check_directory(&meeting_sessions_dir(&self.state_dir))?;
         check_directory(&session_dir(&self.state_dir, &self.id))?;
@@ -348,15 +402,13 @@ impl SessionLock {
         Ok(path)
     }
 
-    pub(super) fn lock_notes(&self) -> io::Result<LockGuard> {
+    pub(crate) fn lock_notes(&self) -> io::Result<LockGuard> {
         acquire_blocking_lock(&self.state_dir.join("meeting_notes.lock"))
     }
 
-    pub(super) fn delete(
-        &self,
-        record: &MeetingRecord,
-        delete_markdown: bool,
-    ) -> anyhow::Result<bool> {
+    /// Check that `record` is still what the session holds and has no tasks waiting for
+    /// `retry`, before the caller deletes its note and then [`Self::remove_directory`].
+    pub(crate) fn check_deletable(&self, record: &MeetingRecord) -> anyhow::Result<()> {
         let current = self.load()?;
         if self.id != record.id
             || current.updated_at != record.updated_at
@@ -370,17 +422,10 @@ impl SessionLock {
                 self.id
             );
         }
-        let removed = if delete_markdown {
-            let _notes = self.lock_notes()?;
-            super::notes::delete_owned_note(record)?
-        } else {
-            false
-        };
-        self.remove_directory()?;
-        Ok(removed)
+        Ok(())
     }
 
-    pub(super) fn remove_directory(&self) -> anyhow::Result<()> {
+    pub(crate) fn remove_directory(&self) -> anyhow::Result<()> {
         let dir = session_dir(&self.state_dir, &self.id);
         check_directory(&meeting_sessions_dir(&self.state_dir))?;
         check_directory(&dir)?;
@@ -418,7 +463,7 @@ impl SessionLock {
 
 /// Resolve once, then reload by exact ID and recheck scope after acquiring the lock.
 /// A concurrent delete must not retarget a prefix or `latest` to a different session.
-pub(super) fn lock_selected(
+pub(crate) fn lock_selected(
     state_dir: &Path,
     selector: &str,
     scope: Option<&str>,
@@ -454,7 +499,8 @@ pub(crate) fn lock_session(state_dir: &Path, id: &str) -> anyhow::Result<Session
 }
 
 fn read_exact(state_dir: &Path, id: &str, scope: Option<&str>) -> anyhow::Result<MeetingRecord> {
-    let record = load_verified_session_file(&session_dir(state_dir, id), id)
+    // A newer session is refused with its own error, which the binary gives a hint for.
+    let record = load_verified_session_file(&session_dir(state_dir, id), id)?
         .with_context(|| format!("failed to read meeting session `{id}`"))?;
     if let Some(project) = scope
         && !project_matches_scope(record.project.as_deref(), project)

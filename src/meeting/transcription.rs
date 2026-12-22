@@ -1,6 +1,7 @@
 //! File ingestion, interrupted recording recovery and audio cleanup.
 
-use super::session::{SessionLock, is_safe_single_component};
+use super::presentation::render_meeting_transcribing_frame;
+use super::store::{SessionLock, is_safe_single_component};
 use super::{
     ChunkStatus, MeetingChunkRecord, MeetingRecord, MeetingStatus, assemble_chunks_transcript,
 };
@@ -12,7 +13,7 @@ use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::ui::UiContext;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::render_meeting_transcribing_frame;
+use crate::ui::views::{Progress, RenderEnv};
 use anyhow::{Context, bail};
 use chrono::Utc;
 use std::fs;
@@ -265,14 +266,15 @@ pub(super) async fn transcribe_pending_or_failed_chunks(
             .count();
 
         let initial = render_meeting_transcribing_frame(
-            tick,
+            Progress {
+                tick,
+                model: asr.model(),
+                elapsed: started.elapsed(),
+            },
             done_count,
             total_chunks,
-            asr.model(),
-            started.elapsed(),
             ctx.badge_label().as_deref(),
-            ui.color,
-            ui.animations,
+            RenderEnv::current(ui),
         );
         let _ = renderer.render(&initial);
 
@@ -292,16 +294,7 @@ pub(super) async fn transcribe_pending_or_failed_chunks(
                     }
                     if ui.animations {
                         tick = tick.wrapping_add(1);
-                        let frame = render_meeting_transcribing_frame(
-                            tick,
-                            done_count,
-                            total_chunks,
-                            asr.model(),
-                            started.elapsed(),
-                            ctx.badge_label().as_deref(),
-                            ui.color,
-                            true,
-                        );
+                        let frame = render_meeting_transcribing_frame(Progress { tick, model: asr.model(), elapsed: started.elapsed() }, done_count, total_chunks, ctx.badge_label().as_deref(), RenderEnv::current(ui));
                         let _ = renderer.render(&frame);
                     }
                 }

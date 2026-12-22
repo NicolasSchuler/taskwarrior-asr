@@ -231,6 +231,7 @@ A slow model can also run into `llm.timeout_secs`. See [Troubleshooting](trouble
 - `asr.language` is a language hint such as `"en"` or `"de"`. Leave it unset to let the server detect the language. `taskvoice init` asks for it.
 - `vocabulary` (at the top of the config file) lists names and jargon, for example `vocabulary = ["Taskwarrior", "LoRA"]`. taskvoice sends the terms to the speech-to-text server as a prompt and to the LLM. Some speech-to-text models ignore the prompt, and some servers refuse it: `asr.send_prompt = false` leaves it out.
 - A repository can add its own terms. See [Per-repository settings](projects.md#per-repository-settings).
+- `taskvoice spellings add LoRA` remembers a spelling for the current project only. See [Remember corrected spellings](capture.md#remember-corrected-spellings).
 - Longer recordings automatically get more time. `asr.timeout_secs` sets the base timeout.
 
 ## Transcribe with a local command

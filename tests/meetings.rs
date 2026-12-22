@@ -343,3 +343,49 @@ async fn a_workspace_failure_is_visible_without_exporting_task_stderr() {
     assert!(!note.contains("sensitive stderr"));
     assert!(!capture.to_string().contains("sensitive stderr"));
 }
+
+#[tokio::test]
+async fn a_meeting_whose_note_cannot_be_written_keeps_its_summary_and_writes_no_task() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let env = meeting_environment(&llm);
+    // The note's directory would have to be inside a regular file.
+    let out = env
+        .cmd()
+        .args([
+            "meeting",
+            "--transcript",
+            "notes.txt",
+            "--output",
+            "notes.txt/meeting.md",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("saved without updating its note. No tasks were written"),
+        "{stderr}"
+    );
+    assert!(env.export().is_empty());
+    // The session kept the summary and says why the note is missing; nothing is pending.
+    let shown = json_result(
+        env.cmd()
+            .args(["meeting", "show", "latest", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(shown["title"], "Design discussion", "{shown}");
+    assert!(
+        shown["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("meeting note could not be updated")),
+        "{shown}"
+    );
+    assert_eq!(shown["progress"]["commit_pending"], false, "{shown}");
+}

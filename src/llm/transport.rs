@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{LlmConfig, ResponseFormat, merge_extra_body};
 use crate::http::{
-    ConnectFailure, RequestError, RetryPolicy, build_http_client, diagnostic_origin, request,
+    ConnectFailure, RequestError, RetryPolicy, build_http_client, diagnostic_origin, open_stream,
+    request,
 };
 
 use super::schema::ReplyShape;
+use super::stream::{SseEvents, StreamChunk};
 use super::{LlmError, TokenUsage, extract_json_object};
 
 /// One message of a chat-completions request (`role` is `system`, `user` or `assistant`).
@@ -45,6 +47,9 @@ struct ChatRequest<'a> {
     /// Sent with `response_format`; see [`reply_token_bound`].
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    /// `true` for an answer read as it arrives ([`LlmClient::complete_streaming`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
 }
 
 /// One chat request's prompt: the messages' text, the sampling temperature and, for replies
@@ -239,6 +244,7 @@ impl LlmClient {
                 attempts,
             },
             RequestError::Invalid(reason) => LlmError::InvalidSchema(reason.into()),
+            RequestError::Interrupted => LlmError::Interrupted { url },
         }
     }
 
@@ -272,6 +278,7 @@ impl LlmClient {
                     .filter(|_| fields < OutputFields::Neither)
                     .and_then(|shape| shape.response_format(format)),
                 max_tokens: bound.filter(|_| fields == OutputFields::Both),
+                stream: None,
             };
             let bounded = body.max_tokens.is_some();
             let result = self.post_chat(&body, usage).await;
@@ -374,6 +381,152 @@ impl LlmClient {
         Ok((content, usage))
     }
 
+    /// Like [`Self::complete`], but ask the server to stream the reply and pass each piece of
+    /// text to `on_text` as it arrives. A server that answers all at once (ignoring `stream`)
+    /// gives one piece; one that refuses `stream` (HTTP 400 or 422) is asked again without it.
+    /// Returns the whole reply. A stream that ends before the server said it was complete is
+    /// [`LlmError::Interrupted`], after `on_text` got what arrived.
+    pub(super) async fn complete_streaming(
+        &self,
+        prompt: ChatPrompt<'_>,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(String, TokenUsage), LlmError> {
+        let history = messages(prompt.system, prompt.user);
+        let body = ChatRequest {
+            model: &self.config.model,
+            messages: &history,
+            temperature: prompt.temperature,
+            reasoning_effort: self.config.reasoning_effort.as_deref(),
+            chat_template_kwargs: self.config.disable_thinking.then_some(ChatTemplateKwargs {
+                enable_thinking: false,
+            }),
+            response_format: None,
+            max_tokens: None,
+            stream: Some(true),
+        };
+        let mut usage = TokenUsage::default();
+        match self.post_chat_streaming(&body, on_text, &mut usage).await {
+            Err(LlmError::HttpStatus {
+                status: 400 | 422, ..
+            }) => {
+                let (content, plain_usage) = self.complete(prompt).await?;
+                usage.add(plain_usage);
+                on_text(&content);
+                Ok((content, usage))
+            }
+            result => result.map(|content| (content, usage)),
+        }
+    }
+
+    async fn post_chat_streaming(
+        &self,
+        body: &ChatRequest<'_>,
+        on_text: &mut (dyn FnMut(&str) + Send),
+        usage: &mut TokenUsage,
+    ) -> Result<String, LlmError> {
+        let url = self.chat_url();
+        let encoded = self.encode_body(body)?;
+        let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
+        let api_key = self.config.resolve_api_key();
+        let failed = |err| self.request_error(err, &url, deadline);
+        let mut response = open_stream(
+            &url,
+            LOCAL_LLM_SERVERS,
+            api_key.as_deref(),
+            self.retry,
+            deadline,
+            || {
+                Ok(self
+                    .http
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .header(reqwest::header::ACCEPT, "text/event-stream")
+                    .body(encoded.clone()))
+            },
+        )
+        .await
+        .map_err(failed)?;
+
+        if !response.content_type.starts_with("text/event-stream") {
+            // The server ignored `stream` and answered all at once.
+            let text = response.into_text().await.map_err(failed)?;
+            let parsed: ChatResponse = serde_json::from_str(&text).map_err(|err| {
+                LlmError::InvalidSchema(format!(
+                    "malformed chat completion envelope at line {}, column {}",
+                    err.line(),
+                    err.column()
+                ))
+            })?;
+            if let Some(reported) = parsed.usage {
+                usage.add(reported);
+            }
+            let content = parsed
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|choice| choice.message.content)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    LlmError::InvalidSchema("LLM returned empty choices or null content".into())
+                })?;
+            on_text(&content);
+            return Ok(content);
+        }
+
+        let mut events = SseEvents::default();
+        let mut content = String::new();
+        let mut finished = false;
+        let mut done = false;
+        let interrupted = || LlmError::Interrupted {
+            url: diagnostic_origin(&url),
+        };
+        let mut handle = |data: String, finished: &mut bool| -> Result<bool, LlmError> {
+            if data.trim() == "[DONE]" {
+                return Ok(true);
+            }
+            let chunk: StreamChunk = serde_json::from_str(&data).map_err(|_| {
+                LlmError::InvalidSchema("malformed chat completion stream event".into())
+            })?;
+            if chunk.error.is_some() {
+                return Err(interrupted());
+            }
+            if let Some(reported) = chunk.usage {
+                usage.add(reported);
+            }
+            if let Some(choice) = chunk.choices.into_iter().next() {
+                if let Some(text) = choice.delta.content.filter(|text| !text.is_empty()) {
+                    content.push_str(&text);
+                    on_text(&text);
+                }
+                *finished |= choice.finish_reason.is_some_and(|r| !r.is_empty());
+            }
+            Ok(false)
+        };
+        while !done {
+            let Some(piece) = response.next_chunk().await.map_err(failed)? else {
+                break;
+            };
+            for data in events.push(&piece) {
+                if handle(data, &mut finished)? {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if !done && let Some(data) = events.finish() {
+            done = handle(data, &mut finished)?;
+        }
+        if !done && !finished {
+            return Err(interrupted());
+        }
+        if content.trim().is_empty() {
+            return Err(LlmError::InvalidSchema(
+                "LLM returned empty choices or null content".into(),
+            ));
+        }
+        Ok(content)
+    }
+
     /// The caller supplies one validator for both attempts so a repair can never widen scope.
     pub(super) async fn complete_validated<T>(
         &self,
@@ -452,6 +605,7 @@ impl LlmClient {
             }),
             response_format: Some(response_format),
             max_tokens: None,
+            stream: None,
         };
         let mut usage = TokenUsage::default();
         let found = match self.post_chat(&body, &mut usage).await {
@@ -471,6 +625,92 @@ impl LlmClient {
             Err(err) => Err(err),
         };
         Some(found)
+    }
+
+    /// `POST {base_url}/embeddings`.
+    fn embeddings_url(&self) -> String {
+        format!("{}/embeddings", self.config.base_url.trim_end_matches('/'))
+    }
+
+    /// One vector per input, in order, from `model` on the configured server
+    /// (`POST {base_url}/embeddings` with `{"model", "input": [...]}`). `llm.extra_body` is not
+    /// sent: its fields are chat options. A reply with a missing, extra, empty, non-finite or
+    /// differently sized vector is [`LlmError::InvalidSchema`].
+    pub(crate) async fn embed(
+        &self,
+        model: &str,
+        inputs: &[&str],
+    ) -> Result<Vec<Vec<f32>>, LlmError> {
+        #[derive(Serialize)]
+        struct EmbeddingRequest<'a> {
+            model: &'a str,
+            input: &'a [&'a str],
+        }
+        #[derive(Deserialize)]
+        struct EmbeddingResponse {
+            #[serde(default)]
+            data: Vec<Embedding>,
+        }
+        #[derive(Deserialize)]
+        struct Embedding {
+            embedding: Vec<f32>,
+            #[serde(default)]
+            index: Option<usize>,
+        }
+        let invalid = |what: &str| LlmError::InvalidSchema(format!("embeddings reply {what}"));
+
+        let url = self.embeddings_url();
+        let body = serde_json::to_vec(&EmbeddingRequest {
+            model,
+            input: inputs,
+        })
+        .map_err(|_| invalid("request could not be encoded"))?;
+        let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
+        let api_key = self.config.resolve_api_key();
+        let response = request(
+            &url,
+            LOCAL_LLM_SERVERS,
+            api_key.as_deref(),
+            self.retry,
+            deadline,
+            || {
+                Ok(self
+                    .http
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone()))
+            },
+        )
+        .await
+        .map_err(|err| match self.request_error(err, &url, deadline) {
+            LlmError::NotFound { url, .. } => LlmError::NotFound {
+                url,
+                model: model.to_string(),
+            },
+            other => other,
+        })?;
+        let parsed: EmbeddingResponse = serde_json::from_str(&response.text)
+            .map_err(|_| invalid("is not the expected JSON"))?;
+        if parsed.data.len() != inputs.len() {
+            return Err(invalid("has a different number of vectors than inputs"));
+        }
+        let mut vectors: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
+        for (position, item) in parsed.data.into_iter().enumerate() {
+            let slot = vectors
+                .get_mut(item.index.unwrap_or(position))
+                .filter(|slot| slot.is_none())
+                .ok_or_else(|| invalid("has an unexpected index"))?;
+            *slot = Some(item.embedding);
+        }
+        let vectors: Vec<Vec<f32>> = vectors.into_iter().flatten().collect();
+        let dimensions = vectors.first().map_or(0, Vec::len);
+        let usable = |vector: &Vec<f32>| {
+            vector.len() == dimensions && vector.iter().all(|value| value.is_finite())
+        };
+        if vectors.len() != inputs.len() || dimensions == 0 || !vectors.iter().all(usable) {
+            return Err(invalid("has an empty, invalid or differently sized vector"));
+        }
+        Ok(vectors)
     }
 }
 
@@ -494,7 +734,7 @@ pub(super) struct RequestStats {
 }
 
 impl TokenUsage {
-    fn add(&mut self, next: TokenUsage) {
+    pub(super) fn add(&mut self, next: TokenUsage) {
         let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
             (Some(x), Some(y)) => Some(x.saturating_add(y)),
             (x, y) => x.or(y),
