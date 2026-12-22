@@ -68,43 +68,51 @@ pub fn render_markdown_answer(markdown: &str, scope: &str, color: bool) -> Strin
             .to_string();
     }
 
-    let safe_scope = sanitize_display_text(scope);
-    let mut out = Vec::new();
-    out.push(format!(
-        "{} {}",
-        style::cyan(true, "◆ taskvoice ask"),
-        style::purple(true, &format!("[{safe_scope}]"))
-    ));
-    out.push(String::new());
-
-    for line in markdown.lines() {
-        let clean = sanitize_display_text(line);
-        let trimmed = clean.trim_end();
-        if let Some(h) = trimmed.strip_prefix("### ") {
-            out.push(style::cyan(true, h));
-        } else if let Some(h) = trimmed.strip_prefix("## ") {
-            out.push(style::cyan(true, h));
-        } else if let Some(h) = trimmed.strip_prefix("# ") {
-            out.push(style::white_bold(true, h));
-        } else if let Some(bullet) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            out.push(format!(
-                "  {} {}",
-                style::green(true, "•"),
-                highlight_inline_tokens(bullet)
-            ));
-        } else {
-            out.push(highlight_inline_tokens(trimmed));
-        }
-    }
-
+    let mut out = vec![render_answer_header(scope), String::new()];
+    out.extend(markdown.lines().map(|line| render_answer_line(line, true)));
     out.join("\n")
 }
 
-/// Style matched inline code (`` `...` ``), bold (`**...**`), and task IDs (`#42`)
-/// without bleeding color when a delimiter is unmatched.
+/// The first line of a coloured `taskvoice ask` answer: `◆ taskvoice ask [scope]`.
+pub fn render_answer_header(scope: &str) -> String {
+    let safe_scope = sanitize_display_text(scope);
+    format!(
+        "{} {}",
+        style::cyan(true, "◆ taskvoice ask"),
+        style::purple(true, &format!("[{safe_scope}]"))
+    )
+}
+
+/// One line of a `taskvoice ask` answer, sanitized, and lightly styled when `color` is set, so
+/// an answer can be shown line by line as it arrives.
+pub fn render_answer_line(line: &str, color: bool) -> String {
+    let clean = sanitize_display_text(line);
+    let trimmed = clean.trim_end();
+    if !color {
+        return trimmed.to_string();
+    }
+    if let Some(h) = trimmed.strip_prefix("### ") {
+        style::cyan(true, h)
+    } else if let Some(h) = trimmed.strip_prefix("## ") {
+        style::cyan(true, h)
+    } else if let Some(h) = trimmed.strip_prefix("# ") {
+        style::white_bold(true, h)
+    } else if let Some(bullet) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        format!(
+            "  {} {}",
+            style::green(true, "•"),
+            highlight_inline_tokens(bullet)
+        )
+    } else {
+        highlight_inline_tokens(trimmed)
+    }
+}
+
+/// Style matched inline code (`` `...` ``), bold (`**...**`), emphasis (`*...*`, in italics)
+/// and task IDs (`#42`) without bleeding color when a delimiter is unmatched.
 fn highlight_inline_tokens(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + 32);
     let mut rest = line;
@@ -136,6 +144,13 @@ fn highlight_inline_tokens(line: &str) -> String {
             continue;
         }
 
+        let before = line[..line.len() - rest.len()].chars().next_back();
+        if let Some((emphasis, after)) = single_emphasis(rest, before) {
+            out.push_str(&style::paint(true, "3", emphasis));
+            rest = after;
+            continue;
+        }
+
         if let Some(after_hash) = rest.strip_prefix('#') {
             let digits_len = after_hash
                 .bytes()
@@ -155,4 +170,32 @@ fn highlight_inline_tokens(line: &str) -> String {
     }
 
     out
+}
+
+/// The emphasized text and what follows it when `rest` starts with `*text*` that Markdown reads
+/// as emphasis: the opening star follows no letter or digit (`before`) and comes right before
+/// text, the closing one comes right after text and before no letter, digit or star, and no
+/// code span lies between. So `2 * 3 * 4`, `*.rs`, `a*b*c` and `**` stay as written.
+fn single_emphasis(rest: &str, before: Option<char>) -> Option<(&str, &str)> {
+    let inner = rest.strip_prefix('*')?;
+    let first = inner.chars().next()?;
+    if first.is_whitespace() || first == '*' || before.is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    for (at, ch) in inner.char_indices().skip(1) {
+        match ch {
+            '`' => return None,
+            '*' => {
+                let text = &inner[..at];
+                let after = &inner[at + 1..];
+                let closes = !text.ends_with(char::is_whitespace)
+                    && !after.starts_with(|c: char| c.is_alphanumeric() || c == '*');
+                if closes {
+                    return Some((text, after));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

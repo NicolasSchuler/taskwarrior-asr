@@ -852,3 +852,145 @@ fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
     assert!(env.export().is_empty());
     assert!(path.exists(), "a discarded retry keeps its saved capture");
 }
+
+/// A chat server that streams `first` at once and the rest of the answer only when `release`
+/// gets a message (or never, when it is dropped). It serves one request.
+fn streaming_llm(
+    first: &str,
+) -> (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let first = first.to_string();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        // Read the whole request before answering.
+        let mut request = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length: usize = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            if n == 0 {
+                return;
+            }
+        }
+        let event = |content: &str, finish: Option<&str>| {
+            let data = serde_json::json!({"choices": [{"delta": {"content": content}, "finish_reason": finish}]});
+            let text = format!("data: {data}\n\n");
+            format!("{:x}\r\n{text}\r\n", text.len())
+        };
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes());
+        let _ = socket.write_all(event(&first, None).as_bytes());
+        let _ = socket.flush();
+        if released.recv().is_ok() {
+            let done = "data: [DONE]\n\n";
+            let _ = socket.write_all(event("- Second line\n", Some("stop")).as_bytes());
+            let _ = socket.write_all(format!("{:x}\r\n{done}\r\n0\r\n\r\n", done.len()).as_bytes());
+            let _ = socket.flush();
+        }
+    });
+    (url, release, server)
+}
+
+/// PERF-3: on a terminal the first line of the answer is shown while the server is still
+/// sending the rest, and the lines start at the first column although the terminal is raw.
+#[test]
+fn an_answer_is_shown_while_it_arrives() {
+    if !task_installed() {
+        return;
+    }
+    let (url, release, server) = streaming_llm("<think>plan</think>- First line\n");
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &url);
+    let mut term = Terminal::launch(env.cmd().args(["ask", "what is due"]));
+    let shown = term.wait_until("First line");
+    assert!(
+        !shown.contains("Second line") && !shown.contains("plan"),
+        "{shown:?}"
+    );
+    release.send(()).unwrap();
+    let (status, output) = term.output_until_exit();
+    assert!(status.success(), "{output:?}");
+    assert!(output.contains("Second line"), "{output:?}");
+    // P10: a terminal gets the scope searched after the answer.
+    assert!(output.contains("Searched 0 of 0 open tasks"), "{output:?}");
+    let answer = &shown[shown.find("First line").unwrap()..];
+    assert!(
+        lines_start_at_column_zero(&format!("{answer}{output}")),
+        "{output:?}"
+    );
+    assert!(term.in_line_mode());
+    server.join().unwrap();
+}
+
+/// Esc while the answer arrives stops it cleanly: the terminal is restored and nothing else is
+/// printed after "Stopped.".
+#[test]
+fn esc_stops_a_streamed_answer() {
+    if !task_installed() {
+        return;
+    }
+    let (url, release, server) = streaming_llm("- First line\n");
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &url);
+    let mut term = Terminal::launch(env.cmd().args(["ask", "what is due"]));
+    term.wait_until("First line");
+    term.master().write_all(b"\x1b").unwrap();
+    let (status, output) = term.output_until_exit();
+    assert!(status.success(), "{output:?}");
+    assert!(output.contains("Stopped."), "{output:?}");
+    assert!(term.in_line_mode());
+    drop(release);
+    server.join().unwrap();
+}
+
+/// P11: correcting a misheard term in the editor suggests the command that remembers its
+/// spelling; nothing is remembered unless the user runs it.
+#[test]
+fn correcting_a_misheard_term_in_the_editor_suggests_remembering_it() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("review.items.json"),
+        r#"{"items":[{"kind":"todo","description":"Fine-tune Laura on the benchmark"}]}"#,
+    )
+    .unwrap();
+    write(
+        env.repo.join("editor.sh"),
+        "sed 's/Laura/LoRA/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
+    term.wait_until("Fine-tune Laura");
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("Keep this spelling: taskvoice spellings add LoRA --heard Laura");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(
+        env.export()[0]["description"],
+        "Fine-tune LoRA on the benchmark"
+    );
+    assert!(!env.state_dir.join("spellings.json").exists());
+}

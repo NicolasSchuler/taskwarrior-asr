@@ -163,6 +163,7 @@ pub(crate) fn spawn_workspace_prefetch_at(
             existing_tags,
             open_tasks,
             custom_instructions: ctx.instructions.clone(),
+            language: ctx.language.clone(),
         };
         PrefetchedWorkspace {
             snapshot,

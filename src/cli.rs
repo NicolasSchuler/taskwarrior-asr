@@ -236,6 +236,11 @@ pub enum Command {
     #[command(after_help = TRUST_EXAMPLES)]
     Trust(TrustArgs),
 
+    /// List, add or remove the spellings captures send with your vocabulary, such as `LoRA` for
+    /// what speech-to-text hears as "Laura".
+    #[command(after_help = SPELLINGS_EXAMPLES)]
+    Spellings(SpellingsArgs),
+
     /// Record a capture from the microphone, review it and commit it to Taskwarrior (the
     /// default command).
     #[command(after_help = RECORD_EXAMPLES)]
@@ -321,6 +326,16 @@ pub enum Command {
     #[command(after_help = MAN_EXAMPLES)]
     Man(ManArgs),
 }
+
+const SPELLINGS_EXAMPLES: &str = "\
+Examples:
+  taskvoice spellings                              Every remembered spelling and where it applies
+  taskvoice spellings add LoRA --heard Laura       Use LoRA in this repository's captures
+  taskvoice spellings add PyTorch --global         Use PyTorch in every project
+  taskvoice spellings remove LoRA                  Forget the one for this project
+
+Spellings are kept in spellings.json in the state directory and sent only as vocabulary hints.
+`behavior.remember_spellings = false` stops using them without deleting them.";
 
 const COMPLETIONS_EXAMPLES: &str = "\
 Examples:
@@ -496,6 +511,7 @@ impl Command {
             | Self::Digest(_)
             | Self::Perf(_)
             | Self::Context(_)
+            | Self::Spellings(_)
             | Self::Install(_) => CommandPolicy::PLAIN,
         }
     }
@@ -791,6 +807,12 @@ pub struct AskArgs {
     /// Use an existing audio file for the spoken question.
     #[arg(long, value_name = "PATH", conflicts_with = "question")]
     pub file: Option<PathBuf>,
+
+    /// After the answer, show each task or finding it cites in full: its description, every
+    /// annotation, its dates and the UUID to open it with. A terminal shows a one-line list
+    /// without it; `--json` always includes `sources`.
+    #[arg(long)]
+    pub sources: bool,
 }
 
 #[derive(Debug, Args)]
@@ -944,6 +966,45 @@ pub struct TrustArgs {
     /// Forget the decision: the text is no longer sent, and interactive captures ask again.
     #[arg(long)]
     pub revoke: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct SpellingsArgs {
+    #[command(subcommand)]
+    pub action: Option<SpellingsCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SpellingsCommand {
+    /// List the remembered spellings and where each applies (the default).
+    List,
+
+    /// Remember how a word is spelled, for captures in the current project (`-p` names another).
+    Add {
+        /// The word as it should be written, for example `LoRA`.
+        #[arg(value_name = "SPELLING")]
+        spelling: String,
+
+        /// What speech-to-text wrote instead, kept for the list (never sent).
+        #[arg(long, value_name = "WORDS")]
+        heard: Option<String>,
+
+        /// Use the spelling in every project.
+        #[arg(long)]
+        global: bool,
+    },
+
+    /// Forget a spelling remembered for the current project (`-p` names another).
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// The spelling to forget; letter case does not matter.
+        #[arg(value_name = "SPELLING")]
+        spelling: String,
+
+        /// Forget the one remembered for every project instead.
+        #[arg(long)]
+        global: bool,
+    },
 }
 
 #[derive(Debug, Args)]

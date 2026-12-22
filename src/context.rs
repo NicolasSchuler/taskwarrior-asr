@@ -10,7 +10,8 @@
 //! Invariants: paths taken from `.taskvoice.toml` are confined to the repository root (no absolute
 //! paths, `..`, `.git/` or symlinked components, see [`resolve_safe_repo_path`]); its
 //! `instructions` and `vocabulary` reach a model only once the user approved that exact text
-//! (see `trust`); `git` calls run under `GIT_METADATA_TIMEOUT`; a `-p` override for another
+//! (see `trust`), while the user's remembered spellings (`crate::spellings`) join the vocabulary
+//! without approval; `git` calls run under `GIT_METADATA_TIMEOUT`; a `-p` override for another
 //! project never writes that project's tasks into this repository's `sync_markdown` file.
 
 mod brief;
@@ -35,6 +36,7 @@ use crate::config::{
     Config, TomlSchema, describe_toml_error, unknown_keys, unknown_settings_warning,
 };
 use crate::domain::{sanitize_project, sanitize_tag};
+use crate::spellings;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::output_with_deadline;
 
@@ -75,6 +77,12 @@ pub struct RepoConfig {
     /// LLM instructions for this repository, added after the global `llm.instructions`, once
     /// approved.
     pub instructions: Option<String>,
+    /// Language tag (`en`, `de`, `pt-BR`) that task descriptions and meeting notes captured in
+    /// this repository are written in, whatever language was spoken or typed. Unset keeps them
+    /// in the language of the input. Applies without approval, like `project` and `tags`: it must
+    /// be a language tag ([`language_tag`]), so it cannot carry instructions; anything else is
+    /// ignored with a warning.
+    pub language: Option<String>,
 }
 
 impl RepoConfig {
@@ -89,6 +97,7 @@ impl RepoConfig {
             sync_markdown: Some("TASKS.md".into()),
             meetings_dir: Some("meetings".into()),
             instructions: Some("only deadlines".into()),
+            language: Some("en".into()),
         }
     }
 
@@ -177,12 +186,16 @@ pub struct ResolvedContext {
     pub repo_project_unresolved: bool,
     /// Valid tags from `.taskvoice.toml` `tags`.
     pub default_tags: Vec<String>,
-    /// Global and (approved) repository vocabulary, deduplicated case-insensitively.
+    /// Global vocabulary, the spellings remembered for this project (see [`crate::spellings`])
+    /// and the (approved) repository vocabulary, deduplicated case-insensitively.
     pub vocabulary: Vec<String>,
     /// Global and (approved) repository LLM instructions joined by newlines; per-invocation
     /// instructions are merged in by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The repository's `language`, when it is a valid language tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     pub finding_tag: String,
     /// Absolute `sync_markdown` path, already confined to the repository.
     pub sync_markdown: Option<PathBuf>,
@@ -415,6 +428,30 @@ pub fn read_last_repo(state_dir: &Path) -> Option<LastRepoRecord> {
         });
     }
     None
+}
+
+/// `raw` as a language tag in the shape of BCP 47: a primary language of two or three letters,
+/// then an optional script of four letters (`Hant`) and an optional region of two letters or
+/// three digits (`BR`, `419`), separated by `-` or `_`. Everything else is `None`, also longer
+/// tags: this shape leaves no room for words, which is what lets `.taskvoice.toml`'s `language`
+/// reach the model without approval. The primary language is lowercased; nothing else changes.
+pub(crate) fn language_tag(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let letters = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
+    let mut parts = raw.split(['-', '_']);
+    let primary = parts
+        .next()
+        .filter(|part| (2..=3).contains(&part.len()) && letters(part))?;
+    let mut next = parts.next();
+    if next.is_some_and(|part| part.len() == 4 && letters(part)) {
+        next = parts.next();
+    }
+    let region_ok = next.is_none_or(|part| {
+        (part.len() == 2 && letters(part))
+            || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    (region_ok && parts.next().is_none())
+        .then(|| format!("{}{}", primary.to_ascii_lowercase(), &raw[primary.len()..]))
 }
 
 /// Merge and deduplicate global + per-repo technical vocabulary terms (case-insensitive dedupe,
@@ -670,11 +707,24 @@ pub(crate) fn resolve_context_using(
         .filter_map(|t| sanitize_tag(t))
         .collect();
 
-    let vocabulary = merge_vocabulary(&cfg.vocabulary, &repo_cfg.vocabulary);
     let instructions = merge_instructions(&[
         cfg.llm.instructions.as_deref(),
         repo_cfg.instructions.as_deref(),
     ]);
+
+    let language = repo_cfg
+        .language
+        .as_deref()
+        .filter(|raw| !raw.trim().is_empty())
+        .and_then(|raw| {
+            let tag = language_tag(raw);
+            if tag.is_none() && warning.is_none() {
+                warning = Some(format!(
+                    "ignoring `language` in {REPO_SETTINGS_FILE}: expected a language tag such as `en`, `de` or `pt-BR`"
+                ));
+            }
+            tag
+        });
 
     let finding_tag = repo_cfg
         .finding_tag
@@ -739,6 +789,18 @@ pub(crate) fn resolve_context_using(
         (None, ContextSource::Global)
     };
 
+    // The user's own remembered spellings for this project join the vocabulary (no approval:
+    // they come from `taskvoice spellings add`, not from the repository).
+    let remembered = if cfg.behavior.remember_spellings {
+        spellings::active_terms(state_dir, project.as_deref()).unwrap_or_else(|err| {
+            warning.get_or_insert_with(|| format!("remembered spellings are not used: {err}"));
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    let vocabulary = merge_vocabulary(&cfg.vocabulary, &[remembered, repo_cfg.vocabulary].concat());
+
     let repo_project_unresolved = effective_root.is_some() && project.is_none();
     if repo_project_unresolved && warning.is_none() {
         warning = Some(
@@ -763,6 +825,7 @@ pub(crate) fn resolve_context_using(
         default_tags,
         vocabulary,
         instructions,
+        language,
         finding_tag,
         sync_markdown,
         meetings_dir,

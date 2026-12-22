@@ -569,12 +569,12 @@ async fn summarize_digest(
 ) -> anyhow::Result<String> {
     let llm = crate::providers::Providers::new(cfg)?.llm;
     let (text, _) = llm
-        .answer_question(
-            "Synthesize a crisp 3-5 bullet weekly lab-meeting summary highlighting shipped work, key experimental findings/dead ends, and any stalled open items.",
-            payload,
+        .answer_question(crate::llm::AnswerPrompt {
+            question: "Synthesize a crisp 3-5 bullet weekly lab-meeting summary highlighting shipped work, key experimental findings/dead ends, and any stalled open items.",
+            context_json: payload,
             scope_label,
-            Local::now(),
-        )
+            now: Local::now(),
+        })
         .await?;
     Ok(text)
 }

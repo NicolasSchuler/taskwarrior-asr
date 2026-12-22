@@ -98,7 +98,8 @@ fn sha256_hex(text: &str) -> String {
 /// The system prompts fill in their kind lists from `ItemKind`. For today's kinds the result is
 /// byte for byte the text that was written out by hand before (these are the SHA-256 digests of
 /// that text), so servers that cache the prompt prefix and the model see no change. Changing a
-/// prompt on purpose means updating its digest here.
+/// prompt on purpose means updating its digest here: the current digests include the rule that
+/// keeps descriptions in the language of the input (FEAT-25).
 #[test]
 fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
@@ -116,11 +117,11 @@ fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     }
     assert_eq!(
         sha256_hex(&STATIC_STRUCTURING_SYSTEM_PROMPT),
-        "be18c07a82ce6ad2ad99bd6e79f638dcdc7f4e6665c0e3dad8c32fe873a0e46e"
+        "48b76fc86b7762b916244b1b39098824cf90d424e6dedf62cf70890ab6cf5d76"
     );
     assert_eq!(
         sha256_hex(&STATIC_MEETING_SYSTEM_PROMPT),
-        "1345095dd89f77d1870374f4700e9de6b7340a0993e82aa1a677d09e34dd9ac9"
+        "23ede0df4f07456cb92a4349db01d917458318a8d8dca51166cdd1665bca988a"
     );
 }
 
@@ -557,7 +558,12 @@ async fn a_reasoning_only_question_reply_is_an_error() {
             .mount(&server)
             .await;
         let result = fast_llm_client(&server)
-            .answer_question("hello", "[]", "all", Local::now())
+            .answer_question(AnswerPrompt {
+                question: "hello",
+                context_json: "[]",
+                scope_label: "all",
+                now: Local::now(),
+            })
             .await;
         assert!(matches!(result, Err(LlmError::InvalidSchema(_))));
     }
@@ -717,7 +723,12 @@ async fn llm_rejected_credentials_are_attempted_once() {
         .mount(&server)
         .await;
     let err = fast_llm_client(&server)
-        .answer_question("what is due?", "[]", "all", Local::now())
+        .answer_question(AnswerPrompt {
+            question: "what is due?",
+            context_json: "[]",
+            scope_label: "all",
+            now: Local::now(),
+        })
         .await
         .unwrap_err();
     assert!(matches!(err, LlmError::Unauthorized { .. }), "{err}");
@@ -738,7 +749,12 @@ async fn an_error_body_cannot_carry_escape_sequences_or_control_characters_into_
         .mount(&server)
         .await;
     let err = fast_llm_client(&server)
-        .answer_question("what is due?", "[]", "all", Local::now())
+        .answer_question(AnswerPrompt {
+            question: "what is due?",
+            context_json: "[]",
+            scope_label: "all",
+            now: Local::now(),
+        })
         .await
         .unwrap_err();
     let LlmError::HttpStatus { status, body, .. } = &err else {
@@ -769,7 +785,12 @@ async fn llm_retry_waits_as_long_as_retry_after_asks() {
 
     let started = std::time::Instant::now();
     let (answer, _) = fast_llm_client(&server)
-        .answer_question("what is due?", "[]", "all", Local::now())
+        .answer_question(AnswerPrompt {
+            question: "what is due?",
+            context_json: "[]",
+            scope_label: "all",
+            now: Local::now(),
+        })
         .await
         .unwrap();
     assert_eq!(answer, "Nothing is due.");
@@ -1243,6 +1264,33 @@ fn custom_instructions_included_in_structuring_and_meeting_prompts_only_when_set
     );
 }
 
+/// Descriptions stay in the language of the input; a repository's `language` names another one
+/// and reaches the model only as `workspace.language`.
+#[test]
+fn the_language_rule_is_static_and_the_repository_language_is_data() {
+    use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
+    assert!(STATIC_STRUCTURING_SYSTEM_PROMPT.contains(
+        "Write each description in the language of the utterance; do not translate it unless \
+         workspace.language or the custom instructions name another language."
+    ));
+    assert!(STATIC_MEETING_SYSTEM_PROMPT.contains("in the language of the transcript"));
+
+    let plain = LlmClient::build_structuring_user_prompt("Folien vorbereiten", &Default::default());
+    assert!(!plain.contains("\"language\""), "{plain}");
+    let german = WorkspaceSnapshot {
+        language: Some("de".into()),
+        ..Default::default()
+    };
+    let prompt = LlmClient::build_structuring_user_prompt("prepare the slides", &german);
+    assert!(prompt.contains("\"language\":\"de\""), "{prompt}");
+    let meeting = LlmClient::build_meeting_user_prompt(
+        "Alice: let's ship",
+        &MeetingAnalysisContext::default(),
+        &german,
+    );
+    assert!(meeting.contains("\"language\":\"de\""), "{meeting}");
+}
+
 #[test]
 fn invalid_model_project_requires_repair_without_echoing_its_value() {
     let bad = r#"{"items":[{"kind":"todo","description":"Example","project":"+++@"}]}"#;
@@ -1273,4 +1321,169 @@ fn extract_json_recovers_past_unmatched_open_delimiters_and_prefers_objects_over
         extract_json_object(with_array_prefix).as_deref(),
         Some(r#"{"segment_summary":"Discussed RoPE.","key_decisions":[]}"#)
     );
+}
+
+fn question() -> AnswerPrompt<'static> {
+    AnswerPrompt {
+        question: "what is due?",
+        context_json: "[]",
+        scope_label: "all",
+        now: Local::now(),
+    }
+}
+
+/// A `text/event-stream` body of chat completion events, one per piece, then `[DONE]`.
+fn sse_body(pieces: &[&str], done: bool) -> String {
+    let mut body = String::from(": warming up\n\n");
+    for piece in pieces {
+        let event = json!({"choices": [{"delta": {"content": piece}, "finish_reason": null}]});
+        body.push_str(&format!("data: {event}\n\n"));
+    }
+    if done {
+        let last = json!({
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 9}
+        });
+        body.push_str(&format!("data: {last}\n\ndata: [DONE]\n\n"));
+    }
+    body
+}
+
+async fn streamed_answer(client: &LlmClient) -> (Result<(String, TokenUsage), LlmError>, String) {
+    let mut shown = String::new();
+    let result = client
+        .answer_question_streaming(question(), &mut |piece| shown.push_str(piece))
+        .await;
+    (result, shown)
+}
+
+/// PERF-3: the answer is streamed; a reasoning block split over events never reaches the caller,
+/// and `llm.extra_body` still goes with the request.
+#[tokio::test]
+async fn a_streamed_answer_arrives_in_pieces_without_its_reasoning() {
+    let server = MockServer::start().await;
+    let body = sse_body(
+        &[
+            "<thi",
+            "nk>secret plan</th",
+            "ink>\n- Send",
+            " the draft",
+            " `#3`\n",
+        ],
+        true,
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let client = LlmClient::new(LlmConfig {
+        base_url: format!("{}/v1", server.uri()),
+        extra_body: [("top_p".to_string(), json!(0.5))].into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let (result, shown) = streamed_answer(&client).await;
+    let (answer, usage) = result.unwrap();
+    assert_eq!(answer, "- Send the draft `#3`");
+    assert_eq!(shown, "\n- Send the draft `#3`\n");
+    assert!(!shown.contains("secret"));
+    assert_eq!(usage.completion_tokens, Some(9));
+    let sent: Value =
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(sent["stream"], true);
+    assert_eq!(sent["top_p"], 0.5);
+}
+
+/// A server that ignores `stream` answers all at once: one piece, the same answer.
+#[tokio::test]
+async fn a_server_that_does_not_stream_gives_the_whole_answer_as_one_piece() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(chat_reply("<think>x</think>Nothing is due."))
+        .mount(&server)
+        .await;
+    let (result, shown) = streamed_answer(&fast_llm_client(&server)).await;
+    assert_eq!(result.unwrap().0, "Nothing is due.");
+    assert_eq!(shown, "Nothing is due.");
+}
+
+/// A server that refuses `stream` (HTTP 400) is asked once more without it.
+#[tokio::test]
+async fn a_server_that_refuses_stream_is_asked_again_without_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("\"stream\":true"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(chat_reply("Nothing is due."))
+        .mount(&server)
+        .await;
+    let (result, shown) = streamed_answer(&fast_llm_client(&server)).await;
+    assert_eq!(result.unwrap().0, "Nothing is due.");
+    assert_eq!(shown, "Nothing is due.");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(!String::from_utf8_lossy(&requests[1].body).contains("stream"));
+}
+
+/// A stream that ends before the server said it was complete, or that reports an error, is an
+/// interrupted answer; what arrived before was passed on. Nothing of the server's error is quoted.
+#[tokio::test]
+async fn a_stream_that_stops_early_is_an_interrupted_answer() {
+    let cut_short = sse_body(&["- Send", " the draft"], false);
+    let with_error = format!(
+        "{}data: {}\n\n",
+        sse_body(&["- Send"], false),
+        json!({"error": {"message": "PRIVATE server detail"}})
+    );
+    for body in [cut_short, with_error] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let (result, shown) = streamed_answer(&fast_llm_client(&server)).await;
+        let err = result.unwrap_err();
+        assert!(matches!(err, LlmError::Interrupted { .. }), "{err}");
+        assert!(!err.to_string().contains("PRIVATE"), "{err}");
+        assert!(shown.starts_with("- Send"), "{shown}");
+    }
+}
+
+/// The connection breaks in the middle of the body: the same interrupted answer, not a hang.
+#[tokio::test]
+async fn a_connection_broken_mid_stream_is_an_interrupted_answer() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = vec![0u8; 64 * 1024];
+        let _ = socket.read(&mut request).unwrap();
+        let event = format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": "- Send"}}]})
+        );
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+        let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+        socket.write_all(head.as_bytes()).unwrap();
+        socket.write_all(chunk.as_bytes()).unwrap();
+        socket.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        // Dropped without the closing chunk.
+    });
+    let client = LlmClient::new(LlmConfig {
+        base_url: format!("http://{address}/v1"),
+        ..Default::default()
+    })
+    .unwrap()
+    .with_retry_policy(crate::http::tests::FAST_RETRIES);
+    let (result, shown) = streamed_answer(&client).await;
+    let err = result.unwrap_err();
+    assert!(matches!(err, LlmError::Interrupted { .. }), "{err}");
+    assert_eq!(shown, "- Send");
+    server.join().unwrap();
 }

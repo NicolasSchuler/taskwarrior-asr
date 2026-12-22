@@ -9,6 +9,7 @@ mod meeting;
 mod prompt;
 mod question;
 mod schema;
+mod stream;
 mod transport;
 mod validation;
 
@@ -24,6 +25,9 @@ use crate::http::{ConnectFailure, attempts_note};
 
 #[cfg(test)]
 pub use meeting::split_transcript_segments;
+#[cfg(test)]
+pub(crate) use question::ANSWER_SYSTEM_PROMPT as ANSWER_SYSTEM_PROMPT_FOR_TESTS;
+pub use question::AnswerPrompt;
 pub use transport::{LlmClient, StructuredOutput};
 pub use validation::{extract_json_object, strip_think_blocks};
 #[cfg(test)]
@@ -69,6 +73,11 @@ pub enum LlmError {
         attempts: u32,
     },
 
+    /// A streamed answer stopped before its end: the connection broke, or the server reported an
+    /// error in the stream. What arrived before was already shown.
+    #[error("the LLM server at `{url}` stopped before the answer was complete")]
+    Interrupted { url: String },
+
     /// The reply was unusable: unreadable body, malformed envelope, empty content, no JSON
     /// found, or JSON that fails validation. The message names the field but never quotes
     /// model-written strings.
@@ -97,6 +106,9 @@ pub struct WorkspaceSnapshot {
     pub existing_tags: Vec<String>,
     pub open_tasks: Vec<TwTask>,
     pub custom_instructions: Option<String>,
+    /// The language descriptions should be written in (`language` in `.taskvoice.toml`), sent as
+    /// `workspace.language`; `None` keeps them in the language of the input.
+    pub language: Option<String>,
 }
 
 impl Default for WorkspaceSnapshot {
@@ -112,6 +124,7 @@ impl Default for WorkspaceSnapshot {
             existing_tags: Vec::new(),
             open_tasks: Vec::new(),
             custom_instructions: None,
+            language: None,
         }
     }
 }

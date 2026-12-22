@@ -9,7 +9,9 @@ use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem, TwTask};
 use crate::shutdown::termination_requested;
+use crate::spellings;
 use crate::taskwarrior::short_id;
+use crate::text::spelling::corrections;
 use crate::text::tokenize_lower;
 use crate::tty;
 use crate::ui::input::read_prompt_line;
@@ -465,6 +467,10 @@ pub(crate) fn review_items_interactive(
                     open_tasks,
                 ) {
                     Ok(edited) => {
+                        let spelling_hint = spelling_notice(
+                            (&items, current_transcript.as_deref()),
+                            (&edited.items, edited.transcript.as_deref()),
+                        );
                         if edited.transcript != current_transcript {
                             transcript_edited = true;
                         }
@@ -478,7 +484,7 @@ pub(crate) fn review_items_interactive(
                         // items are the new proposal, and skips start over.
                         cards = ReviewCard::deal(edited.items, &[], open_tasks, recent_findings);
                         view_state.clamp_selection(cards.len());
-                        inline_notice = None;
+                        inline_notice = spelling_hint;
                     }
                     Err(e) => {
                         inline_notice = Some(format!("Edit error: {e}"));
@@ -521,6 +527,29 @@ pub(crate) enum ReviewKey {
     /// Discard the capture: Ctrl-C, or `y` while the question is open.
     Discard,
     Nothing,
+}
+
+/// After an edit that corrected a misheard name or term (P11), the command that remembers its
+/// spelling for later captures. Only suggested: nothing is stored unless the user runs it.
+/// Descriptions are compared item by item when the edit kept the number of items, and the
+/// transcript when there was one before and after.
+fn spelling_notice(
+    before: (&[StructuredItem], Option<&str>),
+    after: (&[StructuredItem], Option<&str>),
+) -> Option<String> {
+    let descriptions = (before.0.len() == after.0.len())
+        .then(|| before.0.iter().zip(after.0))
+        .into_iter()
+        .flatten()
+        .map(|(old, new)| (old.description.as_str(), new.description.as_str()));
+    let found = descriptions
+        .chain(before.1.zip(after.1))
+        .flat_map(|(old, new)| corrections(old, new))
+        .next()?;
+    Some(format!(
+        "Keep this spelling: {}",
+        spellings::add_command(&found.spelling, &found.heard)
+    ))
 }
 
 /// Decide what `key` does in Review with `item_count` items. Navigation also follows

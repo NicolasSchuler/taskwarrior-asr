@@ -441,6 +441,10 @@ impl AsrClient {
                 attempts,
             },
             RequestError::Invalid(reason) => AsrError::InvalidResponse(reason.into()),
+            // Transcriptions are read whole, never as a stream.
+            RequestError::Interrupted => {
+                AsrError::InvalidResponse("failed to read the provider response".into())
+            }
         }
     }
 }

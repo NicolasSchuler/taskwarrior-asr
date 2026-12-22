@@ -83,6 +83,8 @@ taskvoice record -i "only deadlines"
 
 It is added after your standing instructions from the config file and the repository. [Custom instructions](configuration.md#custom-instructions) explains how they combine and lists every command that accepts `-i`.
 
+Descriptions stay in the language you spoke or typed. To write a repository's tasks in one language whatever you speak, set [`language`](projects.md#per-repository-settings) in its `.taskvoice.toml`, or ask for it in your instructions.
+
 ## The Review screen
 
 Review shows the transcript at the top, one card per proposed item, and the keys at the bottom. Read each card’s label to see what will change.
@@ -124,6 +126,8 @@ For a change to an existing task, <kbd>t</kbd> reminds you to use the editor ins
 1. Press <kbd>e</kbd>. taskvoice opens `$VISUAL`, else `$EDITOR`, else `vi`, with a TOML draft (JSON is also accepted) that holds every item and, if there is one, the transcript.
 2. Change any field or kind, delete items, or add new ones. To omit the [transcript annotation](#transcript-annotations), clear the `transcript` field.
 3. Save and close the editor. Review shows the edited items.
+
+If your edit corrected a misheard name or term, for example “Laura” to “LoRA”, Review suggests the command that [remembers the spelling](#remember-corrected-spellings), such as `taskvoice spellings add LoRA --heard Laura`. Nothing is remembered until you run it.
 
 The model can change only tasks included in the prompt it received. The same restriction applies to a repaired reply. In the editor you can target any open task in the current Review snapshot. Taskvoice resolves a working ID to its UUID before confirmation, so renumbering cannot redirect the action. It checks the task status and project again before writing.
 
@@ -175,6 +179,23 @@ task +inbox list
 ```
 
 [Preview undo](undo-and-retry.md#preview-and-undo) before reversing an automatic write. Undo follows the most recent recorded batch across all projects.
+
+## Remember corrected spellings
+
+When speech-to-text keeps writing a name or term wrongly, remember how it is spelled. Captures in the project then send it with your [vocabulary](connect-servers.md#language-and-vocabulary) to the speech-to-text server and the LLM.
+
+```bash
+taskvoice spellings add LoRA --heard Laura     # for this repository's project
+taskvoice spellings add PyTorch --global       # for every project
+taskvoice spellings                            # list them; ✓ marks those used here
+taskvoice spellings remove LoRA                # forget the one for this project
+```
+
+- A spelling for a project also applies to its subprojects: one for `paper` is used in `paper.ablation`, but not in another project, so “Call Laura” elsewhere stays as it is. Without a project (outside a repository, or with `--global`) it applies everywhere. `-p` names another project.
+- `--heard` is kept for the list only and never sent.
+- taskvoice keeps up to 200 spellings in `spellings.json` in the [state directory](privacy.md#what-is-stored-on-your-machine), readable only by you, and sends at most the 50 newest that apply to a capture.
+- If that file is damaged or a newer taskvoice wrote it, captures go on without its words and say so, and `taskvoice spellings` leaves the file as it is.
+- Set `behavior.remember_spellings = false` to stop sending them without deleting them. `taskvoice spellings --json` lists them for scripts.
 
 ## Transcript annotations
 

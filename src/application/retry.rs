@@ -272,6 +272,7 @@ pub(crate) async fn run_retry_flow(
                 question: Vec::new(),
                 all: false,
                 file: Some(path.clone()),
+                sources: false,
             };
             run_ask_flow(saved, output, &ask).await
         }

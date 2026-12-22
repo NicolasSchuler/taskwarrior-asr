@@ -24,7 +24,9 @@ mod stepper;
 mod tests;
 mod text;
 
-pub use answer::{render_markdown_answer, render_thinking_frame};
+pub use answer::{
+    render_answer_header, render_answer_line, render_markdown_answer, render_thinking_frame,
+};
 pub(crate) use capture::render_meter_row;
 pub use capture::{
     RecordingStatus, render_permanent_receipt, render_processing_discard_notice,

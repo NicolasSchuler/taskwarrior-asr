@@ -829,6 +829,7 @@ mod tests {
             default_tags: vec!["research".into()],
             vocabulary: Vec::new(),
             instructions: None,
+            language: None,
             finding_tag: "finding".into(),
             sync_markdown: None,
             meetings_dir: None,
