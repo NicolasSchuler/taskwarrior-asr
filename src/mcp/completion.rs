@@ -8,7 +8,7 @@ use super::McpServer;
 use super::protocol::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
 use super::resources::{CONTEXT_URI, TEMPLATES};
 use super::scope::ProjectArg;
-use crate::meeting::list_meeting_entries;
+use crate::meeting::store::list_meeting_entries;
 use crate::taskwarrior::project_matches_scope;
 
 /// The most values one answer may hold (MCP: "Must not exceed 100 items").

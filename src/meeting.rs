@@ -3,9 +3,10 @@
 //! and commit the reviewed tasks. Also `meeting list | show | reprocess | delete`.
 //!
 //! Each meeting is a session directory `meeting_sessions/<id>/` in the state directory, owned by
-//! this module:
+//! the [`store`] submodule, which sits below the workflows so commit, retry, MCP and the views
+//! read sessions without depending on meeting mode:
 //! - `session.json`: the full [`MeetingRecord`], rewritten atomically after every change;
-//! - `meta.json`: the [`MeetingListEntry`] summary, so listing does not parse transcripts;
+//! - `meta.json`: the [`store::MeetingListEntry`] summary, so listing does not parse transcripts;
 //! - `transcript.txt`: the assembled transcript, once there is one;
 //! - `chunks/chunk_NNNN.wav` (or `chunk_0000_<name>` for a non-WAV `--file`): chunk audio,
 //!   deleted after a clean transcription unless the session keeps audio.
@@ -24,11 +25,10 @@
 
 mod analysis;
 mod live;
-mod model;
 mod notes;
 mod presentation;
 mod queries;
-mod session;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 mod transcription;
@@ -37,21 +37,13 @@ use analysis::{SummaryOptions, SummaryRun};
 use live::{
     LiveRecordingResult, LiveScreen, run_live_meeting_recording_loop, spawn_live_chunk_pipeline,
 };
-pub use model::{
-    AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingListEntry, MeetingProgress,
-    MeetingRecord, MeetingStatus, assemble_chunks_transcript, format_human_duration,
-    format_offset_ts,
-};
 pub use notes::{render_meeting_markdown, resolve_meetings_output_dir};
 use queries::{run_meeting_delete, run_meeting_list, run_meeting_show};
-#[cfg(test)]
-pub(crate) use session::save_meeting_session;
-use session::{SessionLock, lock_selected};
-pub use session::{
-    generate_meeting_id, list_meeting_entries, list_meeting_sessions, load_meeting_session,
-    load_meeting_session_scoped, session_chunks_dir,
+use store::{
+    AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingProgress, MeetingRecord, MeetingStatus,
+    SessionLock, assemble_chunks_transcript, format_human_duration, format_offset_ts,
+    generate_meeting_id, list_meeting_entries, load_meeting_session_scoped, lock_selected,
 };
-pub(crate) use session::{lock_session, lock_session_for_drop};
 use transcription::{
     finalize_chunks_and_cleanup, ingest_audio_file, read_transcript_input,
     rebuild_orphan_chunks_if_needed, transcribe_pending_or_failed_chunks,

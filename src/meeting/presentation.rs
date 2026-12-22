@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::Local;
 
-use super::model::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
+use super::store::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
 use crate::ui::views::{
     ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, Run, SHORTEST_DISCARD_NOTICE, Step, StepBadge,
     StepState, display_width, fit_notice, fit_stepper, fit_width, flow, plain, render_key_hints,

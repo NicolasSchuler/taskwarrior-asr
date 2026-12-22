@@ -147,6 +147,7 @@ async fn reasoning_without_an_answer_keeps_a_saved_question() {
         meeting_id: None,
         source_annotation: None,
         captured_at: None,
+        kind: Default::default(),
     };
     let wav = encode_mono_wav_i16(&[0.1; 1600], 16_000).unwrap();
     let saved = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
@@ -266,6 +267,7 @@ fn an_orphaned_meeting_retry_can_be_dropped_but_cannot_write() {
         meeting_id: Some("missing".into()),
         source_annotation: None,
         captured_at: None,
+        kind: Default::default(),
     };
     let item = serde_json::from_str(r#"{"kind":"todo","description":"orphan"}"#).unwrap();
     let path = save_failed_items_with_meta(&env.state_dir, &[item], Some(&meta)).unwrap();

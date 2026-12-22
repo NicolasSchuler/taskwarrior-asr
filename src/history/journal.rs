@@ -1,5 +1,6 @@
 //! Private, locked JSON Lines storage for undo history.
 use super::{CommittedItem, UndoBatch, UndoBatchReport};
+use crate::state::format::{NewerFormat, ReadError, from_json, to_json_line};
 use crate::state::{
     LockGuard, acquire_interruptible_lock, open_private_append, write_private_file_atomic,
 };
@@ -39,6 +40,16 @@ pub(super) fn acquire_history_lock(state_dir: &Path) -> Result<LockGuard, Taskwa
 
 pub fn history_path(state_dir: &Path) -> PathBuf {
     state_dir.join("history.jsonl")
+}
+
+/// Format version of the `history.jsonl` lines this build writes and reads (see
+/// [`crate::state::format`]). Raise it when an older taskvoice could misread a batch, for
+/// example when `UndoStep` or `Field` gains a variant.
+pub(crate) const HISTORY_FORMAT: u32 = 1;
+
+/// One line of `history.jsonl` as a batch, unless it is damaged or a newer taskvoice wrote it.
+fn read_batch(line: &str) -> Result<UndoBatch, ReadError> {
+    from_json(line.as_bytes(), HISTORY_FORMAT)
 }
 
 /// Batches kept in `history.jsonl`; older ones can no longer be undone.
@@ -83,7 +94,7 @@ pub(super) fn append_unlocked(state_dir: &Path, batch: &UndoBatch) -> Result<(),
     });
     if existing_lines >= MAX_HISTORY_LINES + HISTORY_TRIM_MARGIN {
         let mut kept = bytes_to_history_lines(existing.as_deref().unwrap_or_default());
-        kept.push(serde_json::to_string(batch)?);
+        kept.push(to_json_line(batch, HISTORY_FORMAT)?);
         kept.drain(..kept.len().saturating_sub(MAX_HISTORY_LINES));
         let mut out = kept.join("\n");
         out.push('\n');
@@ -103,7 +114,7 @@ pub(super) fn append_unlocked(state_dir: &Path, batch: &UndoBatch) -> Result<(),
     if needs_leading_newline {
         line.push('\n');
     }
-    line.push_str(&serde_json::to_string(batch)?);
+    line.push_str(&to_json_line(batch, HISTORY_FORMAT)?);
     line.push('\n');
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
@@ -128,7 +139,9 @@ pub(crate) fn read_history_lines(path: &Path) -> Result<Vec<String>, Taskwarrior
 }
 
 /// Return the newest parseable batch. Unreadable lines after it are skipped rather than wedging
-/// undo permanently, but reported: they may be a newer batch that this undo will not touch.
+/// undo permanently, but reported: they may be a newer batch that this undo will not touch. A
+/// line a newer taskvoice wrote is never skipped: it is refused with
+/// [`TaskwarriorError::NewerHistory`], so this version does not undo an older batch instead.
 pub(super) fn peek_last_undo_batch_unlocked(
     state_dir: &Path,
 ) -> Result<Option<UndoBatchReport>, TaskwarriorError> {
@@ -138,21 +151,36 @@ pub(super) fn peek_last_undo_batch_unlocked(
     }
     let lines = read_history_lines(&path)?;
     for (skipped, line) in lines.iter().rev().enumerate() {
-        if let Ok(batch) = serde_json::from_str::<UndoBatch>(line) {
-            let mut history_warnings = Vec::new();
-            if skipped > 0 {
-                history_warnings.push(format!(
-                    "skipped {skipped} unreadable line(s) at the end of {}; they may hold a newer batch that this undo does not revert",
-                    path.display()
-                ));
+        let batch = match read_batch(line) {
+            Ok(batch) => batch,
+            Err(ReadError::Newer(found)) => {
+                let what = if skipped == 0 {
+                    "the newest batch"
+                } else {
+                    "a batch newer than the last one this version can read"
+                };
+                return Err(TaskwarriorError::NewerHistory(NewerFormat::version(
+                    &path,
+                    what,
+                    found,
+                    HISTORY_FORMAT,
+                )));
             }
-            return Ok(Some(UndoBatchReport {
-                batch,
-                history_warnings,
-                warnings: Vec::new(),
-                reversals: Vec::new(),
-            }));
+            Err(ReadError::Invalid) => continue,
+        };
+        let mut history_warnings = Vec::new();
+        if skipped > 0 {
+            history_warnings.push(format!(
+                "skipped {skipped} unreadable line(s) at the end of {}; they may hold a newer batch that this undo does not revert",
+                path.display()
+            ));
         }
+        return Ok(Some(UndoBatchReport {
+            batch,
+            history_warnings,
+            warnings: Vec::new(),
+            reversals: Vec::new(),
+        }));
     }
     Ok(None)
 }
@@ -170,7 +198,7 @@ pub(crate) fn remove_undo_batch_unlocked(
     let mut removed = None;
 
     for line in lines {
-        match serde_json::from_str::<UndoBatch>(&line) {
+        match read_batch(&line) {
             Ok(batch) if removed.is_none() && batch.batch_id == target_batch_id => {
                 removed = Some(batch);
             }
@@ -205,12 +233,12 @@ pub(super) fn replace_undo_batch_unlocked(
     let lines = read_history_lines(&path)?;
     let mut kept = Vec::new();
     for line in lines {
-        if let Ok(mut batch) = serde_json::from_str::<UndoBatch>(&line)
+        if let Ok(mut batch) = read_batch(&line)
             && batch.batch_id == target_batch_id
         {
             if !remaining_items.is_empty() {
                 batch.items = remaining_items.to_vec();
-                kept.push(serde_json::to_string(&batch)?);
+                kept.push(to_json_line(&batch, HISTORY_FORMAT)?);
             }
             continue;
         }

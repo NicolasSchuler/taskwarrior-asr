@@ -16,20 +16,12 @@ const ALLOWED_UPWARD: &[(&str, &str, &str)] = &[];
 
 /// Groups of modules that depend on each other in a circle, which remain on purpose: the
 /// modules of each group (sorted) and the reason. Any other circle fails the test.
-const ALLOWED_CYCLES: &[(&[&str], &str)] = &[
-    (
-        &["history", "taskwarrior"],
-        "`TaskwarriorError` (taskwarrior/error.rs) carries history's `UndoBatch` and \
+const ALLOWED_CYCLES: &[(&[&str], &str)] = &[(
+    &["history", "taskwarrior"],
+    "`TaskwarriorError` (taskwarrior/error.rs) carries history's `UndoBatch` and \
          `UndoBatchReport` for partial batches and incomplete undos, while history records \
          through taskwarrior; splitting the error would change what callers match on",
-    ),
-    (
-        &["application", "meeting"],
-        "meeting runs its Review, workspace prefetch and commit through application, and \
-         application locks a meeting's session when it commits or drops that meeting's items \
-         (application::commit, application::retry)",
-    ),
-];
+)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Layer(usize);

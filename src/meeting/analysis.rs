@@ -8,7 +8,8 @@ use crate::application::workspace::spawn_workspace_prefetch_at;
 use crate::application::workspace::sync_markdown_warn;
 use crate::application::{CaptureOutput, CaptureRequest};
 use crate::capture_commit::{
-    CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, commit_capture,
+    CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, Original,
+    commit_capture, resolve_after_commit,
 };
 use crate::context::{ResolvedContext, merge_instructions};
 use crate::domain::{CommitOptions, ItemKind, StructuredItem};
@@ -29,7 +30,7 @@ use anyhow::Context;
 use chrono::{Local, Utc};
 use serde_json::json;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn is_fallback_meeting_analysis(analysis: &MeetingAnalysis) -> bool {
@@ -64,13 +65,37 @@ pub(super) struct SummaryOptions<'a> {
     pub save_on_cancel: bool,
 }
 
-/// The session lock covers the full operation, including the time spent in Review.
 /// What `analyze` resolved: the workspace for Review, and why the model produced no summary.
 struct Analyzed {
     workspace: PrefetchedWorkspace,
     model_error: Option<LlmError>,
 }
 
+/// What Review of a meeting's tasks starts from.
+struct Reviewing<'a> {
+    proposed: Vec<StructuredItem>,
+    workspace: &'a PrefetchedWorkspace,
+    /// The meeting note, named in each task's provenance annotation.
+    md_path: &'a Path,
+}
+
+/// How Review of a meeting's tasks ended.
+enum Reviewed {
+    Committed(UndoBatch),
+    /// Review was cancelled; the note stays saved.
+    Skipped,
+    /// A stop signal arrived after Review, before anything was written.
+    Stopped,
+    /// The commit failed; `previous_pending` is whether an earlier write was already
+    /// unconfirmed.
+    Failed {
+        failure: CaptureCommitFailure,
+        previous_pending: bool,
+    },
+}
+
+/// One summary run of a meeting. The session lock covers the full operation, including the time
+/// spent in Review.
 pub(super) struct SummaryRun<'a> {
     pub request: CaptureRequest<'a>,
     pub output: CaptureOutput,
@@ -178,7 +203,17 @@ impl SummaryRun<'_> {
                     }
                     if ui.animations {
                         tick = tick.wrapping_add(1);
-                        let frame = render_meeting_summarizing_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, word_count, repo_badge.as_deref(), RenderEnv::current(ui));
+                        let progress = Progress {
+                            tick,
+                            model: &cfg.llm.model,
+                            elapsed: started.elapsed(),
+                        };
+                        let frame = render_meeting_summarizing_frame(
+                            progress,
+                            word_count,
+                            repo_badge.as_deref(),
+                            RenderEnv::current(ui),
+                        );
                         let _ = renderer.render(&frame);
                     }
                 }
@@ -245,6 +280,8 @@ impl SummaryRun<'_> {
         }))
     }
 
+    /// Analyze, write the note, show the summary, then offer the proposed tasks in Review and
+    /// commit the accepted ones (unless `--no-tasks`, or they were committed before).
     pub(super) async fn finish(
         self,
         renderer: &mut InlineRenderer,
@@ -253,18 +290,8 @@ impl SummaryRun<'_> {
         options: SummaryOptions<'_>,
         mut metrics: RunMetrics,
     ) -> anyhow::Result<()> {
-        let CaptureRequest {
-            cfg,
-            state_dir,
-            cwd,
-            allow_fallback,
-            ..
-        } = self.request;
-        let CaptureOutput {
-            mode,
-            ui,
-            notify_enabled,
-        } = self.output;
+        let allow_fallback = self.request.allow_fallback;
+        let CaptureOutput { mode, ui, .. } = self.output;
         let SummaryOptions {
             title_hint: _,
             explicit_output,
@@ -273,9 +300,6 @@ impl SummaryRun<'_> {
             recommit,
             save_on_cancel: _,
         } = options;
-        let session = self.session;
-        let ctx = self.ctx;
-        let tw = &self.tw;
         let Some(Analyzed {
             workspace,
             model_error,
@@ -293,35 +317,10 @@ impl SummaryRun<'_> {
                 error,
                 kept: KeptWords::Meeting(record.id.clone()),
             });
-        if record.progress.commit_pending && !recommit {
-            record.add_warning("An earlier Taskwarrior write has an unknown outcome. Check Taskwarrior before using `--recommit`");
-        }
-        if record.progress.pending_retry {
-            record.add_warning("Uncommitted tasks are awaiting `taskvoice retry`");
-        }
-        let md_path = match notes::export_session_note(
-            session,
-            record,
-            cwd,
-            cfg,
-            ctx,
-            explicit_output,
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                record.add_warning("The meeting note could not be updated. Check its location or choose another output file");
-                session.save(record)?;
-                return Err(error.context(format!(
-                    "Meeting `{}` saved without updating its note. No tasks were written",
-                    record.id
-                )));
-            }
-        };
-        session.save(record)?;
+        let md_path = self.export_note(record, explicit_output, recommit)?;
 
         // Clear the spinner before printing the permanent Meeting Summary card.
         renderer.clear()?;
-
         if !mode.json {
             let card = render_meeting_summary_card(record, &md_path, RenderEnv::stdout(ui));
             guard.without_raw_mode(|| {
@@ -355,6 +354,100 @@ impl SummaryRun<'_> {
             guard.without_raw_mode(|| eprintln!("{note}"));
         }
 
+        let committed_batch = if !no_tasks && !already_committed_skip && !proposed_items.is_empty()
+        {
+            let reviewing = Reviewing {
+                proposed: proposed_items,
+                workspace: &workspace,
+                md_path: &md_path,
+            };
+            match self.review_and_commit(renderer, guard, record, reviewing, &mut metrics)? {
+                Reviewed::Committed(batch) => Some(batch),
+                Reviewed::Skipped => None,
+                Reviewed::Stopped => return Ok(()),
+                Reviewed::Failed {
+                    failure,
+                    previous_pending,
+                } => {
+                    return Err(self.report_failure(
+                        renderer,
+                        record,
+                        failure,
+                        metrics,
+                        previous_pending,
+                        &md_path,
+                    ));
+                }
+            }
+        } else {
+            guard.restore();
+            self.notify_summary(record, &md_path, unsummarized.as_ref());
+            None
+        };
+        self.conclude(
+            record,
+            &md_path,
+            committed_batch.as_ref(),
+            unsummarized,
+            metrics,
+        )
+    }
+
+    /// Warn about earlier commits that still need attention, write the Markdown note and save the
+    /// session. A note that cannot be written stops the run before any task is written.
+    fn export_note(
+        &self,
+        record: &mut MeetingRecord,
+        explicit_output: Option<&Path>,
+        recommit: bool,
+    ) -> anyhow::Result<PathBuf> {
+        let CaptureRequest { cfg, cwd, .. } = self.request;
+        let session = self.session;
+        if record.progress.commit_pending && !recommit {
+            record.add_warning("An earlier Taskwarrior write has an unknown outcome. Check Taskwarrior before using `--recommit`");
+        }
+        if record.progress.pending_retry {
+            record.add_warning("Uncommitted tasks are awaiting `taskvoice retry`");
+        }
+        let md_path = match notes::export_session_note(
+            session,
+            record,
+            cwd,
+            cfg,
+            self.ctx,
+            explicit_output,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                record.add_warning("The meeting note could not be updated. Check its location or choose another output file");
+                session.save(record)?;
+                return Err(error.context(format!(
+                    "Meeting `{}` saved without updating its note. No tasks were written",
+                    record.id
+                )));
+            }
+        };
+        session.save(record)?;
+        Ok(md_path)
+    }
+
+    /// Offer the proposed tasks in Review and commit the accepted ones.
+    fn review_and_commit(
+        &self,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        reviewing: Reviewing<'_>,
+        metrics: &mut RunMetrics,
+    ) -> anyhow::Result<Reviewed> {
+        let CaptureRequest { cfg, state_dir, .. } = self.request;
+        let CaptureOutput { mode, ui, .. } = self.output;
+        let ctx = self.ctx;
+        let Reviewing {
+            proposed,
+            workspace,
+            md_path,
+        } = reviewing;
         let md_label = md_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -364,161 +457,181 @@ impl SummaryRun<'_> {
         // Meetings never annotate tasks with the (long) meeting transcript; they link the note instead.
         let preview_opts = CommitOptions::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
             .with_source_annotation(Some(provenance.clone()));
-
-        let mut committed_batch = None;
-        if !no_tasks && !already_committed_skip && !proposed_items.is_empty() {
-            let decision = review_items_interactive(
-                renderer,
-                guard,
-                proposed_items,
-                crate::application::review::ReviewRequest {
-                    cfg,
-                    state_dir,
-                    ctx,
-                    commit_opts: &preview_opts,
-                    open_tasks: &workspace.snapshot.open_tasks,
-                    recent_findings: &workspace.recent_findings,
-                    transcript_preview: None,
-                    combined_warning: record.warning.as_deref(),
-                    mode,
-                    ui,
-                    allow_rerecord: false,
-                    audio_stages: record.source != "transcript",
-                },
-            )?;
-
-            match decision {
-                ReviewDecision::Commit {
-                    items: selected_items,
-                    review,
-                    ..
-                } => {
-                    guard.restore();
-                    if crate::shutdown::termination_requested() {
-                        return Ok(());
-                    }
-                    let commit_opts = CommitOptions::for_capture(cfg, ctx, review, None)
-                        .with_source_annotation(Some(provenance));
-                    let origin = CaptureOrigin {
-                        project: ctx.project.clone(),
-                        cwd: record
-                            .source_cwd
-                            .clone()
-                            .or_else(|| ctx.repo_root.clone())
-                            .unwrap_or_else(|| cwd.to_path_buf()),
-                        instructions: record.instructions.clone(),
-                        meeting_id: Some(record.id.clone()),
-                        captured_at: record.created_at.with_timezone(&Local).fixed_offset(),
-                    };
-                    // Persist the uncertainty window *before* touching Taskwarrior. A crash
-                    // after a write but before its receipt must not make it replayable.
-                    let previous_pending = record.progress.commit_pending;
-                    record.progress.commit_pending = true;
-                    record.updated_at = Utc::now();
-                    session
-                        .save(record)
-                        .context("could not mark the meeting for commit. No tasks were written")?;
-                    if crate::shutdown::termination_requested() {
-                        record.progress.commit_pending = previous_pending;
-                        session.save(record)?;
-                        return Err(crate::shutdown::stopped_by_signal_error());
-                    }
-                    tw.reset_call_count();
-                    let commit_t0 = Instant::now();
-                    // Nothing is saved on total failure: the meeting session itself is the copy,
-                    // and `meeting reprocess` proposes its tasks again.
-                    let committed = commit_capture(
-                        tw,
-                        state_dir,
-                        &selected_items,
-                        &commit_opts,
-                        "meeting",
-                        &origin,
-                        None,
-                    );
-                    metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
-                    let batch = match committed {
-                        Ok(batch) => batch,
-                        Err(failure) => {
-                            metrics.task_calls += tw.call_count();
-                            return Err(self.report_failure(
-                                renderer,
-                                record,
-                                failure,
-                                metrics,
-                                previous_pending,
-                                &md_path,
-                            ));
-                        }
-                    };
-                    metrics.items = batch.items.len();
-
-                    record.progress.commit_pending = false;
-                    record.record_committed(&batch.items);
-                    record.updated_at = Utc::now();
-                    session.save(record).context("tasks were written but the meeting receipt could not be saved. Check Taskwarrior before repeating this operation")?;
-
-                    let perf_badge =
-                        (!mode.json).then(|| receipt_badge(state_dir, &metrics, ui.stdout_color));
-                    renderer.clear()?;
-
-                    if let Some(perf_badge) = perf_badge {
-                        let receipt = render_permanent_receipt(
-                            &batch.items,
-                            &ctx.finding_tag,
-                            Some(&perf_badge),
-                            RenderEnv::stdout(ui),
-                        );
-                        writeln!(io::stdout().lock(), "\n{receipt}")?;
-                    }
-
-                    let (title, body) =
-                        summarize_committed_items(&batch.items, ctx.project.as_deref());
-                    send_notification(notify_enabled, &title, &body);
-
-                    let sync_t0 = Instant::now();
-                    sync_markdown_warn(ctx, tw, mode, ui);
-                    metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
-                    metrics.task_calls += tw.call_count();
-                    committed_batch = Some(batch);
+        let decision = review_items_interactive(
+            renderer,
+            guard,
+            proposed,
+            crate::application::review::ReviewRequest {
+                cfg,
+                state_dir,
+                ctx,
+                commit_opts: &preview_opts,
+                open_tasks: &workspace.snapshot.open_tasks,
+                recent_findings: &workspace.recent_findings,
+                transcript_preview: None,
+                combined_warning: record.warning.as_deref(),
+                mode,
+                ui,
+                allow_rerecord: false,
+                audio_stages: record.source != "transcript",
+            },
+        )?;
+        match decision {
+            ReviewDecision::Commit {
+                items: selected_items,
+                review,
+                ..
+            } => {
+                guard.restore();
+                if crate::shutdown::termination_requested() {
+                    return Ok(Reviewed::Stopped);
                 }
-                ReviewDecision::Cancel | ReviewDecision::ReRecord => {
-                    renderer.clear()?;
-                    guard.restore();
-                    if !mode.json {
-                        eprintln!(
-                            "{}",
-                            style::dim(
-                                ui.color,
-                                "Skipped Taskwarrior commit (meeting summary Markdown remains saved)."
-                            )
-                        );
-                    }
-                }
+                let commit_opts = CommitOptions::for_capture(cfg, ctx, review, None)
+                    .with_source_annotation(Some(provenance));
+                self.commit_selected(renderer, record, &selected_items, &commit_opts, metrics)
             }
-        } else {
-            guard.restore();
-            let body = match &unsummarized {
-                Some(failure) => format!(
-                    "{}: no summary. Transcript saved to {} (run `taskvoice meeting reprocess {}`)",
-                    failure.error.summary(),
-                    md_path.display(),
-                    record.id
-                ),
-                None => format!("Saved summary to {}", md_path.display()),
-            };
-            send_notification(
-                notify_enabled,
-                &format!("taskvoice meeting · {}", record.title),
-                &body,
+            ReviewDecision::Cancel | ReviewDecision::ReRecord => {
+                renderer.clear()?;
+                guard.restore();
+                if !mode.json {
+                    eprintln!(
+                        "{}",
+                        style::dim(
+                            ui.color,
+                            "Skipped Taskwarrior commit (meeting summary Markdown remains saved)."
+                        )
+                    );
+                }
+                Ok(Reviewed::Skipped)
+            }
+        }
+    }
+
+    /// Commit the accepted tasks with the session marked commit-pending for the duration, record
+    /// them in the session, and print the receipt.
+    fn commit_selected(
+        &self,
+        renderer: &mut InlineRenderer,
+        record: &mut MeetingRecord,
+        items: &[StructuredItem],
+        commit_opts: &CommitOptions,
+        metrics: &mut RunMetrics,
+    ) -> anyhow::Result<Reviewed> {
+        let CaptureRequest { state_dir, cwd, .. } = self.request;
+        let CaptureOutput {
+            mode,
+            ui,
+            notify_enabled,
+        } = self.output;
+        let session = self.session;
+        let ctx = self.ctx;
+        let tw = &self.tw;
+        let origin = CaptureOrigin {
+            project: ctx.project.clone(),
+            cwd: record
+                .source_cwd
+                .clone()
+                .or_else(|| ctx.repo_root.clone())
+                .unwrap_or_else(|| cwd.to_path_buf()),
+            instructions: record.instructions.clone(),
+            meeting_id: Some(record.id.clone()),
+            captured_at: record.created_at.with_timezone(&Local).fixed_offset(),
+        };
+        // Persist the uncertainty window *before* touching Taskwarrior. A crash
+        // after a write but before its receipt must not make it replayable.
+        let previous_pending = record.progress.commit_pending;
+        record.progress.commit_pending = true;
+        record.updated_at = Utc::now();
+        session
+            .save(record)
+            .context("could not mark the meeting for commit. No tasks were written")?;
+        if crate::shutdown::termination_requested() {
+            record.progress.commit_pending = previous_pending;
+            session.save(record)?;
+            return Err(crate::shutdown::stopped_by_signal_error());
+        }
+        tw.reset_call_count();
+        let commit_t0 = Instant::now();
+        // Nothing is saved on total failure: the meeting session itself is the copy,
+        // and `meeting reprocess` proposes its tasks again.
+        let committed = commit_capture(tw, state_dir, items, commit_opts, "meeting", &origin, None);
+        metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
+        let batch = match committed {
+            Ok(batch) => batch,
+            Err(failure) => {
+                metrics.task_calls += tw.call_count();
+                return Ok(Reviewed::Failed {
+                    failure,
+                    previous_pending,
+                });
+            }
+        };
+        metrics.items = batch.items.len();
+
+        record.progress.commit_pending = false;
+        record.record_committed(&batch.items);
+        record.updated_at = Utc::now();
+        session.save(record).context("tasks were written but the meeting receipt could not be saved. Check Taskwarrior before repeating this operation")?;
+
+        let perf_badge = (!mode.json).then(|| receipt_badge(state_dir, metrics, ui.stdout_color));
+        renderer.clear()?;
+        if let Some(perf_badge) = perf_badge {
+            let receipt = render_permanent_receipt(
+                &batch.items,
+                &ctx.finding_tag,
+                Some(&perf_badge),
+                RenderEnv::stdout(ui),
             );
+            writeln!(io::stdout().lock(), "\n{receipt}")?;
         }
 
+        let (title, body) = summarize_committed_items(&batch.items, ctx.project.as_deref());
+        send_notification(notify_enabled, &title, &body);
+
+        let sync_t0 = Instant::now();
+        sync_markdown_warn(ctx, tw, mode, ui);
+        metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
+        metrics.task_calls += tw.call_count();
+        Ok(Reviewed::Committed(batch))
+    }
+
+    /// Notify that the summary was saved (or why there is none) when no tasks are reviewed.
+    fn notify_summary(
+        &self,
+        record: &MeetingRecord,
+        md_path: &Path,
+        unsummarized: Option<&ModelUnavailable>,
+    ) {
+        let body = match unsummarized {
+            Some(failure) => format!(
+                "{}: no summary. Transcript saved to {} (run `taskvoice meeting reprocess {}`)",
+                failure.error.summary(),
+                md_path.display(),
+                record.id
+            ),
+            None => format!("Saved summary to {}", md_path.display()),
+        };
+        send_notification(
+            self.output.notify_enabled,
+            &format!("taskvoice meeting · {}", record.title),
+            &body,
+        );
+    }
+
+    /// Print the `--json` document, record the run, and exit with the model's error when the
+    /// meeting has no summary and fallback was not accepted.
+    fn conclude(
+        &self,
+        record: &MeetingRecord,
+        md_path: &Path,
+        committed_batch: Option<&UndoBatch>,
+        unsummarized: Option<ModelUnavailable>,
+        metrics: RunMetrics,
+    ) -> anyhow::Result<()> {
+        let CaptureRequest { cfg, state_dir, .. } = self.request;
+        let CaptureOutput { mode, ui, .. } = self.output;
         if mode.json {
-            let committed_batch = committed_batch
-                .as_ref()
-                .map(|batch| batch.receipt_json())
-                .transpose()?;
+            let committed_batch = committed_batch.map(UndoBatch::receipt_json).transpose()?;
             let mut doc = json!({
                 "meeting": record,
                 "markdown_path": md_path,
@@ -572,8 +685,10 @@ impl SummaryRun<'_> {
         let session = self.session;
         let ctx = self.ctx;
         let committed = failure.committed_items().to_vec();
-        record.progress.commit_pending = previous_pending || failure.needs_reconciliation();
-        record.progress.pending_retry = failure.saved_path().is_some();
+        // The session is the meeting's own copy: the shared decision only says what it records.
+        let after = resolve_after_commit(Err(&failure), Original::Session);
+        record.progress.commit_pending = previous_pending || after.uncertain;
+        record.progress.pending_retry = after.pending_retry;
         record.record_committed(&committed);
         record.updated_at = Utc::now();
         let session_saved = session.save(record);

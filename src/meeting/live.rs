@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use super::presentation::{MeetingRecordingStatus, render_meeting_recording_frame};
-use super::session::SessionLock;
+use super::store::SessionLock;
 use super::{
     ChunkStatus, MeetingChunkRecord, MeetingRecord, assemble_chunks_transcript,
     format_human_duration, format_offset_ts,

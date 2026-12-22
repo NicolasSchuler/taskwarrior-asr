@@ -1,7 +1,7 @@
 //! File ingestion, interrupted recording recovery and audio cleanup.
 
 use super::presentation::render_meeting_transcribing_frame;
-use super::session::{SessionLock, is_safe_single_component};
+use super::store::{SessionLock, is_safe_single_component};
 use super::{
     ChunkStatus, MeetingChunkRecord, MeetingRecord, MeetingStatus, assemble_chunks_transcript,
 };

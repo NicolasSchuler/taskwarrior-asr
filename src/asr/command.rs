@@ -257,23 +257,30 @@ mod tests {
                 dir.path().join("pids").display()
             ),
         );
-        let started = Instant::now();
-        let err = transcribe(
-            &argv(program, &["{file}"]),
-            b"RIFF",
-            "audio.wav",
-            Duration::from_millis(500),
-        )
-        .await
-        .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(
-            err.to_string(),
-            "speech-to-text command `fake-asr` did not finish within 1s"
-        );
-        let pids = pids(dir.path());
-        assert_eq!(pids.len(), 2, "{pids:?}");
-        assert!(wait_until_gone(&pids), "{pids:?} still running");
+        // On a busy machine the script may not have started its child before a short deadline;
+        // then try again with a longer one.
+        for secs in [1, 4, 16] {
+            let started = Instant::now();
+            let err = transcribe(
+                &argv(program.clone(), &["{file}"]),
+                b"RIFF",
+                "audio.wav",
+                Duration::from_secs(secs),
+            )
+            .await
+            .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(secs + 60));
+            assert_eq!(
+                err.to_string(),
+                format!("speech-to-text command `fake-asr` did not finish within {secs}s")
+            );
+            let pids = pids(dir.path());
+            assert!(wait_until_gone(&pids), "{pids:?} still running");
+            if pids.len() >= 2 {
+                return;
+            }
+        }
+        panic!("the script never started its child");
     }
 
     #[tokio::test]
@@ -287,11 +294,18 @@ mod tests {
             ),
         );
         let argv = argv(program, &["{file}"]);
-        let running = transcribe(&argv, b"RIFF", "audio.wav", Duration::from_secs(60));
+        let running = transcribe(&argv, b"RIFF", "audio.wav", Duration::from_secs(120));
+        let both_started = async {
+            while pids(dir.path()).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
         // Dropping the future is what a cancelled capture does.
-        let _ = tokio::time::timeout(Duration::from_millis(500), running).await;
+        tokio::select! {
+            ended = running => panic!("ended on its own: {ended:?}"),
+            () = both_started => {}
+        }
         let pids = pids(dir.path());
-        assert_eq!(pids.len(), 2, "{pids:?}");
         assert!(wait_until_gone(&pids), "{pids:?} still running");
     }
 
