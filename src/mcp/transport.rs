@@ -206,8 +206,43 @@ struct JsonRpcError {
     data: Option<Value>,
 }
 
+/// Every string in `value`, object keys included, without terminal controls
+/// ([`crate::text::without_terminal_controls`]). Every result and error goes through here: they
+/// carry Taskwarrior's and its hooks' messages, task text and the request's own words, and a
+/// client may show any of them on a terminal.
+fn clean_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let Some(clean) = crate::text::without_terminal_controls(text) {
+                *text = clean;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(clean_strings),
+        Value::Object(map) => {
+            if map
+                .keys()
+                .any(|key| key.chars().any(crate::text::is_terminal_control))
+            {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, mut item)| {
+                        clean_strings(&mut item);
+                        let key = crate::text::without_terminal_controls(&key).unwrap_or(key);
+                        (key, item)
+                    })
+                    .collect();
+            } else {
+                map.values_mut().for_each(clean_strings);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 impl JsonRpcResponse {
-    fn ok(id: Value, result: Value) -> Self {
+    /// A result, cleaned by [`clean_strings`]. The request's `id` goes back unchanged.
+    fn ok(id: Value, mut result: Value) -> Self {
+        clean_strings(&mut result);
         Self {
             jsonrpc: "2.0",
             id,
@@ -220,15 +255,20 @@ impl JsonRpcResponse {
         Self::from_error(id, RpcError::new(code, message))
     }
 
+    /// An error, its message and data cleaned by [`clean_strings`].
     fn from_error(id: Value, error: RpcError) -> Self {
+        let message =
+            crate::text::without_terminal_controls(&error.message).unwrap_or(error.message);
+        let mut data = error.data;
+        data.iter_mut().for_each(clean_strings);
         Self {
             jsonrpc: "2.0",
             id,
             result: None,
             error: Some(JsonRpcError {
                 code: error.code,
-                message: error.message,
-                data: error.data,
+                message,
+                data,
             }),
         }
     }
@@ -687,7 +727,10 @@ impl McpServer {
         };
 
         Ok(match self.call_tool(tool, args) {
-            Ok(payload) => {
+            Ok(mut payload) => {
+                // Cleaned before it is copied into the text block, where JSON escapes would hide
+                // its controls from `JsonRpcResponse::ok`.
+                clean_strings(&mut payload);
                 // Compact JSON: the text block is what older clients hand to the model.
                 let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
                 let mut result = json!({

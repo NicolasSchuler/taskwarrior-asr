@@ -12,6 +12,16 @@ pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
+/// A Unicode control that reorders the text around it when shown (the bidirectional embeddings,
+/// overrides, isolates and marks, `General_Category=Cf`): text from a model or a task can use
+/// them to make a list on screen read differently from what it holds.
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Characters terminals draw as nothing or that reorder their neighbours: fillers, zero-width
 /// and direction controls, variation selectors other than the usual text and emoji ones, and
 /// tag characters.
@@ -116,6 +126,24 @@ pub(crate) fn is_function_word(folded: &str) -> bool {
     MULTILINGUAL_FUNCTION_WORDS.contains(&folded)
 }
 
+/// Whether [`without_terminal_controls`] removes `c`: a control character other than a line
+/// break or tab (C0, DEL, C1), or one that reorders text ([`is_bidi_control`]).
+pub(crate) fn is_terminal_control(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c)
+}
+
+/// `raw` for a reader that may show it on a terminal, with its lines kept: without terminal
+/// escape sequences and their contents ([`strip_ansi`]) and without the characters
+/// [`is_terminal_control`] names. `None` when there is nothing to remove.
+pub(crate) fn without_terminal_controls(raw: &str) -> Option<String> {
+    raw.chars().any(is_terminal_control).then(|| {
+        strip_ansi(raw)
+            .chars()
+            .filter(|&c| !is_terminal_control(c))
+            .collect()
+    })
+}
+
 /// Strip ANSI CSI and OSC escape sequences so display width calculations are exact.
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -155,6 +183,16 @@ pub fn strip_ansi(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_controls_go_and_lines_joiners_and_variation_selectors_stay() {
+        let raw = "a\u{1b}]52;c;ZXZp\u{7}b\u{1b}[2J\r\n\tc\u{9b}\u{7f}\u{202e}\u{2067}d \u{1f469}\u{200d}\u{1f4bb}\u{fe0f}";
+        assert_eq!(
+            without_terminal_controls(raw).as_deref(),
+            Some("ab\n\tcd \u{1f469}\u{200d}\u{1f4bb}\u{fe0f}")
+        );
+        assert_eq!(without_terminal_controls("line one\n\tline two"), None);
+    }
 
     #[test]
     fn german_french_and_spanish_words_are_lowercased_and_function_words_skipped() {
