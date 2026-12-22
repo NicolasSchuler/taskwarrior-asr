@@ -35,7 +35,8 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::recovery::store::{
-    FailedCapture, FailedCaptureMeta, load_metadata, meta_path_for, new_failed_capture_path,
+    CaptureStage, FailedCapture, FailedCaptureMeta, load_metadata, meta_path_for,
+    new_failed_capture_path,
 };
 use crate::state::{LockGuard, acquire_blocking_lock, try_lock_existing};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
@@ -51,10 +52,6 @@ const RETIRED_EXTENSION: &str = "consumed";
 /// How long a retired capture without a lock file is left alone, as its owner may still be
 /// deleting it. Deleting a directory touches it, so only an abandoned one gets this old.
 const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-/// Stage recorded for a capture whose processing was cut short: by a termination signal, or by
-/// its process dying before it could finish.
-pub const INTERRUPTED_STAGE: &str = "interrupted";
 
 /// Directory of the captures that are still being processed.
 pub fn processing_dir(state_dir: &Path) -> PathBuf {
@@ -79,7 +76,7 @@ impl InFlightCapture {
         wav_bytes: &[u8],
         meta: &FailedCaptureMeta,
     ) -> io::Result<Self> {
-        let meta_bytes = serde_json::to_vec_pretty(meta)?;
+        let meta_bytes = meta.to_json()?;
         let root = processing_dir(state_dir);
         ensure_private_dir(&root)?;
         let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f");
@@ -137,11 +134,11 @@ impl InFlightCapture {
     /// Move the furthest-along artefact into `failed/` with its metadata, recording `stage`.
     /// On error the capture stays where it is (the error says where) and, its lock released,
     /// is moved by the next [`promote_orphaned_captures`].
-    pub fn move_to_failed(mut self, stage: &str) -> io::Result<FailedCapture> {
+    pub fn move_to_failed(mut self, stage: CaptureStage) -> io::Result<FailedCapture> {
         self.resolve_failed(stage)
     }
 
-    fn resolve_failed(&mut self, stage: &str) -> io::Result<FailedCapture> {
+    fn resolve_failed(&mut self, stage: CaptureStage) -> io::Result<FailedCapture> {
         let result = move_capture_to_failed(&self.state_dir, &self.dir, stage).and_then(|moved| {
             moved.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no saved artefact"))
         });
@@ -164,7 +161,7 @@ impl InFlightCapture {
 impl Drop for InFlightCapture {
     fn drop(&mut self) {
         if self.lock.is_some() && matches!(self.dir.join(COMMIT_MARKER).try_exists(), Ok(false)) {
-            let _ = self.resolve_failed("error");
+            let _ = self.resolve_failed(CaptureStage::Error);
         }
     }
 }
@@ -228,7 +225,7 @@ pub fn promote_orphaned_captures(state_dir: &Path) -> Vec<io::Result<FailedCaptu
             ))));
             continue;
         }
-        match move_capture_to_failed(state_dir, &dir, INTERRUPTED_STAGE) {
+        match move_capture_to_failed(state_dir, &dir, CaptureStage::Interrupted) {
             Ok(Some(moved)) => results.push(Ok(moved)),
             Ok(None) => {}
             Err(err) => results.push(Err(io::Error::new(
@@ -249,7 +246,7 @@ pub fn promote_orphaned_captures(state_dir: &Path) -> Vec<io::Result<FailedCaptu
 fn move_capture_to_failed(
     state_dir: &Path,
     dir: &Path,
-    stage: &str,
+    stage: CaptureStage,
 ) -> io::Result<Option<FailedCapture>> {
     let transcript = dir.join(TRANSCRIPT_FILE);
     let audio = dir.join(AUDIO_FILE);
@@ -265,18 +262,11 @@ fn move_capture_to_failed(
     } else {
         return Ok(None);
     };
-    let meta = load_metadata(&dir.join(META_FILE))?.map(|meta| FailedCaptureMeta {
-        stage: stage.to_string(),
-        ..meta
-    });
+    let meta = load_metadata(&dir.join(META_FILE))?.map(|meta| FailedCaptureMeta { stage, ..meta });
     let created_at = meta.as_ref().map_or_else(Utc::now, |m| m.created_at);
     let target = new_failed_capture_path(state_dir, created_at, extension)?;
     if let Some(meta) = &meta {
-        write_private_file_atomic(
-            &meta_path_for(&target),
-            &serde_json::to_vec_pretty(meta)?,
-            true,
-        )?;
+        write_private_file_atomic(&meta_path_for(&target), &meta.to_json()?, true)?;
     }
     if let Err(err) = fs::rename(&source, &target) {
         let _ = fs::remove_file(meta_path_for(&target));
@@ -371,6 +361,7 @@ mod tests {
             captured_at: Some(
                 chrono::DateTime::parse_from_rfc3339("2026-12-10T09:30:00+01:00").unwrap(),
             ),
+            kind: Default::default(),
         }
     }
 
@@ -406,7 +397,7 @@ mod tests {
         assert_eq!(
             saved_meta,
             FailedCaptureMeta {
-                stage: INTERRUPTED_STAGE.into(),
+                stage: CaptureStage::Interrupted,
                 ..original
             }
         );
@@ -448,7 +439,7 @@ mod tests {
         assert!(list_failed_captures(state).is_empty());
 
         let failed = InFlightCapture::begin_with_audio(state, b"RIFFtwo", &meta()).unwrap();
-        let moved = failed.move_to_failed("asr").unwrap();
+        let moved = failed.move_to_failed(CaptureStage::Asr).unwrap();
         assert!(in_flight_dirs(state).is_empty());
         assert_eq!(list_failed_captures(state), std::slice::from_ref(&moved));
         assert_eq!(fs::read(moved.path()).unwrap(), b"RIFFtwo");
@@ -491,7 +482,7 @@ mod tests {
         fs::write(state.join("failed"), "not a directory").unwrap();
         let capture = InFlightCapture::begin_with_audio(state, b"RIFFdemo", &meta()).unwrap();
         let dir = capture.path().to_path_buf();
-        let err = capture.move_to_failed("asr").unwrap_err();
+        let err = capture.move_to_failed(CaptureStage::Asr).unwrap_err();
         assert!(
             err.to_string().contains(&dir.display().to_string()),
             "{err}"

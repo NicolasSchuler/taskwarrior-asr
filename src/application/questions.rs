@@ -15,7 +15,9 @@ use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, WarmUp};
 use crate::qa;
-use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
+use crate::recovery::store::{
+    CaptureKind, CaptureStage, FailedCaptureMeta, save_failed_audio_with_meta,
+};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use crate::ui::renderer::InlineRenderer;
@@ -26,7 +28,7 @@ use std::time::{Duration, Instant};
 
 /// Answer a question about the tasks in `explicit_project` (or the project `cwd` resolves to),
 /// typed, spoken, or read from `args.file`. A spoken question whose transcription fails is saved
-/// under `failed/` at [`ASK_ASR_STAGE`] for `retry`, which runs this again with the saved audio
+/// under `failed/` as a question (`CaptureKind::Question`, stage `ask_asr`) for `retry`, which runs this again with the saved audio
 /// as `args.file`. Ends [`FlowOutcome::Committed`] once the answer is printed.
 pub(crate) async fn run_ask_flow(
     request: CaptureRequest<'_>,
@@ -203,7 +205,11 @@ pub(crate) async fn run_ask_flow(
                     Some(save_failed_audio_with_meta(
                         state_dir,
                         &bytes,
-                        Some(&origin.failed_meta(ASK_ASR_STAGE)),
+                        // Still at stage `ask_asr`, by which 0.1.1 knows a question.
+                        Some(&FailedCaptureMeta {
+                            kind: CaptureKind::Question,
+                            ..origin.failed_meta(CaptureStage::AskAsr)
+                        }),
                     ))
                 } else {
                     None

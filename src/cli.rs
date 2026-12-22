@@ -132,7 +132,7 @@ Only `instructions` and `vocabulary` need approval: they are sent to your models
 pub struct Cli {
     // `taskvoice toggle` starts the hotkey capture worker as a separate process: a global flag
     // that changes what a capture does must also be forwarded to it in
-    // `toggle::capture_worker_command` (`src/toggle.rs`), or the worker silently ignores it.
+    // `toggle::launcher::capture_worker_command` (`src/toggle/launcher.rs`), or the worker silently ignores it.
     /// Never ask: commit proposed items without review, drop or delete without confirmation
     /// (`retry --drop`, `meeting delete`), and let `done` fail on an ambiguous match instead of prompting.
     /// A capture leaves out repository text you have not approved; `trust --yes` approves it.

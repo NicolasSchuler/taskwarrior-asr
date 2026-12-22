@@ -7,6 +7,7 @@ Start with the symptom you see and follow the steps for that command.
 | A command stopped during a write | [Check for changes before retrying](#a-command-stopped-during-a-write) |
 | The task is in the wrong project | [Check the repository and move it](#a-task-went-to-the-wrong-project) |
 | Taskwarrior or the config file is missing | [Check setup](#setup) |
+| "written by a newer taskvoice" | [Use one version](#written-by-a-newer-taskvoice) |
 | A server is unreachable | [Check the connection](#cannot-connect) or [a timeout](#timeouts) |
 | The provider returns 401, 403 or 404 | [Check credentials](#authentication-fails-401-or-403) or [the URL and model](#not-found-404) |
 | The microphone or shortcut is silent | [Check the input](#microphone) or [the hotkey environment](#hotkey) |
@@ -91,6 +92,26 @@ error: refusing to structure the text: there is no terminal to review on (stdin 
 
 - To review the changes, run the command in an interactive terminal without `--json`.
 - Only use `--yes` if you intend to [apply the proposals automatically](capture.md#captures-without-review).
+
+### "written by a newer taskvoice"
+
+```text
+error: undo history cannot be used by this version of taskvoice
+  caused by: the newest batch in /Users/you/.local/state/taskvoice/history.jsonl was written by a newer taskvoice (format 2; this version reads up to format 1), so this version leaves it untouched
+```
+
+Two versions of taskvoice share one state directory, for example a Homebrew and a `cargo install` copy, or a hotkey that starts an older path. Undo history, saved captures, meetings and timing records carry a format version. An older taskvoice refuses what a newer one wrote instead of skipping it: it does not undo an older batch, retry an older capture or open an older meeting in its place. The record stays untouched.
+
+1. List the installed copies, and their versions.
+
+   ```bash
+   which -a taskvoice
+   taskvoice --version
+   ```
+
+2. Run the command with the newer copy, or update the older one. Point the hotkey or desktop shortcut at the same copy.
+
+`taskvoice meeting list` names the meetings it cannot read, and `taskvoice perf` says how many timing records it left out. You can still drop a saved capture by name with `taskvoice retry NAME --drop`.
 
 ### A task went to the wrong project
 
