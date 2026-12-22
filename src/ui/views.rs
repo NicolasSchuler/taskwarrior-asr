@@ -31,7 +31,7 @@ pub use answer::{
 };
 pub(crate) use capture::render_meter_row;
 pub use capture::{
-    RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
+    CaptureInput, RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
@@ -43,8 +43,9 @@ pub use lists::{
     render_triage_selection, today_viewport_rows,
 };
 pub use review::{
-    CardView, ReviewTargetInfo, ReviewViewState, render_review_help, render_review_selection,
-    review_visible_cards,
+    CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, kind_label, plain_item_line,
+    render_review_help, render_review_selection, render_transcript_overlay,
+    review_transcript_is_cut, review_visible_cards,
 };
 pub use standup::{
     BlockedTask, StandupReport, StandupWindow, WindowReason, render_standup_markdown,

@@ -73,6 +73,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `behavior.inbox_tag` | Tag what unreviewed captures save, so you can check it later. See [Captures without review](capture.md#captures-without-review) |
 | `behavior.annotate_transcript` | Stop adding the raw transcript to new tasks and findings from captures |
 | `behavior.notify` | Turn desktop notifications off |
+| `ui.plain` | Always run as with `--plain`: no animations or color, and Review as lines of text with prompts ([Plain mode](keys.md#plain-mode)). `init`, `config` and `trust` run before the file is read, so they still need `--plain` |
 | `behavior.remember_spellings` | Stop sending the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add`, without deleting them |
 | `behavior.single_active` | Keep one task active at a time: starting a task in [Today or Triage](keys.md#today) stops the others of the list in the same change (off by default) |
 | `meeting.dir` | Save meeting summaries in a folder of your choice |
@@ -153,9 +154,11 @@ Some variables have special behavior or control paths.
 | `TASKVOICE_VOCABULARY` | Comma-separated terms added to `vocabulary`. It does not replace the list, and terms already there (in any letter case) are skipped |
 | `TASKVOICE_ASR_API_KEY`, `TASKVOICE_LLM_API_KEY` | The key itself. It wins over `api_key_env` and `api_key`. See [API keys](#api-keys) |
 | `TASKVOICE_LLM_INSTRUCTIONS`, `TASKVOICE_INBOX_TAG`, `TASKVOICE_MEETING_DIR` | An empty value clears the setting. For every other config-setting variable, plus `TASKVOICE_STATE_DIR` and `TASKVOICE_TASK_BIN`, an empty value counts as not set |
+| `TASKVOICE_PLAIN` | The same as `ui.plain`, named like the `--plain` flag it makes permanent |
 | `TASKVOICE_CONFIG` | Path of the config file, the same as `--config`. An empty value is an error that names the variable (exit code 2): unset it to use the default file. Whitespace is treated as part of the path |
 | `TASKVOICE_STATE_DIR` | The state directory, where taskvoice keeps undo history, saved captures, meetings and logs. Default: `$XDG_STATE_HOME/taskvoice`, else `~/.local/state/taskvoice`. [Privacy and your data](privacy.md) lists what is inside |
 | `TASKVOICE_TASK_BIN` | Path of the Taskwarrior binary. Without it, taskvoice runs `task` from your `PATH`, then looks in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin` |
+| `TASKVOICE_CLIPBOARD_COMMAND` | Path of a program that prints the clipboard, for [`--clipboard`](capture.md#attach-the-clipboard). It runs without arguments. Without it, taskvoice runs `pbpaste` on macOS, else `wl-paste`, `xclip` or `xsel`. Empty counts as not set |
 | `TASKVOICE_DOCTOR_SKIP_MIC` | The same as `doctor --skip-mic` when it is a yes value (see [Accepted values](#accepted-values)). Empty counts as not set. Any other value also skips the microphone check, with a warning in the Configuration row |
 
 ### Accepted values

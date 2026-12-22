@@ -267,6 +267,11 @@ pub fn render_meeting_transcribing_frame(
     vec![header, progress.row(&label, env)]
 }
 
+/// The meeting stepper at its Review step, the header a meeting's Review keeps (UX-26).
+pub(crate) fn render_meeting_review_header(repo_badge: Option<&str>, env: RenderEnv) -> String {
+    render_meeting_header(3, repo_badge, false, env)
+}
+
 /// Meeting LLM summarization spinner frame.
 pub fn render_meeting_summarizing_frame(
     progress: Progress<'_>,

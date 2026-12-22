@@ -147,7 +147,8 @@ pub struct Cli {
     #[arg(short = 'y', long, global = true, help_heading = GLOBAL)]
     pub yes: bool,
 
-    /// Disable animations and ANSI styling (clean line-oriented output).
+    /// Disable animations and ANSI styling (clean line-oriented output). `ui.plain = true` in the
+    /// config (or TASKVOICE_PLAIN=1) makes it permanent.
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub plain: bool,
 
@@ -213,6 +214,13 @@ pub struct Cli {
     /// taskvoice exits with an error. For a meeting, finish with exit code 0 on a raw-only note.
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub allow_fallback: bool,
+
+    /// Attach the clipboard's text to the new tasks of this capture as a `clipboard: …` note
+    /// (bare `taskvoice`, `record`, `text`). It is read once when the capture starts, shown in
+    /// Review and not sent to a model by the capture; at most 2000 characters are kept. Needs
+    /// Review, so not with `--yes` (`--dry-run` shows it too).
+    #[arg(long, global = true, help_heading = GLOBAL)]
+    pub clipboard: bool,
 
     /// Transcribe an existing audio file (any format your ASR server accepts) instead of
     /// recording from the microphone. Only for bare `taskvoice` and `taskvoice record`.
@@ -546,6 +554,11 @@ pub struct RecordArgs {
     /// recording from the microphone.
     #[arg(long, value_name = "AUDIO_PATH")]
     pub file: Option<PathBuf>,
+
+    /// With `--file`: print the proposed items, checked and with the tasks they change looked up,
+    /// instead of Review, and write nothing. Ignores `--yes`; works with `--json`.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Options of `taskvoice meeting` itself. They apply to recording or processing a new meeting
@@ -702,6 +715,11 @@ pub struct TextArgs {
     /// Natural-language input to structure (reads stdin if omitted and stdin is piped).
     #[arg(value_name = "INPUT")]
     pub input: Vec<String>,
+
+    /// Print the proposed items, checked and with the tasks they change looked up, instead of
+    /// Review, and write nothing. Ignores `--yes`; works with `--json`.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -986,6 +1004,12 @@ pub struct RetryArgs {
     /// Delete/discard the targeted saved capture instead of retrying it (without NAME, asks for confirmation unless --yes).
     #[arg(long)]
     pub drop: bool,
+
+    /// Print the saved capture's proposed items, checked and with the tasks they change looked
+    /// up, instead of Review, and write nothing: the capture stays queued. Ignores `--yes`;
+    /// works with `--json`.
+    #[arg(long, conflicts_with_all = ["list", "drop"])]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args, Default)]
@@ -1389,6 +1413,17 @@ impl Cli {
             }
         }
 
+        if let Some(Command::Record(args)) = &self.command
+            && args.dry_run
+            && args.file.is_none()
+            && self.file.is_none()
+        {
+            return Some(
+                "`record --dry-run` needs `--file <AUDIO_PATH>`: a dry run previews an audio file and never opens the microphone"
+                    .to_string(),
+            );
+        }
+
         if !self.policy().runs_model_pass {
             let shown = match &self.command {
                 Some(Command::Retry(args)) if args.list => "retry --list".to_string(),
@@ -1404,6 +1439,25 @@ impl Cli {
                         "{flag} has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `toggle`)"
                     ));
                 }
+            }
+        }
+
+        if self.clipboard {
+            let dry_run = match &self.command {
+                None => false,
+                Some(Command::Record(args)) => args.dry_run,
+                Some(Command::Text(args)) => args.dry_run,
+                Some(_) => {
+                    return Some(format!(
+                        "`--clipboard` has no effect on `{command}`: only a new capture attaches the clipboard (bare `taskvoice`, `record`, `text`)"
+                    ));
+                }
+            };
+            if self.yes && !dry_run {
+                return Some(
+                    "`--clipboard` attaches the clipboard only after Review has shown it, and `--yes` skips Review; leave out `--yes`, or preview with `--dry-run`"
+                        .to_string(),
+                );
             }
         }
 

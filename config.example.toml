@@ -78,8 +78,11 @@ max_duration_secs = 600
 animations = true
 # What a Kitty overlay (--overlay) does after success: "notify", "pause" or "instant".
 overlay_exit = "notify"
-# Show the raw `task` commands in Review from the start (the d key toggles them).
+# Show the raw `task` commands in Review from the start (the c key toggles them).
 show_raw_commands = false
+# Always run as with --plain: no animations or colour, and Review as lines of text with prompts
+# (for screen readers and logs).
+plain = false
 
 [behavior]
 # Time of day given to a due date that has no time (HH:MM or HH:MM:SS).

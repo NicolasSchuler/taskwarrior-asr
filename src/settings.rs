@@ -647,7 +647,7 @@ pub(crate) fn shell_arg(path: &Path) -> String {
 
 /// Ask about the repository text before an interactive capture in the current repository starts
 /// (the commands whose policy has `asks_about_repository_text`), once per text: approve sends it from now on, decline leaves it out without asking again, and
-/// no answer leaves it out of this run only. Non-interactive runs never ask; they get the notice
+/// no answer leaves it out of this run only. Non-interactive runs and dry runs never ask; they get the notice
 /// from [`report_withheld_repository_text`]. Retries and reprocessed meetings run in the
 /// repository they were captured in, so they are reported, not asked about.
 pub(crate) fn confirm_repository_text(
@@ -657,7 +657,7 @@ pub(crate) fn confirm_repository_text(
     state: &Path,
     ui: UiContext,
 ) -> anyhow::Result<()> {
-    if !cfg.behavior.auto_detect_repo || !ui.can_prompt || mode.yes || mode.json {
+    if !cfg.behavior.auto_detect_repo || !ui.can_prompt || mode.yes || mode.json || mode.dry_run {
         return Ok(());
     }
     // Most folders have no settings file at all: skip the `git` call for them.

@@ -3,7 +3,7 @@
 use super::capture::{run_text_string_flow, run_voice_flow};
 use super::commit::{CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize};
 use super::questions::run_ask_flow;
-use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
+use super::review::{ReviewDecision, ReviewExtras, ReviewRequest, review_items_interactive};
 use super::workspace::{export_open_tasks_and_findings, workspace_warning};
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin};
 use crate::application::workspace::emit_context_warning;
@@ -56,7 +56,7 @@ fn run_items_retry_flow(
     let source_annotation = meta.and_then(|m| m.source_annotation.as_deref());
     let mut metrics = RunMetrics::new("retry");
     let ctx_t0 = Instant::now();
-    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, !mode.dry_run);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     metrics.project = ctx.project.clone();
     emit_context_warning(&ctx, mode, ui);
@@ -101,6 +101,7 @@ fn run_items_retry_flow(
             ui,
             allow_rerecord: false,
             audio_stages: false,
+            extras: ReviewExtras::default(),
         },
     );
 
@@ -139,7 +140,7 @@ fn run_items_retry_flow(
         Ok(ReviewDecision::Cancel | ReviewDecision::ReRecord) => {
             renderer.clear()?;
             guard.restore();
-            if !mode.json {
+            if !mode.json && !mode.dry_run {
                 eprintln!("{}", style::dim(ui.color, "Cancelled."));
             }
             Ok(FlowOutcome::Cancelled)
@@ -232,6 +233,16 @@ pub(crate) async fn run_retry_flow(
         return drop_saved_capture(request.state_dir, saved, args, output);
     }
 
+    if question && mode.dry_run {
+        let name = capture
+            .path()
+            .file_name()
+            .map(|name| sanitize_display_text(&name.to_string_lossy()))
+            .unwrap_or_default();
+        bail!(
+            "`retry --dry-run` previews the items a saved capture proposes, and `{name}` is a spoken question, which proposes none; run `taskvoice retry {name}` to ask it"
+        );
+    }
     // Answering a question commits nothing, so only captures need a way to confirm.
     if !question {
         require_confirmation_possible(mode, ui, "retry the saved capture")?;
@@ -297,8 +308,9 @@ pub(crate) async fn run_retry_flow(
             Ok(())
         }
         FlowOutcome::Cancelled => {
-            // Cancelling Review, or a saved question before its answer, keeps the capture.
-            if !mode.json {
+            // Cancelling Review, or a saved question before its answer, keeps the capture. A dry
+            // run's preview already said nothing was written.
+            if !mode.json && !mode.dry_run {
                 eprintln!(
                     "  {}",
                     style::dim(
@@ -338,7 +350,13 @@ fn prepare_retry(
             path.display()
         );
     }
-    for promoted in promote_orphaned_captures(state_dir) {
+    // A dry run leaves interrupted captures where they are: it writes nothing.
+    let promoted = if output.mode.dry_run {
+        Vec::new()
+    } else {
+        promote_orphaned_captures(state_dir)
+    };
+    for promoted in promoted {
         match promoted {
             Ok(capture) if !output.mode.json => eprintln!(
                 "{} Recovered interrupted capture {}",
@@ -644,6 +662,7 @@ mod tests {
             explicit_instructions: None,
             allow_fallback: false,
             captured_at: None,
+            clipboard: None,
         }
     }
 

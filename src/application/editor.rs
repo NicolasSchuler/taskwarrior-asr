@@ -1,9 +1,11 @@
 //! Edit existing proposal formats and keep unsuccessful drafts private.
 
 use super::workspace::pin_review_targets;
-use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
+use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem, TwTask};
 use crate::planning::plan_batch;
 use crate::state::{Durability, FileAccess, ensure_private_dir, write_file_atomic_with};
+use crate::ui::sanitize_display_text;
+use crate::ui::views::{ReviewTargetInfo, kind_label};
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -13,9 +15,10 @@ use std::process::Command as ProcessCommand;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// The Review `[e]` draft written to `tmp/edit-<uuid>.toml` and read back after `$EDITOR`
-/// exits. Written as TOML; read as JSON when the saved text starts with `{`, else as TOML.
-#[derive(Debug, Serialize, Deserialize)]
+/// The Review `[e]` draft read back after `$EDITOR` exits from `tmp/edit-<uuid>.toml`
+/// ([`format_editable_draft`] writes it). Read as JSON when the saved text starts with `{`, else
+/// as TOML.
+#[derive(Debug, Deserialize)]
 struct EditableDocument {
     /// The raw transcript; when `behavior.annotate_transcript` is on, the edited text is what
     /// gets annotated, and clearing it skips the annotation.
@@ -24,11 +27,136 @@ struct EditableDocument {
     items: Vec<StructuredItem>,
 }
 
+/// The `skip` marks of a draft's items, read beside [`EditableDocument`] so the item format
+/// itself stays the one every other source uses.
+#[derive(Debug, Default, Deserialize)]
+struct SkipMarks {
+    #[serde(default)]
+    items: Vec<SkipMark>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SkipMark {
+    #[serde(default)]
+    skip: bool,
+}
+
+/// One item of the draft as written: `kind = "done"` as the CLI says it, the target by its
+/// working ID when it has one, and `skip = true` for an item Review skips.
+#[derive(Debug, Serialize)]
+struct DraftItem<'a> {
+    kind: &'static str,
+    description: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<Priority>,
+    tags: &'a [String],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    skip: bool,
+}
+
+/// One Review card for the draft: its item, whether it is skipped, and the open task it acts on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DraftEntry<'a> {
+    pub(crate) item: &'a StructuredItem,
+    pub(crate) skipped: bool,
+    pub(crate) target: Option<&'a ReviewTargetInfo>,
+}
+
+impl<'a> DraftEntry<'a> {
+    /// An item that is not skipped and acts on no looked-up task.
+    #[cfg(test)]
+    pub(crate) fn of(item: &'a StructuredItem) -> Self {
+        Self {
+            item,
+            skipped: false,
+            target: None,
+        }
+    }
+}
+
 /// A parsed and validated editor draft (see [`parse_edited_document`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditedReviewDraft {
     pub transcript: Option<String>,
     pub items: Vec<StructuredItem>,
+    /// Whether each item is marked `skip = true`.
+    pub skipped: Vec<bool>,
+}
+
+/// The name the draft uses for `kind`: as serialized, except `done` for `complete`, as the CLI
+/// and Review say it (both are read back).
+fn draft_kind(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Complete => "done",
+        ItemKind::Todo
+        | ItemKind::Finding
+        | ItemKind::Update
+        | ItemKind::Annotate
+        | ItemKind::Start
+        | ItemKind::Stop => kind.as_str(),
+    }
+}
+
+/// Text for a `#` comment: one line, without control characters.
+fn comment_text(raw: &str) -> String {
+    sanitize_display_text(raw).trim().to_string()
+}
+
+/// One `[[items]]` table of the draft, under a comment that numbers and names it like its card.
+fn draft_item_table(at: usize, entry: &DraftEntry<'_>) -> anyhow::Result<String> {
+    let DraftEntry {
+        item,
+        skipped,
+        target,
+    } = *entry;
+    let title = target.map(|task| comment_text(&task.description));
+    let id = target.and_then(|task| task.id);
+    let table = DraftItem {
+        kind: draft_kind(item.kind),
+        description: &item.description,
+        target: match id {
+            Some(id) if item.kind.targets_existing() => Some(format!("#{id}")),
+            _ => item.target.clone().filter(|_| item.kind.targets_existing()),
+        },
+        project: item.project.as_deref(),
+        due: item.due.as_deref(),
+        wait: item.wait.as_deref(),
+        priority: item.priority,
+        tags: &item.tags,
+        skip: skipped,
+    };
+    let mut heading = format!("# {}. {}", at + 1, kind_label(item.kind));
+    if let Some(id) = id.filter(|_| item.kind.targets_existing()) {
+        heading.push_str(&format!(" #{id}"));
+    }
+    let shown = title.unwrap_or_else(|| comment_text(&item.description));
+    if !shown.is_empty() {
+        heading.push(' ');
+        heading.push_str(&shown);
+    }
+    if skipped {
+        heading.push_str(" (skipped)");
+    }
+    let mut out = format!("{heading}\n[[items]]\n");
+    for line in toml::to_string(&table)?.lines() {
+        out.push_str(line);
+        if line.starts_with("target = ")
+            && let Some(task) = target
+        {
+            out.push_str("  # ");
+            out.push_str(&comment_text(&task.description));
+        }
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Split an `$EDITOR` / `$VISUAL` string respecting single/double quotes and backslash escapes.
@@ -63,18 +191,15 @@ pub fn split_editor_command(raw: &str) -> Vec<String> {
 }
 
 pub(super) fn format_editable_draft(
-    items: &[StructuredItem],
+    entries: &[DraftEntry<'_>],
     transcript: Option<&str>,
     annotate_transcript: bool,
 ) -> anyhow::Result<String> {
-    let doc = EditableDocument {
-        transcript: transcript
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        items: items.to_vec(),
-    };
-    let transcript_note = if doc.transcript.is_some() {
+    let transcript = transcript
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let transcript_note = if transcript.is_some() {
         if annotate_transcript {
             "# `transcript` is attached as a Taskwarrior annotation (edit it, or clear/delete it to skip).\n"
         } else {
@@ -84,15 +209,30 @@ pub(super) fn format_editable_draft(
         ""
     };
     let kinds = ItemKind::ALL
-        .map(|kind| format!("\"{}\"", kind.as_str()))
+        .map(|kind| format!("\"{}\"", draft_kind(kind)))
         .join(" | ");
-    let header = format!(
+    let mut out = format!(
         "# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
          # kind = {kinds}\n\
          # priority = \"H\" | \"M\" | \"L\" | due = \"YYYY-MM-DD\" | wait = \"YYYY-MM-DD\" | project = \"\" (global)\n\
+         # target = \"#5\" names open task 5 | skip = true leaves an item out of the commit\n\
          {transcript_note}\n"
     );
-    Ok(format!("{header}{}", toml::to_string_pretty(&doc)?))
+    if let Some(text) = transcript {
+        #[derive(Serialize)]
+        struct Transcript {
+            transcript: String,
+        }
+        out.push_str(&toml::to_string(&Transcript { transcript: text })?);
+        out.push('\n');
+    }
+    for (at, entry) in entries.iter().enumerate() {
+        if at > 0 {
+            out.push('\n');
+        }
+        out.push_str(&draft_item_table(at, entry)?);
+    }
+    Ok(out)
 }
 
 /// Open proposed items (and optional raw transcript) in `$EDITOR` as cleanly formatted TOML
@@ -100,13 +240,13 @@ pub(super) fn format_editable_draft(
 /// preserves the file on parse error so user edits are never lost.
 pub(super) fn edit_items_in_editor(
     state_dir: &Path,
-    items: &[StructuredItem],
+    entries: &[DraftEntry<'_>],
     transcript: Option<&str>,
     annotate_transcript: bool,
     default_due_time: &str,
     open_tasks: &[TwTask],
 ) -> anyhow::Result<EditedReviewDraft> {
-    let body = format_editable_draft(items, transcript, annotate_transcript)?;
+    let body = format_editable_draft(entries, transcript, annotate_transcript)?;
 
     let tmp_dir = state_dir.join("tmp");
     ensure_private_dir(&tmp_dir)?;
@@ -145,7 +285,12 @@ pub(super) fn edit_items_in_editor(
     let edited = read_edited_draft(&tmp_path)?;
 
     match parse_edited_document(&edited, default_due_time).and_then(|mut draft| {
-        pin_review_targets(&mut draft.items, open_tasks)?;
+        // A skipped item may keep a target that is no longer open; Review flags it again.
+        for (item, skipped) in draft.items.iter_mut().zip(&draft.skipped) {
+            if !skipped {
+                pin_review_targets(std::slice::from_mut(item), open_tasks)?;
+            }
+        }
         Ok(draft)
     }) {
         Ok(parsed) => {
@@ -226,10 +371,20 @@ pub fn parse_edited_document(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let marks: SkipMarks = if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed)?
+    } else {
+        toml::from_str(trimmed)?
+    };
+    let skipped = (0..parsed.items.len())
+        .map(|at| marks.items.get(at).is_some_and(|mark| mark.skip))
+        .collect();
+
     let options = CommitOptions::for_draft(default_due_time, transcript.clone());
     let plan = plan_batch(&parsed.items, &options)?;
     Ok(EditedReviewDraft {
         transcript,
         items: plan.items,
+        skipped,
     })
 }

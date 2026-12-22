@@ -10,6 +10,7 @@
 
 pub(crate) mod input;
 mod layout;
+pub(crate) mod line_edit;
 pub mod overlay;
 pub mod renderer;
 pub mod views;

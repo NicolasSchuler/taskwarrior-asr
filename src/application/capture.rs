@@ -1,10 +1,11 @@
 //! Record or load audio, transcribe it, and route text through structuring and Review.
 
+use super::clipboard;
 use super::commit::{
     CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize,
     keep_unstructured_capture,
 };
-use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
+use super::review::{ReviewDecision, ReviewExtras, ReviewRequest, review_items_interactive};
 use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
     CaptureOutput, CaptureRequest, FlowOutcome, capture_clock, capture_origin, preserve_in_flight,
@@ -37,8 +38,8 @@ use crate::ui::input::{
 use crate::ui::input::{poll_prompt_line, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    Progress, RecordingStatus, RenderEnv, render_recording_frame, render_structuring_frame,
-    render_transcribing_frame, responsive_waveform_width,
+    CaptureInput, Progress, RecordingStatus, RenderEnv, render_recording_frame,
+    render_structuring_frame, render_transcribing_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
@@ -128,6 +129,7 @@ pub(crate) async fn run_voice_flow(
         cwd,
         explicit_instructions,
         allow_fallback,
+        clipboard,
         captured_at,
         ..
     } = request;
@@ -223,6 +225,7 @@ pub(crate) async fn run_voice_flow(
                 let initial = render_transcribing_frame(
                     Progress::start(&cfg.asr.model),
                     repo_badge.as_deref(),
+                    CaptureInput::Microphone,
                     RenderEnv::current(ui),
                 );
                 let _ = renderer.render(&initial);
@@ -333,6 +336,7 @@ pub(crate) async fn run_voice_flow(
                 recording,
                 allow_rerecord: audio_file.is_none(),
                 allow_fallback,
+                clipboard,
             },
             metrics,
             output,
@@ -368,7 +372,8 @@ fn resolve_and_prefetch(
     } = *request;
     let CaptureOutput { mode, ui, .. } = output;
     let ctx_t0 = Instant::now();
-    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    // A dry run does not move the hotkey's fallback repository (`last_repo`).
+    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, !mode.dry_run);
     ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     emit_context_warning(&ctx, mode, ui);
@@ -415,6 +420,8 @@ pub(super) struct RecordingInput<'a> {
     pub(super) allow_rerecord: bool,
     /// `--allow-fallback`, see [`CaptureRequest::allow_fallback`].
     pub(super) allow_fallback: bool,
+    /// `--clipboard`, see [`CaptureRequest::clipboard`].
+    pub(super) clipboard: Option<&'a str>,
 }
 
 pub(super) async fn process_recording(
@@ -439,6 +446,7 @@ pub(super) async fn process_recording(
         recording,
         allow_rerecord,
         allow_fallback,
+        clipboard,
     } = input;
     let Recording {
         bytes,
@@ -509,6 +517,7 @@ pub(super) async fn process_recording(
             allow_rerecord,
             audio_stages: true,
             allow_fallback,
+            clipboard,
         },
         output,
         &mut metrics,
@@ -547,7 +556,7 @@ pub(super) async fn process_recording(
                     annotation_transcript: edited_transcript.as_deref(),
                     fallback_transcript: Some(&transcript),
                     in_flight,
-                    source_annotation: None,
+                    source_annotation: clipboard.map(clipboard::annotation).as_deref(),
                     warnings: &capture_warnings,
                 },
                 output,
@@ -599,7 +608,8 @@ fn end_before_commit(
     renderer.clear()?;
     guard.restore();
     warn_unless_json(removal_warning, mode, ui);
-    if !mode.json && !mode.plain {
+    // A dry run ends here after printing its preview.
+    if !mode.json && !mode.plain && !mode.dry_run {
         eprintln!("{}", style::dim(ui.color, "Cancelled."));
     }
     Ok(RecordingOutcome::Cancelled)
@@ -645,6 +655,7 @@ pub(super) async fn run_text_string_flow(
         explicit_instructions,
         allow_fallback,
         captured_at,
+        clipboard,
         ..
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
@@ -658,7 +669,7 @@ pub(super) async fn run_text_string_flow(
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let ctx_t0 = Instant::now();
-    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, !mode.dry_run);
     ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     metrics.project = ctx.project.clone();
@@ -691,6 +702,7 @@ pub(super) async fn run_text_string_flow(
             allow_rerecord: false,
             audio_stages: false,
             allow_fallback,
+            clipboard,
         },
         output,
         &mut metrics,
@@ -733,7 +745,7 @@ pub(super) async fn run_text_string_flow(
                     annotation_transcript: edited_transcript.as_deref(),
                     fallback_transcript: matches!(source, CaptureSource::Text).then_some(trimmed),
                     in_flight: None,
-                    source_annotation: None,
+                    source_annotation: clipboard.map(clipboard::annotation).as_deref(),
                     warnings: &capture_warnings,
                 },
                 output,
@@ -744,7 +756,7 @@ pub(super) async fn run_text_string_flow(
         Ok(StructureStep::Reviewed(ReviewDecision::Cancel | ReviewDecision::ReRecord, _)) => {
             renderer.clear()?;
             guard.restore();
-            if !mode.json {
+            if !mode.json && !mode.dry_run {
                 eprintln!("{}", style::dim(ui.color, "Cancelled."));
             }
             Ok(FlowOutcome::Cancelled)
@@ -970,9 +982,11 @@ pub(super) async fn run_transcribing_stage(
     let started = Instant::now();
     let mut tick = 0usize;
 
+    let input = CaptureInput::from(cancel.input());
     let initial = render_transcribing_frame(
         Progress::start(model),
         repo_badge.as_deref(),
+        input,
         RenderEnv::current(ui),
     );
     let _ = renderer.render(&cancel.with_notice(initial, ui));
@@ -999,7 +1013,7 @@ pub(super) async fn run_transcribing_stage(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_transcribing_frame(Progress { tick, model, elapsed: started.elapsed() }, repo_badge.as_deref(), RenderEnv::current(ui));
+                    let frame = render_transcribing_frame(Progress { tick, model, elapsed: started.elapsed() }, repo_badge.as_deref(), input, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1020,6 +1034,8 @@ struct StructureRequest<'a> {
     audio_stages: bool,
     /// `--allow-fallback`: with `--yes`, save words the model could not structure as one task.
     allow_fallback: bool,
+    /// `--clipboard`: shown in Review and attached to the new tasks.
+    clipboard: Option<&'a str>,
 }
 
 /// How structuring a capture ended.
@@ -1050,17 +1066,19 @@ async fn run_structure_and_review(
         allow_rerecord,
         audio_stages,
         allow_fallback,
+        clipboard,
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
     let repo_badge = ctx.badge_label();
     let started = Instant::now();
+    let input = CaptureInput::from(cancel.input());
 
     // Immediately show the raw transcript in dimmed text while awaiting prefetched snapshot + LLM.
     let initial_frame = render_structuring_frame(
         Progress::start(&cfg.llm.model),
         transcript,
         repo_badge.as_deref(),
-        audio_stages,
+        input,
         RenderEnv::current(ui),
     );
     let _ = renderer.render(&cancel.with_notice(initial_frame, ui));
@@ -1084,7 +1102,7 @@ async fn run_structure_and_review(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), audio_stages, RenderEnv::current(ui));
+                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), input, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1128,7 +1146,7 @@ async fn run_structure_and_review(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), audio_stages, RenderEnv::current(ui));
+                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), input, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1137,6 +1155,7 @@ async fn run_structure_and_review(
     metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
 
     // A fallback keeps the detailed warning for `--json` and shows one line to people.
+    let mut fallback = None;
     let (items, llm_warning, llm_notice) = match outcome {
         StructureOutcome::Structured {
             items,
@@ -1161,6 +1180,7 @@ async fn run_structure_and_review(
                 return Ok(StructureStep::ModelUnavailable(error));
             }
             let notice = fallback_notice(&error, mode, ui);
+            fallback = Some(error);
             (items, Some(warning), Some(notice))
         }
     };
@@ -1186,7 +1206,8 @@ async fn run_structure_and_review(
     } else {
         CaptureReview::Confirmed
     };
-    let commit_opts = CommitOptions::for_capture(cfg, ctx, preview_review, Some(transcript));
+    let commit_opts = CommitOptions::for_capture(cfg, ctx, preview_review, Some(transcript))
+        .with_source_annotation(clipboard.map(clipboard::annotation));
 
     let mut decision = review_items_interactive(
         renderer,
@@ -1205,6 +1226,12 @@ async fn run_structure_and_review(
             ui,
             allow_rerecord,
             audio_stages,
+            extras: ReviewExtras {
+                fallback: fallback.as_ref(),
+                from_file: input == CaptureInput::File,
+                clipboard,
+                ..ReviewExtras::default()
+            },
         },
     )?;
     if llm_fell_back && let ReviewDecision::Commit { review, .. } = &mut decision {
