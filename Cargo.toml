@@ -107,6 +107,8 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+# Tests that run on a paused clock (`#[tokio::test(start_paused = true)]`).
+tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 
 # No `panic = "abort"`: terminal restoration and the lock/PID guards rely on `Drop`

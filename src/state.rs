@@ -143,7 +143,8 @@ mod tests {
 
     fn old_unlock(file: &File) {
         // SAFETY: as above.
-        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) }, 0);
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        assert_eq!(result, 0, "flock: {}", std::io::Error::last_os_error());
     }
 
     fn open_rw(path: &Path) -> File {

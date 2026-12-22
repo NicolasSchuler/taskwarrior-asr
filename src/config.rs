@@ -321,6 +321,42 @@ impl ResponseFormat {
     }
 }
 
+/// What a meeting asks the speech-to-text server for so its transcript tells speakers apart
+/// (`meeting.speakers`, `meeting --speakers`). Speaker segments a server returns without being
+/// asked are kept either way.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerLabels {
+    /// Ask for nothing extra.
+    #[default]
+    Off,
+    /// OpenAI style: `response_format=diarized_json` and `chunking_strategy=auto`, without the
+    /// vocabulary hint, which that model does not accept.
+    DiarizedJson,
+    /// Mistral style: `diarize=true` and `timestamp_granularities=segment`.
+    Diarize,
+}
+
+impl SpeakerLabels {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "diarized_json" => Some(Self::DiarizedJson),
+            "diarize" => Some(Self::Diarize),
+            _ => None,
+        }
+    }
+
+    /// The setting's value as written in the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DiarizedJson => "diarized_json",
+            Self::Diarize => "diarize",
+        }
+    }
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -699,6 +735,15 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "meeting.llm_timeout_secs",
         "TASKVOICE_MEETING_LLM_TIMEOUT_SECS",
     ),
+    (
+        "meeting.asr_concurrency",
+        "TASKVOICE_MEETING_ASR_CONCURRENCY",
+    ),
+    ("meeting.speakers", "TASKVOICE_MEETING_SPEAKERS"),
+    (
+        "meeting.system_audio_device",
+        "TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE",
+    ),
     ("ask.context_chars", "TASKVOICE_ASK_CONTEXT_CHARS"),
 ];
 
@@ -951,6 +996,23 @@ pub struct MeetingConfig {
     /// Seconds allowed for the meeting summary and task extraction call; the larger of this and
     /// `llm.timeout_secs` applies. Default 180. Env: `TASKVOICE_MEETING_LLM_TIMEOUT_SECS`.
     pub llm_timeout_secs: u64,
+    /// How many audio chunks may be at the speech-to-text server at once: for a `--file`, a
+    /// reprocess and the chunks left when a recording stops (while recording, one at a time). 1
+    /// sends one after the other as before; 0 counts as 1, at most 8; `asr.command` always runs
+    /// one at a time. Default 2. Env: `TASKVOICE_MEETING_ASR_CONCURRENCY`.
+    pub asr_concurrency: usize,
+    /// Ask the speech-to-text server to tell speakers apart: `off`, `diarized_json` (OpenAI
+    /// style) or `diarize` (Mistral style); see [`SpeakerLabels`]. `meeting --speakers`
+    /// overrides it for one meeting. Default `off`. Env: `TASKVOICE_MEETING_SPEAKERS`.
+    pub speakers: SpeakerLabels,
+    /// Where `meeting --system-audio` takes what the computer plays from, matched like
+    /// `audio.device`. On macOS an output device (unset: the default output, which must not have
+    /// a microphone of its own); a named device that has an input, such as a loopback device, is
+    /// recorded through that input. On Linux an input that records the output (a monitor
+    /// source), which must be set. Only used with `--system-audio`. Default none.
+    /// Env: `TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_audio_device: Option<String>,
 }
 
 impl Default for MeetingConfig {
@@ -962,6 +1024,9 @@ impl Default for MeetingConfig {
             live_transcribe: true,
             keep_audio: false,
             llm_timeout_secs: 180,
+            asr_concurrency: 2,
+            speakers: SpeakerLabels::Off,
+            system_audio_device: None,
         }
     }
 }
@@ -1238,6 +1303,9 @@ impl Config {
                 live_transcribe: false,
                 keep_audio: true,
                 llm_timeout_secs: 90,
+                asr_concurrency: 4,
+                speakers: SpeakerLabels::Diarize,
+                system_audio_device: Some("BlackHole 2ch".into()),
             },
             ask: AskConfig {
                 context_chars: 8_000,
@@ -1521,6 +1589,27 @@ impl Config {
             parse_u64,
         ) {
             self.meeting.llm_timeout_secs = secs;
+        }
+        if let Some(requests) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_MEETING_ASR_CONCURRENCY",
+            "a whole number of requests",
+            parse_u64,
+        ) {
+            self.meeting.asr_concurrency = usize::try_from(requests).unwrap_or(usize::MAX);
+        }
+        if let Some(v) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_MEETING_SPEAKERS",
+            "off, diarized_json or diarize",
+            SpeakerLabels::parse,
+        ) {
+            self.meeting.speakers = v;
+        }
+        if let Some(v) = trimmed_env("TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE") {
+            self.meeting.system_audio_device = Some(v);
         }
         if let Some(chars) = read_env(
             lookup,
@@ -1977,7 +2066,11 @@ impl Config {
                     .map(|term| toml::Value::String(term.to_string()))
                     .collect(),
             ),
-            _ if matches!(setting, "ui.overlay_exit" | "llm.response_format") => {
+            _ if matches!(
+                setting,
+                "ui.overlay_exit" | "llm.response_format" | "meeting.speakers"
+            ) =>
+            {
                 toml::Value::String(trimmed.to_ascii_lowercase())
             }
             _ => toml::Value::String(trimmed.to_string()),
@@ -1990,6 +2083,9 @@ impl Config {
         match setting {
             "ui.overlay_exit" if OverlayExit::parse(trimmed).is_none() => return Err(expected()),
             "llm.response_format" if ResponseFormat::parse(trimmed).is_none() => {
+                return Err(expected());
+            }
+            "meeting.speakers" if SpeakerLabels::parse(trimmed).is_none() => {
                 return Err(expected());
             }
             "behavior.default_due_time" if parse_time_of_day(trimmed).is_none() => {
@@ -2270,6 +2366,10 @@ impl TomlSchema {
                     "llm.response_format",
                     "one of `off`, `json_object`, `json_schema`",
                 ),
+                (
+                    "meeting.speakers",
+                    "one of `off`, `diarized_json`, `diarize`",
+                ),
             ],
             "`taskvoice config example` shows every setting",
         )
@@ -2536,6 +2636,12 @@ mod tests {
             ("TASKVOICE_MEETING_LIVE_TRANSCRIBE", "false"),
             ("TASKVOICE_MEETING_KEEP_AUDIO", "true"),
             ("TASKVOICE_MEETING_LLM_TIMEOUT_SECS", "240"),
+            ("TASKVOICE_MEETING_ASR_CONCURRENCY", "3"),
+            ("TASKVOICE_MEETING_SPEAKERS", "Diarized_JSON"),
+            (
+                "TASKVOICE_MEETING_SYSTEM_AUDIO_DEVICE",
+                " Monitor of Speakers ",
+            ),
         ]
         .into_iter()
         .collect();
@@ -2547,6 +2653,12 @@ mod tests {
         assert!(!cfg.meeting.live_transcribe);
         assert!(cfg.meeting.keep_audio);
         assert_eq!(cfg.meeting.llm_timeout_secs, 240);
+        assert_eq!(cfg.meeting.asr_concurrency, 3);
+        assert_eq!(cfg.meeting.speakers, SpeakerLabels::DiarizedJson);
+        assert_eq!(
+            cfg.meeting.system_audio_device.as_deref(),
+            Some("Monitor of Speakers")
+        );
     }
 
     #[test]

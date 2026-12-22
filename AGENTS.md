@@ -4,12 +4,12 @@ Single-crate Rust CLI and stdio MCP server (`taskvoice`, edition 2024, MSRV `1.8
 
 ## Verification Gate
 
-Run `just check` before finishing any change. It enforces formatting, clippy (`-D warnings` + `Cargo.toml` lints), rustdoc (`-D warnings`), tests with Taskwarrior required (`CI=1`), offline doc links (`lychee`), and unused-dependency detection (`cargo machete`).
+Run `just check` before finishing any change. It enforces formatting, clippy (`-D warnings` + `Cargo.toml` lints, with and without the `microphone` feature), public and private rustdoc (`-D warnings`), tests with Taskwarrior required (`CI=1`), offline doc links (`lychee`), and unused-dependency detection (`cargo machete`).
 
 Without `just`, run:
 
 ```bash
-cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked && CI=1 cargo test --locked
+cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --all-targets --no-default-features -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked --document-private-items && CI=1 cargo test --locked
 ```
 
 Use `just deps` for dependency/advisory hygiene (`cargo deny`, `cargo machete`, `cargo outdated`), `just msrv` for Rust `1.89.0` compatibility, and `just cov` for line coverage.

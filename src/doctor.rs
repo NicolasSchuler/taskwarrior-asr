@@ -1629,11 +1629,11 @@ mod tests {
         // Failing endpoints surface clean failure statuses.
         let bad_cfg = Config {
             asr: AsrConfig {
-                base_url: "http://127.0.0.1:1/v1".into(),
+                base_url: crate::http::tests::closed_local_port_url(),
                 ..Default::default()
             },
             llm: LlmConfig {
-                base_url: "http://127.0.0.1:1/v1".into(),
+                base_url: crate::http::tests::closed_local_port_url(),
                 ..Default::default()
             },
             ..Default::default()

@@ -18,6 +18,13 @@ impl InputDevice {
         Err(AudioError::NoMicrophoneSupport)
     }
 
+    pub(super) fn open_system_output(
+        _preferred: Option<&str>,
+        _microphone: &str,
+    ) -> Result<(Self, String), AudioError> {
+        Err(AudioError::NoMicrophoneSupport)
+    }
+
     pub(super) fn name(&self) -> &str {
         match *self {}
     }

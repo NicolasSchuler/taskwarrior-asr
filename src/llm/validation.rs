@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use super::prompt::AllowedTargets;
-use super::{LlmError, MeetingAnalysis, MeetingTopic};
+use super::{LlmError, MeetingAnalysis, MeetingTopic, SpeakerName, parse_recording_time};
 #[cfg(test)]
 use crate::domain::TwTask;
 use crate::domain::{
@@ -411,6 +411,7 @@ struct RawMeetingPayload {
     discussion_topics: Vec<RawMeetingTopic>,
     open_questions: Vec<String>,
     items: Vec<RawStructuredItem>,
+    speakers: Vec<SpeakerName>,
 }
 
 impl RawMeetingPayload {
@@ -425,8 +426,29 @@ impl RawMeetingPayload {
             discussion_topics: meeting_topics(obj.remove("discussion_topics"))?,
             open_questions: string_list(obj.remove("open_questions"), "open_questions")?,
             items: raw_items_from_list(obj.remove("items"))?,
+            speakers: speaker_names(obj.remove("speakers")),
         })
     }
+}
+
+/// The `speakers` of a meeting reply: each `{"at": "02:00", "label": "Speaker 1", "name": ...}`
+/// with all three set. Optional, so any other shape is left out rather than failing the reply;
+/// the meeting checks the names against its attendees and labels.
+fn speaker_names(value: Option<Value>) -> Vec<SpeakerName> {
+    let Some(Value::Array(entries)) = value else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let field = |name: &str| entry.get(name)?.as_str().map(str::trim);
+            Some(SpeakerName {
+                at_secs: parse_recording_time(field("at")?)?,
+                label: field("label").filter(|s| !s.is_empty())?.to_string(),
+                name: field("name").filter(|s| !s.is_empty())?.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Parse, clean, and strictly validate LLM JSON for a full meeting summary & extracted items.
@@ -520,6 +542,8 @@ pub(super) fn parse_and_validate_meeting_analysis_opt(
         discussion_topics,
         open_questions: clean_list(raw.open_questions),
         items,
+        decision_times: Vec::new(),
+        speakers: raw.speakers,
     })
 }
 

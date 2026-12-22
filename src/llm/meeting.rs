@@ -161,6 +161,8 @@ fn fallback_meeting_analysis(
         discussion_topics: Vec::new(),
         open_questions: Vec::new(),
         items: Vec::new(),
+        decision_times: Vec::new(),
+        speakers: Vec::new(),
     }
 }
 

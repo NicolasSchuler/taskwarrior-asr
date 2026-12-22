@@ -99,14 +99,18 @@ async fn a_failing_server_ends_with_next_steps_and_its_address_once() {
         return;
     }
     let llm = healthy_llm().await;
-    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
 
     let out = doctor(&env).args(["--plain", "doctor"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
     assert!(stderr.contains("1 doctor check failed"), "{stderr}");
-    assert_eq!(stdout.matches("127.0.0.1:1").count(), 1, "{stdout}");
+    let address = support::net::unreachable_addr().to_string();
+    assert_eq!(stdout.matches(&address).count(), 1, "{stdout}");
     let steps = stdout.find("Next steps").expect("a next-steps block");
     let after = &stdout[steps..];
     assert!(
@@ -142,7 +146,10 @@ fn integrations_name_the_coding_agents_that_registered_taskvoice() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let home = env._tmp.path();
     fs::write(
         home.join(".claude.json"),

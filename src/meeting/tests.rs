@@ -147,6 +147,7 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
             status: ChunkStatus::Transcribed,
             transcript: Some("Alice will run the ablation by Friday.".into()),
             error: None,
+            segments: Vec::new(),
         }],
         transcript: "Alice will run the ablation by Friday.".into(),
         analysis: Some(MeetingAnalysis {
@@ -168,6 +169,8 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
                 priority: Some(Priority::H),
                 tags: vec!["ablation".into()],
             }],
+            decision_times: Vec::new(),
+            speakers: Vec::new(),
         }),
         markdown_path: None,
         committed_task_count: 1,
@@ -178,6 +181,7 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
         source_cwd: None,
         source_meetings_dir: Some(md_dir.clone()),
         instructions: None,
+        saved_tasks: Vec::new(),
     };
 
     let md_path = write_meeting_markdown(&rec, tmp.path(), &md_dir, None, None, false).unwrap();
@@ -253,6 +257,7 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
+        saved_tasks: Vec::new(),
     };
     save_meeting_session(&state, &rec).unwrap();
 
@@ -265,7 +270,11 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
 
     let pipeline = spawn_live_chunk_pipeline(
         rx,
-        asr,
+        ChunkAsr {
+            client: &asr,
+            parallel: 1,
+            speakers: crate::config::SpeakerLabels::Off,
+        },
         lock_session(&state, &id).unwrap(),
         rec,
         vec!["RoPE".into()],
@@ -287,14 +296,10 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
 
     // The disk spooler writes chunk_0000.wav and session.json while ASR is still sleeping.
     let chunk0_path = session_chunks_dir(&state, &id).join("chunk_0000.wav");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !chunk0_path.exists() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        chunk0_path.exists(),
-        "chunk_0000.wav must be persisted before recording stops"
-    );
+    crate::test_wait::wait_for_async("chunk_0000.wav before recording stops", || async {
+        chunk0_path.exists().then_some(())
+    })
+    .await;
 
     // Send chunk 1 and flip `skip_asr` so chunk 1 is spooled to disk without ASR.
     pipeline.skip_asr.store(true, Ordering::Relaxed);
@@ -359,6 +364,7 @@ fn live_test_record(id: &str) -> MeetingRecord {
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
+        saved_tasks: Vec::new(),
     }
 }
 
@@ -387,6 +393,11 @@ fn start_test_pipeline(
 ) -> (live::LivePipelineHandles, ChunkedCaptureSummary) {
     let (capture, callback, _levels, chunks) =
         ChunkedAudioCapture::without_stream(1, 8_000, 8_000, 15, None);
+    let asr = ChunkAsr {
+        client: &asr,
+        parallel: 1,
+        speakers: crate::config::SpeakerLabels::Off,
+    };
     let pipeline = spawn_live_chunk_pipeline(chunks, asr, session.clone(), record, vec![], true);
     callback.ingest(&[0.3_f32; 8_000], |s| s);
     drop(callback);
@@ -400,7 +411,7 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_delay(Duration::from_secs(10))
+                .set_delay(Duration::from_secs(120))
                 .set_body_json(serde_json::json!({"text":"late answer"})),
         )
         .up_to_n_times(1)
@@ -423,19 +434,18 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
     let session = SessionLock::start(state, &rec.id).unwrap();
     session.save(&rec).unwrap();
     let (pipeline, capture) = start_test_pipeline(&session, rec, asr.clone());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while server.received_requests().await.unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    crate::test_wait::wait_for_async("the first ASR request", || async {
+        let requests = server.received_requests().await?;
+        (!requests.is_empty()).then_some(())
     })
-    .await
-    .expect("first ASR request");
+    .await;
     let bookmark = MeetingBookmark {
         offset_secs: 0.5,
         note: Some("Decision".into()),
     };
+    // Well below the 120 s the first answer takes, and the 60 s ASR timeout.
     let (_, cancelled) = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(30),
         pipeline.finish(&session, capture, vec![bookmark], 0, |progress| {
             progress.in_flight
         }),
@@ -467,9 +477,20 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
     let ui = UiContext::plain_for_tests(80);
     let mut renderer = InlineRenderer::new(ui);
     assert!(
-        !transcribe_pending_or_failed_chunks(&mut renderer, &asr, &session, &mut saved, &ctx, ui)
-            .await
-            .unwrap()
+        !transcribe_pending_or_failed_chunks(
+            &mut renderer,
+            ChunkAsr {
+                client: &asr,
+                parallel: 1,
+                speakers: crate::config::SpeakerLabels::Off,
+            },
+            &session,
+            &mut saved,
+            &ctx,
+            ui,
+        )
+        .await
+        .unwrap()
     );
     let recovered = load_meeting_session(state, "interrupted").unwrap();
     assert_eq!(recovered.chunks[0].status, ChunkStatus::Transcribed);
@@ -485,7 +506,7 @@ async fn stopping_the_live_pipeline_joins_disk_writes_before_releasing_the_sessi
     let session = SessionLock::start(state, &record.id).unwrap();
     session.save(&record).unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();
@@ -507,7 +528,7 @@ async fn live_storage_failure_releases_the_workers_and_reports_missing_audio() {
     session.save(&rec).unwrap();
     fs::write(session_chunks_dir(state, &rec.id), "not a directory").unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();
@@ -533,7 +554,7 @@ async fn an_unwritten_chunk_cannot_be_recovered_by_reprocessing() {
     session.save(&rec).unwrap();
     fs::create_dir_all(session.chunks_dir().unwrap().join("chunk_0000.wav")).unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();
@@ -556,6 +577,11 @@ async fn an_unwritten_chunk_cannot_be_recovered_by_reprocessing() {
     );
     let err = finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap_err();
     assert!(err.to_string().contains("cannot be recovered"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("1 audio chunk cannot be recovered because no recording is available"),
+        "{err}"
+    );
     assert!(!err.to_string().contains("audio preserved"));
     assert!(!rec.warning.as_deref().unwrap().contains("reprocess"));
 }
@@ -577,11 +603,15 @@ fn failed_audio_cleanup_keeps_the_chunk_association() {
         status: ChunkStatus::Transcribed,
         transcript: Some("already transcribed".into()),
         error: None,
+        segments: Vec::new(),
     });
     let session = SessionLock::acquire(state, &rec.id).unwrap();
     finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap();
     assert!(rec.chunks[0].audio_filename.is_some());
-    assert!(rec.warning.as_deref().unwrap().contains("remove"));
+    assert_eq!(
+        rec.warning.as_deref(),
+        Some("Could not remove 1 audio chunk. Check the session audio directory")
+    );
     fs::remove_dir(&path).unwrap();
     fs::write(&path, "audio").unwrap();
     rebuild_orphan_chunks_if_needed(&session, &mut rec).unwrap();
@@ -632,7 +662,11 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         ChunkedAudioCapture::without_stream(1, RATE, RATE, 15, None);
     let pipeline = spawn_live_chunk_pipeline(
         chunks,
-        asr,
+        ChunkAsr {
+            client: &asr,
+            parallel: 1,
+            speakers: crate::config::SpeakerLabels::Off,
+        },
         lock_session(&state, &rec.id).unwrap(),
         rec.clone(),
         vec![],
@@ -671,8 +705,9 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         .unwrap()
         .unwrap();
 
+    // Generous for a loaded machine; a stop that waited for the writer or ASR never returns.
     assert!(
-        stop_took < Duration::from_secs(2),
+        stop_took < Duration::from_secs(10),
         "stop waited {stop_took:?}"
     );
     assert!(!summary.buffer_limit_hit, "the writer fell behind");
@@ -749,7 +784,7 @@ fn a_lost_microphone_ends_the_meeting_recording_and_keeps_what_was_recorded() {
         ui,
     )
     .unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     let LiveRecordingResult::Finished {
         capture: summary, ..
     } = result
@@ -812,6 +847,7 @@ fn meeting_markdown_isolation_concurrent_titles_and_scoped_lookup() {
         source_cwd: None,
         source_meetings_dir: Some(md_dir.clone()),
         instructions: None,
+        saved_tasks: Vec::new(),
     };
 
     let mut rec_a = make_rec("20261206-100000-aaa111", "alpha", "Weekly Sync");
@@ -925,6 +961,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
+        saved_tasks: Vec::new(),
     };
     assert!(!has_prior_good_summary(&rec));
 
@@ -936,6 +973,8 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         discussion_topics: vec![],
         open_questions: vec![],
         items: vec![],
+        decision_times: Vec::new(),
+        speakers: Vec::new(),
     });
     for status in [
         MeetingStatus::Summarized,
@@ -961,6 +1000,8 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         discussion_topics: vec![],
         open_questions: vec![],
         items: vec![],
+        decision_times: Vec::new(),
+        speakers: Vec::new(),
     });
     assert!(!has_prior_good_summary(&rec));
 }
@@ -1041,6 +1082,8 @@ fn old_sessions_without_progress_and_new_analysis_outcomes_remain_distinct() {
         discussion_topics: vec![],
         open_questions: vec![],
         items: vec![],
+        decision_times: Vec::new(),
+        speakers: Vec::new(),
     });
     old.progress.analysis = Some(AnalysisStatus::Summarized);
     assert!(has_prior_good_summary(&old));
@@ -1107,6 +1150,44 @@ fn the_buffer_limit_is_reported_as_an_early_stop() {
 }
 
 #[test]
+fn a_recording_with_the_computers_sound_warns_when_none_came_or_its_stream_failed() {
+    // Without `--system-audio` nothing is said about it.
+    assert!(live_capture_warnings(&ChunkedCaptureSummary::default(), 0).is_empty());
+    let heard = ChunkedCaptureSummary {
+        system_audio_heard: Some(true),
+        ..Default::default()
+    };
+    assert!(live_capture_warnings(&heard, 0).is_empty());
+
+    let silent = ChunkedCaptureSummary {
+        system_audio_heard: Some(false),
+        system_audio_error: Some("device disconnected".into()),
+        ..Default::default()
+    };
+    let warnings = live_capture_warnings(&silent, 0);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[0].contains("no sound came from the computer")
+            && warnings[0].contains("may not be allowed"),
+        "{warnings:?}"
+    );
+    assert_eq!(warnings[1], "computer sound warning: device disconnected");
+}
+
+#[test]
+fn recording_the_computers_sound_is_announced_with_a_consent_reminder() {
+    let reminder = super::system_audio_reminder(false);
+    assert!(
+        reminder.contains("as well as your microphone"),
+        "{reminder}"
+    );
+    assert!(
+        reminder.contains("Tell them") && reminder.contains("consent"),
+        "{reminder}"
+    );
+}
+
+#[test]
 fn save_meeting_session_rejects_stale_record_even_with_newer_updated_at() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path();
@@ -1152,4 +1233,803 @@ fn check_repo_note_path_accepts_non_canonical_repo_root_symlink_ancestor() {
     )
     .unwrap();
     assert!(path.exists());
+}
+
+#[test]
+fn chunk_warnings_count_in_words_one_chunk_or_several() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut rec = live_test_record("counted");
+    rec.chunks.push(MeetingChunkRecord {
+        index: 0,
+        start_secs: 0.0,
+        end_secs: 15.0,
+        audio_filename: Some("chunk_0000.wav".into()),
+        status: ChunkStatus::Transcribed,
+        transcript: Some("We start.".into()),
+        error: None,
+        segments: Vec::new(),
+    });
+    for index in 1..=2 {
+        rec.chunks.push(MeetingChunkRecord {
+            index,
+            start_secs: 15.0 * index as f64,
+            end_secs: 15.0 * (index + 1) as f64,
+            audio_filename: Some(format!("chunk_{index:04}.wav")),
+            status: ChunkStatus::Failed,
+            transcript: None,
+            error: Some("ASR server returned HTTP 500".into()),
+            segments: Vec::new(),
+        });
+    }
+    rec.chunks.push(MeetingChunkRecord {
+        index: 3,
+        start_secs: 45.0,
+        end_secs: 60.0,
+        audio_filename: None,
+        status: ChunkStatus::Failed,
+        transcript: None,
+        error: Some("failed writing audio chunk".into()),
+        segments: Vec::new(),
+    });
+    let session = SessionLock::start(state, &rec.id).unwrap();
+    session.save(&rec).unwrap();
+    let chunks = session.chunks_dir().unwrap();
+    fs::create_dir_all(&chunks).unwrap();
+    for index in 1..=2 {
+        fs::write(chunks.join(format!("chunk_{index:04}.wav")), "audio").unwrap();
+    }
+    finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap();
+    let warning = rec.warning.as_deref().unwrap();
+    assert!(
+        warning.contains("1 audio chunk cannot be recovered because no recording is available"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("2 audio chunks failed transcription and remain on disk"),
+        "{warning}"
+    );
+    assert!(!warning.contains("(s)"), "{warning}");
+}
+
+#[test]
+fn listing_reads_only_meta_names_damaged_and_newer_sessions_and_stops_at_the_limit() {
+    use super::store::{MeetingScan, scan_meetings};
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let base = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    // Oldest first: damaged, legacy (no meta.json), newer format, meta-only, newest.
+    let mut ids = Vec::new();
+    for hour in 0..5 {
+        let created = base + chrono::Duration::hours(hour);
+        let mut rec = live_test_record(&generate_meeting_id(created));
+        rec.created_at = created;
+        rec.updated_at = created;
+        rec.transcript = "one two three four ".repeat(1 + hour as usize);
+        rec.analysis = Some(MeetingAnalysis {
+            title: format!("Meeting {hour}"),
+            summary: "Summary.".into(),
+            key_decisions: vec!["Ship it".into()],
+            discussion_topics: vec![],
+            open_questions: vec![],
+            items: vec![],
+            decision_times: Vec::new(),
+            speakers: Vec::new(),
+        });
+        save_meeting_session(state, &rec).unwrap();
+        ids.push(rec.id);
+    }
+    let dir = |i: usize| session_dir(state, &ids[i]);
+    fs::write(dir(0).join("session.json"), "{ damaged").unwrap();
+    fs::write(dir(0).join("meta.json"), "").unwrap();
+    fs::remove_file(dir(1).join("meta.json")).unwrap();
+    fs::write(
+        dir(2).join("meta.json"),
+        format!(r#"{{"v": 2, "id": "{}"}}"#, ids[2]),
+    )
+    .unwrap();
+    // A listing that read session.json could not list this one.
+    fs::write(dir(3).join("session.json"), "not json").unwrap();
+
+    let MeetingScan {
+        entries,
+        newer,
+        unreadable,
+    } = scan_meetings(state, None, 0);
+    let listed: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(listed, [&ids[4], &ids[3], &ids[1]]);
+    assert_eq!(unreadable, [ids[0].clone()]);
+    assert_eq!(newer.len(), 1);
+    assert_eq!(newer[0].0, ids[2]);
+    // The legacy row, read from session.json without keeping its transcript, matches the one
+    // derived from the full record.
+    let legacy = &entries[2];
+    let full = super::store::MeetingListEntry::from(&load_meeting_session(state, &ids[1]).unwrap());
+    assert_eq!(
+        serde_json::to_value(legacy).unwrap(),
+        serde_json::to_value(&full).unwrap()
+    );
+    assert_eq!(legacy.word_count, 8);
+    assert_eq!(legacy.decision_count, 1);
+
+    // With a limit the scan stops before the older, damaged sessions.
+    let limited = scan_meetings(state, None, 2);
+    let listed: Vec<&str> = limited.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(listed, [&ids[4], &ids[3]]);
+    assert!(limited.unreadable.is_empty() && limited.newer.is_empty());
+    let three = scan_meetings(state, None, 3);
+    assert_eq!(three.entries.last().unwrap().id, ids[1]);
+    assert_eq!(three.newer.len(), 1, "the newer session sits between them");
+
+    // Showing a damaged session names it instead of reporting no match.
+    for query in [ids[0].as_str(), &ids[0][..17]] {
+        let err = load_meeting_session(state, query).unwrap_err().to_string();
+        assert!(
+            err.contains(&ids[0]) && err.contains("could not be read"),
+            "{err}"
+        );
+    }
+    assert_eq!(load_meeting_session(state, "latest").unwrap().id, ids[4]);
+}
+
+#[test]
+fn listing_without_generated_ids_or_with_ties_matches_the_full_scan() {
+    use super::store::scan_meetings;
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let same_second = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut ids = Vec::new();
+    for (n, suffix) in ["aaaaaa", "ffffff", "cccccc"].iter().enumerate() {
+        let id = format!("20261201-090000-{suffix}");
+        let mut rec = live_test_record(&id);
+        // Sub-second creation order differs from the IDs' order.
+        rec.created_at = same_second + chrono::Duration::milliseconds(100 * (3 - n as i64));
+        save_meeting_session(state, &rec).unwrap();
+        ids.push(id);
+    }
+    let full: Vec<String> = scan_meetings(state, None, 0)
+        .entries
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(full[0], ids[0], "the earliest suffix was created last");
+    for limit in 1..=3 {
+        let limited: Vec<String> = scan_meetings(state, None, limit)
+            .entries
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(limited, full[..limit], "limit {limit}");
+    }
+    let mut odd = live_test_record("handmade");
+    odd.created_at = same_second + chrono::Duration::hours(1);
+    save_meeting_session(state, &odd).unwrap();
+    let limited = scan_meetings(state, None, 1).entries;
+    assert_eq!(
+        limited[0].id, "handmade",
+        "a name that is no ID turns the early stop off"
+    );
+}
+
+/// A file being split, driven by the test: `send(i)` writes chunk `i`'s audio and hands over its
+/// record; `finish(result)` ends the split.
+struct ManualSplit {
+    chunks_dir: PathBuf,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<MeetingChunkRecord>>,
+    done: Option<tokio::sync::oneshot::Sender<Result<f64, crate::audio::AudioError>>>,
+}
+
+impl ManualSplit {
+    fn start(session: &SessionLock) -> (Self, transcription::SplitFeed) {
+        let chunks_dir = session.chunks_dir().unwrap();
+        fs::create_dir_all(&chunks_dir).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done = tokio::spawn(async move { done_rx.await.unwrap() });
+        let feed = transcription::SplitFeed::new_for_tests(rx, done);
+        let split = Self {
+            chunks_dir,
+            tx: Some(tx),
+            done: Some(done_tx),
+        };
+        (split, feed)
+    }
+
+    fn send(&self, index: usize) {
+        let name = format!("chunk_{index:04}.wav");
+        let tone: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        fs::write(
+            self.chunks_dir.join(&name),
+            crate::audio::encode_mono_wav_i16(&tone, 16_000).unwrap(),
+        )
+        .unwrap();
+        let chunk = MeetingChunkRecord {
+            index,
+            start_secs: index as f64,
+            end_secs: index as f64 + 1.0,
+            audio_filename: Some(name),
+            status: ChunkStatus::Pending,
+            transcript: None,
+            error: None,
+            segments: Vec::new(),
+        };
+        self.tx.as_ref().unwrap().send(chunk).unwrap();
+    }
+
+    fn finish(&mut self, result: Result<f64, crate::audio::AudioError>) {
+        self.tx = None;
+        let _ = self.done.take().unwrap().send(result);
+    }
+}
+
+async fn received(server: &wiremock::MockServer, n: usize) {
+    crate::test_wait::wait_for_async("ASR requests", || async {
+        (server.received_requests().await.unwrap().len() >= n).then_some(())
+    })
+    .await;
+}
+
+async fn echo_chunk_server(delay: Duration) -> wiremock::MockServer {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            let name = body
+                .split("filename=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or("?")
+                .to_string();
+            ResponseTemplate::new(200)
+                .set_delay(delay)
+                .set_body_json(serde_json::json!({ "text": format!("words of {name}") }))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+fn file_test_setup(
+    server: &wiremock::MockServer,
+    id: &str,
+) -> (TempDir, AsrClient, SessionLock, MeetingRecord) {
+    let asr = AsrClient::new(crate::config::AsrConfig {
+        base_url: format!("{}/v1", server.uri()),
+        ..Default::default()
+    })
+    .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let mut rec = live_test_record(id);
+    rec.source = "file".into();
+    let session = SessionLock::start(tmp.path(), &rec.id).unwrap();
+    session.save(&rec).unwrap();
+    (tmp, asr, session, rec)
+}
+
+#[tokio::test]
+async fn a_file_chunk_is_sent_while_the_file_is_still_being_split() {
+    let server = echo_chunk_server(Duration::from_millis(20)).await;
+    let (tmp, asr, session, mut rec) = file_test_setup(&server, "split-early");
+    let ctx = resolve_context(
+        &Config::default(),
+        tmp.path(),
+        tmp.path(),
+        None,
+        false,
+        false,
+    );
+    let ui = UiContext::plain_for_tests(80);
+    let mut renderer = InlineRenderer::new(ui);
+    let (mut split, feed) = ManualSplit::start(&session);
+    split.send(0);
+    let asr = ChunkAsr {
+        client: &asr,
+        parallel: 2,
+        speakers: crate::config::SpeakerLabels::Off,
+    };
+    let drive = async {
+        // Chunk 0 reaches the server while the split goes on, and is saved before it is sent.
+        received(&server, 1).await;
+        let saved = load_meeting_session(tmp.path(), "split-early").unwrap();
+        assert_eq!(saved.chunks.len(), 1);
+        split.send(1);
+        split.send(2);
+        received(&server, 3).await;
+        split.finish(Ok(3.0));
+    };
+    let (cancelled, ()) = tokio::join!(
+        transcribe_chunks(&mut renderer, asr, &session, &mut rec, &ctx, ui, Some(feed)),
+        drive
+    );
+    assert!(!cancelled.unwrap());
+    assert_eq!(rec.duration_secs, Some(3.0));
+    let texts: Vec<_> = rec.chunks.iter().map(|c| c.transcript.as_deref()).collect();
+    assert_eq!(
+        texts,
+        [
+            Some("words of chunk_0000.wav"),
+            Some("words of chunk_0001.wav"),
+            Some("words of chunk_0002.wav")
+        ]
+    );
+    let saved = load_meeting_session(tmp.path(), "split-early").unwrap();
+    assert_eq!(saved.transcript, rec.transcript);
+    assert!(
+        saved.transcript.find("chunk_0001").unwrap() < saved.transcript.find("chunk_0002").unwrap()
+    );
+}
+
+#[tokio::test]
+async fn cancelling_while_a_file_is_split_still_records_every_chunk() {
+    let server = echo_chunk_server(Duration::from_secs(10)).await;
+    let (tmp, asr, session, mut rec) = file_test_setup(&server, "split-cancel");
+    let ctx = resolve_context(
+        &Config::default(),
+        tmp.path(),
+        tmp.path(),
+        None,
+        false,
+        false,
+    );
+    let ui = UiContext::plain_for_tests(80);
+    let mut renderer = InlineRenderer::new(ui);
+    let (mut split, feed) = ManualSplit::start(&session);
+    split.send(0);
+    // One at a time: chunk 1 waits behind chunk 0, which the server holds for 10 s.
+    let asr = ChunkAsr {
+        client: &asr,
+        parallel: 1,
+        speakers: crate::config::SpeakerLabels::Off,
+    };
+    let drive = async {
+        received(&server, 1).await;
+        split.send(1);
+        crate::test_wait::wait_for_async("chunk 1 to be recorded", || async {
+            let saved = load_meeting_session(tmp.path(), "split-cancel").unwrap();
+            (saved.chunks.len() == 2).then_some(())
+        })
+        .await;
+        crate::shutdown::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(true));
+        // The split goes on after the cancel, and every chunk it writes is recorded.
+        split.send(2);
+        split.finish(Ok(3.0));
+    };
+    let started = Instant::now();
+    let (cancelled, ()) = tokio::join!(
+        transcribe_chunks(&mut renderer, asr, &session, &mut rec, &ctx, ui, Some(feed)),
+        drive
+    );
+    crate::shutdown::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(false));
+    assert!(cancelled.unwrap());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the request was not stopped"
+    );
+    let saved = load_meeting_session(tmp.path(), "split-cancel").unwrap();
+    let statuses: Vec<_> = saved.chunks.iter().map(|c| c.status).collect();
+    assert_eq!(statuses, [ChunkStatus::Pending; 3]);
+    assert_eq!(saved.duration_secs, Some(3.0));
+    // Nothing more was sent after the cancel.
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_split_that_fails_stops_the_requests_and_keeps_the_chunks_written() {
+    let server = echo_chunk_server(Duration::from_secs(10)).await;
+    let (tmp, asr, session, mut rec) = file_test_setup(&server, "split-error");
+    let ctx = resolve_context(
+        &Config::default(),
+        tmp.path(),
+        tmp.path(),
+        None,
+        false,
+        false,
+    );
+    let ui = UiContext::plain_for_tests(80);
+    let mut renderer = InlineRenderer::new(ui);
+    let (mut split, feed) = ManualSplit::start(&session);
+    split.send(0);
+    let asr = ChunkAsr {
+        client: &asr,
+        parallel: 2,
+        speakers: crate::config::SpeakerLabels::Off,
+    };
+    let drive = async {
+        received(&server, 1).await;
+        split.finish(Err(crate::audio::AudioError::EncodeError(
+            "failed decoding int16 WAV".into(),
+        )));
+    };
+    let started = Instant::now();
+    let (result, ()) = tokio::join!(
+        transcribe_chunks(&mut renderer, asr, &session, &mut rec, &ctx, ui, Some(feed)),
+        drive
+    );
+    let err = result.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("failed decoding int16 WAV"),
+        "{err:#}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let saved = load_meeting_session(tmp.path(), "split-error").unwrap();
+    assert_eq!(saved.chunks.len(), 1);
+    assert_eq!(saved.chunks[0].status, ChunkStatus::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_chunks_go_one_at_a_time_while_recording_and_the_backlog_in_parallel_after_stop() {
+    const RATE: u32 = 8_000;
+    // The server answers each chunk after this long; what goes out meanwhile is checked well
+    // within it.
+    const REPLY_AFTER: Duration = Duration::from_secs(3);
+    let server = echo_chunk_server(REPLY_AFTER).await;
+    let (tmp, asr, session, rec) = file_test_setup(&server, "live-backlog");
+    let (capture, callback, _levels, chunks) =
+        ChunkedAudioCapture::without_stream(1, RATE, RATE, 15, None);
+    let pipeline = spawn_live_chunk_pipeline(
+        chunks,
+        ChunkAsr {
+            client: &asr,
+            parallel: 2,
+            speakers: crate::config::SpeakerLabels::Off,
+        },
+        session.clone(),
+        rec,
+        vec![],
+        true,
+    );
+    let second = vec![0.3_f32; RATE as usize];
+    for written in 1..=3 {
+        for _ in 0..30 {
+            callback.ingest(&second, |s| s);
+        }
+        crate::test_wait::wait_for_async("the chunk to be written", || async {
+            (pipeline.shared_record.lock().unwrap().chunks.len() >= written).then_some(())
+        })
+        .await;
+    }
+    received(&server, 1).await;
+    let first_sent = Instant::now();
+    // While recording, the next chunk waits for the tail of the one before it: nothing else goes
+    // out in a window of a tenth of the server's delay (a check that something does not happen
+    // needs a window).
+    tokio::time::sleep(REPLY_AFTER / 10).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    drop(callback);
+    let summary = tokio::task::spawn_blocking(move || capture.stop())
+        .await
+        .unwrap();
+    // Once recording stopped, the backlog goes out beside the request still in flight.
+    received(&server, 2).await;
+    assert!(
+        first_sent.elapsed() < REPLY_AFTER * 9 / 10,
+        "the second request waited for the first"
+    );
+    let (record, cancelled) = pipeline
+        .finish(&session, summary, vec![], 0, |_| false)
+        .await
+        .unwrap();
+    assert!(!cancelled);
+    assert!(
+        record
+            .chunks
+            .iter()
+            .all(|c| c.status == ChunkStatus::Transcribed)
+    );
+    let at: Vec<_> = record
+        .chunks
+        .iter()
+        .map(|c| {
+            let name = c.audio_filename.as_deref().unwrap();
+            record.transcript.find(&format!("words of {name}")).unwrap()
+        })
+        .collect();
+    assert!(at.is_sorted(), "{}", record.transcript);
+    drop(tmp);
+}
+
+#[test]
+fn a_session_without_meta_is_listed_only_when_show_can_open_it() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut rec = live_test_record("20261222-100000-aaaaaa");
+    rec.created_at = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    save_meeting_session(state, &rec).unwrap();
+    let dir = session_dir(state, &rec.id);
+    fs::remove_file(dir.join("meta.json")).unwrap();
+    // Valid JSON with every field a list row needs, but a chunk this version cannot read.
+    let raw = fs::read_to_string(dir.join("session.json")).unwrap();
+    assert!(raw.contains("\"chunks\": []"), "{raw}");
+    fs::write(
+        dir.join("session.json"),
+        raw.replace("\"chunks\": []", "\"chunks\": [{\"index\": \"first\"}]"),
+    )
+    .unwrap();
+    let scan = super::store::scan_meetings(state, None, 0);
+    assert!(scan.entries.is_empty());
+    assert_eq!(scan.unreadable, [rec.id.clone()]);
+    assert!(load_meeting_session(state, &rec.id).is_err());
+}
+
+fn saved(
+    kind: crate::domain::CommittedKind,
+    id: u64,
+    description: &str,
+) -> super::store::SavedTask {
+    super::store::SavedTask {
+        kind,
+        id: Some(id),
+        uuid: Some(format!("{id:08}-aaaa-bbbb-cccc-dddddddddddd")),
+        description: description.into(),
+    }
+}
+
+fn record_with_actions() -> MeetingRecord {
+    let mut rec = live_test_record("20261222-100000-abcdef");
+    rec.analysis = Some(MeetingAnalysis {
+        title: "Sync".into(),
+        summary: "We met.".into(),
+        key_decisions: vec![],
+        discussion_topics: vec![],
+        open_questions: vec![],
+        items: [
+            (ItemKind::Todo, "Send the  draft"),
+            (ItemKind::Finding, "Warmup converged"),
+            (ItemKind::Todo, "Book the room"),
+        ]
+        .into_iter()
+        .map(|(kind, description)| StructuredItem {
+            kind,
+            description: description.into(),
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        })
+        .collect(),
+        decision_times: Vec::new(),
+        speakers: Vec::new(),
+    });
+    rec
+}
+
+#[test]
+fn the_note_tells_saved_tasks_from_actions_only_discussed() {
+    use crate::domain::CommittedKind;
+    let mut rec = record_with_actions();
+    let actions = |rec: &MeetingRecord, own: bool| {
+        let view = super::notes::NoteView {
+            transcript: false,
+            bookmarks: false,
+            own,
+        };
+        super::notes::render_section(rec, super::sections::NoteSection::Actions, view)
+    };
+    assert_eq!(
+        actions(&rec, true),
+        "## Action Items & Findings\n\n_Discussed in the meeting; none saved as tasks yet._\n\n\
+         - [ ] Send the  draft\n- **[Finding]** Warmup converged\n- [ ] Book the room\n\n"
+    );
+    // Saved: the first as proposed (spacing and case aside), the finding, and the room as edited
+    // in Review.
+    rec.saved_tasks = vec![
+        saved(CommittedKind::Todo, 12, "send the draft"),
+        saved(CommittedKind::Finding, 13, "Warmup converged"),
+        saved(CommittedKind::Todo, 14, "Book the big room"),
+    ];
+    assert_eq!(
+        actions(&rec, true),
+        "## Action Items & Findings\n\n\
+         - [ ] Send the  draft · saved as task 12\n\
+         - **[Finding]** Warmup converged · saved as task 13\n\
+         - [ ] Book the room · not saved\n\n\
+         Saved as changed in Review:\n\n- task 14: Book the big room\n\n"
+    );
+    // A shareable copy says what was saved without task numbers.
+    let shared = actions(&rec, false);
+    assert!(
+        shared.contains("Send the  draft · saved as a task"),
+        "{shared}"
+    );
+    assert!(shared.contains("- Book the big room\n"), "{shared}");
+    assert!(!shared.contains("12") && !shared.contains("14"), "{shared}");
+    // Saved by a version that did not record which.
+    rec.saved_tasks.clear();
+    rec.committed_task_count = 2;
+    assert!(
+        actions(&rec, true)
+            .contains("_2 tasks were saved from this meeting before taskvoice recorded which")
+    );
+}
+
+#[test]
+fn saving_tasks_updates_only_the_actions_of_the_note_and_keeps_the_users_edits() {
+    use crate::domain::CommittedKind;
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut rec = record_with_actions();
+    rec.bookmarks = vec![MeetingBookmark {
+        offset_secs: 61.0,
+        note: Some("Budget".into()),
+    }];
+    let session = SessionLock::start(state, &rec.id).unwrap();
+    let path =
+        write_meeting_markdown(&rec, state, state, Some(&state.join("n.md")), None, false).unwrap();
+    rec.markdown_path = Some(path.clone());
+    let written = fs::read_to_string(&path).unwrap();
+    let edited = written.replace("We met.\n", "We met.\n\nMy remark.\n");
+    fs::write(&path, &edited).unwrap();
+
+    rec.saved_tasks = vec![saved(CommittedKind::Todo, 7, "Send the draft")];
+    super::notes::update_saved_tasks(&session, &rec, &path).unwrap();
+    let updated = fs::read_to_string(&path).unwrap();
+    let start = edited.find("## Action Items").unwrap();
+    let end = edited.find("## Bookmarks").unwrap();
+    assert_eq!(&updated[..start], &edited[..start]);
+    assert!(
+        updated[start..]
+            .starts_with("## Action Items & Findings\n\n- [ ] Send the  draft · saved as task 7\n")
+    );
+    assert!(updated.ends_with(&edited[end..]));
+
+    // A note whose actions heading was renamed is left alone and the error says why.
+    let renamed = updated.replace("## Action Items & Findings", "## Our actions");
+    fs::write(&path, &renamed).unwrap();
+    let err = super::notes::update_saved_tasks(&session, &rec, &path).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("is gone although that section had content"),
+        "{err:#}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), renamed);
+}
+
+#[test]
+fn a_shareable_copy_leaves_out_what_is_private_unless_asked() {
+    use crate::domain::CommittedKind;
+    let mut rec = record_with_actions();
+    rec.attendees = vec!["Ana".into()];
+    rec.warning = Some("Taskwarrior workspace data was incomplete".into());
+    rec.transcript = "[00:00] Ana: the draft is in /home/ana/private/draft.pdf".into();
+    rec.bookmarks = vec![MeetingBookmark {
+        offset_secs: 61.0,
+        note: Some("Budget talk".into()),
+    }];
+    rec.saved_tasks = vec![saved(CommittedKind::Todo, 12, "Send the draft")];
+    if let Some(analysis) = rec.analysis.as_mut() {
+        analysis.summary =
+            "The draft is in /home/ana/private/draft.pdf, not /home/anabel or /data/home/ana."
+                .into();
+    }
+    let home = [std::path::PathBuf::from("/home/ana")];
+    let view = |transcript, bookmarks| super::notes::NoteView {
+        transcript,
+        bookmarks,
+        own: false,
+    };
+
+    let copy = super::notes::render_share_copy(&rec, view(false, false), &home);
+    assert!(copy.starts_with("# "), "{copy}");
+    assert!(copy.contains("Attendees: Ana"), "{copy}");
+    for private in [
+        rec.id.as_str(),
+        "ID:",
+        "incomplete",
+        "task 12",
+        "/home/ana/",
+        "## Transcript",
+        "## Bookmarks",
+        "Budget talk",
+    ] {
+        assert!(!copy.contains(private), "{private} in {copy}");
+    }
+    assert!(
+        copy.contains("The draft is in ~/private/draft.pdf, not /home/anabel or /data/home/ana."),
+        "{copy}"
+    );
+    assert!(copy.contains("Send the  draft · saved as a task"), "{copy}");
+    assert!(!super::notes::is_own_note(&copy));
+    assert!(super::notes::is_own_note(&render_meeting_markdown(
+        &rec, false
+    )));
+
+    let full = super::notes::render_share_copy(&rec, view(true, true), &home);
+    assert!(
+        full.contains("## Bookmarks\n\n- `[01:01]` Budget talk\n"),
+        "{full}"
+    );
+    assert!(
+        full.contains("## Transcript\n\n[00:00] Ana: the draft is in ~/private/draft.pdf\n"),
+        "{full}"
+    );
+    assert!(!full.contains(rec.id.as_str()), "{full}");
+}
+
+#[test]
+fn a_shareable_copy_shows_no_task_number_from_a_target() {
+    let mut rec = record_with_actions();
+    if let Some(analysis) = rec.analysis.as_mut() {
+        analysis.items = ItemKind::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| StructuredItem {
+                kind,
+                description: format!("Item {i}"),
+                target: kind.targets_existing().then(|| format!("{}", 41 + i)),
+                project: None,
+                due: None,
+                wait: None,
+                priority: None,
+                tags: vec!["ops".into()],
+            })
+            .collect();
+    }
+    let targets: Vec<String> = rec
+        .analysis
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|item| item.target.clone())
+        .collect();
+    assert_eq!(targets.len(), ItemKind::ALL.len() - 2, "{targets:?}");
+    let shared = super::notes::render_share_copy(
+        &rec,
+        super::notes::NoteView {
+            transcript: false,
+            bookmarks: false,
+            own: false,
+        },
+        &[],
+    );
+    let own = render_meeting_markdown(&rec, false);
+    for target in &targets {
+        assert!(
+            !shared.contains(&format!("#{target}")),
+            "#{target} in {shared}"
+        );
+        assert!(
+            own.contains(&format!("#{target}")),
+            "#{target} not in {own}"
+        );
+    }
+    for line in [
+        "- [x] Done: Item 2",
+        "- **[Update]** Item 3 (#ops)",
+        "- **[Note]** Item 4",
+        "- **[Start]** Item 5",
+        "- **[Stop]** Item 6",
+    ] {
+        assert!(shared.contains(line), "{line} not in {shared}");
+    }
+}
+
+#[test]
+fn a_summary_notification_names_the_meeting_by_its_id_only() {
+    let id = "20261222-100000-abcdef";
+    let error = crate::llm::LlmError::Timeout {
+        url: "http://127.0.0.1:9/v1".into(),
+        timeout_secs: 60,
+    };
+    for (title, body) in [
+        super::analysis::summary_notification(id, None, None),
+        super::analysis::summary_notification(id, None, Some(&error)),
+    ] {
+        assert_eq!(title, "taskvoice meeting");
+        assert!(body.contains(id), "{body}");
+        assert!(!body.contains(".md") && !body.contains('/'), "{body}");
+    }
+    // With `behavior.notify_task_text` the title is shown; the note's path still is not.
+    let (title, body) = super::analysis::summary_notification(id, Some("Weekly sync"), None);
+    assert_eq!(title, "taskvoice meeting · Weekly sync");
+    assert!(body.contains(id) && !body.contains(".md"), "{body}");
 }

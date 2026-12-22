@@ -37,6 +37,68 @@ impl InputDevice {
         })
     }
 
+    /// The device whose sound `meeting --system-audio` records next to the microphone named
+    /// `microphone`, and how it is recorded, for the user (`the output \`Speakers\``).
+    ///
+    /// On macOS an output device: the one `preferred` names, else the default output, recorded
+    /// through a loopback. cpal 0.17 records a device's own input instead when it has one, so
+    /// the default output is refused then (a headset would record its microphone), while a named
+    /// device with an input is recorded through that input (a virtual loopback device such as
+    /// BlackHole passes on what is played to it there). Elsewhere the input `preferred` names,
+    /// which must record what the computer plays (a monitor of the output); there is no default.
+    /// The microphone itself is always refused: it would be recorded twice.
+    pub(super) fn open_system_output(
+        preferred: Option<&str>,
+        microphone: &str,
+    ) -> Result<(Self, String), AudioError> {
+        let host = cpal::default_host();
+        let wanted = preferred.map(str::trim).filter(|s| !s.is_empty());
+        let unusable = |e: cpal::DefaultStreamConfigError| AudioError::SystemAudio(e.to_string());
+        #[cfg(target_os = "macos")]
+        let (device, name, config, source) = {
+            let (device, name) = select_output_device(&host, wanted)?;
+            if device.supports_input() {
+                if wanted.is_none() {
+                    return Err(AudioError::SystemAudio(format!(
+                        "the default output `{name}` also has a microphone, which would be recorded instead of what it plays; set `meeting.system_audio_device` to an output without one, or to a loopback device the call plays to"
+                    )));
+                }
+                let config = device.default_input_config().map_err(unusable)?;
+                let source = format!("the input of `{name}`");
+                (device, name, config, source)
+            } else {
+                let config = device.default_output_config().map_err(unusable)?;
+                let source = format!("the output `{name}`");
+                (device, name, config, source)
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (device, name, config, source) = {
+            let Some(wanted) = wanted else {
+                return Err(AudioError::SystemAudio(
+                    "set `meeting.system_audio_device` to an input that records what the computer plays (a monitor of its output)".into(),
+                ));
+            };
+            let (device, name) = select_input_device(&host, Some(wanted))?;
+            let config = device.default_input_config().map_err(unusable)?;
+            let source = format!("the input `{name}`");
+            (device, name, config, source)
+        };
+        if name.eq_ignore_ascii_case(microphone) {
+            return Err(AudioError::SystemAudio(format!(
+                "`{name}` is the microphone; it would be recorded twice"
+            )));
+        }
+        Ok((
+            Self {
+                device,
+                config,
+                name,
+            },
+            source,
+        ))
+    }
+
     pub(super) fn name(&self) -> &str {
         &self.name
     }
@@ -184,6 +246,48 @@ fn select_input_device(
         .ok_or(AudioError::NoInputDevice)?;
     let name = device_display_name(&dev);
     Ok((dev, name))
+}
+
+/// Select an output device by exact name first, then an unambiguous substring, else the
+/// system's default output.
+#[cfg(target_os = "macos")]
+fn select_output_device(
+    host: &cpal::Host,
+    wanted: Option<&str>,
+) -> Result<(cpal::Device, String), AudioError> {
+    let Some(wanted) = wanted else {
+        let device = host.default_output_device().ok_or_else(|| {
+            AudioError::SystemAudio("this computer has no default output device".into())
+        })?;
+        let name = device_display_name(&device);
+        return Ok((device, name));
+    };
+    let wanted_lower = wanted.to_ascii_lowercase();
+    let mut available = Vec::new();
+    let mut matches = Vec::new();
+    if let Ok(devices) = host.output_devices() {
+        for device in devices {
+            let name = device_display_name(&device);
+            if name.eq_ignore_ascii_case(wanted) {
+                return Ok((device, name));
+            }
+            if name.to_ascii_lowercase().contains(&wanted_lower) {
+                matches.push((device, name.clone()));
+            }
+            available.push(name);
+        }
+    }
+    if matches.len() == 1 {
+        return Ok(matches.remove(0));
+    }
+    Err(AudioError::SystemAudio(format!(
+        "output device `{wanted}` not found (available: {})",
+        if available.is_empty() {
+            "none".to_string()
+        } else {
+            available.join(", ")
+        }
+    )))
 }
 
 /// Enumerate available microphone input device names for `taskvoice init` and `doctor`.

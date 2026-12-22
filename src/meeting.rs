@@ -1,6 +1,6 @@
 //! Meeting mode (`taskvoice meeting`, alias `meet`): record or ingest a long conversation,
 //! transcribe it in chunks, have the LLM summarize it and propose tasks, write a Markdown note,
-//! and commit the reviewed tasks. Also `meeting list | show | reprocess | delete`.
+//! and commit the reviewed tasks. Also `meeting list | show | reprocess | share | delete`.
 //!
 //! Each meeting is a session directory `meeting_sessions/<id>/` in the state directory, owned by
 //! the [`store`] submodule, which sits below the workflows so commit, retry, MCP and the views
@@ -13,7 +13,9 @@
 //!
 //! Live recording runs a pipeline of the audio callback, a disk spooler and a live ASR task (see
 //! `LivePipelineHandles`). Every chunk is recorded in `session.json` before it is transcribed,
-//! so an interrupted meeting can be finished with `meeting reprocess`.
+//! so an interrupted meeting can be finished with `meeting reprocess`. Live recording, `--file`
+//! and reprocess send chunks through one runner (`asr_queue`), up to `meeting.asr_concurrency`
+//! at a time.
 //!
 //! [`LlmClient::analyze_meeting_with_fallback`] builds the summary prompt. Reviewed writes
 //! go through [`crate::capture_commit::commit_capture`]. Session locks serialize writers
@@ -24,31 +26,38 @@
 //! are refused. Reusing an exported note requires its matching meeting ID.
 
 mod analysis;
+mod asr_queue;
 mod live;
 mod notes;
 mod presentation;
 mod queries;
+mod sections;
+mod speakers;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
+mod timestamps;
 mod transcription;
 
 use analysis::{SummaryOptions, SummaryRun};
+use asr_queue::ChunkAsr;
 use live::{
     LiveRecordingResult, LiveScreen, run_live_meeting_recording_loop, spawn_live_chunk_pipeline,
 };
 pub use notes::{render_meeting_markdown, resolve_meetings_output_dir};
-use queries::{run_meeting_delete, run_meeting_list, run_meeting_show};
+use queries::{run_meeting_delete, run_meeting_list, run_meeting_share, run_meeting_show};
+use sections::NoteSection;
 use store::{
     AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingProgress, MeetingRecord, MeetingStatus,
     SessionLock, assemble_chunks_transcript, format_human_duration, format_offset_ts,
-    generate_meeting_id, list_meeting_entries, load_meeting_session_scoped, lock_selected,
+    generate_meeting_id, load_meeting_session_scoped, lock_selected,
 };
 use transcription::{
     finalize_chunks_and_cleanup, ingest_audio_file, read_transcript_input,
-    rebuild_orphan_chunks_if_needed, transcribe_pending_or_failed_chunks,
+    rebuild_orphan_chunks_if_needed, transcribe_chunks, transcribe_pending_or_failed_chunks,
 };
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,12 +65,12 @@ use anyhow::bail;
 use chrono::{Local, Utc};
 
 use crate::application::workspace::emit_context_warning;
-use crate::application::{CaptureOutput, CaptureRequest};
+use crate::application::{CaptureOutput, CaptureRequest, OutputMode};
 use crate::asr::AsrClient;
 use crate::audio::ChunkedAudioCapture;
 use crate::cli::{MeetingArgs, MeetingCommand, MeetingReprocessArgs};
-use crate::config::Config;
-use crate::context::resolve_context;
+use crate::config::{Config, SpeakerLabels};
+use crate::context::{ResolvedContext, resolve_context};
 use crate::domain::sanitize_project;
 use crate::llm::LlmClient;
 use crate::perf::RunMetrics;
@@ -71,7 +80,7 @@ use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{Progress, RenderEnv};
-use crate::ui::{TerminalGuard, style};
+use crate::ui::{TerminalGuard, UiContext, style};
 use presentation::render_meeting_transcribing_frame;
 
 fn meeting_clients(cfg: &Config) -> anyhow::Result<(AsrClient, LlmClient)> {
@@ -91,6 +100,7 @@ pub async fn run_meeting_command(
         Some(MeetingCommand::Reprocess(re_args)) => {
             run_meeting_reprocess(request, output, re_args).await
         }
+        Some(MeetingCommand::Share(share_args)) => run_meeting_share(request, output, share_args),
         Some(MeetingCommand::Delete(del_args)) => run_meeting_delete(request, output, del_args),
         None => run_meeting_capture_flow(request, output, args).await,
     }
@@ -124,7 +134,6 @@ async fn run_meeting_capture_flow(
         state_dir,
         cwd,
         explicit_project,
-        explicit_instructions,
         ..
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
@@ -139,16 +148,96 @@ async fn run_meeting_capture_flow(
     ctx.ensure_query_scope(false)?;
     emit_context_warning(&ctx, mode, ui);
 
-    let attendees = parse_attendees(&args.attendees);
     let chunk_secs = args.chunk_secs.unwrap_or(cfg.meeting.chunk_secs).max(15);
     let live_transcribe = cfg.meeting.live_transcribe && !args.no_live_transcribe;
     let keep_audio = cfg.meeting.keep_audio || args.keep_audio;
 
     let (asr, llm) = meeting_clients(cfg)?;
 
+    let mut record = new_meeting_record(request, args, &ctx, keep_audio);
+    let session = SessionLock::start(state_dir, &record.id)?;
+
+    if args.system_audio {
+        // Before raw mode, so the reminder stays on the screen as printed.
+        eprintln!("{}", system_audio_reminder(ui.color));
+    }
+    let mut renderer = InlineRenderer::new(ui);
+    let mut guard = TerminalGuard::enter(ui)?;
+
+    // Recording and transcription: obtain the transcript from --transcript, --file, or the
+    // live chunked microphone.
+    let transcribing = Transcribing {
+        cfg,
+        args,
+        ctx: &ctx,
+        asr: &asr,
+        session: &session,
+        mode,
+        ui,
+        chunk_secs,
+        live_transcribe,
+        keep_audio,
+        speakers: args.speakers.unwrap_or(cfg.meeting.speakers),
+    };
+    let obtained = if let Some(ref transcript_path) = args.transcript {
+        transcribing.read_transcript(transcript_path, &mut renderer, &mut guard, &mut record)?
+    } else if let Some(ref audio_path) = args.file {
+        transcribing
+            .transcribe_file(
+                audio_path,
+                &mut renderer,
+                &mut guard,
+                &mut record,
+                &mut metrics,
+            )
+            .await?
+    } else {
+        transcribing
+            .record_live(&mut renderer, &mut guard, &mut record, &mut metrics)
+            .await?
+    };
+    if obtained == Transcript::Ended {
+        return Ok(());
+    }
+
+    // Summary, Markdown note, Review and commit.
+    let options = SummaryOptions {
+        title_hint: args.title.as_deref(),
+        explicit_output: args.output.as_deref(),
+        no_tasks: args.no_tasks,
+        log_summary: args.log_summary,
+        recommit: false,
+        save_on_cancel: true,
+    };
+    SummaryRun {
+        request,
+        output,
+        session: &session,
+        ctx: &ctx,
+        llm: &llm,
+        tw: TaskwarriorClient::default(),
+    }
+    .finish(&mut renderer, &mut guard, &mut record, options, metrics)
+    .await
+}
+
+/// A new meeting's record before anything is recorded: a fresh ID, the title from `--title` (or a
+/// dated placeholder), and where it was started and its note goes.
+fn new_meeting_record(
+    request: CaptureRequest<'_>,
+    args: &MeetingArgs,
+    ctx: &ResolvedContext,
+    keep_audio: bool,
+) -> MeetingRecord {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_instructions,
+        ..
+    } = request;
     let now = Utc::now();
     let meeting_id = generate_meeting_id(now);
-    let session = SessionLock::start(state_dir, &meeting_id)?;
     let initial_title = args
         .title
         .as_deref()
@@ -165,14 +254,14 @@ async fn run_meeting_capture_flow(
         "mic"
     };
 
-    let target_meetings_dir = resolve_meetings_output_dir(cfg, &ctx, state_dir);
-    let mut record = MeetingRecord {
-        id: meeting_id.clone(),
+    let target_meetings_dir = resolve_meetings_output_dir(cfg, ctx, state_dir);
+    MeetingRecord {
+        id: meeting_id,
         created_at: now,
         updated_at: now,
         title: initial_title,
         project: ctx.project.clone(),
-        attendees: attendees.clone(),
+        attendees: parse_attendees(&args.attendees),
         duration_secs: None,
         source: source_label.to_string(),
         status: MeetingStatus::Recording,
@@ -199,14 +288,53 @@ async fn run_meeting_capture_flow(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
-    };
+        saved_tasks: Vec::new(),
+    }
+}
 
-    let mut renderer = InlineRenderer::new(ui);
-    let mut guard = TerminalGuard::enter(ui)?;
+/// Whether a new meeting has its transcript, or ended before it (cancelled or discarded, with
+/// the user told what happened to the session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transcript {
+    Ready,
+    Ended,
+}
 
-    // Recording and transcription: obtain the transcript from --transcript, --file, or the
-    // live chunked microphone.
-    if let Some(ref transcript_path) = args.transcript {
+/// What a new meeting's transcript is obtained with: from `--transcript`, `--file`, or the live
+/// chunked microphone.
+struct Transcribing<'a> {
+    cfg: &'a Config,
+    args: &'a MeetingArgs,
+    ctx: &'a ResolvedContext,
+    asr: &'a AsrClient,
+    session: &'a SessionLock,
+    mode: OutputMode,
+    ui: UiContext,
+    chunk_secs: u64,
+    live_transcribe: bool,
+    keep_audio: bool,
+    /// `meeting.speakers`, or `--speakers` for this meeting.
+    speakers: SpeakerLabels,
+}
+
+impl Transcribing<'_> {
+    /// How this meeting's chunks reach the speech-to-text side.
+    fn chunk_asr(&self) -> ChunkAsr<'_> {
+        ChunkAsr {
+            speakers: self.speakers,
+            ..ChunkAsr::new(self.cfg, self.asr)
+        }
+    }
+
+    /// `--transcript`: the text is the transcript.
+    fn read_transcript(
+        &self,
+        transcript_path: &Path,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+    ) -> anyhow::Result<Transcript> {
+        let session = self.session;
         let text = read_transcript_input(transcript_path)?;
         if text.trim().is_empty() {
             renderer.clear()?;
@@ -215,29 +343,42 @@ async fn run_meeting_capture_flow(
         }
         record.transcript = text.trim().to_string();
         record.status = MeetingStatus::Transcribed;
-        session.save(&record)?;
-    } else if let Some(ref audio_path) = args.file {
-        session.save(&record)?;
+        session.save(record)?;
+        Ok(Transcript::Ready)
+    }
+
+    /// `--file`: split the audio into chunks and transcribe them.
+    async fn transcribe_file(
+        &self,
+        audio_path: &Path,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        metrics: &mut RunMetrics,
+    ) -> anyhow::Result<Transcript> {
+        let Self {
+            cfg,
+            ctx,
+            session,
+            mode,
+            ui,
+            chunk_secs,
+            keep_audio,
+            ..
+        } = *self;
+        session.save(record)?;
         let asr_t0 = Instant::now();
         let max_dur = (cfg.meeting.max_duration_secs > 0).then_some(cfg.meeting.max_duration_secs);
-        ingest_audio_file(
+        let feed = ingest_audio_file(
             audio_path,
             chunk_secs,
             cfg.audio.sample_rate,
             max_dur,
-            &mut record,
-            &session,
-        )
-        .await?;
-        let cancelled = transcribe_pending_or_failed_chunks(
-            &mut renderer,
-            &asr,
-            &session,
-            &mut record,
-            &ctx,
-            ui,
-        )
-        .await?;
+            record,
+            session,
+        )?;
+        let cancelled =
+            transcribe_chunks(renderer, self.chunk_asr(), session, record, ctx, ui, feed).await?;
         if cancelled {
             renderer.clear()?;
             guard.restore();
@@ -253,32 +394,65 @@ async fn run_meeting_capture_flow(
                     )
                 );
             }
-            return Ok(());
+            return Ok(Transcript::Ended);
         }
         metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
         metrics.audio_secs = record.duration_secs;
-        finalize_chunks_and_cleanup(&session, &mut record, keep_audio)?;
-    } else {
+        finalize_chunks_and_cleanup(session, record, keep_audio)?;
+        Ok(Transcript::Ready)
+    }
+
+    /// The live microphone: record in chunks while a disk spooler and live ASR work behind it,
+    /// then transcribe what is left.
+    async fn record_live(
+        &self,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        metrics: &mut RunMetrics,
+    ) -> anyhow::Result<Transcript> {
+        let Self {
+            cfg,
+            args,
+            ctx,
+            session,
+            mode,
+            ui,
+            chunk_secs,
+            live_transcribe,
+            keep_audio,
+            ..
+        } = *self;
         // Live chunked microphone capture with concurrent disk spooling & background ASR.
         let preferred_device = args.device.as_deref().or(cfg.audio.device.as_deref());
         let max_dur = (cfg.meeting.max_duration_secs > 0)
             .then(|| Duration::from_secs(cfg.meeting.max_duration_secs));
 
         let mic_t0 = Instant::now();
-        let (capture, mut level_rx, chunk_rx) = ChunkedAudioCapture::start(
-            preferred_device,
-            cfg.audio.sample_rate,
-            chunk_secs,
-            max_dur,
-        )?;
+        let (capture, mut level_rx, chunk_rx) = if args.system_audio {
+            ChunkedAudioCapture::start_with_system_audio(
+                preferred_device,
+                cfg.meeting.system_audio_device.as_deref(),
+                cfg.audio.sample_rate,
+                chunk_secs,
+                max_dur,
+            )?
+        } else {
+            ChunkedAudioCapture::start(
+                preferred_device,
+                cfg.audio.sample_rate,
+                chunk_secs,
+                max_dur,
+            )?
+        };
         metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
 
-        session.save(&record)?;
+        session.save(record)?;
         ensure_private_dir(&session.chunks_dir()?)?;
 
         let pipeline = spawn_live_chunk_pipeline(
             chunk_rx,
-            asr.clone(),
+            self.chunk_asr(),
             session.clone(),
             record.clone(),
             ctx.vocabulary.clone(),
@@ -290,11 +464,11 @@ async fn run_meeting_capture_flow(
         // Blocking loop: `block_in_place` keeps other runtime tasks (live ASR) running.
         let loop_res = tokio::task::block_in_place(|| {
             run_live_meeting_recording_loop(
-                &mut renderer,
+                renderer,
                 capture,
                 &mut level_rx,
                 LiveScreen {
-                    ctx: &ctx,
+                    ctx,
                     title: &title_for_ui,
                     live_transcribe,
                     progress: &progress_ui,
@@ -306,7 +480,7 @@ async fn run_meeting_capture_flow(
         match loop_res {
             Err(err) => {
                 pipeline.stop().await?;
-                return Err(err);
+                Err(err)
             }
             Ok(LiveRecordingResult::Discarded) => {
                 let _ = pipeline.stop().await;
@@ -316,7 +490,7 @@ async fn run_meeting_capture_flow(
                 if !mode.json && !mode.plain {
                     eprintln!("{}", style::dim(ui.color, "Meeting recording discarded."));
                 }
-                return Ok(());
+                Ok(Transcript::Ended)
             }
             Ok(LiveRecordingResult::Finished { capture, bookmarks }) => {
                 metrics.audio_secs = Some(capture.active_secs);
@@ -324,7 +498,7 @@ async fn run_meeting_capture_flow(
                 let mut tick = 0usize;
                 let (finished, drain_cancelled) = pipeline
                     .finish(
-                        &session,
+                        session,
                         capture,
                         bookmarks,
                         cfg.meeting.max_duration_secs,
@@ -338,7 +512,7 @@ async fn run_meeting_capture_flow(
                             let frame = render_meeting_transcribing_frame(
                                 Progress {
                                     tick,
-                                    model: asr.model(),
+                                    model: self.asr.model(),
                                     elapsed: drain_t0.elapsed(),
                                 },
                                 p.chunks_transcribed + p.chunks_silent,
@@ -351,7 +525,7 @@ async fn run_meeting_capture_flow(
                         },
                     )
                     .await?;
-                record = finished;
+                *record = finished;
 
                 if drain_cancelled {
                     renderer.clear()?;
@@ -363,60 +537,100 @@ async fn run_meeting_capture_flow(
                             record.id
                         );
                     }
-                    return Ok(());
+                    return Ok(Transcript::Ended);
                 }
 
                 // Transcribe any Pending chunks (`--no-live-transcribe`) or retry any Failed chunks once.
                 let extra_asr_t0 = Instant::now();
                 let cancelled = transcribe_pending_or_failed_chunks(
-                    &mut renderer,
-                    &asr,
-                    &session,
-                    &mut record,
-                    &ctx,
+                    renderer,
+                    self.chunk_asr(),
+                    session,
+                    record,
+                    ctx,
                     ui,
                 )
                 .await?;
                 if cancelled {
                     renderer.clear()?;
                     guard.restore();
-                    session.save(&record)?;
+                    session.save(record)?;
                     eprintln!(
                         "{} Cancelled during transcription. Resume with `taskvoice meeting reprocess {}`.",
                         style::amber(ui.color, "⚠"),
                         record.id
                     );
-                    return Ok(());
+                    return Ok(Transcript::Ended);
                 }
 
                 let live_asr_ms = progress_ui.lock().map(|g| g.total_asr_ms).unwrap_or(0);
                 let post_asr_ms = extra_asr_t0.elapsed().as_millis() as u64;
                 metrics.ms.asr = Some(live_asr_ms.saturating_add(post_asr_ms));
 
-                finalize_chunks_and_cleanup(&session, &mut record, keep_audio)?;
+                finalize_chunks_and_cleanup(session, record, keep_audio)?;
+                Ok(Transcript::Ready)
             }
         }
     }
+}
 
-    // Summary, Markdown note, Review and commit.
-    let options = SummaryOptions {
-        title_hint: args.title.as_deref(),
-        explicit_output: args.output.as_deref(),
-        no_tasks: args.no_tasks,
-        log_summary: args.log_summary,
-        recommit: false,
-        save_on_cancel: true,
-    };
-    SummaryRun {
-        request,
-        output,
-        session: &session,
-        ctx: &ctx,
-        llm: &llm,
-        tw: TaskwarriorClient::default(),
+/// What `meeting --system-audio` says before it opens anything: the others in a call will be in
+/// the recording, so they should know and agree.
+fn system_audio_reminder(color: bool) -> String {
+    format!(
+        "{} Recording what this computer plays as well as your microphone: the other people in the call will be in the recording. Tell them, and record only with their consent.",
+        style::amber(color, "⚠")
+    )
+}
+
+/// The context of the workspace a meeting was recorded in (`source_cwd`) when it still exists, so
+/// reprocessing from another repository uses the meeting's own vocabulary and `meetings_dir`.
+fn origin_context(
+    cfg: &Config,
+    cwd: &Path,
+    state_dir: &Path,
+    record: &MeetingRecord,
+) -> ResolvedContext {
+    let source_cwd = record.source_cwd.as_deref().filter(|p| p.is_dir());
+    let mut origin_cfg = cfg.clone();
+    if record.project.is_none() || source_cwd.is_none() {
+        // A global origin stays global. A missing workspace must not borrow this repository.
+        origin_cfg.behavior.auto_detect_repo = false;
     }
-    .finish(&mut renderer, &mut guard, &mut record, options, metrics)
-    .await
+    resolve_context(
+        &origin_cfg,
+        source_cwd.unwrap_or(cwd),
+        state_dir,
+        record.project.as_deref(),
+        false,
+        false,
+    )
+}
+
+/// Why `meeting reprocess --section` cannot run on `record`: the other sections would no longer
+/// match a changed transcript or header, and there must be a summary to change.
+fn check_section_reprocess(record: &MeetingRecord, changes_project: bool) -> anyhow::Result<()> {
+    let id = &record.id;
+    if changes_project {
+        bail!(
+            "`--project` and `--no-project` change the note's header, which `--section` keeps; run `taskvoice meeting reprocess {id}` without `--section`"
+        );
+    }
+    if record
+        .chunks
+        .iter()
+        .any(|c| matches!(c.status, ChunkStatus::Pending | ChunkStatus::Failed))
+    {
+        bail!(
+            "meeting `{id}` has audio that is not transcribed yet, which would change every section; run `taskvoice meeting reprocess {id}` without `--section` first"
+        );
+    }
+    if !analysis::has_prior_good_summary(record) {
+        bail!(
+            "meeting `{id}` has no summary to change; run `taskvoice meeting reprocess {id}` without `--section` first"
+        );
+    }
+    Ok(())
 }
 
 async fn run_meeting_reprocess(
@@ -441,6 +655,33 @@ async fn run_meeting_reprocess(
     let lookup_ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let lookup_scope = lookup_ctx.query_scope(args.all)?.project();
     let (session, mut record) = lock_selected(state_dir, &args.id, lookup_scope)?;
+    if let Some(section) = args.section {
+        check_section_reprocess(&record, explicit_project.is_some() || no_project)?;
+        let section = NoteSection::from(section);
+        let ctx = origin_context(cfg, cwd, state_dir, &record);
+        ctx.ensure_query_scope(false)?;
+        emit_context_warning(&ctx, mode, ui);
+        metrics.project = ctx.project.clone();
+        if let Some(inst) = explicit_instructions
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            record.instructions = Some(inst.to_string());
+        }
+        let (_, llm) = meeting_clients(cfg)?;
+        let mut renderer = InlineRenderer::new(ui);
+        let mut guard = TerminalGuard::enter(ui)?;
+        return SummaryRun {
+            request,
+            output,
+            session: &session,
+            ctx: &ctx,
+            llm: &llm,
+            tw: TaskwarriorClient::default(),
+        }
+        .regenerate_section(&mut renderer, &mut guard, &mut record, section, metrics)
+        .await;
+    }
     if args.recommit && record.progress.pending_retry {
         bail!(
             "meeting `{}` has tasks awaiting retry. Resolve them with `taskvoice retry` before using `--recommit`",
@@ -458,22 +699,7 @@ async fn run_meeting_reprocess(
         record.project = Some(clean);
     }
 
-    // Resolve context in the originating workspace (`source_cwd`) when it still exists, so
-    // reprocessing from another repository uses the meeting's own vocabulary and `meetings_dir`.
-    let source_cwd = record.source_cwd.as_deref().filter(|p| p.is_dir());
-    let mut origin_cfg = cfg.clone();
-    if record.project.is_none() || source_cwd.is_none() {
-        // A global origin stays global. A missing workspace must not borrow this repository.
-        origin_cfg.behavior.auto_detect_repo = false;
-    }
-    let ctx = resolve_context(
-        &origin_cfg,
-        source_cwd.unwrap_or(cwd),
-        state_dir,
-        record.project.as_deref(),
-        false,
-        false,
-    );
+    let ctx = origin_context(cfg, cwd, state_dir, &record);
     ctx.ensure_query_scope(false)?;
     emit_context_warning(&ctx, mode, ui);
     metrics.project = ctx.project.clone();
@@ -506,7 +732,7 @@ async fn run_meeting_reprocess(
         let asr_t0 = Instant::now();
         let cancelled = transcribe_pending_or_failed_chunks(
             &mut renderer,
-            &asr,
+            ChunkAsr::new(cfg, &asr),
             &session,
             &mut record,
             &ctx,

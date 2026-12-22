@@ -24,7 +24,10 @@ fn commands_without_a_terminal_do_not_run_tput() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     for args in [
         &["status", "--oneline"][..],
         &["status", "--json"],
@@ -43,7 +46,10 @@ fn a_repeated_status_in_the_cooldown_runs_neither_git_nor_task() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     env.task(&["add", "project:paper.ablation", "--", "Rerun the baseline"]);
     let status = |dir: &std::path::Path, extra: &[&str]| {
         let mut cmd = without_terminal(&env);
@@ -84,7 +90,10 @@ fn only_findings_read_the_commit_for_their_git_annotation() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let head = String::from_utf8(
         Command::new("git")
             .args(["rev-parse", "--short", "HEAD"])
@@ -129,12 +138,14 @@ fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
-    use std::time::Duration;
     if !task_installed() {
         return;
     }
     // The repository's `.taskvoice.toml` asks for a mirror in `.taskvoice/TASKS.md`.
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let gate = env.state_dir.join("release-mirror");
     let real = String::from_utf8(
         Command::new("sh")
@@ -149,7 +160,7 @@ fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = status:pending ]; then\n    n=0; while [ ! -e '{gate}' ] && [ $n -lt 500 ]; do sleep 0.02; n=$((n+1)); done\n  fi\ndone\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = status:pending ]; then\n    n=0; while [ ! -e '{gate}' ] && [ $n -lt 6000 ]; do sleep 0.02; n=$((n+1)); done\n  fi\ndone\nexec '{real}' \"$@\"\n",
             gate = gate.display(),
             real = real.trim()
         ),
@@ -171,7 +182,9 @@ fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
             let _ = tx.send(line.unwrap());
         }
     });
-    let receipt = rx.recv_timeout(Duration::from_secs(5));
+    // The stand-in holds the mirror far longer than this wait, so a receipt printed after the
+    // mirror cannot arrive in time.
+    let receipt = rx.recv_timeout(support::wait::PATIENCE);
     std::fs::write(&gate, "").unwrap();
     let receipt = receipt.expect("the receipt arrives while the mirror is still waiting");
     assert!(receipt.contains("Check the receipt order"), "{receipt}");
@@ -189,7 +202,10 @@ fn new_tasks_and_findings_are_written_with_their_notes_by_one_task_run() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     // `--global` must still keep Taskwarrior's default project away, as `project:` did.
     writeln!(
         OpenOptions::new().append(true).open(&env.taskrc).unwrap(),
@@ -297,4 +313,36 @@ fn new_tasks_and_findings_are_written_with_their_notes_by_one_task_run() {
 
     let global = find("Renew the lab license");
     assert!(global.get("project").is_none(), "{global}");
+}
+
+/// Without a configuration file, Taskwarrior 2.x creates a sample one and a data folder when told
+/// not to ask (`rc.confirmation=no`), where 3.x refuses. Every call then leaves that switch out,
+/// so both refuse, nothing is created, and the command says what to do.
+#[test]
+fn a_missing_taskwarrior_configuration_is_reported_and_never_created() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let missing = env.repo.join("no-such-taskrc");
+    for args in [
+        &["status", "--json"][..],
+        &["add", "--", "Email the reviewers"],
+    ] {
+        let mut cmd = without_terminal(&env);
+        let log = env.log_subprocesses(&mut cmd, &["task"]);
+        let out = cmd.env("TASKRC", &missing).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} {out:?}");
+        assert!(stderr.contains("run `task` once"), "{args:?}: {stderr}");
+        assert!(!missing.exists(), "{args:?} created the configuration file");
+        let calls = log.calls("task");
+        assert!(!calls.is_empty(), "{args:?}");
+        for call in calls {
+            assert!(!call.contains("rc.confirmation=no"), "{args:?}: {call}");
+        }
+    }
 }

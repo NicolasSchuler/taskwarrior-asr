@@ -3,6 +3,9 @@
 use super::presentation::{
     render_meeting_review_header, render_meeting_summarizing_frame, render_meeting_summary_card,
 };
+use super::sections::NoteSection;
+use super::speakers::keep_supported_names;
+use super::timestamps::{KnownTimes, attach_decision_times};
 use super::{AnalysisStatus, MeetingRecord, MeetingStatus, SessionLock, notes};
 use crate::application::review::{ReviewDecision, review_items_interactive};
 use crate::application::workspace::PrefetchedWorkspace;
@@ -117,6 +120,29 @@ impl SummaryRun<'_> {
         options: &SummaryOptions<'_>,
         metrics: &mut RunMetrics,
     ) -> anyhow::Result<Option<Analyzed>> {
+        let Some((outcome, workspace)) = self
+            .summarize(renderer, guard, record, options, metrics)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let model_error = apply_outcome(renderer, guard, record, outcome, metrics)?;
+        Ok(Some(Analyzed {
+            workspace,
+            model_error,
+        }))
+    }
+
+    /// Fetch the workspace and ask the model for the summary while showing progress; `None` when
+    /// the user cancelled (the session is saved when `options.save_on_cancel`).
+    async fn summarize(
+        &self,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        options: &SummaryOptions<'_>,
+        metrics: &mut RunMetrics,
+    ) -> anyhow::Result<Option<(MeetingAnalysisOutcome, PrefetchedWorkspace)>> {
         let cfg = self.request.cfg;
         let CaptureOutput { mode, ui, .. } = self.output;
         let Self {
@@ -224,62 +250,7 @@ impl SummaryRun<'_> {
         // Release the future's borrow of `record.transcript` before the record is updated below.
         drop(fut);
         metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
-
-        let had_prior_good_summary = has_prior_good_summary(record);
-        let mut model_error = None;
-
-        let (analysis, llm_warning) = match outcome {
-            MeetingAnalysisOutcome::Analyzed {
-                analysis,
-                repaired,
-                map_reduced: _,
-                usage,
-            } => {
-                metrics.llm_repaired = repaired;
-                metrics.prompt_tokens = usage.prompt_tokens;
-                metrics.completion_tokens = usage.completion_tokens;
-                if record.status != MeetingStatus::PartialAsrError {
-                    record.status = MeetingStatus::Summarized;
-                }
-                record.progress.analysis = Some(AnalysisStatus::Summarized);
-                (analysis, None)
-            }
-            MeetingAnalysisOutcome::Fallback {
-                analysis,
-                warning,
-                usage,
-                error,
-            } => {
-                metrics.llm_fallback = true;
-                metrics.prompt_tokens = usage.prompt_tokens;
-                metrics.completion_tokens = usage.completion_tokens;
-                if had_prior_good_summary {
-                    // An LLM outage during reprocess keeps the previous summary and Markdown note.
-                    renderer.clear()?;
-                    guard.restore();
-                    return Err(anyhow::Error::new(error).context(
-                        "reprocess aborted; preserved previous summary and Markdown export intact",
-                    ));
-                }
-                if record.status != MeetingStatus::PartialAsrError {
-                    record.status = MeetingStatus::LlmFallback;
-                }
-                record.progress.analysis = Some(AnalysisStatus::Fallback);
-                model_error = Some(error);
-                (analysis, Some(warning))
-            }
-        };
-
-        record.title = analysis.title.clone();
-        if let Some(ref w) = llm_warning {
-            record.add_warning(w);
-        }
-        record.analysis = Some(analysis);
-        record.updated_at = Utc::now();
-        Ok(Some(Analyzed {
-            workspace: prefetched,
-            model_error,
-        }))
+        Ok(Some((outcome, prefetched)))
     }
 
     /// Analyze, write the note, show the summary, then offer the proposed tasks in Review and
@@ -364,7 +335,10 @@ impl SummaryRun<'_> {
                 md_path: &md_path,
             };
             match self.review_and_commit(renderer, guard, record, reviewing, &mut metrics)? {
-                Reviewed::Committed(batch) => Some(batch),
+                Reviewed::Committed(batch) => {
+                    self.note_saved_tasks(record, &md_path);
+                    Some(batch)
+                }
                 Reviewed::Skipped => None,
                 Reviewed::Stopped => return Ok(()),
                 Reviewed::Failed {
@@ -383,7 +357,7 @@ impl SummaryRun<'_> {
             }
         } else {
             guard.restore();
-            self.notify_summary(record, &md_path, unsummarized.as_ref());
+            self.notify_summary(record, unsummarized.as_ref());
             None
         };
         self.conclude(
@@ -393,6 +367,134 @@ impl SummaryRun<'_> {
             unsummarized,
             metrics,
         )
+    }
+
+    /// Ask the model again and replace one section of the meeting's own note and the same part of
+    /// the stored analysis; the rest of both stays. Refused before the model is asked when the note
+    /// no longer clearly has that section, and with nothing changed when the model gives no
+    /// summary. Writes no tasks.
+    pub(super) async fn regenerate_section(
+        self,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        section: NoteSection,
+        mut metrics: RunMetrics,
+    ) -> anyhow::Result<()> {
+        let CaptureRequest { cfg, state_dir, .. } = self.request;
+        let CaptureOutput { mode, ui, .. } = self.output;
+        let id = record.id.clone();
+        let path = record
+            .markdown_path
+            .clone()
+            .filter(|path| path.is_absolute())
+            .with_context(|| {
+                format!("meeting `{id}` has no note to change; run `taskvoice meeting reprocess {id}` without `--section`")
+            })?;
+        let edit = notes::SectionEdit {
+            section,
+            had_content: !notes::render_section(record, section, notes::NoteView::own(true))
+                .is_empty(),
+        };
+        notes::check_section(self.session, record, &path, edit)?;
+
+        let options = SummaryOptions {
+            title_hint: None,
+            explicit_output: None,
+            no_tasks: true,
+            log_summary: false,
+            recommit: false,
+            save_on_cancel: false,
+        };
+        let Some((outcome, _workspace)) = self
+            .summarize(renderer, guard, record, &options, &mut metrics)
+            .await?
+        else {
+            return Ok(());
+        };
+        renderer.clear()?;
+        guard.restore();
+        let fresh = match outcome {
+            MeetingAnalysisOutcome::Analyzed {
+                mut analysis,
+                repaired,
+                usage,
+                ..
+            } => {
+                metrics.llm_repaired = repaired;
+                metrics.prompt_tokens = usage.prompt_tokens;
+                metrics.completion_tokens = usage.completion_tokens;
+                attach_decision_times(
+                    &mut analysis,
+                    &KnownTimes::of(&record.transcript, &record.bookmarks),
+                );
+                analysis
+            }
+            MeetingAnalysisOutcome::Fallback { error, usage, .. } => {
+                metrics.llm_fallback = true;
+                metrics.prompt_tokens = usage.prompt_tokens;
+                metrics.completion_tokens = usage.completion_tokens;
+                record_perf(
+                    state_dir,
+                    cfg.behavior.record_metrics,
+                    &metrics.into_record("llm_error"),
+                );
+                return Err(anyhow::Error::new(error).context(format!(
+                    "meeting `{id}`: no new {} section; the note and the session are unchanged",
+                    section.name()
+                )));
+            }
+        };
+        let mut updated = record.clone();
+        if let Some(stored) = updated.analysis.as_mut() {
+            section.replace_part(stored, fresh);
+        }
+        updated.updated_at = Utc::now();
+        notes::rewrite_section(self.session, &updated, &path, edit)?;
+        *record = updated;
+        self.session.save(record).with_context(|| {
+            format!("the note was updated but meeting `{id}` could not be saved; run the same command again")
+        })?;
+
+        if mode.json {
+            let doc = json!({
+                "meeting": record,
+                "markdown_path": path,
+                "committed_batch": null,
+                "section": section.name(),
+            });
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string_pretty(&doc)?
+            )?;
+        } else {
+            let rendered = notes::render_section(record, section, notes::NoteView::own(true));
+            let heading = section.heading().trim_start_matches("## ");
+            let what = if rendered.is_empty() {
+                format!("Removed {heading}, now empty, from")
+            } else {
+                format!("Rewrote {heading} in")
+            };
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "{} {what} {}; the rest of the note is unchanged.",
+                style::green(ui.stdout_color, "✓"),
+                path.display()
+            )?;
+            if !rendered.is_empty() {
+                write!(out, "\n{}", rendered.trim_end())?;
+                writeln!(out)?;
+            }
+        }
+        crate::shutdown::mark_work_completed();
+        record_perf(
+            state_dir,
+            cfg.behavior.record_metrics,
+            &metrics.into_record("ok"),
+        );
+        Ok(())
     }
 
     /// Warn about earlier commits that still need attention, write the Markdown note and save the
@@ -607,28 +709,31 @@ impl SummaryRun<'_> {
         Ok(Reviewed::Committed(batch))
     }
 
+    /// Mark in the note which proposals were saved as which tasks; say so on stderr when the note
+    /// cannot be updated (the tasks and the session are saved either way).
+    fn note_saved_tasks(&self, record: &MeetingRecord, md_path: &Path) {
+        if let Err(err) = notes::update_saved_tasks(self.session, record, md_path) {
+            eprintln!(
+                "{} The meeting note does not show which tasks were saved: {err:#}",
+                style::amber(self.output.ui.color, "⚠")
+            );
+        }
+    }
+
     /// Notify that the summary was saved (or why there is none) when no tasks are reviewed.
-    fn notify_summary(
-        &self,
-        record: &MeetingRecord,
-        md_path: &Path,
-        unsummarized: Option<&ModelUnavailable>,
-    ) {
-        let body = match unsummarized {
-            Some(failure) => format!(
-                "{}: no summary. Transcript saved to {} (run `taskvoice meeting reprocess {}`)",
-                failure.error.summary(),
-                md_path.display(),
-                record.id
-            ),
-            None => format!("Saved summary to {}", md_path.display()),
-        };
+    fn notify_summary(&self, record: &MeetingRecord, unsummarized: Option<&ModelUnavailable>) {
         // The title comes from what was said: shown only with `behavior.notify_task_text`.
-        let title = if self.request.cfg.behavior.notify_task_text {
-            format!("taskvoice meeting · {}", record.title)
-        } else {
-            "taskvoice meeting · saved".to_string()
-        };
+        let shown_title = self
+            .request
+            .cfg
+            .behavior
+            .notify_task_text
+            .then_some(record.title.as_str());
+        let (title, body) = summary_notification(
+            &record.id,
+            shown_title,
+            unsummarized.map(|failure| &failure.error),
+        );
         send_notification(self.output.notify_enabled, &title, &body);
     }
 
@@ -706,6 +811,9 @@ impl SummaryRun<'_> {
         record.record_committed(&committed);
         record.updated_at = Utc::now();
         let session_saved = session.save(record);
+        if !committed.is_empty() {
+            self.note_saved_tasks(record, md_path);
+        }
 
         metrics.items = committed.len();
         let outcome = if committed.is_empty() {
@@ -756,12 +864,111 @@ impl SummaryRun<'_> {
             Ok(()) if committed.is_empty() => format!(
                 "meeting `{id}`: no tasks were committed; the summary is saved (run `taskvoice meeting reprocess {id}` to propose the tasks again)"
             ),
-            Ok(()) => format!(
-                "meeting `{id}`: {n} task(s) were committed and recorded in the session, so `taskvoice meeting reprocess {id}` will not create them again"
-            ),
+            Ok(()) => {
+                let (tasks, were, them) = if n == 1 {
+                    ("task", "was", "it")
+                } else {
+                    ("tasks", "were", "them")
+                };
+                format!(
+                    "meeting `{id}`: {n} {tasks} {were} committed and recorded in the session, so `taskvoice meeting reprocess {id}` will not create {them} again"
+                )
+            }
         };
         anyhow::Error::new(failure).context(recovery)
     }
+}
+
+/// The notification that meeting `id` has its summary saved, or why it has none. It names the
+/// meeting by its ID: notifications can be seen by others and kept in the system's history, so
+/// the note's file name (made from the title) stays out, and the title shows only as
+/// `shown_title`, given with `behavior.notify_task_text`.
+pub(super) fn summary_notification(
+    id: &str,
+    shown_title: Option<&str>,
+    model_error: Option<&LlmError>,
+) -> (String, String) {
+    let body = match model_error {
+        Some(error) => format!(
+            "{}: no summary. Transcript saved (run `taskvoice meeting reprocess {id}`)",
+            error.summary()
+        ),
+        None => format!("Summary saved (`taskvoice meeting show {id}`)"),
+    };
+    let title = match shown_title {
+        Some(title) => format!("taskvoice meeting · {title}"),
+        None => "taskvoice meeting".to_string(),
+    };
+    (title, body)
+}
+
+/// Record the model's outcome in `record`: its analysis (or the fallback), title, status and
+/// warning. Returns why the model produced no summary, if it did not; an outage while
+/// reprocessing a meeting that already has a good summary is an error that keeps the old one.
+fn apply_outcome(
+    renderer: &mut InlineRenderer,
+    guard: &mut TerminalGuard,
+    record: &mut MeetingRecord,
+    outcome: MeetingAnalysisOutcome,
+    metrics: &mut RunMetrics,
+) -> anyhow::Result<Option<LlmError>> {
+    let had_prior_good_summary = has_prior_good_summary(record);
+    let mut model_error = None;
+
+    let (analysis, llm_warning) = match outcome {
+        MeetingAnalysisOutcome::Analyzed {
+            mut analysis,
+            repaired,
+            map_reduced: _,
+            usage,
+        } => {
+            attach_decision_times(
+                &mut analysis,
+                &KnownTimes::of(&record.transcript, &record.bookmarks),
+            );
+            keep_supported_names(&mut analysis, &record.chunks, &record.attendees);
+            metrics.llm_repaired = repaired;
+            metrics.prompt_tokens = usage.prompt_tokens;
+            metrics.completion_tokens = usage.completion_tokens;
+            if record.status != MeetingStatus::PartialAsrError {
+                record.status = MeetingStatus::Summarized;
+            }
+            record.progress.analysis = Some(AnalysisStatus::Summarized);
+            (analysis, None)
+        }
+        MeetingAnalysisOutcome::Fallback {
+            analysis,
+            warning,
+            usage,
+            error,
+        } => {
+            metrics.llm_fallback = true;
+            metrics.prompt_tokens = usage.prompt_tokens;
+            metrics.completion_tokens = usage.completion_tokens;
+            if had_prior_good_summary {
+                // An LLM outage during reprocess keeps the previous summary and Markdown note.
+                renderer.clear()?;
+                guard.restore();
+                return Err(anyhow::Error::new(error).context(
+                    "reprocess aborted; preserved previous summary and Markdown export intact",
+                ));
+            }
+            if record.status != MeetingStatus::PartialAsrError {
+                record.status = MeetingStatus::LlmFallback;
+            }
+            record.progress.analysis = Some(AnalysisStatus::Fallback);
+            model_error = Some(error);
+            (analysis, Some(warning))
+        }
+    };
+
+    record.title = analysis.title.clone();
+    if let Some(ref w) = llm_warning {
+        record.add_warning(w);
+    }
+    record.analysis = Some(analysis);
+    record.updated_at = Utc::now();
+    Ok(model_error)
 }
 
 /// Only a successful analysis can justify proposing any tasks, including a summary finding.

@@ -99,7 +99,9 @@ fn sha256_hex(text: &str) -> String {
 /// byte for byte the text that was written out by hand before (these are the SHA-256 digests of
 /// that text), so servers that cache the prompt prefix and the model see no change. Changing a
 /// prompt on purpose means updating its digest here: the current digests include the rule that
-/// keeps descriptions in the language of the input (FEAT-25).
+/// keeps descriptions in the language of the input (FEAT-25), and the meeting prompt the rule that
+/// starts a decision with the recording time the transcript marks (P12) and the `speakers` that
+/// name speaker labels after attendees (FEAT-24).
 #[test]
 fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
@@ -121,7 +123,7 @@ fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     );
     assert_eq!(
         sha256_hex(&STATIC_MEETING_SYSTEM_PROMPT),
-        "23ede0df4f07456cb92a4349db01d917458318a8d8dca51166cdd1665bca988a"
+        "84a696afe33d6cc347a018b320453f9a65d0f1f9a22479ae8a6459c753a7ce5d"
     );
 }
 
@@ -1463,8 +1465,31 @@ async fn a_connection_broken_mid_stream_is_an_interrupted_answer() {
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        let mut request = vec![0u8; 64 * 1024];
-        let _ = socket.read(&mut request).unwrap();
+        // Read the whole request: closing a socket with unread input resets the connection,
+        // which can throw away the answer before the client has read it.
+        let mut request = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request);
+            let Some(end) = text.find("\r\n\r\n") else {
+                assert!(n > 0, "the request ended early");
+                continue;
+            };
+            let length: usize = text[..end]
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+            assert!(n > 0, "the request ended early");
+        }
         let event = format!(
             "data: {}\n\n",
             json!({"choices": [{"delta": {"content": "- Send"}}]})
@@ -1474,7 +1499,6 @@ async fn a_connection_broken_mid_stream_is_an_interrupted_answer() {
         socket.write_all(head.as_bytes()).unwrap();
         socket.write_all(chunk.as_bytes()).unwrap();
         socket.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
         // Dropped without the closing chunk.
     });
     let client = LlmClient::new(LlmConfig {

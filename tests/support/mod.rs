@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 pub mod git;
+pub mod net;
+pub mod wait;
 
 use serde_json::Value;
 use std::fs;
@@ -12,6 +14,16 @@ use tempfile::TempDir;
 
 fn taskvoice_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_taskvoice"))
+}
+
+/// Panic with the operating system's error unless a C library call (`openpty`, `kill`, ...)
+/// returned 0. Call it straight after the call, before anything else can change `errno`.
+#[cfg(unix)]
+#[track_caller]
+pub fn assert_os_ok(result: i32, call: &str) {
+    if result != 0 {
+        panic!("{call} failed: {}", std::io::Error::last_os_error());
+    }
 }
 
 pub fn task_installed() -> bool {

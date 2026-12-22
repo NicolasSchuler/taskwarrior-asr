@@ -781,7 +781,7 @@ mod tests {
         let data = tmp.path().join("data");
         let taskrc = tmp.path().join("taskrc");
         fs::create_dir_all(&data).unwrap();
-        fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+        crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
 
         let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
         tw.commit_item(

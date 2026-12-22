@@ -7,7 +7,8 @@
 //!   and hotkey); `max_duration` bounds its memory.
 //! - [`ChunkedAudioCapture`] is for meetings: it cuts the stream into silence-aligned chunks and
 //!   hands each to a consumer (the meeting spooler) through a bounded channel, so memory stays
-//!   bounded however long the meeting runs.
+//!   bounded however long the meeting runs. With `meeting --system-audio`, `mix` (private) adds
+//!   what the computer plays from a second stream, with the microphone as the clock.
 //! - The WAV and DSP helpers ([`encode_mono_wav_i16`], [`wav::resample_linear`],
 //!   [`split_wav_file_into_chunks`], ...) are pure functions on samples and bytes.
 //!
@@ -27,15 +28,16 @@ mod device;
 #[path = "audio/no_device.rs"]
 mod device;
 pub(crate) mod endpoint;
+mod mix;
 pub(crate) mod speech;
 mod wav;
 
 pub use capture::{
     AudioCapture, AudioCaptureResult, AudioLevel, MicProbe, RawCapturedAudio, probe_microphone,
 };
-pub use chunks::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary};
 #[cfg(test)]
-pub(crate) use chunks::{RawAudioChunk, chunk_channel};
+pub(crate) use chunks::chunk_channel;
+pub use chunks::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary, RawAudioChunk};
 pub use device::list_input_devices;
 pub use wav::{
     encode_mono_wav_i16, is_wav_bytes, is_wav_file, load_audio_file, load_speech_file,
@@ -97,4 +99,9 @@ pub enum AudioError {
     /// This build has no microphone support (built without the `microphone` feature).
     #[error("this taskvoice was built without microphone support")]
     NoMicrophoneSupport,
+
+    /// What the computer plays cannot be recorded with the device chosen or found
+    /// (`meeting --system-audio`).
+    #[error("cannot record what the computer plays: {0}")]
+    SystemAudio(String),
 }

@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
+use support::wait::PATIENCE;
 use support::{IsolatedEnv, task_installed};
 
 struct Terminal {
@@ -48,13 +49,11 @@ impl Terminal {
                 &raw mut size,
             )
         };
-        assert_eq!(result, 0);
+        support::assert_os_ok(result, "openpty");
         for fd in [master, slave] {
             // SAFETY: both descriptors were just returned by openpty and are open.
-            assert_eq!(
-                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
-                0
-            );
+            let result = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            support::assert_os_ok(result, "fcntl(FD_CLOEXEC)");
         }
         // SAFETY: successful openpty gives ownership of two separate descriptors.
         let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
@@ -129,7 +128,7 @@ impl Terminal {
     fn wait_until(&mut self, needle: &str) -> String {
         let mut output = Vec::new();
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(8) {
+        while start.elapsed() < PATIENCE {
             let mut fd = libc::pollfd {
                 fd: self.master().as_raw_fd(),
                 events: libc::POLLIN,
@@ -210,10 +209,8 @@ impl Terminal {
         // SAFETY: an all-zero termios is a valid out-parameter for tcgetattr.
         let mut attrs: libc::termios = unsafe { std::mem::zeroed() };
         // SAFETY: the master descriptor is open and `attrs` is writable for the call.
-        assert_eq!(
-            unsafe { libc::tcgetattr(self.master().as_raw_fd(), &mut attrs) },
-            0
-        );
+        let result = unsafe { libc::tcgetattr(self.master().as_raw_fd(), &mut attrs) };
+        support::assert_os_ok(result, "tcgetattr");
         attrs.c_lflag & (libc::ICANON | libc::ECHO) == (libc::ICANON | libc::ECHO)
     }
 
@@ -242,7 +239,7 @@ impl Terminal {
                 return (status, String::from_utf8_lossy(&output).into_owned());
             }
             assert!(
-                start.elapsed() < Duration::from_secs(8),
+                start.elapsed() < PATIENCE,
                 "child did not exit: {:?}",
                 String::from_utf8_lossy(&output)
             );
@@ -256,10 +253,7 @@ impl Terminal {
                 return status;
             }
             self.drain(Duration::from_millis(10));
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "child ignored termination"
-            );
+            assert!(start.elapsed() < PATIENCE, "child did not exit");
         }
     }
 }
@@ -354,12 +348,18 @@ fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
     term.wait_until("s save for later");
     term.master().write_all(b"\r").unwrap();
-    let notice = "LLM unreachable (127.0.0.1:9): kept your words as one task · [e] edit";
-    let screen = term.wait_until(notice);
+    let notice = format!(
+        "LLM unreachable ({}): kept your words as one task · [e] edit",
+        support::net::unreachable_addr()
+    );
+    let screen = term.wait_until(&notice);
     assert!(!screen.contains("LLM structuring failed"), "{screen:?}");
     assert!("  ⚠ ".chars().count() + notice.chars().count() <= 80);
     term.master().write_all(b"\r").unwrap();
@@ -379,11 +379,17 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
     let screen = term.wait_until("Esc discard");
     assert!(
-        screen.contains("LLM unreachable (127.0.0.1:9): your words are not structured"),
+        screen.contains(&format!(
+            "LLM unreachable ({}): your words are not structured",
+            support::net::unreachable_addr()
+        )),
         "{screen}"
     );
     term.master().write_all(b"s").unwrap();
@@ -675,12 +681,10 @@ fn termination_at_plain_review_preserves_the_saved_capture() {
     let frame = term.wait_until("Commit?");
     assert!(frame.contains("Proposed 1 item:"), "{frame}");
     // SAFETY: signal only our unreaped child.
-    assert_eq!(
-        unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) },
-        0
-    );
-    std::thread::sleep(Duration::from_millis(150));
-    let _ = term.master().write_all(b"\n");
+    let result = unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) };
+    support::assert_os_ok(result, "kill");
+    // The prompt notices the signal by itself; no key is sent, since a key that arrived before
+    // the signal was handled would answer the prompt.
     assert_eq!(term.wait_exit().code(), Some(1));
     assert!(path.exists());
     assert!(env.export().is_empty());
@@ -739,19 +743,15 @@ fn cancel_after_review_while_waiting_for_the_history_lock() {
     let guard = File::create(env.state_dir.join("history.lock")).unwrap();
     guard.lock().unwrap();
     let mut term = Terminal::launch(env.cmd().args(["retry", "--yes", "--json"]));
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !queue.join("locked.items.json.committing").exists() {
-        assert!(Instant::now() < deadline, "retry did not claim input");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let claimed = queue.join("locked.items.json.committing");
+    support::wait::wait_until("retry to claim the saved capture", || claimed.exists());
     // SAFETY: this PID belongs to our unreaped child.
-    assert_eq!(
-        unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) },
-        0
-    );
-    std::thread::sleep(Duration::from_millis(200));
-    drop(guard);
+    let result = unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) };
+    support::assert_os_ok(result, "kill");
+    // The wait for the lock notices the signal by itself. The lock stays held until the command
+    // has ended, so nothing can have been committed after the signal.
     assert_eq!(term.wait_exit().code(), Some(1));
+    drop(guard);
     assert!(env.export().is_empty());
     assert!(path.exists());
 }
@@ -772,10 +772,8 @@ fn shrinking_the_terminal_prevents_completing_a_hidden_task() {
         ws_ypixel: 0,
     };
     // SAFETY: this is the test's own open PTY and a valid window size.
-    assert_eq!(
-        unsafe { libc::ioctl(term.master().as_raw_fd(), libc::TIOCSWINSZ, &size) },
-        0
-    );
+    let result = unsafe { libc::ioctl(term.master().as_raw_fd(), libc::TIOCSWINSZ, &size) };
+    support::assert_os_ok(result, "ioctl(TIOCSWINSZ)");
     term.wait_until("Enlarge terminal to act");
     term.master().write_all(b"dq").unwrap();
     assert!(term.wait_exit().success());
@@ -866,8 +864,10 @@ fn interactive_capture_asks_once_about_the_repository_text() {
     assert!(!last_body().contains("urgent"));
 }
 
-/// How long an interactive screen may take to end after its terminal closes.
-const HANG_UP_EXIT: Duration = Duration::from_secs(2);
+/// How long an interactive screen may take to end after its terminal closes. Generous for a loaded
+/// machine, yet below the 15 s an [`IsolatedEnv`] gives a server to answer: a progress screen that
+/// waited for its slow server instead of ending still fails.
+const HANG_UP_EXIT: Duration = Duration::from_secs(10);
 
 /// Run `args`, close the terminal once `shown` is on screen, and check the process ends promptly
 /// as stopped by a hang-up, with and without the PTY as its controlling terminal (only the former
@@ -995,7 +995,8 @@ fn a_termination_signal_restores_a_live_terminal() {
         term.wait_until("Revisit baseline");
         assert!(!term.in_line_mode(), "the view runs in raw mode");
         // SAFETY: signal only our unreaped child.
-        assert_eq!(unsafe { libc::kill(term.child.id() as i32, signal) }, 0);
+        let result = unsafe { libc::kill(term.child.id() as i32, signal) };
+        support::assert_os_ok(result, "kill");
         let status = term
             .exit_within(HANG_UP_EXIT)
             .expect("the view ignored the signal");
@@ -1062,7 +1063,10 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         )
         .mount(&llm)
         .await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
     tokio::task::block_in_place(|| {
         // The card, then Review of the proposed task.
@@ -1121,17 +1125,18 @@ fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
         std::thread::sleep(Duration::from_millis(60));
     }
     term.wait_until("Discard this capture? [y]");
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        !env.repo.join("editor-opened").exists(),
-        "a key reached Review"
-    );
     assert!(
         term.child.try_wait().unwrap().is_none(),
         "Review ended early"
     );
+    // Keys are handled in order: once `y` has discarded the capture, every key before it has
+    // been handled too.
     term.master().write_all(b"y").unwrap();
     assert!(term.wait_exit().success());
+    assert!(
+        !env.repo.join("editor-opened").exists(),
+        "a key reached Review"
+    );
     assert!(env.export().is_empty());
     assert!(path.exists(), "a discarded retry keeps its saved capture");
 }
@@ -1203,7 +1208,7 @@ fn an_answer_is_shown_while_it_arrives() {
         return;
     }
     let (url, release, server) = streaming_llm("<think>plan</think>- First line\n");
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &url);
+    let env = IsolatedEnv::new(&support::net::unreachable_url(), &url);
     let mut term = Terminal::launch(env.cmd().args(["ask", "what is due"]));
     let shown = term.wait_until("First line");
     assert!(
@@ -1233,7 +1238,7 @@ fn esc_stops_a_streamed_answer() {
         return;
     }
     let (url, release, server) = streaming_llm("- First line\n");
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &url);
+    let env = IsolatedEnv::new(&support::net::unreachable_url(), &url);
     let mut term = Terminal::launch(env.cmd().args(["ask", "what is due"]));
     term.wait_until("First line");
     term.master().write_all(b"\x1b").unwrap();
@@ -1468,7 +1473,10 @@ fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let entry = queue_in_inbox(
         &env,
         "20261222-093000-000-gggggg",
@@ -1520,6 +1528,74 @@ fn question_mark_shows_the_review_keys_and_the_next_key_only_closes_them() {
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(env.export().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shareable_copy_is_shown_before_it_is_written_and_only_y_writes_it() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": serde_json::json!({
+                    "title": "Design discussion",
+                    "summary": "We will meet next week.",
+                    "key_decisions": ["Ship the parser first"]
+                }).to_string()}}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
+    write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
+    tokio::task::block_in_place(|| {
+        let made = env
+            .cmd()
+            .args([
+                "meeting",
+                "--transcript",
+                "notes.txt",
+                "--no-tasks",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let made: serde_json::Value = serde_json::from_slice(&made.stdout).unwrap();
+        let id = made["meeting"]["id"].as_str().unwrap();
+        let shared = env.repo.join("shared.md");
+        let args = ["meeting", "share", "latest", "-o", "shared.md"];
+        for (answer, writes) in [(&b"n\n"[..], false), (&b"y\n"[..], true)] {
+            let mut term = Terminal::launch(env.cmd().args(args));
+            let frame = term.wait_until("[y/N]");
+            assert!(
+                frame.contains("exactly as it will be written")
+                    && frame.contains("Ship the parser first")
+                    && frame.contains("Write it to ")
+                    && frame.contains("paper-ablation/shared.md? [y/N]"),
+                "{frame}"
+            );
+            let preview = &frame[frame.find("# Design discussion").expect("preview")..];
+            assert!(!preview.contains(id), "{preview}");
+            term.master().write_all(answer).unwrap();
+            assert!(term.wait_exit().success());
+            assert_eq!(shared.exists(), writes, "{answer:?}");
+        }
+        assert!(
+            std::fs::read_to_string(&shared)
+                .unwrap()
+                .contains("- Ship the parser first\n")
+        );
+        std::fs::remove_file(&shared).unwrap();
+        assert_ends_when_the_terminal_closes(&env, &args, "[y/N]");
+        assert!(!shared.exists());
+    });
 }
 
 /// Taskwarrior's export form of a local date and time, as the commit stores it.
