@@ -69,6 +69,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `ask.context_chars` | Send more or less task data with an [`ask` question](daily-use.md#ask-questions): more covers more tasks, less answers sooner on a slow local model |
 | `llm.embedding_model` | Let `ask` find tasks and findings [by meaning](daily-use.md#search-by-meaning) with an embedding model on your LLM server (off by default) |
 | `audio.device` | Record from a microphone other than the system default |
+| `audio.stop_after_silence_secs` | End a recording by itself after this many seconds of quiet once you have spoken (off by default). See [Stop after silence](capture.md#stop-after-silence) |
 | `behavior.finding_tag` | Mark findings with another tag |
 | `behavior.inbox_tag` | Tag what unreviewed captures save, so you can check it later. See [Captures without review](capture.md#captures-without-review) |
 | `behavior.annotate_transcript` | Stop adding the raw transcript to new tasks and findings from captures |

@@ -50,6 +50,15 @@ A capture cannot delete tasks. Deletion requires confirmation in [Today or Triag
 - A recording stops on its own after `audio.max_duration_secs` seconds (default 600, or set `0` for no limit) and goes on to Review with a warning. Hotkey captures that hit the limit are committed directly.
 - If the state directory is writable, taskvoice saves the audio there before sending it. This can help you recover a failed capture. See [When something fails](undo-and-retry.md#when-something-fails).
 
+### Stop after silence
+
+Set `audio.stop_after_silence_secs` (for example `3`) to end a recording by itself once you have spoken and then stayed quiet that long; `taskvoice config set audio.stop_after_silence_secs 3` does it. It is off by default, and values below 2 seconds are raised to 2.
+
+- It starts counting only after it heard speech, so thinking before you speak never ends a recording.
+- Quiet means close to your room's own background level, so a soft voice keeps the recording going. In a room about as loud as your voice it never stops by itself.
+- For the last seconds the key hints are replaced by `Stopping in 3s`; speaking again, or pausing with <kbd>Space</kbd>, starts the count over.
+- It applies to `taskvoice`, `record` and the hotkey (which then stops without a second press). Spoken `ask` questions and meetings ignore it.
+
 ## Capture typed or piped text
 
 Use this in a terminal to skip transcription and open Review.

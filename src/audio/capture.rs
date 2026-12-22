@@ -59,6 +59,13 @@ pub struct AudioLevel {
     /// Peak amplitude in [0.0, 1.0].
     pub peak: f32,
     pub paused: bool,
+    /// How much input this block covers (about 1/30 s, depending on the device's buffers).
+    pub duration: Duration,
+}
+
+/// The length of `frames` frames at `rate` Hz.
+pub(super) fn frames_duration(frames: usize, rate: u32) -> Duration {
+    Duration::from_secs_f64(frames as f64 / f64::from(rate.max(1)))
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +192,7 @@ impl AudioCapture {
             limit_hit: Arc::clone(&limit_hit),
             first_audio_ms: Arc::clone(&first_audio_ms),
             peak_rms: Arc::clone(&peak_rms),
+            sample_rate: source_sample_rate,
             emit_interval_frames: ((source_sample_rate as f32) / 30.0).max(1.0) as usize,
             started_at,
             level_tx,
@@ -334,6 +342,8 @@ struct NoteCallback {
     limit_hit: Arc<AtomicBool>,
     first_audio_ms: Arc<AtomicU64>,
     peak_rms: Arc<Mutex<f32>>,
+    /// The device's sample rate, for the length of each level block.
+    sample_rate: u32,
     emit_interval_frames: usize,
     started_at: Instant,
     level_tx: mpsc::UnboundedSender<AudioLevel>,
@@ -379,6 +389,7 @@ impl InputSink for NoteCallback {
                 (self.accum_sum_sq / self.accum_frames as f64).sqrt() as f32
             };
             let peak = if paused { 0.0 } else { self.accum_peak };
+            let duration = frames_duration(self.accum_frames, self.sample_rate);
             self.accum_sum_sq = 0.0;
             self.accum_peak = 0.0;
             self.accum_frames = 0;
@@ -387,9 +398,45 @@ impl InputSink for NoteCallback {
                 *global_peak = global_peak.max(rms);
             }
 
-            let _ = self.level_tx.send(AudioLevel { rms, peak, paused });
+            let _ = self.level_tx.send(AudioLevel {
+                rms,
+                peak,
+                paused,
+                duration,
+            });
         }
     }
+}
+
+/// The level blocks a recording at `rate` Hz would send for mono `samples`, fed through the
+/// input callback ([`InputSink`]) in 10 ms buffers as a device delivers them.
+#[cfg(test)]
+pub(crate) fn levels_for_tests(samples: &[f32], rate: u32) -> Vec<AudioLevel> {
+    let (level_tx, mut levels) = mpsc::unbounded_channel();
+    let mut callback = NoteCallback {
+        channels: 1,
+        max_samples: usize::MAX,
+        samples: Arc::new(Mutex::new(Vec::new())),
+        paused: Arc::new(AtomicBool::new(false)),
+        limit_hit: Arc::new(AtomicBool::new(false)),
+        first_audio_ms: Arc::new(AtomicU64::new(u64::MAX)),
+        peak_rms: Arc::new(Mutex::new(0.0)),
+        sample_rate: rate,
+        emit_interval_frames: ((rate as f32) / 30.0).max(1.0) as usize,
+        started_at: Instant::now(),
+        level_tx,
+        accum_sum_sq: 0.0,
+        accum_peak: 0.0,
+        accum_frames: 0,
+    };
+    for buffer in samples.chunks((rate as usize / 100).max(1)) {
+        callback.on_input(buffer, |s| s);
+    }
+    let mut out = Vec::new();
+    while let Ok(level) = levels.try_recv() {
+        out.push(level);
+    }
+    out
 }
 
 /// What [`probe_microphone`] captured.
@@ -508,6 +555,7 @@ mod tests {
             limit_hit: Arc::new(AtomicBool::new(false)),
             first_audio_ms: Arc::new(AtomicU64::new(u64::MAX)),
             peak_rms: Arc::new(Mutex::new(0.0)),
+            sample_rate: 16_000,
             emit_interval_frames: 2,
             started_at: Instant::now(),
             level_tx,

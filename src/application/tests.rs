@@ -549,7 +549,8 @@ fn a_lost_microphone_ends_the_recording_and_keeps_what_was_captured() {
     let (_level_tx, mut level_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let t0 = Instant::now();
-    let out = capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui).unwrap();
+    let out =
+        capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui, None).unwrap();
     assert!(t0.elapsed() < Duration::from_secs(2));
     let CaptureStageOutput::RawMic {
         raw,

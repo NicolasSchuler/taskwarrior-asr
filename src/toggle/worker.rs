@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{Local, Utc};
+use tokio::sync::mpsc;
 
 use super::pipeline::{WorkerJob, WorkerProviders, process_worker_capture};
 use super::{
@@ -13,7 +14,8 @@ use super::{
     remove_pid_file_if_matches, write_pid_file,
 };
 use crate::application::capture_origin;
-use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio};
+use crate::audio::endpoint::{SilenceState, SilenceStop};
+use crate::audio::{AudioCapture, AudioCaptureResult, AudioLevel, RawCapturedAudio};
 use crate::capture_commit::CaptureOrigin;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
@@ -134,14 +136,11 @@ pub async fn run_capture_worker(run: WorkerRun<'_>) -> anyhow::Result<()> {
     run_capture_worker_with(run, || {
         let max_duration = (cfg.audio.max_duration_secs > 0)
             .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
-        let (capture, levels) = AudioCapture::start_with_limit(
+        AudioCapture::start_with_limit(
             cfg.audio.device.as_deref(),
             cfg.audio.sample_rate,
             max_duration,
-        )?;
-        // The worker has no meter. Discard the receiver before levels queue up.
-        drop(levels);
-        Ok(capture)
+        )
     })
     .await
 }
@@ -156,7 +155,10 @@ const CAPTURE_ERROR: &str = "taskvoice · capture error";
 /// slot, encode, and hand the recording to [`process_worker_capture`].
 pub(super) async fn run_capture_worker_with(
     run: WorkerRun<'_>,
-    open_microphone: impl FnOnce() -> Result<AudioCapture, crate::audio::AudioError>,
+    open_microphone: impl FnOnce() -> Result<
+        (AudioCapture, mpsc::UnboundedReceiver<AudioLevel>),
+        crate::audio::AudioError,
+    >,
 ) -> anyhow::Result<()> {
     let WorkerRun {
         cfg,
@@ -218,12 +220,16 @@ pub(super) async fn run_capture_worker_with(
     log.info(&format!("PID published in {}", pid_path.display()));
 
     let mic_t0 = Instant::now();
-    let capture = open_microphone().map_err(|err| {
+    let (capture, levels) = open_microphone().map_err(|err| {
         let body = err.to_string();
         let logged = format!("microphone error: {body}");
         give_up(&mut log, &run, "taskvoice · mic error", &logged, &body);
         anyhow::Error::from(err)
     })?;
+    // The worker has no meter: it reads the levels only to stop after silence, and otherwise
+    // drops the receiver before they queue up.
+    let silence =
+        SilenceStop::from_setting(cfg.audio.stop_after_silence_secs).map(|stop| (stop, levels));
     let device_name = capture.device_name.clone();
     metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
     // Connections to both servers open while the user speaks; a client that cannot be built is
@@ -249,7 +255,7 @@ pub(super) async fn run_capture_worker_with(
     emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStarted));
 
     // Record until a stop signal, the length cap, or a lost microphone stream.
-    let stop_reason = wait_for_stop_or_limit(&capture, &mut signals).await;
+    let stop_reason = wait_for_stop_or_limit(&capture, &mut signals, silence).await;
     log.info(&format!("recording stopped ({stop_reason})"));
     emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
 
@@ -425,11 +431,19 @@ pub(super) fn register_stop_signals() -> std::io::Result<StopSignals> {
 pub(super) async fn wait_for_stop_or_limit(
     capture: &AudioCapture,
     signals: &mut StopSignals,
+    mut silence: Option<(SilenceStop, mpsc::UnboundedReceiver<AudioLevel>)>,
 ) -> &'static str {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         if let Some(reason) = capture_end_reason(capture) {
             return reason;
+        }
+        if let Some((stop, levels)) = &mut silence {
+            while let Ok(level) = levels.try_recv() {
+                if stop.observe(&level) == SilenceState::Stop {
+                    return "quiet after speech";
+                }
+            }
         }
         tokio::select! {
             _ = signals.terminate.recv() => return "stop signal",

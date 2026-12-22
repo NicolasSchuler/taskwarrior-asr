@@ -162,6 +162,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
                     paused: false,
                     stream_warning: Some("the input device went away"),
                     confirm_discard: false,
+                    stopping_in_secs: None,
                 },
                 Some("taskvoice"),
                 env,
@@ -1112,6 +1113,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
                     paused,
                     stream_warning: None,
                     confirm_discard: false,
+                    stopping_in_secs: None,
                 },
                 Some("paper"),
                 RenderEnv::plain(width),
@@ -1262,6 +1264,36 @@ fn fit_key_hints_shortens_then_drops_the_least_important_hints_first() {
     assert_eq!(fit_key_hints(&hints, 28), "  Enter commit · Esc cancel");
 }
 
+/// FEAT-18: quiet after speech counts down in place of the key hints, at every width, and not
+/// while paused.
+#[test]
+fn the_silence_countdown_replaces_the_hints_and_fits_the_width() {
+    let meter = WaveformMeter::new(16);
+    let status = |paused| RecordingStatus {
+        elapsed: Duration::from_secs(9),
+        paused,
+        stream_warning: None,
+        confirm_discard: false,
+        stopping_in_secs: Some(2),
+    };
+    for width in [20, 30, 40, 60, 80, 120] {
+        let frame = render_recording_frame(&meter, &status(false), None, RenderEnv::plain(width));
+        let notice = frame.last().unwrap();
+        assert!(notice.contains("Stopping in 2s"), "{width}: {notice}");
+        assert!(
+            display_width(notice) <= width.max(16),
+            "{width}: {notice:?}"
+        );
+    }
+    let wide = render_recording_frame(&meter, &status(false), None, RenderEnv::plain(120));
+    assert_eq!(
+        wide.last().unwrap(),
+        "  Stopping in 2s · speak to keep recording · Enter send now"
+    );
+    let paused = render_recording_frame(&meter, &status(true), None, RenderEnv::plain(120));
+    assert!(paused.last().unwrap().contains("Space resume"));
+}
+
 #[test]
 fn discard_notices_replace_the_hints_and_fit_the_width() {
     let meter = WaveformMeter::new(16);
@@ -1273,6 +1305,7 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
                 paused: false,
                 stream_warning: None,
                 confirm_discard: true,
+                stopping_in_secs: None,
             },
             None,
             RenderEnv::plain(width),
@@ -1314,6 +1347,7 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
             paused: false,
             stream_warning: None,
             confirm_discard: true,
+            stopping_in_secs: None,
         },
         None,
         RenderEnv::plain(120),

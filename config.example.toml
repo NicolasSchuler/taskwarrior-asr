@@ -72,6 +72,9 @@ sample_rate = 16000
 # there and continues with what was recorded: to Review, answered (`ask`), or committed directly
 # (`toggle` or `--yes`).
 max_duration_secs = 600
+# Stop recording after this many seconds of quiet, once speech was heard (2 or more; values
+# from 1 are raised to 2). 0 keeps recording until you stop it.
+stop_after_silence_secs = 0
 
 [ui]
 # Animated spinners and waveform.

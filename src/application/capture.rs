@@ -14,6 +14,7 @@ use crate::application::OutputMode;
 use crate::application::workspace::emit_context_warning;
 use crate::asr::AsrClient;
 use crate::audio;
+use crate::audio::endpoint::{SilenceState, SilenceStop};
 use crate::audio::speech::{MIN_SPEECH_DURATION_MS, heard_nothing};
 use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_speech_file};
 use crate::capture_commit::CaptureReview;
@@ -152,49 +153,51 @@ pub(crate) async fn run_voice_flow(
 
         // Recording. The microphone opens before context resolution (`git rev-parse`), and the
         // Taskwarrior workspace is fetched while the user speaks.
-        let (ctx, audio_output, prefetch_handle, device_name, warming) =
-            if let Some(path) = audio_file {
-                // The file's transcription starts at once; the language model comes next.
-                let warming = providers.warm_up(WarmUp::LanguageModel);
-                let (ctx, handle) =
-                    resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
-                let (bytes, filename) = load_speech_file(path)?;
-                (
-                    ctx,
-                    CaptureStageOutput::File { bytes, filename },
-                    handle,
-                    None,
-                    warming,
-                )
-            } else {
-                let max_dur = (cfg.audio.max_duration_secs > 0)
-                    .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
-                let mic_t0 = Instant::now();
-                let (capture, mut level_rx) = AudioCapture::start_with_limit(
-                    cfg.audio.device.as_deref(),
-                    cfg.audio.sample_rate,
-                    max_dur,
-                )?;
-                metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
-                let device_name = capture.device_name.clone();
-                // Connections to both servers open while the user speaks.
-                let warming = providers.warm_up(WarmUp::Both);
+        let (ctx, audio_output, prefetch_handle, device_name, warming) = if let Some(path) =
+            audio_file
+        {
+            // The file's transcription starts at once; the language model comes next.
+            let warming = providers.warm_up(WarmUp::LanguageModel);
+            let (ctx, handle) =
+                resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
+            let (bytes, filename) = load_speech_file(path)?;
+            (
+                ctx,
+                CaptureStageOutput::File { bytes, filename },
+                handle,
+                None,
+                warming,
+            )
+        } else {
+            let max_dur = (cfg.audio.max_duration_secs > 0)
+                .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
+            let mic_t0 = Instant::now();
+            let (capture, mut level_rx) = AudioCapture::start_with_limit(
+                cfg.audio.device.as_deref(),
+                cfg.audio.sample_rate,
+                max_dur,
+            )?;
+            metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
+            let device_name = capture.device_name.clone();
+            // Connections to both servers open while the user speaks.
+            let warming = providers.warm_up(WarmUp::Both);
 
-                // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
-                // outlasts the recording and transcription.
-                let (ctx, handle) =
-                    resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
-                let event = |kind| notify::Event::new(kind, source.label(), ctx.project.as_deref());
-                emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStarted));
+            // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
+            // outlasts the recording and transcription.
+            let (ctx, handle) =
+                resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
+            let event = |kind| notify::Event::new(kind, source.label(), ctx.project.as_deref());
+            emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStarted));
 
-                // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
-                let out = tokio::task::block_in_place(|| {
-                    capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
-                });
-                emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
-                let out = out?;
-                (ctx, out, handle, Some(device_name), warming)
-            };
+            // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
+            let silence = SilenceStop::from_setting(cfg.audio.stop_after_silence_secs);
+            let out = tokio::task::block_in_place(|| {
+                capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui, silence)
+            });
+            emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
+            let out = out?;
+            (ctx, out, handle, Some(device_name), warming)
+        };
         metrics.project = ctx.project.clone();
         let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
 
@@ -811,12 +814,16 @@ pub(super) fn microphone_lost_note(audio: &AudioCaptureResult) -> Option<String>
     mic_warning(audio.stream_error.as_deref(), true, audio.duration)
 }
 
+/// Record until Enter, a cancel key, a signal, the length cap, a lost microphone or, with
+/// `silence` (`audio.stop_after_silence_secs`), enough quiet after speech, which the frame counts
+/// down before it stops.
 pub(super) fn capture_microphone_loop(
     renderer: &mut InlineRenderer,
     capture: AudioCapture,
     level_rx: &mut tokio::sync::mpsc::UnboundedReceiver<audio::AudioLevel>,
     ctx: &ResolvedContext,
     ui: UiContext,
+    mut silence: Option<SilenceStop>,
 ) -> anyhow::Result<CaptureStageOutput> {
     let (mut cols, _) = ui.current_size();
     let mut meter = WaveformMeter::new(responsive_waveform_width(cols));
@@ -827,10 +834,23 @@ pub(super) fn capture_microphone_loop(
 
     if !ui.is_tty {
         eprintln!("Recording… press Ctrl+C to cancel or Enter to stop.");
-        level_rx.close();
+        if silence.is_none() {
+            level_rx.close();
+        }
         let stdin_is_tty = io::stdin().is_terminal();
         let mut stdin_open = true;
         loop {
+            if let Some(stop) = &mut silence {
+                while let Ok(level) = level_rx.try_recv() {
+                    if stop.observe(&level) == SilenceState::Stop {
+                        eprintln!("Recording stopped: quiet after speech.");
+                        return Ok(CaptureStageOutput::RawMic {
+                            raw: capture.stop_raw()?,
+                            stopped_by_signal: false,
+                        });
+                    }
+                }
+            }
             if let Some(reason) = unasked_stop(&capture) {
                 if reason == UnaskedStop::MicrophoneLost {
                     eprintln!("Recording stopped: the microphone stopped working.");
@@ -872,6 +892,7 @@ pub(super) fn capture_microphone_loop(
     let mut rendered_static = false;
     let mut confirm_discard = false;
     let mut last_cancel_key = LastCancelKey::default();
+    let mut stopping_in: Option<u64> = None;
     loop {
         if let Some(reason) = unasked_stop(&capture) {
             return Ok(CaptureStageOutput::RawMic {
@@ -882,6 +903,23 @@ pub(super) fn capture_microphone_loop(
 
         while let Ok(level) = level_rx.try_recv() {
             meter.push(level.rms, level.peak, level.paused);
+            let Some(stop) = &mut silence else {
+                continue;
+            };
+            let shown = match stop.observe(&level) {
+                SilenceState::Stop => {
+                    return Ok(CaptureStageOutput::RawMic {
+                        raw: capture.stop_raw()?,
+                        stopped_by_signal: false,
+                    });
+                }
+                SilenceState::StoppingIn(left) => Some(left.as_secs_f32().ceil() as u64),
+                SilenceState::Listening => None,
+            };
+            if shown != stopping_in {
+                stopping_in = shown;
+                rendered_static = false;
+            }
         }
 
         let paused = capture.is_paused();
@@ -901,6 +939,7 @@ pub(super) fn capture_microphone_loop(
                     paused,
                     stream_warning: stream_warn.as_deref(),
                     confirm_discard,
+                    stopping_in_secs: stopping_in,
                 },
                 repo_badge.as_deref(),
                 RenderEnv::new(ui, cols),

@@ -26,6 +26,7 @@ mod device;
 #[cfg(not(feature = "microphone"))]
 #[path = "audio/no_device.rs"]
 mod device;
+pub(crate) mod endpoint;
 pub(crate) mod speech;
 mod wav;
 

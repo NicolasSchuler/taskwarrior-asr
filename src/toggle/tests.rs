@@ -304,6 +304,13 @@ fn recorded_events(dir: &Path, count: usize) -> Vec<String> {
     }
 }
 
+type LevelReceiver = tokio::sync::mpsc::UnboundedReceiver<crate::audio::AudioLevel>;
+
+/// A level channel whose sender is gone, as from a microphone that sends no levels.
+fn no_levels() -> LevelReceiver {
+    tokio::sync::mpsc::unbounded_channel().1
+}
+
 /// A process this test owns, standing in for a recording worker that a toggle press stops.
 #[cfg(unix)]
 fn spawn_stand_in_worker() -> std::process::Child {
@@ -340,7 +347,7 @@ async fn worker_without_stop_signal_handlers_stops_before_the_microphone_opens()
     FAIL_SIGNAL_REGISTRATION.with(|fail| fail.set(true));
     let result = run_capture_worker_with(
         worker_run(&cfg, state),
-        || -> Result<AudioCapture, crate::audio::AudioError> {
+        || -> Result<(AudioCapture, LevelReceiver), crate::audio::AudioError> {
             panic!("the microphone must not open without stop-signal handlers")
         },
     )
@@ -401,9 +408,9 @@ async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
             }
             send_stop_signal(std::process::id()).unwrap();
             // Too short to enter transcription or touch Taskwarrior.
-            Ok(AudioCapture::without_device_for_tests(
-                vec![0.0; 160],
-                16_000,
+            Ok((
+                AudioCapture::without_device_for_tests(vec![0.0; 160], 16_000),
+                no_levels(),
             ))
         });
         let result = tokio::time::timeout(Duration::from_secs(5), run)
@@ -422,6 +429,68 @@ async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].outcome, "silent");
     assert_eq!(records[0].task_calls, 0);
+}
+
+/// FEAT-18: with `audio.stop_after_silence_secs`, the worker stops by itself once the levels
+/// show quiet after speech, then goes on with the recording as after a stop press (here to a
+/// refused speech-to-text server, so the recording waits for `retry`).
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_stops_after_quiet_following_speech() {
+    // Real stop-signal handlers, so in a process of its own as below.
+    const CHILD: &str = "TASKVOICE_TEST_WORKER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "toggle::tests::worker_stops_after_quiet_following_speech",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut cfg = Config::default();
+    cfg.behavior.auto_detect_repo = false;
+    cfg.behavior.record_metrics = false;
+    cfg.asr.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.llm.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.audio.stop_after_silence_secs = 2;
+    let level = |rms: f32| crate::audio::AudioLevel {
+        rms,
+        peak: rms * 2.0,
+        paused: false,
+        duration: Duration::from_millis(100),
+    };
+    let worker = run_capture_worker_with(worker_run(&cfg, state), || {
+        let (tx, levels) = tokio::sync::mpsc::unbounded_channel();
+        // Quiet before speaking does not count; 1 s of speech, then 3 s of quiet.
+        for rms in [vec![0.001; 30], vec![0.08; 10], vec![0.001; 30]].concat() {
+            tx.send(level(rms)).unwrap();
+        }
+        let samples = (0..16_000).map(|i| (i as f32 * 0.09).sin() * 0.1).collect();
+        Ok((
+            AudioCapture::without_device_for_tests(samples, 16_000),
+            levels,
+        ))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(60), worker)
+        .await
+        .expect("the worker kept recording");
+    assert!(result.is_err(), "the speech-to-text server refuses");
+    let log = fs::read_to_string(worker_log_path(state)).unwrap();
+    assert!(
+        log.contains("recording stopped (quiet after speech)"),
+        "{log}"
+    );
+    assert!(!is_capture_lock_held(&default_lock_file(state)));
+    assert_eq!(count_failed_captures(state), 1, "{log}");
 }
 
 #[cfg(unix)]
@@ -461,7 +530,7 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
     let worker = run_capture_worker_with(run, || {
         let capture = AudioCapture::without_device_for_tests(Vec::new(), 16_000);
         capture.report_microphone_lost_for_tests();
-        Ok(capture)
+        Ok((capture, no_levels()))
     });
     let result = tokio::time::timeout(Duration::from_secs(5), worker)
         .await

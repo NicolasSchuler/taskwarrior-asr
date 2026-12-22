@@ -153,6 +153,9 @@ pub struct RecordingStatus<'a> {
     pub stream_warning: Option<&'a str>,
     /// The first cancel key was pressed: the key hints ask whether to discard the recording.
     pub confirm_discard: bool,
+    /// Quiet after speech with `audio.stop_after_silence_secs` set: the recording stops in this
+    /// many seconds unless speech resumes. Replaces the key hints.
+    pub stopping_in_secs: Option<u64>,
 }
 
 /// Recording frame with live waveform, VU meter, timer, quiet-mic warning, and key hints (or,
@@ -168,6 +171,7 @@ pub fn render_recording_frame(
         paused,
         stream_warning,
         confirm_discard,
+        stopping_in_secs,
     } = *status;
     let RenderEnv { width, color, .. } = env;
     let header = render_header(PipelineStage::Recording, repo_badge, paused, true, env);
@@ -175,6 +179,15 @@ pub fn render_recording_frame(
 
     let hints = if confirm_discard {
         fit_notice(&RECORDING_DISCARD_NOTICE, width, color)
+    } else if let Some(secs) = stopping_in_secs.filter(|_| !paused) {
+        let notices = [
+            format!("Stopping in {secs}s · speak to keep recording · Enter send now"),
+            format!("Stopping in {secs}s · speak to keep recording"),
+            format!("Stopping in {secs}s · speak to continue"),
+            format!("Stopping in {secs}s"),
+        ];
+        let notices: Vec<&str> = notices.iter().map(String::as_str).collect();
+        fit_notice(&notices, width, color)
     } else {
         let pause = if paused {
             "Space resume"

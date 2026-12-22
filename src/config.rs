@@ -654,6 +654,10 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "audio.max_duration_secs",
         "TASKVOICE_AUDIO_MAX_DURATION_SECS",
     ),
+    (
+        "audio.stop_after_silence_secs",
+        "TASKVOICE_AUDIO_STOP_AFTER_SILENCE_SECS",
+    ),
     ("ui.animations", "TASKVOICE_UI_ANIMATIONS"),
     ("ui.overlay_exit", "TASKVOICE_UI_OVERLAY_EXIT"),
     ("ui.show_raw_commands", "TASKVOICE_UI_SHOW_RAW_COMMANDS"),
@@ -766,6 +770,10 @@ pub struct AudioConfig {
     /// Longest single recording in seconds; recording stops there and the capture continues with
     /// what was recorded. 0 means no limit. Default 600. Env: `TASKVOICE_AUDIO_MAX_DURATION_SECS`.
     pub max_duration_secs: u64,
+    /// Stop a recording (`taskvoice`, `record`, `toggle`) after this many seconds of quiet, once
+    /// speech was heard; values from 1 are raised to 2. 0 (the default) keeps recording until you
+    /// stop it. Env: `TASKVOICE_AUDIO_STOP_AFTER_SILENCE_SECS`.
+    pub stop_after_silence_secs: u64,
 }
 
 impl Default for AudioConfig {
@@ -774,6 +782,7 @@ impl Default for AudioConfig {
             device: None,
             sample_rate: 16_000,
             max_duration_secs: 600,
+            stop_after_silence_secs: 0,
         }
     }
 }
@@ -1180,6 +1189,7 @@ impl Config {
                 device: Some("USB mic".into()),
                 sample_rate: 48_000,
                 max_duration_secs: 60,
+                stop_after_silence_secs: 3,
             },
             ui: UiConfig {
                 animations: false,
@@ -1356,6 +1366,15 @@ impl Config {
             parse_u64,
         ) {
             self.audio.max_duration_secs = secs;
+        }
+        if let Some(secs) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_AUDIO_STOP_AFTER_SILENCE_SECS",
+            SECONDS,
+            parse_u64,
+        ) {
+            self.audio.stop_after_silence_secs = secs;
         }
 
         if let Some(v) = read_env(lookup, w, "TASKVOICE_UI_ANIMATIONS", BOOL, parse_bool) {
