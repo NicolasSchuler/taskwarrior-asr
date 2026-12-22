@@ -279,7 +279,7 @@ taskvoice inbox --list
   `taskvoice inbox` opens the oldest, `taskvoice inbox NAME` a given one
 ```
 
-![taskvoice import -p paper voice-memos transcribes two recordings and queues them in the inbox. taskvoice inbox --list then shows two captures waiting for review in the paper project, imported from voice-memo-1.wav and voice-memo-2.wav, with their words: Ask Ben for the camera-ready template, and The ablation run is done. Rank 16 matched full fine-tuning.](assets/inbox.png)
+![taskvoice import -p paper voice-memos transcribes two recordings and queues them in the inbox. taskvoice inbox --list then shows two captures waiting for review in the paper project, imported from voice-memo-1.wav and voice-memo-2.wav and not structured yet, with their words: Ask Ben for the camera-ready template, and The ablation run is done. Rank 16 matched full fine-tuning.](assets/inbox.png)
 
 Here `taskvoice import -p paper` queued two phone recordings for the `paper` project. Their words are transcribed but not structured yet.
 

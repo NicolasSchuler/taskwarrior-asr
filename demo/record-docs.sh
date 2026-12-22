@@ -330,7 +330,7 @@ taskvoice text --yes "Send the draft tomorrow. The editor needs a PDF. I finishe
 }
 
 inbox() { # Phone memos imported into the inbox, waiting for Review
-  scene inbox 15 2 "mkdir voice-memos
+  scene inbox 17 2 "mkdir voice-memos
 cp '$WORK/memo-1.wav' voice-memos/voice-memo-1.wav
 cp '$WORK/memo-2.wav' voice-memos/voice-memo-2.wav
 touch -t $(when -0.09 %Y%m%d%H%M) voice-memos/voice-memo-1.wav
