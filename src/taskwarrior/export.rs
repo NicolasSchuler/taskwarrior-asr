@@ -28,8 +28,10 @@ pub(crate) struct ExportedTask {
 }
 
 impl ExportedTask {
+    /// Whether the task carries attributes besides those taskvoice reads for itself, such as
+    /// a hook's or bugwarrior's (whose issue links `TwTask` reads only to pass them on).
     pub fn has_extra_fields(&self) -> bool {
-        !self.extra.is_empty()
+        !self.extra.is_empty() || self.task.has_issue_fields()
     }
 }
 

@@ -4,9 +4,11 @@
 
 use serde::{Deserialize, Serialize};
 
+mod links;
 mod task;
 mod values;
 
+pub use links::IssueLink;
 pub use task::{TW_UTC_FORMAT, TwAnnotation, TwTask, parse_tw_utc, tw_timestamp_to_local_iso};
 #[cfg(test)]
 pub(crate) use values::normalize_due_in_tz;

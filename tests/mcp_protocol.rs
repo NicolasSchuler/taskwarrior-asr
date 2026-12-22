@@ -731,6 +731,7 @@ fn seed_world(env: &IsolatedEnv) -> std::path::PathBuf {
     );
     own["annotations"] = json!([{"entry": now, "description": "Own note on the task"}]);
     own["priority"] = json!("H");
+    own["githuburl"] = json!("https://github.com/acme/paper/issues/3");
     let mut foreign = task(
         FOREIGN_UUID,
         "Zanzibar task",
@@ -978,6 +979,7 @@ fn prompts_templates_and_completions_are_served_at_every_version() {
             "- Project: paper.ablation",
             "- Priority: H",
             "- Tags: #own",
+            "- Issue: GitHub acme/paper#3 <https://github.com/acme/paper/issues/3>",
             "Own note on the task",
             OWN_UUID,
         ] {

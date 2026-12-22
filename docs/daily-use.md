@@ -109,6 +109,16 @@ Press <kbd>n</kbd> or <kbd>Enter</kbd> to keep the task unchanged, <kbd>p</kbd> 
 
 Both screens take the same keys, and <kbd>?</kbd> lists them. <kbd>x</kbd> asks to delete and only <kbd>y</kbd> confirms. <kbd>u</kbd> undoes the screen's own last change, never one made elsewhere in the meantime, and each recorded change is also a step for `taskvoice undo`. If the selection doesn’t fit, enlarge the terminal to enable task actions. Use `--plain` or redirect output for a noninteractive list. See [all keys](keys.md#today).
 
+### Issues from GitHub, GitLab, Jira or Linear
+
+If [bugwarrior](https://github.com/GothenburgBitFactory/bugwarrior) turns your issues into Taskwarrior tasks, taskvoice shows the issue each task came from.
+
+1. Let bugwarrior give the issues the project of your repository (its `project_template` option), and run `bugwarrior pull`, by hand or on a schedule.
+2. In `taskvoice today` a linked task shows `↗ acme/repo#12` on its row. <kbd>Enter</kbd> shows the issue's address, which most terminals open with a click. Triage shows it on the card.
+3. `taskvoice context` lists the links under each task, and so do the MCP tools for [coding agents](coding-agents.md#read-project-data).
+
+taskvoice only reads the links bugwarrior stores (`githuburl`, `gitlaburl`, `bitbucketurl`, `jiraid` and `jiraurl`, `linearidentifier` and `linearurl`) and never changes them. An address that is not a plain `http://` or `https://` one is never shown.
+
 ## Search findings
 
 ```bash

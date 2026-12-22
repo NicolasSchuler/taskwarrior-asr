@@ -624,6 +624,87 @@ fn mcp_project_context_is_capped_and_compact() {
     assert!(context.get("markdown").is_none());
 }
 
+/// FEAT-29: the issue links bugwarrior stores reach `context` (Markdown and JSON) and MCP
+/// results as checked links; an address that is not plain `http(s)` never does.
+#[test]
+fn bugwarrior_issue_links_reach_context_and_mcp_and_unsafe_addresses_do_not() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.import_tasks(&[
+        json!({
+            "uuid": "00000000-0000-4000-8000-000000000001", "status": "pending",
+            "description": "Fix the tokenizer crash", "project": "paper.ablation",
+            "entry": "20261201T100000Z",
+            "githuburl": "https://github.com/acme/tokenizer/issues/12",
+            "jiraid": "PROJ-7", "jiraurl": "https://acme.atlassian.net/browse/PROJ-7",
+        }),
+        json!({
+            "uuid": "00000000-0000-4000-8000-000000000002", "status": "pending",
+            "description": "Unsafe link", "project": "paper.ablation",
+            "entry": "20261201T100000Z", "githuburl": "javascript:alert(1)",
+        }),
+    ]);
+    let expected = json!([
+        {"tracker": "GitHub", "id": "acme/tokenizer#12",
+         "url": "https://github.com/acme/tokenizer/issues/12"},
+        {"tracker": "Jira", "id": "PROJ-7", "url": "https://acme.atlassian.net/browse/PROJ-7"},
+    ]);
+    let links_of = |todos: &Value, description: &str| {
+        todos
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["description"] == description)
+            .unwrap()
+            .get("links")
+            .cloned()
+    };
+
+    let out = env
+        .cmd()
+        .args(["context", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("javascript"), "{stdout}");
+    let brief: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        links_of(&brief["todos"], "Fix the tokenizer crash"),
+        Some(expected.clone())
+    );
+    assert_eq!(links_of(&brief["todos"], "Unsafe link"), None);
+
+    let out = env.cmd().arg("context").output().unwrap();
+    let markdown = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        markdown.contains(
+            "  - ↗ GitHub acme/tokenizer#12 <https://github.com/acme/tokenizer/issues/12>"
+        ),
+        "{markdown}"
+    );
+    assert!(markdown.contains("  - ↗ Jira PROJ-7 <https://acme.atlassian.net/browse/PROJ-7>"));
+    assert!(!markdown.contains("javascript"));
+
+    let results = mcp_calls(&env, "2025-06-18", &[("list_todos", json!({}))]);
+    let (listed, is_error) = &results[0];
+    assert!(!is_error, "{listed}");
+    assert_eq!(
+        links_of(&listed["todos"], "Fix the tokenizer crash"),
+        Some(expected)
+    );
+    assert!(!listed.to_string().contains("javascript"));
+    // The links were only read: the tasks still carry them unchanged.
+    let tasks = env.export();
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t["githuburl"] == "javascript:alert(1)")
+    );
+}
+
 // --- 1d CLI: findings filters and done matching ---
 
 fn findings_json(env: &IsolatedEnv, args: &[&str]) -> Vec<String> {

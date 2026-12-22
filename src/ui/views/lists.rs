@@ -331,7 +331,39 @@ fn today_pills(task: &TwTask, show_project: bool, now: DateTime<Local>) -> Vec<(
     for t in task.tags.iter().take(3) {
         pills.push((format!("#{}", sanitize_display_text(t)), style::muted));
     }
+    if let Some(link) = task.issue_links().first() {
+        pills.push((
+            format!("↗ {}", sanitize_display_text(link.label())),
+            style::cyan,
+        ));
+    }
     pills
+}
+
+/// One row per issue the task is linked to (bugwarrior's links): `↗ GitHub acme/repo#4` and the
+/// address, wrapping beneath itself, indented by `pad`.
+fn link_rows(task: &TwTask, pad: &str, width: usize, color: bool) -> Vec<String> {
+    let indent = display_width(pad) + 2;
+    let mut rows = Vec::new();
+    for link in task.issue_links() {
+        let name = match &link.id {
+            Some(id) => format!("{} {}", link.tracker, sanitize_display_text(id)),
+            None => link.tracker.clone(),
+        };
+        let url = link.url.as_deref().map(sanitize_display_text);
+        let mut runs = vec![Run::words(&name, style::muted).gap(0)];
+        if let Some(url) = &url {
+            runs.push(Run::words(url, style::dim).gap(2));
+        }
+        rows.extend(flow(
+            &format!("{pad}{}", style::cyan(color, "↗ ")),
+            &runs,
+            indent,
+            width,
+            color,
+        ));
+    }
+    rows
 }
 
 /// When something happened, from a local ISO time such as [`TwTask::start_iso`] gives: `today`
@@ -363,7 +395,7 @@ fn task_details(
     color: bool,
 ) -> Vec<String> {
     let pad = " ".repeat(indent);
-    let mut rows = Vec::new();
+    let mut rows = link_rows(task, &pad, width, color);
     for ann in &task.annotations {
         let note = sanitize_display_text(&ann.description);
         rows.extend(flow(
@@ -702,6 +734,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         lines.extend(flow(&pad, &runs, TRIAGE_INDENT, width, color));
     }
 
+    lines.extend(link_rows(task, &pad, width, color));
     for ann in task.annotations.iter().rev().take(2).rev() {
         let note = sanitize_display_text(&ann.description);
         lines.extend(flow(
