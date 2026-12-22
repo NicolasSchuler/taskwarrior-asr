@@ -1,10 +1,10 @@
 //! Resolve durable capture state before emitting receipts and notifications.
 
-use super::{CaptureOutput, OutputMode, preserve_in_flight, remove_in_flight};
+use super::{CaptureOutput, OutputMode, RECOVER_WITH_RETRY, preserve_in_flight, safety_copy_note};
 use crate::application::workspace::sync_markdown_warn;
 use crate::capture_commit::{
-    CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable,
-    OriginalAfterFailure, commit_capture,
+    AfterCommit, CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable,
+    Original, OriginalFate, commit_capture, resolve_after_commit,
 };
 use crate::config::Config;
 use crate::context::ResolvedContext;
@@ -15,7 +15,7 @@ use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::presentation::receipt_badge;
 use crate::perf::{RunMetrics, record_perf};
-use crate::recovery::store::save_failed_transcript_with_meta;
+use crate::recovery::store::{FailedCapture, save_failed_transcript_with_meta};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
@@ -215,48 +215,26 @@ pub(super) fn commit_and_finalize(
         transcript_to_save,
     );
 
-    let mut warnings = Vec::new();
-    // Retire the input before any fallible presentation. On uncertainty or
-    // unsaved partial success, retain the claim for manual reconciliation.
-    let mut claim_restore_failed = false;
-    if let Some(claim) = claim {
-        let transition = match committed.as_ref().map_err(|f| f.original_after_failure()) {
-            Err(OriginalAfterFailure::Reconcile) => None,
-            Err(OriginalAfterFailure::Keep) => {
-                let res = claim.restore();
-                if res.is_err() {
-                    claim_restore_failed = true;
-                }
-                Some(res)
-            }
-            Ok(_) | Err(OriginalAfterFailure::Superseded) => Some(claim.finish()),
-        };
-        match transition {
-            Some(Ok(())) => {}
-            Some(Err(err)) => warnings.push(format!(
-                "could not finalize saved capture ({err}). Check the failed directory"
-            )),
-            None => warnings.push(
-                "Original input retained outside the retry queue. Check Taskwarrior before recovering it manually."
-                    .into(),
-            ),
-        }
-    }
+    // Retire the input before any fallible presentation. On uncertainty or unsaved partial
+    // success, keep it out of the retry queue for manual reconciliation.
+    let had_in_flight = in_flight.is_some();
+    let original = match claim {
+        Some(claim) => Original::Claimed(claim),
+        None => Original::InFlight(in_flight),
+    };
+    let AfterCommit {
+        fate,
+        mut warnings,
+        pending_retry,
+        uncertain,
+    } = resolve_after_commit(committed.as_ref(), original);
 
     if let Some(session) = session {
         let items = match &committed {
             Ok(batch) => batch.items.as_slice(),
             Err(failure) => failure.committed_items(),
         };
-        let uncertain = committed
-            .as_ref()
-            .is_err_and(|failure| failure.needs_reconciliation())
-            || claim_restore_failed;
-        let pending = committed.as_ref().is_err_and(|failure| {
-            failure.saved_path().is_some()
-                || (!failure.needs_reconciliation() && failure.committed.is_none())
-        });
-        if let Err(err) = session.record_retry_outcome(items, pending, uncertain) {
+        if let Err(err) = session.record_retry_outcome(items, pending_retry, uncertain) {
             warnings.push(format!(
                 "could not update the meeting after the task write ({err:#}). Check the meeting before reprocessing it"
             ));
@@ -264,10 +242,7 @@ pub(super) fn commit_and_finalize(
     }
 
     let batch = match committed {
-        Ok(b) => {
-            warnings.extend(remove_in_flight(in_flight));
-            b
-        }
+        Ok(b) => b,
         Err(failure) => {
             let outcome = if failure.committed.is_some() {
                 "commit_partial_error"
@@ -281,22 +256,23 @@ pub(super) fn commit_and_finalize(
             if !failure.committed_items().is_empty() {
                 sync_markdown_warn(ctx, tw, mode, ui);
             }
-            let failure = match failure.original_after_failure() {
-                OriginalAfterFailure::Reconcile => {
-                    // Drop leaves a recording with its commit marker for inspection.
-                    drop(in_flight);
-                    failure.into()
+            let failure = anyhow::Error::from(failure);
+            let failure = match fate {
+                OriginalFate::Requeued(Some(saved)) => {
+                    let what = match saved {
+                        FailedCapture::Transcript(_) => "transcript",
+                        _ => "audio",
+                    };
+                    failure.context(safety_copy_note(
+                        what,
+                        &Ok(saved.path().to_path_buf()),
+                        RECOVER_WITH_RETRY,
+                    ))
                 }
-                OriginalAfterFailure::Superseded => {
-                    warnings.extend(remove_in_flight(in_flight));
-                    failure.into()
+                OriginalFate::NotRequeued(err) if had_in_flight => {
+                    failure.context(safety_copy_note("recording", &Err(err), RECOVER_WITH_RETRY))
                 }
-                OriginalAfterFailure::Keep => {
-                    if let Some(ref recording) = in_flight {
-                        recording.clear_commit_marker();
-                    }
-                    preserve_in_flight(in_flight, "commit", None, failure.into())
-                }
+                _ => failure,
             };
             for warning in warnings {
                 let _ = writeln!(

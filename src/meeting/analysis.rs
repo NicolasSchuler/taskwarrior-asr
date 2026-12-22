@@ -7,7 +7,8 @@ use crate::application::workspace::spawn_workspace_prefetch_at;
 use crate::application::workspace::sync_markdown_warn;
 use crate::application::{CaptureOutput, CaptureRequest};
 use crate::capture_commit::{
-    CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, commit_capture,
+    CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, Original,
+    commit_capture, resolve_after_commit,
 };
 use crate::context::{ResolvedContext, merge_instructions};
 use crate::domain::{CommitOptions, ItemKind, StructuredItem};
@@ -581,8 +582,10 @@ impl SummaryRun<'_> {
         let session = self.session;
         let ctx = self.ctx;
         let committed = failure.committed_items().to_vec();
-        record.progress.commit_pending = previous_pending || failure.needs_reconciliation();
-        record.progress.pending_retry = failure.saved_path().is_some();
+        // The session is the meeting's own copy: the shared decision only says what it records.
+        let after = resolve_after_commit(Err(&failure), Original::Session);
+        record.progress.commit_pending = previous_pending || after.uncertain;
+        record.progress.pending_retry = after.pending_retry;
         record.record_committed(&committed);
         record.updated_at = Utc::now();
         let session_saved = session.save(record);

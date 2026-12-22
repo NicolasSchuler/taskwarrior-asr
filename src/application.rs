@@ -144,8 +144,15 @@ pub(crate) fn capture_clock(captured: DateTime<FixedOffset>) -> DateTime<Local> 
     }
 }
 
+/// The recovery hint after a safety copy saved for `taskvoice retry`.
+pub(super) const RECOVER_WITH_RETRY: &str = " (recover with `taskvoice retry`)";
+
 /// Tell the user where the safety copy of `what` was saved, or why it could not be.
-fn safety_copy_note(what: &str, saved: &io::Result<PathBuf>, recovery_hint: &str) -> String {
+pub(super) fn safety_copy_note(
+    what: &str,
+    saved: &io::Result<PathBuf>,
+    recovery_hint: &str,
+) -> String {
     match saved {
         Ok(path) => format!("{what} preserved at {}{recovery_hint}", path.display()),
         Err(err) => format!("{what} could NOT be saved: {err}"),
@@ -178,7 +185,7 @@ pub(super) fn preserve_in_flight(
                 _ => "audio",
             });
             let saved = moved.map(|c| c.path().to_path_buf());
-            let note = safety_copy_note(what, &saved, " (recover with `taskvoice retry`)");
+            let note = safety_copy_note(what, &saved, RECOVER_WITH_RETRY);
             err.context(note)
         }
         (None, Some(no_copy)) => err.context(no_copy),

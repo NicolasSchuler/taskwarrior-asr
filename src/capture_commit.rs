@@ -14,9 +14,11 @@ use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, StructuredItem};
 use crate::history::{CommittedItem, UndoBatch};
+use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
+use crate::recovery::RetryClaim;
 use crate::recovery::store::{
-    FailedCaptureMeta, save_failed_items_with_meta, save_failed_transcript_with_meta,
+    FailedCapture, FailedCaptureMeta, save_failed_items_with_meta, save_failed_transcript_with_meta,
 };
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
 
@@ -323,6 +325,126 @@ impl CaptureCommitFailure {
             OriginalAfterFailure::Keep
         }
     }
+}
+
+/// A capture's own copy, which [`resolve_after_commit`] retires or keeps once its commit ran.
+pub(crate) enum Original<'a> {
+    /// A new capture's in-flight recording or transcript; `None` when it has none (typed text, a
+    /// file, or a copy that could not be made).
+    InFlight(Option<InFlightCapture>),
+    /// A saved capture that `retry` claimed before writing.
+    Claimed(RetryClaim<'a>),
+    /// A meeting session, which is its own copy: `meeting reprocess` proposes its tasks again.
+    Session,
+}
+
+/// What [`resolve_after_commit`] did with a capture's own copy.
+#[derive(Debug)]
+pub(crate) enum OriginalFate {
+    /// Not needed any more: everything was committed, or what was not is saved for `retry`.
+    Retired,
+    /// A write may have taken effect: kept out of the retry queue for a check against
+    /// Taskwarrior (an in-flight copy keeps its commit marker, a claim stays `.committing`).
+    HeldForCheck,
+    /// Nothing was written: back in the retry queue, moved into `failed/` at stage `commit`
+    /// (`Some`), or where `retry` found it (`None`).
+    Requeued(Option<FailedCapture>),
+    /// Nothing was written, but the copy could not be put back in the retry queue.
+    NotRequeued(std::io::Error),
+    /// There is no copy to keep or retire, or it is the meeting session.
+    Untouched,
+}
+
+/// The outcome of [`resolve_after_commit`].
+#[derive(Debug)]
+pub(crate) struct AfterCommit {
+    pub(crate) fate: OriginalFate,
+    /// Problems retiring the copy (it could not be deleted, or a claim not finished), for the
+    /// user. They name paths only.
+    pub(crate) warnings: Vec<String>,
+    /// For a meeting session: part of the capture waits in the retry queue (the failure saved
+    /// what was not committed, or the original goes back there).
+    pub(crate) pending_retry: bool,
+    /// For a meeting session: a write may have taken effect without being recorded, or a claimed
+    /// capture could not be put back.
+    pub(crate) uncertain: bool,
+}
+
+/// After a capture's commit, retire or keep its own copy: the one decision every capture surface
+/// shares (interactive capture, `retry`, the hotkey worker and meetings), so a crash or failure
+/// never loses words and never queues a write that may already have happened (ARCH-6).
+///
+/// `committed` is the result of [`commit_capture`]. The decision is
+/// [`CaptureCommitFailure::original_after_failure`]; a commit that succeeded retires the copy.
+pub(crate) fn resolve_after_commit(
+    committed: Result<&UndoBatch, &CaptureCommitFailure>,
+    original: Original<'_>,
+) -> AfterCommit {
+    let decision = committed
+        .err()
+        .map(CaptureCommitFailure::original_after_failure);
+    let mut after = AfterCommit {
+        fate: OriginalFate::Untouched,
+        warnings: Vec::new(),
+        pending_retry: committed.is_err_and(|failure| failure.saved_path().is_some()),
+        uncertain: committed.is_err_and(CaptureCommitFailure::needs_reconciliation),
+    };
+    match (decision, original) {
+        (_, Original::Session) | (_, Original::InFlight(None)) => {}
+        (None | Some(OriginalAfterFailure::Superseded), Original::InFlight(Some(copy))) => {
+            let dir = copy.path().to_path_buf();
+            after.fate = OriginalFate::Retired;
+            if let Err(err) = copy.remove() {
+                after.warnings.push(format!(
+                    "could not delete the processed copy at {} ({err}). Check the processing directory",
+                    dir.display()
+                ));
+            }
+        }
+        (None | Some(OriginalAfterFailure::Superseded), Original::Claimed(claim)) => {
+            after.fate = OriginalFate::Retired;
+            if let Err(err) = claim.finish() {
+                after.warnings.push(format!(
+                    "could not finalize saved capture ({err}). Check the failed directory"
+                ));
+            }
+        }
+        (Some(OriginalAfterFailure::Reconcile), Original::InFlight(Some(copy))) => {
+            // Dropping it with its commit marker keeps it out of the retry queue.
+            drop(copy);
+            after.fate = OriginalFate::HeldForCheck;
+        }
+        (Some(OriginalAfterFailure::Reconcile), Original::Claimed(claim)) => {
+            drop(claim);
+            after.fate = OriginalFate::HeldForCheck;
+            after.warnings.push(
+                "Original input retained outside the retry queue. Check Taskwarrior before recovering it manually."
+                    .into(),
+            );
+        }
+        (Some(OriginalAfterFailure::Keep), Original::InFlight(Some(copy))) => {
+            copy.clear_commit_marker();
+            after.pending_retry = true;
+            after.fate = match copy.move_to_failed("commit") {
+                Ok(saved) => OriginalFate::Requeued(Some(saved)),
+                Err(err) => OriginalFate::NotRequeued(err),
+            };
+        }
+        (Some(OriginalAfterFailure::Keep), Original::Claimed(claim)) => {
+            after.pending_retry = true;
+            after.fate = match claim.restore() {
+                Ok(()) => OriginalFate::Requeued(None),
+                Err(err) => {
+                    after.uncertain = true;
+                    after.warnings.push(format!(
+                        "could not finalize saved capture ({err}). Check the failed directory"
+                    ));
+                    OriginalFate::NotRequeued(err)
+                }
+            };
+        }
+    }
+    after
 }
 
 /// What a capture that did not complete left behind, for its `--json` failure document.
