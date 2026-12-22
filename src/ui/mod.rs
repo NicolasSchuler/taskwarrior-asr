@@ -269,6 +269,24 @@ impl TerminalGuard {
     }
 }
 
+impl TerminalGuard {
+    /// Run `print` with raw mode lifted, for permanent output (a summary card, a warning) written
+    /// while the guard is held: in raw mode a line feed does not return to the first column, so
+    /// every line would start where the previous one ended. Flush what `print` writes before it
+    /// returns. Raw mode is taken back afterwards; the cursor and keyboard flags stay as they are.
+    pub fn without_raw_mode<T>(&mut self, print: impl FnOnce() -> T) -> T {
+        if !self.raw_enabled || tty::terminal_hung_up() {
+            return print();
+        }
+        let _ = terminal::disable_raw_mode();
+        let result = print();
+        if terminal::enable_raw_mode().is_err() {
+            self.raw_enabled = false;
+        }
+        result
+    }
+}
+
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         self.restore();

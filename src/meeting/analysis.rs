@@ -299,7 +299,10 @@ impl SummaryRun<'_> {
 
         if !cli.json {
             let card = render_meeting_summary_card(record, &md_path, ui.stdout_color);
-            writeln!(io::stdout().lock(), "{card}")?;
+            guard.without_raw_mode(|| {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{card}").and_then(|()| out.flush())
+            })?;
         }
 
         let proposed_items = proposed_items(record, log_summary);
@@ -311,18 +314,16 @@ impl SummaryRun<'_> {
             && !record.progress.pending_retry
             && !record.progress.commit_pending
         {
-            eprintln!(
-                "{}",
-                style::dim(
-                    ui.color,
-                    &format!(
-                        "  Skipped Taskwarrior commit ({} task(s) already committed for this meeting; pass `--recommit` to re-run).",
-                        record
-                            .committed_task_count
-                            .max(record.committed_uuids.len())
-                    )
-                )
+            let note = style::dim(
+                ui.color,
+                &format!(
+                    "  Skipped Taskwarrior commit ({} task(s) already committed for this meeting; pass `--recommit` to re-run).",
+                    record
+                        .committed_task_count
+                        .max(record.committed_uuids.len())
+                ),
             );
+            guard.without_raw_mode(|| eprintln!("{note}"));
         }
 
         let md_label = md_path

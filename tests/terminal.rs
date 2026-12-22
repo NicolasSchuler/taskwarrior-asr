@@ -167,6 +167,38 @@ impl Terminal {
         attrs.c_lflag & (libc::ICANON | libc::ECHO) == (libc::ICANON | libc::ECHO)
     }
 
+    /// Everything the child writes until it exits, and its exit status.
+    fn output_until_exit(&mut self) -> (ExitStatus, String) {
+        let mut output = Vec::new();
+        let start = Instant::now();
+        loop {
+            let mut fd = libc::pollfd {
+                fd: self.master().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll references a single live pollfd for the call.
+            if unsafe { libc::poll(&mut fd, 1, 20) } > 0 {
+                let mut buf = [0; 4096];
+                match self.master().read(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        output.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return (status, String::from_utf8_lossy(&output).into_owned());
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "child did not exit: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+        }
+    }
+
     fn wait_exit(&mut self) -> ExitStatus {
         let start = Instant::now();
         loop {
@@ -540,5 +572,64 @@ async fn closing_the_terminal_on_a_progress_screen_ends_the_command() {
     tokio::task::block_in_place(|| {
         assert_ends_when_the_terminal_closes(&env, &["text", "send the draft"], "Structuring");
         assert_ends_when_the_terminal_closes(&env, &["ask", "what is due"], "Querying");
+    });
+}
+
+/// Whether every line feed in `output` returns to the first column (`\r\n`), as on a terminal in
+/// its normal line mode. In raw mode a bare `\n` moves down without returning, so each line of a
+/// permanent print starts where the previous one ended.
+fn lines_start_at_column_zero(output: &str) -> bool {
+    output
+        .match_indices('\n')
+        .all(|(at, _)| output[..at].ends_with('\r'))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_meeting_summary_card_is_printed_in_line_mode() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": serde_json::json!({
+                    "title": "Design discussion",
+                    "summary": "We will meet next week.",
+                    "key_decisions": ["Ship the parser first"],
+                    "items": [{"kind": "todo", "description": "Schedule the next meeting"}]
+                }).to_string()}}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
+    tokio::task::block_in_place(|| {
+        // The card, then Review of the proposed task.
+        let mut term = Terminal::launch(env.cmd().args(["meeting", "--transcript", "notes.txt"]));
+        let shown = term.wait_until("Schedule the next meeting");
+        let card = &shown[shown.find("Design discussion").expect("card printed")..];
+        let card = &card[..card.find("Ship the parser first").expect("card complete")];
+        assert!(
+            card.contains('\n') && lines_start_at_column_zero(card),
+            "{card:?}"
+        );
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+        assert_eq!(env.export().len(), 1);
+
+        // Reprocessing a committed meeting prints the card and a note that the commit is
+        // skipped, both before any Review.
+        let mut term = Terminal::launch(env.cmd().args(["meeting", "reprocess", "latest"]));
+        let (status, output) = term.output_until_exit();
+        assert!(status.success(), "{output:?}");
+        let printed = &output[output.find("Design discussion").expect("card printed")..];
+        assert!(
+            printed.contains("Skipped Taskwarrior commit"),
+            "{printed:?}"
+        );
+        assert!(lines_start_at_column_zero(printed), "{printed:?}");
     });
 }

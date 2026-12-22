@@ -160,11 +160,14 @@ pub(crate) fn review_items_interactive(
         if let Some(w) = combined_warning
             && !cli.json
         {
-            eprintln!(
+            // A permanent line, so the progress frame goes first and the line ends as usual.
+            renderer.clear()?;
+            let warning = format!(
                 "{} {}",
                 style::amber(ui.color, "⚠"),
                 sanitize_display_text(w)
             );
+            guard.without_raw_mode(|| eprintln!("{warning}"));
         }
         return Ok(ReviewDecision::Commit {
             items,
