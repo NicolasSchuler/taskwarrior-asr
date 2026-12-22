@@ -74,6 +74,8 @@ taskvoice splits WAV files into chunks and checks them against `meeting.max_dura
 
 The header includes the title, date, meeting ID and available details such as project, duration and attendees. Below it you’ll find a summary, decisions, discussion topics, actions and findings, open questions, timestamped bookmarks and the full transcript. Empty sections are omitted. For a long meeting, taskvoice summarizes sections first and then combines them.
 
+The actions tell what was discussed from what you saved. Until you save tasks, a line says none were saved. Once you do, taskvoice rewrites only that section: each action says which task it became (`saved as task 12`) or `not saved`, and tasks you changed in Review are listed below them. If you renamed or removed that section, taskvoice leaves the file alone and says why. Task numbers are Taskwarrior’s IDs at the time; they change as tasks are completed.
+
 <details>
 <summary>Read the sample Markdown, including the transcript</summary>
 
@@ -98,7 +100,7 @@ The editor needs a PDF. The figures are ready.
 
 ## Action Items & Findings
 
-- [ ] Send draft (due:2026-12-14)
+- [ ] Send draft (due:2026-12-14) · saved as task 5
 
 ## Open Questions
 

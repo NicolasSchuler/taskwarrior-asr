@@ -1,5 +1,6 @@
 //! Persistent session records, chunk metadata and public list rows.
 
+use crate::domain::CommittedKind;
 use crate::history::CommittedItem;
 use crate::llm::{MeetingAnalysis, MeetingBookmark};
 use chrono::{DateTime, Utc};
@@ -179,6 +180,24 @@ pub struct MeetingRecord {
     /// ones passed to `reprocess`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The tasks saved from this meeting, in the order they were saved, so the note can tell
+    /// them apart from actions that were only discussed. Sessions written before this field
+    /// existed have none, though `committed_task_count` may say tasks were saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_tasks: Vec<SavedTask>,
+}
+
+/// A task saved from a meeting, as its note names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTask {
+    pub kind: CommittedKind,
+    /// Taskwarrior's working ID when the task was saved (IDs shift later).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// The new task's text, or the changed task's text for changes to an existing task.
+    pub description: String,
 }
 
 impl MeetingRecord {
@@ -199,7 +218,8 @@ impl MeetingRecord {
     }
 
     /// Count tasks committed from this meeting and remember their UUIDs, so `reprocess` without
-    /// `--recommit` never creates them again. The only place either field changes.
+    /// `--recommit` never creates them again, and what the note shows of them. The only place
+    /// these fields change.
     pub fn record_committed(&mut self, items: &[CommittedItem]) {
         self.committed_task_count += items.len();
         for item in items {
@@ -208,6 +228,12 @@ impl MeetingRecord {
             {
                 self.committed_uuids.push(u.clone());
             }
+            self.saved_tasks.push(SavedTask {
+                kind: item.kind,
+                id: item.id,
+                uuid: item.uuid.clone(),
+                description: item.description.clone(),
+            });
         }
     }
 }

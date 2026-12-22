@@ -690,3 +690,55 @@ async fn file_chunks_go_out_in_parallel_and_keep_their_order_hints_and_retries()
     );
     assert_eq!(requests.len(), 8);
 }
+
+#[tokio::test]
+async fn the_note_names_the_task_each_saved_action_became() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let env = meeting_environment(&llm);
+    let result = json_result(
+        env.cmd()
+            .args(["meeting", "--transcript", "notes.txt", "--yes", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    let id = tasks[0]["id"].as_u64().unwrap();
+    assert_eq!(result["meeting"]["saved_tasks"][0]["id"], id, "{result}");
+    assert_eq!(
+        result["meeting"]["saved_tasks"][0]["uuid"], tasks[0]["uuid"],
+        "{result}"
+    );
+    let note = fs::read_to_string(result["markdown_path"].as_str().unwrap()).unwrap();
+    assert!(
+        note.contains(&format!(
+            "- [ ] Schedule the next meeting · saved as task {id}\n"
+        )),
+        "{note}"
+    );
+    assert!(!note.contains("none saved as tasks"), "{note}");
+
+    // Summary only: the note says nothing was saved.
+    let result = json_result(
+        env.cmd()
+            .args([
+                "meeting",
+                "--transcript",
+                "notes.txt",
+                "--no-tasks",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let note = fs::read_to_string(result["markdown_path"].as_str().unwrap()).unwrap();
+    assert!(
+        note.contains("_Discussed in the meeting; none saved as tasks yet._\n\n- [ ] Schedule the next meeting\n"),
+        "{note}"
+    );
+    assert_eq!(env.export().len(), 1);
+}

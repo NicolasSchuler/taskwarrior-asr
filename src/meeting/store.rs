@@ -8,7 +8,7 @@ mod session;
 
 pub use model::{
     AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingListEntry, MeetingProgress,
-    MeetingRecord, MeetingStatus, assemble_chunks_transcript, format_human_duration,
+    MeetingRecord, MeetingStatus, SavedTask, assemble_chunks_transcript, format_human_duration,
     format_offset_ts,
 };
 pub(crate) use session::{

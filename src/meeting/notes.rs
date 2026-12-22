@@ -1,13 +1,14 @@
 //! Meeting note rendering, path selection, and ownership checks.
 
+use super::sections::{NoteSection, splice_section};
 use super::store::{
-    MeetingRecord, SessionLock, check_directory, format_human_duration, format_offset_ts,
+    MeetingRecord, SavedTask, SessionLock, check_directory, format_human_duration, format_offset_ts,
 };
 use crate::config::{Config, home_dir};
 use crate::context::{ResolvedContext, resolve_safe_repo_path};
-use crate::domain::ItemKind;
+use crate::domain::{CommittedKind, ItemKind, StructuredItem};
 use crate::state::{ensure_private_dir, write_file_atomic_preserving_mode};
-use crate::ui::sanitize_display_text;
+use crate::ui::{count_noun, sanitize_display_text};
 use anyhow::{Context, bail};
 use chrono::Local;
 use std::fs::{self, OpenOptions};
@@ -80,8 +81,37 @@ pub fn slugify_title(title: &str) -> String {
     }
 }
 
+/// Which copy of a meeting's note is rendered.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NoteView {
+    /// Append the transcript.
+    pub(super) transcript: bool,
+    /// List the bookmarks with their notes.
+    pub(super) bookmarks: bool,
+    /// The meeting's own note: its ID in the header (which makes it the meeting's own file),
+    /// the warning block, and the numbers of saved tasks. A shareable copy has none of them.
+    pub(super) own: bool,
+}
+
+impl NoteView {
+    /// The meeting's own note.
+    pub(super) fn own(transcript: bool) -> Self {
+        Self {
+            transcript,
+            bookmarks: true,
+            own: true,
+        }
+    }
+}
+
 /// Render a clean, ANSI-free GFM Markdown document for a meeting record.
 pub fn render_meeting_markdown(record: &MeetingRecord, include_transcript: bool) -> String {
+    render_note(record, NoteView::own(include_transcript))
+}
+
+/// Render `record` as `view` asks: the header, each section that has content, then bookmarks and
+/// transcript.
+pub(super) fn render_note(record: &MeetingRecord, view: NoteView) -> String {
     let mut out = String::new();
     let title = sanitize_display_text(&record.title);
     out.push_str(&format!("# {title}\n\n"));
@@ -102,104 +132,22 @@ pub fn render_meeting_markdown(record: &MeetingRecord, include_transcript: bool)
             .collect();
         meta.push(format!("Attendees: {}", names.join(", ")));
     }
-    meta.push(format!("ID: {}", record.id));
+    if view.own {
+        meta.push(format!("ID: {}", record.id));
+    }
     out.push_str(&format!("_{}_\n\n", meta.join(" · ")));
 
-    if let Some(ref warn) = record.warning {
+    if view.own
+        && let Some(ref warn) = record.warning
+    {
         out.push_str(&format!("> **Note:** {}\n\n", sanitize_display_text(warn)));
     }
 
-    if let Some(ref analysis) = record.analysis {
-        out.push_str("## Executive Summary\n\n");
-        out.push_str(&format!("{}\n\n", sanitize_display_text(&analysis.summary)));
-
-        if !analysis.key_decisions.is_empty() {
-            out.push_str("## Key Decisions\n\n");
-            for d in &analysis.key_decisions {
-                out.push_str(&format!("- {}\n", sanitize_display_text(d)));
-            }
-            out.push('\n');
-        }
-
-        if !analysis.discussion_topics.is_empty() {
-            out.push_str("## Discussion Topics\n\n");
-            for topic in &analysis.discussion_topics {
-                out.push_str(&format!("### {}\n\n", sanitize_display_text(&topic.topic)));
-                for bullet in &topic.bullets {
-                    out.push_str(&format!("- {}\n", sanitize_display_text(bullet)));
-                }
-                out.push('\n');
-            }
-        }
-
-        if !analysis.items.is_empty() {
-            out.push_str("## Action Items & Findings\n\n");
-            for item in &analysis.items {
-                let mut pills = Vec::new();
-                if let Some(ref due) = item.due {
-                    let short = due.get(..10).unwrap_or(due);
-                    pills.push(format!("due:{short}"));
-                }
-                if let Some(ref wait) = item.wait {
-                    let short = wait.get(..10).unwrap_or(wait);
-                    pills.push(format!("wait:{short}"));
-                }
-                if let Some(prio) = item.priority {
-                    pills.push(format!("P:{}", prio.as_str()));
-                }
-                if let Some(ref proj) = item.project
-                    && !proj.is_empty()
-                {
-                    pills.push(format!("proj:{}", sanitize_display_text(proj)));
-                }
-                for tag in &item.tags {
-                    pills.push(format!("#{}", sanitize_display_text(tag)));
-                }
-                let suffix = if pills.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", pills.join(" · "))
-                };
-                let desc = sanitize_display_text(&item.description);
-                let line = match item.kind {
-                    ItemKind::Todo => format!("- [ ] {desc}{suffix}\n"),
-                    ItemKind::Finding => format!("- **[Finding]** {desc}{suffix}\n"),
-                    ItemKind::Complete => {
-                        let target = item.target.as_deref().unwrap_or("?");
-                        format!("- [x] Done #{target}: {desc}\n")
-                    }
-                    ItemKind::Update => {
-                        let target = item.target.as_deref().unwrap_or("?");
-                        format!("- **[Update #{target}]** {desc}{suffix}\n")
-                    }
-                    ItemKind::Annotate => {
-                        let target = item.target.as_deref().unwrap_or("?");
-                        format!("- **[Note #{target}]** {desc}\n")
-                    }
-                    ItemKind::Start => {
-                        let target = item.target.as_deref().unwrap_or("?");
-                        format!("- **[Start #{target}]** {desc}\n")
-                    }
-                    ItemKind::Stop => {
-                        let target = item.target.as_deref().unwrap_or("?");
-                        format!("- **[Stop #{target}]** {desc}\n")
-                    }
-                };
-                out.push_str(&line);
-            }
-            out.push('\n');
-        }
-
-        if !analysis.open_questions.is_empty() {
-            out.push_str("## Open Questions\n\n");
-            for q in &analysis.open_questions {
-                out.push_str(&format!("- {}\n", sanitize_display_text(q)));
-            }
-            out.push('\n');
-        }
+    for section in NoteSection::ORDER {
+        out.push_str(&render_section(record, section, view));
     }
 
-    if !record.bookmarks.is_empty() {
+    if view.bookmarks && !record.bookmarks.is_empty() {
         out.push_str("## Bookmarks\n\n");
         for b in &record.bookmarks {
             let ts = format_offset_ts(b.offset_secs);
@@ -214,7 +162,7 @@ pub fn render_meeting_markdown(record: &MeetingRecord, include_transcript: bool)
         out.push('\n');
     }
 
-    if include_transcript && !record.transcript.trim().is_empty() {
+    if view.transcript && !record.transcript.trim().is_empty() {
         out.push_str("## Transcript\n\n");
         for line in record.transcript.trim().lines() {
             out.push_str(&sanitize_display_text(line));
@@ -223,6 +171,207 @@ pub fn render_meeting_markdown(record: &MeetingRecord, include_transcript: bool)
     }
 
     out
+}
+
+/// One section as [`render_note`] shows it, heading included; empty when it has no content.
+pub(super) fn render_section(
+    record: &MeetingRecord,
+    section: NoteSection,
+    view: NoteView,
+) -> String {
+    let Some(analysis) = record.analysis.as_ref() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let heading = section.heading();
+    match section {
+        NoteSection::Summary => {
+            out.push_str(&format!(
+                "{heading}\n\n{}\n\n",
+                sanitize_display_text(&analysis.summary)
+            ));
+        }
+        NoteSection::Decisions if !analysis.key_decisions.is_empty() => {
+            out.push_str(&format!("{heading}\n\n"));
+            for d in &analysis.key_decisions {
+                out.push_str(&format!("- {}\n", sanitize_display_text(d)));
+            }
+            out.push('\n');
+        }
+        NoteSection::Topics if !analysis.discussion_topics.is_empty() => {
+            out.push_str(&format!("{heading}\n\n"));
+            for topic in &analysis.discussion_topics {
+                out.push_str(&format!("### {}\n\n", sanitize_display_text(&topic.topic)));
+                for bullet in &topic.bullets {
+                    out.push_str(&format!("- {}\n", sanitize_display_text(bullet)));
+                }
+                out.push('\n');
+            }
+        }
+        NoteSection::Actions if !analysis.items.is_empty() || !record.saved_tasks.is_empty() => {
+            out.push_str(&format!("{heading}\n\n"));
+            render_actions(&mut out, record, &analysis.items, view);
+        }
+        NoteSection::Questions if !analysis.open_questions.is_empty() => {
+            out.push_str(&format!("{heading}\n\n"));
+            for q in &analysis.open_questions {
+                out.push_str(&format!("- {}\n", sanitize_display_text(q)));
+            }
+            out.push('\n');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The proposed actions, each marked with the task it was saved as or as not saved, then the
+/// saved tasks that match no proposal (changed in Review). Before anything was saved, one line
+/// says so instead.
+fn render_actions(
+    out: &mut String,
+    record: &MeetingRecord,
+    items: &[StructuredItem],
+    view: NoteView,
+) {
+    let (matched, unmatched) = match_saved_tasks(items, &record.saved_tasks);
+    let saved_any = !record.saved_tasks.is_empty();
+    if !saved_any {
+        let line = match record.committed_task_count {
+            0 => "_Discussed in the meeting; none saved as tasks yet._".to_string(),
+            n => format!(
+                "_{} saved from this meeting before taskvoice recorded which; check Taskwarrior._",
+                count_noun(n, "task was", "tasks were")
+            ),
+        };
+        out.push_str(&format!("{line}\n\n"));
+    }
+    for (item, saved) in items.iter().zip(&matched) {
+        let mark = match saved {
+            Some(task) => format!(" · saved as {}", task_label(task, view)),
+            None if saved_any => " · not saved".to_string(),
+            None => String::new(),
+        };
+        out.push_str(&action_line(item, &mark));
+    }
+    if !items.is_empty() {
+        out.push('\n');
+    }
+    if !unmatched.is_empty() {
+        out.push_str("Saved as changed in Review:\n\n");
+        for task in unmatched {
+            let text = sanitize_display_text(&task.description);
+            if view.own {
+                out.push_str(&format!("- {}: {text}\n", task_label(task, view)));
+            } else {
+                out.push_str(&format!("- {text}\n"));
+            }
+        }
+        out.push('\n');
+    }
+}
+
+/// "task 12", or the start of its UUID when Taskwarrior gave no number; "a task" in a shareable
+/// copy.
+fn task_label(task: &SavedTask, view: NoteView) -> String {
+    if !view.own {
+        return "a task".to_string();
+    }
+    match (task.id, task.uuid.as_deref()) {
+        (Some(id), _) => format!("task {id}"),
+        (None, Some(uuid)) => format!("task {}", uuid.get(..8).unwrap_or(uuid)),
+        (None, None) => "a task".to_string(),
+    }
+}
+
+/// For each proposed item, the saved task it became; and the saved tasks no proposal matches.
+/// New tasks match by kind and text (case and spacing aside); changes to existing tasks by kind
+/// and target. Each saved task matches one item at most.
+fn match_saved_tasks<'a>(
+    items: &[StructuredItem],
+    saved: &'a [SavedTask],
+) -> (Vec<Option<&'a SavedTask>>, Vec<&'a SavedTask>) {
+    let normalize = |text: &str| {
+        text.split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut used = vec![false; saved.len()];
+    let matched = items
+        .iter()
+        .map(|item| {
+            let kind = CommittedKind::from(item.kind);
+            let wanted = normalize(&item.description);
+            let target = item.target.as_deref().map(str::trim);
+            let found = saved.iter().enumerate().position(|(i, task)| {
+                !used[i]
+                    && task.kind == kind
+                    && match kind {
+                        CommittedKind::Todo | CommittedKind::Finding => {
+                            normalize(&task.description) == wanted
+                        }
+                        _ => target.is_some_and(|t| {
+                            task.id.is_some_and(|id| id.to_string() == t)
+                                || task
+                                    .uuid
+                                    .as_deref()
+                                    .is_some_and(|u| !t.is_empty() && u.starts_with(t))
+                        }),
+                    }
+            });
+            found.map(|i| {
+                used[i] = true;
+                &saved[i]
+            })
+        })
+        .collect();
+    let unmatched = saved
+        .iter()
+        .zip(&used)
+        .filter(|(_, used)| !**used)
+        .map(|(task, _)| task)
+        .collect();
+    (matched, unmatched)
+}
+
+/// One proposed item as a Markdown list line, ending with `mark`.
+fn action_line(item: &StructuredItem, mark: &str) -> String {
+    let mut pills = Vec::new();
+    if let Some(ref due) = item.due {
+        let short = due.get(..10).unwrap_or(due);
+        pills.push(format!("due:{short}"));
+    }
+    if let Some(ref wait) = item.wait {
+        let short = wait.get(..10).unwrap_or(wait);
+        pills.push(format!("wait:{short}"));
+    }
+    if let Some(prio) = item.priority {
+        pills.push(format!("P:{}", prio.as_str()));
+    }
+    if let Some(ref proj) = item.project
+        && !proj.is_empty()
+    {
+        pills.push(format!("proj:{}", sanitize_display_text(proj)));
+    }
+    for tag in &item.tags {
+        pills.push(format!("#{}", sanitize_display_text(tag)));
+    }
+    let suffix = if pills.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", pills.join(" · "))
+    };
+    let desc = sanitize_display_text(&item.description);
+    let target = item.target.as_deref().unwrap_or("?");
+    match item.kind {
+        ItemKind::Todo => format!("- [ ] {desc}{suffix}{mark}\n"),
+        ItemKind::Finding => format!("- **[Finding]** {desc}{suffix}{mark}\n"),
+        ItemKind::Complete => format!("- [x] Done #{target}: {desc}{mark}\n"),
+        ItemKind::Update => format!("- **[Update #{target}]** {desc}{suffix}{mark}\n"),
+        ItemKind::Annotate => format!("- **[Note #{target}]** {desc}{mark}\n"),
+        ItemKind::Start => format!("- **[Start #{target}]** {desc}{mark}\n"),
+        ItemKind::Stop => format!("- **[Stop #{target}]** {desc}{mark}\n"),
+    }
 }
 
 /// Reserve a unique filename inside `target_dir` atomically via `create_new(true)` so concurrent
@@ -439,6 +588,31 @@ pub fn write_meeting_markdown(
 
     write_file_atomic_preserving_mode(&target, md.as_bytes(), force_0600)?;
     Ok(target.canonicalize().unwrap_or(target))
+}
+
+/// Rewrite the actions section of the meeting's own note at `path` after tasks were saved, so it
+/// shows which proposals became which tasks. Every other byte of the note stays as it is; a note
+/// that no longer clearly has that section (see [`splice_section`]) is left alone and the error
+/// says why.
+pub(super) fn update_saved_tasks(
+    session: &SessionLock,
+    record: &MeetingRecord,
+    path: &Path,
+) -> anyhow::Result<()> {
+    let _notes = session.lock_notes()?;
+    if !owned_note_exists(record, path)? {
+        bail!("the note {} no longer exists", path.display());
+    }
+    let note = fs::read_to_string(path)
+        .with_context(|| format!("could not read the note {}", path.display()))?;
+    let rendered = render_section(record, NoteSection::Actions, NoteView::own(true));
+    // Tasks are saved only from proposals, so the note was written with this section.
+    let updated = splice_section(&note, &record.id, NoteSection::Actions, &rendered, true)
+        .map_err(|why| anyhow::anyhow!("the note {} is left as it is: {why}", path.display()))?;
+    if updated != note {
+        write_file_atomic_preserving_mode(path, updated.as_bytes(), false)?;
+    }
+    Ok(())
 }
 
 /// Serialize the short ownership check and update across sessions that reuse an

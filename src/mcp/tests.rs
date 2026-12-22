@@ -387,6 +387,7 @@ async fn mcp_strict_jsonrpc_premutation_validation_and_meeting_scoping() {
             source_cwd: None,
             source_meetings_dir: None,
             instructions: None,
+            saved_tasks: Vec::new(),
             progress: Default::default(),
         };
         crate::meeting::store::save_meeting_session(&state, &rec).unwrap();

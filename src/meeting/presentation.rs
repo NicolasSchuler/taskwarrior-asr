@@ -655,6 +655,7 @@ mod tests {
             source_cwd: None,
             source_meetings_dir: None,
             instructions: None,
+            saved_tasks: Vec::new(),
             committed_task_count: 2,
             committed_uuids: vec![],
             progress: Default::default(),

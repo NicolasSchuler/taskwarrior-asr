@@ -330,7 +330,10 @@ impl SummaryRun<'_> {
                 md_path: &md_path,
             };
             match self.review_and_commit(renderer, guard, record, reviewing, &mut metrics)? {
-                Reviewed::Committed(batch) => Some(batch),
+                Reviewed::Committed(batch) => {
+                    self.note_saved_tasks(record, &md_path);
+                    Some(batch)
+                }
                 Reviewed::Skipped => None,
                 Reviewed::Stopped => return Ok(()),
                 Reviewed::Failed {
@@ -563,6 +566,17 @@ impl SummaryRun<'_> {
         Ok(Reviewed::Committed(batch))
     }
 
+    /// Mark in the note which proposals were saved as which tasks; say so on stderr when the note
+    /// cannot be updated (the tasks and the session are saved either way).
+    fn note_saved_tasks(&self, record: &MeetingRecord, md_path: &Path) {
+        if let Err(err) = notes::update_saved_tasks(self.session, record, md_path) {
+            eprintln!(
+                "{} The meeting note does not show which tasks were saved: {err:#}",
+                style::amber(self.output.ui.color, "⚠")
+            );
+        }
+    }
+
     /// Notify that the summary was saved (or why there is none) when no tasks are reviewed.
     fn notify_summary(
         &self,
@@ -660,6 +674,9 @@ impl SummaryRun<'_> {
         record.record_committed(&committed);
         record.updated_at = Utc::now();
         let session_saved = session.save(record);
+        if !committed.is_empty() {
+            self.note_saved_tasks(record, md_path);
+        }
 
         metrics.items = committed.len();
         let outcome = if committed.is_empty() {

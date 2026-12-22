@@ -31,6 +31,7 @@ mod live;
 mod notes;
 mod presentation;
 mod queries;
+mod sections;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -278,6 +279,7 @@ fn new_meeting_record(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
+        saved_tasks: Vec::new(),
     }
 }
 

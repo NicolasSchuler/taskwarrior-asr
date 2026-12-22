@@ -178,6 +178,7 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
         source_cwd: None,
         source_meetings_dir: Some(md_dir.clone()),
         instructions: None,
+        saved_tasks: Vec::new(),
     };
 
     let md_path = write_meeting_markdown(&rec, tmp.path(), &md_dir, None, None, false).unwrap();
@@ -253,6 +254,7 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
+        saved_tasks: Vec::new(),
     };
     save_meeting_session(&state, &rec).unwrap();
 
@@ -362,6 +364,7 @@ fn live_test_record(id: &str) -> MeetingRecord {
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
+        saved_tasks: Vec::new(),
     }
 }
 
@@ -840,6 +843,7 @@ fn meeting_markdown_isolation_concurrent_titles_and_scoped_lookup() {
         source_cwd: None,
         source_meetings_dir: Some(md_dir.clone()),
         instructions: None,
+        saved_tasks: Vec::new(),
     };
 
     let mut rec_a = make_rec("20261206-100000-aaa111", "alpha", "Weekly Sync");
@@ -953,6 +957,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
+        saved_tasks: Vec::new(),
     };
     assert!(!has_prior_good_summary(&rec));
 
@@ -1686,4 +1691,136 @@ fn a_session_without_meta_is_listed_only_when_show_can_open_it() {
     assert!(scan.entries.is_empty());
     assert_eq!(scan.unreadable, [rec.id.clone()]);
     assert!(load_meeting_session(state, &rec.id).is_err());
+}
+
+fn saved(
+    kind: crate::domain::CommittedKind,
+    id: u64,
+    description: &str,
+) -> super::store::SavedTask {
+    super::store::SavedTask {
+        kind,
+        id: Some(id),
+        uuid: Some(format!("{id:08}-aaaa-bbbb-cccc-dddddddddddd")),
+        description: description.into(),
+    }
+}
+
+fn record_with_actions() -> MeetingRecord {
+    let mut rec = live_test_record("20261222-100000-abcdef");
+    rec.analysis = Some(MeetingAnalysis {
+        title: "Sync".into(),
+        summary: "We met.".into(),
+        key_decisions: vec![],
+        discussion_topics: vec![],
+        open_questions: vec![],
+        items: [
+            (ItemKind::Todo, "Send the  draft"),
+            (ItemKind::Finding, "Warmup converged"),
+            (ItemKind::Todo, "Book the room"),
+        ]
+        .into_iter()
+        .map(|(kind, description)| StructuredItem {
+            kind,
+            description: description.into(),
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec![],
+        })
+        .collect(),
+    });
+    rec
+}
+
+#[test]
+fn the_note_tells_saved_tasks_from_actions_only_discussed() {
+    use crate::domain::CommittedKind;
+    let mut rec = record_with_actions();
+    let actions = |rec: &MeetingRecord, own: bool| {
+        let view = super::notes::NoteView {
+            transcript: false,
+            bookmarks: false,
+            own,
+        };
+        super::notes::render_section(rec, super::sections::NoteSection::Actions, view)
+    };
+    assert_eq!(
+        actions(&rec, true),
+        "## Action Items & Findings\n\n_Discussed in the meeting; none saved as tasks yet._\n\n\
+         - [ ] Send the  draft\n- **[Finding]** Warmup converged\n- [ ] Book the room\n\n"
+    );
+    // Saved: the first as proposed (spacing and case aside), the finding, and the room as edited
+    // in Review.
+    rec.saved_tasks = vec![
+        saved(CommittedKind::Todo, 12, "send the draft"),
+        saved(CommittedKind::Finding, 13, "Warmup converged"),
+        saved(CommittedKind::Todo, 14, "Book the big room"),
+    ];
+    assert_eq!(
+        actions(&rec, true),
+        "## Action Items & Findings\n\n\
+         - [ ] Send the  draft · saved as task 12\n\
+         - **[Finding]** Warmup converged · saved as task 13\n\
+         - [ ] Book the room · not saved\n\n\
+         Saved as changed in Review:\n\n- task 14: Book the big room\n\n"
+    );
+    // A shareable copy says what was saved without task numbers.
+    let shared = actions(&rec, false);
+    assert!(
+        shared.contains("Send the  draft · saved as a task"),
+        "{shared}"
+    );
+    assert!(shared.contains("- Book the big room\n"), "{shared}");
+    assert!(!shared.contains("12") && !shared.contains("14"), "{shared}");
+    // Saved by a version that did not record which.
+    rec.saved_tasks.clear();
+    rec.committed_task_count = 2;
+    assert!(
+        actions(&rec, true)
+            .contains("_2 tasks were saved from this meeting before taskvoice recorded which")
+    );
+}
+
+#[test]
+fn saving_tasks_updates_only_the_actions_of_the_note_and_keeps_the_users_edits() {
+    use crate::domain::CommittedKind;
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut rec = record_with_actions();
+    rec.bookmarks = vec![MeetingBookmark {
+        offset_secs: 61.0,
+        note: Some("Budget".into()),
+    }];
+    let session = SessionLock::start(state, &rec.id).unwrap();
+    let path =
+        write_meeting_markdown(&rec, state, state, Some(&state.join("n.md")), None, false).unwrap();
+    rec.markdown_path = Some(path.clone());
+    let written = fs::read_to_string(&path).unwrap();
+    let edited = written.replace("We met.\n", "We met.\n\nMy remark.\n");
+    fs::write(&path, &edited).unwrap();
+
+    rec.saved_tasks = vec![saved(CommittedKind::Todo, 7, "Send the draft")];
+    super::notes::update_saved_tasks(&session, &rec, &path).unwrap();
+    let updated = fs::read_to_string(&path).unwrap();
+    let start = edited.find("## Action Items").unwrap();
+    let end = edited.find("## Bookmarks").unwrap();
+    assert_eq!(&updated[..start], &edited[..start]);
+    assert!(
+        updated[start..]
+            .starts_with("## Action Items & Findings\n\n- [ ] Send the  draft · saved as task 7\n")
+    );
+    assert!(updated.ends_with(&edited[end..]));
+
+    // A note whose actions heading was renamed is left alone and the error says why.
+    let renamed = updated.replace("## Action Items & Findings", "## Our actions");
+    fs::write(&path, &renamed).unwrap();
+    let err = super::notes::update_saved_tasks(&session, &rec, &path).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("is gone although that section had content"),
+        "{err:#}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), renamed);
 }
