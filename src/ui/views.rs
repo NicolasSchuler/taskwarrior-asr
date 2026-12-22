@@ -66,7 +66,7 @@ use chrono::{DateTime, Local};
 
 use crate::ui::{UiContext, sanitize_display_text, style};
 
-/// What a frame is drawn for: the time that relative dates (`due:Tomorrow`, `3d stale`) count
+/// What a frame is drawn for: the time that relative dates (`due:Wed Dec 23 · tomorrow`, `3d stale`) count
 /// from, the columns the frame must fit, and whether it may use colour and animations. Build one
 /// per frame.
 #[derive(Debug, Clone, Copy)]

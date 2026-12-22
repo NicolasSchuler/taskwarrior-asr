@@ -26,7 +26,7 @@ use crate::domain::{
 };
 use crate::history::{RecordedChange, UndoBatch};
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, format_dated_due_pill, short_id};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, format_due_pill, short_id};
 use crate::tty;
 use crate::ui::input::drain_pending_key_events;
 use crate::ui::line_edit::{LineEdit, LineEditKey};
@@ -194,7 +194,7 @@ impl ViewAction {
             Self::Annotate(_) => ("✎", format!("added a note to {title}")),
             Self::Rename(new) => ("✎", format!("renamed {title} to {new}")),
             Self::Snooze { until } => {
-                let day = format_dated_due_pill(&until.format("%Y-%m-%d").to_string(), now);
+                let day = format_due_pill(&until.format("%Y-%m-%d").to_string(), now);
                 if task.is_active() {
                     ("⏸", format!("stopped and deferred until {day}: {title}"))
                 } else {

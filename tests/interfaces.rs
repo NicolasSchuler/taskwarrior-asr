@@ -1065,7 +1065,12 @@ fn done_never_completes_a_weak_match_without_asking() {
         assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        for expected in ["Send manuscript", "invoice", "paper.ablation", "2099-01-02"] {
+        for expected in [
+            "Send manuscript",
+            "invoice",
+            "paper.ablation",
+            "Jan 02 2099",
+        ] {
             assert!(stderr.contains(expected), "{args:?}: {stderr}");
         }
         assert!(stderr.contains(&format!("taskvoice done {id}")), "{stderr}");

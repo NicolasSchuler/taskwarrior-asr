@@ -6,7 +6,7 @@ use chrono::{DateTime, Local};
 use super::super::hints::{ESSENTIAL, KeyHint, render_key_hints};
 use super::super::text::{Run, display_width, flow};
 use crate::domain::{CommitOptions, ItemKind, StructuredItem};
-use crate::taskwarrior::format_dated_due_pill;
+use crate::taskwarrior::format_due_pill;
 use crate::ui::line_edit::LineEdit;
 use crate::ui::{sanitize_display_text, style};
 
@@ -73,7 +73,7 @@ impl CardField {
         let date = |raw: Option<&str>| match raw {
             None => unset.to_string(),
             Some("") => "cleared".to_string(),
-            Some(raw) => format_dated_due_pill(raw, now),
+            Some(raw) => format_due_pill(raw, now),
         };
         let text = match self {
             Self::Text => match item.description.trim() {

@@ -47,7 +47,7 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
    In the demo repository `paper`, the receipt reads:
 
    ```text
-   ✓ #5  Send the draft  proj:paper  due:Tomorrow
+   ✓ #5  Send the draft  proj:paper  due:Wed Dec 23 · tomorrow
      undo: taskvoice undo
    ```
 

@@ -21,6 +21,7 @@ Not released yet. Files written by 0.1.1 (task history, saved captures, meeting 
 - **MCP results are smaller.** `get_project_context` returns at most 30 ready tasks and 10 findings unless `limit` and `findings_limit` say otherwise, with total counts and `has_more` markers, and no longer includes a Markdown copy of the brief. `list_todos`, `search_findings` and `list_meetings` are capped too ([Tools](docs/coding-agents.md#tools)).
 - **Today and Triage use the whole terminal window** and give it back when you leave. A capital letter other than <kbd>W</kbd> still does nothing there, but the status line now asks whether Caps Lock is on.
 - **Help is grouped.** `taskvoice --help` lists the commands under Capture, Daily work, Meetings, Setup & health and Agents & scripting. A command's `-h` shows a short summary with its own options, and `--help` adds details, examples and the global options that command uses. Every option is still accepted where it was.
+- **Due dates read the same everywhere:** the day and how far away it is, such as `due:Wed Dec 23 · tomorrow`, in Today, Triage, receipts and the lists of `done` and `ask`.
 - **Colors** come from your terminal's own palette, so they follow light and dark themes.
 - **New tasks are written with `task import`**, one per task, together with their notes. An `on-add` hook now sees the notes of a new task ([details](docs/undo-and-retry.md#if-a-write-might-have-succeeded)).
 

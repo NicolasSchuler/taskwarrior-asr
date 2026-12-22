@@ -69,7 +69,7 @@ In a terminal, choose a numbered match or press <kbd>Enter</kbd> on its own to c
 Example output from a script running `taskvoice done test` in a test repository follows.
 
 ```text
-  #5  Fix the flaky test  · paper · due 2026-12-28
+  #5  Fix the flaky test  · paper · due:Mon Dec 28 · in 6d
   #1  Fix the tokenizer test  · paper
 error: ambiguous query `test` matched 2 tasks; pass a task ID, or --first to complete the top match
 ```
@@ -77,7 +77,7 @@ error: ambiguous query `test` matched 2 tasks; pass a task ID, or --first to com
 For `taskvoice done send invoice --yes`, where only "Send manuscript" shares a word, the output is:
 
 ```text
-  #6  Send manuscript  · paper · due 2026-12-24
+  #6  Send manuscript  · paper · due:Thu Dec 24 · in 2d
     matched: send · missing: invoice
 error: no open task contains every word of `send invoice`, so nothing was completed; the closest is #6 "Send manuscript" (missing: invoice). To complete it, run `taskvoice done 6`
 ```
