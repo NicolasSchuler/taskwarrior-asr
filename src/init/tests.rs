@@ -1,0 +1,482 @@
+//! Scripted runs of the setup wizard: piped answers, a line holding only Esc goes back, and the
+//! end of input cancels.
+
+use super::*;
+use crate::config::Config;
+use std::fs;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const ESC: &str = "\x1b\n";
+
+fn no_devices() -> Vec<String> {
+    Vec::new()
+}
+
+fn two_devices() -> Vec<String> {
+    vec!["Built-in Microphone".into(), "USB Headset".into()]
+}
+
+fn no_agents() -> Vec<(&'static str, &'static str)> {
+    Vec::new()
+}
+
+static TASKWARRIOR_SETUPS: AtomicUsize = AtomicUsize::new(0);
+
+fn environment(tmp: &TempDir, in_kitty: bool) -> InitEnvironment {
+    InitEnvironment {
+        in_kitty,
+        taskwarrior: TaskwarriorClient::with_isolated_store(
+            tmp.path().join("no-such-task"),
+            &tmp.path().join("taskrc"),
+            &tmp.path().join("data"),
+        ),
+        input_devices: no_devices,
+        local_servers: Vec::new(),
+        initialize_taskwarrior: |_| {
+            TASKWARRIOR_SETUPS.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        },
+        agents_on_path: no_agents,
+    }
+}
+
+/// Run the wizard on `script` and return its result and everything it printed.
+async fn run_scripted(
+    config: &Path,
+    env: &InitEnvironment,
+    script: &str,
+) -> (anyhow::Result<()>, String) {
+    let mut input = Cursor::new(script.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let result = {
+        let mut prompter = Prompter {
+            input: &mut input,
+            out: &mut out,
+            terminal: false,
+            color: false,
+        };
+        run_init_with(config, &mut prompter, env).await
+    };
+    (result, String::from_utf8(out).unwrap())
+}
+
+/// The number of "Another server" in the language-model menu of a fresh config (no server
+/// found): the six presets that serve chat, then it.
+const LLM_OTHER: usize = 7;
+/// The same in the speech-to-text menu: the language model's server, five presets, then it.
+const ASR_OTHER: usize = 7;
+
+/// A typed-only setup on a server the user types, skipping the test; `url` is its address.
+fn typed_script(url: &str) -> String {
+    format!("2\n{LLM_OTHER}\n{url}\n\n\nn\n\n\n")
+}
+
+async fn chat_server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"content": r#"{"ok":true}"#}}]
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn typed_only_setup_writes_only_the_language_model_section() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let (result, out) = run_scripted(
+        &config,
+        &environment(&tmp, false),
+        &typed_script("http://10.0.0.7:8080/v1"),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "[llm]\nbase_url = \"http://10.0.0.7:8080/v1\"\n"
+    );
+    assert!(!out.contains("Speech-to-text (OpenAI"), "{out}");
+    assert!(!out.contains("Microphone"), "{out}");
+    assert!(out.contains("not tested (you skipped it)"), "{out}");
+    assert!(
+        out.contains("taskvoice text \"email the reviewers by Friday\""),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn esc_goes_back_and_skips_questions_that_asked_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    // Typed, then Esc at the server question returns to the mode; agents only, then Esc at the
+    // tag question returns to the mode again; agents only, default tag, save.
+    let script = format!("2\n{ESC}3\n{ESC}3\n\n\n");
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), &script).await;
+    result.unwrap();
+    assert_eq!(out.matches("How will you capture?").count(), 3, "{out}");
+    assert!(out.contains("Capture:        coding agents only"), "{out}");
+    assert!(
+        out.contains("Connect a coding agent:  taskvoice install claude"),
+        "{out}"
+    );
+    // Esc at the first question says so instead of leaving.
+    let fresh = tmp.path().join("fresh.toml");
+    let (result, out) =
+        run_scripted(&fresh, &environment(&tmp, false), &format!("{ESC}3\n\n\n")).await;
+    result.unwrap();
+    assert!(out.contains("This is the first question"), "{out}");
+}
+
+#[tokio::test]
+async fn cancelling_or_declining_leaves_the_old_file_byte_identical() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let original = "# my endpoints\n[llm]\nbase_url = \"http://10.0.0.5:8080/v1\" # GPU box\n\n[custom]\nkept = true\n";
+    fs::write(&config, original).unwrap();
+
+    for answers in ["\n", "n\n", "maybe\nno\n"] {
+        let (result, out) = run_scripted(&config, &environment(&tmp, false), answers).await;
+        result.unwrap();
+        assert!(out.contains("Update it? [y/N]"), "{out}");
+        assert!(out.contains("No changes written."), "{out}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+    // The end of input partway through, or "no" at the summary.
+    let other = LLM_OTHER + 1;
+    let partway = format!("y\n\n{other}\nhttp://10.0.0.9/v1\n");
+    let (result, _) = run_scripted(&config, &environment(&tmp, false), &partway).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("no changes written")
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    let declined = format!("y\n\n{other}\nhttp://10.0.0.9/v1\n\n\nn\n\nn\n");
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), &declined).await;
+    result.unwrap();
+    assert!(out.contains("No changes written."), "{out}");
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+
+    // Keeping everything changes nothing; a new model is the only line added.
+    let keep = "y\n\n1\n\n\nn\n\n\n";
+    run_scripted(&config, &environment(&tmp, false), keep)
+        .await
+        .0
+        .unwrap();
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    let model = "y\n\n1\nmy-model\n\nn\n\n\n";
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), model).await;
+    result.unwrap();
+    assert!(
+        out.contains("Keep the current server (http://10.0.0.5:8080)"),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "# my endpoints\n[llm]\nbase_url = \"http://10.0.0.5:8080/v1\" # GPU box\nmodel = \"my-model\"\n\n[custom]\nkept = true\n"
+    );
+}
+
+#[tokio::test]
+async fn a_server_found_on_this_computer_offers_its_models_and_is_tested_without_asking() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let server = chat_server().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"id": "whisper-large-v3"}, {"id": "qwen3:8b"}]
+        })))
+        .mount(&server)
+        .await;
+    let mut env = environment(&tmp, false);
+    env.local_servers = vec![LocalServer {
+        base_url: format!("{}/v1", server.uri()),
+        label: "Test server".into(),
+    }];
+    // Typed; the found server is first; its first model (the chat one); the test runs by itself.
+    let (result, out) = run_scripted(&config, &env, "2\n1\n1\n\n\n").await;
+    result.unwrap();
+    assert!(out.contains("Test server"), "{out}");
+    assert!(out.contains("[1] qwen3:8b"), "{out}");
+    assert!(!out.contains("Test the connection now?"), "{out}");
+    assert!(out.contains("test passed"), "{out}");
+    let saved = Config::load_from_file(&config).unwrap();
+    assert_eq!(saved.llm.base_url, format!("{}/v1", server.uri()));
+    assert_eq!(saved.llm.model, "qwen3:8b");
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.headers.contains_key("authorization"))
+    );
+    // A not-running preset at this computer's usual port is still offered.
+    assert!(
+        out.contains("Ollama (not running, 127.0.0.1:11434)"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn the_test_asks_first_and_never_sends_the_old_servers_key() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        "[llm]\nbase_url = \"https://old.example/v1\"\napi_key = \"sk-synthetic-old\"\n",
+    )
+    .unwrap();
+    let server = chat_server().await;
+    let url = format!("{}/v1", server.uri());
+    // Update; typed (the default); another server; its address; model; no key; test: yes.
+    let other = LLM_OTHER + 1;
+    let script = format!("y\n\n{other}\n{url}\n\n\ny\n\n\n");
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), &script).await;
+    result.unwrap();
+    assert!(out.contains("Test the connection now?"), "{out}");
+    assert!(out.contains("and none of your text"), "{out}");
+    assert!(!out.contains("sk-synthetic-old"), "{out}");
+    assert!(out.contains("no key · test passed"), "{out}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].headers.contains_key("authorization"));
+    let saved = Config::load_from_file(&config).unwrap();
+    assert!(saved.llm.api_key.is_none());
+
+    // A key typed for the new server is the one sent to it.
+    let script = "y\n\n1\n\nsk-synthetic-new\ny\n\n\n";
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), script).await;
+    result.unwrap();
+    assert!(!out.contains("sk-synthetic-new"), "{out}");
+    assert!(out.contains("key saved in the file · test passed"), "{out}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests[1].headers["authorization"],
+        "Bearer sk-synthetic-new"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_test_warns_and_can_be_saved_anyway_or_the_server_chosen_again() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let closed = crate::http::tests::closed_local_port_url();
+    // The test fails; "n" goes back to the server question; another address; keep it anyway.
+    // The second time, "Keep the current server" comes first.
+    let again = LLM_OTHER + 1;
+    let script = format!("2\n{LLM_OTHER}\n{closed}\n\n\ny\nn\n{again}\n{closed}\n\n\ny\n\n\n\n");
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), &script).await;
+    result.unwrap();
+    assert_eq!(
+        out.matches("Keep these settings anyway?").count(),
+        2,
+        "{out}"
+    );
+    assert!(out.contains("test failed"), "{out}");
+    assert_eq!(
+        Config::load_from_file(&config).unwrap().llm.base_url,
+        closed
+    );
+}
+
+#[tokio::test]
+async fn a_voice_setup_asks_for_both_servers_the_language_and_the_microphone() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let mut env = environment(&tmp, false);
+    env.input_devices = two_devices;
+    // Voice; LLM at another address; ASR on the same server (its key follows); language;
+    // an invalid device number, then the second device.
+    let script = format!(
+        "1\n{LLM_OTHER}\nhttps://llm.example/v1\n\nsk-synthetic-shared\nn\n1\n\nn\nde\n7\n2\n\n\n"
+    );
+    let (result, out) = run_scripted(&config, &env, &script).await;
+    result.unwrap();
+    assert!(out.contains("there is no device 7"), "{out}");
+    assert!(!out.contains("sk-synthetic-shared"), "{out}");
+    let saved = Config::load_from_file(&config).unwrap();
+    assert_eq!(saved.asr.base_url, "https://llm.example/v1");
+    assert_eq!(saved.asr.api_key.as_deref(), Some("sk-synthetic-shared"));
+    assert_eq!(saved.asr.language.as_deref(), Some("de"));
+    assert_eq!(saved.audio.device.as_deref(), Some("USB Headset"));
+
+    // A cloud preset fills in its model and the key variable its tools use, and sets only the
+    // fields its provider documents; OpenAI's transcription model takes no `language`.
+    let openai = PRESETS.iter().position(|p| p.label == "OpenAI").unwrap();
+    let llm_choice = 1 + PRESETS[..=openai]
+        .iter()
+        .filter(|p| p.llm_model.is_some())
+        .count();
+    // Keep, the language model's server, then the presets with a speech-to-text model.
+    let asr_choice = 2 + PRESETS[..=openai]
+        .iter()
+        .filter(|p| p.asr_model.is_some())
+        .count();
+    let script = format!("y\n1\n{llm_choice}\n\n\nn\n{asr_choice}\n\n\nn\n\n\n\n\n");
+    let (result, out) = run_scripted(&config, &env, &script).await;
+    result.unwrap();
+    assert!(out.contains("API key [OPENAI_API_KEY]"), "{out}");
+    assert!(
+        out.contains("gpt-transcribe takes no `language` field"),
+        "{out}"
+    );
+    let saved = Config::load_from_file(&config).unwrap();
+    assert_eq!(saved.llm.model, "gpt-6-luna");
+    assert_eq!(saved.llm.reasoning_effort.as_deref(), Some("none"));
+    assert_eq!(saved.llm.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+    assert!(
+        saved.llm.api_key.is_none(),
+        "the old server's key is not carried over"
+    );
+    assert_eq!(saved.asr.model, "gpt-transcribe");
+    assert_eq!(saved.asr.language, None);
+    assert_eq!(
+        ASR_OTHER,
+        1 + PRESETS.iter().filter(|p| p.asr_model.is_some()).count() + 1
+    );
+    assert_eq!(
+        LLM_OTHER,
+        PRESETS.iter().filter(|p| p.llm_model.is_some()).count() + 1
+    );
+}
+
+#[tokio::test]
+async fn invalid_urls_are_asked_again_with_a_suggestion() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let script = format!(
+        "2\n{LLM_OTHER}\nlocalhost:8080/v1\nftp://x.example/v1\nhttp://127.0.0.1:8080/v1\nmodel-a\n\nn\n\n\n"
+    );
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), &script).await;
+    result.unwrap();
+    assert_eq!(
+        out.matches("is not an http:// or https:// URL").count(),
+        2,
+        "{out}"
+    );
+    assert!(out.contains("did you mean http://localhost:8080"), "{out}");
+}
+
+#[tokio::test]
+async fn kitty_questions_are_asked_only_inside_kitty_and_missing_taskwarrior_is_reported() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), "3\n\n\n").await;
+    result.unwrap();
+    assert!(!out.contains("Kitty overlay exit mode"), "{out}");
+    assert!(out.contains("Taskwarrior (`task`) was not found"), "{out}");
+    assert!(out.contains("brew install task"), "{out}");
+
+    let (result, out) =
+        run_scripted(&config, &environment(&tmp, true), "y\n3\n\npause\nn\n\n").await;
+    result.unwrap();
+    assert!(out.contains("Kitty overlay exit mode"), "{out}");
+    assert!(out.contains("kitty.conf after saving? [y/N]"), "{out}");
+    assert_eq!(
+        Config::load_from_file(&config).unwrap().ui.overlay_exit,
+        OverlayExit::Pause
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_config_is_refused_and_left_alone() {
+    let tmp = TempDir::new().unwrap();
+    let broken = tmp.path().join("config.toml");
+    fs::write(&broken, "[asr\napi_key = \"sk-keep-me\"\n").unwrap();
+    let (result, _) = run_scripted(&broken, &environment(&tmp, false), "").await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Refusing to overwrite malformed config")
+    );
+    assert!(fs::read_to_string(&broken).unwrap().contains("sk-keep-me"));
+}
+
+/// DX-9: an installed Taskwarrior without a configuration file cannot save tasks. The wizard
+/// says so and, with the user's agreement, lets `task` create it after saving.
+#[tokio::test]
+async fn taskwarrior_without_a_configuration_file_is_offered_its_first_run() {
+    let Some(task) = crate::taskwarrior::find_executable(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        "task",
+    ) else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let mut env = environment(&tmp, false);
+    env.taskwarrior = TaskwarriorClient::with_isolated_store(
+        task,
+        &tmp.path().join("missing-taskrc"),
+        &tmp.path().join("data"),
+    );
+    let before = TASKWARRIOR_SETUPS.load(Ordering::SeqCst);
+    let (result, out) = run_scripted(&config, &env, "\n3\n\n\n").await;
+    result.unwrap();
+    assert!(out.contains("has no configuration file yet"), "{out}");
+    assert!(
+        out.contains("let `task` create its configuration file"),
+        "{out}"
+    );
+    assert!(out.contains("Taskwarrior is ready."), "{out}");
+    assert!(TASKWARRIOR_SETUPS.load(Ordering::SeqCst) > before);
+    assert!(!tmp.path().join("missing-taskrc").exists());
+}
+
+#[test]
+fn classify_auth_routes_env_vars_and_literal_keys_cleanly() {
+    assert_eq!(
+        classify_auth_input("OPENAI_API_KEY", None, None),
+        (None, Some("OPENAI_API_KEY".into()))
+    );
+    assert_eq!(
+        classify_auth_input("sk-abc123xyz", None, None),
+        (Some("sk-abc123xyz".into()), None)
+    );
+    assert_eq!(
+        classify_auth_input("Bearer sk-abc123xyz", None, None),
+        (Some("sk-abc123xyz".into()), None)
+    );
+    assert_eq!(
+        classify_auth_input("none", Some("sk-old"), None),
+        (None, None)
+    );
+    assert_eq!(
+        classify_auth_input("<saved inline key>", None, Some("sk-migrated")),
+        (Some("sk-migrated".into()), None)
+    );
+}
+
+#[tokio::test]
+async fn a_blank_answer_keeps_saved_urls_and_keys_without_echoing_them() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let mut original = Config::default();
+    original.llm.base_url =
+        "https://user:example-password@llm.example/private-path?token=example-token".into();
+    original.llm.api_key = Some("sk-synthetic-fallback".into());
+    original.llm.api_key_env = Some("SYNTHETIC_API_KEY".into());
+    original.save_to_file(&config).unwrap();
+    let (result, out) =
+        run_scripted(&config, &environment(&tmp, false), "y\n2\n1\n\n\nn\n\n\n").await;
+    result.unwrap();
+    assert_eq!(Config::load_from_file(&config).unwrap().llm, original.llm);
+    assert!(out.contains("https://llm.example"), "{out}");
+    for sensitive in [
+        "example-password",
+        "private-path",
+        "example-token",
+        "sk-synthetic-fallback",
+    ] {
+        assert!(!out.contains(sensitive), "{out}");
+    }
+}

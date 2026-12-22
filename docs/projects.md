@@ -128,4 +128,4 @@ What the file can do without approval: choose the project (`project`), add tags 
 - taskvoice warns and ignores unknown keys and rejected paths. If the TOML is invalid, it ignores the whole file.
 - taskvoice reports one problem at a time, so fix it and run again. `taskvoice doctor` shows it too.
 
-Next: [Daily commands](daily-use.md) · [Hotkey, Kitty and shell](integrations.md) · [Configuration](configuration.md)
+Next: [Daily commands](daily-use.md) · [Hotkey, terminals and shell](integrations.md) · [Configuration](configuration.md)

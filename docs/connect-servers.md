@@ -2,7 +2,7 @@
 
 For typed captures, connect a language model. To speak instead, add a speech-to-text server.
 
-[Text only](#text-only-setup) · [Tested setup](#the-tested-setup) · [Local servers](#separate-local-servers) · [OpenAI](#openai) · [API keys](#where-api-keys-go)
+[Text only](#text-only-setup) · [Tested setup](#the-tested-setup) · [Presets](#presets-in-taskvoice-init) · [Ollama](#ollama-for-both-roles) · [Local servers](#separate-local-servers) · [OpenAI](#openai) · [API keys](#where-api-keys-go)
 
 ## What each server does
 
@@ -62,7 +62,54 @@ model = "nanbeige4.3-3b"
 
 Replace `YOUR_SERVER` with your host and optional port. Set [`SERVER_API_KEY`](#where-api-keys-go) in your environment. Use the model IDs exactly as your server lists them.
 
-In `taskvoice init`, entering the same URL for both servers lets you reuse the speech-to-text credential when the LLM has no key yet. On a rerun, <kbd>Enter</kbd> keeps the shown key and `none` clears it.
+In `taskvoice init`, choosing "The language model's server" for speech-to-text reuses the language model's address and key. On a rerun, <kbd>Enter</kbd> keeps the shown key and `none` clears it.
+
+## Presets in taskvoice init
+
+`taskvoice init` offers these providers next to the servers it finds on this computer. A preset fills in the address, a suggested model and, for cloud providers, the environment variable their own tools read the key from. It sets only fields its provider documents. **None of these presets has been tested by the project with the real service**; the models and fields were checked against each provider's documentation in December 2026.
+
+| Preset | Address | Language model | Speech-to-text | Also sets | Source |
+| --- | --- | --- | --- | --- | --- |
+| Ollama | `http://127.0.0.1:11434/v1` | `qwen3:8b` | `gemma4:e2b` | `reasoning_effort = "none"` | [OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility), [audio](https://docs.ollama.com/capabilities/audio) |
+| LM Studio | `http://127.0.0.1:1234/v1` | `qwen/qwen3-8b` | — (no transcription endpoint) | | [OpenAI compatibility](https://lmstudio.ai/docs/developer/openai-compat) |
+| llama.cpp server | `http://127.0.0.1:9931/v1` | `qwen3` | — | | [server README](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) |
+| speaches | `http://127.0.0.1:8000/v1` | — | `Systran/faster-whisper-small` | | [speaches.ai](https://speaches.ai/) |
+| OpenAI | `https://api.openai.com/v1` | `gpt-6-luna` | `gpt-transcribe` | `reasoning_effort = "none"`, key `OPENAI_API_KEY` | [models](https://developers.openai.com/api/docs/models/gpt-6-luna), [speech to text](https://developers.openai.com/api/docs/guides/speech-to-text) |
+| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-20b` | `whisper-large-v3-turbo` | key `GROQ_API_KEY` | [speech to text](https://console.groq.com/docs/speech-to-text) |
+| Mistral | `https://api.mistral.ai/v1` | `mistral-small-latest` | `voxtral-mini-transcribe-3` | key `MISTRAL_API_KEY` | [audio](https://docs.mistral.ai/capabilities/audio/) |
+
+- llama-server now listens on port 9931 by default; older builds and some Docker images use 8080. The wizard looks for a running server on both.
+- OpenAI's `gpt-transcribe` takes `languages` instead of `language`, so the wizard leaves the language hint blank for it. OpenAI's older chat models (`gpt-4.1`, `gpt-4o` families) shut down on 2027-01-14 and its older transcription models (`whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`) on 2027-02-26 ([deprecations](https://developers.openai.com/api/docs/deprecations)).
+- Not every server accepts `chat_template_kwargs` (`disable_thinking = true`) or `reasoning_effort = "none"`. Choosing a cloud preset turns `disable_thinking` off; set either field only if your server documents it.
+- Whether Mistral's transcription accepts `language` is not confirmed; leave the hint blank if it is refused.
+
+## Ollama for both roles
+
+One Ollama server can run both the language model and speech-to-text. **Not tested by the project**; this follows Ollama's documentation.
+
+1. Pull a chat model and an audio-capable model.
+
+   ```bash
+   ollama pull qwen3:8b
+   ollama pull gemma4:e2b
+   ```
+
+2. Run `taskvoice init`, choose voice, pick Ollama for the language model (it appears as found when it runs) and "The language model's server" for speech-to-text, then choose `gemma4:e2b` from the list. Or set it directly:
+
+   ```toml
+   [llm]
+   base_url = "http://127.0.0.1:11434/v1"
+   model = "qwen3:8b"
+   reasoning_effort = "none"
+
+   [asr]
+   base_url = "http://127.0.0.1:11434/v1"
+   model = "gemma4:e2b"
+   ```
+
+3. Check both without the microphone: `taskvoice doctor --skip-mic`.
+
+Ollama documents WAV input, which is what taskvoice sends, and a limit of about 30 seconds per piece of audio for current models; how longer recordings fare is untested.
 
 ## Separate local servers
 

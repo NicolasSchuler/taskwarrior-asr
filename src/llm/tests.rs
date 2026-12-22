@@ -78,7 +78,103 @@ fn llm_payload_asking_for_a_delete_or_snooze_is_rejected() {
         let payload =
             format!(r#"{{"items": [{{"kind":"{kind}","description":"x","target":"1"}}]}}"#);
         let err = parse_and_validate_items(&payload, "23:59:59").unwrap_err();
-        assert!(err.to_string().contains("kind is invalid"), "{kind}: {err}");
+        assert_eq!(
+            err.to_string(),
+            "LLM returned invalid JSON structure: item[0].kind is invalid \
+             (expected todo, finding, done, update, annotate, start, or stop)",
+            "{kind}"
+        );
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The system prompts fill in their kind lists from `ItemKind`. For today's kinds the result is
+/// byte for byte the text that was written out by hand before (these are the SHA-256 digests of
+/// that text), so servers that cache the prompt prefix and the model see no change. Changing a
+/// prompt on purpose means updating its digest here.
+#[test]
+fn the_system_prompts_built_from_the_kinds_are_unchanged() {
+    use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
+    for prompt in [
+        &*STATIC_STRUCTURING_SYSTEM_PROMPT,
+        &*STATIC_MEETING_SYSTEM_PROMPT,
+    ] {
+        assert!(prompt.contains(
+            r#"      "kind": "todo" | "finding" | "done" | "update" | "annotate" | "start" | "stop","#
+        ));
+        assert!(prompt.contains(
+            r#"      "target": "existing task #ID or UUID ONLY for done/update/annotate/start/stop, else null","#
+        ));
+        assert!(!prompt.contains("{KIND_UNION}") && !prompt.contains("{TARGETING_KINDS}"));
+    }
+    assert_eq!(
+        sha256_hex(&STATIC_STRUCTURING_SYSTEM_PROMPT),
+        "be18c07a82ce6ad2ad99bd6e79f638dcdc7f4e6665c0e3dad8c32fe873a0e46e"
+    );
+    assert_eq!(
+        sha256_hex(&STATIC_MEETING_SYSTEM_PROMPT),
+        "1345095dd89f77d1870374f4700e9de6b7340a0993e82aa1a677d09e34dd9ac9"
+    );
+}
+
+/// The rules in each system prompt are prose and stay hand-written, so check that they still
+/// name every kind, and that the "ONLY when ... existing task" rule names exactly the kinds that
+/// need a target.
+#[test]
+fn the_prompt_rules_name_every_kind() {
+    use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
+    for prompt in [
+        &*STATIC_STRUCTURING_SYSTEM_PROMPT,
+        &*STATIC_MEETING_SYSTEM_PROMPT,
+    ] {
+        let (_, rules) = prompt.split_once("\nRules:\n").unwrap();
+        for kind in ItemKind::ALL {
+            assert!(
+                rules.contains(&format!("\"{}\"", kind.prompt_name())),
+                "{kind:?}"
+            );
+        }
+        let targeting_rule = rules
+            .lines()
+            .find(|line| line.contains(" ONLY when "))
+            .unwrap();
+        for kind in ItemKind::ALL {
+            assert_eq!(
+                targeting_rule.contains(&format!("\"{}\"", kind.prompt_name())),
+                kind.targets_existing(),
+                "{kind:?}"
+            );
+        }
+    }
+}
+
+/// Every name, prompt name and alias a reply may use is accepted, in any case, as its kind.
+#[test]
+fn every_kind_spelling_is_accepted() {
+    for kind in ItemKind::ALL {
+        let spellings = [kind.as_str(), kind.prompt_name()]
+            .into_iter()
+            .chain(kind.aliases().iter().copied());
+        for spelling in spellings {
+            let target = if kind.targets_existing() {
+                r#","target":"1""#
+            } else {
+                ""
+            };
+            let payload = format!(
+                r#"{{"items": [{{"kind":" {} ","description":"x"{target}}}]}}"#,
+                spelling.to_uppercase()
+            );
+            let items = parse_and_validate_items(&payload, "23:59:59").unwrap();
+            assert_eq!(items[0].kind, kind, "{spelling}");
+        }
     }
 }
 

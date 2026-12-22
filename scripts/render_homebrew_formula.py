@@ -91,11 +91,16 @@ def render_formula(version: str, checksums: dict[str, str]) -> str:
 
   def install
     bin.install "taskvoice"
+    bash_completion.install "completions/taskvoice.bash" => "taskvoice"
+    zsh_completion.install "completions/_taskvoice"
+    fish_completion.install "completions/taskvoice.fish"
+    man1.install Dir["man/man1/*.1"]
     pkgshare.install "config.example.toml"
   end
 
   test do
     assert_match version.to_s, shell_output("#{{bin}}/taskvoice --version")
+    assert_match "_taskvoice", shell_output("#{{bin}}/taskvoice completions zsh")
   end
 end
 '''

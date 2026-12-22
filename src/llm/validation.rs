@@ -524,6 +524,14 @@ pub(super) fn parse_and_validate_meeting_analysis_opt(
     })
 }
 
+/// The kinds the prompts teach, for messages: `todo, finding, done, update, annotate, start,
+/// or stop`.
+fn expected_kinds() -> String {
+    let [first @ .., last] = ItemKind::ALL;
+    let first: Vec<_> = first.iter().map(|kind| kind.prompt_name()).collect();
+    format!("{}, or {}", first.join(", "), last.prompt_name())
+}
+
 fn validate_raw_items(
     raw_items: Vec<RawStructuredItem>,
     default_due_time: &str,
@@ -531,27 +539,15 @@ fn validate_raw_items(
 ) -> Result<Vec<StructuredItem>, LlmError> {
     let mut validated = Vec::with_capacity(raw_items.len());
     for (idx, raw) in raw_items.into_iter().enumerate() {
-        let kind = match raw.kind.trim().to_ascii_lowercase().as_str() {
-            "todo" | "task" => ItemKind::Todo,
-            "finding" | "note" | "log" => ItemKind::Finding,
-            "done" | "complete" => ItemKind::Complete,
-            "update" | "modify" | "edit" => ItemKind::Update,
-            "annotate" => ItemKind::Annotate,
-            "start" => ItemKind::Start,
-            "stop" => ItemKind::Stop,
-            _ => {
-                return Err(LlmError::InvalidSchema(format!(
-                    "item[{idx}].kind is invalid (expected todo, finding, done, update, annotate, start, or stop)"
-                )));
-            }
+        let Some(kind) = ItemKind::parse_loose(&raw.kind) else {
+            return Err(LlmError::InvalidSchema(format!(
+                "item[{idx}].kind is invalid (expected {})",
+                expected_kinds()
+            )));
         };
 
         let description = raw.description.trim().to_string();
-        if matches!(
-            kind,
-            ItemKind::Todo | ItemKind::Finding | ItemKind::Annotate
-        ) && description.is_empty()
-        {
+        if kind.requires_description() && description.is_empty() {
             return Err(LlmError::InvalidSchema(format!(
                 "item[{idx}].description cannot be empty"
             )));
@@ -569,17 +565,9 @@ fn validate_raw_items(
             })?),
             None => None,
         };
-        let is_mutation = matches!(
-            kind,
-            ItemKind::Complete
-                | ItemKind::Update
-                | ItemKind::Annotate
-                | ItemKind::Start
-                | ItemKind::Stop
-        );
         // With a snapshot, pin the target to the UUID of the snapshot task it names, so an id
         // from another project or one renumbered since the snapshot cannot hit the wrong task.
-        let target = if is_mutation {
+        let target = if kind.targets_existing() {
             let raw_t = target.ok_or_else(|| {
                 LlmError::InvalidSchema(format!("item[{idx}].target is required for `{kind:?}`"))
             })?;

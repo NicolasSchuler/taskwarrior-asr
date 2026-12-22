@@ -56,6 +56,20 @@ HTTPS goes through `reqwest` with `rustls` and its default cryptography, `aws-lc
 
 taskvoice keeps `aws-lc-rs`. With it, `rustls` offers the post-quantum key exchange X25519MLKEM768 by default, while `rustls` 0.23 marks its `ring` provider as deprecated for lacking post-quantum support. Switching would also need the provider installed by hand before the first client, because `reqwest` without a built-in provider panics otherwise. 1.4 MB and half a minute per clean build do not outweigh that.
 
+### MCP calls
+
+The MCP server used to run `git rev-parse` twice for every call. It now keeps each folder's Git details and checks with a few file reads that the repository, branch and commit are unchanged. A repeated call in the same repository runs no `git` at all. The table shows median milliseconds for five paired sessions of release builds over stdio, alternating the two builds, five calls each. The large store held 1,250 open tasks, 300 findings and 2,000 older completions in 30 projects; the small one held 62 open tasks, 14 findings and 100 completions. The machine was heavily loaded (load average about 30 on 10 cores), so the absolute times are high. `list_meetings` reads no tasks, so it shows the Git cost alone.
+
+| Call | Large before | After | Small before | After |
+| --- | ---: | ---: | ---: | ---: |
+| `list_todos` with `limit: 10` | 56.1 | 27.5 | 17.9 | 8.7 |
+| `search_findings` with a query | 49.9 | 30.1 | 17.5 | 8.3 |
+| `get_project_context` | 67.2 | 54.1 | 28.9 | 18.5 |
+| `list_meetings` | 10.8 | 0.2 | 10.0 | 0.1 |
+| Four `list_todos` sent together, last reply | 140.6 | 119.6 | 68.9 | 33.7 |
+
+Calls still run one after another. Running reads side by side would save at most one call's time when a client sends several reads at once: four `task export` processes in parallel took 179 ms against 247 ms one after another on the same loaded machine. It would also reorder replies and need a write barrier, so the server keeps its strict order. Every reply was checked in both builds, including a read sent right after a write.
+
 ## Test feedback
 
 The Today listing test now seeds 14 tasks in one native import and uses the CLI to add one ready and one waiting task. The isolated test took a median of 2.89 seconds before and 0.56 seconds after across five paired runs with warm binaries.

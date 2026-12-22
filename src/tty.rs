@@ -5,7 +5,9 @@
 //! on a parsed event or `WouldBlock`. Once the terminal hangs up (its window closed, an SSH
 //! connection lost) every read returns end-of-file or `EIO`, so a crossterm call in progress never
 //! returns: the process keeps one core busy and never gets back to check for a termination
-//! signal.
+//! signal. On macOS the same happens when the shell that owns the terminal exits: the system
+//! revokes the terminal without reporting a hang-up, so a terminal that stops being one counts
+//! as closed too.
 //!
 //! A hang-up is handled once, by whichever notices it first: [`poll_event`] before it calls
 //! crossterm, the prompt reader ([`crate::ui::input`]), a termination signal ([`notice_hangup`]),
@@ -153,7 +155,7 @@ mod imp {
         };
         // SAFETY: one initialized pollfd, writable for the call; zero timeout.
         let ready = unsafe { libc::poll(&mut fd, 1, 0) };
-        if ready > 0 && reports_hangup(fd.revents) {
+        if ready > 0 && (reports_hangup(fd.revents) || was_revoked()) {
             detach_from_terminal();
             return true;
         }
@@ -164,7 +166,7 @@ mod imp {
         if HUNG_UP.load(Ordering::SeqCst) {
             return true;
         }
-        if !reports_hangup(revents) || stdin_terminal().is_none() {
+        if stdin_terminal().is_none() || !(reports_hangup(revents) || was_revoked()) {
             return false;
         }
         let _detaching = DETACHING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -179,6 +181,14 @@ mod imp {
     /// standard input is a terminal.
     fn reports_hangup(revents: libc::c_short) -> bool {
         revents & (libc::POLLHUP | libc::POLLERR) != 0
+    }
+
+    /// Whether standard input, a terminal at the start, no longer is one. macOS revokes a
+    /// terminal once the shell that owns it exits, as when its window closes: polling then
+    /// reports input without a hang-up, and every read returns end-of-file.
+    fn was_revoked() -> bool {
+        // SAFETY: isatty only inspects the descriptor.
+        unsafe { libc::isatty(libc::STDIN_FILENO) != 1 }
     }
 
     /// See the module documentation. Called once, with [`DETACHING`] held. The outputs are

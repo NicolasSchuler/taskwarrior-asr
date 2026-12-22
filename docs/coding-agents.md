@@ -18,37 +18,38 @@ Check the heading, ready tasks and recent findings. You can [share a smaller bri
 
 ## Connect your agent
 
-Choose one method. Each starts `taskvoice mcp` as a local process communicating over standard input and output (stdio).
+Each method starts `taskvoice mcp` as a local process communicating over standard input and output (stdio). `taskvoice install AGENT` prints what to add or run; `--apply` does it for you.
 
-### Claude Code
+| Agent | Command | What `--apply` does |
+| --- | --- | --- |
+| Claude Code | `taskvoice install claude` | Runs `claude mcp add --scope user taskvoice -- …/taskvoice mcp` |
+| Codex | `taskvoice install codex` | Runs `codex mcp add taskvoice -- …/taskvoice mcp` |
+| Gemini CLI | `taskvoice install gemini` | Runs `gemini mcp add -s user taskvoice …/taskvoice mcp` |
+| Antigravity CLI | `taskvoice install agy` | Runs `agy mcp add taskvoice …/taskvoice mcp` |
+| Cursor | `taskvoice install cursor` | Adds the entry to `~/.cursor/mcp.json` |
+| VS Code (GitHub Copilot) | `taskvoice install vscode` | Adds the entry to `~/.copilot/mcp-config.json` (or `$COPILOT_HOME`) |
+| Claude Desktop | `taskvoice install claude-desktop` | Adds the entry to `claude_desktop_config.json` |
+| Zed | `taskvoice install zed` | Nothing: add the printed `context_servers` entry to Zed's `settings.json` |
 
-1. From your repository, register the server with the default [local scope](https://code.claude.com/docs/en/mcp#local-scope).
+- The server is registered for all your projects; tool calls follow the repository the agent works in ([How tool calls behave](#how-tool-calls-behave)).
+- The command uses the absolute path of `taskvoice` (the one on your `PATH` when it is this binary), so agents started from a desktop launcher find it.
+- `--apply` changes nothing when the agent already runs taskvoice's server, and refuses to replace a different server named `taskvoice`: remove or rename it first. Running it again is safe.
+- A JSON file keeps its comments, order and other entries; the previous version is saved next to it as `FILE.taskvoice.bak`.
+- If the agent's command is not installed, `--apply` stops and prints the command to run yourself.
+- `install claude` also prints an optional allowlist for the read-only tools and a `SessionStart` hook that adds `taskvoice context` to each session; `install agy` prints the Antigravity allowlist. Both print lines for your `AGENTS.md`.
 
-   ```bash
-   claude mcp add taskvoice -- taskvoice mcp
-   ```
+Formats and commands were checked against each agent's documentation in December 2026 ([Claude Code](https://code.claude.com/docs/en/mcp), [Codex](https://learn.chatgpt.com/docs/extend/mcp), [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/), [Antigravity](https://antigravity.google/docs/mcp), [Cursor](https://docs.grok.com/build/agents-window/mcp), [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration), [Zed](https://zed.dev/docs/ai/mcp), [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)). **The project's tests use fake agent commands and temporary files; none of these setups has been tried with the real agent.**
 
-   This makes the server available to you in this project. For all your repositories, add `--scope user` immediately after `add`.
+### Claude Code plugin
 
-2. Check that taskvoice appears in the list.
+Instead of `install claude`, Claude Code can install taskvoice as a plugin: the MCP server, the session brief and a skill with the agent instructions. `taskvoice` must be on your `PATH`.
 
-   ```bash
-   claude mcp list
-   ```
+```bash
+claude plugin marketplace add NicolasSchuler/taskwarrior-asr
+claude plugin install taskvoice@taskvoice
+```
 
-### Antigravity CLI
-
-1. Preview the registration command, optional read-tool allowlist and instructions for `AGENTS.md`.
-
-   ```bash
-   taskvoice install agy
-   ```
-
-2. To register the server, run the command below. It runs the registration command shown in the preview. You choose whether to add the allowlist and instructions separately.
-
-   ```bash
-   taskvoice install agy --apply
-   ```
+The plugin's tools are named `mcp__plugin_taskvoice_taskvoice__TOOL` in Claude Code's permissions. `claude plugin validate` accepts the plugin and its marketplace; installing it from GitHub is not tested yet.
 
 ### Other MCP clients
 
@@ -88,7 +89,13 @@ This shell command passes one JSON-RPC request to the server.
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | taskvoice mcp
 ```
 
-Look for a one-line response with `serverInfo.name` set to `taskvoice`, entries for `tools` and `resources` in `capabilities`, and `instructions` that tell the agent when to use the tools. The server accepts one JSON-RPC message per line, including batch requests. It speaks MCP versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, and answers a client asking for another version with 2025-11-25.
+Look for a one-line response with `serverInfo.name` set to `taskvoice`, entries for `tools`, `resources`, `prompts` and `completions` in `capabilities`, and `instructions` that tell the agent when to use the tools. The server accepts one JSON-RPC message per line, including batch requests.
+
+It speaks MCP 2026-07-28 and the earlier versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05:
+
+- **2026-07-28** has no `initialize`. Each request names the version and the client's capabilities in `params._meta`, and a client may ask `server/discover` first. Results carry `resultType`, the server's name and version, and caching hints. A request for another version gets error `-32022` listing `2026-07-28`.
+- **Earlier versions** start with `initialize`. A client asking for a version the server does not know, including 2026-07-28, gets 2025-11-25.
+- A connection keeps the kind it starts with: `initialize` or a request without the 2026-07-28 `_meta` makes it an earlier-version connection, any other 2026-07-28 request a 2026-07-28 connection. A `server/discover` probe decides nothing, so a client can still fall back to `initialize`.
 
 </details>
 
@@ -125,9 +132,30 @@ A search is exact and ignores letter case. Every word must appear in the descrip
 
 A successful write returns `undo_available`. When it is false, check the warning on the result or its `item`. The change reached Taskwarrior, but undo could affect an earlier change. Avoid repeating the write. The server has no delete tool.
 
-## The context resource
+## Prompts and resources
 
-The server also offers one resource, `taskvoice://context/current`. It is the same kind of Markdown brief as `taskvoice context`, for the project a call without `cwd` would use, limited like `get_project_context` (30 tasks, 10 findings, with a line saying how many tasks were left out).
+Prompts and resources need no `cwd`: they use the project a tool call without `cwd` would use (see [How tool calls behave](#how-tool-calls-behave)), unless a prompt's `project` argument names one. Every MCP version the server speaks has them.
+
+The server offers three prompts, ready-made requests that your client lets you pick. Claude Code shows them as `/mcp__taskvoice__resume-work` and so on.
+
+| Prompt | What it asks the agent |
+| --- | --- |
+| `resume-work` | Summarize where the project stands and suggest the next step, from a brief of its 20 most urgent open tasks (▶ marks started ones) and 10 newest findings |
+| `plan-next` | Pick up to three tasks to do next and say why, optionally around a `focus`, and change tasks only after you agree |
+| `log-dead-end` | Record what you tried (`what`, required) as a finding with `log_finding`, after checking with `search_findings` that it is not recorded already |
+
+All three take an optional `project`. An unknown prompt or argument, a missing `what` and an invalid project are error `-32602`.
+
+The resources are Markdown. Clients read a fixed resource by its URI and fill in a template's variable first:
+
+| Resource | What it returns |
+| --- | --- |
+| `taskvoice://context/current` | The same kind of brief as `taskvoice context`, limited like `get_project_context` (30 tasks, 10 findings, with a line saying how many tasks were left out) |
+| `taskvoice://task/{uuid}` | One task by its full UUID, from any project: status, project, dates, priority, tags, dependencies, urgency and notes. A deleted task is not found |
+| `taskvoice://findings{?q}` | The project's 50 newest findings, or with `?q=` those matching the words, as in `search_findings` |
+| `taskvoice://meeting/{id}` | A meeting of the project, by ID or `latest`, as in `get_meeting` but without the transcript |
+
+The server also completes arguments as you type (`completion/complete`): `project` from projects with open tasks, `uuid` from the project's open tasks (by the start of the UUID or a word of the description) and `id` from the project's meetings and `latest`. Clients on MCP 2025-06-18 or newer also get a title for each prompt, argument and template.
 
 ## Limit what an agent can do
 
@@ -137,8 +165,8 @@ Start the server with one or both of these options. They are enforced on every c
 claude mcp add taskvoice -- taskvoice mcp --read-only --lock-project paper
 ```
 
-- `--read-only` lists only the six read tools. A call to a write tool is refused, and nothing changes.
-- `--lock-project paper` confines every call to `paper` and its subprojects (such as `paper.figures`, but not `paper2`). A `project` or `cwd` argument for another project, `all_projects: true`, `any_project: true`, moving a task out of `paper` and saving without a project are all refused. A task or meeting in another project reads exactly like one that does not exist. `list_projects_summary` shows only `paper`. Starting it with `-p` for a different project is an error.
+- `--read-only` lists only the six read tools, and leaves out the `log-dead-end` prompt. A call to a write tool or a request for that prompt is refused, and nothing changes.
+- `--lock-project paper` confines every call to `paper` and its subprojects (such as `paper.figures`, but not `paper2`). A `project` or `cwd` argument for another project, `all_projects: true`, `any_project: true`, moving a task out of `paper` and saving without a project are all refused. A task or meeting in another project reads exactly like one that does not exist, also as a resource. `list_projects_summary` and completions show only `paper`. Prompts, resources and completions never name or use another project. Starting it with `-p` for a different project is an error.
 
 The server's `instructions` tell the agent about both limits.
 
@@ -151,7 +179,7 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 - **Project.** Each call uses the first of these that applies, and its result has a `scope` object saying which project was used (`project`), why (`source` and a readable `reason`) and from which folder (`directory`).
   1. The call's `cwd` (`cwd_argument`) or `project` (`project_argument`).
   2. The project from [`--lock-project`](#limit-what-an-agent-can-do) (`locked_project`), or `-p` when the server started (`startup_project`).
-  3. The client's project folder: the `CLAUDE_PROJECT_DIR` environment variable that Claude Code sets (`client_project_dir`), or else the first workspace root the client reports over MCP `roots` (`client_root`).
+  3. The client's project folder: the `CLAUDE_PROJECT_DIR` environment variable that Claude Code sets (`client_project_dir`), or else the first workspace root the client reports over MCP `roots` (`client_root`; MCP 2026-07-28 has no such request).
   4. The directory the server started in (`start_directory`).
   5. The last repository taskvoice ran in, when none of the folders above is a repository (`last_repository`). [How the project is chosen](projects.md#how-the-project-is-chosen) has the full rules.
 
@@ -162,7 +190,7 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 - **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (in global scope, with no active project, any task can be changed). For reads and new items, a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`. A [locked server](#limit-what-an-agent-can-do) refuses all of these.
 - **Dates.** Due and wait dates take the same forms as `taskvoice add`: `today`, `tomorrow`, `+3d`, `+2w`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. A due date without a time gets `behavior.default_due_time`, a wait date 09:00. A wait date in the past is accepted, but the result has a `wait_warning`, because it hides nothing. `since` and `until` in `search_findings` take `YYYY-MM-DD`, `today`, `yesterday` or a number of days back.
 - **Clearing a field.** In `update_todo`, an empty string (`""`) clears the project, due date, wait date or priority. In `add_todo` and `log_finding`, `project: ""` saves the item without a project.
-- **Errors.** A tool error has `isError: true` and a message the agent can act on. Malformed requests and unknown tool names receive a JSON-RPC error. Here is an example of a tool error.
+- **Errors.** A tool error has `isError: true` and a message the agent can act on. Malformed requests and unknown tool or prompt names receive a JSON-RPC error; an unknown resource, including a task or meeting that does not exist, is error `-32002` before MCP 2026-07-28 and `-32602` from it. Here is an example of a tool error.
 
   ```text
   invalid date `next week`: expected `today`, `tomorrow`, `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`
@@ -170,6 +198,7 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 
 - **Repository files.** [Markdown sync](projects.md#file-and-path-rules) requires a matching repository project. Explicitly global additions skip it. `synced_markdown` is the path written, or `null` when sync is off or skipped. When writing the file fails, the change is still saved and the result has a `sync_warning` saying why.
 - **No inbox tag.** `behavior.inbox_tag` is never added to tasks or findings created through MCP.
+- **Order and speed.** The server answers calls one at a time, in the order they arrive, so two writes never overlap and a read sent after a write sees it. It remembers each folder's Git repository, branch and commit between calls and checks a few files to see that they are unchanged. It runs `git` again after a commit, a branch switch, a repository created or removed, or one minute. `.taskvoice.toml` is read on every call.
 
 ## Agents without MCP
 

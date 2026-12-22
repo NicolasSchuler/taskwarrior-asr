@@ -16,6 +16,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Linux release binaries are built in this image (AlmaLinux 8, glibc 2.28); see
+  # scripts/build-linux-release.sh and scripts/check_glibc.py.
+  LINUX_BUILD_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
 
 jobs:
   verify:
@@ -87,21 +90,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `release` downloads every `dist-*` artifact. The macOS archives are deliberately
+          # not named `dist-*`: `release` takes either `macos-signed` or `macos-unsigned`,
+          # never both, so unsigned archives cannot slip in next to signed ones.
           - name: macos
             os: macos-latest
             targets: "aarch64-apple-darwin x86_64-apple-darwin"
             rustup_targets: "x86_64-apple-darwin"
             package_linux: false
+            artifact: macos-unsigned
           - name: linux-x86_64
             os: ubuntu-24.04
             targets: "x86_64-unknown-linux-gnu"
             rustup_targets: ""
             package_linux: true
+            artifact: dist-linux-x86_64
           - name: linux-aarch64
             os: ubuntu-24.04-arm
             targets: "aarch64-unknown-linux-gnu"
             rustup_targets: ""
             package_linux: true
+            artifact: dist-linux-aarch64
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,36 +122,69 @@ jobs:
         with:
           targets: ${{ matrix.rustup_targets }}
 
-      - name: Install Linux build dependencies
+      - name: Install ALSA runtime (Linux)
         if: matrix.package_linux
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config cmake
+        # The binary is built in a container, but it runs here to generate completions and man
+        # pages, so it needs libasound.
+        run: sudo apt-get update && sudo apt-get install -y libasound2t64
 
-      - name: Build release binaries
+      - name: Build release binaries (macOS)
+        if: runner.os == 'macOS'
+        env:
+          BUILD_TARGETS: ${{ matrix.targets }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -a target_list <<< "${BUILD_TARGETS}"
+          for target in "${target_list[@]}"; do
+            if [[ "${target}" == "x86_64-apple-darwin" ]]; then
+              CMAKE_OSX_ARCHITECTURES=x86_64 MACOSX_DEPLOYMENT_TARGET=11.0 \
+                cargo build --release --locked --target "${target}"
+            else
+              MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked
+            fi
+          done
+
+      - name: Build release binary in the old-glibc image (Linux)
+        if: matrix.package_linux
+        # The runner's own glibc would become the minimum the binary needs; AlmaLinux 8 has
+        # glibc 2.28 and ALSA, so the archives and packages run on older distributions too.
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "${PWD}:/src" -w /src \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL \
+            "${LINUX_BUILD_IMAGE}" bash scripts/build-linux-release.sh
+
+      - name: Check the glibc the Linux binary needs
+        if: matrix.package_linux
+        run: python3 scripts/check_glibc.py target/release/taskvoice
+
+      - name: Package release archives
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
           BUILD_TARGETS: ${{ matrix.targets }}
         shell: bash
         run: |
           set -euo pipefail
+          # Completions and man pages are the same for every target: generate them once, with
+          # the binary built for this runner (target/release), which can run here.
+          bash scripts/release-assets.sh target/release/taskvoice target/assets
           mkdir -p dist
           read -r -a target_list <<< "${BUILD_TARGETS}"
           for target in "${target_list[@]}"; do
+            bin_path="target/release/taskvoice"
             if [[ "${target}" == "x86_64-apple-darwin" ]]; then
-              CMAKE_OSX_ARCHITECTURES=x86_64 MACOSX_DEPLOYMENT_TARGET=11.0 \
-                cargo build --release --locked --target "${target}"
               bin_path="target/${target}/release/taskvoice"
-            elif [[ "${RUNNER_OS}" == "macOS" ]]; then
-              MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked
-              bin_path="target/release/taskvoice"
-            else
-              cargo build --release --locked
-              bin_path="target/release/taskvoice"
             fi
             stage="taskvoice-v${RELEASE_VERSION}-${target}"
             rm -rf "${stage}"
             mkdir -p "${stage}"
             cp "${bin_path}" README.md LICENSE config.example.toml "${stage}/"
-            tar -czf "dist/${stage}.tar.gz" "${stage}"
+            cp -R target/assets/completions target/assets/man "${stage}/"
+            # No macOS extended attributes or ._ files in the archives.
+            COPYFILE_DISABLE=1 tar --no-xattrs -czf "dist/${stage}.tar.gz" "${stage}"
           done
 
       - name: Install Linux packaging tools
@@ -156,6 +198,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Both take completions and man pages from target/assets (see Cargo.toml).
           cargo deb --no-build --no-strip
           cargo generate-rpm
           cp target/debian/*.deb dist/
@@ -164,14 +207,77 @@ jobs:
       - name: Upload target artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-${{ matrix.name }}
+          name: ${{ matrix.artifact }}
           path: dist/*
+          if-no-files-found: error
+
+  macos-sign:
+    name: Sign and notarize macOS archives
+    needs: [verify, build]
+    # Opt-in: the repository variable MACOS_SIGNING switches it on once the `macos-signing`
+    # environment holds the Apple secrets (see CONTRIBUTING.md, "Sign and notarize the macOS
+    # binaries"). Only tag runs reach the certificate. A fresh runner that never runs cargo, a
+    # build script or the built binary: it only unpacks the archives, signs and repacks them.
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.MACOS_SIGNING == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    environment: macos-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned macOS archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-unsigned
+          path: unsigned
+
+      - name: Sign, notarize and repack
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work signed
+          for archive in unsigned/*.tar.gz; do
+            tar -xzf "${archive}" -C work
+          done
+          bash scripts/macos-sign-notarize.sh work/*/taskvoice
+          for stage in work/*/; do
+            name="$(basename "${stage}")"
+            COPYFILE_DISABLE=1 tar --no-xattrs -czf "signed/${name}.tar.gz" -C work "${name}"
+          done
+          ls -l signed
+
+      - name: Upload signed macOS archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-signed
+          path: signed/*
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: [verify, build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build, macos-sign]
+    # Explicit results instead of the default success() check, which is also false when an
+    # ancestor job was skipped (`macos-sign` is, unless signing is switched on). Publishes only
+    # when the tests and every build passed and signing either succeeded or is switched off;
+    # a failed, rejected or cancelled signing job stops the release.
+    if: >-
+      ${{ !cancelled()
+          && startsWith(github.ref, 'refs/tags/v')
+          && needs.verify.result == 'success'
+          && needs.build.result == 'success'
+          && (needs.macos-sign.result == 'success'
+              || (vars.MACOS_SIGNING != 'true' && needs.macos-sign.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -183,12 +289,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download build artifacts
+      - name: Download Linux archives and packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
+
+      - name: Download signed macOS archives
+        if: needs.macos-sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-signed
+          path: dist
+
+      - name: Download unsigned macOS archives
+        if: needs.macos-sign.result == 'skipped'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-unsigned
+          path: dist
 
       - name: Generate SHA256SUMS and Homebrew formula
         env:
@@ -197,6 +317,17 @@ jobs:
         run: |
           set -euo pipefail
           rm -f dist/SHA256SUMS
+          # The Homebrew formula installs these paths from the archives.
+          for archive in dist/*.tar.gz; do
+            listing="$(tar -tzf "${archive}")"
+            for path in taskvoice completions/taskvoice.bash completions/_taskvoice \
+              completions/taskvoice.fish man/man1/taskvoice.1; do
+              if ! grep -qx "[^/]*/${path}" <<< "${listing}"; then
+                echo "::error::${archive} lacks ${path}"
+                exit 1
+              fi
+            done
+          done
           (cd dist && LC_ALL=C sha256sum -- * | sort -k2) > SHA256SUMS
           mv SHA256SUMS dist/SHA256SUMS
           cat dist/SHA256SUMS
@@ -237,7 +368,14 @@ jobs:
   homebrew:
     name: Update Homebrew tap
     needs: [verify, release]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && needs.verify.outputs.prerelease == 'false' }}
+    # Explicit results: the default success() check would skip this job whenever signing is
+    # switched off, because `macos-sign`, an ancestor through `release`, is then skipped.
+    if: >-
+      ${{ !cancelled()
+          && startsWith(github.ref, 'refs/tags/v')
+          && needs.verify.result == 'success'
+          && needs.release.result == 'success'
+          && needs.verify.outputs.prerelease == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -333,7 +471,13 @@ jobs:
   crates-io:
     name: Publish to crates.io
     needs: [verify, release]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && needs.verify.outputs.prerelease == 'false' }}
+    # Explicit results, as for `homebrew`.
+    if: >-
+      ${{ !cancelled()
+          && startsWith(github.ref, 'refs/tags/v')
+          && needs.verify.result == 'success'
+          && needs.release.result == 'success'
+          && needs.verify.outputs.prerelease == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
