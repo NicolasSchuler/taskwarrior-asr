@@ -7,6 +7,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 | Review changes in the current terminal directory | [Kitty overlay](#kitty-overlay) |
 | Capture in the background without Review | [Global hotkey](#global-hotkey) |
 | Remember the last repository and see a reminder | [Shell hook](#shell-aliases-and-the-repository-hook) |
+| Complete commands with <kbd>Tab</kbd> and read man pages | [Tab completion and man pages](#tab-completion-and-man-pages) |
 | Change what appears on my desktop | [Notifications](#desktop-notifications) |
 
 `taskvoice install TARGET` prints the current snippet. Replace `TARGET` with `hotkey`, `kitty` or `shell` to preview it.
@@ -93,6 +94,46 @@ The reminder prints one line, at most once per cooldown per project, and nothing
 ```
 
 [Daily commands](daily-use.md) explains what the counts mean.
+
+## Tab completion and man pages
+
+Homebrew, the `.deb` and `.rpm` packages and Nix install tab completion for bash, zsh and fish, and a man page for every command, such as `man taskvoice` and `man taskvoice-meeting`. The release tarballs carry the same files in `completions/` and `man/man1/`.
+
+If you installed with Cargo or from a tarball, set them up yourself.
+
+1. Save the completion script for your shell.
+
+   **zsh**
+
+   ```bash
+   mkdir -p ~/.zfunc && taskvoice completions zsh > ~/.zfunc/_taskvoice
+   ```
+
+   Then add `fpath=(~/.zfunc $fpath)` to `~/.zshrc`, before the line that runs `compinit`.
+
+   **bash** (needs the bash-completion package)
+
+   ```bash
+   mkdir -p ~/.local/share/bash-completion/completions && taskvoice completions bash > ~/.local/share/bash-completion/completions/taskvoice
+   ```
+
+   **fish**
+
+   ```bash
+   taskvoice completions fish > ~/.config/fish/completions/taskvoice.fish
+   ```
+
+   `taskvoice completions --help` also lists Elvish and PowerShell.
+2. Optional: write the man pages.
+
+   ```bash
+   taskvoice man --dir ~/.local/share/man/man1
+   ```
+
+   `man` finds them when `~/.local/bin` is on your `PATH`. Otherwise, add `~/.local/share/man` to `MANPATH`.
+3. Open a new shell.
+
+The scripts and pages come from the installed version, so generate them again after an upgrade.
 
 ## Desktop notifications
 

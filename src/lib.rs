@@ -58,6 +58,7 @@ pub mod config;
 pub mod context;
 pub mod doctor;
 pub mod domain;
+mod generate;
 pub mod history;
 pub mod http;
 pub mod in_flight;
@@ -196,6 +197,13 @@ pub async fn run_with_start_and_notify(
         let ui = UiContext::detect(cli.plain, cli.json, false);
         let _signals = install_termination_watcher();
         return init::run_init(cli.config.as_deref(), ui.stdout_color);
+    }
+    // Generated from the CLI definition alone: no config, state or terminal needed (package
+    // builds run these in a sandbox).
+    match &cli.command {
+        Some(Command::Completions(args)) => return generate::print_completions(args.shell),
+        Some(Command::Man(args)) => return generate::run_man(args.dir.as_deref()),
+        _ => {}
     }
 
     let loaded = Config::load(cli.config.as_deref())?;
@@ -349,7 +357,9 @@ pub async fn run_with_start_and_notify(
                 server.run_stdio().await
             }
         }
-        Some(Command::Init) => unreachable!("handled before Config::load"),
+        Some(Command::Init | Command::Completions(_) | Command::Man(_)) => {
+            unreachable!("handled before Config::load")
+        }
         Some(Command::Doctor(args)) => {
             // The repository's `.taskvoice.toml` warning joins the config warnings in the
             // configuration row (and is not printed on its own).
