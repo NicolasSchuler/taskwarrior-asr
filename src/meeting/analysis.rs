@@ -354,7 +354,7 @@ impl SummaryRun<'_> {
             }
         } else {
             guard.restore();
-            self.notify_summary(record, &md_path, unsummarized.as_ref());
+            self.notify_summary(record, unsummarized.as_ref());
             None
         };
         self.conclude(
@@ -708,26 +708,10 @@ impl SummaryRun<'_> {
     }
 
     /// Notify that the summary was saved (or why there is none) when no tasks are reviewed.
-    fn notify_summary(
-        &self,
-        record: &MeetingRecord,
-        md_path: &Path,
-        unsummarized: Option<&ModelUnavailable>,
-    ) {
-        let body = match unsummarized {
-            Some(failure) => format!(
-                "{}: no summary. Transcript saved to {} (run `taskvoice meeting reprocess {}`)",
-                failure.error.summary(),
-                md_path.display(),
-                record.id
-            ),
-            None => format!("Saved summary to {}", md_path.display()),
-        };
-        send_notification(
-            self.output.notify_enabled,
-            &format!("taskvoice meeting · {}", record.title),
-            &body,
-        );
+    fn notify_summary(&self, record: &MeetingRecord, unsummarized: Option<&ModelUnavailable>) {
+        let (title, body) =
+            summary_notification(&record.id, unsummarized.map(|failure| &failure.error));
+        send_notification(self.output.notify_enabled, &title, &body);
     }
 
     /// Print the `--json` document, record the run, and exit with the model's error when the
@@ -870,6 +854,20 @@ impl SummaryRun<'_> {
         };
         anyhow::Error::new(failure).context(recovery)
     }
+}
+
+/// The notification that meeting `id` has its summary saved, or why it has none. It names the
+/// meeting by its ID only: notifications can be seen by others and kept in the system's history,
+/// so the title and the note's file name (made from the title) stay out.
+pub(super) fn summary_notification(id: &str, model_error: Option<&LlmError>) -> (String, String) {
+    let body = match model_error {
+        Some(error) => format!(
+            "{}: no summary. Transcript saved (run `taskvoice meeting reprocess {id}`)",
+            error.summary()
+        ),
+        None => format!("Summary saved (`taskvoice meeting show {id}`)"),
+    };
+    ("taskvoice meeting".to_string(), body)
 }
 
 /// Record the model's outcome in `record`: its analysis (or the fallback), title, status and

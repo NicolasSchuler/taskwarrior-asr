@@ -278,10 +278,10 @@ pub(super) fn run_meeting_delete(
 
     if !mode.yes {
         if !ui.can_prompt || mode.json {
+            // Errors name the meeting by its ID only; the title stays on the terminal.
             return Err(crate::application::ConfirmationRequired(format!(
-                "refusing to delete meeting `{}` ({}) without confirmation in non-interactive mode (pass --yes)",
-                target.id,
-                sanitize_display_text(&target.title)
+                "refusing to delete meeting `{}` without confirmation in non-interactive mode (pass --yes)",
+                target.id
             ))
             .into());
         }

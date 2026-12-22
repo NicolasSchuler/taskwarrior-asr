@@ -1950,3 +1950,20 @@ fn a_shareable_copy_shows_no_task_number_from_a_target() {
         assert!(shared.contains(line), "{line} not in {shared}");
     }
 }
+
+#[test]
+fn a_summary_notification_names_the_meeting_by_its_id_only() {
+    let id = "20261222-100000-abcdef";
+    let error = crate::llm::LlmError::Timeout {
+        url: "http://127.0.0.1:9/v1".into(),
+        timeout_secs: 60,
+    };
+    for (title, body) in [
+        super::analysis::summary_notification(id, None),
+        super::analysis::summary_notification(id, Some(&error)),
+    ] {
+        assert_eq!(title, "taskvoice meeting");
+        assert!(body.contains(id), "{body}");
+        assert!(!body.contains(".md") && !body.contains('/'), "{body}");
+    }
+}

@@ -1110,3 +1110,39 @@ async fn a_decision_keeps_its_recording_time_only_where_the_transcript_marks_it(
         "{note}"
     );
 }
+
+#[tokio::test]
+async fn a_refused_deletion_names_the_meeting_by_its_id_only() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let env = meeting_environment(&llm);
+    let made = json_result(
+        env.cmd()
+            .args([
+                "meeting",
+                "--transcript",
+                "notes.txt",
+                "-a",
+                "Ana Example",
+                "--no-tasks",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let id = made["meeting"]["id"].as_str().unwrap();
+    let out = env.cmd().args(["meeting", "delete", id]).output().unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains(id), "{err}");
+    for private in [
+        "Design discussion",
+        "Ana Example",
+        "Schedule the next meeting",
+    ] {
+        assert!(!err.contains(private), "{private} in {err}");
+    }
+}
