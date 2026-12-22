@@ -17,7 +17,7 @@ use crate::audio;
 use crate::audio::endpoint::{SilenceState, SilenceStop};
 use crate::audio::speech::{MIN_SPEECH_DURATION_MS, heard_nothing};
 use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_speech_file};
-use crate::capture_commit::CaptureReview;
+use crate::capture_commit::{CaptureOrigin, CaptureReview};
 use crate::cli::TextArgs;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
@@ -177,6 +177,14 @@ pub(crate) async fn run_voice_flow(
     } = output;
     let tw = TaskwarriorClient::default();
     let providers = Providers::new(cfg)?;
+    let run = VoiceRun {
+        request,
+        output,
+        providers: &providers,
+        tw: &tw,
+        source,
+        audio_file,
+    };
 
     loop {
         // A retry keeps the time the words were first spoken; a new recording starts now.
@@ -189,59 +197,19 @@ pub(crate) async fn run_voice_flow(
         // One terminal guard spans recording, transcription, structuring and Review.
         let mut guard = TerminalGuard::enter(ui)?;
 
-        // Recording. The microphone opens before context resolution (`git rev-parse`), and the
-        // Taskwarrior workspace is fetched while the user speaks.
-        let (ctx, audio_output, prefetch_handle, device_name, warming) = if let Some(path) =
-            audio_file
-        {
-            // The file's transcription starts at once; the language model comes next.
-            let warming = providers.warm_up(WarmUp::LanguageModel);
-            let (ctx, handle) =
-                resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
-            let (bytes, filename) = load_speech_file(path)?;
-            (
+        let (
+            Captured {
                 ctx,
-                CaptureStageOutput::File { bytes, filename },
-                handle,
-                None,
+                prefetch,
+                device_name,
                 warming,
-            )
-        } else {
-            let max_dur = (cfg.audio.max_duration_secs > 0)
-                .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
-            let mic_t0 = Instant::now();
-            let (capture, mut level_rx) = AudioCapture::start_with_limit(
-                cfg.audio.device.as_deref(),
-                cfg.audio.sample_rate,
-                max_dur,
-            )?;
-            metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
-            let device_name = capture.device_name.clone();
-            // Connections to both servers open while the user speaks.
-            let warming = providers.warm_up(WarmUp::Both);
-
-            // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
-            // outlasts the recording and transcription.
-            let (ctx, handle) =
-                resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
-            let event = |kind| notify::Event::new(kind, source.label(), ctx.project.as_deref());
-            emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStarted));
-
-            // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
-            let silence = SilenceStop::from_setting(cfg.audio.stop_after_silence_secs);
-            let out = tokio::task::block_in_place(|| {
-                capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui, silence)
-            });
-            emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
-            let out = out?;
-            (ctx, out, handle, Some(device_name), warming)
-        };
+            },
+            input,
+        ) = run.record_or_load(&mut renderer, captured_at, &mut metrics)?;
         metrics.project = ctx.project.clone();
         let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
 
-        // WAV bytes. For a microphone recording the transcribing frame is shown first and the
-        // encoding runs on the blocking pool (`spawn_blocking`).
-        let recording = match audio_output {
+        let recording = match input {
             // The user still has the file, so it is not copied into the in-flight spool.
             CaptureStageOutput::File { bytes, filename } => Recording {
                 bytes,
@@ -252,9 +220,7 @@ pub(crate) async fn run_voice_flow(
                 input: ProcessingInput::File,
             },
             CaptureStageOutput::Cancelled => {
-                prefetch_handle.abort();
-                renderer.clear()?;
-                guard.restore();
+                end_before_transcription(&mut renderer, &mut guard, &prefetch);
                 if !mode.json && !mode.plain {
                     eprintln!("{}", style::dim(ui.color, "Cancelled."));
                 }
@@ -264,97 +230,46 @@ pub(crate) async fn run_voice_flow(
                 raw,
                 stopped_by_signal,
             } => {
-                let repo_badge = ctx.badge_label();
+                // The transcribing frame comes first; the encoding runs on the blocking pool.
                 let initial = render_transcribing_frame(
                     Progress::start(&cfg.asr.model),
-                    repo_badge.as_deref(),
+                    ctx.badge_label().as_deref(),
                     RenderEnv::current(ui),
                 );
                 let _ = renderer.render(&initial);
-
-                let microphone_lost = raw.microphone_lost;
-                let enc_t0 = Instant::now();
-                let encoded: AudioCaptureResult =
-                    match tokio::task::spawn_blocking(move || raw.into_wav_result()).await? {
-                        Ok(encoded) => encoded,
-                        Err(err) => {
-                            prefetch_handle.abort();
-                            let _ = renderer.clear();
-                            guard.restore();
-                            return Err(err.into());
-                        }
-                    };
-                metrics.ms.encode = Some(enc_t0.elapsed().as_millis() as u64);
-                metrics.ms.first_audio = encoded.first_audio_ms;
-                metrics.audio_secs = Some(encoded.duration.as_secs_f64());
-
-                if heard_nothing(encoded.duration, encoded.peak_rms) {
-                    prefetch_handle.abort();
-                    renderer.clear()?;
-                    guard.restore();
-                    record_perf(
-                        state_dir,
-                        cfg.behavior.record_metrics,
-                        &metrics.into_record("silent"),
-                    );
-                    report_nothing_heard(
-                        device_name.as_deref().unwrap_or("the microphone"),
-                        mode,
-                        ui,
-                        notify_enabled,
-                    );
-                    if stopped_by_signal || termination_requested() {
-                        return Err(stopped_by_signal_error());
-                    }
-                    return Ok(FlowOutcome::Cancelled);
-                }
-
-                // Keep the recording on disk before ASR and before anything touches the terminal
-                // again, so closing the terminal, a kill or an error from here on cannot lose it.
-                let (in_flight, no_safety_copy) = match InFlightCapture::begin_with_audio(
+                let secured = secure_recording(
+                    cfg,
                     state_dir,
-                    &encoded.wav_bytes,
-                    &origin.failed_meta(CaptureStage::Processing),
-                ) {
-                    Ok(capture) => (Some(capture), None),
-                    Err(err) => (
-                        None,
-                        Some(format!("the recording has no safety copy ({err})")),
-                    ),
-                };
-                if stopped_by_signal || termination_requested() {
-                    prefetch_handle.abort();
-                    let failure = preserve_in_flight(
-                        in_flight,
-                        CaptureStage::Interrupted,
-                        no_safety_copy,
-                        stopped_by_signal_error(),
-                    );
-                    let _ = renderer.clear();
-                    guard.restore();
-                    return Err(failure);
-                }
-
-                let mut warns = Vec::new();
-                if encoded.truncated_by_limit {
-                    warns.push(format!(
-                        "recording stopped at {}s safety limit",
-                        cfg.audio.max_duration_secs
-                    ));
-                }
-                warns.extend(mic_warning(
-                    encoded.stream_error.as_deref(),
-                    microphone_lost,
-                    encoded.duration,
-                ));
-                warns.extend(no_safety_copy.clone());
-                Recording {
-                    bytes: encoded.wav_bytes,
-                    filename: "audio.wav".to_string(),
-                    in_flight,
-                    no_safety_copy,
-                    warning: (!warns.is_empty()).then(|| warns.join("; ")),
-                    input: ProcessingInput::Microphone(encoded.duration),
+                    &origin,
+                    raw,
+                    stopped_by_signal,
+                    &mut metrics,
+                )
+                .await;
+                match secured {
+                    Ok(Secured::Ready(recording)) => recording,
+                    Ok(Secured::NothingHeard) => {
+                        end_before_transcription(&mut renderer, &mut guard, &prefetch);
+                        record_perf(
+                            state_dir,
+                            cfg.behavior.record_metrics,
+                            &metrics.into_record("silent"),
+                        );
+                        report_nothing_heard(
+                            device_name.as_deref().unwrap_or("the microphone"),
+                            mode,
+                            ui,
+                            notify_enabled,
+                        );
+                        if stopped_by_signal || termination_requested() {
+                            return Err(stopped_by_signal_error());
+                        }
+                        return Ok(FlowOutcome::Cancelled);
+                    }
+                    Ok(Secured::Interrupted(err)) | Err(err) => {
+                        end_before_transcription(&mut renderer, &mut guard, &prefetch);
+                        return Err(err);
+                    }
                 }
             }
         };
@@ -374,7 +289,7 @@ pub(crate) async fn run_voice_flow(
             RecordingInput {
                 providers: &providers,
                 warming,
-                prefetch_handle,
+                prefetch_handle: prefetch,
                 recording,
                 allow_rerecord: audio_file.is_none(),
                 allow_fallback,
@@ -389,6 +304,183 @@ pub(crate) async fn run_voice_flow(
             RecordingOutcome::ReRecord => continue,
         }
     }
+}
+
+/// What a voice capture keeps between re-recordings.
+#[derive(Clone, Copy)]
+struct VoiceRun<'a> {
+    request: CaptureRequest<'a>,
+    output: CaptureOutput,
+    providers: &'a Providers,
+    tw: &'a TaskwarriorClient,
+    source: CaptureSource<'a>,
+    /// `--file`: transcribe this instead of recording.
+    audio_file: Option<&'a Path>,
+}
+
+/// What was started while recording (or loading the file): the resolved context, the workspace
+/// fetch for Review and the server connections.
+struct Captured {
+    ctx: ResolvedContext,
+    prefetch: tokio::task::JoinHandle<PrefetchedWorkspace>,
+    /// The microphone's name, for "Nothing heard"; `None` for a file.
+    device_name: Option<String>,
+    warming: Warming,
+}
+
+impl VoiceRun<'_> {
+    /// Record from the microphone, or load `--file`. The microphone opens before context
+    /// resolution (`git rev-parse`), and the Taskwarrior workspace is fetched while the user
+    /// speaks.
+    fn record_or_load(
+        &self,
+        renderer: &mut InlineRenderer,
+        captured_at: DateTime<FixedOffset>,
+        metrics: &mut RunMetrics,
+    ) -> anyhow::Result<(Captured, CaptureStageOutput)> {
+        let cfg = self.request.cfg;
+        let ui = self.output.ui;
+        if let Some(path) = self.audio_file {
+            // The file's transcription starts at once; the language model comes next.
+            let warming = self.providers.warm_up(WarmUp::LanguageModel);
+            let (ctx, prefetch) =
+                resolve_and_prefetch(&self.request, self.output, self.tw, captured_at, metrics);
+            let (bytes, filename) = load_speech_file(path)?;
+            let captured = Captured {
+                ctx,
+                prefetch,
+                device_name: None,
+                warming,
+            };
+            return Ok((captured, CaptureStageOutput::File { bytes, filename }));
+        }
+        let max_dur = (cfg.audio.max_duration_secs > 0)
+            .then(|| Duration::from_secs(cfg.audio.max_duration_secs));
+        let mic_t0 = Instant::now();
+        let (capture, mut level_rx) = AudioCapture::start_with_limit(
+            cfg.audio.device.as_deref(),
+            cfg.audio.sample_rate,
+            max_dur,
+        )?;
+        metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
+        let device_name = capture.device_name.clone();
+        // Connections to both servers open while the user speaks.
+        let warming = self.providers.warm_up(WarmUp::Both);
+
+        // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
+        // outlasts the recording and transcription.
+        let (ctx, prefetch) =
+            resolve_and_prefetch(&self.request, self.output, self.tw, captured_at, metrics);
+        let event = |kind| notify::Event::new(kind, self.source.label(), ctx.project.as_deref());
+        emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStarted));
+
+        // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
+        let silence = SilenceStop::from_setting(cfg.audio.stop_after_silence_secs);
+        let out = tokio::task::block_in_place(|| {
+            capture_microphone_loop(renderer, capture, &mut level_rx, &ctx, ui, silence)
+        });
+        emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
+        let captured = Captured {
+            ctx,
+            prefetch,
+            device_name: Some(device_name),
+            warming,
+        };
+        match out {
+            Ok(out) => Ok((captured, out)),
+            Err(err) => {
+                captured.prefetch.abort();
+                Err(err)
+            }
+        }
+    }
+}
+
+/// What became of a microphone recording before transcription.
+pub(super) enum Secured {
+    /// Encoded and, when possible, kept on disk: ready to transcribe.
+    Ready(Recording),
+    /// Too short or too quiet to hold speech; nothing was kept.
+    NothingHeard,
+    /// A stop arrived; the recording was moved into `failed/`, and this is the error to end with.
+    Interrupted(anyhow::Error),
+}
+
+/// Encode a microphone recording on the blocking pool and keep it on disk before transcription
+/// and before anything touches the terminal again, so closing the terminal, a kill or an error
+/// from here on cannot lose it.
+pub(super) async fn secure_recording(
+    cfg: &Config,
+    state_dir: &Path,
+    origin: &CaptureOrigin,
+    raw: RawCapturedAudio,
+    stopped_by_signal: bool,
+    metrics: &mut RunMetrics,
+) -> anyhow::Result<Secured> {
+    let microphone_lost = raw.microphone_lost;
+    let enc_t0 = Instant::now();
+    let encoded: AudioCaptureResult =
+        tokio::task::spawn_blocking(move || raw.into_wav_result()).await??;
+    metrics.ms.encode = Some(enc_t0.elapsed().as_millis() as u64);
+    metrics.ms.first_audio = encoded.first_audio_ms;
+    metrics.audio_secs = Some(encoded.duration.as_secs_f64());
+    if heard_nothing(encoded.duration, encoded.peak_rms) {
+        return Ok(Secured::NothingHeard);
+    }
+
+    let (in_flight, no_safety_copy) = match InFlightCapture::begin_with_audio(
+        state_dir,
+        &encoded.wav_bytes,
+        &origin.failed_meta(CaptureStage::Processing),
+    ) {
+        Ok(capture) => (Some(capture), None),
+        Err(err) => (
+            None,
+            Some(format!("the recording has no safety copy ({err})")),
+        ),
+    };
+    if stopped_by_signal || termination_requested() {
+        return Ok(Secured::Interrupted(preserve_in_flight(
+            in_flight,
+            CaptureStage::Interrupted,
+            no_safety_copy,
+            stopped_by_signal_error(),
+        )));
+    }
+
+    let mut warns = Vec::new();
+    if encoded.truncated_by_limit {
+        warns.push(format!(
+            "recording stopped at {}s safety limit",
+            cfg.audio.max_duration_secs
+        ));
+    }
+    warns.extend(mic_warning(
+        encoded.stream_error.as_deref(),
+        microphone_lost,
+        encoded.duration,
+    ));
+    warns.extend(no_safety_copy.clone());
+    Ok(Secured::Ready(Recording {
+        bytes: encoded.wav_bytes,
+        filename: "audio.wav".to_string(),
+        in_flight,
+        no_safety_copy,
+        warning: (!warns.is_empty()).then(|| warns.join("; ")),
+        input: ProcessingInput::Microphone(encoded.duration),
+    }))
+}
+
+/// Stop the workspace fetch and give the terminal back, for a capture that ends before
+/// transcription.
+fn end_before_transcription(
+    renderer: &mut InlineRenderer,
+    guard: &mut TerminalGuard,
+    prefetch: &tokio::task::JoinHandle<PrefetchedWorkspace>,
+) {
+    prefetch.abort();
+    let _ = renderer.clear();
+    guard.restore();
 }
 
 /// Resolve the repository context (with this capture's instructions merged in), show its warning,

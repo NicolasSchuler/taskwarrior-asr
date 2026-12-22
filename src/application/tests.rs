@@ -1572,3 +1572,84 @@ fn a_first_recording_needs_a_speech_to_text_server_that_answers() {
     answering.asr.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     check_speech_to_text_is_set_up(&answering, false).unwrap();
 }
+
+/// A second of a loud tone at 16 kHz, as the microphone loop hands it over.
+fn raw_tone(peak_rms: f32) -> audio::RawCapturedAudio {
+    let rate = 16_000;
+    audio::RawCapturedAudio {
+        mono_samples: (0..rate)
+            .map(|i| 0.3 * (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin())
+            .collect(),
+        source_sample_rate: rate,
+        target_sample_rate: rate,
+        peak_rms,
+        first_audio_ms: Some(40),
+        stream_error: None,
+        microphone_lost: false,
+        truncated_by_limit: false,
+    }
+}
+
+/// CQ-7: the step between the microphone and transcription keeps a recording on disk, moves it
+/// into `failed/` when a stop arrived meanwhile, and keeps nothing when nothing was heard.
+#[tokio::test]
+async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed() {
+    let _reset = SimulatedSignalReset;
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    let harness = RecordingHarness::new(&asr, &llm);
+    let mut metrics = RunMetrics::new("voice");
+
+    let secured = secure_recording(
+        &harness.cfg,
+        harness.state(),
+        &harness.origin,
+        raw_tone(0.0),
+        false,
+        &mut metrics,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(secured, Secured::NothingHeard));
+    assert!(harness.in_flight_dirs().is_empty());
+    assert!(list_failed_captures(harness.state()).is_empty());
+
+    let secured = secure_recording(
+        &harness.cfg,
+        harness.state(),
+        &harness.origin,
+        raw_tone(0.2),
+        false,
+        &mut metrics,
+    )
+    .await
+    .unwrap();
+    let Secured::Ready(recording) = secured else {
+        panic!("a heard recording is ready to transcribe");
+    };
+    assert!(recording.in_flight.is_some());
+    assert_eq!(harness.in_flight_dirs().len(), 1);
+    assert!(metrics.audio_secs.is_some_and(|secs| secs > 0.9));
+    drop(recording);
+
+    simulate_termination_signal();
+    let secured = secure_recording(
+        &harness.cfg,
+        harness.state(),
+        &harness.origin,
+        raw_tone(0.2),
+        false,
+        &mut metrics,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(secured, Secured::Interrupted(_)));
+    let failed = list_failed_captures(harness.state());
+    assert!(
+        failed
+            .iter()
+            .any(|capture| matches!(capture, FailedCapture::AudioWav(_))
+                && read_failed_meta(capture.path()).unwrap().stage == CaptureStage::Interrupted),
+        "{failed:?}"
+    );
+}
