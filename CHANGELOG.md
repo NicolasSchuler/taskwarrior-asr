@@ -35,7 +35,8 @@ Not released yet. Files written by 0.1.1 (task history, saved captures, meeting 
 - **Hotkey:** `toggle --start` and `--stop` for push-to-talk, the recording state in `status`, and `behavior.on_event` to run your own command when a recording starts or stops ([Show the recording in a status bar](docs/integrations.md#show-the-recording-in-a-status-bar)).
 - **`ask`** streams the answer in a terminal, and `--sources` lists the tasks and findings it cites ([Check the sources of an answer](docs/daily-use.md#check-the-sources-of-an-answer)).
 - **`findings`** keeps short words such as `LR` in a search and filters by `--tag`, `--since`, `--until` and `--branch`. `note --ref` points a finding to code.
-- **`undo`** reports partial undos and takes `--skip-conflicts` ([Undo and retry](docs/undo-and-retry.md#preview-and-undo)).
+- **`undo`** reports partial undos and takes `--skip-conflicts` ([Undo and retry](docs/undo-and-retry.md#preview-and-undo)). An undo that reverts nothing says `Nothing to revert`, without a tick.
+- **Receipts show what Taskwarrior stored.** If a hook or another program changes a value while it is saved, the receipt shows the stored value and warns. Undo checks what it put back the same way.
 - **`init`** finds servers running on this computer, offers common providers and tests the connection before saving; <kbd>Esc</kbd> goes back a step. `doctor` marks parts you have not set up as optional instead of warning, ends with next steps, and has `--notify` to send a test notification.
 - **`install`** prints or applies setups for tmux, Zellij, WezTerm, Claude Code, Codex, Gemini CLI, Cursor, VS Code, Zed and Claude Desktop, besides Kitty, the shell, the hotkey and Antigravity. The shell setup also comes ready for fish and nushell.
 - **MCP:** `taskvoice mcp --read-only` and `--lock-project NAME` limit what an agent can do ([details](docs/coding-agents.md#limit-what-an-agent-can-do)). The server speaks protocol 2026-07-28 next to the earlier versions and offers prompts, resource templates and argument completion.
@@ -69,4 +70,7 @@ All are optional; [config.example.toml](config.example.toml) lists each with its
 
 ### Fixes
 
+- Editing a task, adding a note to it, or undoing an edit no longer alters the text. Taskwarrior's command line turned `\t` in `C:\temp` into a tab and dropped quotes around a whole title. 0.1.1 altered new tasks the same way; they are fixed too, because new tasks are now imported.
+- Adding or removing a tag that starts with a digit, such as `1on1`, no longer replaces the task's title. On Taskwarrior 2.6 the same happened with any tag containing a hyphen, such as `follow-up`.
+- Moving a task to a project whose name starts with a Taskwarrior field name stores that name: `end-to-end` was stored as `-to-`, and `status` as `pending`. Lists for a project named exactly like a field, such as `status`, or for a tag such as `1on1` now find their tasks. These three fixes were checked with Taskwarrior 3.6.0 and 2.6.2.
 - With Taskwarrior 2.x, taskvoice no longer lets `task` create a missing `~/.taskrc` and `~/.task` without asking. It reports the missing file as with 3.x, and `taskvoice init` offers Taskwarrior's own first-run setup.
