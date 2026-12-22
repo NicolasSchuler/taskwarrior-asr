@@ -2,7 +2,7 @@
 //! Zellij, WezTerm), the shell, global hotkey tools and coding agents over MCP, and the
 //! detection `doctor` uses to report which of them are set up ([`detect_integrations`]).
 //!
-//! [`InstallTarget::apply`] is the one place that decides what `--apply` does for a target:
+//! `InstallTarget::apply` is the one place that decides what `--apply` does for a target:
 //! nothing for the targets that only print text (the command line refuses `--apply` for them),
 //! append the free Kitty keys to `kitty.conf`, run a coding agent's own registration command, or
 //! add one entry to an agent's JSON settings file, keeping the rest of it (see `json_edit`).
