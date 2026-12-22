@@ -16,6 +16,7 @@
 
 mod answer;
 mod capture;
+mod help;
 mod hints;
 mod lists;
 mod review;
@@ -40,7 +41,8 @@ pub use lists::{
     today_viewport_rows,
 };
 pub use review::{
-    CardView, ReviewTargetInfo, ReviewViewState, render_review_selection, review_visible_cards,
+    CardView, ReviewTargetInfo, ReviewViewState, render_review_help, render_review_selection,
+    review_visible_cards,
 };
 pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
 pub(crate) use text::{
