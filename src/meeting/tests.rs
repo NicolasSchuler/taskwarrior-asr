@@ -595,6 +595,9 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         })
         .mount(&asr_server)
         .await;
+    // Declared after the server so that it is dropped first: the server's drop waits for a
+    // request in progress, and a failed assertion would hang instead of being reported.
+    let answer_asr = answer_asr;
     let asr = AsrClient::new(crate::config::AsrConfig {
         base_url: format!("{}/v1", asr_server.uri()),
         ..Default::default()
