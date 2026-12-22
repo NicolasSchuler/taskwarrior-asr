@@ -108,7 +108,7 @@ fn write_undo_report(
             value["complete"] = json!(!incomplete);
             value
         };
-        writeln!(out, "{}", serde_json::to_string_pretty(&value)?).map_err(map_write_err)?;
+        writeln!(out, "{}", crate::text::to_json_pretty(&value)?).map_err(map_write_err)?;
     } else {
         let view = ReportView {
             preview: args.dry_run,

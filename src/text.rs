@@ -12,15 +12,8 @@ pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
-/// A Unicode control that reorders the text around it when shown (the bidirectional embeddings,
-/// overrides, isolates and marks, `General_Category=Cf`): text from a model or a task can use
-/// them to make a list on screen read differently from what it holds.
-pub(crate) fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
-}
+/// Defined with the task text it is removed from ([`crate::domain::clean_task_text`]).
+pub(crate) use crate::domain::is_bidi_control;
 
 /// Characters terminals draw as nothing or that reorder their neighbours: fillers, zero-width
 /// and direction controls, variation selectors other than the usual text and emoji ones, and
@@ -144,6 +137,37 @@ pub(crate) fn without_terminal_controls(raw: &str) -> Option<String> {
     })
 }
 
+/// JSON text for output, as [`serde_json::to_string_pretty`] writes it but with DEL and the C1
+/// controls (U+0080 to U+009F) escaped as `\u00XX` like the C0 controls. serde_json writes them
+/// as they are, and a terminal showing the JSON acts on them (U+009B starts a control sequence
+/// like `ESC [`). The value read back is the same: outside its strings, JSON has none of them.
+pub(crate) fn to_json_pretty<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(value).map(escape_c1_controls)
+}
+
+/// [`to_json_pretty`] on one line, as [`serde_json::to_string`] writes it.
+pub(crate) fn to_json<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {
+    serde_json::to_string(value).map(escape_c1_controls)
+}
+
+fn escape_c1_controls(json: String) -> String {
+    let c1 = |c: char| matches!(c, '\u{7f}'..='\u{9f}');
+    if !json.chars().any(c1) {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len() + 16);
+    for c in json.chars() {
+        if c1(c) {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Strip ANSI CSI and OSC escape sequences so display width calculations are exact.
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -183,6 +207,26 @@ pub fn strip_ansi(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_output_escapes_del_and_c1_controls_and_reads_back_the_same() {
+        let value = serde_json::json!({"text": "a\u{7f}b\u{9b}2Jc\u{1b}d\u{a0}é"});
+        let json = to_json(&value).unwrap();
+        assert_eq!(json, "{\"text\":\"a\\u007fb\\u009b2Jc\\u001bd\u{a0}é\"}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            value
+        );
+        let pretty = to_json_pretty(&value).unwrap();
+        assert!(
+            !pretty.chars().any(|c| matches!(c, '\u{7f}'..='\u{9f}')),
+            "{pretty}"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
+            value
+        );
+    }
 
     #[test]
     fn terminal_controls_go_and_lines_joiners_and_variation_selectors_stay() {

@@ -63,7 +63,7 @@ pub fn run_today_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&json!({
+            crate::text::to_json_pretty(&json!({
                 "scope": scope_label,
                 "active_count": active_count,
                 "waiting_count": waiting_count,
@@ -168,7 +168,7 @@ pub fn run_triage_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&json!({
+            crate::text::to_json_pretty(&json!({
                 "scope": scope_label,
                 "stale_days": args.stale_days,
                 "count": stale.len(),
@@ -272,7 +272,7 @@ pub fn run_findings_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&findings)?
+            crate::text::to_json_pretty(&findings)?
         )?;
     } else {
         writeln!(
@@ -413,7 +413,7 @@ pub fn run_status_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&json!({
+            crate::text::to_json_pretty(&json!({
                 "scope": scope_label,
                 "active": active,
                 "overdue": overdue,
@@ -640,7 +640,7 @@ pub async fn run_digest_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&json!({
+            crate::text::to_json_pretty(&json!({
                 "scope": scope_label,
                 "since_days": args.since,
                 "summary": summary,
@@ -721,7 +721,7 @@ pub fn run_perf_flow(
         if newer > 0 {
             doc["newer_records_not_included"] = json!(newer);
         }
-        serde_json::to_string_pretty(&doc)?
+        crate::text::to_json_pretty(&doc)?
     } else {
         let recent_totals: Vec<_> = selected
             .iter()
@@ -765,7 +765,7 @@ pub fn run_context_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&brief)?
+            crate::text::to_json_pretty(&brief)?
         )?;
     } else {
         write!(io::stdout().lock(), "{}", render_brief_markdown(&brief))?;

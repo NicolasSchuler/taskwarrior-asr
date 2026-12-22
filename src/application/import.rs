@@ -484,7 +484,7 @@ fn print_report(report: &Report, dir: &Path, output: CaptureOutput) -> anyhow::R
             "failed": report.failed.iter().map(|(file, error)| json!({"file": file, "error": error})).collect::<Vec<_>>(),
             "already_imported": report.already,
         });
-        writeln!(out, "{}", serde_json::to_string_pretty(&doc)?)?;
+        writeln!(out, "{}", crate::text::to_json_pretty(&doc)?)?;
         return Ok(());
     }
     let color = ui.stdout_color;

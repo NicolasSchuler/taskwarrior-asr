@@ -216,7 +216,7 @@ pub fn run_standup_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&json!({
+            crate::text::to_json_pretty(&json!({
                 "scope": scope_label,
                 "since": window.from.format("%Y-%m-%d").to_string(),
                 "since_reason": window.reason.as_str(),

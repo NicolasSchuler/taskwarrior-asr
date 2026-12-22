@@ -466,7 +466,7 @@ impl SummaryRun<'_> {
             writeln!(
                 io::stdout().lock(),
                 "{}",
-                serde_json::to_string_pretty(&doc)?
+                crate::text::to_json_pretty(&doc)?
             )?;
         } else {
             let rendered = notes::render_section(record, section, notes::NoteView::own(true));
@@ -762,7 +762,7 @@ impl SummaryRun<'_> {
             writeln!(
                 io::stdout().lock(),
                 "{}",
-                serde_json::to_string_pretty(&doc)?
+                crate::text::to_json_pretty(&doc)?
             )?;
         }
         crate::shutdown::mark_work_completed();
@@ -836,7 +836,7 @@ impl SummaryRun<'_> {
                 .map(UndoBatch::receipt_json)
                 .transpose()
                 .unwrap_or_default();
-            if let Ok(text) = serde_json::to_string_pretty(&json!({
+            if let Ok(text) = crate::text::to_json_pretty(&json!({
                 "meeting": record,
                 "markdown_path": md_path,
                 "committed_batch": committed_batch,

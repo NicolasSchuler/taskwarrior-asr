@@ -66,7 +66,7 @@ pub(super) fn run_meeting_list(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&entries)?
+            crate::text::to_json_pretty(&entries)?
         )?;
         return Ok(());
     }
@@ -105,7 +105,7 @@ pub(super) fn run_meeting_show(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&record)?
+            crate::text::to_json_pretty(&record)?
         )?;
         return Ok(());
     }
@@ -161,7 +161,7 @@ pub(super) fn run_meeting_share(
             writeln!(
                 io::stdout().lock(),
                 "{}",
-                serde_json::to_string_pretty(&doc)?
+                crate::text::to_json_pretty(&doc)?
             )?;
         } else {
             write!(io::stdout().lock(), "{copy}")?;
@@ -214,7 +214,7 @@ pub(super) fn run_meeting_share(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&doc)?
+            crate::text::to_json_pretty(&doc)?
         )?;
     } else {
         writeln!(
@@ -308,7 +308,7 @@ pub(super) fn run_meeting_delete(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&json!({
+            crate::text::to_json_pretty(&json!({
                 "deleted_id": target.id,
                 "title": target.title,
                 "markdown_deleted": md_deleted,

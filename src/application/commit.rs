@@ -143,7 +143,7 @@ pub(super) fn keep_unstructured_capture(
     let failure = ModelUnavailable { error, kept };
     if output.mode.json
         && let Ok(doc) = failure.receipt_json(ctx.project.as_deref())
-        && let Ok(text) = serde_json::to_string_pretty(&doc)
+        && let Ok(text) = crate::text::to_json_pretty(&doc)
     {
         let _ = writeln!(io::stdout().lock(), "{text}");
     }
@@ -448,7 +448,7 @@ fn deliver_receipt(
         if !json_warnings.is_empty() {
             output["warnings"] = json!(json_warnings);
         }
-        serde_json::to_string_pretty(&output)?
+        crate::text::to_json_pretty(&output)?
     } else {
         render_permanent_receipt(
             &batch.items,
@@ -521,7 +521,7 @@ fn print_failure_receipt(
         if !all.is_empty() {
             doc["warnings"] = json!(all);
         }
-        match serde_json::to_string_pretty(&doc) {
+        match crate::text::to_json_pretty(&doc) {
             Ok(text) => text,
             Err(_) => return,
         }

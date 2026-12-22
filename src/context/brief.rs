@@ -192,12 +192,15 @@ pub fn build_project_brief(
     })
 }
 
-/// Strip ANSI escape sequences and C0/C1 control characters from untrusted text
-/// so Markdown briefs remain strictly ANSI-free and clean.
+/// Strip ANSI escape sequences, C0/C1 control characters and the controls that reorder text
+/// ([`crate::text::is_bidi_control`]) from untrusted text so Markdown briefs remain strictly
+/// ANSI-free and read as they are stored; line breaks (also U+2028 and U+2029) become spaces.
+/// Joiners and variation selectors stay, since emoji need them.
 pub fn sanitize_plain_text(raw: &str) -> String {
     let stripped = crate::text::strip_ansi(raw);
     stripped
         .chars()
+        .filter(|&c| !crate::text::is_bidi_control(c))
         .map(|c| match c {
             '\n' | '\r' | '\t' => ' ',
             c if c.is_control() => ' ',

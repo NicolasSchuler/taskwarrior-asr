@@ -69,7 +69,7 @@ pub(super) fn print_preview(
         let mut out = io::stdout().lock();
         if mode.json {
             let doc = preview_json(&plan, open_tasks, saving.transcript, &warnings);
-            writeln!(out, "{}", serde_json::to_string_pretty(&doc)?)?;
+            writeln!(out, "{}", crate::text::to_json_pretty(&doc)?)?;
             return Ok(());
         }
         for warning in &warnings {

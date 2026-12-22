@@ -1466,3 +1466,74 @@ fn pause_and_resume_bring_back_the_note_the_task_and_what_changed() {
         assert!(!text.contains("baseline passed"), "{log}");
     }
 }
+
+/// Characters that reorder text on screen (and line separators) are not stored with a new task.
+/// A task stored with them before is still found by its words, completed and undone without a
+/// change to its text; the Markdown brief leaves them out, and JSON output escapes C1 controls
+/// as `\u00XX` instead of writing them for a terminal to act on.
+#[test]
+fn reordering_characters_are_not_stored_and_old_tasks_with_them_still_work() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let run = |args: &[&str]| {
+        let out = env.cmd().arg("--no-notify").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    run(&[
+        "add",
+        "Pay \u{202e}llib eht\u{202c} today\u{2028}please \u{2764}\u{fe0f}",
+    ]);
+    let stored: Vec<Value> = env
+        .export()
+        .into_iter()
+        .map(|t| t["description"].clone())
+        .collect();
+    assert_eq!(
+        stored,
+        [json!("Pay llib eht today please \u{2764}\u{fe0f}")]
+    );
+
+    let old = "Renew \u{202e}tropssap\u{202c} \u{9b}31m soon";
+    let uuid = "00000000-0000-4000-8000-0000000b1d10";
+    env.import_tasks(&[json!({
+        "uuid": uuid, "description": old, "status": "pending",
+        "entry": "20261201T100000Z", "project": "paper.ablation",
+    })]);
+    let (brief, _) = run(&["context"]);
+    assert!(brief.contains("Renew tropssap 31m soon"), "{brief}");
+    assert!(!brief.contains('\u{202e}'), "{brief}");
+    let (json, _) = run(&["context", "--format", "json"]);
+    assert!(
+        !json.contains('\u{9b}') && json.contains(r"\u009b"),
+        "{json}"
+    );
+    assert!(
+        serde_json::from_str::<Value>(&json)
+            .unwrap()
+            .to_string()
+            .contains(old)
+    );
+
+    let row = |env: &IsolatedEnv| {
+        env.export()
+            .into_iter()
+            .find(|t| t["uuid"] == uuid)
+            .unwrap()
+    };
+    run(&["--yes", "done", "renew", "tropssap"]);
+    assert_eq!(row(&env)["status"], "completed");
+    let (_, stderr) = run(&["--yes", "undo"]);
+    assert!(!stderr.contains('⚠'), "{stderr}");
+    let restored = row(&env);
+    assert_eq!(restored["status"], "pending", "{restored}");
+    assert_eq!(restored["description"], old);
+}

@@ -280,7 +280,7 @@ fn list_inbox(state_dir: &Path, output: CaptureOutput) -> anyhow::Result<()> {
     let mut out = io::stdout().lock();
     if mode.json {
         let rows: Vec<serde_json::Value> = entries.iter().map(Listed::json).collect();
-        writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
+        writeln!(out, "{}", crate::text::to_json_pretty(&rows)?)?;
         return Ok(());
     }
     let rows: Vec<InboxRow<'_>> = entries.iter().map(Listed::row).collect();
@@ -399,7 +399,7 @@ fn drop_entry(state_dir: &Path, args: &InboxArgs, output: CaptureOutput) -> anyh
         writeln!(
             out,
             "{}",
-            serde_json::to_string_pretty(&json!({ "dropped": path }))?
+            crate::text::to_json_pretty(&json!({ "dropped": path }))?
         )?;
     } else {
         writeln!(

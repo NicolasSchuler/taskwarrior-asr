@@ -49,7 +49,7 @@ fn finish_change(
     sync_mirror: bool,
 ) -> anyhow::Result<()> {
     let receipt = if mode.json {
-        serde_json::to_string_pretty(&batch.receipt_json()?)?
+        crate::text::to_json_pretty(&batch.receipt_json()?)?
     } else {
         render_permanent_receipt(&batch.items, &ctx.finding_tag, None, RenderEnv::stdout(ui))
     };
@@ -355,7 +355,7 @@ fn choose_keyword_target(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&report)?
+            crate::text::to_json_pretty(&report)?
         )?;
     } else {
         list_candidates(matches, query, ui)?;

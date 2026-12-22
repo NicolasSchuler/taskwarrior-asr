@@ -337,7 +337,7 @@ pub(crate) async fn run_ask_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&answer)?
+            crate::text::to_json_pretty(&answer)?
         )?;
     } else {
         let mut out = io::stdout().lock();
