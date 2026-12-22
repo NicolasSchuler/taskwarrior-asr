@@ -269,7 +269,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::CaptureWorker(args)) => {
             let effective_cwd = args.cwd.as_deref().unwrap_or(&cwd);
             // `toggle` forwards its `--instructions` in the environment (see
-            // `toggle::capture_worker_command`), never on the command line.
+            // `toggle::launcher::capture_worker_command`), never on the command line.
             let forwarded_instructions = env::var(toggle::WORKER_INSTRUCTIONS_ENV).ok();
             toggle::run_capture_worker(
                 &cfg,
