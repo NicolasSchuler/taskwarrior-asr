@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use super::citations::{QaSource, SentSources, mark_line};
-use super::{AnswerEvent, QaAnswer};
+use crate::qa::citations::{QaSource, SentSources, mark_line};
+use crate::qa::{AnswerEvent, QaAnswer};
 use crate::ui::views::{render_answer_header, render_answer_line};
 use crate::ui::{sanitize_display_text, style};
 

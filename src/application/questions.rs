@@ -1,5 +1,7 @@
 //! Answer typed, recorded, and recovered questions without creating tasks.
 
+mod presentation;
+
 use super::capture::{
     CaptureStageOutput, StageResult, capture_microphone_loop, microphone_lost_note,
     report_nothing_heard, run_transcribing_stage,
@@ -15,13 +17,13 @@ use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, WarmUp};
 use crate::qa;
-use crate::qa::presentation::{AnswerLines, render_sources};
 use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{render_markdown_answer, render_thinking_frame};
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
+use presentation::{AnswerLines, render_sources};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 

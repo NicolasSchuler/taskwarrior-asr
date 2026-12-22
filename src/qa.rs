@@ -11,7 +11,6 @@
 //! The payload tells the model how many tasks were left out.
 
 pub(crate) mod citations;
-pub(crate) mod presentation;
 
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde::Serialize;
