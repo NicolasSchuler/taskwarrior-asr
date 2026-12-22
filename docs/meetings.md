@@ -25,6 +25,10 @@ A meeting uses the [project](projects.md#how-the-project-is-chosen) you start it
 6. Press <kbd>Enter</kbd> to finish. taskvoice transcribes what is left, writes the summary, saves it as a Markdown file and prints a summary card.
 7. Check the proposed tasks on the [Review screen](capture.md#the-review-screen), then press <kbd>Enter</kbd> to commit them, or discard them. Either way the summary stays saved.
 
+![The meeting screen for Weekly paper sync in the paper project at 23 minutes 57 seconds: a moving waveform, a level meter, the timer, chunks 11 of 11 transcribed, 3412 words, one bookmark, and the last words heard. A new chunk is saved and transcribed, and pressing m shows Bookmarked 24:02. After Enter, taskvoice transcribes the last chunk and summarizes 3660 words. The summary card shows the title, 24m 04s, the project, the summary, two key decisions with the times they were made, 05:12 and 21:05, an open question, and where the Markdown note was saved.](assets/meeting.gif)
+
+This recording is simulated: taskvoice's own screens, drawn with made-up sound, words and summary instead of a microphone and servers, and a shortened note path. It shows the last seconds of a meeting. A chunk is saved and transcribed while you talk, <kbd>m</kbd> adds a bookmark, and after <kbd>Enter</kbd> the summary card lists the decisions, with the time each was made where the transcript shows it, and the open questions. Review of the proposed tasks follows the card.
+
 <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> during the recording cancels it. A longer recording [asks you to confirm first](keys.md#discarding). Any chunks already sent have reached the server.
 
 ### Live transcription and chunks
@@ -33,10 +37,10 @@ A meeting uses the [project](projects.md#how-the-project-is-chosen) you start it
 <summary>How audio is transcribed, kept and recovered</summary>
 
 - The recording is split into chunks of about `meeting.chunk_secs` each. When the microphone sample rate or configured chunk length would require too much memory, taskvoice uses shorter chunks.
-- Taskvoice limits how much audio waits in memory for the disk writer. If the writer falls too far behind, recording stops early. Taskvoice sends the last partial chunk to the writer, lets it finish saving the queued audio and warns you about the early stop. Check that the summary covers the end of the meeting.
+- taskvoice limits how much audio waits in memory for the disk writer. If the writer falls too far behind, recording stops early. taskvoice sends the last partial chunk to the writer, lets it finish saving the queued audio and warns you about the early stop. Check that the summary covers the end of the meeting.
 - While `meeting.live_transcribe` is on (the default), each finished chunk is transcribed in the background as you talk, so little is left to do when you stop.
 - Each chunk goes to the server with your vocabulary, the attendees and the last 220 characters of the chunk before it, so a sentence cut at the boundary and names said earlier carry over. While you record, chunks go one after the other. What is left when you stop, a `--file` and a reprocess go out up to `meeting.asr_concurrency` at a time (default 2). A chunk whose predecessor is still at the server goes without that text rather than with older text, so two at a time leave one chunk of a long file without it, and a file of two chunks still goes one after the other. A chunk sent behind another gets that one's time on top of its own, so a server that works through requests one at a time does not run into the limit. Set `meeting.asr_concurrency = 1` if your server cannot hold two requests at once. `asr.command` always runs one chunk at a time.
-- Taskvoice removes chunk audio after saving a complete transcript unless you set `meeting.keep_audio` or `--keep-audio`. If removal fails, taskvoice warns you and keeps the file associated with its transcript so it will not be transcribed twice.
+- taskvoice removes chunk audio after saving a complete transcript unless you set `meeting.keep_audio` or `--keep-audio`. If removal fails, taskvoice warns you and keeps the file associated with its transcript so it will not be transcribed twice.
 - If transcription fails or all the audio is silent, saved chunks stay on disk. `meeting reprocess` can retry a failed transcription when the audio is still there. A missing chunk or audio that could not be encoded or written cannot be recovered from the session.
 - A live recording stops by itself at `meeting.max_duration_secs` (`0` means no limit). WAV files passed with `--file` are checked against the same limit.
 
@@ -71,9 +75,7 @@ Use `--transcript` to skip speech-to-text. Replace `NOTES_FILE` with a plain-tex
 taskvoice meeting --transcript NOTES_FILE --no-tasks
 ```
 
-![The Draft review summary lists the decision to send a PDF and asks who will check the references, then shows the saved Markdown filename.](assets/meeting.png)
-
-In this example, the model summarized sample notes and the directory path is shortened. The saved file can still list proposed actions. Omit `--no-tasks` if you want to review them for Taskwarrior.
+taskvoice prints the same summary card as after a [live meeting](#record-a-meeting-live). The saved file can still list proposed actions. Omit `--no-tasks` if you want to review them for Taskwarrior.
 
 For standard input, use `--transcript -` with `--no-tasks`. Piping leaves no terminal for Review. Using `--yes` instead **writes proposed changes automatically**.
 
@@ -93,7 +95,7 @@ The header includes the title, date, meeting ID and available details such as pr
 
 The actions tell what was discussed from what you saved. Until you save tasks, a line says none were saved. Once you do, taskvoice rewrites only that section: each action says which task it became (`saved as task 12`) or `not saved`, and tasks you changed in Review are listed below them. If you renamed or removed that section, taskvoice leaves the file alone and says why. Task numbers are Taskwarrior’s IDs at the time; they change as tasks are completed.
 
-A decision starts with the time in the recording it was made, such as `` `[12:30]` ``, when the transcript marks that time: a recording marks the start and end of each chunk, a transcript file can carry its own `[mm:ss]` or `[h:mm:ss]` marks, and bookmarks count too. Taskvoice keeps a time from the LLM only if the transcript or a bookmark shows it, so a decision never points to a time that was guessed. With `--json` the times are in `analysis.decision_times`, in seconds, `null` for a decision without one.
+A decision starts with the time in the recording it was made, such as `` `[12:30]` ``, when the transcript marks that time: a recording marks the start and end of each chunk, a transcript file can carry its own `[mm:ss]` or `[h:mm:ss]` marks, and bookmarks count too. taskvoice keeps a time from the LLM only if the transcript or a bookmark shows it, so a decision never points to a time that was guessed. With `--json` the times are in `analysis.decision_times`, in seconds, `null` for a decision without one.
 
 <details>
 <summary>Read the sample Markdown, including the transcript</summary>
@@ -136,7 +138,7 @@ We reviewed the submission today. The figures are ready. The editor needs a PDF.
 
 If your speech-to-text server can tell speakers apart, taskvoice can ask it to. This is off by default. Turn it on for one meeting with `--speakers diarized_json` (OpenAI style: `response_format=diarized_json` and `chunking_strategy=auto`, as `gpt-4o-transcribe-diarize` expects) or `--speakers diarize` (Mistral style: `diarize=true` and segment timestamps), or for every meeting with `meeting.speakers` in your [config](configuration.md). `diarized_json` goes without the vocabulary and attendee hint, because that model refuses one. Speaker segments a server returns without being asked are kept too.
 
-The transcript then has one line per speaker turn, such as `[02:03] Speaker 1: ...`. Taskvoice numbers the speakers itself in order of appearance and keeps nothing of the server's own labels. Each chunk (`meeting.chunk_secs`, two minutes by default) is labelled on its own, so the same person can be `Speaker 1` in one chunk and `Speaker 2` in the next. The LLM may name a speaker after one of your `-a` attendees where the transcript shows who it is, for example when someone is addressed by name. Taskvoice keeps only names from your attendee list, for labels the chunk has; everyone else stays `Speaker N`. The note lists the names under `## Speakers`, above the transcript. For a long meeting that is summarized in parts, the speakers stay unnamed.
+The transcript then has one line per speaker turn, such as `[02:03] Speaker 1: ...`. taskvoice numbers the speakers itself in order of appearance and keeps nothing of the server's own labels. Each chunk (`meeting.chunk_secs`, two minutes by default) is labelled on its own, so the same person can be `Speaker 1` in one chunk and `Speaker 2` in the next. The LLM may name a speaker after one of your `-a` attendees where the transcript shows who it is, for example when someone is addressed by name. taskvoice keeps only names from your attendee list, for labels the chunk has; everyone else stays `Speaker N`. The note lists the names under `## Speakers`, above the transcript. For a long meeting that is summarized in parts, the speakers stay unnamed.
 
 Not yet tried with OpenAI's or Mistral's servers; only against a local test server that answers as their documentation describes.
 
@@ -149,7 +151,7 @@ Check these locations in order. The first configured destination wins.
 3. `meeting.dir` in your config file.
 4. The `meetings` folder in the taskvoice state directory ([Privacy and your data](privacy.md) says where that is).
 
-Without `-o`, files are named after the date and title, for example `2026-12-10_weekly-sync.md`. Taskvoice adds a number if the name is already taken.
+Without `-o`, files are named after the date and title, for example `2026-12-10_weekly-sync.md`. taskvoice adds a number if the name is already taken.
 
 Before reusing or deleting a saved note, taskvoice checks the meeting ID in its header and refuses symbolic links. A repository-configured note must still be inside its original repository. If you have replaced the file or changed the header, use `meeting reprocess MEETING_ID -o NEW_PATH` to choose another file. You can delete the session and leave the file alone by omitting `--delete-markdown`.
 
@@ -170,7 +172,7 @@ The summary stays saved. Choose the recovery step that matches the reported outc
 | The first write failed before any tasks changed | Run `taskvoice meeting reprocess MEETING_ID` to propose the tasks again. |
 | Some tasks were committed | Check `taskvoice retry --list`. Use [retry](undo-and-retry.md) to commit the saved remainder. If saving the remainder failed, compare the summary with Taskwarrior before adding anything manually. |
 | A write may have reached Taskwarrior | Check Taskwarrior first. Automatic recommit is disabled. A retry may still contain items that were never attempted. |
-| Taskvoice reports a busy meeting | Wait for the active recording, reprocess, retry or deletion to finish, then check `meeting show` before trying again. |
+| taskvoice reports a busy meeting | Wait for the active recording, reprocess, retry or deletion to finish, then check `meeting show` before trying again. |
 
 Resolve a saved remainder before deleting the meeting or using `--recommit`. Use `taskvoice retry NAME --drop` only if you want to discard that remainder. `NAME` comes from `taskvoice retry --list`.
 
@@ -216,7 +218,7 @@ taskvoice meeting reprocess MEETING_ID -i "focus on action items"
 taskvoice meeting reprocess MEETING_ID --section decisions
 ```
 
-Taskvoice refuses, before it asks the LLM, when the section is no longer clear: the header no longer names the meeting, the heading appears twice, or a section that had content has lost its heading. It also refuses while audio is untranscribed, before the meeting has a summary, and with `-p` or `--no-project`, because those would change the other sections or the header. If the LLM fails, nothing changes. The JSON output adds `section`.
+taskvoice refuses, before it asks the LLM, when the section is no longer clear: the header no longer names the meeting, the heading appears twice, or a section that had content has lost its heading. It also refuses while audio is untranscribed, before the meeting has a summary, and with `-p` or `--no-project`, because those would change the other sections or the header. If the LLM fails, nothing changes. The JSON output adds `section`.
 
 ### Share a meeting
 

@@ -28,9 +28,7 @@
 - [Scripting and JSON](scripting.md)
 - [Troubleshooting](troubleshooting.md)
 
-# Development
+# For contributors
 
 - [Architecture](architecture.md)
-- [Architecture plan](architecture-plan.md)
-- [Performance and tests](performance-and-test-plan.md)
-- [Feature proposals](feature-proposals.md)
+- [Roadmap](roadmap.md)

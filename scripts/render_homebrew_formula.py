@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 REPO_URL = "https://github.com/NicolasSchuler/taskwarrior-asr"
+# The guides published by .github/workflows/pages.yml (`brew home taskvoice` opens it).
+DOCS_URL = "https://nicolasschuler.github.io/taskwarrior-asr/"
 TARGETS = (
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
@@ -53,7 +55,7 @@ def render_formula(version: str, checksums: dict[str, str]) -> str:
 
     return f'''class Taskvoice < Formula
   desc "Voice and text task capture for Taskwarrior, scoped to your Git repo"
-  homepage "{REPO_URL}"
+  homepage "{DOCS_URL}"
   license "MIT"
 
   livecheck do

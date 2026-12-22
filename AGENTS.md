@@ -49,7 +49,7 @@ Before editing code for any change touching multiple modules, public APIs, CLI/M
 ## Performance
 
 - Prioritize algorithmic clarity, bounded memory (e.g. audio chunk backpressure), and minimal `task` subprocess calls first.
-- Require profiler or paired release-build benchmark evidence (`cargo flamegraph`, `samply`, or the paired timing method in [docs/performance-and-test-plan.md](docs/performance-and-test-plan.md)) before low-level micro-optimizations.
+- Require profiler or paired release-build benchmark evidence (`cargo flamegraph`, `samply`, or the paired timing method in [docs/contributing/performance-and-test-plan.md](docs/contributing/performance-and-test-plan.md)) before low-level micro-optimizations.
 
 ## Dependencies and Changelogs
 

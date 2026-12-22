@@ -94,7 +94,9 @@ To reverse a change, [preview undo](undo-and-retry.md#preview-and-undo) first. I
 taskvoice today
 ```
 
-![Today shows five ready tasks in paper. Send draft is selected and due tomorrow with high priority.](assets/today.png)
+![Today in the paper project lists six ready tasks, one of them active: the active Write the related-work section first, then an overdue task, then Send draft, due tomorrow with high priority. Enter on Fix the tokenizer test shows its note, The failing case is the empty string. s starts Send draft, which moves to the top. d completes Write the related-work section, and the status line says completed, u undo. u brings it back and the status line says undone.](assets/today.gif)
+
+In this recording, <kbd>Enter</kbd> shows a task's note, <kbd>s</kbd> starts a task, <kbd>d</kbd> completes another and <kbd>u</kbd> takes that back.
 
 Today (alias `focus`) shows active tasks first, then overdue tasks, then the rest by urgency. Waiting tasks count toward the total waiting, but stay out of the list.
 
@@ -109,9 +111,9 @@ Today (alias `focus`) shows active tasks first, then overdue tasks, then the res
 taskvoice triage
 ```
 
-Triage shows one stale task at a time. By default these are open tasks that haven’t changed for 14 days and are neither started nor waiting. The demo uses `--stale-days 0` to include a new task.
+Triage shows one stale task at a time. By default these are open tasks that haven’t changed for 14 days and are neither started nor waiting.
 
-![Triage shows Fix the tokenizer test, the first of five tasks, with keys to finish, defer, prioritize, keep or drop it.](assets/triage.png)
+![Triage in the paper project on the second of three stale tasks, Ask the venue about supplementary video, untouched for 31 days and due in 5 days. The status line above it says the previous task was raised to priority H, with u to undo. The keys below are d done, n keep, w +7d, p prio, x del, ? help and q quit.](assets/triage.png)
 
 Press <kbd>n</kbd> or <kbd>Enter</kbd> to keep the task unchanged, <kbd>p</kbd> to change its priority, <kbd>w</kbd> or <kbd>W</kbd> to defer it, or <kbd>d</kbd> to complete it. <kbd>k</kbd> goes back a card. After the last card, press <kbd>Enter</kbd> or <kbd>q</kbd> to leave.
 
@@ -170,6 +172,10 @@ To speak your question, run `taskvoice ask` and press <kbd>Enter</kbd> to stop r
 ### Check the sources of an answer
 
 Every task and finding sent with the question carries a reference: `#12` for an open task, the first eight characters of its UUID (such as `1a2b3c4d`) for a finding or completed task. The model is asked to cite them in brackets, and taskvoice checks each one against what it sent:
+
+![taskvoice ask What did the editor ask for? in the paper project. The answer says the editor needs the draft as a PDF, citing a finding by its UUID prefix, and that Send draft is due tomorrow, citing task 5. The Sources list below names the finding Editor needs a PDF and the open task Send draft with its due date.](assets/ask.png)
+
+The picture ends at the Sources list; the line after it, how much was searched, is not shown.
 
 - In a terminal, a **Sources** list follows the answer, one line per cited task or finding, and a last line says how many open tasks, recent completions and findings were searched in which project.
 - A reference that matches nothing sent is marked `(unverified)` in the answer and named below it. Treat that part of the answer as unsupported.

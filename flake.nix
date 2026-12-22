@@ -60,7 +60,7 @@
 
             meta = with pkgs.lib; {
               description = cargoToml.package.description;
-              homepage = cargoToml.package.repository;
+              homepage = cargoToml.package.homepage;
               license = licenses.mit;
               mainProgram = "taskvoice";
               platforms = platforms.unix;

@@ -27,6 +27,8 @@
 
 mod analysis;
 mod asr_queue;
+#[cfg(test)]
+mod doc_frames;
 mod live;
 mod notes;
 mod presentation;
