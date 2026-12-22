@@ -271,7 +271,18 @@ mod tests {
     #[test]
     fn the_store_is_private_bounded_and_rejects_unusable_text() {
         let state = tempfile::tempdir().unwrap();
-        for n in 0..MAX_SPELLINGS + 5 {
+        // A full store in one write, then five more through `remember`: filling it through
+        // `remember` alone would flush the file to disk 200 times.
+        update(state.path(), |entries| {
+            entries.extend((0..MAX_SPELLINGS).map(|n| Spelling {
+                spelling: format!("Term{n}"),
+                heard: None,
+                project: None,
+                added_at: Utc::now(),
+            }));
+        })
+        .unwrap();
+        for n in MAX_SPELLINGS..MAX_SPELLINGS + 5 {
             remember(state.path(), &format!("Term{n}"), None, None).unwrap();
         }
         let all = list(state.path()).unwrap();

@@ -1077,11 +1077,22 @@ fn prompts_templates_and_completions_are_served_at_every_version() {
     }
 }
 
+/// Where a locked server starts, relative to the two seeded repositories.
+#[derive(Clone, Copy)]
+enum Start {
+    Own,
+    Foreign,
+    /// In its own repository, with the client's project folder in the other one.
+    OwnWithForeignClient,
+}
+
 /// FEAT-10 under `--lock-project`: no prompt, resource, template or completion uses or reveals
 /// anything outside the project, whichever folder the server starts in or the client names;
 /// a task or meeting outside reads exactly like a missing one, and nothing is written.
-#[test]
-fn a_locked_server_keeps_prompts_resources_and_completions_inside_its_project() {
+fn assert_a_locked_server_keeps_prompts_resources_and_completions_inside(
+    start: Start,
+    version: &str,
+) {
     if !task_installed() {
         return;
     }
@@ -1149,93 +1160,114 @@ fn a_locked_server_keeps_prompts_resources_and_completions_inside_its_project() 
         requests.push(complete(template_ref(TEMPLATE_URIS[2]), "id", typed));
     }
 
-    // Started in its own repository, in the other repository, and with the client's project
-    // folder in the other repository; legacy and modern.
-    let sessions: [(&Path, Option<&Path>, &str); 4] = [
-        (&env.repo, None, "2025-11-25"),
-        (&env.repo, None, MODERN),
-        (&foreign_repo, None, "2024-11-05"),
-        (&env.repo, Some(&foreign_repo), MODERN),
-    ];
-    for (start, client_dir, version) in sessions {
-        let mut command = env.cmd();
-        command
-            .args(["mcp", "--lock-project", OWN])
-            .current_dir(start);
-        if let Some(dir) = client_dir {
-            command.env("CLAUDE_PROJECT_DIR", dir);
-        }
-        let mut client = Client::start(command);
-        open(&mut client, version);
-        let mut replies = Vec::new();
-        for (i, (method, params)) in requests.iter().enumerate() {
-            let request = versioned(json!(i), method, params.clone(), version);
-            let reply = client.request(request.clone());
-            let asked = request.to_string().to_lowercase();
-            let answered = reply.to_string().to_lowercase();
-            for marker in FOREIGN_MARKERS {
-                assert!(
-                    asked.contains(marker) || !answered.contains(marker),
-                    "`{marker}` leaked ({version}, started in {})\nrequest: {request}\nreply: {reply}",
-                    start.display()
-                );
-            }
-            replies.push(reply);
-        }
-        let reply_to = |method: &str, needle: &str| -> &Value {
-            let i = requests
-                .iter()
-                .position(|(m, p)| *m == method && p.to_string().contains(needle))
-                .unwrap_or_else(|| panic!("{method} {needle}"));
-            &replies[i]
-        };
-        let error_of = |reply: &Value, id: &str| -> String {
-            reply["error"]["message"]
-                .as_str()
-                .unwrap_or_else(|| panic!("an error: {reply}"))
-                .replace(id, "<id>")
-        };
-        // Outside the lock reads exactly like missing.
-        assert_eq!(
-            error_of(reply_to("resources/read", FOREIGN_UUID), FOREIGN_UUID),
-            error_of(reply_to("resources/read", MISSING_UUID), MISSING_UUID)
-        );
-        assert_eq!(
-            reply_to("resources/read", FOREIGN_UUID)["error"]["code"],
-            reply_to("resources/read", MISSING_UUID)["error"]["code"]
-        );
-        assert_eq!(
-            error_of(reply_to("resources/read", FOREIGN_MEETING), FOREIGN_MEETING),
-            error_of(reply_to("resources/read", MISSING_MEETING), MISSING_MEETING)
-        );
-        // A project outside the lock is refused the same way whether it exists or not.
-        let refused = |project: &str| {
-            let i = requests
-                .iter()
-                .position(|(m, p)| *m == "prompts/get" && p["arguments"]["project"] == project)
-                .unwrap();
-            assert_eq!(replies[i]["error"]["code"], -32602, "{}", replies[i]);
-            error_of(&replies[i], project)
-        };
-        assert_eq!(refused("paper.ablation2"), refused("other"));
-        // The own project is fully served.
-        let resume = prompt_text(&replies[2]);
-        assert!(
-            resume.contains("project `paper.ablation`") && resume.contains("Own resumable task"),
-            "{resume}"
-        );
-        assert!(resource_text(reply_to("resources/read", OWN_UUID)).contains("Own resumable task"));
-        assert!(resource_text(reply_to("resources/read", "meeting/latest")).contains("Own sync"));
-        let projects = completion_values(reply_to("completion/complete", "\"value\":\"paper\""));
-        assert_eq!(projects, [OWN]);
-        client.finish_cleanly();
+    let (start, client_dir): (&Path, Option<&Path>) = match start {
+        Start::Own => (&env.repo, None),
+        Start::Foreign => (&foreign_repo, None),
+        Start::OwnWithForeignClient => (&env.repo, Some(&foreign_repo)),
+    };
+    let mut command = env.cmd();
+    command
+        .args(["mcp", "--lock-project", OWN])
+        .current_dir(start);
+    if let Some(dir) = client_dir {
+        command.env("CLAUDE_PROJECT_DIR", dir);
     }
+    let mut client = Client::start(command);
+    open(&mut client, version);
+    let mut replies = Vec::new();
+    for (i, (method, params)) in requests.iter().enumerate() {
+        let request = versioned(json!(i), method, params.clone(), version);
+        let reply = client.request(request.clone());
+        let asked = request.to_string().to_lowercase();
+        let answered = reply.to_string().to_lowercase();
+        for marker in FOREIGN_MARKERS {
+            assert!(
+                asked.contains(marker) || !answered.contains(marker),
+                "`{marker}` leaked ({version}, started in {})\nrequest: {request}\nreply: {reply}",
+                start.display()
+            );
+        }
+        replies.push(reply);
+    }
+    let reply_to = |method: &str, needle: &str| -> &Value {
+        let i = requests
+            .iter()
+            .position(|(m, p)| *m == method && p.to_string().contains(needle))
+            .unwrap_or_else(|| panic!("{method} {needle}"));
+        &replies[i]
+    };
+    let error_of = |reply: &Value, id: &str| -> String {
+        reply["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("an error: {reply}"))
+            .replace(id, "<id>")
+    };
+    // Outside the lock reads exactly like missing.
+    assert_eq!(
+        error_of(reply_to("resources/read", FOREIGN_UUID), FOREIGN_UUID),
+        error_of(reply_to("resources/read", MISSING_UUID), MISSING_UUID)
+    );
+    assert_eq!(
+        reply_to("resources/read", FOREIGN_UUID)["error"]["code"],
+        reply_to("resources/read", MISSING_UUID)["error"]["code"]
+    );
+    assert_eq!(
+        error_of(reply_to("resources/read", FOREIGN_MEETING), FOREIGN_MEETING),
+        error_of(reply_to("resources/read", MISSING_MEETING), MISSING_MEETING)
+    );
+    // A project outside the lock is refused the same way whether it exists or not.
+    let refused = |project: &str| {
+        let i = requests
+            .iter()
+            .position(|(m, p)| *m == "prompts/get" && p["arguments"]["project"] == project)
+            .unwrap();
+        assert_eq!(replies[i]["error"]["code"], -32602, "{}", replies[i]);
+        error_of(&replies[i], project)
+    };
+    assert_eq!(refused("paper.ablation2"), refused("other"));
+    // The own project is fully served.
+    let resume = prompt_text(&replies[2]);
+    assert!(
+        resume.contains("project `paper.ablation`") && resume.contains("Own resumable task"),
+        "{resume}"
+    );
+    assert!(resource_text(reply_to("resources/read", OWN_UUID)).contains("Own resumable task"));
+    assert!(resource_text(reply_to("resources/read", "meeting/latest")).contains("Own sync"));
+    let projects = completion_values(reply_to("completion/complete", "\"value\":\"paper\""));
+    assert_eq!(projects, [OWN]);
+    client.finish_cleanly();
     assert_eq!(
         env.export(),
         before,
         "reading prompts and resources writes nothing"
     );
     assert!(!env.state_dir.join("last_repo").exists());
+}
+
+#[test]
+fn a_locked_server_keeps_prompts_resources_and_completions_inside_its_project() {
+    assert_a_locked_server_keeps_prompts_resources_and_completions_inside(Start::Own, "2025-11-25");
+}
+
+#[test]
+fn a_locked_server_keeps_prompts_resources_and_completions_inside_on_the_modern_protocol() {
+    assert_a_locked_server_keeps_prompts_resources_and_completions_inside(Start::Own, MODERN);
+}
+
+#[test]
+fn a_locked_server_started_in_another_repository_keeps_everything_inside_its_project() {
+    assert_a_locked_server_keeps_prompts_resources_and_completions_inside(
+        Start::Foreign,
+        "2024-11-05",
+    );
+}
+
+#[test]
+fn a_locked_server_lends_nothing_to_a_client_folder_in_another_repository() {
+    assert_a_locked_server_keeps_prompts_resources_and_completions_inside(
+        Start::OwnWithForeignClient,
+        MODERN,
+    );
 }
 
 /// FEAT-10 with `--read-only`: the prompt that asks to log a finding is neither listed nor

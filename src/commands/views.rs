@@ -1572,11 +1572,26 @@ mod tests {
         ]
     }
 
-    /// Each action is one recorded batch named after the screen, and `u` puts the task back as
-    /// it was. Today reads the change and its list back with one `task export`: three `task`
-    /// calls per action (read, write, read back), where 0.1.1 needed four; Triage needs three.
-    #[test]
-    fn every_screen_action_is_recorded_and_undone_exactly() {
+    /// `plain` (priority L) to act on, and `other`, started through a recorded change: the
+    /// batch that each undo must leave as the newest.
+    fn plain_and_a_started_other(
+        tw: &TaskwarriorClient,
+        state: &Path,
+        opts: &CommitOptions,
+    ) -> (String, String, UndoBatch) {
+        let plain = add(tw, "Plain target", Some(Priority::L));
+        let other = add(tw, "Other target", None);
+        let earlier = tw
+            .apply_recorded_change_scoped(&other, &DirectChange::Start, opts, state, "start", None)
+            .unwrap();
+        (plain, other, earlier)
+    }
+
+    /// Each action in `view` is one recorded batch named after the screen, and `u` puts the task
+    /// back as it was. Today reads the change and its list back with one `task export`: three
+    /// `task` calls per action (read, write, read back), where 0.1.1 needed four; Triage needs
+    /// three.
+    fn assert_every_action_is_recorded_and_undone_exactly(view: View) {
         if !crate::taskwarrior::task_available_for_tests(
             "every_screen_action_is_recorded_and_undone_exactly",
         ) {
@@ -1585,110 +1600,116 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let (tw, state) = isolated_store(&tmp);
         let opts = opts();
-        let plain = add(&tw, "Plain target", Some(Priority::L));
-        let other = add(&tw, "Other target", None);
-        let earlier = tw
-            .apply_recorded_change_scoped(
-                &other,
-                &DirectChange::Start,
-                &opts,
-                &state,
-                "start",
-                None,
-            )
-            .unwrap();
+        let (plain, other, earlier) = plain_and_a_started_other(&tw, &state, &opts);
         let in_a_week = Local::now().date_naive() + ChronoDuration::days(7);
-
-        for view in [TODAY, View::Triage] {
-            let original = get(&tw, &plain);
-            let run = |action: ViewAction, label: &str, calls: usize| {
-                let mut screen = match view {
-                    View::Today { .. } => today_screen(&tw, writes(&tw, &state, &opts)),
-                    View::Triage => {
-                        screen(view, writes(&tw, &state, &opts), vec![get(&tw, &plain)])
-                    }
-                };
-                select(&mut screen, &plain);
-                tw.reset_call_count();
-                screen.apply(&action).unwrap();
-                assert_eq!(tw.call_count(), calls, "{view:?} {label}: task calls");
-                let status = screen.status.clone().unwrap();
-                assert!(status.undo, "{label}: {status:?}");
-                let batch = newest_batch(&state);
-                assert_eq!(
-                    batch.source.as_deref(),
-                    Some(&*format!("{} {label}", view.name()))
-                );
-                let changed = get(&tw, &plain);
-                screen.undo_last().unwrap();
-                assert!(status.undo && screen.undo.is_empty(), "{label}");
-                assert_eq!(newest_batch(&state).batch_id, earlier.batch_id, "{label}");
-                (changed, get(&tw, &plain), screen)
+        let original = get(&tw, &plain);
+        let run = |action: ViewAction, label: &str, calls: usize| {
+            let mut screen = match view {
+                View::Today { .. } => today_screen(&tw, writes(&tw, &state, &opts)),
+                View::Triage => screen(view, writes(&tw, &state, &opts), vec![get(&tw, &plain)]),
             };
-            let same = |a: &TwTask, b: &TwTask| {
-                assert_eq!(
-                    (
-                        &a.status,
-                        &a.description,
-                        &a.priority,
-                        &a.wait,
-                        &a.start,
-                        &a.tags
-                    ),
-                    (
-                        &b.status,
-                        &b.description,
-                        &b.priority,
-                        &b.wait,
-                        &b.start,
-                        &b.tags
-                    )
-                );
-                assert_eq!(a.annotations.len(), b.annotations.len());
-            };
-
-            let (changed, restored, _) = run(ViewAction::Complete, "done", 3);
-            assert_eq!(changed.status, "completed");
-            assert!(changed.annotations.is_empty(), "no closing note");
-            same(&restored, &original);
-
-            let (changed, restored, _) = run(ViewAction::ToggleActive, "start", 3);
-            assert!(changed.is_active());
-            same(&restored, &original);
-            // With single_active off, starting leaves the other active task running.
-            assert!(get(&tw, &other).is_active());
-
-            let (changed, restored, _) = run(
-                ViewAction::Annotate("Checked with Ana".into()),
-                "annotate",
-                3,
-            );
+            select(&mut screen, &plain);
+            tw.reset_call_count();
+            screen.apply(&action).unwrap();
+            assert_eq!(tw.call_count(), calls, "{view:?} {label}: task calls");
+            let status = screen.status.clone().unwrap();
+            assert!(status.undo, "{label}: {status:?}");
+            let batch = newest_batch(&state);
             assert_eq!(
-                changed.annotations.last().unwrap().description,
-                "Checked with Ana"
+                batch.source.as_deref(),
+                Some(&*format!("{} {label}", view.name()))
             );
-            same(&restored, &original);
+            let changed = get(&tw, &plain);
+            screen.undo_last().unwrap();
+            assert!(status.undo && screen.undo.is_empty(), "{label}");
+            assert_eq!(newest_batch(&state).batch_id, earlier.batch_id, "{label}");
+            (changed, get(&tw, &plain), screen)
+        };
+        let same = |a: &TwTask, b: &TwTask| {
+            assert_eq!(
+                (
+                    &a.status,
+                    &a.description,
+                    &a.priority,
+                    &a.wait,
+                    &a.start,
+                    &a.tags
+                ),
+                (
+                    &b.status,
+                    &b.description,
+                    &b.priority,
+                    &b.wait,
+                    &b.start,
+                    &b.tags
+                )
+            );
+            assert_eq!(a.annotations.len(), b.annotations.len());
+        };
 
-            let (changed, restored, _) =
-                run(ViewAction::Rename("Renamed target".into()), "rename", 3);
-            assert_eq!(changed.description, "Renamed target");
-            same(&restored, &original);
+        let (changed, restored, _) = run(ViewAction::Complete, "done", 3);
+        assert_eq!(changed.status, "completed");
+        assert!(changed.annotations.is_empty(), "no closing note");
+        same(&restored, &original);
 
-            // L -> none; then from none the next press raises to H.
-            let (changed, restored, _) = run(ViewAction::CyclePriority, "priority", 3);
-            assert_eq!(changed.priority, None);
-            same(&restored, &original);
+        let (changed, restored, _) = run(ViewAction::ToggleActive, "start", 3);
+        assert!(changed.is_active());
+        same(&restored, &original);
+        // With single_active off, starting leaves the other active task running.
+        assert!(get(&tw, &other).is_active());
 
-            let (changed, restored, _) = run(ViewAction::Snooze { until: in_a_week }, "snooze", 3);
-            assert!(changed.is_waiting_now());
-            same(&restored, &original);
+        let (changed, restored, _) = run(
+            ViewAction::Annotate("Checked with Ana".into()),
+            "annotate",
+            3,
+        );
+        assert_eq!(
+            changed.annotations.last().unwrap().description,
+            "Checked with Ana"
+        );
+        same(&restored, &original);
 
-            let (changed, restored, _) = run(ViewAction::Delete, "delete", 3);
-            assert_eq!(changed.status, "deleted");
-            same(&restored, &original);
+        let (changed, restored, _) = run(ViewAction::Rename("Renamed target".into()), "rename", 3);
+        assert_eq!(changed.description, "Renamed target");
+        same(&restored, &original);
+
+        // L -> none; then from none the next press raises to H.
+        let (changed, restored, _) = run(ViewAction::CyclePriority, "priority", 3);
+        assert_eq!(changed.priority, None);
+        same(&restored, &original);
+
+        let (changed, restored, _) = run(ViewAction::Snooze { until: in_a_week }, "snooze", 3);
+        assert!(changed.is_waiting_now());
+        same(&restored, &original);
+
+        let (changed, restored, _) = run(ViewAction::Delete, "delete", 3);
+        assert_eq!(changed.status, "deleted");
+        same(&restored, &original);
+    }
+
+    #[test]
+    fn every_today_action_is_recorded_and_undone_exactly() {
+        assert_every_action_is_recorded_and_undone_exactly(TODAY);
+    }
+
+    #[test]
+    fn every_triage_action_is_recorded_and_undone_exactly() {
+        assert_every_action_is_recorded_and_undone_exactly(View::Triage);
+    }
+
+    /// Deferring an active task stops it in the same batch; undo starts it again.
+    #[test]
+    fn deferring_an_active_task_stops_it_in_the_same_batch_and_undo_starts_it_again() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "deferring_an_active_task_stops_it_in_the_same_batch_and_undo_starts_it_again",
+        ) {
+            return;
         }
-
-        // Deferring an active task stops it in the same batch; undo starts it again.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (tw, state) = isolated_store(&tmp);
+        let opts = opts();
+        let (plain, _, earlier) = plain_and_a_started_other(&tw, &state, &opts);
+        let in_a_week = Local::now().date_naive() + ChronoDuration::days(7);
         tw.start_task(&plain).unwrap();
         let started = get(&tw, &plain);
         let mut today = today_screen(&tw, writes(&tw, &state, &opts));
