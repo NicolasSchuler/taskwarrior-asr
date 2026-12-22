@@ -16,6 +16,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Linux release binaries are built in this image (AlmaLinux 8, glibc 2.28); see
+  # scripts/build-linux-release.sh and scripts/check_glibc.py.
+  LINUX_BUILD_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
 
 jobs:
   verify:
@@ -113,35 +116,61 @@ jobs:
         with:
           targets: ${{ matrix.rustup_targets }}
 
-      - name: Install Linux build dependencies
+      - name: Install ALSA runtime (Linux)
         if: matrix.package_linux
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config cmake
+        # The binary is built in a container, but it runs here to generate completions and man
+        # pages, so it needs libasound.
+        run: sudo apt-get update && sudo apt-get install -y libasound2t64
 
-      - name: Build release binaries
+      - name: Build release binaries (macOS)
+        if: runner.os == 'macOS'
+        env:
+          BUILD_TARGETS: ${{ matrix.targets }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -a target_list <<< "${BUILD_TARGETS}"
+          for target in "${target_list[@]}"; do
+            if [[ "${target}" == "x86_64-apple-darwin" ]]; then
+              CMAKE_OSX_ARCHITECTURES=x86_64 MACOSX_DEPLOYMENT_TARGET=11.0 \
+                cargo build --release --locked --target "${target}"
+            else
+              MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked
+            fi
+          done
+
+      - name: Build release binary in the old-glibc image (Linux)
+        if: matrix.package_linux
+        # The runner's own glibc would become the minimum the binary needs; AlmaLinux 8 has
+        # glibc 2.28 and ALSA, so the archives and packages run on older distributions too.
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "${PWD}:/src" -w /src \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL \
+            "${LINUX_BUILD_IMAGE}" bash scripts/build-linux-release.sh
+
+      - name: Check the glibc the Linux binary needs
+        if: matrix.package_linux
+        run: python3 scripts/check_glibc.py target/release/taskvoice
+
+      - name: Package release archives
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
           BUILD_TARGETS: ${{ matrix.targets }}
         shell: bash
         run: |
           set -euo pipefail
+          # Completions and man pages are the same for every target: generate them once, with
+          # the binary built for this runner (target/release), which can run here.
+          bash scripts/release-assets.sh target/release/taskvoice target/assets
           mkdir -p dist
           read -r -a target_list <<< "${BUILD_TARGETS}"
           for target in "${target_list[@]}"; do
+            bin_path="target/release/taskvoice"
             if [[ "${target}" == "x86_64-apple-darwin" ]]; then
-              CMAKE_OSX_ARCHITECTURES=x86_64 MACOSX_DEPLOYMENT_TARGET=11.0 \
-                cargo build --release --locked --target "${target}"
               bin_path="target/${target}/release/taskvoice"
-            elif [[ "${RUNNER_OS}" == "macOS" ]]; then
-              MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked
-              bin_path="target/release/taskvoice"
-            else
-              cargo build --release --locked
-              bin_path="target/release/taskvoice"
-            fi
-            # Completions and man pages are the same for every target: generate them once, with
-            # the first binary (built for this runner, so it can run here).
-            if [[ ! -d target/assets ]]; then
-              bash scripts/release-assets.sh "${bin_path}" target/assets
             fi
             stage="taskvoice-v${RELEASE_VERSION}-${target}"
             rm -rf "${stage}"

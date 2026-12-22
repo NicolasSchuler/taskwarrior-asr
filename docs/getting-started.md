@@ -36,7 +36,7 @@ Choose an installation method for your system.
 
 ### Prebuilt binaries, `.deb` and `.rpm`
 
-Download the archive or package for your platform from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases) and verify it against `SHA256SUMS`. Replace `VERSION` with the release number (for example `0.1.0`) and `ARCH` with your package architecture (`amd64` or `arm64` for `.deb`; `x86_64` or `aarch64` for `.rpm`).
+Download the archive or package for your platform from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases) and verify it against `SHA256SUMS`. The Linux archives and packages need glibc 2.28 or newer, which Debian 10, Ubuntu 20.04, RHEL 8 and later releases have. Replace `VERSION` with the release number (for example `0.1.0`) and `ARCH` with your package architecture (`amd64` or `arm64` for `.deb`; `x86_64` or `aarch64` for `.rpm`).
 
 - **Debian or Ubuntu (`.deb`):** `sudo apt install ./taskvoice_VERSION-1_ARCH.deb` (installs Taskwarrior and ALSA libraries automatically).
 - **Fedora, RHEL or openSUSE (`.rpm`):** `sudo dnf install ./taskvoice-VERSION-1.ARCH.rpm` (or `sudo zypper install ./taskvoice-VERSION-1.ARCH.rpm` on openSUSE).
