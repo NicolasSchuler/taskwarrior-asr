@@ -207,7 +207,7 @@ fn a_missing_task_and_an_undo_conflict_are_named_by_their_number() {
     assert!(stderr.contains("is already done"), "{stderr}");
 }
 
-/// FEAT-33: without a terminal `try` refuses, after deleting the practice folder a killed `try`
+/// Without a terminal `try` refuses, after deleting the practice folder a killed `try`
 /// left behind; its hidden tour refuses to run outside a practice folder, so it can never add
 /// practice tasks to the user's own list.
 #[test]

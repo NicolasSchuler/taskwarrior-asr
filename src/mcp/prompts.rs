@@ -1,5 +1,5 @@
 //! MCP prompts: ready-made requests a client offers its user, such as Claude Code's
-//! `/mcp__taskvoice__resume-work` (FEAT-10). They fill in the project's tasks and findings,
+//! `/mcp__taskvoice__resume-work`. They fill in the project's tasks and findings,
 //! resolved like a tool call without `cwd`, so `--lock-project` confines them too. They carry
 //! task data, not a repository's `instructions` or `vocabulary`. Add a prompt by adding a row.
 

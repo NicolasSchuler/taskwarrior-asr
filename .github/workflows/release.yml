@@ -518,4 +518,6 @@ jobs:
             echo "::notice::taskvoice ${RELEASE_VERSION} is already published on crates.io; skipping."
             exit 0
           fi
-          cargo publish --locked
+          # The verify job already built this exact archive (`cargo package --locked`). Building it
+          # again here would run every dependency's build script next to the registry token.
+          cargo publish --locked --no-verify

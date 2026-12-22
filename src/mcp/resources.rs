@@ -1,5 +1,5 @@
 //! MCP resources: the current project's brief (`taskvoice://context/current`) and three
-//! templates for one task, the findings (optionally searched) and one meeting (FEAT-10). Every
+//! templates for one task, the findings (optionally searched) and one meeting. Every
 //! read resolves its project like a tool call without `cwd`, so `--lock-project` confines it,
 //! and anything outside the lock reads exactly like a missing resource. Add a template by adding
 //! a row.

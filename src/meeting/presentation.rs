@@ -313,7 +313,7 @@ pub fn render_meeting_transcribing_frame(
     vec![header, progress.row(&label, env)]
 }
 
-/// The meeting stepper at its Review step, the header a meeting's Review keeps (UX-26).
+/// The meeting stepper at its Review step, the header a meeting's Review keeps.
 pub(crate) fn render_meeting_review_header(repo_badge: Option<&str>, env: RenderEnv) -> String {
     render_meeting_header(3, repo_badge, false, env)
 }
@@ -656,7 +656,7 @@ mod tests {
         }
     }
 
-    /// UX-31: the meeting stepper shrinks like the capture one, and the meter and progress
+    /// The meeting stepper shrinks like the capture one, and the meter and progress
     /// rows fit from 20 columns, with or without colour.
     #[test]
     fn meeting_headers_and_progress_rows_fit_narrow_terminals() {
@@ -809,7 +809,7 @@ mod tests {
         assert!(card.contains("Who owns appendix tables?"));
         assert!(card.contains("/tmp/meeting.md"));
 
-        // UX-16: in a narrow terminal the card wraps beneath each row's own text.
+        // In a narrow terminal the card wraps beneath each row's own text.
         let mut long = rec.clone();
         if let Some(analysis) = long.analysis.as_mut() {
             analysis.key_decisions =

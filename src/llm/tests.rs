@@ -103,9 +103,9 @@ fn sha256_hex(text: &str) -> String {
 /// byte for byte the text that was written out by hand before (these are the SHA-256 digests of
 /// that text), so servers that cache the prompt prefix and the model see no change. Changing a
 /// prompt on purpose means updating its digest here: the current digests include the rule that
-/// keeps descriptions in the language of the input (FEAT-25), and the meeting prompt the rule that
+/// keeps descriptions in the language of the input, and the meeting prompt the rule that
 /// starts a decision with the recording time the transcript marks (P12) and the `speakers` that
-/// name speaker labels after attendees (FEAT-24).
+/// name speaker labels after attendees.
 #[test]
 fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
@@ -1365,7 +1365,7 @@ async fn streamed_answer(client: &LlmClient) -> (Result<(String, TokenUsage), Ll
     (result, shown)
 }
 
-/// PERF-3: the answer is streamed; a reasoning block split over events never reaches the caller,
+/// The answer is streamed; a reasoning block split over events never reaches the caller,
 /// and `llm.extra_body` still goes with the request.
 #[tokio::test]
 async fn a_streamed_answer_arrives_in_pieces_without_its_reasoning() {

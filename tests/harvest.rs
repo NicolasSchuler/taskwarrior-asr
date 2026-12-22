@@ -1,4 +1,4 @@
-//! FEAT-13: `taskvoice harvest`, run by a coding agent's session-end hook. Off unless the user's
+//! `taskvoice harvest`, run by a coding agent's session-end hook. Off unless the user's
 //! config allows it; then it sends only the end of the conversation (no tool traffic, no keys) to
 //! the LLM and queues what is worth keeping in the inbox, where it waits for Review. Every server
 //! is a local mock, and no real agent runs.

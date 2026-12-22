@@ -597,7 +597,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     }
 
-    /// FEAT-28: a file is judged as it is when read, on the handle that reads it, not as the
+    /// A file is judged as it is when read, on the handle that reads it, not as the
     /// scan saw it: grown past the limit, still being written, swapped for a symbolic link or for
     /// a pipe since the scan, it is left alone, and reading a pipe never blocks.
     #[test]

@@ -716,7 +716,7 @@ mod tests {
         );
     }
 
-    /// PERF-3: the budget keeps the most urgent tasks and every match, leaves out the rest, and
+    /// The budget keeps the most urgent tasks and every match, leaves out the rest, and
     /// sends each list in an order that does not depend on the question.
     #[test]
     fn the_budget_keeps_urgent_tasks_and_matches_and_the_order_is_the_same_for_every_question() {
@@ -869,7 +869,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert!(!body.to_string().contains("paper-private"));
-        // PERF-3: the system prompt is the same every time; the data comes first in the user
+        // The system prompt is the same every time; the data comes first in the user
         // message and the question last.
         assert_eq!(
             body["messages"][0]["content"],

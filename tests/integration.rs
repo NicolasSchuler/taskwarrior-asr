@@ -3392,7 +3392,7 @@ fn names(list: &Value, key: &str) -> Vec<String> {
     names
 }
 
-/// FEAT-28: `taskvoice import DIR` queues each new recording once, as words waiting in the
+/// `taskvoice import DIR` queues each new recording once, as words waiting in the
 /// inbox; files that may still be syncing, symbolic links and oversized files wait or are left
 /// alone, a failed transcription is tried again next time, the folder is never changed, and a
 /// ledger from a newer taskvoice stops the import before anything is sent.

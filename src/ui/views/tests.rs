@@ -45,7 +45,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         RenderEnv::plain(80),
     );
     assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
-    // UX-26: an audio file is not a recording.
+    // An audio file is not a recording.
     let from_file = render_structuring_frame(
         Progress {
             tick: 0,
@@ -96,7 +96,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
     assert_eq!(review[0], "✓ Structure ▸ ● Review");
 }
 
-/// UX-31: the stepper gives up one piece at a time as the terminal narrows, and the active
+/// The stepper gives up one piece at a time as the terminal narrows, and the active
 /// stage always stays.
 #[test]
 fn headers_shrink_one_step_at_a_time_to_the_width() {
@@ -174,7 +174,7 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
     }
 }
 
-/// UX-31: every row of the recording, transcribing, structuring and `ask` frames apart from the
+/// Every row of the recording, transcribing, structuring and `ask` frames apart from the
 /// key hints (which fit from 30 columns) fits the terminal from 20 columns, with or without
 /// colour, and the VU meter makes room for the waveform below 50 columns.
 #[test]
@@ -230,7 +230,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
             let wave = strip_ansi(&rows[1]);
             assert_eq!(wave.contains('▱'), width >= 50, "{width}: {wave:?}");
             assert!(wave.contains("01:15.0"), "{width}: {wave:?}");
-            // UX-32: the microphone error has a row of its own, below the waveform.
+            // The microphone error has a row of its own, below the waveform.
             assert!(!wave.contains("mic"), "{width}: {wave:?}");
             let mic = strip_ansi(&rows[2]);
             assert!(mic.starts_with("  ⚠ mic: the"), "{width}: {mic:?}");
@@ -267,7 +267,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
 
 const LONG_TASK: &str = "Write the related work section for the workshop paper draft";
 
-/// UX-16: a long Review card wraps beneath its own text, every row of every view fits from 30
+/// A long Review card wraps beneath its own text, every row of every view fits from 30
 /// columns, and the transcript above the cards takes at most two rows.
 #[test]
 fn long_review_cards_wrap_under_their_own_text() {
@@ -355,7 +355,7 @@ fn long_review_cards_wrap_under_their_own_text() {
     }
 }
 
-/// UX-16: Today and Triage rows and the receipt wrap beneath their own text in the terminal;
+/// Today and Triage rows and the receipt wrap beneath their own text in the terminal;
 /// the printed Today list and a receipt written to a pipe keep one row per task.
 #[test]
 fn long_task_rows_wrap_in_the_terminal_and_stay_whole_when_printed() {
@@ -1329,7 +1329,7 @@ fn fit_key_hints_shortens_then_drops_the_least_important_hints_first() {
     assert_eq!(fit_key_hints(&hints, 28), "  Enter commit · Esc cancel");
 }
 
-/// FEAT-18: quiet after speech counts down in place of the key hints, at every width, and not
+/// Quiet after speech counts down in place of the key hints, at every width, and not
 /// while paused.
 #[test]
 fn the_silence_countdown_replaces_the_hints_and_fits_the_width() {
@@ -1754,7 +1754,7 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
     );
 }
 
-/// UX-15: Enter in Today opens the selected task's details under its row: every note, the tags
+/// Enter in Today opens the selected task's details under its row: every note, the tags
 /// the row has no room for, when it was added and since when it is active.
 #[test]
 fn todays_details_show_the_notes_the_hidden_tags_and_dates_of_the_selected_task() {
@@ -1822,7 +1822,7 @@ fn todays_details_show_the_notes_the_hidden_tags_and_dates_of_the_selected_task(
     assert!(!second.iter().any(|l| l.contains("Checked with Ana")));
 }
 
-/// FEAT-29: a task bugwarrior linked to an issue shows the issue on its row, and its address
+/// A task bugwarrior linked to an issue shows the issue on its row, and its address
 /// in Today's details and on its Triage card; an unsafe address is never shown.
 #[test]
 fn the_selected_row_is_reverse_video_and_never_looks_like_an_active_one() {

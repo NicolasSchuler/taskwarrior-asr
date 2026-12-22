@@ -1,4 +1,4 @@
-//! Version markers of the durable formats (ARCH-13): what this build writes carries `"v"`, and
+//! Version markers of the durable formats: what this build writes carries `"v"`, and
 //! a record a newer taskvoice wrote is refused with a clear message, never skipped in favour of
 //! an older one.
 mod support;

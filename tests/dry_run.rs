@@ -422,7 +422,7 @@ fn retry_dry_run_previews_a_saved_capture_and_keeps_it_and_interrupted_ones_queu
     assert!(orphan.join("audio.wav").exists());
 }
 
-/// FEAT-21: a dry run shows the clipboard note each new task would get; the model never sees
+/// A dry run shows the clipboard note each new task would get; the model never sees
 /// it; and `--clipboard` is refused where Review cannot show it or nothing can be read.
 #[tokio::test]
 async fn the_clipboard_note_is_previewed_and_refused_where_review_cannot_show_it() {

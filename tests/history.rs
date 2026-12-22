@@ -722,9 +722,9 @@ fn undo_handles_unavailable_steps_quoted_notes_same_batch_moves_and_native_proje
 }
 
 // ---------------------------------------------------------------------------------------------
-// Writes that Taskwarrior saved but then exited non-zero for (CQ-1), conflicting undo history
-// (CQ-2), partial undo reports (CQ-3), undo wording (UX-14), control characters (UX-2) and the
-// read-back after creating tasks (CQ-21).
+// Writes that Taskwarrior saved but then exited non-zero for, conflicting undo history
+//, partial undo reports, undo wording, control characters and the
+// read-back after creating tasks.
 // ---------------------------------------------------------------------------------------------
 
 /// An `on-exit` hook that fails whenever the command changed a task, like a sync hook while
@@ -882,7 +882,7 @@ fn creations_saved_before_a_failing_hook_are_recorded_with_their_notes() {
     assert_eq!(row(&env, &uuid)["status"], "deleted");
 }
 
-/// A new task reaches `on-add` hooks with its notes, in one `task import` (PERF-1): a hook that
+/// A new task reaches `on-add` hooks with its notes, in one `task import`: a hook that
 /// refuses it stops the batch with nothing of it saved, and a note a hook drops is reported.
 #[cfg(unix)]
 #[test]

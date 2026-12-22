@@ -1,4 +1,4 @@
-//! Optional semantic search for `ask` (FEAT-31): how close in meaning each task or finding is to
+//! Optional semantic search for `ask`: how close in meaning each task or finding is to
 //! the question, from the embedding model named by `llm.embedding_model` on the configured
 //! server.
 //!

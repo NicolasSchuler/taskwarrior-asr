@@ -1533,7 +1533,7 @@ mod tests {
         screen.selected = screen.position(uuid).unwrap();
     }
 
-    /// UX-19, UX-21, UX-36: `u` reverts the change this screen made, found by its batch, even
+    /// `u` reverts the change this screen made, found by its batch, even
     /// when another terminal recorded a change since; that change stays for `taskvoice undo`.
     #[test]
     fn undo_in_a_screen_reverts_its_own_change_and_never_a_later_one_from_elsewhere() {
@@ -1803,7 +1803,7 @@ mod tests {
         assert_eq!(newest_batch(&state).batch_id, earlier.batch_id);
     }
 
-    /// UX-37: with `behavior.single_active`, starting a task stops the other active tasks of
+    /// With `behavior.single_active`, starting a task stops the other active tasks of
     /// the list in the same change, and undo restarts them.
     #[test]
     fn single_active_mode_stops_the_other_active_tasks_in_the_same_change() {

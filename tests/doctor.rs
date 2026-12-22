@@ -184,7 +184,7 @@ fn integrations_name_the_coding_agents_that_registered_taskvoice() {
     assert_eq!(check(&report, "LLM + JSON")["status"], "skip");
 }
 
-/// FEAT-27: the Timewarrior row says whether Timewarrior's `on-modify` hook is in Taskwarrior's
+/// The Timewarrior row says whether Timewarrior's `on-modify` hook is in Taskwarrior's
 /// hook folder and would run. It is optional, so without the hook it is skipped, not a warning.
 /// The hook is looked for, never run: it would leave a marker file.
 #[test]

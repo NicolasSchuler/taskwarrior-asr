@@ -340,7 +340,7 @@ fn cancelling_after_an_invalid_edit_keeps_the_draft_and_original_queue_entry() {
     assert!(!env.state_dir.join("history.jsonl").exists());
 }
 
-/// UX-17: when the LLM is down, Review still offers the raw words as one task, explained in one
+/// When the LLM is down, Review still offers the raw words as one task, explained in one
 /// line that fits an 80-column terminal, and the receipt says the task holds them word for word.
 /// (P4b: Enter at the question before it chooses Review.)
 #[test]
@@ -589,7 +589,7 @@ fn triage_raises_the_priority_reports_the_action_and_allows_undo() {
     assert!(env.export()[0].get("priority").is_none());
 }
 
-/// UX-19, UX-21, UX-36: after an action the status line names the task and offers `u`; `u`
+/// After an action the status line names the task and offers `u`; `u`
 /// takes back that change and not one another terminal recorded since, which stays for
 /// `taskvoice undo`.
 #[test]
@@ -628,7 +628,7 @@ fn undo_in_today_reverts_its_own_change_and_not_a_later_one_from_another_termina
     assert_eq!(status("Book room"), "pending");
 }
 
-/// UX-8: a note is typed on the screen itself; Esc cancels the prompt and leaves the screen
+/// A note is typed on the screen itself; Esc cancels the prompt and leaves the screen
 /// open, Enter saves the note.
 #[test]
 fn esc_in_the_note_prompt_cancels_the_note_and_keeps_today_open() {
@@ -1128,7 +1128,7 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         // The card, then Review of the proposed task.
         let mut term = Terminal::launch(env.cmd().args(["meeting", "--transcript", "notes.txt"]));
         let shown = term.wait_until("Schedule the next meeting");
-        // UX-26: Review keeps the meeting's stepper instead of switching to the capture one.
+        // Review keeps the meeting's stepper instead of switching to the capture one.
         let review = &shown[shown.rfind("Ship the parser first").expect("card printed")..];
         assert!(review.contains("● Review"), "{review:?}");
         assert!(review.contains("Summarize"), "{review:?}");
@@ -1256,7 +1256,7 @@ fn streaming_llm(
     (url, release, server)
 }
 
-/// PERF-3: on a terminal the first line of the answer is shown while the server is still
+/// On a terminal the first line of the answer is shown while the server is still
 /// sending the rest, and the lines start at the first column although the terminal is raw.
 #[test]
 fn an_answer_is_shown_while_it_arrives() {
@@ -1339,7 +1339,7 @@ fn correcting_a_misheard_term_in_the_editor_offers_to_remember_it() {
     assert!(!env.state_dir.join("spellings.json").exists());
 }
 
-/// FEAT-13: what `taskvoice harvest` proposed from an agent session opens in Review like any
+/// What `taskvoice harvest` proposed from an agent session opens in Review like any
 /// inbox capture, and only confirming it writes the tasks, which name the session they came from.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_harvested_session_waits_in_the_inbox_until_review_confirms_it() {
@@ -1634,7 +1634,7 @@ fn review_saved_items(env: &IsolatedEnv, items: &str, shown: &str) -> Terminal {
     term
 }
 
-/// UX-38: `?` shows every Review key in an overlay; the next key only closes it.
+/// `?` shows every Review key in an overlay; the next key only closes it.
 #[test]
 fn question_mark_shows_the_review_keys_and_the_next_key_only_closes_them() {
     if !task_installed() {
@@ -1897,7 +1897,7 @@ async fn review_says_whether_the_transcript_is_attached_and_a_skip_leaves_it_off
     assert!(tasks[0].get("annotations").is_none(), "{:?}", tasks[0]);
 }
 
-/// FEAT-21: `--clipboard` shows the clipboard in Review, says it goes with the new tasks, and the
+/// `--clipboard` shows the clipboard in Review, says it goes with the new tasks, and the
 /// commit attaches it as a note. The model never sees it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_model() {
@@ -2044,7 +2044,7 @@ async fn reply_to_the_reviewers_llm() -> wiremock::MockServer {
     llm
 }
 
-/// FEAT-21, FEAT-26: plain Review prints the tidied clipboard text before it asks, and Enter
+/// Plain Review prints the tidied clipboard text before it asks, and Enter
 /// attaches it to the new task.
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_review_shows_the_clipboard_before_it_is_attached() {
@@ -2195,7 +2195,7 @@ fn the_editor_round_trip_keeps_skips_and_card_changes() {
     assert_eq!(titles, ["Second plan", "Third final"]);
 }
 
-/// FEAT-26, UX-20, D9: `TASKVOICE_PLAIN` makes `--plain` permanent. Plain Review shows the
+/// `TASKVOICE_PLAIN` makes `--plain` permanent. Plain Review shows the
 /// cards' labels and dates, and Enter alone still commits every item.
 #[test]
 fn plain_review_reads_like_the_cards_and_enter_still_commits_everything() {
@@ -2226,7 +2226,7 @@ fn plain_review_reads_like_the_cards_and_enter_still_commits_everything() {
     assert_eq!(env.export().len(), 2);
 }
 
-/// FEAT-26: `e` at the plain prompt walks through the items: keep, skip, or change each field
+/// `e` at the plain prompt walks through the items: keep, skip, or change each field
 /// with the same date parser as everywhere; a refused date is asked for again.
 #[test]
 fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
@@ -2275,7 +2275,7 @@ fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
     );
 }
 
-/// FEAT-34: when the model's reply stays unusable and Review offers the words as one task, it
+/// When the model's reply stays unusable and Review offers the words as one task, it
 /// names the settings that usually fix that.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_single_task_fallback_names_the_settings_that_fix_it() {
@@ -2365,7 +2365,7 @@ fn practice_folders(temp: &std::path::Path) -> usize {
         .count()
 }
 
-/// FEAT-33: `taskvoice try` opens the normal Review on practice tasks, saves, undoes, and leaves
+/// `taskvoice try` opens the normal Review on practice tasks, saves, undoes, and leaves
 /// nothing behind: no practice folder, and the user's own tasks and state are unchanged.
 #[test]
 fn try_tours_review_and_undo_on_practice_tasks_and_leaves_nothing_behind() {
@@ -2398,7 +2398,7 @@ fn try_tours_review_and_undo_on_practice_tasks_and_leaves_nothing_behind() {
     assert!(!env.state_dir.join("history.jsonl").exists());
 }
 
-/// FEAT-33: Ctrl+C in Review, or a closed terminal (with or without SIGHUP, or with the shell
+/// Ctrl+C in Review, or a closed terminal (with or without SIGHUP, or with the shell
 /// that owns it), ends the tour, and its practice folder goes with it.
 #[test]
 fn try_ends_on_ctrl_c_or_a_closed_terminal_without_leaving_its_practice_folder() {

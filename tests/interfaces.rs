@@ -115,7 +115,7 @@ fn invalid_numeric_targets_do_not_fall_back_to_description_search() {
     assert!(task.get("annotations").is_none());
 }
 
-/// FEAT-14: a key-up with nothing recording succeeds and does nothing; `--start` and `--stop`
+/// A key-up with nothing recording succeeds and does nothing; `--start` and `--stop`
 /// together are a usage error. (A `--start` here would open the microphone, so it is tested
 /// against a stand-in worker in the unit tests.)
 #[test]
@@ -139,7 +139,7 @@ fn toggle_stop_without_a_recording_does_nothing() {
     assert_eq!(both.status.code(), Some(2), "{both:?}");
 }
 
-/// FEAT-19: `status` reports the hotkey recording a live worker published in `capture.lock`,
+/// `status` reports the hotkey recording a live worker published in `capture.lock`,
 /// and nothing once the record is cleared or its process is gone.
 #[test]
 fn status_reports_the_hotkey_recording_in_progress() {
@@ -197,7 +197,7 @@ fn status_reports_the_hotkey_recording_in_progress() {
     );
 }
 
-/// CQ-11: the notification `--overlay` sends on an error says the command failed, never which
+/// The notification `--overlay` sends on an error says the command failed, never which
 /// task came close or what was asked: both are in the terminal.
 #[cfg(unix)]
 #[test]
@@ -597,7 +597,7 @@ fn explicitly_global_items_get_no_repository_tags_from_the_cli_or_mcp() {
     assert_eq!(repo_task["tags"], json!(["research"]));
 }
 
-/// ARCH-7: every surface builds `CommitOptions` through a named constructor, so the command
+/// Every surface builds `CommitOptions` through a named constructor, so the command
 /// line, the MCP server and captures cannot drift apart again. Test code may build literals.
 #[test]
 fn commit_options_are_built_only_by_named_constructors() {
@@ -644,7 +644,7 @@ fn commit_options_are_built_only_by_named_constructors() {
     );
 }
 
-/// CQ-10: a Markdown brief that cannot be written is reported, not hidden behind `null`.
+/// A Markdown brief that cannot be written is reported, not hidden behind `null`.
 #[test]
 fn mcp_reports_a_markdown_brief_it_could_not_update() {
     if !task_installed() {
@@ -694,7 +694,7 @@ fn mcp_reports_a_markdown_brief_it_could_not_update() {
     );
 }
 
-/// PERF-2: the project context stays small however many tasks are open.
+/// The project context stays small however many tasks are open.
 #[test]
 fn mcp_project_context_is_capped_and_compact() {
     if !task_installed() {
@@ -737,7 +737,7 @@ fn mcp_project_context_is_capped_and_compact() {
     assert!(context.get("markdown").is_none());
 }
 
-/// FEAT-29: the issue links bugwarrior stores reach `context` (Markdown and JSON) and MCP
+/// The issue links bugwarrior stores reach `context` (Markdown and JSON) and MCP
 /// results as checked links; an address that is not plain `http(s)` never does.
 #[test]
 fn bugwarrior_issue_links_reach_context_and_mcp_and_unsafe_addresses_do_not() {
@@ -818,7 +818,7 @@ fn bugwarrior_issue_links_reach_context_and_mcp_and_unsafe_addresses_do_not() {
     );
 }
 
-/// FEAT-32: `standup` lists what was done and found since the day asked for, today's active,
+/// `standup` lists what was done and found since the day asked for, today's active,
 /// overdue and due tasks, and the tasks waiting on open ones (in another project too), as
 /// Markdown and JSON, without any model.
 #[test]
@@ -1171,7 +1171,7 @@ fn the_inbox_opens_only_in_review_and_drops_only_what_is_named() {
     );
 }
 
-/// FEAT-22: `note --ref` and MCP `log_finding.refs` save `ref: PATH:LINE@COMMIT` notes that
+/// `note --ref` and MCP `log_finding.refs` save `ref: PATH:LINE@COMMIT` notes that
 /// plain Taskwarrior shows as they are; a reference out of the repository, to nothing, or
 /// carrying escape sequences is refused before anything is written.
 #[test]

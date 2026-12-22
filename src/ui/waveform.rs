@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(meter.render_bars(false, false).chars().count(), 12);
     }
 
-    /// UX-32: loud speech stays cyan; only a block whose peak nears full scale is red, and the
+    /// Loud speech stays cyan; only a block whose peak nears full scale is red, and the
     /// VU meter's top slots turn red for a moment after it.
     #[test]
     fn only_input_close_to_clipping_is_red() {

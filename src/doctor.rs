@@ -1423,7 +1423,7 @@ mod tests {
         }
     }
 
-    /// DX-32: `--notify` adds a row that sends one notification through the injected sender
+    /// `--notify` adds a row that sends one notification through the injected sender
     /// and names the notifier; without it nothing is sent and the row is absent.
     #[tokio::test]
     async fn notify_row_appears_only_when_asked_and_names_the_notifier() {
@@ -1989,7 +1989,7 @@ mod tests {
         assert!(!detail.contains("secret"), "{detail}");
         assert!(verdict.steps.is_empty(), "{:?}", verdict.steps);
 
-        // Built-in defaults: no server is set up (DX-21), which is a warning with `init` as the
+        // Built-in defaults: no server is set up, which is a warning with `init` as the
         // way out, next to the step for the warnings.
         opts.config_source = ConfigSource::Defaults {
             default_path: file.clone(),

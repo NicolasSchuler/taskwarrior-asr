@@ -351,7 +351,7 @@ impl CaptureCommitFailure {
 }
 
 /// What a failed capture commit means for the capture's own copy: the in-flight recording, or
-/// the saved input `retry` claimed. One decision shared by every caller (ARCH-6).
+/// the saved input `retry` claimed. One decision shared by every caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OriginalAfterFailure {
     /// A write may have taken effect and the rest cannot be accounted for: keep the original out
@@ -420,7 +420,7 @@ pub(crate) struct AfterCommit {
 
 /// After a capture's commit, retire or keep its own copy: the one decision every capture surface
 /// shares (interactive capture, `retry`, the hotkey worker and meetings), so a crash or failure
-/// never loses words and never queues a write that may already have happened (ARCH-6).
+/// never loses words and never queues a write that may already have happened.
 ///
 /// `committed` is the result of [`commit_capture`]. The decision is
 /// [`CaptureCommitFailure::original_after_failure`]; a commit that succeeded retires the copy.
@@ -1274,7 +1274,7 @@ mod tests {
     }
 
     /// The one post-commit decision, for each kind of original: what happens to the copy, the
-    /// queue and what a meeting session records (ARCH-6).
+    /// queue and what a meeting session records.
     #[test]
     fn resolve_after_commit_retires_or_keeps_each_kind_of_original() {
         let tmp = TempDir::new().unwrap();

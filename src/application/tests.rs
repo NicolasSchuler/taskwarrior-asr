@@ -1440,7 +1440,7 @@ fn editable_draft_includes_and_roundtrips_raw_transcript() {
     .unwrap();
     assert!(rendered.contains("transcript = \"Remember to run the final eval by Saturday\""));
     assert!(rendered.contains("[[items]]"));
-    // The kind list is built from `ItemKind`, with `done` as the CLI and Review say it (UX-30).
+    // The kind list is built from `ItemKind`, with `done` as the CLI and Review say it.
     assert!(rendered.starts_with(
         "# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
          # kind = \"todo\" | \"finding\" | \"done\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n"
@@ -1466,7 +1466,7 @@ fn editable_draft_includes_and_roundtrips_raw_transcript() {
     assert!(!no_tx.contains("transcript ="));
 }
 
-/// UX-30: the draft names a target by its working ID with the task's title beside it, says
+/// The draft names a target by its working ID with the task's title beside it, says
 /// `done` for completing a task, marks skipped items, and reads all of it back.
 #[test]
 fn the_editor_draft_names_targets_and_marks_skipped_items() {
@@ -1686,7 +1686,7 @@ fn editor_rejects_unusable_projects_and_distinguishes_cleared_dates() {
     assert_eq!(items[0].wait, None);
 }
 
-/// DX-8: with no speech-to-text server set up, a recording is refused before the microphone
+/// With no speech-to-text server set up, a recording is refused before the microphone
 /// opens when nothing answers at the built-in address, and allowed when something does, when a
 /// server was set up, or with `asr.command`.
 #[test]
@@ -1730,7 +1730,7 @@ fn raw_tone(peak_rms: f32) -> audio::RawCapturedAudio {
     }
 }
 
-/// CQ-7: the step between the microphone and transcription keeps a recording on disk, moves it
+/// The step between the microphone and transcription keeps a recording on disk, moves it
 /// into `failed/` when a stop arrived meanwhile, and keeps nothing when nothing was heard.
 #[tokio::test]
 async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed() {

@@ -249,7 +249,7 @@ impl McpServer {
         })
     }
 
-    /// The context of `dir`, with Git metadata remembered between calls (PERF-16). Never
+    /// The context of `dir`, with Git metadata remembered between calls. Never
     /// records `last_repo`: only captures do.
     fn context(
         &self,

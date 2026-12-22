@@ -1,4 +1,4 @@
-//! `completion/complete` for prompt arguments and resource template variables (FEAT-10).
+//! `completion/complete` for prompt arguments and resource template variables.
 //! Suggestions come from the same scope as a tool call without `cwd`, so `--lock-project`
 //! confines them like everything else.
 

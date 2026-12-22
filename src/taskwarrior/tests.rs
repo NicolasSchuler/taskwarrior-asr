@@ -1431,7 +1431,7 @@ fn the_configuration_file_is_found_where_taskwarrior_looks() {
 
 /// Asked with `rc.confirmation=no`, Taskwarrior 2.x creates a missing configuration file without
 /// asking, where 3.x refuses. The readiness check must see the missing file on both and leave
-/// creating it to the user (DX-9).
+/// creating it to the user.
 #[test]
 fn the_readiness_check_reports_a_missing_configuration_file_without_creating_it() {
     if !task_available_for_tests(
@@ -1797,7 +1797,7 @@ fn exports_with_raw_control_characters_still_parse() {
     assert!(parse_export_json::<Vec<TwTask>>("[{\"id\":\u{1b}}]").is_err());
 }
 
-/// FEAT-29: bugwarrior's issue links are read for display, yet still count as attributes
+/// Bugwarrior's issue links are read for display, yet still count as attributes
 /// taskvoice does not own, so undo never deletes such a task as if it had only created it.
 #[test]
 fn issue_links_are_read_and_still_count_as_foreign_attributes() {

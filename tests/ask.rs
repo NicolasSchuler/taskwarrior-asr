@@ -203,7 +203,7 @@ async fn requests_to(server: &MockServer, endpoint: &str) -> Vec<String> {
         .collect()
 }
 
-/// FEAT-31: with `llm.embedding_model` set and more tasks than fit, `ask` sends the one closest
+/// With `llm.embedding_model` set and more tasks than fit, `ask` sends the one closest
 /// in meaning although it shares no keyword with the question. Off, it sends nothing to
 /// `/embeddings`; when everything fits, or the embeddings fail, it works as before.
 #[tokio::test(flavor = "multi_thread")]

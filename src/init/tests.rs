@@ -401,7 +401,7 @@ async fn a_malformed_config_is_refused_and_left_alone() {
     assert!(fs::read_to_string(&broken).unwrap().contains("sk-keep-me"));
 }
 
-/// DX-9: an installed Taskwarrior without a configuration file cannot save tasks. The wizard
+/// An installed Taskwarrior without a configuration file cannot save tasks. The wizard
 /// says so and, with the user's agreement, lets `task` create it after saving.
 #[tokio::test]
 async fn taskwarrior_without_a_configuration_file_is_offered_its_first_run() {

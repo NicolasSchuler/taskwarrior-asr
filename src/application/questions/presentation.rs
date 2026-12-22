@@ -294,7 +294,7 @@ mod tests {
         assert!(full.contains("task UUID info"), "{full}");
     }
 
-    /// UX-27: `*word*` is shown in italics without its stars; arithmetic, globs, words joined
+    /// `*word*` is shown in italics without its stars; arithmetic, globs, words joined
     /// by stars and underscores stay as written.
     #[test]
     fn single_emphasis_is_rendered_and_lookalikes_are_left_alone() {

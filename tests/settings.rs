@@ -233,7 +233,7 @@ fn get_shows_values_in_effect_and_never_a_key() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
 }
 
-/// FEAT-19: the event command is set like `asr.command`, shown only as its program and argument
+/// The event command is set like `asr.command`, shown only as its program and argument
 /// count, and a repository's `.taskvoice.toml` cannot set one.
 #[test]
 fn the_event_command_is_shown_without_its_arguments_and_only_comes_from_the_user() {

@@ -1,5 +1,5 @@
 //! `taskvoice harvest`: findings and follow-up tasks from a coding agent's session, proposed in
-//! the inbox for Review (FEAT-13). Nothing reaches Taskwarrior until a person opens the entry
+//! the inbox for Review. Nothing reaches Taskwarrior until a person opens the entry
 //! with `taskvoice inbox` and confirms it.
 //!
 //! The agent's session-end hook runs `taskvoice harvest --agent AGENT` with the hook's JSON on

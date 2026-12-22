@@ -502,7 +502,7 @@ mod tests {
         lines
     }
 
-    /// PERF-14: moving the selection rewrites the two rows that changed, not the whole frame,
+    /// Moving the selection rewrites the two rows that changed, not the whole frame,
     /// and the screen ends up exactly as after a full redraw.
     #[test]
     fn moving_the_selection_writes_only_the_rows_that_changed() {
@@ -571,7 +571,7 @@ mod tests {
         assert_eq!(screen.row, 4);
     }
 
-    /// UX-29: on the alternate screen a resize clears the whole screen and draws the frame from
+    /// On the alternate screen a resize clears the whole screen and draws the frame from
     /// the top, so nothing of the frame drawn at the old size stays, narrower or wider.
     #[test]
     fn a_full_screen_resize_clears_the_screen_and_draws_from_the_top() {

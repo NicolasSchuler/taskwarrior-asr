@@ -173,7 +173,7 @@ fn head_sha(repo: &Path) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// PERF-16: the server remembers Git details between calls, but a commit, a branch switch, a
+/// The server remembers Git details between calls, but a commit, a branch switch, a
 /// changed `.taskvoice.toml` and a repository created or removed below the folder all show up
 /// in the very next call.
 #[test]
@@ -296,7 +296,7 @@ fn remembered_git_details_follow_commits_branches_settings_and_repositories() {
     client.finish_cleanly();
 }
 
-/// PERF-16: calls are handled one at a time in the order they arrive, so pipelined writes never
+/// Calls are handled one at a time in the order they arrive, so pipelined writes never
 /// overlap or swap, and a read sent after a write sees it.
 #[test]
 fn pipelined_calls_are_answered_and_applied_in_request_order() {
@@ -427,7 +427,7 @@ fn check_robustness(client: &mut Client, meta: &Value) {
     assert!(list["result"]["tools"].is_array(), "{list}");
 }
 
-/// The server capabilities announced at `version`: prompts (FEAT-10) at every version, the
+/// The server capabilities announced at `version`: prompts at every version, the
 /// `completions` capability from 2025-03-26, which defined it.
 fn capabilities(version: &str) -> Value {
     let mut capabilities = json!({"tools": {}, "resources": {}, "prompts": {}});
@@ -437,7 +437,7 @@ fn capabilities(version: &str) -> Value {
     capabilities
 }
 
-/// FEAT-7: each legacy version behaves as before 2026-07-28 support: same handshake and
+/// Each legacy version behaves as before 2026-07-28 support: same handshake and
 /// fields, `-32002` for an unknown resource, `server/discover` unknown, no `resultType`.
 #[test]
 fn every_legacy_version_is_served_as_before_over_stdio() {
@@ -504,7 +504,7 @@ fn every_legacy_version_is_served_as_before_over_stdio() {
     }
 }
 
-/// FEAT-7: a 2026-07-28 client discovers the server and calls it without `initialize`; every
+/// A 2026-07-28 client discovers the server and calls it without `initialize`; every
 /// result carries `resultType` and the server's identity, lists and reads carry caching hints,
 /// and the modern error codes apply.
 #[test]
@@ -634,7 +634,7 @@ fn the_2026_07_28_revision_is_served_per_request_over_stdio() {
     client.finish_cleanly();
 }
 
-/// FEAT-7: a dual-era client may probe with `server/discover` and still fall back to
+/// A dual-era client may probe with `server/discover` and still fall back to
 /// `initialize`; the probe pins nothing.
 #[test]
 fn a_discovery_probe_leaves_the_legacy_handshake_open() {
@@ -865,7 +865,7 @@ fn completion_values(reply: &Value) -> Vec<String> {
     values
 }
 
-/// FEAT-10: every version lists and serves the prompts, resource templates and completions it
+/// Every version lists and serves the prompts, resource templates and completions it
 /// defines (`title` from 2025-06-18; caching hints and the modern not-found code at 2026-07-28),
 /// with the project of the folder the server started in.
 #[test]

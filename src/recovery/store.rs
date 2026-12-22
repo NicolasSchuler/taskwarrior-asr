@@ -616,7 +616,7 @@ mod tests {
     use super::*;
 
     /// A stage or kind written by a newer version is read and written back unchanged, so an
-    /// older version that moves the capture never changes what it is (ARCH-14).
+    /// older version that moves the capture never changes what it is.
     #[test]
     fn unknown_stages_and_kinds_survive_a_rewrite() {
         let raw = r#"{

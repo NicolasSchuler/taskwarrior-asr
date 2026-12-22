@@ -1082,7 +1082,7 @@ fn mcp_explicit_cwd_overrides_default_project_and_explicit_global_skips_last_rep
 }
 
 /// A value for each published property name, valid for its schema. A new property must be
-/// added here, so the published schema and the decoder cannot drift apart (ARCH-22).
+/// added here, so the published schema and the decoder cannot drift apart.
 fn sample_values(property: &str, schema: &Value) -> Vec<Value> {
     if let Some(values) = schema["enum"].as_array() {
         return values.clone();
@@ -1372,7 +1372,7 @@ fn agents_get_capped_context_searches_and_friendly_arguments() {
             .success()
     );
 
-    // PERF-2: a capped list with a total count and a "more" marker, without a Markdown copy.
+    // A capped list with a total count and a "more" marker, without a Markdown copy.
     let context = server.invoke("get_project_context", json!({})).unwrap();
     assert_eq!(context["todo_count"], 40);
     assert_eq!(context["todos"].as_array().unwrap().len(), 30);
@@ -1391,7 +1391,7 @@ fn agents_get_capped_context_searches_and_friendly_arguments() {
     assert!(resource.contains("## Open tasks (40)"), "{resource}");
     assert!(resource.contains("_10 more open tasks not shown._"));
 
-    // FEAT-9: text search over open tasks with the findings search rules.
+    // Text search over open tasks with the findings search rules.
     let found = server
         .invoke("list_todos", json!({"query": "task 7"}))
         .unwrap();
@@ -1404,7 +1404,7 @@ fn agents_get_capped_context_searches_and_friendly_arguments() {
     );
     assert!(server.invoke("list_todos", json!({"query": " "})).is_err());
 
-    // DX-14: integer IDs, any-case priorities, CLI date forms and a warning for a past wait.
+    // Integer IDs, any-case priorities, CLI date forms and a warning for a past wait.
     let id = found["todos"][0]["id"].as_u64().unwrap();
     let updated = server
         .invoke(

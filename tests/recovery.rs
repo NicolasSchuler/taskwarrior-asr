@@ -369,7 +369,7 @@ exec task "$@"
 }
 
 // ---------------------------------------------------------------------------------------------
-// UX-4: a commit that fails partway prints what was saved, says what was not and where it went.
+// A commit that fails partway prints what was saved, says what was not and where it went.
 // ---------------------------------------------------------------------------------------------
 
 const TWO_TODOS: &str = r#"{"items":[

@@ -122,7 +122,7 @@ pub(super) enum StageResult<T> {
 /// How long the check before a first recording waits for the built-in speech-to-text address.
 const SETUP_PROBE_WAIT: Duration = Duration::from_millis(500);
 
-/// DX-8: before the microphone opens for a new recording, refuse when neither the config file
+/// Before the microphone opens for a new recording, refuse when neither the config file
 /// nor a `TASKVOICE_ASR_*` variable set up a speech-to-text server (`asr_configured`), no
 /// `asr.command` is set, and nothing accepts a connection at the built-in local address: such a
 /// recording could only fail. A server someone set up is not checked here, since a recording it

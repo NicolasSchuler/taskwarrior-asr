@@ -679,7 +679,7 @@ mod tests {
             body,
             "#42 Benchmark RoPE | ◆ lr=1e-2 diverged | ✓#7 Send camera-ready"
         );
-        // By default no description reaches the notification (CQ-11).
+        // By default no description reaches the notification.
         let (title, body) = summarize_committed_items(&items, Some("paper"), false);
         assert_eq!(title, "taskvoice · saved 3 (paper)");
         assert_eq!(body, "1 new task (#42) · 1 finding · 1 done (#7)");

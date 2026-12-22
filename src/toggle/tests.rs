@@ -437,7 +437,7 @@ async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
     assert_eq!(records[0].task_calls, 0);
 }
 
-/// FEAT-18: with `audio.stop_after_silence_secs`, the worker stops by itself once the levels
+/// With `audio.stop_after_silence_secs`, the worker stops by itself once the levels
 /// show quiet after speech, then goes on with the recording as after a stop press (here to a
 /// refused speech-to-text server, so the recording waits for `retry`).
 #[cfg(unix)]
@@ -564,7 +564,7 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
     assert!(!log.contains(instructions), "{log}");
     // Nothing was recorded, so nothing is offered for retry.
     assert_eq!(count_failed_captures(state), 0);
-    // FEAT-19: the event command heard each step, with only the documented variables (not even
+    // The event command heard each step, with only the documented variables (not even
     // this test's own `TASKVOICE_TEST_WORKER_CHILD`).
     let project = "TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey";
     assert_eq!(
@@ -644,7 +644,7 @@ fn a_second_toggle_stops_a_worker_that_claimed_the_slot_before_its_microphone_op
     assert!(!is_capture_lock_held(&default_lock_file(state)));
 }
 
-/// FEAT-14: a repeated key-down (`--start`) leaves the recording alone; the key-up (`--stop`)
+/// A repeated key-down (`--start`) leaves the recording alone; the key-up (`--stop`)
 /// stops it.
 #[cfg(unix)]
 #[test]
@@ -677,7 +677,7 @@ fn push_to_talk_start_repeats_harmlessly_and_stop_stops_the_recording() {
     drop(slot);
 }
 
-/// FEAT-14: a key-up with nothing recording does nothing, again and again, and a key-down that
+/// A key-up with nothing recording does nothing, again and again, and a key-down that
 /// was pressed before it but reached the lock after it starts nothing. A key-down pressed later
 /// starts a worker as usual.
 #[cfg(unix)]
@@ -709,7 +709,7 @@ fn a_stop_without_a_recording_does_nothing_and_cancels_the_start_it_overtook() {
     );
 }
 
-/// DX-8: with no speech-to-text server set up and nothing answering at the built-in address, a
+/// With no speech-to-text server set up and nothing answering at the built-in address, a
 /// press that would start records nothing and says why; a press that stops still stops.
 #[cfg(unix)]
 #[test]
@@ -1110,7 +1110,7 @@ async fn worker_warns_when_a_saved_task_has_no_undo_history() {
     );
 }
 
-/// UX-4: the notification of a partly committed hotkey capture names what was saved, what was
+/// The notification of a partly committed hotkey capture names what was saved, what was
 /// not, that `retry` has the rest, and Taskwarrior's own reason (printed on stdout only).
 #[cfg(unix)]
 #[tokio::test]
@@ -1135,7 +1135,7 @@ async fn worker_partial_commit_notification_says_what_was_saved_and_where_the_re
         })),
     )
     .await;
-    // By default the notification carries task numbers and counts, never task text (CQ-11);
+    // By default the notification carries task numbers and counts, never task text;
     // `behavior.notify_task_text` brings the descriptions and Taskwarrior's reason back.
     for task_text in [false, true] {
         let mut harness = WorkerHarness::new(&asr, &llm);

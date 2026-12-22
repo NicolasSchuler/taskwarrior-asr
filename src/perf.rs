@@ -556,7 +556,7 @@ mod tests {
         let report = render_perf_report(&summary, &[680, 700, 730, 690], false);
         assert!(report.contains("◆ taskvoice perf"));
         assert!(report.contains("ASR RTF"));
-        // Human labels, not field names (UX-26).
+        // Human labels, not field names.
         assert!(report.contains("replies repaired"), "{report}");
         assert!(report.contains("kept as one task"), "{report}");
         assert!(!report.contains("fallback"), "{report}");

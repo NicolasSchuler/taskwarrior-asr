@@ -288,7 +288,7 @@ mod tests {
     }
 
     /// The suggested keys moved off Kitty's paste (`ctrl+shift+v`) and background-opacity
-    /// (`ctrl+shift+a`) shortcuts to keys Kitty leaves free (DX-3).
+    /// (`ctrl+shift+a`) shortcuts to keys Kitty leaves free.
     #[test]
     fn kitty_binding_text_uses_keys_kitty_leaves_free() {
         assert_eq!(

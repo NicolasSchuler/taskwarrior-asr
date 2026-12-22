@@ -1,4 +1,4 @@
-//! MCP protocol revisions and the two eras that carry them (FEAT-7).
+//! MCP protocol revisions and the two eras that carry them.
 //!
 //! Legacy revisions (2024-11-05 to 2025-11-25) agree on a version once, with `initialize`.
 //! The modern revision 2026-07-28 has no handshake: every request names its version and the

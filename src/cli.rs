@@ -2861,7 +2861,7 @@ mod tests {
         );
     }
 
-    /// UX-40: every visible command has a place in the top-level help and an entry saying which
+    /// Every visible command has a place in the top-level help and an entry saying which
     /// global options its help lists; the tables name only commands and options that exist.
     #[test]
     fn the_help_tables_cover_every_command_and_option() {
@@ -2909,7 +2909,7 @@ mod tests {
         assert_eq!(globals, GLOBAL_OPTIONS);
     }
 
-    /// DX-31 and D9: a command's long help lists only the global options it uses, and leaving
+    /// A command's long help lists only the global options it uses, and leaving
     /// the others out of the help changes no parse: every global option on every command parses
     /// (or is refused) exactly as the derive's own command does.
     #[test]
@@ -2954,7 +2954,7 @@ mod tests {
         }
     }
 
-    /// UX-9: a conflict names the usage of the command typed, not just the first option given.
+    /// A conflict names the usage of the command typed, not just the first option given.
     #[test]
     fn a_conflict_shows_the_usage_of_the_command_given() {
         for (args, usage) in [

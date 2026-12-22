@@ -1,4 +1,4 @@
-//! Version markers of the durable formats (ARCH-13).
+//! Version markers of the durable formats.
 //!
 //! Every record taskvoice writes to `history.jsonl`, `perf.jsonl`, a saved capture's
 //! `.meta.json` and a meeting's `session.json` and `meta.json` starts with `"v": N`, the version
