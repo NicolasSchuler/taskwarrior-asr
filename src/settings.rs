@@ -359,7 +359,7 @@ fn edit_config_file(path: &Path, ui: UiContext) -> anyhow::Result<()> {
         .unwrap_or_else(|| "vi".to_string());
     let parts = split_editor_command(&editor);
     let bin = parts.first().map(String::as_str).unwrap_or("vi");
-    let status = ProcessCommand::new(bin)
+    let status = crate::process::without_taskvoice_variables(&mut ProcessCommand::new(bin))
         .args(parts.iter().skip(1))
         .arg(path)
         .status()

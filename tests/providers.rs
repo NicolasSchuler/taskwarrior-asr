@@ -815,3 +815,70 @@ async fn a_configured_key_wins_over_credentials_in_the_base_url() {
         ["Bearer sk-configured"]
     );
 }
+
+/// The programs taskvoice runs for you get none of its `TASKVOICE_*` variables, where keys and a
+/// capture's instructions can be set: Taskwarrior (and so its hooks), `asr.command`, the
+/// clipboard program and the editor.
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_taskvoice_runs_get_none_of_its_variables() {
+    use std::os::unix::fs::PermissionsExt;
+    if !task_installed() {
+        return;
+    }
+    let (asr, llm, env) = servers().await;
+    mock_transcript(&asr, "from the server").await;
+    mock_structuring(&llm, ONE_TODO).await;
+    let seen = env._tmp.path().join("seen-variables");
+    let real_task = std::process::Command::new("sh")
+        .args(["-c", "command -v task"])
+        .output()
+        .unwrap();
+    let real_task = String::from_utf8(real_task.stdout).unwrap();
+    let program = |name: &str, then: &str| {
+        let path = env._tmp.path().join(name);
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho '{name} ran' >> '{seen}'\nenv | grep '^TASKVOICE_' | sed 's/^/{name} /' >> '{seen}'\n{then}\n",
+                seen = seen.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let task = program("task", &format!("exec '{}' \"$@\"", real_task.trim()));
+    let asr_command = program("fake-asr", "echo 'Benchmark RoPE'");
+    let clipboard = program("clipboard", "echo 'pasted text'");
+    let editor = program("editor", "exit 0");
+    let argv = json!([asr_command, "{file}"]).to_string();
+    config(&env, &["set", "asr.command", &argv]);
+    let wav = env.repo.join("memo.wav");
+    fs::write(&wav, tone_wav(16_000, 1, 1.0)).unwrap();
+
+    let wav = wav.to_str().unwrap();
+    let runs: [&[&str]; 4] = [
+        &["add", "Buy milk"],
+        &["--file", wav, "--yes", "--json"],
+        &["--clipboard", "text", "--dry-run", "Benchmark RoPE"],
+        &["config", "edit"],
+    ];
+    for args in runs {
+        let out = env
+            .cmd()
+            .env("TASKVOICE_TASK_BIN", &task)
+            .env("TASKVOICE_CLIPBOARD_COMMAND", &clipboard)
+            .env("TASKVOICE_LLM_API_KEY", "sk-from-the-environment")
+            .env("VISUAL", &editor)
+            .arg("--no-notify")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    let seen = fs::read_to_string(&seen).unwrap();
+    for name in ["task", "fake-asr", "clipboard", "editor"] {
+        assert!(seen.contains(&format!("{name} ran")), "{seen}");
+    }
+    assert!(!seen.contains("TASKVOICE_"), "{seen}");
+}

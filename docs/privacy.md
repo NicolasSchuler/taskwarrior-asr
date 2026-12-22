@@ -30,6 +30,8 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 
 With `asr.command` set, recordings go to that program on your computer instead of the speech-to-text server. Fields you add to `[asr.extra_fields]` or `[llm.extra_body]` go with every request to that server, and `asr.send_prompt = false` leaves the vocabulary hint out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting).
 
+The programs taskvoice runs for you (Taskwarrior and its hooks, `asr.command`, your editor, the clipboard program and `behavior.on_event`) get your environment without taskvoice's own `TASKVOICE_*` variables, so a key or a capture's instructions set that way stay with taskvoice.
+
 With `audio.stop_after_silence_secs` set (off by default), a recording also ends after that many seconds of quiet following speech. taskvoice decides this on your computer from the loudness of the input alone; nothing extra is recorded or sent, but a long pause can end a capture before you meant to.
 
 Your vocabulary includes the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add` for the capture's project, not the words they were heard as. Review only offers to remember a spelling you corrected (you press <kbd>m</kbd>), and `behavior.remember_spellings = false` stops sending them.

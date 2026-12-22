@@ -254,7 +254,7 @@ fn event_command(
     cmd.envs(
         inherited
             .into_iter()
-            .filter(|(name, _)| !name.to_string_lossy().starts_with("TASKVOICE_")),
+            .filter(|(name, _)| !crate::process::is_taskvoice_variable(name)),
     );
     cmd.envs(event.variables());
     Some(cmd)
