@@ -37,8 +37,8 @@ use crate::ui::input::{
 use crate::ui::input::{poll_prompt_line, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    Progress, RecordingStatus, RenderEnv, render_recording_frame, render_structuring_frame,
-    render_transcribing_frame, responsive_waveform_width,
+    CaptureInput, Progress, RecordingStatus, RenderEnv, render_recording_frame,
+    render_structuring_frame, render_transcribing_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
@@ -223,6 +223,7 @@ pub(crate) async fn run_voice_flow(
                 let initial = render_transcribing_frame(
                     Progress::start(&cfg.asr.model),
                     repo_badge.as_deref(),
+                    CaptureInput::Microphone,
                     RenderEnv::current(ui),
                 );
                 let _ = renderer.render(&initial);
@@ -970,9 +971,11 @@ pub(super) async fn run_transcribing_stage(
     let started = Instant::now();
     let mut tick = 0usize;
 
+    let input = CaptureInput::from(cancel.input());
     let initial = render_transcribing_frame(
         Progress::start(model),
         repo_badge.as_deref(),
+        input,
         RenderEnv::current(ui),
     );
     let _ = renderer.render(&cancel.with_notice(initial, ui));
@@ -999,7 +1002,7 @@ pub(super) async fn run_transcribing_stage(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_transcribing_frame(Progress { tick, model, elapsed: started.elapsed() }, repo_badge.as_deref(), RenderEnv::current(ui));
+                    let frame = render_transcribing_frame(Progress { tick, model, elapsed: started.elapsed() }, repo_badge.as_deref(), input, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1054,13 +1057,14 @@ async fn run_structure_and_review(
     let CaptureOutput { mode, ui, .. } = output;
     let repo_badge = ctx.badge_label();
     let started = Instant::now();
+    let input = CaptureInput::from(cancel.input());
 
     // Immediately show the raw transcript in dimmed text while awaiting prefetched snapshot + LLM.
     let initial_frame = render_structuring_frame(
         Progress::start(&cfg.llm.model),
         transcript,
         repo_badge.as_deref(),
-        audio_stages,
+        input,
         RenderEnv::current(ui),
     );
     let _ = renderer.render(&cancel.with_notice(initial_frame, ui));
@@ -1084,7 +1088,7 @@ async fn run_structure_and_review(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), audio_stages, RenderEnv::current(ui));
+                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), input, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1128,7 +1132,7 @@ async fn run_structure_and_review(
                     if ui.animations {
                         tick = tick.wrapping_add(1);
                     }
-                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), audio_stages, RenderEnv::current(ui));
+                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), input, RenderEnv::current(ui));
                     let _ = renderer.render(&cancel.with_notice(frame, ui));
                 }
             }
@@ -1209,6 +1213,8 @@ async fn run_structure_and_review(
             audio_stages,
             extras: ReviewExtras {
                 fallback: fallback.as_ref(),
+                from_file: input == CaptureInput::File,
+                ..ReviewExtras::default()
             },
         },
     )?;

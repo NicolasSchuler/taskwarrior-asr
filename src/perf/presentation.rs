@@ -84,7 +84,7 @@ fn is_anomalous(value_ms: u64, history_ms: &[u64]) -> bool {
 pub fn format_timings_waterfall(rec: &PerfRecord, color: bool) -> String {
     let mut stages = Vec::new();
     if let Some(v) = rec.ms.mic_open {
-        stages.push(format!("mic_open {v}ms"));
+        stages.push(format!("mic open {v}ms"));
     }
     if let Some(v) = rec.ms.encode {
         stages.push(format!("encode {v}ms"));
@@ -110,7 +110,7 @@ pub fn format_timings_waterfall(rec: &PerfRecord, color: bool) -> String {
         stages.push(format!("commit {v}ms"));
     }
     if let Some(v) = rec.ms.sync_md {
-        stages.push(format!("sync_md {v}ms"));
+        stages.push(format!("markdown sync {v}ms"));
     }
     if rec.task_calls > 0 {
         stages.push(format!("{} task calls", rec.task_calls));
@@ -176,8 +176,11 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
     if let Some(tps) = summary.avg_llm_tok_per_sec {
         extras.push(format!("LLM {tps:.0} tok/s"));
     }
-    extras.push(format!("repair {:.0}%", summary.repair_rate_pct));
-    extras.push(format!("fallback {:.0}%", summary.fallback_rate_pct));
+    extras.push(format!("replies repaired {:.0}%", summary.repair_rate_pct));
+    extras.push(format!(
+        "kept as one task {:.0}%",
+        summary.fallback_rate_pct
+    ));
     lines.push(String::new());
     lines.push(format!("  {}", style::muted(color, &extras.join(" · "))));
 

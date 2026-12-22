@@ -29,7 +29,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         },
         "fix bug",
         None,
-        false,
+        CaptureInput::Text,
         RenderEnv::plain(80),
     );
     assert_eq!(typed[0], "● Structure ▸ Commit");
@@ -41,13 +41,49 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         },
         "fix bug",
         None,
-        true,
+        CaptureInput::Microphone,
         RenderEnv::plain(80),
     );
     assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
+    // UX-26: an audio file is not a recording.
+    let from_file = render_structuring_frame(
+        Progress {
+            tick: 0,
+            model: "m",
+            elapsed: Duration::ZERO,
+        },
+        "fix bug",
+        None,
+        CaptureInput::File,
+        RenderEnv::plain(80),
+    );
+    assert_eq!(from_file[0], "✓ File ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
 
     let mut state = ReviewViewState::new(false, false);
-    state.audio_stages = false;
+    state.input = CaptureInput::File;
+    let review = render_review_frame(
+        Some("fix bug"),
+        &[],
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        RenderEnv::plain(160),
+    );
+    assert_eq!(review[0], "✓ File ▸ ✓ Transcribe ▸ ✓ Structure ▸ ● Review");
+    state.header = Some("● MEETING ▸ Review".into());
+    let review = render_review_frame(
+        Some("fix bug"),
+        &[],
+        &CommitOptions::default(),
+        None,
+        &state,
+        None,
+        RenderEnv::plain(160),
+    );
+    assert_eq!(review[0], "● MEETING ▸ Review");
+    state.header = None;
+    state.input = CaptureInput::Text;
     let review = render_review_frame(
         Some("fix bug"),
         &[],
@@ -69,7 +105,7 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
             stage,
             Some("taskvoice"),
             false,
-            true,
+            CaptureInput::Microphone,
             RenderEnv::plain(width),
         )
     };
@@ -124,7 +160,7 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
                     color,
                     ..RenderEnv::plain(width)
                 };
-                let line = render_header(stage, Some("taskvoice"), true, true, env);
+                let line = render_header(stage, Some("taskvoice"), true, CaptureInput::File, env);
                 assert!(
                     display_width(&line) <= width,
                     "{stage:?} at {width}: {line:?}"
@@ -167,9 +203,19 @@ fn capture_progress_rows_fit_narrow_terminals() {
                 env,
             );
             let mut rows = recording[..2].to_vec();
-            rows.extend(render_transcribing_frame(progress, Some("taskvoice"), env));
-            let structuring =
-                render_structuring_frame(progress, "fix it", Some("taskvoice"), true, env);
+            rows.extend(render_transcribing_frame(
+                progress,
+                Some("taskvoice"),
+                CaptureInput::Microphone,
+                env,
+            ));
+            let structuring = render_structuring_frame(
+                progress,
+                "fix it",
+                Some("taskvoice"),
+                CaptureInput::Microphone,
+                env,
+            );
             rows.extend(structuring);
             rows.extend(render_thinking_frame(
                 progress,
@@ -195,6 +241,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
             elapsed: Duration::from_millis(400),
         },
         None,
+        CaptureInput::File,
         RenderEnv::plain(80),
     );
     assert_eq!(wide[1], "  · Transcribing · whisper-large-v3 · 0.4s");
@@ -205,6 +252,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
             elapsed: Duration::from_millis(400),
         },
         None,
+        CaptureInput::File,
         RenderEnv::plain(30),
     );
     assert_eq!(narrow[1], "  · Transcribing · 0.4s");

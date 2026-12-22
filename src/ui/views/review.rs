@@ -15,7 +15,7 @@ pub use keys::render_review_help;
 pub use plain::plain_item_line;
 
 use super::RenderEnv;
-use super::capture::{PipelineStage, render_header};
+use super::capture::{CaptureInput, PipelineStage, render_header};
 use super::hints::{REVIEW_DISCARD_NOTICE, fit_notice};
 use super::text::{Run, flow, quote_rows, viewport_window, wrap_words};
 use crate::domain::CommitOptions;
@@ -37,9 +37,9 @@ pub struct ReviewViewState {
     pub allow_rerecord: bool,
     /// Optional viewport cap on visible cards (auto-windows around `selected` for big batches).
     pub max_visible_cards: Option<usize>,
-    /// Whether this capture was recorded and transcribed, so the header shows those stages
-    /// (`false` for typed text and saved transcripts or items).
-    pub audio_stages: bool,
+    /// Where the capture's words came from, for the header's first steps (`Rec` or `File`, then
+    /// `Transcribe`; none for typed text and saved transcripts or items).
+    pub input: CaptureInput,
     /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? \[y\] yes".
     pub confirm_discard: bool,
     /// `?` was pressed: the help overlay shows until the next key.
@@ -74,7 +74,7 @@ impl ReviewViewState {
             show_raw_commands,
             allow_rerecord,
             max_visible_cards: None,
-            audio_stages: true,
+            input: CaptureInput::Microphone,
             confirm_discard: false,
             help_open: false,
             transcript_open: false,
@@ -180,13 +180,7 @@ fn top_rows(
 ) -> (Vec<String>, Option<usize>) {
     let RenderEnv { width, color, .. } = env;
     let mut lines = vec![state.header.clone().unwrap_or_else(|| {
-        render_header(
-            PipelineStage::Review,
-            repo_badge,
-            false,
-            state.audio_stages,
-            env,
-        )
+        render_header(PipelineStage::Review, repo_badge, false, state.input, env)
     })];
     if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
         let safe_raw = sanitize_display_text(raw.trim());

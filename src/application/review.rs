@@ -28,6 +28,7 @@ use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
 use crate::llm::LlmError;
 use crate::ui::renderer::InlineRenderer;
+use crate::ui::views::RenderEnv;
 use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
 use std::path::Path;
 
@@ -65,6 +66,11 @@ pub(crate) struct ReviewExtras<'a> {
     /// The model could not structure the capture: the items are its words as one task, and
     /// Review names the settings that usually fix that under the warning.
     pub(crate) fallback: Option<&'a LlmError>,
+    /// The audio came from a file (`record --file`), so the header starts with `File`, not `Rec`.
+    pub(crate) from_file: bool,
+    /// The workflow's own header row, drawn at the frame's width, instead of the capture stepper
+    /// (a meeting keeps its stepper through Review).
+    pub(crate) header: Option<&'a dyn Fn(RenderEnv) -> String>,
 }
 
 pub(crate) fn review_items_interactive(

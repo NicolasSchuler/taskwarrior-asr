@@ -790,6 +790,11 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         // The card, then Review of the proposed task.
         let mut term = Terminal::launch(env.cmd().args(["meeting", "--transcript", "notes.txt"]));
         let shown = term.wait_until("Schedule the next meeting");
+        // UX-26: Review keeps the meeting's stepper instead of switching to the capture one.
+        let review = &shown[shown.rfind("Ship the parser first").expect("card printed")..];
+        assert!(review.contains("● Review"), "{review:?}");
+        assert!(review.contains("Summarize"), "{review:?}");
+        assert!(!review.contains("Structure"), "{review:?}");
         let card = &shown[shown.find("Design discussion").expect("card printed")..];
         let card = &card[..card.find("Ship the parser first").expect("card complete")];
         assert!(

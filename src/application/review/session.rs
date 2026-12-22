@@ -20,8 +20,9 @@ use crate::ui::input::{LastCancelKey, drain_pending_key_events, is_discard_key};
 use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    CardField, FormView, RenderEnv, ReviewViewState, render_review_help, render_review_selection,
-    render_transcript_overlay, review_transcript_is_cut, review_visible_cards,
+    CaptureInput, CardField, FormView, RenderEnv, ReviewViewState, render_review_help,
+    render_review_selection, render_transcript_overlay, review_transcript_is_cut,
+    review_visible_cards,
 };
 use crate::ui::{TerminalGuard, sanitize_display_text, usable_size};
 use crossterm::event::{Event, KeyEvent, KeyEventKind};
@@ -163,7 +164,11 @@ impl<'a> Session<'a> {
         );
         let mut view =
             ReviewViewState::new(request.cfg.ui.show_raw_commands, request.allow_rerecord);
-        view.audio_stages = request.audio_stages;
+        view.input = match (request.audio_stages, request.extras.from_file) {
+            (false, _) => CaptureInput::Text,
+            (true, false) => CaptureInput::Microphone,
+            (true, true) => CaptureInput::File,
+        };
         let notice = (!unresolved.is_empty()).then(|| {
             (
                 "Some targets are no longer open in this workspace: skip them with Space or \
@@ -248,6 +253,11 @@ impl<'a> Session<'a> {
         self.view.spelling_offered = self.spelling.is_some();
         self.view.transcript_cut = review_transcript_is_cut(self.transcript.as_deref(), cols);
         self.view.summary = self.saving(&opts).map(Saving::line);
+        self.view.header = self
+            .request
+            .extras
+            .header
+            .map(|header| header(RenderEnv::new(ui, cols)));
         let (banner, informational) = match &self.notice {
             Some((text, info)) => (Some(text.as_str()), *info),
             None => (self.request.combined_warning, false),

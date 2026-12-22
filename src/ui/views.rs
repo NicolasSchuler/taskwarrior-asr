@@ -30,7 +30,7 @@ pub use answer::{
 };
 pub(crate) use capture::render_meter_row;
 pub use capture::{
-    RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
+    CaptureInput, RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
