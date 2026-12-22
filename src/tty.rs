@@ -81,6 +81,19 @@ pub(crate) fn size() -> Option<(u16, u16)> {
     })
 }
 
+/// Whether `err` comes from writing to a standard output nobody reads any more, as at the end of
+/// `taskvoice completions zsh | head -1`: a broken pipe in its chain, and standard output reporting
+/// a hang-up now. Both are checked, so a pipe to a child process (`task import`) that broke is
+/// never mistaken for it.
+pub(crate) fn is_closed_stdout(err: &anyhow::Error) -> bool {
+    let broken_pipe = err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io| io.kind() == io::ErrorKind::BrokenPipe)
+    });
+    broken_pipe && imp::stdout_reader_gone()
+}
+
 /// For the prompt reader: `revents` from polling standard input with `POLLIN` reported a
 /// hang-up of the terminal (not just the end of piped input). Handles it as described in the
 /// module documentation and returns true.
@@ -92,6 +105,19 @@ pub(crate) fn note_poll_result(revents: libc::c_short) -> bool {
 #[cfg(unix)]
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Standard output is a pipe or socket whose reader has closed it: polling it for writing
+    /// reports a hang-up (macOS) or an error (Linux).
+    pub(super) fn stdout_reader_gone() -> bool {
+        let mut fd = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: poll reads and writes one live pollfd and returns at once (timeout 0).
+        let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+        ready > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR) != 0
+    }
     use std::sync::{Mutex, Once, OnceLock, PoisonError};
     use std::time::Duration;
 

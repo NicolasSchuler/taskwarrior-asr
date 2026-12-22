@@ -792,11 +792,15 @@ fn unless_not_set_up(
 }
 
 async fn check_asr_server(cfg: AsrConfig) -> Verdict {
-    if let Some(verdict) = check_missing_api_key_env(
-        ProviderSection::Asr,
-        cfg.resolve_api_key(),
-        cfg.api_key_env.as_deref(),
-    ) {
+    // A local transcription program (`asr.command`) is sent no key, so a key variable that is
+    // missing does not matter.
+    if cfg.command.is_empty()
+        && let Some(verdict) = check_missing_api_key_env(
+            ProviderSection::Asr,
+            cfg.resolve_api_key(),
+            cfg.api_key_env.as_deref(),
+        )
+    {
         return verdict;
     }
     match AsrClient::new(cfg.clone()) {
@@ -915,9 +919,42 @@ async fn check_llm(client: &LlmClient, cfg: &LlmConfig) -> Verdict {
                 CheckStatus::Pass,
                 format!("{msg} via {}", diagnostic_origin(&client.chat_url())),
             );
-            with_structured_output(client, cfg, verdict).await
+            let verdict = with_structured_output(client, cfg, verdict).await;
+            with_embeddings(client, cfg, verdict).await
         }
         Err(e) => llm_failure(&e, cfg),
+    }
+}
+
+/// `verdict` with whether `llm.embedding_model`, when set, answers: one short text is embedded.
+/// A failure warns instead of failing, since `ask` then still finds tasks by their words.
+async fn with_embeddings(client: &LlmClient, cfg: &LlmConfig, mut verdict: Verdict) -> Verdict {
+    let Some(model) = cfg
+        .embedding_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    else {
+        return verdict;
+    };
+    match client.embed(model, &["taskvoice doctor"]).await {
+        Ok(_) => {
+            verdict
+                .summary
+                .push_str(&format!("; embeddings from `{model}` work"));
+            verdict
+        }
+        Err(e) => {
+            verdict.status = CheckStatus::Warn;
+            verdict.summary.push_str(&format!(
+                "; embeddings from `{model}` failed: {}",
+                e.summary()
+            ));
+            verdict.fix(
+                "`ask` falls back to matching words until they work: check `llm.embedding_model`, or unset it",
+                Some(set_command(ProviderSection::Llm, "embedding_model", "MODEL")),
+            )
+        }
     }
 }
 
@@ -1386,6 +1423,64 @@ mod tests {
             .mount(&asr)
             .await;
         asr
+    }
+
+    #[tokio::test]
+    async fn a_transcription_command_needs_no_key_variable() {
+        let dir = TempDir::new().unwrap();
+        let program = dir.path().join("transcribe");
+        fs::write(&program, "#!/bin/sh\necho hello\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let verdict = check_asr_server(AsrConfig {
+            command: vec![program.display().to_string(), "{file}".into()],
+            api_key_env: Some("TASKVOICE_TEST_DEFINITELY_UNSET_999".into()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(verdict.status, CheckStatus::Pass, "{}", verdict.summary);
+        assert!(!verdict.summary.contains("not set"), "{}", verdict.summary);
+    }
+
+    #[tokio::test]
+    async fn an_embedding_model_is_checked_with_the_language_model() {
+        let llm = healthy_llm().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .and(body_string_contains("nomic-embed"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"embedding": [0.1, 0.2], "index": 0}]
+            })))
+            .mount(&llm)
+            .await;
+        let cfg = |model: &str| LlmConfig {
+            base_url: format!("{}/v1", llm.uri()),
+            model: "qwen3".into(),
+            embedding_model: Some(model.into()),
+            ..Default::default()
+        };
+        let verdict = check_llm_server(cfg("nomic-embed")).await;
+        assert_eq!(verdict.status, CheckStatus::Pass, "{}", verdict.summary);
+        assert!(
+            verdict
+                .summary
+                .ends_with("; embeddings from `nomic-embed` work"),
+            "{}",
+            verdict.summary
+        );
+
+        // A model the server does not have warns: `ask` still works without it.
+        let verdict = check_llm_server(cfg("missing-model")).await;
+        assert_eq!(verdict.status, CheckStatus::Warn, "{}", verdict.summary);
+        assert!(
+            verdict
+                .summary
+                .contains("embeddings from `missing-model` failed"),
+            "{}",
+            verdict.summary
+        );
+        assert!(verdict.steps.iter().any(|step| step.command.as_deref()
+            == Some("taskvoice config set llm.embedding_model MODEL")),);
     }
 
     async fn healthy_llm() -> MockServer {

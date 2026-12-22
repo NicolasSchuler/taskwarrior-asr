@@ -11,13 +11,13 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use taskvoice::{
-    AsrError, AudioError, Cli, ConfigError, ConfirmationRequired, ConnectFailure, LlmError,
-    NewerFormat, TaskwarriorError, default_config_path, sanitize_display_text, style,
+    AsrError, AudioError, ConfigError, ConfirmationRequired, ConnectFailure, LlmError, NewerFormat,
+    TaskwarriorError, UnavailableTarget, default_config_path, sanitize_display_text, style,
 };
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse_validated();
+    let cli = taskvoice::parse_command_line();
     // Checked before running: `init` is the only command that creates the file.
     let missing_default_config = match cli.config {
         Some(_) => None,
@@ -33,11 +33,14 @@ async fn main() -> ExitCode {
 
     match taskvoice::run(cli, &mut notify_enabled).await {
         Ok(()) => ExitCode::SUCCESS,
+        // Nobody reads the output any more (`| head -1`), or the tour of `try` said why it
+        // ended: a message helps no one.
+        Err(err) if taskvoice::ends_quietly(&err) => ExitCode::FAILURE,
         Err(err) => {
             let safe_err = sanitize_display_text(&err.to_string());
             eprintln!("{} {safe_err}", style::red(use_color, "error:"));
-            for cause in err.chain().skip(1) {
-                let safe_cause = sanitize_display_text(&cause.to_string());
+            for cause in causes_to_show(&err) {
+                let safe_cause = sanitize_display_text(&cause);
                 eprintln!("  {} {safe_cause}", style::dim(use_color, "caused by:"));
             }
             if let Some(hint) = actionable_hint(&err, missing_default_config.as_deref()) {
@@ -54,6 +57,22 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The causes of `err` worth a `caused by:` line: one whose text an earlier message already
+/// contains adds nothing ("failed to read audio file x: No such file or directory" is not
+/// followed by "No such file or directory" again).
+fn causes_to_show(err: &anyhow::Error) -> Vec<String> {
+    let mut shown = vec![err.to_string()];
+    let mut causes = Vec::new();
+    for cause in err.chain().skip(1) {
+        let text = cause.to_string();
+        if !shown.iter().any(|earlier| earlier.contains(text.trim())) {
+            causes.push(text.clone());
+        }
+        shown.push(text);
+    }
+    causes
 }
 
 /// A next step for the first error in the chain whose type has one. Hints are chosen by error
@@ -194,6 +213,13 @@ fn taskwarrior_hint(err: &TaskwarriorError) -> Option<String> {
                     .to_string(),
             )
         }
+        TaskwarriorError::TargetUnavailable {
+            reason: UnavailableTarget::Missing,
+            ..
+        } => Some(
+            "`taskvoice today --all` lists the open tasks with their numbers; a number changes when tasks before it are done"
+                .to_string(),
+        ),
         TaskwarriorError::UndoIncomplete { conflicts, .. } if *conflicts > 0 => Some(
             "a task changed after this change was made; to revert the rest and drop the conflicting changes from undo history (so older changes can be undone), run `taskvoice undo --skip-conflicts` (preview it with `--dry-run`)"
                 .to_string(),
@@ -213,6 +239,13 @@ fn audio_hint(err: &AudioError) -> Option<String> {
         ),
         AudioError::NoMicrophoneSupport => Some(
             "pass `--file <audio.wav>` / use `taskvoice text`, or install a build with the default features to record".to_string(),
+        ),
+        // The system's own words (a CoreAudio OSStatus, an ALSA code) say little.
+        AudioError::ConfigError(_) | AudioError::StreamError(_) | AudioError::MicrophoneLost(_) => Some(
+            "no microphone could be used: check that one is connected and that this terminal may use it (macOS: System Settings › Privacy & Security › Microphone), or pass `--file <audio.wav>` / use `taskvoice text`".to_string(),
+        ),
+        AudioError::DeviceNotFound { .. } => Some(
+            "fix `audio.device` (`taskvoice config set audio.device NAME`, or `unset` it for the system default); `taskvoice doctor` shows the microphone it finds".to_string(),
         ),
         AudioError::SystemAudio(_) => Some(
             "set `meeting.system_audio_device` (see `taskvoice config example`), or record without `--system-audio`".to_string(),
@@ -366,6 +399,25 @@ mod tests {
                 "connect a microphone",
             ),
             (
+                "microphone refused",
+                AudioError::ConfigError("OSStatus: 560947818".into()).into(),
+                "no microphone could be used",
+            ),
+            (
+                "stream failed",
+                AudioError::StreamError("device busy".into()).into(),
+                "--file <audio.wav>",
+            ),
+            (
+                "configured device missing",
+                AudioError::DeviceNotFound {
+                    name: "USB".into(),
+                    available: "Built-in".into(),
+                }
+                .into(),
+                "audio.device",
+            ),
+            (
                 "system audio device unusable",
                 AudioError::SystemAudio("`Speakers` is the microphone".into()).into(),
                 "meeting.system_audio_device",
@@ -427,6 +479,18 @@ mod tests {
             None,
             "hints must come from error types, not message text"
         );
+    }
+
+    #[test]
+    fn a_cause_already_in_the_message_is_not_repeated() {
+        let io = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let text = io.to_string();
+        let err =
+            anyhow::Error::new(io).context(format!("failed to read audio file x.wav: {text}"));
+        assert!(causes_to_show(&err).is_empty());
+
+        let err = anyhow::anyhow!("disk full").context("could not save the capture");
+        assert_eq!(causes_to_show(&err), ["disk full"]);
     }
 
     #[test]

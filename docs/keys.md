@@ -140,6 +140,8 @@ After each change the status line names the task and what happened, such as `✓
 
 The selection stays on the task you were reading when the list is reordered or the window is resized. When the task leaves the list, the next one is selected.
 
+Keys are lower case, except <kbd>W</kbd>. Another capital letter does nothing, and the status line asks whether Caps Lock is on.
+
 With [`behavior.single_active`](configuration.md#all-settings) turned on, starting a task stops the other active tasks of the list in the same change, so one undo restarts them.
 
 ### Changed since 0.1.1

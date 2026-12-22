@@ -1,5 +1,5 @@
 //! Command-line interface: the clap definitions of every command and flag, and the validation of
-//! flag combinations clap cannot express itself ([`Cli::parse_validated`]).
+//! flag combinations clap cannot express itself ([`Cli::try_parse_validated_from`]).
 //!
 //! This module only parses; [`crate::run`] and [`crate::commands`] act on the result. The `///`
 //! comments on the clap types and their fields are the `--help` text users see, so edit them as
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::bail;
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
-use clap::error::ErrorKind;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
@@ -26,37 +26,95 @@ const GLOBAL: &str = "Global options";
 
 const TOP_LEVEL_EXAMPLES: &str = "\
 Examples:
-  taskvoice                                  Record from the microphone, review, commit
-  taskvoice --file memo.m4a                  Transcribe an existing recording instead
+  taskvoice                               Record, review and save a capture
+  taskvoice --file memo.m4a               Transcribe a recording instead
   taskvoice text \"email the reviewers by Friday\"
   taskvoice add \"Run ablation\" --due +3d --priority H
-  taskvoice meeting --title \"Weekly sync\"    Record a meeting; Enter stops it
-  taskvoice today                            Daily focus view
-  taskvoice retry --list                     Captures waiting after a failure
+  taskvoice meeting --title \"Weekly sync\" Record a meeting; Enter stops it
+  taskvoice today                         Your open tasks
+  taskvoice retry --list                  Captures waiting after a failure
 
-New here? `taskvoice init` configures the ASR and LLM servers; `taskvoice doctor` checks them.";
+New here? `taskvoice try` shows Review and undo on practice tasks. Then
+`taskvoice init` sets up your servers and `taskvoice doctor` checks them.
+`taskvoice COMMAND --help` shows a command's options and examples.";
+
+const TODAY_EXAMPLES: &str = "\
+Examples:
+  taskvoice today                  Tasks of this repository's project
+  taskvoice today --all            Tasks of every project
+  taskvoice today --plain          Print the list (also when redirected)
+
+Keys: ↑/↓ or k/j select · Enter details · s start or stop · d done
+  w wait 7 days · W wait 30 days · p priority · a note · e title
+  x then y delete · u undo · ? every key · Esc or q quit";
+
+const TRIAGE_EXAMPLES: &str = "\
+Examples:
+  taskvoice triage                     Tasks untouched for 14 days or more
+  taskvoice triage --stale-days 30     ... for 30 days or more
+  taskvoice triage --all               Across every project
+
+Keys: Enter or n keep · j next · k back · d done · s start · w/W wait 7/30 days
+  p priority · a note · e title · x then y delete · u undo · ? keys · q quit";
+
+const DONE_EXAMPLES: &str = "\
+Examples:
+  taskvoice done 12                     Task 12
+  taskvoice done tokenizer test         The task with both words; asks if unsure
+  taskvoice done tokenizer --all        Search every project
+  taskvoice done flaky --yes --first    The best full match, without asking";
+
+const UNDO_EXAMPLES: &str = "\
+Examples:
+  taskvoice undo --dry-run             What undoing the newest change would do
+  taskvoice undo                       Undo it; run again to go further back
+  taskvoice undo --skip-conflicts      Undo what can be, drop what conflicts
+
+Undo covers every project and tool (hotkey, agents): preview with --dry-run.";
+
+const ASK_EXAMPLES: &str = "\
+Examples:
+  taskvoice ask \"what is due this week?\"
+  taskvoice ask                              Speak the question
+  taskvoice ask --all \"what did I find about warm-up?\"
+  taskvoice ask --sources \"why did the baseline fail?\"";
+
+const FINDINGS_EXAMPLES: &str = "\
+Examples:
+  taskvoice findings                      The newest findings of this project
+  taskvoice findings lr warm-up           Findings with both words
+  taskvoice findings -t lora --since 7    Tagged lora, from the last 7 days
+  taskvoice findings --all -v             Every project, with notes";
+
+const NOTE_EXAMPLES: &str = "\
+Examples:
+  taskvoice note \"lr=1e-2 diverges on fp16\"
+  taskvoice note \"Warm-up stops the loss spikes\" -t training
+  taskvoice note \"Tokenizer drops the BOS token\" --ref src/tok.py:42";
 
 const RECORD_EXAMPLES: &str = "\
 Examples:
-  taskvoice record                           Record until Enter, then review and commit
-  taskvoice                                  The same: recording is the default command
-  taskvoice record --file memo.wav           Transcribe a saved recording instead
-  taskvoice record -i \"only deadlines\"       Steer the LLM for this capture
-  taskvoice record --yes                     Commit without review";
+  taskvoice record                      Record until Enter, review, then save
+  taskvoice                             The same: recording is the default
+  taskvoice record --file memo.wav      Transcribe a saved recording instead
+  taskvoice record -i \"only deadlines\"  Steer the LLM for this capture
+  taskvoice record --yes                Save without review";
 
 const MEETING_EXAMPLES: &str = "\
 Examples:
-  taskvoice meeting --title \"Weekly sync\" -a \"Ana,Ben\"   Record live; Enter stops
-  taskvoice meeting --system-audio                       Record a call: you and the computer
-  taskvoice meeting --file call.wav                      Summarize a recording
-  taskvoice meeting --transcript notes.txt --no-tasks    Summary only, no tasks
+  taskvoice meeting --title \"Weekly sync\"    Record live; Enter stops
+  taskvoice meeting --system-audio           Record a call (mic and computer)
+  taskvoice meeting --file call.wav          Summarize a recording
+  taskvoice meeting --transcript notes.txt   Summarize a transcript
+  taskvoice meeting -a \"Ana,Ben\" --no-tasks  Name attendees; no tasks
   taskvoice meeting list
   taskvoice meeting show latest
   taskvoice meeting reprocess latest --yes
   taskvoice meeting share latest -o notes.md
 
-The options above are for recording or processing a new meeting; options of `list`, `show`,
-`reprocess`, `share` and `delete` go after the subcommand (`taskvoice meeting list --all`).";
+The options above are for recording or processing a new meeting. Options of
+`list`, `show`, `reprocess`, `share` and `delete` go after the subcommand, as in
+`taskvoice meeting list --all`.";
 
 const TEXT_EXAMPLES: &str = "\
 Examples:
@@ -74,34 +132,35 @@ Examples:
 
 const TOGGLE_EXAMPLES: &str = "\
 Examples:
-  taskvoice toggle                 First press starts recording, second press saves it
-  taskvoice toggle -i \"deadlines\"  Instructions for the capture this press starts
-  taskvoice install hotkey         Bindings for skhd, Hammerspoon, Hyprland and Sway
+  taskvoice toggle                 Press once to record, again to save it
+  taskvoice toggle -i \"deadlines\"  Instructions for the capture it starts
+  taskvoice install hotkey         Hotkeys for skhd, Hammerspoon, Hyprland, Sway
 
-Hotkey captures are committed without review; `taskvoice undo` reverts the last one.";
+Hotkey captures are saved without review; `taskvoice undo` reverts the last one.";
 
 const RETRY_EXAMPLES: &str = "\
 Examples:
-  taskvoice retry --list             What is waiting (and why)
-  taskvoice retry                    Retry the newest saved capture
-  taskvoice retry <NAME> --yes       Retry one capture (file name or prefix) without review
-  taskvoice retry <NAME> --drop      Discard one";
+  taskvoice retry --list         What is waiting (and why)
+  taskvoice retry                Retry the newest saved capture
+  taskvoice retry <NAME> --yes   Retry one (file name or prefix) without review
+  taskvoice retry <NAME> --drop  Discard one";
 
 const INBOX_EXAMPLES: &str = "\
 Examples:
-  taskvoice inbox --list             What waits for review
-  taskvoice inbox                    Review the oldest capture
-  taskvoice inbox <NAME>             Review one capture (file name or prefix)
-  taskvoice inbox <NAME> --drop      Discard one
-  taskvoice toggle --inbox           Queue this hotkey capture instead of saving it";
+  taskvoice inbox --list         What waits for review
+  taskvoice inbox                Review the oldest capture
+  taskvoice inbox <NAME>         Review one capture (file name or prefix)
+  taskvoice inbox <NAME> --drop  Discard one
+  taskvoice toggle --inbox       Queue a hotkey capture instead of saving it";
 
 const IMPORT_EXAMPLES: &str = "\
 Examples:
-  taskvoice import ~/Sync/voice-memos        Queue new recordings for review
-  taskvoice import ~/Sync/voice-memos -p home   ... for project home
-  taskvoice import ~/Sync/voice-memos --json    What was imported, skipped or failed
+  taskvoice import ~/Sync/memos          Queue new recordings for review
+  taskvoice import ~/Sync/memos -p home  The same, for project home
+  taskvoice import ~/Sync/memos --json   What was imported, skipped or failed
 
-Each file is imported once; the folder is never changed. See docs/integrations.md.";
+Each file is imported once; the folder is never changed.
+See docs/integrations.md.";
 
 const MCP_EXAMPLES: &str = "\
 Examples:
@@ -112,37 +171,39 @@ Examples:
 const STATUS_EXAMPLES: &str = "\
 Examples:
   taskvoice status
-  taskvoice status --oneline --cooldown 60m   For a shell hook (`taskvoice install shell`)
+  taskvoice status --oneline --cooldown 60m  For `taskvoice install shell`
   taskvoice status --json";
 
 const PAUSE_EXAMPLES: &str = "\
 Examples:
   taskvoice pause \"Baseline passed. Next: compare the two tokenizer outputs\"
-  taskvoice resume                            The note, your task then and what changed since
-  taskvoice resume --clear                    Show the note once more and delete it
+  taskvoice resume          The note, your task then and what changed since
+  taskvoice resume --clear  Show the note once more and delete it
 
-The note stays in the state directory, readable only by you; nothing reads it but `resume`.";
+The note stays in the state directory, readable only by you; nothing reads it
+but `resume`.";
 
 const CONFIG_EXAMPLES: &str = "\
 Examples:
-  taskvoice config path                       Which file taskvoice reads
-  taskvoice config get llm.model              The value in effect (API keys are never shown)
+  taskvoice config path                      Which file taskvoice reads
+  taskvoice config get llm.model             The value in effect, keys hidden
   taskvoice config set llm.base_url http://localhost:8080/v1
   taskvoice config set vocabulary \"RoPE, FlashAttention-3\"
-  taskvoice config unset asr.timeout_secs     Back to the default
-  taskvoice config example > my-config.toml   Every setting, its default and a comment
+  taskvoice config unset asr.timeout_secs    Back to the default
+  taskvoice config example > my-config.toml  Every setting with its default
 
 `set` and `unset` change only that setting and keep the file's comments.";
 
 const TRUST_EXAMPLES: &str = "\
 Examples:
-  taskvoice trust                    Show this repository's text for your models and approve it
-  taskvoice trust ~/src/paper        The same for another repository
-  taskvoice trust --list             Every decision, and whether the text changed since
-  taskvoice trust --revoke           Stop sending it; interactive captures ask again
+  taskvoice trust              Approve this repository's text for your models
+  taskvoice trust ~/src/paper  The same for another repository
+  taskvoice trust --list       Every decision and whether the text changed
+  taskvoice trust --revoke     Stop sending it; interactive captures ask again
 
-Only `instructions` and `vocabulary` need approval: they are sent to your models. `project`,
-`tags` and the other settings in `.taskvoice.toml` apply without it.";
+Only `instructions` and `vocabulary` need approval: they are sent to your
+models. `project`, `tags` and the other settings in `.taskvoice.toml` apply
+without it.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -163,20 +224,22 @@ pub struct Cli {
     /// Never ask: commit proposed items without review, drop or delete without confirmation
     /// (`retry --drop`, `meeting delete`), and let `done` fail on an ambiguous match instead of prompting.
     /// A capture leaves out repository text you have not approved; `trust --yes` approves it.
-    #[arg(short = 'y', long, global = true, help_heading = GLOBAL)]
+    #[arg(short = 'y', long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub yes: bool,
 
     /// Disable animations and ANSI styling (clean line-oriented output). `ui.plain = true` in the
     /// config (or TASKVOICE_PLAIN=1) makes it permanent.
-    #[arg(long, global = true, help_heading = GLOBAL)]
+    #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub plain: bool,
 
-    /// Emit machine-readable JSON output where supported.
-    #[arg(long, global = true, help_heading = GLOBAL)]
+    /// Print the result as JSON on stdout instead of text. Every command whose help lists this
+    /// option has JSON output; `init`, `install`, `mcp`, `try`, `completions` and `man` do not.
+    #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub json: bool,
 
-    /// Optimize exit behavior for Kitty terminal overlays (respects ui.overlay_exit).
-    #[arg(long, global = true, help_heading = GLOBAL)]
+    /// Running in a Kitty overlay window (as `taskvoice install kitty` sets up): after success,
+    /// close it the way `ui.overlay_exit` says; after an error, keep it open until a key.
+    #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub overlay: bool,
 
     /// Override the detected Taskwarrior project name.
@@ -187,20 +250,21 @@ pub struct Cli {
         value_name = "PROJECT",
         value_parser = parse_project,
         conflicts_with = "no_project",
-        help_heading = GLOBAL
+        help_heading = GLOBAL,
+        hide_short_help = true
     )]
     pub project: Option<String>,
 
     /// Disable automatic Git repository project binding (record/operate globally).
-    #[arg(long, global = true, help_heading = GLOBAL)]
+    #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub no_project: bool,
 
     /// Suppress desktop and Kitty notifications.
-    #[arg(long, global = true, help_heading = GLOBAL)]
+    #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub no_notify: bool,
 
     /// Print per-stage latency breakdown after capture, ask, or meeting.
-    #[arg(long, global = true, help_heading = GLOBAL)]
+    #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub timings: bool,
 
     /// Path to an alternate taskvoice config.toml file.
@@ -210,7 +274,8 @@ pub struct Cli {
         value_name = "PATH",
         env = CONFIG_ENV,
         hide_env_values = true,
-        help_heading = GLOBAL
+        help_heading = GLOBAL,
+        hide_short_help = true
     )]
     pub config: Option<PathBuf>,
 
@@ -223,7 +288,8 @@ pub struct Cli {
         alias = "focus",
         global = true,
         value_name = "TEXT",
-        help_heading = GLOBAL
+        help_heading = GLOBAL,
+        hide_short_help = true
     )]
     pub instructions: Option<String>,
 
@@ -231,14 +297,14 @@ pub struct Cli {
     /// key rejected, timed out, or an unusable reply), save the words as one task anyway, as
     /// earlier versions did. Without it such a capture is kept for `taskvoice retry` and
     /// taskvoice exits with an error. For a meeting, finish with exit code 0 on a raw-only note.
-    #[arg(long, global = true, help_heading = GLOBAL)]
+    #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub allow_fallback: bool,
 
     /// Attach the clipboard's text to the new tasks of this capture as a `clipboard: …` note
     /// (bare `taskvoice`, `record`, `text`). It is read once when the capture starts, shown in
     /// Review and not sent to a model by the capture; at most 2000 characters are kept. Needs
     /// Review, so not with `--yes` (`--dry-run` shows it too).
-    #[arg(long, global = true, help_heading = GLOBAL)]
+    #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub clipboard: bool,
 
     /// Transcribe an existing audio file (any format your ASR server accepts) instead of
@@ -248,56 +314,88 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Command>,
+
+    /// What parsing changed in a value without an error, such as `-p "My Paper"` becoming project
+    /// `My-Paper`, as lines to show the user (see `normalization_notes`).
+    #[arg(skip)]
+    pub notes: Vec<String>,
 }
 
 // Variants are listed in the order `--help` shows them: setup, capture, review, reporting,
 // integration.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Set up the speech-to-text and LLM servers, the microphone and the finding tag
-    /// interactively.
+    /// Set up servers, microphone and finding tag, step by step.
+    ///
+    /// Asks for the speech-to-text and language model servers (it lists the ones running on
+    /// this computer and common providers, and tests the connection before saving), the
+    /// microphone and the finding tag, and writes the config file.
     Init,
 
-    /// Check the config, Taskwarrior, microphone, saved captures, hotkey worker and
-    /// integrations, and send a small test request to each server. A server you have not set
+    /// Check the config, servers, microphone and integrations.
+    ///
+    /// Checks the config, Taskwarrior, the microphone, saved captures, the hotkey worker and
+    /// integrations, and sends a small test request to each server. A server you have not set
     /// up is marked as optional instead of failing; each problem ends with a next step.
     Doctor(DoctorArgs),
 
-    /// Show or change settings in the config file, or print the example file.
+    /// Show or change settings, or print the example config file.
     #[command(after_help = CONFIG_EXAMPLES)]
     Config(ConfigArgs),
 
-    /// Approve, list or revoke the text a repository's `.taskvoice.toml` sends to your models.
+    /// Approve the text a repository's `.taskvoice.toml` sends to models.
+    ///
+    /// Approve, list or revoke the `instructions` and `vocabulary` a repository's
+    /// `.taskvoice.toml` sends to your models.
     #[command(after_help = TRUST_EXAMPLES)]
     Trust(TrustArgs),
 
+    /// Remember spellings, such as LoRA for what is heard as "Laura".
+    ///
     /// List, add or remove the spellings captures send with your vocabulary, such as `LoRA` for
     /// what speech-to-text hears as "Laura".
     #[command(after_help = SPELLINGS_EXAMPLES)]
     Spellings(SpellingsArgs),
 
-    /// Record a capture from the microphone, review it and commit it to Taskwarrior (the
-    /// default command).
+    /// Record a capture, review it and save it (the default command).
+    ///
+    /// Records from the microphone until you stop, transcribes and structures the words, shows
+    /// the proposed changes in Review and saves what you confirm to Taskwarrior.
     #[command(after_help = RECORD_EXAMPLES)]
     Record(RecordArgs),
 
-    /// Capture typed or piped text instead of speech, review it and commit it to Taskwarrior.
+    /// Capture typed or piped text instead of speech.
+    ///
+    /// The language model proposes changes from the text, Review shows them, and what you
+    /// confirm is saved to Taskwarrior.
     #[command(after_help = TEXT_EXAMPLES)]
     Text(TextArgs),
 
-    /// Record a meeting (or read an audio or transcript file) and turn it into a summary,
-    /// decisions and tasks.
+    /// Turn a meeting into a summary, decisions and tasks.
+    ///
+    /// Records a meeting (or reads an audio or transcript file) and turns it into a Markdown
+    /// note with a summary, decisions and proposed tasks.
     #[command(visible_alias = "meet", after_help = MEETING_EXAMPLES)]
     Meeting(MeetingArgs),
 
-    /// Add a task directly, without the LLM, under the current repo's project.
+    /// Add a task directly, without a model.
+    ///
+    /// The task goes under the current repository's project unless `--global` or `-p` says
+    /// otherwise, and is saved at once.
     #[command(after_help = ADD_EXAMPLES)]
     Add(QuickAddArgs),
 
-    /// Log a finding directly, without the LLM, under the current repo's project.
+    /// Log a finding directly, without a model.
+    ///
+    /// The finding goes under the current repository's project unless `--global` or `-p` says
+    /// otherwise, and is saved at once.
+    #[command(after_help = NOTE_EXAMPLES)]
     Note(QuickNoteArgs),
 
-    /// Start or stop a background capture from a global hotkey (committed without review).
+    /// Start or stop a hotkey capture (saved without review).
+    ///
+    /// Bind it to a global hotkey: the first press starts a background recording, the next
+    /// one stops it, and the capture is saved without Review (or queued in the inbox).
     #[command(after_help = TOGGLE_EXAMPLES)]
     Toggle(ToggleArgs),
 
@@ -305,74 +403,134 @@ pub enum Command {
     #[command(name = "_capture-worker", hide = true)]
     CaptureWorker(CaptureWorkerArgs),
 
-    /// Show your open tasks, active and overdue first, and act on them with single keys.
-    #[command(visible_alias = "focus")]
+    /// Your open tasks, with one-key actions.
+    ///
+    /// Shows your open tasks, active and overdue first, and acts on them with single keys. With
+    /// `--plain`, or with its output redirected, it prints a list instead.
+    #[command(visible_alias = "focus", after_help = TODAY_EXAMPLES)]
     Today(TodayArgs),
 
-    /// Go through stale open tasks one at a time: done, wait, change the priority, keep or drop.
+    /// Go through stale tasks one at a time.
+    ///
+    /// Shows one card per open task nobody touched for a while: done, wait, change the
+    /// priority, keep or drop it.
+    #[command(after_help = TRIAGE_EXAMPLES)]
     Triage(TriageArgs),
 
-    /// Complete a task by ID, UUID or words from its description (no LLM).
+    /// Complete a task by number, UUID or words (no model).
+    #[command(after_help = DONE_EXAMPLES)]
     Done(DoneArgs),
 
-    /// Undo the most recent change to your tasks, from any command or project; run again to go
-    /// further back.
+    /// Undo the newest change to your tasks; again to go further back.
+    ///
+    /// Undoes the most recent change from any command or project, including the hotkey and
+    /// coding agents. A task changed since is not overwritten: undo says why it stops.
+    #[command(after_help = UNDO_EXAMPLES)]
     Undo(UndoArgs),
 
-    /// Retry, list or drop captures that were saved after a failure or interruption.
+    /// Retry, list or drop captures saved after a failure.
+    ///
+    /// A capture is saved for `retry` when a server failed, the model could not structure it,
+    /// a write failed, or it was interrupted.
     #[command(after_help = RETRY_EXAMPLES)]
     Retry(RetryArgs),
 
-    /// Review captures queued for later (hotkey in inbox mode, `import`): list them, or open one
-    /// in Review. Nothing in the inbox has changed your tasks yet.
+    /// Review captures queued for later (hotkey, import).
+    ///
+    /// Lists the captures the hotkey in inbox mode and `import` queued, or opens one in Review.
+    /// Nothing in the inbox has changed your tasks yet.
     #[command(after_help = INBOX_EXAMPLES)]
     Inbox(InboxArgs),
 
-    /// Queue new audio files from a folder (a phone's synced voice memos) in the inbox, as
-    /// transcripts waiting for Review. Files are only read, each is imported once, and files
-    /// that may still be syncing wait for the next run.
+    /// Queue new recordings from a folder (phone memos) in the inbox.
+    ///
+    /// Transcribes new audio files from a folder (a phone's synced voice memos) into the inbox,
+    /// where they wait for Review. Files are only read, each is imported once, and files that
+    /// may still be syncing wait for the next run.
     #[command(after_help = IMPORT_EXAMPLES)]
     Import(ImportArgs),
 
     /// Ask a spoken or typed question about your tasks and findings.
+    #[command(after_help = ASK_EXAMPLES)]
     Ask(AskArgs),
 
-    /// List and search the findings of the current repo (or all projects with --all).
-    #[command(visible_alias = "notes")]
+    /// List and search findings.
+    ///
+    /// Lists the findings of the current repository (or of all projects with `--all`), newest
+    /// first, or those that contain every word searched for.
+    #[command(visible_alias = "notes", after_help = FINDINGS_EXAMPLES)]
     Findings(FindingsArgs),
 
-    /// Show a short task summary for the current repo (--oneline fits a shell hook).
+    /// A short task summary for this repository.
+    ///
+    /// `--oneline` fits a shell prompt hook (`taskvoice install shell`).
     #[command(after_help = STATUS_EXAMPLES)]
     Status(StatusArgs),
 
-    /// Print a Markdown digest of recently completed tasks and findings (--summarize adds an LLM
-    /// summary).
+    /// A Markdown digest of what was done and found.
+    ///
+    /// Prints recently completed tasks and findings as Markdown; `--summarize` adds a summary
+    /// written by the language model.
     Digest(DigestArgs),
 
-    /// Print a stand-up report: what was done since the last working day, today's active, due
-    /// and overdue tasks, and what is blocked (no LLM).
+    /// A stand-up report: done, due today and blocked (no model).
+    ///
+    /// Prints what was done since the last working day, today's active, due and overdue tasks,
+    /// and what is blocked.
     Standup(StandupArgs),
 
-    /// Show local latency stats for recent runs, stage by stage.
+    /// Latency stats for recent runs, stage by stage.
     Perf(PerfArgs),
 
-    /// Print a plain brief of open tasks and recent findings, for you or a coding agent.
+    /// A brief of open tasks and findings, for you or an agent.
     Context(ContextArgs),
 
-    /// Save a note on where you left off in this project before you switch to other work.
+    /// Note where you left off before switching to other work.
     #[command(after_help = PAUSE_EXAMPLES)]
     Pause(PauseArgs),
 
-    /// Show this project's pause note with the task you were on and what changed since.
+    /// Show the pause note and what changed since.
+    ///
+    /// Shows this project's pause note with the task you were on and what changed since.
     #[command(after_help = PAUSE_EXAMPLES)]
     Resume(ResumeArgs),
 
-    /// Run the MCP server that lets coding agents read and update your tasks and findings.
+    /// Run the MCP server for coding agents.
+    ///
+    /// Lets coding agents read and update your tasks and findings over stdio. Register it with
+    /// your agent (`taskvoice install claude`, `codex`, `gemini`, …).
     #[command(after_help = MCP_EXAMPLES)]
     Mcp(McpArgs),
 
-    /// Print or install integrations for terminals, your shell, global hotkeys or coding agents.
+    /// Propose findings from a coding agent's session (a hook runs it).
+    ///
+    /// Run by a coding agent's session-end hook (`taskvoice install claude-harvest` or
+    /// `codex-harvest`) with the hook's input on stdin. When `agents.harvest_sessions` is on, it
+    /// sends the end of the session's conversation to your LLM and queues the findings and tasks
+    /// it proposes in the inbox for Review; nothing reaches Taskwarrior before that. It returns
+    /// at once and notes in worker.log what it did.
+    #[command(after_help = HARVEST_EXAMPLES)]
+    Harvest(HarvestArgs),
+
+    /// Internal: the background worker `taskvoice harvest` starts.
+    #[command(name = "_harvest", hide = true)]
+    HarvestWorker(HarvestWorkerArgs),
+
+    /// Print or install hotkey, shell, terminal and agent setups.
+    ///
+    /// Prints the setup for a terminal, your shell, a global hotkey or a coding agent; with
+    /// `--apply`, where offered, writes it after showing what changes.
     Install(InstallArgs),
+
+    /// A short tour on practice tasks; needs no server.
+    ///
+    /// Shows Review, the receipt and undo on practice tasks in a temporary folder. No server is
+    /// used, nothing is sent, and your own tasks and settings are not touched.
+    Try,
+
+    /// Internal: the tour `taskvoice try` runs in its practice folder.
+    #[command(name = "_try-tour", hide = true)]
+    TryTour(TryTourArgs),
 
     /// Print the tab-completion script for a shell.
     ///
@@ -380,31 +538,57 @@ pub enum Command {
     #[command(after_help = COMPLETIONS_EXAMPLES)]
     Completions(CompletionsArgs),
 
-    /// Print the taskvoice(1) man page, or write a page for every command with --dir.
+    /// Print the man page, or write one per command.
+    ///
+    /// Prints the taskvoice(1) man page, or with `--dir` writes a page for every command.
     #[command(after_help = MAN_EXAMPLES)]
     Man(ManArgs),
 }
 
 const SPELLINGS_EXAMPLES: &str = "\
 Examples:
-  taskvoice spellings                              Every remembered spelling and where it applies
-  taskvoice spellings add LoRA --heard Laura       Use LoRA in this repository's captures
-  taskvoice spellings add PyTorch --global         Use PyTorch in every project
-  taskvoice spellings remove LoRA                  Forget the one for this project
+  taskvoice spellings                         Each spelling and where it applies
+  taskvoice spellings add LoRA --heard Laura  Use LoRA in this repository
+  taskvoice spellings add PyTorch --global    Use PyTorch in every project
+  taskvoice spellings remove LoRA             Forget the one for this project
 
-Spellings are kept in spellings.json in the state directory and sent only as vocabulary hints.
-`behavior.remember_spellings = false` stops using them without deleting them.";
+Spellings are kept in spellings.json in the state directory and sent only as
+vocabulary hints. `behavior.remember_spellings = false` stops using them
+without deleting them.";
+
+const HARVEST_EXAMPLES: &str = "\
+Examples:
+  taskvoice config set agents.harvest_sessions true   Allow it (off by default)
+  taskvoice install claude-harvest --apply            Add the Claude Code hook
+  taskvoice install codex-harvest                     Print the Codex hook
+  taskvoice inbox                                     Review what it proposed
+
+Only messages of you and the agent are sent, without tool calls or tool output.
+Known forms of keys and passwords are replaced; one written in prose is not.
+See docs/coding-agents.md.";
 
 const COMPLETIONS_EXAMPLES: &str = "\
 Examples:
-  taskvoice completions zsh > ~/.zfunc/_taskvoice     Then add ~/.zfunc to fpath before compinit
-  taskvoice completions bash > ~/.local/share/bash-completion/completions/taskvoice
-  taskvoice completions fish > ~/.config/fish/completions/taskvoice.fish";
+  taskvoice completions zsh > ~/.zfunc/_taskvoice
+  taskvoice completions bash \\
+    > ~/.local/share/bash-completion/completions/taskvoice
+  taskvoice completions fish > ~/.config/fish/completions/taskvoice.fish
+
+For zsh, add ~/.zfunc to fpath before compinit.";
 
 const MAN_EXAMPLES: &str = "\
 Examples:
-  taskvoice man --dir ~/.local/share/man/man1   Then `man taskvoice` or `man taskvoice-meeting`
-  taskvoice man > taskvoice.1";
+  taskvoice man --dir ~/.local/share/man/man1  One page per command
+  taskvoice man > taskvoice.1
+
+Then `man taskvoice` or `man taskvoice-meeting`.";
+
+#[derive(Debug, Args)]
+pub struct TryTourArgs {
+    /// The practice folder `taskvoice try` made; the tour refuses to run anywhere else.
+    #[arg(long, value_name = "DIR")]
+    pub dir: PathBuf,
+}
 
 #[derive(Debug, Args)]
 pub struct CompletionsArgs {
@@ -522,6 +706,12 @@ impl Command {
                 signals: Signals::Stop,
                 ..before_config
             },
+            // Waits for its tour and removes the practice folder however the tour ended.
+            Self::Try => CommandPolicy {
+                signals: Signals::HandledByCommand,
+                ..before_config
+            },
+            Self::TryTour(_) => CommandPolicy::WATCHED,
             Self::Record(_) | Self::Text(_) => CommandPolicy::CAPTURE,
             Self::Meeting(args) => match args.action {
                 None => CommandPolicy::CAPTURE,
@@ -570,6 +760,20 @@ impl Command {
             },
             Self::Mcp(_) => CommandPolicy {
                 signals: Signals::Shutdown,
+                ..CommandPolicy::PLAIN
+            },
+            // Run by an agent's hook: loads the config itself, so that one which does not load
+            // is noted in worker.log, starts the worker and returns.
+            Self::Harvest(_) => CommandPolicy {
+                detached: true,
+                prints_config_warnings: false,
+                ..before_config
+            },
+            // Sends the session's end and the repository's approved text to the model, detached.
+            Self::HarvestWorker(_) => CommandPolicy {
+                sends_repository_text: true,
+                detached: true,
+                prints_config_warnings: false,
                 ..CommandPolicy::PLAIN
             },
             Self::Findings(_)
@@ -628,7 +832,7 @@ pub struct MeetingArgs {
     pub output: Option<PathBuf>,
 
     /// Target audio chunk duration in seconds for chunked transcription (overrides config).
-    #[arg(long, value_name = "SECS")]
+    #[arg(long, value_name = "SECS", value_parser = parse_count_u64, allow_negative_numbers = true)]
     pub chunk_secs: Option<u64>,
 
     /// Disable live background transcription during recording (transcribe chunks after stopping).
@@ -664,22 +868,28 @@ pub struct MeetingArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum MeetingCommand {
-    /// List recorded meetings with ID, date, duration, project, title, and status.
+    /// List saved meetings with their date, title and status.
+    ///
+    /// Each row shows the meeting ID, date, duration, project, title and status.
     #[command(visible_alias = "ls")]
     List(MeetingListArgs),
 
-    /// Display a saved meeting summary (pass `latest` or an ID prefix).
+    /// Show a saved meeting's summary (`latest` or an ID prefix).
     Show(MeetingShowArgs),
 
-    /// Re-run ASR on any failed/untranscribed chunks and re-summarize a saved meeting session.
+    /// Transcribe failed chunks again and re-summarize a meeting.
+    ///
+    /// Speech-to-text runs again only on chunks that failed or were never transcribed; then the
+    /// saved meeting is summarized again.
     Reprocess(MeetingReprocessArgs),
 
-    /// Print a copy of a meeting's note to share, or write it to a local file. It leaves out the
-    /// transcript, bookmarks, meeting ID, warnings and task numbers, and shows your home folder as
-    /// `~`.
+    /// A copy of a meeting's note to share, on stdout or in a file.
+    ///
+    /// It leaves out the transcript, bookmarks, meeting ID, warnings and task numbers, and shows
+    /// your home folder as `~`.
     Share(MeetingShareArgs),
 
-    /// Delete a saved meeting session (and its stored audio chunks, if any).
+    /// Delete a saved meeting and its stored audio, if any.
     #[command(visible_alias = "rm")]
     Delete(MeetingDeleteArgs),
 }
@@ -691,7 +901,7 @@ pub struct MeetingListArgs {
     pub all: bool,
 
     /// Maximum number of recent meetings to display.
-    #[arg(short = 'n', long, default_value_t = 20)]
+    #[arg(short = 'n', long, default_value_t = 20, value_parser = parse_count, allow_negative_numbers = true)]
     pub limit: usize,
 }
 
@@ -889,7 +1099,7 @@ pub struct TriageArgs {
     pub all: bool,
 
     /// Minimum untouched age in days before a task enters triage.
-    #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
+    #[arg(long, default_value_t = 14, value_parser = parse_stale_days, allow_negative_numbers = true)]
     pub stale_days: u64,
 }
 
@@ -910,6 +1120,50 @@ pub struct DoneArgs {
     /// are missing, is never completed without asking.
     #[arg(long)]
     pub first: bool,
+}
+
+/// The coding agent whose session `taskvoice harvest` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HarvestAgent {
+    /// Claude Code (`SessionEnd` hook).
+    Claude,
+    /// OpenAI Codex (`SessionEnd` hook).
+    Codex,
+}
+
+impl HarvestAgent {
+    /// The agent's name for people.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    /// The value of `--agent`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct HarvestArgs {
+    /// The agent whose hook runs this.
+    #[arg(long, value_enum, value_name = "AGENT")]
+    pub agent: HarvestAgent,
+}
+
+#[derive(Debug, Args)]
+pub struct HarvestWorkerArgs {
+    #[arg(long, value_enum)]
+    pub agent: HarvestAgent,
+
+    /// The session's transcript, as the hook named it.
+    #[arg(long, value_name = "PATH")]
+    pub transcript: PathBuf,
 }
 
 /// Limits for `taskvoice mcp`, enforced on every call (not only by hiding tools).
@@ -1035,7 +1289,7 @@ pub struct FindingsArgs {
     pub all: bool,
 
     /// Maximum number of recent findings to display.
-    #[arg(short = 'n', long, default_value_t = 25)]
+    #[arg(short = 'n', long, default_value_t = 25, value_parser = parse_count, allow_negative_numbers = true)]
     pub limit: usize,
 }
 
@@ -1047,14 +1301,14 @@ pub struct StatusArgs {
 
     /// Stay silent when status was already shown for this repository within this window:
     /// `30s`, `60m`, `2h`, or a bare number of minutes (`30` = 30 minutes).
-    #[arg(long, value_name = "DURATION", value_parser = parse_cooldown_flag)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_cooldown_flag, allow_negative_numbers = true)]
     pub cooldown: Option<u64>,
 }
 
 #[derive(Debug, Args)]
 pub struct DigestArgs {
     /// Lookback window in days.
-    #[arg(long, default_value_t = 7, value_parser = parse_lookback)]
+    #[arg(long, default_value_t = 7, value_parser = parse_lookback, allow_negative_numbers = true)]
     pub since: u64,
 
     /// Include all projects instead of only the active repository.
@@ -1071,7 +1325,7 @@ pub struct DigestArgs {
 pub struct StandupArgs {
     /// Report what was done since this day instead of since the last working day: `YYYY-MM-DD`,
     /// `yesterday`, or a number of days ago (`3` or `3d`).
-    #[arg(long, value_name = "DAY", value_parser = parse_standup_since)]
+    #[arg(long, value_name = "DAY", value_parser = parse_standup_since, allow_negative_numbers = true)]
     pub since: Option<StandupSince>,
 
     /// Include all projects instead of only the active repository.
@@ -1098,6 +1352,9 @@ impl StandupSince {
 
 fn parse_standup_since(raw: &str) -> Result<StandupSince, String> {
     let raw = raw.trim();
+    if is_negative_number(raw.strip_suffix(['d', 'D']).unwrap_or(raw)) {
+        return Err(NEGATIVE.into());
+    }
     if raw.eq_ignore_ascii_case("yesterday") {
         return Ok(StandupSince::DaysAgo(1));
     }
@@ -1114,11 +1371,11 @@ fn parse_standup_since(raw: &str) -> Result<StandupSince, String> {
 #[derive(Debug, Args)]
 pub struct PerfArgs {
     /// Maximum records after applying --since (0 means no limit).
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = 50, value_parser = parse_count, allow_negative_numbers = true)]
     pub last: usize,
 
     /// Only include records from the last N days (0 starts at the current instant).
-    #[arg(long, value_name = "DAYS", value_parser = parse_lookback)]
+    #[arg(long, value_name = "DAYS", value_parser = parse_lookback, allow_negative_numbers = true)]
     pub since: Option<u64>,
 }
 
@@ -1230,7 +1487,9 @@ pub enum SpellingsCommand {
     /// List the remembered spellings and where each applies (the default).
     List,
 
-    /// Remember how a word is spelled, for captures in the current project (`-p` names another).
+    /// Remember how a word is spelled, for this project's captures.
+    ///
+    /// `-p` names another project; `--global` uses the spelling in every project.
     Add {
         /// The word as it should be written, for example `LoRA`.
         #[arg(value_name = "SPELLING")]
@@ -1245,7 +1504,9 @@ pub enum SpellingsCommand {
         global: bool,
     },
 
-    /// Forget a spelling remembered for the current project (`-p` names another).
+    /// Forget a spelling remembered for this project.
+    ///
+    /// `-p` names another project; `--global` forgets the one for every project.
     #[command(visible_alias = "rm")]
     Remove {
         /// The spelling to forget; letter case does not matter.
@@ -1266,20 +1527,25 @@ pub struct ConfigArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
-    /// Print the path of the config file taskvoice reads (`--config`, `TASKVOICE_CONFIG` or the
-    /// default), whether or not it exists yet.
+    /// Print the path of the config file taskvoice reads.
+    ///
+    /// That is `--config`, `TASKVOICE_CONFIG` or the default, whether or not the file exists yet.
     Path,
 
-    /// Print the value in effect of a setting such as `llm.model`, environment overrides
-    /// included, or of every setting. API keys are never shown.
+    /// Print the value in effect of one setting, or of all; never a key.
+    ///
+    /// For a setting such as `llm.model`, environment overrides included. API keys are never
+    /// shown.
     Get {
         /// The setting, as `table.key` (for example `asr.timeout_secs`), or `vocabulary`.
         #[arg(value_name = "SETTING")]
         setting: Option<String>,
     },
 
-    /// Change one setting in the config file, keeping its comments and other settings; creates
-    /// the file (readable only by you) when there is none.
+    /// Change one setting in the config file.
+    ///
+    /// Keeps the file's comments and other settings; creates the file (readable only by you)
+    /// when there is none.
     Set {
         /// The setting, as `table.key` (for example `llm.base_url`).
         #[arg(value_name = "SETTING")]
@@ -1297,10 +1563,14 @@ pub enum ConfigCommand {
         setting: String,
     },
 
-    /// Open the config file in `$VISUAL` or `$EDITOR` (`vi` by default), then check it.
+    /// Open the config file in your editor, then check it.
+    ///
+    /// The editor is `$VISUAL` or `$EDITOR` (`vi` by default).
     Edit,
 
-    /// Print the example config file: every setting with its default and a comment.
+    /// Print the example config file with every setting and its default.
+    ///
+    /// Each setting comes with a comment that explains it.
     Example,
 }
 
@@ -1319,7 +1589,7 @@ pub struct ContextArgs {
     pub no_findings: bool,
 
     /// Maximum number of recent findings to include.
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = 15, value_parser = parse_count, allow_negative_numbers = true)]
     pub findings_limit: usize,
 }
 
@@ -1456,6 +1726,9 @@ const COOLDOWN_FORMS: &str =
 
 /// Clap value parser for `status --cooldown`, in seconds.
 pub fn parse_cooldown_flag(raw: &str) -> Result<u64, String> {
+    if is_negative_number(raw) {
+        return Err(NEGATIVE.into());
+    }
     if raw.trim().is_empty() {
         return Err(format!("invalid duration ``: {COOLDOWN_FORMS}"));
     }
@@ -1486,10 +1759,49 @@ pub(crate) fn lookback_cutoff(days: u64) -> anyhow::Result<DateTime<Utc>> {
 }
 
 fn parse_lookback(raw: &str) -> Result<u64, String> {
+    if is_negative_number(raw) {
+        return Err(NEGATIVE.into());
+    }
     let days = raw
         .parse::<u64>()
         .map_err(|_| "expected a nonnegative number of days")?;
     lookback_cutoff(days).map_err(|err| err.to_string())?;
+    Ok(days)
+}
+
+/// The message for a negative number given to a flag that counts something. The flags accept
+/// negative numbers (`allow_negative_numbers`) only to say this, instead of clap's "unexpected
+/// argument '-1'".
+const NEGATIVE: &str = "must be 0 or more";
+
+fn is_negative_number(raw: &str) -> bool {
+    raw.trim()
+        .strip_prefix('-')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Clap value parser for a count: a whole number of 0 or more.
+fn parse_count(raw: &str) -> Result<usize, String> {
+    parse_count_u64(raw).and_then(|n| usize::try_from(n).map_err(|_| "is too large".to_string()))
+}
+
+/// [`parse_count`] for a `u64`.
+fn parse_count_u64(raw: &str) -> Result<u64, String> {
+    if is_negative_number(raw) {
+        return Err(NEGATIVE.into());
+    }
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| "expected a whole number of 0 or more".to_string())
+}
+
+/// Clap value parser for `triage --stale-days`: a count of days Taskwarrior's date filter can
+/// still subtract.
+fn parse_stale_days(raw: &str) -> Result<u64, String> {
+    let days = parse_count_u64(raw)?;
+    if days > i64::MAX as u64 {
+        return Err("is too large".into());
+    }
     Ok(days)
 }
 
@@ -1501,24 +1813,324 @@ fn parse_project(raw: &str) -> Result<String, String> {
     sanitize_project(raw).ok_or_else(|| "expected a valid Taskwarrior project name".to_string())
 }
 
-impl Cli {
-    /// Parse the process arguments like [`Parser::parse`], and also reject flag combinations
-    /// that clap cannot express (see `Cli::flag_problem`) with a usage error.
-    pub fn parse_validated() -> Self {
-        Self::try_parse_validated_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
-    }
+/// The top-level help lists the commands in these groups, in this order. Every visible command
+/// is in exactly one group (a test checks it), so a new command needs a place here.
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Capture",
+        &["record", "text", "toggle", "inbox", "import", "retry"],
+    ),
+    (
+        "Daily work",
+        &[
+            "today", "triage", "add", "note", "done", "undo", "ask", "findings", "status",
+            "digest", "standup", "pause", "resume",
+        ],
+    ),
+    ("Meetings", &["meeting"]),
+    (
+        "Setup & health",
+        &[
+            "try",
+            "init",
+            "doctor",
+            "config",
+            "trust",
+            "spellings",
+            "install",
+            "perf",
+            "completions",
+            "man",
+        ],
+    ),
+    ("Agents & scripting", &["mcp", "context", "harvest"]),
+];
 
-    /// [`Cli::parse_validated`] for an explicit argument list, returning the usage error.
+/// Every global option, by argument ID. A command's help lists only those its entry in
+/// [`GLOBALS_SHOWN`] names; the others are still accepted where they were (D9), only not listed.
+const GLOBAL_OPTIONS: &[&str] = &[
+    "yes",
+    "plain",
+    "json",
+    "overlay",
+    "project",
+    "no_project",
+    "no_notify",
+    "timings",
+    "config",
+    "instructions",
+    "allow_fallback",
+    "clipboard",
+];
+
+/// What a new capture uses: every global option.
+const CAPTURE_GLOBALS: &[&str] = GLOBAL_OPTIONS;
+/// What reprocessing saved words or a meeting uses: a capture's options but the clipboard.
+const REPROCESS_GLOBALS: &[&str] = &[
+    "yes",
+    "plain",
+    "json",
+    "overlay",
+    "project",
+    "no_project",
+    "no_notify",
+    "timings",
+    "config",
+    "instructions",
+    "allow_fallback",
+];
+/// What a command that lists or changes the tasks of a project uses.
+const PROJECT_GLOBALS: &[&str] = &["plain", "json", "project", "no_project", "config"];
+
+/// The global options each command's help lists, by command path (`meeting list`). A nested
+/// command without an entry lists its parent's. Every visible top-level command has an entry
+/// (a test checks it).
+const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
+    ("record", CAPTURE_GLOBALS),
+    ("text", CAPTURE_GLOBALS),
+    ("meeting", REPROCESS_GLOBALS),
+    ("meeting list", PROJECT_GLOBALS),
+    ("meeting show", &["plain", "json", "config"]),
+    ("meeting share", &["plain", "json", "config"]),
+    ("meeting delete", &["yes", "plain", "json", "config"]),
+    (
+        "toggle",
+        &[
+            "json",
+            "project",
+            "no_project",
+            "no_notify",
+            "config",
+            "instructions",
+            "allow_fallback",
+        ],
+    ),
+    ("retry", REPROCESS_GLOBALS),
+    ("inbox", REPROCESS_GLOBALS),
+    ("import", PROJECT_GLOBALS),
+    (
+        "today",
+        &[
+            "plain",
+            "json",
+            "overlay",
+            "project",
+            "no_project",
+            "config",
+        ],
+    ),
+    (
+        "triage",
+        &[
+            "plain",
+            "json",
+            "overlay",
+            "project",
+            "no_project",
+            "config",
+        ],
+    ),
+    ("add", PROJECT_GLOBALS),
+    ("note", PROJECT_GLOBALS),
+    (
+        "done",
+        &["yes", "plain", "json", "project", "no_project", "config"],
+    ),
+    ("undo", &["plain", "json", "config"]),
+    (
+        "ask",
+        &[
+            "plain",
+            "json",
+            "overlay",
+            "project",
+            "no_project",
+            "timings",
+            "config",
+        ],
+    ),
+    ("findings", PROJECT_GLOBALS),
+    ("status", PROJECT_GLOBALS),
+    ("digest", PROJECT_GLOBALS),
+    ("standup", PROJECT_GLOBALS),
+    ("pause", PROJECT_GLOBALS),
+    ("resume", PROJECT_GLOBALS),
+    ("context", PROJECT_GLOBALS),
+    ("spellings", PROJECT_GLOBALS),
+    ("perf", &["plain", "json", "config"]),
+    ("doctor", PROJECT_GLOBALS),
+    ("init", &["plain", "config"]),
+    ("config", &["plain", "json", "config"]),
+    ("trust", &["yes", "plain", "json"]),
+    ("install", &[]),
+    ("mcp", &["project", "no_project", "config"]),
+    ("harvest", &["project", "no_project", "config"]),
+    ("try", &["plain"]),
+    ("completions", &[]),
+    ("man", &[]),
+];
+
+/// The terminal width help is written for: the grouped command list and every example block
+/// are checked against it, so they never wrap in an 80-column terminal.
+#[cfg(test)]
+const HELP_WIDTH: usize = 80;
+
+/// The clap command of [`Cli`] with what the derive cannot express: the top-level help lists the
+/// commands by [`HELP_GROUPS`], and each command lists only the global options in
+/// [`GLOBALS_SHOWN`], all of which stay accepted. Parsing, `--help` and the man pages are made
+/// from it.
+pub(crate) fn command() -> clap::Command {
+    with_help_layout(Cli::command())
+}
+
+/// `cmd` (the derive's [`Cli`] command, adjusted) built, with the help layout of [`command`].
+pub(crate) fn with_help_layout(mut cmd: clap::Command) -> clap::Command {
+    // Global options reach the subcommands while the command is built; only then can each
+    // subcommand's copies be hidden.
+    cmd.build();
+    let paths: Vec<Vec<String>> = subcommand_paths(&cmd);
+    for path in paths {
+        let shown = globals_shown(&path);
+        let names: Vec<&str> = path.iter().map(String::as_str).collect();
+        let sub = subcommand_mut(&mut cmd, &names);
+        // `mut_args` keeps the arguments in place: the built command maps each flag to its
+        // position, which `mut_arg` (remove, then append) would leave pointing elsewhere.
+        *sub = std::mem::take(sub).mut_args(|arg| {
+            let id = arg.get_id().as_str();
+            if GLOBAL_OPTIONS.contains(&id) && !shown.contains(&id) {
+                arg.hide(true)
+            } else {
+                arg
+            }
+        });
+    }
+    let groups = grouped_commands(&cmd);
+    cmd.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}\nOptions:\n{{options}}{{after-help}}"
+    ))
+}
+
+/// The path of every visible subcommand, nested ones included (`["meeting", "list"]`).
+fn subcommand_paths(cmd: &clap::Command) -> Vec<Vec<String>> {
+    let mut paths = Vec::new();
+    for sub in cmd.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        if sub.get_name() == "help" {
+            continue;
+        }
+        let path = vec![sub.get_name().to_string()];
+        for mut nested in subcommand_paths(sub) {
+            nested.insert(0, path[0].clone());
+            paths.push(nested);
+        }
+        paths.push(path);
+    }
+    paths
+}
+
+/// The global options the help of the command at `path` lists: its entry in [`GLOBALS_SHOWN`],
+/// else its parent's.
+fn globals_shown(path: &[String]) -> &'static [&'static str] {
+    (1..=path.len())
+        .rev()
+        .find_map(|len| {
+            let key = path[..len].join(" ");
+            GLOBALS_SHOWN
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, shown)| *shown)
+        })
+        .unwrap_or(GLOBAL_OPTIONS)
+}
+
+/// The command list of the top-level help: one heading per [`HELP_GROUPS`] entry, then a row
+/// per command with its summary and visible aliases.
+fn grouped_commands(cmd: &clap::Command) -> String {
+    let width = HELP_GROUPS
+        .iter()
+        .flat_map(|(_, names)| names.iter())
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for (heading, names) in HELP_GROUPS {
+        out.push_str(&format!("{heading}:\n"));
+        for name in *names {
+            let Some(sub) = cmd.find_subcommand(name) else {
+                continue;
+            };
+            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+            let aliases: Vec<&str> = sub.get_visible_aliases().collect();
+            let aliases = if aliases.is_empty() {
+                String::new()
+            } else {
+                format!(" [alias: {}]", aliases.join(", "))
+            };
+            out.push_str(&format!("  {name:<width$}  {about}{aliases}\n"));
+        }
+        out.push('\n');
+    }
+    out.pop();
+    out
+}
+
+/// A conflict's usage line names only some of the options given (`taskvoice meeting
+/// --system-audio --config <PATH>` for `meeting --system-audio --file x.wav`, `--config` coming
+/// from the environment). Show the usage of the command the arguments name instead.
+fn with_general_usage(
+    mut err: clap::Error,
+    cmd: &mut clap::Command,
+    args: &[OsString],
+) -> clap::Error {
+    if err.kind() != ErrorKind::ArgumentConflict {
+        return err;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for word in args.iter().skip(1).filter_map(|arg| arg.to_str()) {
+        if word == "--" {
+            break;
+        }
+        let path: Vec<&str> = names.iter().map(String::as_str).collect();
+        let found = subcommand_mut(cmd, &path)
+            .find_subcommand(word)
+            .filter(|sub| !sub.is_hide_set())
+            .map(|sub| sub.get_name().to_string());
+        names.extend(found);
+    }
+    let path: Vec<&str> = names.iter().map(String::as_str).collect();
+    let usage = subcommand_mut(cmd, &path).render_usage();
+    err.insert(ContextKind::Usage, ContextValue::StyledStr(usage));
+    err
+}
+
+impl Cli {
+    /// Parse `args` like [`Parser::try_parse_from`], and also reject flag combinations that clap
+    /// cannot express (see `Cli::flag_problem`) with a usage error. [`crate::parse_command_line`]
+    /// parses the process arguments with it.
     pub fn try_parse_validated_from<I, T>(args: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        let mut cmd = Self::command();
-        let matches = cmd
-            .try_get_matches_from_mut(args)
-            .map_err(|err| explain_empty_config_env(err, &mut cmd))?;
-        let cli = Self::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let mut cmd = command();
+        let matches = match cmd.try_get_matches_from_mut(&args) {
+            Ok(matches) => matches,
+            Err(err) if suggests_hidden_alias(&err) => {
+                // `--focus` stays accepted for older scripts, but suggesting it for a typo
+                // (`today --bogus`) names a flag the help does not show, with a usage line for
+                // `--instructions`. Parse again without it for the error to show.
+                let mut without = with_help_layout(
+                    Self::command().mut_arg("instructions", |arg| arg.alias(None)),
+                );
+                return Err(without.try_get_matches_from_mut(&args).err().unwrap_or(err));
+            }
+            Err(err) => {
+                let err = with_general_usage(err, &mut cmd, &args);
+                return Err(explain_empty_config_env(err, &mut cmd));
+            }
+        };
+        let mut cli = Self::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
+        cli.notes = normalization_notes(&matches);
         if let Some(problem) = cli.flag_problem(&matches) {
             // Show the usage of the (sub)command the problem was found in.
             let mut names = Vec::new();
@@ -1718,6 +2330,148 @@ fn command_path(matches: &ArgMatches) -> String {
     } else {
         names.join(" ")
     }
+}
+
+/// Whether clap suggests `--focus`, the hidden alias of `-i/--instructions` kept for scripts
+/// written for 0.1.1, for an argument it does not know.
+fn suggests_hidden_alias(err: &clap::Error) -> bool {
+    err.kind() == ErrorKind::UnknownArgument
+        && matches!(
+            err.get(ContextKind::SuggestedArg),
+            Some(ContextValue::String(suggested)) if suggested.starts_with("--focus")
+        )
+}
+
+/// The values parsing changed without an error, described for the user: a project or tag with
+/// spaces, capitals or a leading `+` is saved in the form Taskwarrior takes, and saying so keeps
+/// `-p "My Paper"` from silently becoming project `My-Paper`.
+fn normalization_notes(matches: &ArgMatches) -> Vec<String> {
+    // (argument ID, global, what it names, its value parser, the part not worth a note)
+    type Check = (
+        &'static str,
+        bool,
+        &'static str,
+        fn(&str) -> Option<String>,
+        fn(&str) -> &str,
+    );
+    const CHECKS: [Check; 4] = [
+        ("project", true, "project", sanitize_project, str::trim),
+        (
+            "lock_project",
+            false,
+            "project",
+            sanitize_project,
+            str::trim,
+        ),
+        ("tags", false, "tag", sanitize_tag, tag_as_typed),
+        ("tag", false, "tag", sanitize_tag, tag_as_typed),
+    ];
+    fn tag_as_typed(raw: &str) -> &str {
+        raw.trim().trim_start_matches(['+', '#'])
+    }
+    let mut notes = Vec::new();
+    let mut level = Some(matches);
+    while let Some(current) = level {
+        let root = std::ptr::eq(current, matches);
+        for (id, global, noun, sanitize, as_typed) in CHECKS {
+            // Clap copies a global flag's value to every level: read it once, at the top.
+            if (global && !root)
+                || !current.ids().any(|known| known.as_str() == id)
+                || current.value_source(id) != Some(ValueSource::CommandLine)
+            {
+                continue;
+            }
+            let Ok(Some(raw)) = current.try_get_raw(id) else {
+                continue;
+            };
+            for raw in raw.filter_map(|value| value.to_str()) {
+                if let Some(saved) = sanitize(raw)
+                    && saved != as_typed(raw)
+                {
+                    notes.push(format!("{noun} `{}` is saved as `{saved}`", raw.trim()));
+                }
+            }
+        }
+        level = current.subcommand().map(|(_, sub)| sub);
+    }
+    notes.dedup();
+    notes
+}
+
+/// Words typed where a command belongs, such as `taskvoice "send the draft tomorrow"`, which
+/// were most likely meant for `taskvoice text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FreeText {
+    /// The words as one line, for the question and the hint.
+    pub(crate) text: String,
+    /// The same command line with `text` in front of the words.
+    pub(crate) as_text_command: Vec<OsString>,
+}
+
+impl FreeText {
+    /// `err` with a tip naming the `taskvoice text` command that captures these words, for when
+    /// there is no terminal to ask on.
+    pub(crate) fn with_hint(&self, mut err: clap::Error) -> clap::Error {
+        let tip = format!(
+            "to turn these words into tasks, run `taskvoice text {}`",
+            shell_word(&crate::ui::sanitize_display_text(&self.text))
+        );
+        err.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(vec![tip.into()]),
+        );
+        err
+    }
+}
+
+/// `text` as one shell word: unchanged when the shell would read it so, else in single quotes.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-+@%,:=".contains(c));
+    if plain {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// The free text in `args` that `err` (from parsing `args`) refused as an unknown command, or
+/// `None` when it is a mistyped command: clap suggested a command, the word stands alone, or it
+/// starts a list of flags. A sentence in one argument (it has a space) counts, as do three or
+/// more plain words.
+pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText> {
+    if err.kind() != ErrorKind::InvalidSubcommand
+        || err.get(ContextKind::SuggestedSubcommand).is_some()
+    {
+        return None;
+    }
+    let Some(ContextValue::String(first)) = err.get(ContextKind::InvalidSubcommand) else {
+        return None;
+    };
+    let at = args
+        .iter()
+        .skip(1)
+        .position(|arg| arg.to_str() == Some(first.as_str()))?
+        + 1;
+    let words: Vec<&str> = args[at..].iter().map_while(|arg| arg.to_str()).collect();
+    let plain_words = words
+        .iter()
+        .take_while(|word| !word.starts_with('-'))
+        .count();
+    let sentence = first.trim().contains(char::is_whitespace);
+    if !sentence && plain_words < 3 {
+        return None;
+    }
+    let text = words[..plain_words.max(1)].join(" ");
+    let mut as_text_command = args[..at].to_vec();
+    as_text_command.push("text".into());
+    as_text_command.extend_from_slice(&args[at..]);
+    Some(FreeText {
+        text,
+        as_text_command,
+    })
 }
 
 /// The flags declared by `A` itself (not global ones) that were given on the command line, as
@@ -2015,7 +2769,10 @@ mod tests {
         prefix: &mut Vec<String>,
         out: &mut Vec<Vec<String>>,
     ) {
-        for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+        for sub in cmd
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        {
             prefix.push(sub.get_name().to_string());
             out.push(prefix.clone());
             all_command_paths(sub, prefix, out);
@@ -2024,47 +2781,189 @@ mod tests {
     }
 
     #[test]
-    fn help_describes_the_default_command_examples_and_global_options() {
-        let top = Cli::command().render_help().to_string();
+    fn help_groups_the_commands_and_fits_80_columns() {
+        let top = command().render_help().to_string();
         assert!(
             top.contains("without a command to record from the microphone"),
             "{top}"
         );
         assert!(top.contains("Examples:"), "{top}");
-        assert!(top.contains("Global options:"), "{top}");
-        // Setup commands come first.
-        let pos = |name: &str| {
-            top.find(&format!("\n  {name} "))
-                .unwrap_or_else(|| panic!("`{name}` missing from help: {top}"))
-        };
-        assert!(pos("init") < pos("record"));
-        assert!(pos("record") < pos("today"));
-        assert!(pos("today") < pos("status"));
-        assert!(pos("status") < pos("install"));
+        let headings: Vec<usize> = HELP_GROUPS
+            .iter()
+            .map(|(heading, _)| {
+                top.find(&format!("\n{heading}:\n"))
+                    .unwrap_or_else(|| panic!("`{heading}` missing: {top}"))
+            })
+            .collect();
+        assert!(headings.is_sorted(), "{top}");
+        assert!(top.find("try ") < top.find("init "), "the tour comes first");
+        // The short help leaves the global options to `--help`.
+        assert!(!top.contains("--json"), "{top}");
+        assert!(command().render_long_help().to_string().contains("--json"));
+        for line in grouped_commands(&command()).lines() {
+            assert!(line.chars().count() <= HELP_WIDTH, "{line:?}");
+        }
 
+        // Every command lists its own examples within the width, and the commands people look
+        // up first have some.
         let mut paths = Vec::new();
-        all_command_paths(&Cli::command(), &mut Vec::new(), &mut paths);
+        all_command_paths(&command(), &mut Vec::new(), &mut paths);
         assert!(paths.len() > 20, "{paths:?}");
-        for path in paths {
+        let mut cmd = command();
+        for path in &paths {
+            let names: Vec<&str> = path.iter().map(String::as_str).collect();
+            let sub = subcommand_mut(&mut cmd, &names);
+            for text in [sub.get_after_help(), sub.get_after_long_help()]
+                .into_iter()
+                .flatten()
+            {
+                for line in text.to_string().lines() {
+                    assert!(line.chars().count() <= HELP_WIDTH, "{path:?}: {line:?}");
+                }
+            }
+        }
+        for line in TOP_LEVEL_EXAMPLES.lines() {
+            assert!(line.chars().count() <= HELP_WIDTH, "{line:?}");
+        }
+        for name in [
+            "record", "text", "add", "note", "meeting", "toggle", "retry", "status", "today",
+            "triage", "done", "undo", "ask", "findings", "mcp",
+        ] {
+            let help = subcommand_mut(&mut cmd, &[name]).render_help().to_string();
+            assert!(help.contains("Examples:"), "`{name}` help has no examples");
+        }
+        // A command's own subcommands fit one row each in an 80-column terminal.
+        for path in &paths {
+            let names: Vec<&str> = path.iter().map(String::as_str).collect();
+            let sub = subcommand_mut(&mut cmd, &names);
+            if sub.get_subcommands().next().is_none() {
+                continue;
+            }
+            let mut sub = sub.clone().term_width(HELP_WIDTH);
+            let help = sub.render_help().to_string();
+            let rows = help.split("Commands:\n").nth(1).unwrap_or_default();
+            for row in rows.lines().take_while(|row| !row.is_empty()) {
+                assert!(!row.starts_with("   "), "{path:?} wraps: {help}");
+            }
+        }
+        let today = subcommand_mut(&mut cmd, &["today"])
+            .render_help()
+            .to_string();
+        assert!(
+            today.contains("Keys:") && today.contains("u undo"),
+            "{today}"
+        );
+    }
+
+    /// UX-40: every visible command has a place in the top-level help and an entry saying which
+    /// global options its help lists; the tables name only commands and options that exist.
+    #[test]
+    fn the_help_tables_cover_every_command_and_option() {
+        let cmd = command();
+        let visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .map(clap::Command::get_name)
+            .collect();
+        for name in &visible {
+            let groups = HELP_GROUPS
+                .iter()
+                .filter(|(_, names)| names.contains(name))
+                .count();
+            assert_eq!(groups, 1, "`{name}` must be in exactly one help group");
+            assert!(
+                GLOBALS_SHOWN.iter().any(|(path, _)| path == name),
+                "`{name}` needs an entry in GLOBALS_SHOWN"
+            );
+        }
+        for (_, names) in HELP_GROUPS {
+            for name in *names {
+                assert!(visible.contains(name), "no command `{name}`");
+            }
+        }
+        for (path, shown) in GLOBALS_SHOWN {
+            let names: Vec<&str> = path.split(' ').collect();
+            let mut cmd = command();
+            assert_eq!(
+                subcommand_mut(&mut cmd, &names).get_name(),
+                names[names.len() - 1]
+            );
+            for id in *shown {
+                assert!(
+                    GLOBAL_OPTIONS.contains(id),
+                    "{path}: no global option `{id}`"
+                );
+            }
+        }
+        let globals: Vec<String> = Cli::command()
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .map(|arg| arg.get_id().to_string())
+            .collect();
+        assert_eq!(globals, GLOBAL_OPTIONS);
+    }
+
+    /// DX-31 and D9: a command's long help lists only the global options it uses, and leaving
+    /// the others out of the help changes no parse: every global option on every command parses
+    /// (or is refused) exactly as the derive's own command does.
+    #[test]
+    fn each_command_lists_its_global_options_and_still_accepts_the_others() {
+        let mut paths = Vec::new();
+        all_command_paths(&command(), &mut Vec::new(), &mut paths);
+        let flag = |id: &str| -> Vec<String> {
+            match id {
+                "project" => vec!["--project".into(), "paper".into()],
+                "config" => vec!["--config".into(), "/tmp/taskvoice-test.toml".into()],
+                "instructions" => vec!["--instructions".into(), "be brief".into()],
+                other => vec![format!("--{}", other.replace('_', "-"))],
+            }
+        };
+        for path in &paths {
+            let shown = globals_shown(path);
             let mut args = vec!["taskvoice".to_string()];
             args.extend(path.iter().cloned());
             args.push("--help".to_string());
-            let err = Cli::try_parse_from(&args).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::DisplayHelp, "{path:?}");
-            let help = err.to_string();
-            assert!(help.contains("Global options:"), "{path:?}: {help}");
-        }
-
-        for name in [
-            "record", "text", "add", "meeting", "toggle", "retry", "status",
-        ] {
-            let mut cmd = Cli::command();
-            let help = cmd
-                .find_subcommand_mut(name)
-                .unwrap()
-                .render_help()
+            let help = command()
+                .try_get_matches_from(&args)
+                .unwrap_err()
                 .to_string();
-            assert!(help.contains("Examples:"), "`{name}` help has no examples");
+            for id in GLOBAL_OPTIONS {
+                let long = flag(id)[0].clone();
+                assert_eq!(
+                    help.contains(&format!("{long}\n")) || help.contains(&format!("{long} ")),
+                    shown.contains(id),
+                    "{path:?} {long}: {help}"
+                );
+                let mut with_flag = vec!["taskvoice".to_string()];
+                with_flag.extend(path.iter().cloned());
+                with_flag.extend(flag(id));
+                let ours = command().try_get_matches_from(&with_flag).map(|_| ());
+                let derived = Cli::command().try_get_matches_from(&with_flag).map(|_| ());
+                assert_eq!(
+                    ours.map_err(|err| err.kind()),
+                    derived.map_err(|err| err.kind()),
+                    "{with_flag:?}"
+                );
+            }
+        }
+    }
+
+    /// UX-9: a conflict names the usage of the command typed, not just the first option given.
+    #[test]
+    fn a_conflict_shows_the_usage_of_the_command_given() {
+        for (args, usage) in [
+            (
+                &["taskvoice", "meeting", "--system-audio", "--file", "x.wav"][..],
+                "Usage: taskvoice meeting [OPTIONS] [COMMAND]",
+            ),
+            (
+                &["taskvoice", "-p", "a", "--no-project", "today"],
+                "Usage: taskvoice today [OPTIONS]",
+            ),
+        ] {
+            let err = Cli::try_parse_validated_from(args).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+            assert!(err.to_string().contains(usage), "{err}");
         }
     }
 
@@ -2085,10 +2984,135 @@ mod tests {
     }
 
     #[test]
-    fn no_command_or_alias_is_hidden_except_the_internal_worker() {
+    fn a_typo_never_suggests_the_hidden_focus_flag_which_still_parses() {
+        let err = rejection(&["today", "--bogus"]);
+        assert!(!err.contains("--focus"), "{err}");
+        assert!(!err.contains("--instructions"), "{err}");
+        assert!(err.contains("Usage: taskvoice today"), "{err}");
+        assert_eq!(parse(&["today", "--bogus"]).unwrap_err().exit_code(), 2);
+        // Scripts written for 0.1.1 keep working.
+        let cli = parse(&["text", "--focus", "only bugs", "fix crash"]).unwrap();
+        assert_eq!(cli.instructions.as_deref(), Some("only bugs"));
+        // Other suggestions stay.
+        let err = rejection(&["findings", "--verbos"]);
+        assert!(err.contains("--verbose"), "{err}");
+    }
+
+    #[test]
+    fn negative_counts_name_the_rule_instead_of_an_unexpected_argument() {
+        for args in [
+            &["triage", "--stale-days", "-1"][..],
+            &["findings", "-n", "-3"],
+            &["meeting", "list", "--limit", "-1"],
+            &["perf", "--last", "-1"],
+            &["perf", "--since", "-2"],
+            &["digest", "--since", "-7"],
+            &["context", "--findings-limit", "-1"],
+            &["standup", "--since", "-3"],
+            &["status", "--cooldown", "-5"],
+            &["meeting", "--chunk-secs", "-30"],
+        ] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+            let err = err.to_string();
+            assert!(err.contains("must be 0 or more"), "{args:?}: {err}");
+            assert!(!err.contains("unexpected argument"), "{args:?}: {err}");
+        }
+        let err = rejection(&["triage", "--stale-days", "soon"]);
+        assert!(err.contains("whole number"), "{err}");
+        match parse(&["triage", "--stale-days", "0"]).unwrap().command {
+            Some(Command::Triage(args)) => assert_eq!(args.stale_days, 0),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_project_or_tag_saved_in_another_form_is_reported() {
+        let cli = parse(&[
+            "add",
+            "-p",
+            "My Paper",
+            "x",
+            "-t",
+            "Deep Learning",
+            "-t",
+            "+gpu",
+        ])
+        .unwrap();
+        assert_eq!(cli.project.as_deref(), Some("My-Paper"));
+        assert_eq!(
+            cli.notes,
+            [
+                "project `My Paper` is saved as `My-Paper`",
+                "tag `Deep Learning` is saved as `deep_learning`",
+            ]
+        );
+        // Given after the command, a global flag is reported once.
+        let cli = parse(&["status", "--project", "a b"]).unwrap();
+        assert_eq!(cli.notes, ["project `a b` is saved as `a-b`"]);
+        let cli = parse(&["mcp", "--lock-project", "Team X"]).unwrap();
+        assert_eq!(cli.notes, ["project `Team X` is saved as `Team-X`"]);
+        for args in [
+            &["add", "x", "-p", "paper.ablation", "-t", "gpu"][..],
+            &["findings", "-t", "#opt"],
+            &["today"],
+        ] {
+            assert!(parse(args).unwrap().notes.is_empty(), "{args:?}");
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        std::iter::once("taskvoice")
+            .chain(list.iter().copied())
+            .map(OsString::from)
+            .collect()
+    }
+
+    fn free_text_of(list: &[&str]) -> Option<FreeText> {
+        let args = args(list);
+        let err = Cli::try_parse_validated_from(&args).unwrap_err();
+        free_text(&err, &args)
+    }
+
+    #[test]
+    fn a_sentence_where_a_command_belongs_is_free_text_and_a_typo_is_not() {
+        let found = free_text_of(&["send the draft tomorrow"]).unwrap();
+        assert_eq!(found.text, "send the draft tomorrow");
+        let cli = Cli::try_parse_validated_from(&found.as_text_command).unwrap();
+        match cli.command {
+            Some(Command::Text(args)) => assert_eq!(args.input, ["send the draft tomorrow"]),
+            other => panic!("{other:?}"),
+        }
+
+        // Global flags before it stay; three plain words count as a sentence too.
+        let found = free_text_of(&["-p", "paper", "email", "the", "reviewers"]).unwrap();
+        assert_eq!(found.text, "email the reviewers");
+        let cli = Cli::try_parse_validated_from(&found.as_text_command).unwrap();
+        assert_eq!(cli.project.as_deref(), Some("paper"));
+        assert!(matches!(cli.command, Some(Command::Text(_))));
+
+        // A mistyped command keeps clap's suggestion and is never sent anywhere.
+        for typo in [
+            &["tody"][..],
+            &["tody", "--all"],
+            &["standpu"],
+            &["fidnings", "lr", "diverged"],
+            &["xyz"],
+            &["xyz", "abc"],
+        ] {
+            assert_eq!(free_text_of(typo), None, "{typo:?}");
+        }
+        let err = Cli::try_parse_validated_from(args(&["tody"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'today'"), "{err}");
+    }
+
+    #[test]
+    fn no_command_or_alias_is_hidden_except_the_internal_ones() {
         fn check(cmd: &clap::Command) {
             for sub in cmd.get_subcommands() {
-                if sub.get_name() == "_capture-worker" {
+                if ["_capture-worker", "_try-tour", "_harvest"].contains(&sub.get_name()) {
                     assert!(sub.is_hide_set());
                     continue;
                 }
@@ -2102,6 +3126,6 @@ mod tests {
                 check(sub);
             }
         }
-        check(&Cli::command());
+        check(&command());
     }
 }

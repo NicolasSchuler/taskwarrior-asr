@@ -128,7 +128,7 @@ pub use crate::http::ConnectFailure;
 pub use crate::llm::LlmError;
 pub use crate::notify::{error_notification_body, send_notification};
 pub use crate::state::format::NewerFormat;
-pub use crate::taskwarrior::TaskwarriorError;
+pub use crate::taskwarrior::{TaskwarriorError, UnavailableTarget};
 pub use crate::ui::overlay::handle_overlay_error;
 pub use crate::ui::{sanitize_display_text, style};
 
@@ -161,7 +161,7 @@ pub mod testing {
 use application::{CaptureOutput, CaptureRequest, OutputMode};
 
 use crate::cli::{Command, CommandPolicy, Signals};
-use crate::config::{Config, state_dir};
+use crate::config::{Config, LoadedConfig, state_dir};
 use crate::context::resolve_context;
 use crate::doctor::DoctorOptions;
 use crate::mcp::{McpOptions, McpServer};
@@ -178,8 +178,59 @@ use application::questions::run_ask_flow;
 use application::require_confirmation_possible;
 use application::retry::run_retry_flow;
 use std::env;
-use std::io::{self, Write};
+use std::ffi::OsString;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+
+/// Parse the process arguments, or end the process with clap's usage error (exit code 2) or
+/// output (`--help`, `--version`). Words typed where a command belongs (`taskvoice "send the
+/// draft tomorrow"`) go to `taskvoice text` once the user agrees on a terminal; without one they
+/// stay a usage error, with a tip naming that command. A mistyped command keeps clap's
+/// suggestion and is never sent to a model.
+pub fn parse_command_line() -> Cli {
+    let args: Vec<OsString> = env::args_os().collect();
+    let err = match Cli::try_parse_validated_from(&args) {
+        Ok(cli) => return cli,
+        Err(err) => err,
+    };
+    let Some(free) = cli::free_text(&err, &args) else {
+        err.exit()
+    };
+    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+        free.with_hint(err).exit()
+    }
+    match ask_to_capture_free_text(&free.text) {
+        Ok(true) => {
+            Cli::try_parse_validated_from(&free.as_text_command).unwrap_or_else(|err| err.exit())
+        }
+        _ => {
+            eprintln!("Nothing was captured; `taskvoice --help` lists the commands.");
+            std::process::exit(2)
+        }
+    }
+}
+
+/// Ask whether `text`, typed where a command belongs, should be captured with `taskvoice text`.
+/// Enter or yes agrees; anything else, the end of input or a closed terminal declines.
+fn ask_to_capture_free_text(text: &str) -> io::Result<bool> {
+    let mut err = io::stderr().lock();
+    write!(
+        err,
+        "\"{}\" is not a command. Turn it into tasks with `taskvoice text`? [Y/n] ",
+        sanitize_display_text(text)
+    )?;
+    err.flush()?;
+    drop(err);
+    let answer = ui::input::read_prompt_line()?;
+    if answer.is_empty() {
+        eprintln!();
+        return Ok(false);
+    }
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    ))
+}
 
 /// Run the command `cli` describes. `notify_out` receives whether notifications are enabled
 /// (config and `--no-notify`), so the caller can notify about an error the same way.
@@ -189,239 +240,367 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     shutdown::begin_run();
     let policy = cli.policy();
     if policy.before_config {
+        report_notes(&cli, UiContext::detect(cli.plain, cli.json, false));
         return run_before_config(&cli, policy.signals).await;
     }
 
-    let loaded = Config::load(cli.config.as_deref())?;
-    let mut cfg = loaded.config;
-    if cli.no_project {
-        cfg.behavior.auto_detect_repo = false;
-    }
-    let state = state_dir()?;
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let plain = cli.plain || cfg.ui.plain;
-    let ui = UiContext::detect(plain, cli.json, cfg.ui.animations);
-    let mode = OutputMode {
-        plain,
-        ..OutputMode::of(&cli)
-    };
-    report_config_warnings(&loaded.warnings, &cli, &state, ui);
-    let notify_enabled = cfg.behavior.notify && !cli.no_notify;
-    *notify_out = notify_enabled;
-
+    let session = Session::start(&cli, Config::load(cli.config.as_deref())?, pressed_at)?;
+    *notify_out = session.output.notify_enabled;
     let sigterm_rx =
         installs_termination_watcher(cli.command.as_ref()).then(install_termination_watcher);
     if policy.asks_about_repository_text {
-        settings::confirm_repository_text(&cfg, mode, &cwd, &state, ui)?;
+        settings::confirm_repository_text(
+            session.cfg(),
+            session.output.mode,
+            &session.cwd,
+            &session.state,
+            session.output.ui,
+        )?;
     }
     if termination_requested() {
         return Err(stopped_by_signal_error());
     }
-
     // Read once, before anything is recorded or sent (`--clipboard` only goes with a capture).
     let clipboard = cli
         .clipboard
         .then(application::clipboard::read)
         .transpose()?;
-    let request = CaptureRequest {
-        cfg: &cfg,
-        state_dir: &state,
-        cwd: &cwd,
-        explicit_project: cli.project.as_deref(),
-        no_project: cli.no_project,
-        explicit_instructions: cli.instructions.as_deref(),
-        allow_fallback: cli.allow_fallback,
-        captured_at: None,
-        clipboard: clipboard.as_deref(),
-    };
-    let output = CaptureOutput {
-        mode,
-        ui,
-        notify_enabled,
-    };
 
-    let result = match &cli.command {
-        None | Some(Command::Record(_)) => {
-            require_confirmation_possible(mode, ui, "record")?;
-            let file = match &cli.command {
-                Some(Command::Record(args)) => args.file.as_deref().or(cli.file.as_deref()),
-                _ => cli.file.as_deref(),
-            };
-            if file.is_none() {
-                application::capture::check_speech_to_text_is_set_up(&cfg, loaded.configured.asr)?;
-            }
-            run_voice_flow(request, output, file, CaptureSource::Voice)
-                .await
-                .map(|_| ())
-        }
-        Some(Command::Meeting(args)) => meeting::run_meeting_command(request, output, args).await,
-        Some(Command::Text(args)) => {
-            require_confirmation_possible(mode, ui, "structure the text")?;
-            run_text_flow(request, output, args).await.map(|_| ())
-        }
-        Some(Command::Add(args)) => commands::run_quick_add_flow(request, output, args),
-        Some(Command::Note(args)) => commands::run_quick_note_flow(request, output, args),
-        Some(Command::Today(args)) => commands::run_today_flow(request, output, args),
-        Some(Command::Triage(args)) => commands::run_triage_flow(request, output, args),
-        Some(Command::Done(args)) => commands::run_done_flow(request, output, args),
-        Some(Command::Toggle(args)) => {
-            let effective_cwd = args.cwd.as_deref().unwrap_or(&cwd);
-            let intent = match (args.start, args.stop) {
-                (true, _) => toggle::ToggleIntent::Start,
-                (_, true) => toggle::ToggleIntent::Stop,
-                _ => toggle::ToggleIntent::Toggle,
-            };
-            let outcome = toggle::run_toggle(toggle::ToggleRequest {
-                cfg: &cfg,
-                state_dir: &state,
-                cwd: effective_cwd,
-                explicit_project: cli.project.as_deref(),
-                capture: toggle::WorkerCapture {
-                    instructions: cli.instructions.as_deref(),
-                    allow_fallback: cli.allow_fallback,
-                    inbox: args.inbox || (!args.no_inbox && cfg.behavior.hotkey_inbox),
-                },
-                config_path: cli.config.as_deref(),
-                notify_enabled,
-                intent,
-                pressed_at,
-            })?;
-            if cli.json {
-                writeln!(
-                    io::stdout().lock(),
-                    "{}",
-                    serde_json::to_string_pretty(&outcome)?
-                )?;
-            } else {
-                writeln!(io::stdout().lock(), "{}", outcome.summary())?;
-            }
-            Ok(())
-        }
-        Some(Command::CaptureWorker(args)) => {
-            let effective_cwd = args.cwd.as_deref().unwrap_or(&cwd);
-            // `toggle` forwards its `--instructions` in the environment (see
-            // `toggle::launcher::capture_worker_command`), never on the command line.
-            let forwarded_instructions = env::var(toggle::WORKER_INSTRUCTIONS_ENV).ok();
-            toggle::run_capture_worker(toggle::WorkerRun {
-                cfg: &cfg,
-                state_dir: &state,
-                cwd: effective_cwd,
-                explicit_project: cli.project.as_deref(),
-                capture: toggle::WorkerCapture {
-                    instructions: cli
-                        .instructions
-                        .as_deref()
-                        .or(forwarded_instructions.as_deref()),
-                    allow_fallback: cli.allow_fallback,
-                    inbox: args.inbox || (!args.no_inbox && cfg.behavior.hotkey_inbox),
-                },
-                pid_file: args.pid_file.as_deref(),
-                notify_enabled,
-            })
-            .await
-        }
-        Some(Command::Ask(args)) => run_ask_flow(request, output, args).await.map(|_| ()),
-        Some(Command::Findings(args)) => commands::run_findings_flow(request, output, args),
-        Some(Command::Spellings(args)) => commands::run_spellings_flow(request, output, args),
-        Some(Command::Status(args)) => commands::run_status_flow(request, output, args),
-        Some(Command::Digest(args)) => commands::run_digest_flow(request, output, args).await,
-        Some(Command::Standup(args)) => commands::run_standup_flow(request, output, args),
-        Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),
-        Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
-        Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,
-        Some(Command::Inbox(args)) => {
-            application::inbox::run_inbox_flow(request, output, args).await
-        }
-        Some(Command::Import(args)) => {
-            application::import::run_import_flow(request, output, args).await
-        }
-        Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
-        Some(Command::Pause(args)) => commands::run_pause_flow(request, output, args),
-        Some(Command::Resume(args)) => commands::run_resume_flow(request, output, args),
-        Some(Command::Mcp(args)) => {
-            let tw = TaskwarriorClient::default();
-            let server = McpServer::new(cfg, state.clone(), cwd, cli.project.clone(), tw)
-                .with_options(McpOptions {
-                    read_only: args.read_only,
-                    lock_project: args.lock_project.clone(),
-                    client_project_dir: std::env::var_os("CLAUDE_PROJECT_DIR")
-                        .filter(|dir| !dir.is_empty())
-                        .map(PathBuf::from),
-                })?;
-            if let Some(rx) = sigterm_rx {
-                server.run_stdio_with_shutdown(rx).await
-            } else {
-                server.run_stdio().await
-            }
-        }
-        Some(
-            Command::Init
-            | Command::Config(_)
-            | Command::Trust(_)
-            | Command::Completions(_)
-            | Command::Man(_),
-        ) => {
-            unreachable!("runs before Config::load")
-        }
-        Some(Command::Doctor(args)) => {
-            // The repository's `.taskvoice.toml` warning and the notice about its unapproved
-            // text join the config warnings in the configuration row (and are not printed on
-            // their own).
-            let ctx = resolve_context(&cfg, &cwd, &state, cli.project.as_deref(), false, false);
-            let mut config_warnings = loaded.warnings.clone();
-            let (skip_mic_env, skip_mic_warning) =
-                doctor_skip_mic_env(env::var(DOCTOR_SKIP_MIC_ENV).ok().as_deref());
-            config_warnings.extend(skip_mic_warning);
-            let report = doctor::run_doctor_with_options(
-                &cfg,
-                ui,
-                cli.json,
-                DoctorOptions {
-                    skip_mic: args.skip_mic || skip_mic_env,
-                    skip_asr: args.skip_asr,
-                    skip_llm: args.skip_llm,
-                    taskwarrior: None,
-                    config_source: loaded.source.clone(),
-                    config_warnings,
-                    repository_warnings: ctx.config_warning.into_iter().collect(),
-                    unapproved_repository_text: context::take_withheld()
-                        .iter()
-                        .map(settings::withheld_notice)
-                        .collect(),
-                    env_overrides: doctor::taskvoice_env_overrides(env::vars_os()),
-                    configured: loaded.configured,
-                    integrations: install::detect_integrations(),
-                    state_dir: state.clone(),
-                    notify: args
-                        .notify
-                        .then_some(notify::send_test_notification as doctor::NotificationSender),
-                },
-            )
-            .await?;
-            if report.all_passed {
-                Ok(())
-            } else {
-                let failed = report.failure_count();
-                bail!(
-                    "{} failed",
-                    crate::ui::count_noun(failed, "doctor check", "doctor checks")
-                )
-            }
-        }
-        Some(Command::Install(args)) => {
-            let read_tools: Vec<&str> = mcp::auto_approved_tool_names().collect();
-            let output = install::run_install(args.target, args.apply, args.shell, &read_tools)?;
-            write!(io::stdout().lock(), "{output}")?;
-            Ok(())
-        }
-    };
+    let result = session.dispatch(clipboard.as_deref(), sigterm_rx).await;
 
     // The caller prints the error next: not to a terminal that closed meanwhile.
     tty::notice_hangup();
     if policy.sends_repository_text {
-        settings::report_withheld_repository_text(policy.detached, &state, ui);
+        settings::report_withheld_repository_text(
+            policy.detached,
+            &session.state,
+            session.output.ui,
+        );
     }
-    stopped_by_signal(result, policy.signals)
+    stopped_by_signal(
+        output_no_longer_read(result, policy.signals),
+        policy.signals,
+    )
+}
+
+/// A command that runs with the config loaded: the parsed command line and what its handlers
+/// share.
+struct Session<'a> {
+    cli: &'a Cli,
+    /// The config, with `--no-project` applied.
+    loaded: LoadedConfig,
+    state: PathBuf,
+    cwd: PathBuf,
+    output: CaptureOutput,
+    /// When the command started, before the config loaded.
+    pressed_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl<'a> Session<'a> {
+    /// Apply `--no-project`, find the state directory and the output mode, and report the
+    /// config warnings and parse notes once.
+    fn start(
+        cli: &'a Cli,
+        mut loaded: LoadedConfig,
+        pressed_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Self> {
+        if cli.no_project {
+            loaded.config.behavior.auto_detect_repo = false;
+        }
+        let state = state_dir()?;
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cfg = &loaded.config;
+        let plain = cli.plain || cfg.ui.plain;
+        let ui = UiContext::detect(plain, cli.json, cfg.ui.animations);
+        let output = CaptureOutput {
+            mode: OutputMode {
+                plain,
+                ..OutputMode::of(cli)
+            },
+            ui,
+            notify_enabled: cfg.behavior.notify && !cli.no_notify,
+        };
+        report_config_warnings(&loaded.warnings, cli, &state, ui);
+        report_notes(cli, ui);
+        Ok(Self {
+            cli,
+            loaded,
+            state,
+            cwd,
+            output,
+            pressed_at,
+        })
+    }
+
+    fn cfg(&self) -> &Config {
+        &self.loaded.config
+    }
+
+    /// Run the command's handler.
+    async fn dispatch(
+        &self,
+        clipboard: Option<&str>,
+        sigterm_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> anyhow::Result<()> {
+        let cli = self.cli;
+        let output = self.output;
+        let request = CaptureRequest {
+            cfg: self.cfg(),
+            state_dir: &self.state,
+            cwd: &self.cwd,
+            explicit_project: cli.project.as_deref(),
+            no_project: cli.no_project,
+            explicit_instructions: cli.instructions.as_deref(),
+            allow_fallback: cli.allow_fallback,
+            captured_at: None,
+            clipboard,
+        };
+        match &cli.command {
+            None => self.record(request, None).await,
+            Some(Command::Record(args)) => self.record(request, Some(args)).await,
+            Some(Command::Meeting(args)) => {
+                meeting::run_meeting_command(request, output, args).await
+            }
+            Some(Command::Text(args)) => {
+                require_confirmation_possible(output.mode, output.ui, "structure the text")?;
+                run_text_flow(request, output, args).await.map(|_| ())
+            }
+            Some(Command::Add(args)) => commands::run_quick_add_flow(request, output, args),
+            Some(Command::Note(args)) => commands::run_quick_note_flow(request, output, args),
+            Some(Command::Today(args)) => commands::run_today_flow(request, output, args),
+            Some(Command::Triage(args)) => commands::run_triage_flow(request, output, args),
+            Some(Command::Done(args)) => commands::run_done_flow(request, output, args),
+            Some(Command::Toggle(args)) => self.toggle(args),
+            Some(Command::CaptureWorker(args)) => self.capture_worker(args).await,
+            Some(Command::Ask(args)) => run_ask_flow(request, output, args).await.map(|_| ()),
+            Some(Command::Findings(args)) => commands::run_findings_flow(request, output, args),
+            Some(Command::Spellings(args)) => commands::run_spellings_flow(request, output, args),
+            Some(Command::Status(args)) => commands::run_status_flow(request, output, args),
+            Some(Command::Digest(args)) => commands::run_digest_flow(request, output, args).await,
+            Some(Command::Standup(args)) => commands::run_standup_flow(request, output, args),
+            Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),
+            Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
+            Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,
+            Some(Command::Inbox(args)) => {
+                application::inbox::run_inbox_flow(request, output, args).await
+            }
+            Some(Command::Import(args)) => {
+                application::import::run_import_flow(request, output, args).await
+            }
+            Some(Command::TryTour(args)) => commands::tour::run_tour(request, output, &args.dir),
+            Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
+            Some(Command::Pause(args)) => commands::run_pause_flow(request, output, args),
+            Some(Command::Resume(args)) => commands::run_resume_flow(request, output, args),
+            Some(Command::Mcp(args)) => self.mcp(args, sigterm_rx).await,
+            Some(Command::HarvestWorker(args)) => {
+                commands::harvest::run_harvest_worker(request, args).await
+            }
+            Some(Command::Doctor(args)) => self.doctor(args).await,
+            Some(Command::Install(args)) => install_command(args),
+            Some(
+                Command::Init
+                | Command::Config(_)
+                | Command::Trust(_)
+                | Command::Completions(_)
+                | Command::Man(_)
+                | Command::Try
+                | Command::Harvest(_),
+            ) => {
+                unreachable!("runs before Config::load")
+            }
+        }
+    }
+
+    /// Bare `taskvoice` (`args` is `None`) or `taskvoice record`.
+    async fn record(
+        &self,
+        request: CaptureRequest<'_>,
+        args: Option<&cli::RecordArgs>,
+    ) -> anyhow::Result<()> {
+        require_confirmation_possible(self.output.mode, self.output.ui, "record")?;
+        let file = args
+            .and_then(|args| args.file.as_deref())
+            .or(self.cli.file.as_deref());
+        if file.is_none() {
+            application::capture::check_speech_to_text_is_set_up(
+                self.cfg(),
+                self.loaded.configured.asr,
+            )?;
+        }
+        run_voice_flow(request, self.output, file, CaptureSource::Voice)
+            .await
+            .map(|_| ())
+    }
+
+    /// Whether a hotkey capture goes to the inbox: `--inbox`, or `behavior.hotkey_inbox` unless
+    /// `--no-inbox`.
+    fn hotkey_inbox(&self, inbox: bool, no_inbox: bool) -> bool {
+        inbox || (!no_inbox && self.cfg().behavior.hotkey_inbox)
+    }
+
+    fn toggle(&self, args: &cli::ToggleArgs) -> anyhow::Result<()> {
+        let intent = match (args.start, args.stop) {
+            (true, _) => toggle::ToggleIntent::Start,
+            (_, true) => toggle::ToggleIntent::Stop,
+            _ => toggle::ToggleIntent::Toggle,
+        };
+        let outcome = toggle::run_toggle(toggle::ToggleRequest {
+            cfg: self.cfg(),
+            state_dir: &self.state,
+            cwd: args.cwd.as_deref().unwrap_or(&self.cwd),
+            explicit_project: self.cli.project.as_deref(),
+            capture: toggle::WorkerCapture {
+                instructions: self.cli.instructions.as_deref(),
+                allow_fallback: self.cli.allow_fallback,
+                inbox: self.hotkey_inbox(args.inbox, args.no_inbox),
+            },
+            config_path: self.cli.config.as_deref(),
+            notify_enabled: self.output.notify_enabled,
+            intent,
+            pressed_at: self.pressed_at,
+            asr_configured: self.loaded.configured.asr,
+        })?;
+        let text = if self.cli.json {
+            serde_json::to_string_pretty(&outcome)?
+        } else {
+            outcome.summary()
+        };
+        writeln!(io::stdout().lock(), "{text}")?;
+        Ok(())
+    }
+
+    async fn capture_worker(&self, args: &cli::CaptureWorkerArgs) -> anyhow::Result<()> {
+        // `toggle` forwards its `--instructions` in the environment (see
+        // `toggle::launcher::capture_worker_command`), never on the command line.
+        let forwarded_instructions = env::var(toggle::WORKER_INSTRUCTIONS_ENV).ok();
+        toggle::run_capture_worker(toggle::WorkerRun {
+            cfg: self.cfg(),
+            state_dir: &self.state,
+            cwd: args.cwd.as_deref().unwrap_or(&self.cwd),
+            explicit_project: self.cli.project.as_deref(),
+            capture: toggle::WorkerCapture {
+                instructions: self
+                    .cli
+                    .instructions
+                    .as_deref()
+                    .or(forwarded_instructions.as_deref()),
+                allow_fallback: self.cli.allow_fallback,
+                inbox: self.hotkey_inbox(args.inbox, args.no_inbox),
+            },
+            pid_file: args.pid_file.as_deref(),
+            notify_enabled: self.output.notify_enabled,
+        })
+        .await
+    }
+
+    async fn mcp(
+        &self,
+        args: &cli::McpArgs,
+        sigterm_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> anyhow::Result<()> {
+        let server = McpServer::new(
+            self.cfg().clone(),
+            self.state.clone(),
+            self.cwd.clone(),
+            self.cli.project.clone(),
+            TaskwarriorClient::default(),
+        )
+        .with_options(McpOptions {
+            read_only: args.read_only,
+            lock_project: args.lock_project.clone(),
+            client_project_dir: std::env::var_os("CLAUDE_PROJECT_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
+        })?;
+        match sigterm_rx {
+            Some(rx) => server.run_stdio_with_shutdown(rx).await,
+            None => server.run_stdio().await,
+        }
+    }
+
+    async fn doctor(&self, args: &cli::DoctorArgs) -> anyhow::Result<()> {
+        // The repository's `.taskvoice.toml` warning and the notice about its unapproved text
+        // join the config warnings in the configuration row (and are not printed on their own).
+        let ctx = resolve_context(
+            self.cfg(),
+            &self.cwd,
+            &self.state,
+            self.cli.project.as_deref(),
+            false,
+            false,
+        );
+        let mut config_warnings = self.loaded.warnings.clone();
+        let (skip_mic_env, skip_mic_warning) =
+            doctor_skip_mic_env(env::var(DOCTOR_SKIP_MIC_ENV).ok().as_deref());
+        config_warnings.extend(skip_mic_warning);
+        let report = doctor::run_doctor_with_options(
+            self.cfg(),
+            self.output.ui,
+            self.cli.json,
+            DoctorOptions {
+                skip_mic: args.skip_mic || skip_mic_env,
+                skip_asr: args.skip_asr,
+                skip_llm: args.skip_llm,
+                taskwarrior: None,
+                config_source: self.loaded.source.clone(),
+                config_warnings,
+                repository_warnings: ctx.config_warning.into_iter().collect(),
+                unapproved_repository_text: context::take_withheld()
+                    .iter()
+                    .map(settings::withheld_notice)
+                    .collect(),
+                env_overrides: doctor::taskvoice_env_overrides(env::vars_os()),
+                configured: self.loaded.configured,
+                integrations: install::detect_integrations(),
+                state_dir: self.state.clone(),
+                notify: args
+                    .notify
+                    .then_some(notify::send_test_notification as doctor::NotificationSender),
+            },
+        )
+        .await?;
+        if !report.all_passed {
+            let failed = report.failure_count();
+            bail!(
+                "{} failed",
+                crate::ui::count_noun(failed, "doctor check", "doctor checks")
+            )
+        }
+        Ok(())
+    }
+}
+
+/// `taskvoice install TARGET`: print the setup, or with `--apply` write it.
+fn install_command(args: &cli::InstallArgs) -> anyhow::Result<()> {
+    let read_tools: Vec<&str> = mcp::auto_approved_tool_names().collect();
+    let output = install::run_install(args.target, args.apply, args.shell, &read_tools)?;
+    write!(io::stdout().lock(), "{output}")?;
+    Ok(())
+}
+
+/// Whether the binary ends with `err` without a message: it comes from writing results to a
+/// standard output nobody reads any more (the end of `| head -1`), where there is nobody to tell,
+/// or it is the end of a `taskvoice try` tour, which already said why it ended.
+pub fn ends_quietly(err: &anyhow::Error) -> bool {
+    stdout_closed(err) || err.is::<commands::tour::TourEnded>()
+}
+
+/// Whether `err` comes from writing results to a standard output nobody reads any more.
+fn stdout_closed(err: &anyhow::Error) -> bool {
+    tty::is_closed_stdout(err)
+}
+
+/// A command that only prints (no capture, write or screen in progress, [`Signals::Default`]),
+/// or one that already delivered its work, succeeded even when the reader of its output left
+/// early, as `taskvoice completions zsh | head -1` does. Any other command keeps the error
+/// (exit code 1, printed without a message), since part of its work may not have happened.
+fn output_no_longer_read(result: anyhow::Result<()>, signals: Signals) -> anyhow::Result<()> {
+    match result {
+        Err(err) if stdout_closed(&err) && (signals == Signals::Default || work_completed()) => {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// `init`, `config` and `trust` run before the config loads: `init` must start with a missing
@@ -441,9 +620,13 @@ async fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
         // builds run these in a sandbox).
         Some(Command::Completions(args)) => generate::print_completions(args.shell),
         Some(Command::Man(args)) => generate::run_man(args.dir.as_deref()),
+        // Its tour loads the practice config in a process of its own.
+        Some(Command::Try) => commands::tour::run_try(cli.plain).await,
+        // Run by an agent's hook: a config that does not load is noted in worker.log only.
+        Some(Command::Harvest(args)) => commands::harvest::run_harvest(cli, args.agent),
         _ => unreachable!("Command::policy sends no other command here"),
     };
-    stopped_by_signal(result, signals)
+    stopped_by_signal(output_no_longer_read(result, signals), signals)
 }
 
 /// A command stopped by a signal did not finish what it was asked to do, unless it handles the
@@ -509,6 +692,22 @@ fn report_config_warnings(warnings: &[String], cli: &Cli, state_dir: &Path, ui: 
             }
         }
         ConfigWarningDestination::NotPrinted => {}
+    }
+}
+
+/// Say how parsing changed a value (`Cli::notes`), on stderr where config warnings go, so a
+/// project typed as `My Paper` is not silently saved as `My-Paper`. Not in the hotkey worker,
+/// whose `toggle` already said it.
+fn report_notes(cli: &Cli, ui: UiContext) {
+    if config_warning_destination(cli) != ConfigWarningDestination::Stderr {
+        return;
+    }
+    for note in &cli.notes {
+        eprintln!(
+            "{} {}",
+            style::dim(ui.color, "note:"),
+            sanitize_display_text(note)
+        );
     }
 }
 

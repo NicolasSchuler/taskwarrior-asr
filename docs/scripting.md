@@ -73,6 +73,7 @@ error: refusing to structure the text: there is no terminal to review on (stdin 
 - Errors, warnings, progress and the interactive screens go to stderr, so redirecting stdout captures only the results. A capture stays interactive with its stdout redirected.
 - An error prints as an `error:` line, then any number of `caused by:` lines, then at most one `hint:` line, and the command exits with code 1. A usage error (a wrong flag) prints the command's usage instead and exits with code 2.
 - With `--json`, taskvoice leaves its progress output and most warnings off stderr. Errors still go there.
+- When the reader of stdout stops early, as `head` does in `taskvoice findings | head -3`, taskvoice prints no error. A command that only prints (`findings`, `status`, `context`, `completions`, ...) exits with code 0. One that changes tasks or holds a screen exits with code 1; if a change was already saved, it says so on stderr, because the receipt was its only record (see [Signals](#signals)).
 - Under `--overlay`, an error also sends a notification and keeps the Kitty overlay open until you press a key ([Hotkey, terminals and shell](integrations.md)).
 
 ## JSON output
@@ -97,7 +98,7 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
 | `meeting share` | The meeting `id`, the shareable copy as `markdown`, and the `path` written, or `null` without `-o` |
 
-`--json` changes nothing for `init`, `install` and `mcp`.
+`--json` changes nothing for `init`, `install`, `mcp`, `try`, `completions` and `man`, so their `--help` does not list it. A command's `--help` lists only the global options it uses, but every global option is still accepted everywhere it was before.
 
 ### The committed batch
 
@@ -192,7 +193,7 @@ A `--yes` capture that the LLM could not structure also prints this document, wi
 | --- | --- |
 | 0 | Success. Also when you discard in the full-screen UI or answer no at the `Commit? [Y/n/e]` prompt, when a recording is dropped as silent ("Nothing heard"), and for a `--dry-run` preview |
 | 1 | Any error, including a refusal to commit without `--yes`, a `--yes` capture or meeting the LLM could not structure (without `--allow-fallback`) and a failing `doctor` check. Also an interactive command stopped by SIGTERM, SIGHUP or SIGINT, or by closing its terminal (see below) |
-| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `record --dry-run` without `--file`, `--clipboard` with `--yes`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`). Also an empty `TASKVOICE_CONFIG` |
+| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `record --dry-run` without `--file`, `--clipboard` with `--yes`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`), a negative number for a count (`triage --stale-days -1`: "must be 0 or more"), and words where a command belongs (`taskvoice "send the draft"`, which a terminal offers to capture with `text` instead). Also an empty `TASKVOICE_CONFIG` |
 
 ### Signals
 

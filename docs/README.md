@@ -35,7 +35,7 @@
 - [Keyboard shortcuts](keys.md) · [Settings and API keys](configuration.md) · [Configuration example](../config.example.toml) (`taskvoice config example`)
 - [JSON and exit codes](scripting.md) · [MCP tools](coding-agents.md#tools) · [LLM guide](../llm.txt)
 
-For the options of a specific command, replace `COMMAND` in `taskvoice COMMAND --help` with its name. For example, `taskvoice add --help` shows the date formats you can use. Global options such as `--plain`, `--json` and `-p` can go before or after the command name.
+For the options of a specific command, replace `COMMAND` in `taskvoice COMMAND --help` with its name. For example, `taskvoice add --help` shows the date formats you can use. `-h` gives a short summary. `--help` also lists the global options that command uses, such as `--plain`, `--json` and `-p`; they can go before or after the command name.
 
 ## Understand
 
