@@ -790,7 +790,18 @@ mod tests {
         let taskrc = tmp.path().join("taskrc");
         let data = tmp.path().join("data");
         fs::create_dir_all(&data).unwrap();
-        fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+        // An empty hook directory: never run the developer's own Taskwarrior hooks.
+        let hooks = data.with_file_name("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(
+            &taskrc,
+            format!(
+                "data.location={}\nhooks.location={}\n",
+                data.display(),
+                hooks.display()
+            ),
+        )
+        .unwrap();
         let script = tmp.path().join("task-failing");
         fs::write(
             &script,

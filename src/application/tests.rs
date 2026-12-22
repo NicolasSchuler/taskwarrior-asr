@@ -429,7 +429,18 @@ async fn committed_capture_leaves_nothing_behind() {
     let taskrc = harness.state().join("taskrc");
     let data = harness.state().join("taskdata");
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    // An empty hook directory: never run the developer's own Taskwarrior hooks.
+    let hooks = data.with_file_name("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(
+        &taskrc,
+        format!(
+            "data.location={}\nhooks.location={}\n",
+            data.display(),
+            hooks.display()
+        ),
+    )
+    .unwrap();
     harness.tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
 
     let outcome = harness
