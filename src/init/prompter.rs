@@ -1,0 +1,280 @@
+//! Questions and answers for `taskvoice init`. On a terminal, answers are read in raw mode, so
+//! <kbd>Esc</kbd> goes back a question at once, <kbd>Ctrl</kbd>+<kbd>C</kbd> or
+//! <kbd>Ctrl</kbd>+<kbd>D</kbd> cancels, and secret answers are not echoed. Otherwise (tests,
+//! piped input) answers are read line by line, and a line holding only an Esc character goes
+//! back. Every question returns `None` for "back".
+
+use std::io::{self, BufRead, Write};
+
+use unicode_width::UnicodeWidthStr;
+
+use crate::ui::{sanitize_display_text, style};
+
+/// Asks the wizard's questions on `out` and reads the answers from `input`.
+pub struct Prompter<'a> {
+    pub input: &'a mut dyn BufRead,
+    pub out: &'a mut dyn Write,
+    /// Read answers from the terminal in raw mode (Esc goes back at once, secrets are hidden).
+    /// Set only when stdin is a terminal; otherwise answers are read from `input`.
+    pub terminal: bool,
+    pub color: bool,
+}
+
+/// The error every way of cancelling the wizard ends in.
+pub(crate) fn aborted() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "setup cancelled (no changes written)",
+    )
+}
+
+/// One line read from the terminal: the answer, or Esc for "back".
+enum Line {
+    Text(String),
+    Back,
+}
+
+impl Prompter<'_> {
+    fn label(label: &str, default: &str) -> String {
+        if default.is_empty() {
+            format!("{label}: ")
+        } else {
+            format!("{label} [{}]: ", sanitize_display_text(default))
+        }
+    }
+
+    fn read(&mut self, prompt: &str, hidden: bool) -> io::Result<Line> {
+        write!(self.out, "{prompt}")?;
+        self.out.flush()?;
+        if self.terminal {
+            return read_terminal_line(self.out, prompt, hidden);
+        }
+        let mut line = String::new();
+        self.input.read_line(&mut line)?;
+        if line.is_empty() || crate::termination_requested() {
+            return Err(aborted());
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim() == "\u{1b}" {
+            return Ok(Line::Back);
+        }
+        Ok(Line::Text(line.to_string()))
+    }
+
+    /// The answer, or `default` for a blank one; `None` for back. End of input cancels.
+    pub fn ask(&mut self, label: &str, default: &str) -> io::Result<Option<String>> {
+        let prompt = Self::label(label, default);
+        Ok(match self.read(&prompt, false)? {
+            Line::Text(line) => Some(answer_or_default(&line, default)),
+            Line::Back => None,
+        })
+    }
+
+    /// [`Prompter::ask`] for an answer that may be a secret: not echoed on a terminal.
+    pub fn ask_secret(&mut self, label: &str, default: &str) -> io::Result<Option<String>> {
+        let prompt = Self::label(label, default);
+        Ok(match self.read(&prompt, true)? {
+            Line::Text(line) => Some(answer_or_default(&line, default)),
+            Line::Back => None,
+        })
+    }
+
+    /// Ask until `parse` accepts the answer, saying what was wrong with each rejected one.
+    pub fn ask_valid<T>(
+        &mut self,
+        label: &str,
+        default: &str,
+        parse: impl Fn(&str) -> Result<T, String>,
+    ) -> io::Result<Option<T>> {
+        loop {
+            let Some(answer) = self.ask(label, default)? else {
+                return Ok(None);
+            };
+            match parse(&answer) {
+                Ok(value) => return Ok(Some(value)),
+                Err(problem) => self.problem(&problem)?,
+            }
+        }
+    }
+
+    /// A yes/no question; a blank answer is `default_yes`.
+    pub fn confirm(&mut self, label: &str, default_yes: bool) -> io::Result<Option<bool>> {
+        let default = if default_yes { "y" } else { "n" };
+        self.ask_valid(label, default, |answer| {
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => Ok(true),
+                "n" | "no" => Ok(false),
+                other => Err(format!("answer y or n, not `{other}`")),
+            }
+        })
+    }
+
+    /// Show `options` as a numbered list and ask for a number; `default` is an index into
+    /// `options`. Returns the chosen index.
+    pub fn choose(
+        &mut self,
+        label: &str,
+        options: &[String],
+        default: usize,
+    ) -> io::Result<Option<usize>> {
+        for (i, option) in options.iter().enumerate() {
+            writeln!(self.out, "   [{}] {option}", i + 1)?;
+        }
+        let default = (default + 1).to_string();
+        self.ask_valid(label, &default, |answer| {
+            answer
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=options.len()).contains(n))
+                .map(|n| n - 1)
+                .ok_or_else(|| format!("enter a number from 1 to {}", options.len()))
+        })
+    }
+
+    /// Say what was wrong with an answer.
+    pub fn problem(&mut self, problem: &str) -> io::Result<()> {
+        writeln!(self.out, "   {} {problem}", style::amber(self.color, "✗"))
+    }
+}
+
+pub(crate) fn answer_or_default(line: &str, default: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        default.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Read one line from the terminal in raw mode after `prompt` was printed at the start of a
+/// line. Enter ends it, Esc means back, Backspace deletes a character, Ctrl+W a word and Ctrl+U
+/// the line, and Ctrl+C or Ctrl+D cancels. Unless `hidden`, typed text is echoed, and a deletion
+/// redraws the prompt and answer, so a long answer that wrapped stays correct.
+fn read_terminal_line(out: &mut dyn Write, prompt: &str, hidden: bool) -> io::Result<Line> {
+    use crate::ui::tty;
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal;
+
+    struct RawMode;
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+
+    let redraw = |out: &mut dyn Write, before: &str, after: &str| -> io::Result<()> {
+        let width = terminal::size()
+            .map(|(cols, _)| usize::from(cols))
+            .unwrap_or(80)
+            .max(1);
+        let rows_up = (prompt.width() + before.width()).saturating_sub(1) / width;
+        write!(out, "\r")?;
+        if rows_up > 0 {
+            write!(out, "\x1b[{rows_up}A")?;
+        }
+        write!(out, "\x1b[J{prompt}{after}")?;
+        out.flush()
+    };
+
+    terminal::enable_raw_mode()?;
+    let raw_mode = RawMode;
+    let mut line = String::new();
+    let outcome = loop {
+        if crate::termination_requested() {
+            break Err(aborted());
+        }
+        if !tty::poll_event(std::time::Duration::from_millis(50))? {
+            continue;
+        }
+        let Event::Key(key) = tty::read_event()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let before = line.clone();
+        match key.code {
+            KeyCode::Enter => break Ok(Line::Text(line)),
+            KeyCode::Esc => break Ok(Line::Back),
+            KeyCode::Char('c' | 'd') if ctrl => break Err(aborted()),
+            KeyCode::Char('u') if ctrl => line.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let kept = line.trim_end().len();
+                let cut = line[..kept].rfind(' ').map_or(0, |i| i + 1);
+                line.truncate(cut);
+            }
+            KeyCode::Backspace => {
+                line.pop();
+            }
+            KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                line.push(c);
+                if !hidden {
+                    write!(out, "{c}")?;
+                    out.flush()?;
+                }
+                continue;
+            }
+            _ => continue,
+        }
+        if !hidden && before != line {
+            redraw(out, &before, &line)?;
+        }
+    };
+    drop(raw_mode);
+    writeln!(out)?;
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn scripted(script: &str) -> (Cursor<Vec<u8>>, Vec<u8>) {
+        (Cursor::new(script.as_bytes().to_vec()), Vec::new())
+    }
+
+    #[test]
+    fn piped_answers_take_defaults_go_back_on_esc_and_cancel_at_the_end() {
+        let (mut input, mut out) = scripted("  typed  \n\n\u{1b}\n");
+        let mut p = Prompter {
+            input: &mut input,
+            out: &mut out,
+            terminal: false,
+            color: false,
+        };
+        assert_eq!(p.ask("Name", "x").unwrap().as_deref(), Some("typed"));
+        assert_eq!(p.ask_secret("Key", "VAR").unwrap().as_deref(), Some("VAR"));
+        assert_eq!(p.ask("Again", "").unwrap(), None);
+        assert_eq!(
+            p.ask("More", "").unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(shown, "Name [x]: Key [VAR]: Again: More: ");
+    }
+
+    #[test]
+    fn choices_take_a_number_in_range_and_esc_goes_back() {
+        let (mut input, mut out) = scripted("4\nzero\n2\n\n\u{1b}\n");
+        let mut p = Prompter {
+            input: &mut input,
+            out: &mut out,
+            terminal: false,
+            color: false,
+        };
+        let options = ["one".to_string(), "two".into(), "three".into()];
+        assert_eq!(p.choose("Choice", &options, 0).unwrap(), Some(1));
+        assert_eq!(p.choose("Choice", &options, 2).unwrap(), Some(2));
+        assert_eq!(p.choose("Choice", &options, 0).unwrap(), None);
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(
+            shown.matches("enter a number from 1 to 3").count(),
+            2,
+            "{shown}"
+        );
+        assert!(shown.starts_with("   [1] one\n   [2] two\n   [3] three\nChoice [1]: "));
+    }
+}

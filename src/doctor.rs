@@ -722,6 +722,30 @@ fn microphone_verdict(probe: &MicProbe, macos: bool) -> Verdict {
     )
 }
 
+/// What one server's test request found, for `taskvoice init`.
+#[derive(Debug, Clone)]
+pub(crate) struct ServerTest {
+    pub passed: bool,
+    pub summary: String,
+    /// What to change, when the test failed.
+    pub next_step: Option<String>,
+}
+
+/// Send `section`'s server in `cfg` the same test request this checklist sends: one second of
+/// silence for speech-to-text, a one-line prompt for the language model. Neither carries text
+/// of the user's.
+pub(crate) async fn test_server(cfg: &Config, section: ProviderSection) -> ServerTest {
+    let verdict = match section {
+        ProviderSection::Asr => check_asr_server(cfg.asr.clone()).await,
+        ProviderSection::Llm => check_llm_server(cfg.llm.clone()).await,
+    };
+    ServerTest {
+        passed: verdict.status == CheckStatus::Pass,
+        next_step: verdict.steps.first().map(|step| step.text.clone()),
+        summary: verdict.summary,
+    }
+}
+
 /// A server check that did not pass for a server nobody configured becomes "not set up": it
 /// is optional, so it is not blamed for what its built-in address did.
 fn unless_not_set_up(

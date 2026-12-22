@@ -201,7 +201,7 @@ pub async fn run_with_start_and_notify(
     if matches!(cli.command, Some(Command::Init)) {
         let ui = UiContext::detect(cli.plain, cli.json, false);
         let _signals = install_termination_watcher();
-        return init::run_init(cli.config.as_deref(), ui.stdout_color);
+        return init::run_init(cli.config.as_deref(), ui.stdout_color).await;
     }
     // `taskvoice config` also runs before loading, so it can repair a file that does not load;
     // `taskvoice trust` does not depend on the config either.
@@ -424,7 +424,7 @@ pub async fn run_with_start_and_notify(
             }
         }
         Some(Command::Install(args)) => {
-            let output = install::run_install(args.target, args.apply)?;
+            let output = install::run_install(args.target, args.apply, args.shell)?;
             write!(io::stdout().lock(), "{output}")?;
             Ok(())
         }

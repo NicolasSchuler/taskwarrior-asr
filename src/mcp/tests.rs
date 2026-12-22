@@ -1133,7 +1133,8 @@ fn the_tool_table_drives_names_hints_and_the_client_allowlist() {
     }
     // The Antigravity allowlist printed by `taskvoice install agy` lists exactly the tools the
     // table marks as safe to approve without asking.
-    let listed: Vec<&str> = crate::install::AGY_ALLOWLIST_SNIPPET
+    let snippet = crate::install::agy_allowlist_snippet();
+    let listed: Vec<&str> = snippet
         .split("mcp(taskvoice/")
         .skip(1)
         .map(|rest| rest.split(')').next().unwrap())

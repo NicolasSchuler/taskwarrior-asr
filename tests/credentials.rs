@@ -42,17 +42,26 @@ async fn changing_servers_in_init_never_forwards_old_keys_on_doctor_requests() {
         in_kitty: false,
         taskwarrior: TaskwarriorClient::with_isolated_store("task", &env.taskrc, &env.taskdata),
         input_devices: Vec::new,
+        local_servers: Vec::new(),
+        initialize_taskwarrior: |_| Ok(true),
+        agents_on_path: Vec::new,
     };
     let endpoint = format!("{}/v1", server.uri());
-    let mut input = Cursor::new(format!("y\n{endpoint}\n\n\n\n{endpoint}\n\n\n\n"));
+    // Update; voice; "Another server" for each (after "Keep", the presets and, for
+    // speech-to-text, the language model's server); default model; no key; no test.
+    let mut input = Cursor::new(format!(
+        "y\n\n8\n{endpoint}\n\n\nn\n8\n{endpoint}\n\n\nn\n\n\n\n"
+    ));
     let mut output = Vec::new();
     let mut wizard = Prompter {
         input: &mut input,
         out: &mut output,
-        secret_from_terminal: false,
+        terminal: false,
         color: false,
     };
-    run_init_with(&env.config_path, &mut wizard, &setup).unwrap();
+    run_init_with(&env.config_path, &mut wizard, &setup)
+        .await
+        .unwrap();
     assert!(!String::from_utf8_lossy(&output).contains("sk-synthetic-old-asr"));
 
     for explicit_override in [false, true] {
