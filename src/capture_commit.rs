@@ -64,6 +64,57 @@ impl CommitOptions {
     }
 }
 
+/// The other named ways to build [`CommitOptions`] outside tests. Every surface picks one, so the
+/// command line and the MCP server cannot drift apart (a test in `tests/interfaces.rs` rejects
+/// struct literals elsewhere).
+impl CommitOptions {
+    /// Items created directly, without a transcript or Review (`add`, `note`, MCP `add_todo` and
+    /// `log_finding`): the repository's project, default tags and Git reference. An explicitly
+    /// global item (`project: ""`, `--global`) takes nothing from the repository.
+    pub fn for_direct(cfg: &Config, ctx: &ResolvedContext, explicit_global: bool) -> Self {
+        let confirmed = Self::for_capture(cfg, ctx, CaptureReview::Confirmed, None);
+        if explicit_global {
+            Self {
+                default_project: None,
+                default_tags: Vec::new(),
+                git_ref: None,
+                ..confirmed
+            }
+        } else {
+            confirmed
+        }
+    }
+
+    /// Changes to existing tasks (`done`, Today, Triage and the MCP update, complete, start,
+    /// stop and snooze tools). `batch_project` labels the undo batch and receipt.
+    pub fn for_existing(cfg: &Config, ctx: &ResolvedContext, batch_project: Option<&str>) -> Self {
+        Self {
+            default_project: batch_project.map(str::to_owned),
+            default_due_time: cfg.behavior.default_due_time.clone(),
+            finding_tag: ctx.finding_tag.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Options for normalizing an edited Review draft before it is shown again; nothing is
+    /// committed with them.
+    pub fn for_draft(default_due_time: &str, transcript: Option<String>) -> Self {
+        Self {
+            default_due_time: default_due_time.to_owned(),
+            raw_transcript: transcript,
+            ..Self::default()
+        }
+    }
+
+    /// Attach `annotation` (for example `meeting: Weekly Sync (notes.md)`) to every created item.
+    pub fn with_source_annotation(self, annotation: Option<String>) -> Self {
+        Self {
+            source_annotation: annotation,
+            ..self
+        }
+    }
+}
+
 /// Where a capture was made. Written next to anything saved for `taskvoice retry` so the retry
 /// runs in the same project and directory with the same instructions.
 #[derive(Debug, Clone, PartialEq, Eq)]

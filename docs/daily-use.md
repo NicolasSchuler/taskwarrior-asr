@@ -115,7 +115,7 @@ In the `paper` example the result includes the note you saved.
   2026-12-13  Editor needs a PDF
 ```
 
-`findings` (alias `notes`) lists the newest entries first. Omit the query to browse. All search words must appear in the description, tags or annotations, except very short or common words.
+`findings` (alias `notes`) lists the newest entries first. Omit the query to browse. Every search word must appear in the description, project, a tag or an annotation; letter case is ignored. Words are searched exactly as typed, so `LR`, `C++`, `lr=1e-2` and `-- --flag` work (put `--` before a word that starts with a dash). A word of one or two characters must stand alone: `LR` finds "LR 0.1" and "lr=1e-2" but not "LRU". Longer words also match inside other words: `token` finds "tokenizer". Put a phrase in double quotes inside single quotes: `taskvoice findings '"small split"'`. Coding agents get the same results from the MCP `search_findings` tool.
 
 - To show annotations such as `git:`, `transcript:` and `meeting:`, add `-v`.
 - To filter by tag, add `--tag paper` for the `paper` tag. Use `-n 5` to see at most five results (default 25).

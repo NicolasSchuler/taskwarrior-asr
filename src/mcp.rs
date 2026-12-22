@@ -29,6 +29,7 @@ use crate::taskwarrior::{
     TaskUpdate, TaskwarriorClient, TwTask, normalize_due, project_matches_scope, sanitize_project,
     sanitize_tag, short_id,
 };
+use crate::text::search::SearchQuery;
 use arguments::{
     AddTodo, GetMeeting, ListTodos, LogFinding, ProjectContext, Search, SnoozeTodo, Target,
     UpdateTodo,
@@ -193,8 +194,10 @@ impl McpServer {
         let limit = args.limit.unwrap_or(DEFAULT_LIST_LIMIT);
         let query = args
             .query
-            .map(|q| q.trim().to_ascii_lowercase())
-            .filter(|q| !q.is_empty());
+            .as_deref()
+            .map(SearchQuery::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let ctx = self.resolve_tool_context(args.cwd.as_deref(), args.project.as_deref())?;
         let scope_project = ctx
             .query_scope(args.all_projects)
@@ -212,32 +215,9 @@ impl McpServer {
             tb.cmp(ta)
         });
 
-        let terms: Vec<&str> = query
-            .as_deref()
-            .map(|q| q.split_whitespace().collect())
-            .unwrap_or_default();
-
         let mut matched: Vec<BriefFinding> = tasks
             .iter()
-            .filter(|t| {
-                if terms.is_empty() {
-                    return true;
-                }
-                let annotations_joined = t
-                    .annotations
-                    .iter()
-                    .map(|a| a.description.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let haystack = format!(
-                    "{} {} {} {}",
-                    t.description.to_ascii_lowercase(),
-                    t.project.as_deref().unwrap_or("").to_ascii_lowercase(),
-                    t.tags.join(" ").to_ascii_lowercase(),
-                    annotations_joined.to_ascii_lowercase(),
-                );
-                terms.iter().all(|term| haystack.contains(term))
-            })
+            .filter(|t| query.as_ref().is_none_or(|q| q.matches_task(t)))
             .map(BriefFinding::from)
             .collect();
 
@@ -247,7 +227,7 @@ impl McpServer {
         Ok(json!({
             "project": scope_project,
             "finding_tag": ctx.finding_tag,
-            "query": query,
+            "query": args.query,
             "total_count": total_count,
             "count": matched.len(),
             "findings": matched
@@ -290,15 +270,7 @@ impl McpServer {
         // settings from `last_repo` or rewrite a repository Markdown mirror.
         let project = item.project.as_deref().filter(|s| !s.is_empty());
         let ctx = self.resolve_tool_context_inner(cwd, project, project_explicit)?;
-        let opts = CommitOptions {
-            default_tags: ctx.default_tags.clone(),
-            git_ref: if is_finding && self.config.behavior.attach_git_context {
-                ctx.git_ref.clone()
-            } else {
-                None
-            },
-            ..self.mutation_options(&ctx)
-        };
+        let opts = CommitOptions::for_direct(&self.config, &ctx, explicit_global);
         let action = if is_finding {
             "log finding"
         } else {
@@ -453,12 +425,7 @@ impl McpServer {
     }
 
     fn mutation_options(&self, ctx: &ResolvedContext) -> CommitOptions {
-        CommitOptions {
-            default_project: ctx.project.clone(),
-            default_due_time: self.config.behavior.default_due_time.clone(),
-            finding_tag: ctx.finding_tag.clone(),
-            ..Default::default()
-        }
+        CommitOptions::for_existing(&self.config, ctx, ctx.project.as_deref())
     }
 
     /// Apply a complete/start/stop through the recorded commit path so `undo` can revert it.

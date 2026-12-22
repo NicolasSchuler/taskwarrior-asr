@@ -289,3 +289,291 @@ fn perf_uses_one_window_for_counts_records_and_chart() {
         }
     }
 }
+
+/// Run one `taskvoice mcp` session: `initialize` at `version`, then `calls` as `tools/call`
+/// requests. Returns each call's payload (`structuredContent`, or the parsed text block when
+/// the version has none) and whether it was a tool error.
+fn mcp_calls(env: &IsolatedEnv, version: &str, calls: &[(&str, Value)]) -> Vec<(Value, bool)> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = env
+        .cmd()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":version,"capabilities":{}}});
+        writeln!(stdin, "{init}").unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let call = json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            writeln!(stdin, "{call}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), calls.len() + 1, "{lines:?}");
+    lines[1..]
+        .iter()
+        .map(|line| {
+            let result = &line["result"];
+            let is_error = result["isError"] == true;
+            let payload = match result.get("structuredContent") {
+                Some(structured) => structured.clone(),
+                None => {
+                    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+                    serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+                }
+            };
+            (payload, is_error)
+        })
+        .collect()
+}
+
+fn descriptions(list: &Value) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .as_array()
+        .unwrap_or_else(|| panic!("not a list: {list}"))
+        .iter()
+        .map(|t| t["description"].as_str().unwrap().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+fn seed_findings(env: &IsolatedEnv) {
+    let finding = |n: u32, text: &str, tags: &[&str], end: &str, git: &str| {
+        let mut tags: Vec<&str> = tags.to_vec();
+        tags.push("finding");
+        json!({
+            "uuid": format!("00000000-0000-4000-8000-{n:012}"), "status": "completed",
+            "description": text, "project": "paper.ablation", "tags": tags,
+            "entry": end, "end": end,
+            "annotations": [{"entry": end, "description": format!("git: {git}")}],
+        })
+    };
+    env.import_tasks(&[
+        finding(
+            1,
+            "LR 0.1 diverges on the small split",
+            &["opt"],
+            "20261201T120000Z",
+            "main@aaaaaaa",
+        ),
+        finding(
+            2,
+            "LRU cache thrashes under load",
+            &[],
+            "20261202T120000Z",
+            "main@bbbbbbb",
+        ),
+        finding(
+            3,
+            "Tokenizer drops emoji",
+            &["data"],
+            "20261203T120000Z",
+            "feature/tok@ccccccc",
+        ),
+        finding(
+            4,
+            "Port kernel to C++ 20 was slower",
+            &["perf"],
+            "20261204T120000Z",
+            "main@ddddddd",
+        ),
+        finding(
+            5,
+            "AdamW lr=1e-2 diverged, lr=1e-3 converged",
+            &["opt"],
+            "20261205T120000Z",
+            "main@eeeeeee",
+        ),
+        finding(
+            6,
+            "Running with --flag hides the warning",
+            &[],
+            "20261206T120000Z",
+            "feature/tok@fffffff",
+        ),
+    ]);
+}
+
+#[test]
+fn findings_search_is_exact_and_identical_in_the_cli_and_mcp() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    seed_findings(&env);
+    let cases: [(&[&str], &str, &[&str]); 6] = [
+        // `LR` stands alone in "lr=1e-2" but is part of "LRU".
+        (
+            &["LR"],
+            "LR",
+            &[
+                "AdamW lr=1e-2 diverged, lr=1e-3 converged",
+                "LR 0.1 diverges on the small split",
+            ],
+        ),
+        (&["C++"], "C++", &["Port kernel to C++ 20 was slower"]),
+        (
+            &["lr=1e-2"],
+            "lr=1e-2",
+            &["AdamW lr=1e-2 diverged, lr=1e-3 converged"],
+        ),
+        (
+            &["--", "--flag"],
+            "--flag",
+            &["Running with --flag hides the warning"],
+        ),
+        // `paper` is only in the project name: every term must be found, in any field.
+        (
+            &["tokenizer", "paper"],
+            "tokenizer paper",
+            &["Tokenizer drops emoji"],
+        ),
+        (&["tokenizer", "missing"], "tokenizer missing", &[]),
+    ];
+    let calls: Vec<(&str, Value)> = cases
+        .iter()
+        .map(|(_, query, _)| ("search_findings", json!({"query": query})))
+        .collect();
+    let mcp = mcp_calls(&env, "2025-06-18", &calls);
+    for ((cli_args, query, expected), (payload, is_error)) in cases.iter().zip(&mcp) {
+        // `--json` goes first: after `--` it would be a search word.
+        let out = env
+            .cmd()
+            .args(["--json", "findings"])
+            .args(*cli_args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{query}: {out:?}");
+        let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(descriptions(&cli), *expected, "CLI {query}");
+        assert!(!is_error, "{payload}");
+        assert_eq!(descriptions(&payload["findings"]), *expected, "MCP {query}");
+    }
+
+    // A query with no words is refused instead of listing everything.
+    let out = env.cmd().args(["findings", "", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let mcp = mcp_calls(
+        &env,
+        "2025-06-18",
+        &[("search_findings", json!({"query": "  "}))],
+    );
+    assert!(mcp[0].1, "{:?}", mcp[0]);
+}
+
+#[test]
+fn explicitly_global_items_get_no_repository_tags_from_the_cli_or_mcp() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    json_result(&env, &["add", "--global", "CLI global task"]);
+    json_result(&env, &["note", "--global", "CLI global finding"]);
+    let mcp = mcp_calls(
+        &env,
+        "2025-06-18",
+        &[
+            (
+                "add_todo",
+                json!({"description": "MCP global task", "project": ""}),
+            ),
+            (
+                "log_finding",
+                json!({"description": "MCP global finding", "project": ""}),
+            ),
+            ("add_todo", json!({"description": "MCP repo task"})),
+        ],
+    );
+    assert!(mcp.iter().all(|(_, is_error)| !is_error), "{mcp:?}");
+    let tasks = env.export();
+    let by_name = |name: &str| {
+        tasks
+            .iter()
+            .find(|t| t["description"] == name)
+            .unwrap_or_else(|| panic!("{name} missing: {tasks:?}"))
+            .clone()
+    };
+    for global in ["CLI global task", "MCP global task"] {
+        let task = by_name(global);
+        assert!(task["project"].is_null(), "{task}");
+        assert!(task.get("tags").is_none(), "{task}");
+    }
+    for global in ["CLI global finding", "MCP global finding"] {
+        let task = by_name(global);
+        assert!(task["project"].is_null(), "{task}");
+        assert_eq!(task["tags"], json!(["finding"]), "{task}");
+        assert!(
+            task.get("annotations").is_none(),
+            "no repository git ref: {task}"
+        );
+    }
+    let repo_task = by_name("MCP repo task");
+    assert_eq!(repo_task["project"], "paper.ablation");
+    assert_eq!(repo_task["tags"], json!(["research"]));
+}
+
+/// ARCH-7: every surface builds `CommitOptions` through a named constructor, so the command
+/// line, the MCP server and captures cannot drift apart again. Test code may build literals.
+#[test]
+fn commit_options_are_built_only_by_named_constructors() {
+    fn visit(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    visit(&src, &mut files);
+    let allowed = ["domain.rs", "capture_commit.rs"];
+    let mut offenders = Vec::new();
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        if name == "tests.rs" || allowed.contains(&name.as_str()) {
+            continue;
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        // Unit tests sit in a trailing `#[cfg(test)]` module.
+        let production = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for (n, line) in production.lines().enumerate() {
+            let Some(at) = line.find("CommitOptions {") else {
+                continue;
+            };
+            let before = line[..at].trim_end().trim_end_matches('&').trim_end();
+            let declaration = ["struct", "for", "impl", "->"]
+                .iter()
+                .any(|word| before.ends_with(word));
+            if !declaration {
+                offenders.push(format!("{}:{}: {}", file.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "build CommitOptions with a constructor from capture_commit.rs:\n{}",
+        offenders.join("\n")
+    );
+}

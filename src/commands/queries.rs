@@ -25,7 +25,7 @@ use crate::perf::{load_perf_records, render_perf_report, select_perf_records, su
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient, sanitize_tag, short_id};
-use crate::text::tokenize_lower;
+use crate::text::search::SearchQuery;
 use crate::ui::views::{render_digest_markdown, render_findings_table, render_today_frame};
 use crate::ui::{UiContext, sanitize_display_text, style};
 use views::View;
@@ -92,12 +92,7 @@ pub fn run_today_flow(
         return Ok(());
     }
 
-    let view_opts = CommitOptions {
-        default_project: scope_project.map(str::to_owned),
-        default_due_time: cfg.behavior.default_due_time.clone(),
-        finding_tag: ctx.finding_tag.clone(),
-        ..Default::default()
-    };
+    let view_opts = CommitOptions::for_existing(cfg, &ctx, scope_project);
     let view = View::Today {
         all: scope_project.is_none(),
         waiting: waiting_count,
@@ -182,12 +177,7 @@ pub fn run_triage_flow(
         return Ok(());
     }
 
-    let view_opts = CommitOptions {
-        default_project: scope_project.map(str::to_owned),
-        default_due_time: cfg.behavior.default_due_time.clone(),
-        finding_tag: ctx.finding_tag.clone(),
-        ..Default::default()
-    };
+    let view_opts = CommitOptions::for_existing(cfg, &ctx, scope_project);
     let view = View::Triage;
     let stale = stale.into_iter().map(|(_, t)| t).collect();
     let session = views::interact(stale, view, scope_project, &tw, state_dir, &view_opts, ui)?;
@@ -221,20 +211,11 @@ pub fn run_findings_flow(
         findings.retain(|f| f.tags.iter().any(|t| t.eq_ignore_ascii_case(&clean_tag)));
     }
 
+    // The same search as the MCP `search_findings` tool. A query without words is an error,
+    // never "everything".
     if !args.query.is_empty() {
-        let q = args.query.join(" ");
-        let tokens = tokenize_lower(&q);
-        if !tokens.is_empty() {
-            findings.retain(|f| {
-                let mut hay = format!("{} {}", f.description, f.tags.join(" "));
-                for a in &f.annotations {
-                    hay.push(' ');
-                    hay.push_str(&a.description);
-                }
-                let lower = hay.to_ascii_lowercase();
-                tokens.iter().all(|tok| lower.contains(tok.as_str()))
-            });
-        }
+        let query = SearchQuery::parse(&args.query.join(" "))?;
+        findings.retain(|f| query.matches_task(f));
     }
 
     findings.sort_by(|a, b| {

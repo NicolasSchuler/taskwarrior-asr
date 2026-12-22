@@ -153,6 +153,8 @@ record_metrics = true
                 c.env_remove(k);
             }
         }
+        // An MCP client's project folder would otherwise point `taskvoice mcp` at a real repository.
+        c.env_remove("CLAUDE_PROJECT_DIR");
         c.current_dir(&self.repo)
             .env("HOME", self._tmp.path())
             .env("XDG_CONFIG_HOME", self._tmp.path().join("config"))

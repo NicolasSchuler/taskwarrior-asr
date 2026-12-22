@@ -89,26 +89,7 @@ fn create_item(
     let finding = item.kind == ItemKind::Finding;
     let explicit_global = item.project.as_deref() == Some("");
     let source = if finding { "note" } else { "add" };
-    let opts = CommitOptions {
-        default_project: if explicit_global {
-            None
-        } else {
-            ctx.project.clone()
-        },
-        default_tags: if explicit_global {
-            Vec::new()
-        } else {
-            ctx.default_tags.clone()
-        },
-        default_due_time: cfg.behavior.default_due_time.clone(),
-        finding_tag: ctx.finding_tag.clone(),
-        git_ref: if finding && !explicit_global && cfg.behavior.attach_git_context {
-            ctx.git_ref.clone()
-        } else {
-            None
-        },
-        ..Default::default()
-    };
+    let opts = CommitOptions::for_direct(cfg, ctx, explicit_global);
     let tw = TaskwarriorClient::default();
     if termination_requested() {
         return Ok(());
@@ -319,11 +300,7 @@ pub fn run_done_flow(
     };
 
     let item = StructuredItem::complete(target_ident, None);
-    let commit_opts = CommitOptions {
-        default_project: ctx.project.clone(),
-        finding_tag: ctx.finding_tag.clone(),
-        ..Default::default()
-    };
+    let commit_opts = CommitOptions::for_existing(cfg, &ctx, ctx.project.as_deref());
     if termination_requested() {
         return Ok(());
     }
