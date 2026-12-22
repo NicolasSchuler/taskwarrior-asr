@@ -1,6 +1,7 @@
 //! `taskvoice install`: snippets that connect taskvoice to Kitty, the shell, global hotkey
 //! daemons and the Antigravity (`agy`) MCP client, and the detection `doctor` uses to report
-//! which of them are set up.
+//! which of them are set up, including the coding agents whose configuration registers
+//! taskvoice's MCP server ([`detect_integrations`]).
 //!
 //! Only two targets change anything, and only with `--apply`: `kitty` appends the mappings of
 //! [`KITTY_SNIPPET`] whose keys are still free to `kitty.conf` (once; nothing is appended when the
@@ -260,34 +261,217 @@ pub const AGY_AGENTS_MD_SNIPPET: &str = "\
 - Prefer `taskvoice` project context over guessing open tasks from commit history.";
 
 /// Which integrations are set up, judged from their config files: `kitty.conf` (or a file it
-/// includes) maps `taskvoice --overlay`, and `~/.gemini/config/mcp_config.json` mentions
-/// `"taskvoice"`.
-#[derive(Debug, Default)]
+/// includes) maps `taskvoice --overlay`, and a coding agent's MCP configuration registers a
+/// server that runs `taskvoice` (see [`detect_integrations`]). Also whether this process runs
+/// inside Kitty, and inside tmux there.
+#[derive(Debug, Clone, Default)]
 pub struct IntegrationStatus {
     pub kitty_conf_configured: bool,
+    /// Antigravity (`agy`) is among [`IntegrationStatus::agents`].
     pub agy_mcp_configured: bool,
     /// [`old_kitty_key_advice`] for the user's `kitty.conf`.
     pub kitty_key_advice: Option<String>,
+    /// The coding agents whose configuration registers taskvoice's MCP server, in a fixed order
+    /// (`Claude Code`, `Codex`, `Gemini CLI`, `Antigravity`, `Cursor`, `VS Code`,
+    /// `Claude Desktop`).
+    pub agents: Vec<&'static str>,
+    pub in_kitty: bool,
+    pub in_tmux: bool,
 }
 
+/// Where [`detect_integrations_in`] looks: the home folder, the folder desktop apps keep their
+/// settings in (`~/Library/Application Support` on macOS, else `$XDG_CONFIG_HOME` or
+/// `~/.config`), Codex's `CODEX_HOME` when set, and `kitty.conf`.
+#[derive(Debug, Clone)]
+pub(crate) struct IntegrationPaths {
+    pub home: Option<PathBuf>,
+    pub app_config: Option<PathBuf>,
+    pub codex_home: Option<PathBuf>,
+    pub kitty_conf: Option<PathBuf>,
+}
+
+impl IntegrationPaths {
+    fn from_env() -> Self {
+        let home = home_dir().ok();
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let app_config = if cfg!(target_os = "macos") {
+            home.as_ref()
+                .map(|home| home.join("Library/Application Support"))
+        } else {
+            var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|home| home.join(".config")))
+        };
+        Self {
+            app_config,
+            codex_home: var("CODEX_HOME"),
+            kitty_conf: kitty_conf_path().ok(),
+            home,
+        }
+    }
+}
+
+/// How a coding agent's configuration file lists its MCP servers.
+#[derive(Clone, Copy)]
+enum McpConfigFormat {
+    /// JSON with the servers under `mcpServers` (or `servers`, as VS Code has it).
+    Json,
+    /// Claude Code's `~/.claude.json`: `mcpServers` for every project, and
+    /// `projects.<folder>.mcpServers` for one.
+    ClaudeCode,
+    /// Codex's TOML, with one `[mcp_servers.<name>]` table per server.
+    CodexToml,
+}
+
+/// The folder an agent's configuration path is relative to.
+#[derive(Clone, Copy)]
+enum ConfigBase {
+    Home,
+    AppConfig,
+    CodexHome,
+}
+
+/// The coding agents `doctor` recognizes, and where each keeps its MCP servers. A new agent is
+/// one more entry.
+const AGENT_CONFIGS: [(&str, ConfigBase, &str, McpConfigFormat); 7] = [
+    (
+        "Claude Code",
+        ConfigBase::Home,
+        ".claude.json",
+        McpConfigFormat::ClaudeCode,
+    ),
+    (
+        "Codex",
+        ConfigBase::CodexHome,
+        "config.toml",
+        McpConfigFormat::CodexToml,
+    ),
+    (
+        "Gemini CLI",
+        ConfigBase::Home,
+        ".gemini/settings.json",
+        McpConfigFormat::Json,
+    ),
+    (
+        AGY_AGENT,
+        ConfigBase::Home,
+        ".gemini/config/mcp_config.json",
+        McpConfigFormat::Json,
+    ),
+    (
+        "Cursor",
+        ConfigBase::Home,
+        ".cursor/mcp.json",
+        McpConfigFormat::Json,
+    ),
+    (
+        "VS Code",
+        ConfigBase::AppConfig,
+        "Code/User/mcp.json",
+        McpConfigFormat::Json,
+    ),
+    (
+        "Claude Desktop",
+        ConfigBase::AppConfig,
+        "Claude/claude_desktop_config.json",
+        McpConfigFormat::Json,
+    ),
+];
+
+const AGY_AGENT: &str = "Antigravity";
+
+/// Whether an MCP server entry (`{"command": …}`) or its name is taskvoice.
+fn is_taskvoice_server(name: &str, command: Option<&str>) -> bool {
+    name == "taskvoice"
+        || command
+            .and_then(|command| Path::new(command.trim()).file_stem())
+            .is_some_and(|stem| stem == "taskvoice")
+}
+
+fn json_servers_register_taskvoice(servers: Option<&serde_json::Value>) -> bool {
+    servers
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|servers| {
+            servers.iter().any(|(name, entry)| {
+                is_taskvoice_server(name, entry.get("command").and_then(|c| c.as_str()))
+            })
+        })
+}
+
+/// Whether `text`, an agent's configuration in `format`, registers taskvoice's MCP server. Only
+/// server entries count, so a note or an argument that mentions taskvoice does not.
+fn registers_taskvoice(text: &str, format: McpConfigFormat) -> bool {
+    match format {
+        McpConfigFormat::Json | McpConfigFormat::ClaudeCode => {
+            let Ok(config) = serde_json::from_str::<serde_json::Value>(text) else {
+                return false;
+            };
+            let registered = |section: &serde_json::Value| {
+                json_servers_register_taskvoice(section.get("mcpServers"))
+                    || json_servers_register_taskvoice(section.get("servers"))
+            };
+            registered(&config)
+                || (matches!(format, McpConfigFormat::ClaudeCode)
+                    && config
+                        .get("projects")
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|projects| projects.values().any(registered)))
+        }
+        McpConfigFormat::CodexToml => text.parse::<toml::Table>().is_ok_and(|config| {
+            config
+                .get("mcp_servers")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|servers| {
+                    servers.iter().any(|(name, entry)| {
+                        is_taskvoice_server(name, entry.get("command").and_then(|c| c.as_str()))
+                    })
+                })
+        }),
+    }
+}
+
+/// [`IntegrationStatus`] for this user: reads `kitty.conf` and the coding agents' configuration
+/// files, and the environment for Kitty and tmux. Nothing is changed.
 pub fn detect_integrations() -> IntegrationStatus {
-    let kitty_mappings = kitty_conf_path()
-        .ok()
-        .and_then(|p| read_kitty_mappings(&p).ok())
-        .unwrap_or_default();
-    let kitty_conf_configured = kitty_mappings.iter().any(|m| m.taskvoice_overlay);
-
-    let agy_mcp_configured = home_dir()
-        .ok()
-        .map(|h| h.join(".gemini/config/mcp_config.json"))
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|s| s.contains("\"taskvoice\""))
-        .unwrap_or(false);
-
     IntegrationStatus {
-        kitty_conf_configured,
-        agy_mcp_configured,
+        in_kitty: crate::kitty::is_kitty(),
+        in_tmux: crate::kitty::is_tmux(),
+        ..detect_integrations_in(&IntegrationPaths::from_env())
+    }
+}
+
+/// The configuration-file part of [`detect_integrations`], reading only below `paths`.
+pub(crate) fn detect_integrations_in(paths: &IntegrationPaths) -> IntegrationStatus {
+    let kitty_mappings = paths
+        .kitty_conf
+        .as_deref()
+        .and_then(|conf| read_kitty_mappings(conf).ok())
+        .unwrap_or_default();
+    let agents: Vec<&'static str> = AGENT_CONFIGS
+        .iter()
+        .filter(|(_, base, relative, format)| {
+            let base = match base {
+                ConfigBase::Home => paths.home.clone(),
+                ConfigBase::AppConfig => paths.app_config.clone(),
+                ConfigBase::CodexHome => paths
+                    .codex_home
+                    .clone()
+                    .or_else(|| paths.home.as_ref().map(|home| home.join(".codex"))),
+            };
+            base.and_then(|base| fs::read_to_string(base.join(relative)).ok())
+                .is_some_and(|text| registers_taskvoice(&text, *format))
+        })
+        .map(|(name, ..)| *name)
+        .collect();
+    IntegrationStatus {
+        kitty_conf_configured: kitty_mappings.iter().any(|m| m.taskvoice_overlay),
+        agy_mcp_configured: agents.contains(&AGY_AGENT),
         kitty_key_advice: old_kitty_key_advice(&kitty_mappings),
+        agents,
+        in_kitty: false,
+        in_tmux: false,
     }
 }
 
@@ -685,5 +869,75 @@ mod tests {
         let msg = install_kitty_to_path(&conf).unwrap();
         assert!(msg.contains("Appended"));
         assert!(configured(&conf));
+    }
+
+    #[test]
+    fn coding_agents_count_only_when_their_config_registers_taskvoice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let app_config = tmp.path().join("app");
+        let write = |path: PathBuf, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let paths = IntegrationPaths {
+            home: Some(home.clone()),
+            app_config: Some(app_config.clone()),
+            codex_home: None,
+            kitty_conf: Some(home.join(".config/kitty/kitty.conf")),
+        };
+        assert!(detect_integrations_in(&paths).agents.is_empty());
+
+        // Claude Code, registered for one project only (its default local scope).
+        write(
+            home.join(".claude.json"),
+            r#"{"numStartups": 3, "projects": {"/work/paper": {"mcpServers": {"taskvoice": {"command": "taskvoice", "args": ["mcp"]}}}}}"#,
+        );
+        // Codex, under another name but running taskvoice.
+        write(
+            home.join(".codex/config.toml"),
+            "[mcp_servers.tasks]\ncommand = \"/opt/bin/taskvoice\"\nargs = [\"-p\", \"paper\", \"mcp\"]\n",
+        );
+        // Gemini CLI only mentions taskvoice in unrelated text: not a registration.
+        write(
+            home.join(".gemini/settings.json"),
+            r#"{"mcpServers": {"other": {"command": "other-server", "args": ["taskvoice"]}}, "note": "taskvoice"}"#,
+        );
+        // VS Code's user `mcp.json` keeps servers under `servers`.
+        write(
+            app_config.join("Code/User/mcp.json"),
+            r#"{"servers": {"taskvoice": {"type": "stdio", "command": "taskvoice", "args": ["mcp"]}}}"#,
+        );
+        // A file that does not parse counts as no registration.
+        write(home.join(".cursor/mcp.json"), "{ not json");
+
+        let status = detect_integrations_in(&paths);
+        assert_eq!(status.agents, ["Claude Code", "Codex", "VS Code"]);
+        assert!(!status.agy_mcp_configured);
+
+        write(
+            home.join(".gemini/config/mcp_config.json"),
+            r#"{"mcpServers": {"taskvoice": {"command": "taskvoice", "args": ["mcp"]}}}"#,
+        );
+        let codex_home = tmp.path().join("codex");
+        let status = detect_integrations_in(&IntegrationPaths {
+            codex_home: Some(codex_home.clone()),
+            ..paths.clone()
+        });
+        assert!(status.agy_mcp_configured);
+        // `CODEX_HOME` moves Codex's config, so the one under the home folder no longer counts.
+        assert_eq!(status.agents, ["Claude Code", "Antigravity", "VS Code"]);
+        write(
+            codex_home.join("config.toml"),
+            "[mcp_servers.taskvoice]\ncommand = \"taskvoice\"\nargs = [\"mcp\"]\n",
+        );
+        let status = detect_integrations_in(&IntegrationPaths {
+            codex_home: Some(codex_home),
+            ..paths
+        });
+        assert_eq!(
+            status.agents,
+            ["Claude Code", "Codex", "Antigravity", "VS Code"]
+        );
     }
 }
