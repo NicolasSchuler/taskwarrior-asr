@@ -13,7 +13,9 @@ use crate::cli::{AskArgs, RetryArgs};
 use crate::context::resolve_context;
 use crate::domain::{CommitOptions, StructuredItem};
 use crate::in_flight::promote_orphaned_captures;
+use crate::meeting::store::lock_session_for_drop;
 use crate::perf::RunMetrics;
+use crate::recovery;
 use crate::recovery::store::{
     CaptureKind, FailedCapture, FailedCaptureMeta, acquire_retry_lock, delete_failed_capture,
     find_latest_failed_capture, list_failed_captures, load_metadata, meta_path_for, metadata_error,
@@ -24,7 +26,6 @@ use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
-use crate::{meeting, recovery};
 use anyhow::bail;
 use chrono::Local;
 use serde_json::json;
@@ -373,7 +374,7 @@ pub(crate) async fn run_retry_flow(
         let session = meta
             .as_ref()
             .and_then(|m| m.meeting_id.as_deref())
-            .map(|id| meeting::lock_session_for_drop(state_dir, id))
+            .map(|id| lock_session_for_drop(state_dir, id))
             .transpose()?
             .flatten();
         if crate::shutdown::termination_requested() {

@@ -11,17 +11,18 @@ use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, StructuredItem};
 use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
+use crate::meeting::store::lock_session;
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::presentation::receipt_badge;
 use crate::perf::{RunMetrics, record_perf};
+use crate::recovery;
 use crate::recovery::store::{CaptureStage, FailedCapture, save_failed_transcript_with_meta};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::style;
 use crate::ui::views::render_permanent_receipt;
-use crate::{meeting, recovery};
 use chrono::Local;
 use serde_json::json;
 use std::io::{self, Write};
@@ -175,7 +176,7 @@ pub(super) fn commit_and_finalize(
     let session = match origin
         .meeting_id
         .as_deref()
-        .map(|id| meeting::lock_session(state_dir, id))
+        .map(|id| lock_session(state_dir, id))
         .transpose()
     {
         Ok(session) => session,

@@ -139,7 +139,7 @@ pub mod testing {
     };
     pub use crate::in_flight::{InFlightCapture, processing_dir};
     pub use crate::init::{InitEnvironment, Prompter, run_init_with};
-    pub use crate::meeting::{load_meeting_session, session_chunks_dir};
+    pub use crate::meeting::store::{load_meeting_session, session_chunks_dir};
     pub use crate::perf::load_perf_records;
     pub use crate::recovery::store::{
         FailedCaptureMeta, list_failed_captures, meta_path_for, read_failed_items,

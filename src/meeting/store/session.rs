@@ -6,8 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::model::MEETING_FORMAT;
-use super::{MeetingListEntry, MeetingRecord};
+use super::model::{MEETING_FORMAT, MeetingListEntry, MeetingRecord};
 use crate::history::CommittedItem;
 use crate::state::format::{NewerFormat, ReadError, from_json, to_json_pretty, to_json_vec};
 use crate::state::{LockGuard, acquire_blocking_lock, try_acquire_exclusive_lock};
@@ -30,7 +29,7 @@ pub fn session_chunks_dir(state_dir: &Path, id: &str) -> PathBuf {
 }
 
 /// Validate that a session ID or chunk filename is a single safe path component (no `/`, `..`, NUL).
-pub(super) fn is_safe_single_component(raw: &str) -> bool {
+pub(crate) fn is_safe_single_component(raw: &str) -> bool {
     if raw.is_empty() || raw.contains(['\0', '/', '\\']) {
         return false;
     }
@@ -65,7 +64,7 @@ pub fn save_meeting_session(state_dir: &Path, record: &MeetingRecord) -> anyhow:
     lock.save(record)
 }
 
-pub(super) fn check_directory(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn check_directory(path: &Path) -> anyhow::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => bail!(
@@ -342,42 +341,18 @@ pub fn load_meeting_session(state_dir: &Path, id_or_latest: &str) -> anyhow::Res
     load_meeting_session_scoped(state_dir, id_or_latest, None)
 }
 
-/// Delete a saved meeting session directory (and optionally its exported Markdown file if absolute).
-/// Returns `(deleted_record, markdown_removed)`.
-#[cfg(test)]
-pub fn delete_meeting_session_scoped(
-    state_dir: &Path,
-    id_or_prefix: &str,
-    project_scope: Option<&str>,
-    delete_markdown: bool,
-) -> anyhow::Result<(MeetingRecord, bool)> {
-    let (lock, record) = lock_selected(state_dir, id_or_prefix, project_scope)?;
-    let removed = lock.delete(&record, delete_markdown)?;
-    Ok((record, removed))
-}
-
-#[cfg(test)]
-pub fn delete_meeting_session(
-    state_dir: &Path,
-    id_or_prefix: &str,
-    delete_markdown: bool,
-) -> anyhow::Result<MeetingRecord> {
-    let (rec, _) = delete_meeting_session_scoped(state_dir, id_or_prefix, None, delete_markdown)?;
-    Ok(rec)
-}
-
 /// A lock outside the removable session directory. Always acquire the retry
 /// lock (if needed) first and Taskwarrior history last. Contenders fail fast.
 #[derive(Clone)]
 pub(crate) struct SessionLock {
     _guard: Arc<LockGuard>,
-    pub(super) state_dir: PathBuf,
+    pub(crate) state_dir: PathBuf,
     id: String,
     revision: Arc<AtomicU64>,
 }
 
 impl SessionLock {
-    pub(super) fn acquire(state_dir: &Path, id: &str) -> anyhow::Result<Self> {
+    pub(crate) fn acquire(state_dir: &Path, id: &str) -> anyhow::Result<Self> {
         if !is_safe_single_component(id) {
             bail!("invalid meeting session id `{id}`");
         }
@@ -395,7 +370,7 @@ impl SessionLock {
         })
     }
 
-    pub(super) fn start(state_dir: &Path, id: &str) -> anyhow::Result<Self> {
+    pub(crate) fn start(state_dir: &Path, id: &str) -> anyhow::Result<Self> {
         let lock = Self::acquire(state_dir, id)?;
         if session_dir(state_dir, id).try_exists()? {
             bail!("meeting `{id}` already exists");
@@ -403,7 +378,7 @@ impl SessionLock {
         Ok(lock)
     }
 
-    pub(super) fn save(&self, record: &MeetingRecord) -> anyhow::Result<()> {
+    pub(crate) fn save(&self, record: &MeetingRecord) -> anyhow::Result<()> {
         if record.id != self.id {
             bail!("meeting identity changed while saving");
         }
@@ -419,7 +394,7 @@ impl SessionLock {
         Ok(())
     }
 
-    pub(super) fn chunks_dir(&self) -> anyhow::Result<PathBuf> {
+    pub(crate) fn chunks_dir(&self) -> anyhow::Result<PathBuf> {
         let path = session_chunks_dir(&self.state_dir, &self.id);
         check_directory(&meeting_sessions_dir(&self.state_dir))?;
         check_directory(&session_dir(&self.state_dir, &self.id))?;
@@ -427,15 +402,13 @@ impl SessionLock {
         Ok(path)
     }
 
-    pub(super) fn lock_notes(&self) -> io::Result<LockGuard> {
+    pub(crate) fn lock_notes(&self) -> io::Result<LockGuard> {
         acquire_blocking_lock(&self.state_dir.join("meeting_notes.lock"))
     }
 
-    pub(super) fn delete(
-        &self,
-        record: &MeetingRecord,
-        delete_markdown: bool,
-    ) -> anyhow::Result<bool> {
+    /// Check that `record` is still what the session holds and has no tasks waiting for
+    /// `retry`, before the caller deletes its note and then [`Self::remove_directory`].
+    pub(crate) fn check_deletable(&self, record: &MeetingRecord) -> anyhow::Result<()> {
         let current = self.load()?;
         if self.id != record.id
             || current.updated_at != record.updated_at
@@ -449,17 +422,10 @@ impl SessionLock {
                 self.id
             );
         }
-        let removed = if delete_markdown {
-            let _notes = self.lock_notes()?;
-            super::notes::delete_owned_note(record)?
-        } else {
-            false
-        };
-        self.remove_directory()?;
-        Ok(removed)
+        Ok(())
     }
 
-    pub(super) fn remove_directory(&self) -> anyhow::Result<()> {
+    pub(crate) fn remove_directory(&self) -> anyhow::Result<()> {
         let dir = session_dir(&self.state_dir, &self.id);
         check_directory(&meeting_sessions_dir(&self.state_dir))?;
         check_directory(&dir)?;
@@ -497,7 +463,7 @@ impl SessionLock {
 
 /// Resolve once, then reload by exact ID and recheck scope after acquiring the lock.
 /// A concurrent delete must not retarget a prefix or `latest` to a different session.
-pub(super) fn lock_selected(
+pub(crate) fn lock_selected(
     state_dir: &Path,
     selector: &str,
     scope: Option<&str>,

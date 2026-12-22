@@ -365,7 +365,7 @@ async fn mcp_strict_jsonrpc_premutation_validation_and_meeting_scoping() {
         ("20261206-100000-aaa111", "alpha", "Alpha Secret Sync"),
         ("20261206-110000-bbb222", "beta", "Beta Secret Sync"),
     ] {
-        let rec = crate::meeting::MeetingRecord {
+        let rec = crate::meeting::store::MeetingRecord {
             id: id.into(),
             created_at: now,
             updated_at: now,
@@ -374,7 +374,7 @@ async fn mcp_strict_jsonrpc_premutation_validation_and_meeting_scoping() {
             attendees: vec![],
             duration_secs: Some(60.0),
             source: "transcript".into(),
-            status: crate::meeting::MeetingStatus::Summarized,
+            status: crate::meeting::store::MeetingStatus::Summarized,
             bookmarks: vec![],
             chunks: vec![],
             transcript: format!("transcript for {proj}"),
@@ -389,7 +389,7 @@ async fn mcp_strict_jsonrpc_premutation_validation_and_meeting_scoping() {
             instructions: None,
             progress: Default::default(),
         };
-        crate::meeting::save_meeting_session(&state, &rec).unwrap();
+        crate::meeting::store::save_meeting_session(&state, &rec).unwrap();
     }
 
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);

@@ -2,7 +2,8 @@
 use serde_json::json;
 use std::io::{self, Write};
 
-use super::session::{lock_selected, newer_meeting_ids};
+use super::notes::delete_session;
+use super::store::{lock_selected, newer_meeting_ids};
 use super::{list_meeting_entries, load_meeting_session_scoped, render_meeting_markdown};
 use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest};
@@ -145,7 +146,7 @@ pub(super) fn run_meeting_delete(
     if crate::shutdown::termination_requested() {
         return Ok(());
     }
-    let md_deleted = session.delete(&target, args.delete_markdown)?;
+    let md_deleted = delete_session(&session, &target, args.delete_markdown)?;
     if mode.json {
         writeln!(
             io::stdout().lock(),

@@ -182,7 +182,7 @@ pub struct MeetingRecord {
 }
 
 impl MeetingRecord {
-    pub(super) fn add_warning(&mut self, message: impl Into<String>) {
+    pub(crate) fn add_warning(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.warning = Some(match self.warning.take() {
             Some(prev) => format!("{prev}. {message}"),
@@ -190,7 +190,7 @@ impl MeetingRecord {
         });
     }
 
-    pub(super) fn skip_commit(&self, recommit: bool) -> bool {
+    pub(crate) fn skip_commit(&self, recommit: bool) -> bool {
         self.progress.pending_retry
             || (!recommit
                 && (self.committed_task_count > 0

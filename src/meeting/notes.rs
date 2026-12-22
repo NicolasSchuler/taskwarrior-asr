@@ -1,6 +1,8 @@
 //! Meeting note rendering, path selection, and ownership checks.
 
-use super::{MeetingRecord, SessionLock, format_human_duration, format_offset_ts};
+use super::store::{
+    MeetingRecord, SessionLock, check_directory, format_human_duration, format_offset_ts,
+};
 use crate::config::{Config, home_dir};
 use crate::context::{ResolvedContext, resolve_safe_repo_path};
 use crate::domain::ItemKind;
@@ -327,7 +329,50 @@ fn check_repo_note_path(root: &Path, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn delete_owned_note(record: &MeetingRecord) -> anyhow::Result<bool> {
+/// Delete the meeting `session` holds: check that `record` is still what it holds and may go,
+/// delete its exported note when `delete_markdown` and the note is the meeting's own, then the
+/// session directory. Returns whether the note was deleted.
+pub(super) fn delete_session(
+    session: &SessionLock,
+    record: &MeetingRecord,
+    delete_markdown: bool,
+) -> anyhow::Result<bool> {
+    session.check_deletable(record)?;
+    let removed = if delete_markdown {
+        let _notes = session.lock_notes()?;
+        delete_owned_note(record)?
+    } else {
+        false
+    };
+    session.remove_directory()?;
+    Ok(removed)
+}
+
+/// Delete a saved meeting session directory (and optionally its exported Markdown file if absolute).
+/// Returns `(deleted_record, markdown_removed)`.
+#[cfg(test)]
+pub(super) fn delete_meeting_session_scoped(
+    state_dir: &Path,
+    id_or_prefix: &str,
+    project_scope: Option<&str>,
+    delete_markdown: bool,
+) -> anyhow::Result<(MeetingRecord, bool)> {
+    let (lock, record) = super::lock_selected(state_dir, id_or_prefix, project_scope)?;
+    let removed = delete_session(&lock, &record, delete_markdown)?;
+    Ok((record, removed))
+}
+
+#[cfg(test)]
+pub(super) fn delete_meeting_session(
+    state_dir: &Path,
+    id_or_prefix: &str,
+    delete_markdown: bool,
+) -> anyhow::Result<MeetingRecord> {
+    let (rec, _) = delete_meeting_session_scoped(state_dir, id_or_prefix, None, delete_markdown)?;
+    Ok(rec)
+}
+
+fn delete_owned_note(record: &MeetingRecord) -> anyhow::Result<bool> {
     let Some(path) = record.markdown_path.as_deref() else {
         return Ok(false);
     };
@@ -368,9 +413,9 @@ pub fn write_meeting_markdown(
         }
         if private_default {
             if let Some(parent) = abs_dir.parent() {
-                super::session::check_directory(parent)?;
+                check_directory(parent)?;
             }
-            super::session::check_directory(&abs_dir)?;
+            check_directory(&abs_dir)?;
             ensure_private_dir(&abs_dir)?;
         } else {
             fs::create_dir_all(&abs_dir)
