@@ -11,7 +11,10 @@
 //!
 //! The owner deletes the directory when the capture is committed or the user discards it, and
 //! moves the furthest-along artefact (the transcript if there is one, else the recording) into
-//! `failed/` when processing fails. `taskvoice retry` only ever looks at `failed/`, so it cannot
+//! `failed/` when processing fails. To delete a directory it first renames it to
+//! `processing/<id>.consumed/`, still holding the lock, and deletes `owner.lock` last.
+//! [`promote_orphaned_captures`] deletes such a directory that a failure or crash left behind
+//! once its lock is free, or, without a lock file, once it has not changed for ten minutes. `taskvoice retry` only ever looks at `failed/`, so it cannot
 //! pick up a capture that is still in flight. A capture whose lock is free has lost its owner
 //! (crash, SIGKILL, power loss). [`promote_orphaned_captures`] moves unmarked orphans
 //! into `failed/` and reports marked ones for manual inspection.
@@ -42,6 +45,12 @@ const LOCK_FILE: &str = "owner.lock";
 const META_FILE: &str = "meta.json";
 const AUDIO_FILE: &str = "audio.wav";
 const TRANSCRIPT_FILE: &str = "transcript.txt";
+const SUPERSEDED_AUDIO_FILE: &str = "audio.wav.superseded";
+/// Extension of a capture directory taken out of the scan to be deleted.
+const RETIRED_EXTENSION: &str = "consumed";
+/// How long a retired capture without a lock file is left alone, as its owner may still be
+/// deleting it. Deleting a directory touches it, so only an abandoned one gets this old.
+const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Stage recorded for a capture whose processing was cut short: by a termination signal, or by
 /// its process dying before it could finish.
@@ -111,15 +120,10 @@ impl InFlightCapture {
         write_private_file_atomic(&self.dir.join(COMMIT_MARKER), b"", true)
     }
 
-    /// Delete the capture: it was committed, or the user discarded it.
+    /// Delete the capture: it was committed, or the user discarded it. Whatever a failure leaves
+    /// behind is deleted by a later [`promote_orphaned_captures`].
     pub fn remove(mut self) -> io::Result<()> {
-        // Move the whole directory out of the scan first. A partially failed
-        // removal must never leave a recording eligible for replay.
-        let result = (|| {
-            let retired = self.dir.with_extension("consumed");
-            fs::rename(&self.dir, &retired)?;
-            fs::remove_dir_all(retired)
-        })();
+        let result = retire(&self.dir);
         self.lock = None;
         result
     }
@@ -166,8 +170,9 @@ impl Drop for InFlightCapture {
 }
 
 /// Move every orphaned in-flight capture (its owner gone) into `failed/` so `taskvoice retry`
-/// can recover it. Captures whose owner is alive are left untouched. Returns one result per
-/// capture moved or that could not be moved.
+/// can recover it, and delete what earlier deletions left behind. Captures whose owner is alive
+/// are left untouched. Returns one result per capture moved, or that could not be moved or
+/// deleted.
 pub fn promote_orphaned_captures(state_dir: &Path) -> Vec<io::Result<FailedCapture>> {
     let Ok(entries) = fs::read_dir(processing_dir(state_dir)) else {
         return Vec::new();
@@ -175,9 +180,19 @@ pub fn promote_orphaned_captures(state_dir: &Path) -> Vec<io::Result<FailedCaptu
     let mut results = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let dir = entry.path();
-        if dir.extension().is_some_and(|ext| ext == "consumed")
-            || !entry.file_type().is_ok_and(|t| t.is_dir())
-        {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if dir.extension().is_some_and(|ext| ext == RETIRED_EXTENSION) {
+            if let Err(err) = ignore_not_found(sweep_retired(&dir)) {
+                results.push(Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "could not delete the finished capture {}: {err}",
+                        dir.display()
+                    ),
+                )));
+            }
             continue;
         }
         // A missing lock file means the owner has not set the capture up yet (or never will);
@@ -188,6 +203,22 @@ pub fn promote_orphaned_captures(state_dir: &Path) -> Vec<io::Result<FailedCaptu
         let has_artefact = dir.join(TRANSCRIPT_FILE).try_exists().unwrap_or(true)
             || dir.join(AUDIO_FILE).try_exists().unwrap_or(true);
         if !has_artefact {
+            // Superseded audio means the transcript already went to `failed/` and its owner died
+            // before deleting the rest; otherwise the owner may still be setting it up.
+            if dir
+                .join(SUPERSEDED_AUDIO_FILE)
+                .try_exists()
+                .unwrap_or(false)
+                && let Err(err) = retire(&dir)
+            {
+                results.push(Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "could not delete the finished capture {}: {err}",
+                        dir.display()
+                    ),
+                )));
+            }
             continue;
         }
         if !matches!(dir.join(COMMIT_MARKER).try_exists(), Ok(false)) {
@@ -226,7 +257,7 @@ fn move_capture_to_failed(
         // If a process dies after publishing the transcript but before
         // directory cleanup, its superseded audio must not become a second retry.
         if audio.try_exists()? {
-            fs::rename(&audio, dir.join("audio.wav.superseded"))?;
+            fs::rename(&audio, dir.join(SUPERSEDED_AUDIO_FILE))?;
         }
         (transcript, "txt")
     } else if audio.try_exists()? {
@@ -251,11 +282,71 @@ fn move_capture_to_failed(
         let _ = fs::remove_file(meta_path_for(&target));
         return Err(err);
     }
-    let _ = fs::remove_dir_all(dir);
+    // The artefact is safe in `failed/`; a later pass deletes whatever this leaves behind.
+    let _ = retire(dir);
     Ok(Some(match extension {
         "txt" => FailedCapture::Transcript(target),
         _ => FailedCapture::AudioWav(target),
     }))
+}
+
+/// Take a capture directory out of the scan, then delete it. A partially failed deletion never
+/// leaves a recording eligible for replay, and [`sweep_retired`] deletes what it leaves.
+fn retire(dir: &Path) -> io::Result<()> {
+    let retired = dir.with_extension(RETIRED_EXTENSION);
+    fs::rename(dir, &retired)?;
+    delete_retired(&retired)
+}
+
+/// Delete a retired capture directory with its lock file last, so a directory that still has
+/// its lock file tells by that lock whether its owner is still at work. Entries that are
+/// already gone are fine; everything else is attempted before the first error is returned.
+fn delete_retired(dir: &Path) -> io::Result<()> {
+    let mut first_error = None;
+    for entry in fs::read_dir(dir)? {
+        let removed = entry.and_then(|entry| {
+            if entry.file_name() == LOCK_FILE {
+                Ok(())
+            } else if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())
+            } else {
+                fs::remove_file(entry.path())
+            }
+        });
+        if let Err(err) = ignore_not_found(removed) {
+            first_error.get_or_insert(err);
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    ignore_not_found(fs::remove_file(dir.join(LOCK_FILE)))?;
+    ignore_not_found(fs::remove_dir(dir))
+}
+
+/// Delete a retired capture whose owner did not finish deleting it. One whose owner still holds
+/// its lock is left alone, and one without a lock file until it is [`ABANDONED_AFTER`] old.
+fn sweep_retired(dir: &Path) -> io::Result<()> {
+    let _lock = match try_lock_existing(&dir.join(LOCK_FILE)) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let touched = fs::metadata(dir)?.modified()?;
+            if touched.elapsed().unwrap_or_default() < ABANDONED_AFTER {
+                return Ok(());
+            }
+            None
+        }
+        Err(err) => return Err(err),
+    };
+    delete_retired(dir)
+}
+
+fn ignore_not_found(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -427,5 +518,79 @@ mod tests {
         fs::rename(dir.join(TRANSCRIPT_FILE), tmp.path().join("published.txt")).unwrap();
         assert!(promote_orphaned_captures(tmp.path()).is_empty());
         assert!(list_failed_captures(tmp.path()).is_empty());
+        // The superseded recording left behind is deleted rather than kept forever.
+        assert!(in_flight_dirs(tmp.path()).is_empty());
+    }
+
+    /// A retired capture as a removal that failed half-way leaves it, holding a recording.
+    fn retired_capture(state: &Path, name: &str, with_lock: bool) -> PathBuf {
+        let dir = processing_dir(state).join(format!("{name}.consumed"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(AUDIO_FILE), b"RIFFsecret").unwrap();
+        fs::write(dir.join(TRANSCRIPT_FILE), "private words").unwrap();
+        if with_lock {
+            fs::write(dir.join(LOCK_FILE), "").unwrap();
+        }
+        dir
+    }
+
+    fn age_by(dir: &Path, age: std::time::Duration) {
+        let then = std::time::SystemTime::now() - age;
+        fs::File::open(dir).unwrap().set_modified(then).unwrap();
+    }
+
+    #[test]
+    fn leftover_retired_captures_are_deleted_but_never_one_still_being_deleted() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path();
+        let abandoned = retired_capture(state, "abandoned", true);
+        let in_use = retired_capture(state, "in-use", true);
+        let owner = acquire_blocking_lock(&in_use.join(LOCK_FILE)).unwrap();
+        // Without a lock file, only the age tells a leftover from one being deleted right now.
+        let lockless_old = retired_capture(state, "lockless-old", false);
+        age_by(&lockless_old, ABANDONED_AFTER * 2);
+        let lockless_fresh = retired_capture(state, "lockless-fresh", false);
+
+        assert!(promote_orphaned_captures(state).is_empty());
+        assert!(!abandoned.exists());
+        assert!(!lockless_old.exists());
+        assert!(in_use.join(AUDIO_FILE).exists() && in_use.join(LOCK_FILE).exists());
+        assert!(lockless_fresh.join(AUDIO_FILE).exists());
+        assert!(list_failed_captures(state).is_empty());
+
+        // Once its owner is gone, the next pass deletes it.
+        drop(owner);
+        assert!(promote_orphaned_captures(state).is_empty());
+        assert!(!in_use.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_capture_deletes_its_lock_file_last() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path();
+        // SAFETY: geteuid() has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Permissions do not stop root, so the removal cannot be made to fail.
+        }
+        let capture = InFlightCapture::begin_with_audio(state, b"RIFFdemo", &meta()).unwrap();
+        // A subdirectory that cannot be emptied makes the removal fail half-way.
+        let stuck = capture.path().join("stuck");
+        fs::create_dir(&stuck).unwrap();
+        fs::write(stuck.join("file"), "").unwrap();
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+
+        assert!(capture.remove().is_err());
+        let [retired] = in_flight_dirs(state).try_into().unwrap();
+        assert_eq!(retired.extension().unwrap(), "consumed");
+        assert!(!retired.join(AUDIO_FILE).exists());
+        // The lock file stays until everything else is gone, so a sweep can tell whether the
+        // owner is still deleting the directory.
+        assert!(retired.join(LOCK_FILE).exists());
+
+        fs::set_permissions(retired.join("stuck"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(promote_orphaned_captures(state).is_empty());
+        assert!(in_flight_dirs(state).is_empty());
     }
 }

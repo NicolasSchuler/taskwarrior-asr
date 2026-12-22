@@ -9,10 +9,11 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{Event, KeyEventKind};
 use crossterm::terminal;
 
 use crate::config::OverlayExit;
+use crate::ui::tty;
 
 /// How long, in milliseconds, an overlay in `notify` exit mode stays open after the command
 /// finished, unless a key is pressed first.
@@ -198,8 +199,8 @@ fn wait_for_key(deadline: Option<Instant>) {
             std::thread::sleep(timeout);
             continue;
         }
-        match event::poll(timeout) {
-            Ok(true) => match event::read() {
+        match tty::poll_event(timeout) {
+            Ok(true) => match tty::read_event() {
                 Ok(Event::Key(k))
                     if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {

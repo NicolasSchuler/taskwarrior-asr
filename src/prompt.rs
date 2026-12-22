@@ -19,13 +19,18 @@ pub(crate) fn poll_prompt_line() -> io::Result<bool> {
             return Err(err);
         }
     }
-    // A hangup also wakes us so read_line can report EOF.
+    // A closed terminal ends the command as a SIGHUP would ([`crate::termination_requested`]),
+    // so the caller keeps its capture instead of reading end-of-file as "no". The end of piped
+    // input still wakes us so read_line can report EOF.
+    if ready > 0 && crate::ui::tty::note_poll_result(fd.revents) {
+        return Ok(false);
+    }
     Ok(ready > 0)
 }
 
 #[cfg(not(unix))]
 pub(crate) fn poll_prompt_line() -> io::Result<bool> {
-    crossterm::event::poll(std::time::Duration::from_millis(50))
+    crate::ui::tty::poll_event(std::time::Duration::from_millis(50))
 }
 
 /// EOF and termination both decline a prompt, even when Enter arrived with the signal.
