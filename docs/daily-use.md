@@ -2,7 +2,7 @@
 
 Use these commands to plan your day, finish work and look up what you learned along the way.
 
-[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest)
+[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest) · [Pause](#pause-and-resume-a-project)
 
 ## Quick commands, no AI needed
 
@@ -193,6 +193,35 @@ taskvoice digest
 ```
 
 Use `--since 30` for the last 30 days. Add `--summarize` to send data to the LLM for a short summary. If that request fails, you still get the report with a warning. Both `status` and `digest` use 14 days for stale tasks regardless of `triage --stale-days`.
+
+## Pause and resume a project
+
+Before you switch to other work, write down where you are and what comes next.
+
+```bash
+taskvoice pause "The baseline passed. Next: compare the two tokenizer outputs."
+```
+
+The note belongs to the [current project](projects.md#how-the-project-is-chosen). taskvoice also keeps which tasks were started and the branch and commit. Back in the repository, `resume` shows the note with the task you were on, its current number, and what changed since you paused.
+
+```bash
+taskvoice resume
+```
+
+```text
+Paused 3 days ago in paper · main@3f2c1ab
+  The baseline passed. Next: compare the two tokenizer outputs.
+
+You were on
+  #12 Compare the tokenizer outputs · still started
+
+Since then
+  2 added: Write the related work · Rerun the baseline
+  1 new finding: Batch 64 diverged on fp16
+  4 commits since 3f2c1ab
+```
+
+A new `pause` replaces the project's note, and `resume --clear` deletes it after showing it. To pass the note through a pipe, omit the text. Neither command changes a task. The note stays in your [state directory](privacy.md#what-is-stored-on-your-machine), readable only by you, and nothing but `resume` reads it: not `context`, not coding agents and not your models. With `--json`, both commands print what they show as JSON.
 
 ## Scope and servers
 

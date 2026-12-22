@@ -237,6 +237,26 @@ fn short_head_sha(root: &Path) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// How many commits `HEAD` has that `commit` (an abbreviated or full hexadecimal name) does not,
+/// in the repository at `root`; `None` when Git cannot tell (an unknown commit, say).
+pub(crate) fn commits_since(root: &Path, commit: &str) -> Option<u64> {
+    // A saved name that is not hexadecimal must not reach Git as an option or a revision range.
+    if !(4..=40).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    output_with_deadline(
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-list", "--count", &format!("{commit}..HEAD")])
+            .env("LC_ALL", "C"),
+        GIT_METADATA_TIMEOUT,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+}
+
 /// The context one command runs in; produced by [`resolve_context`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedContext {

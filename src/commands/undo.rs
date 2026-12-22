@@ -262,7 +262,7 @@ fn describe_source(source: Option<&str>) -> String {
 }
 
 /// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago" or "on 2026-12-01".
-fn time_ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub(super) fn time_ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let seconds = (now - then).num_seconds().max(0);
     match seconds {
         0..60 => "just now".to_owned(),

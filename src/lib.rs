@@ -79,6 +79,7 @@ mod llm;
 mod mcp;
 mod meeting;
 mod notify;
+mod pause;
 mod perf;
 mod planning;
 mod process;
@@ -301,6 +302,8 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
         Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,
         Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
+        Some(Command::Pause(args)) => commands::run_pause_flow(request, output, args),
+        Some(Command::Resume(args)) => commands::run_resume_flow(request, output, args),
         Some(Command::Mcp(args)) => {
             let tw = TaskwarriorClient::default();
             let server = McpServer::new(cfg, state.clone(), cwd, cli.project.clone(), tw)

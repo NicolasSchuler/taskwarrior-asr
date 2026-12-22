@@ -915,3 +915,162 @@ fn findings_carry_checked_code_references_from_the_cli_and_mcp() {
     }
     assert_eq!(env.export().len(), before, "nothing refused was saved");
 }
+
+/// P6: `pause` keeps a private note per project with the task you were on; `resume` shows it
+/// with that task's settled number and what changed since, and `--clear` deletes it.
+#[test]
+fn pause_and_resume_bring_back_the_note_the_task_and_what_changed() {
+    use std::io::Write;
+    use std::process::Stdio;
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    // Two tasks from before the pause, the second one started: once the first is done, the
+    // started one's number changes.
+    let before = (Utc::now() - chrono::Duration::hours(2))
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string();
+    let seed = json!([
+        {"uuid": "6f1d2a40-0000-4000-8000-000000000002", "status": "pending",
+         "description": "Fix the tokenizer test", "project": "paper.ablation",
+         "entry": before, "modified": before},
+        {"uuid": "6f1d2a40-0000-4000-8000-000000000001", "status": "pending",
+         "description": "Compare the tokenizer outputs", "project": "paper.ablation",
+         "entry": before, "modified": before, "start": before},
+    ]);
+    let mut import = std::process::Command::new("task")
+        .env("TASKRC", &env.taskrc)
+        .env("TASKDATA", &env.taskdata)
+        .args(["rc.verbose=nothing", "import"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(seed.to_string().as_bytes())
+        .unwrap();
+    assert!(import.wait().unwrap().success());
+
+    let mut pause = env
+        .cmd()
+        .args(["pause", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pause
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"The baseline passed.\nNext: compare the two tokenizer outputs.\n")
+        .unwrap();
+    let out = pause.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let paused: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(paused["paused"]["project"], "paper.ablation");
+    assert_eq!(
+        paused["paused"]["note"],
+        "The baseline passed.\nNext: compare the two tokenizer outputs."
+    );
+    assert_eq!(
+        paused["paused"]["active"][0]["description"],
+        "Compare the tokenizer outputs"
+    );
+    assert_eq!(paused["paused"]["branch"], "main");
+
+    // The note is private; let an hour pass on its clock, then change things.
+    let files: Vec<_> = fs::read_dir(env.state_dir.join("paused"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let mut record: Value = serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
+    record["paused_at"] = json!((Utc::now() - chrono::Duration::hours(1)).to_rfc3339());
+    fs::write(&files[0], serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    env.task(&["6f1d2a40-0000-4000-8000-000000000002", "done"]);
+    for args in [
+        &["add", "Write the related work"][..],
+        &["note", "Batch 64 diverged on fp16"],
+    ] {
+        assert!(env.cmd().args(args).output().unwrap().status.success());
+    }
+    support::git::run(
+        &env.repo,
+        &["commit", "-q", "--allow-empty", "-m", "Compare outputs"],
+    );
+
+    let resumed = json_result(&env, &["resume"]);
+    assert_eq!(
+        resumed["pause"]["note"],
+        "The baseline passed.\nNext: compare the two tokenizer outputs."
+    );
+    let task = &resumed["tasks"][0];
+    assert_eq!(task["description"], "Compare the tokenizer outputs");
+    assert_eq!(task["started"], true);
+    // The number `task list` shows now that the other task is done.
+    let listed = env.task(&[
+        "rc.report.list.columns=id,description",
+        "rc.report.list.labels=ID,Description",
+        "list",
+    ]);
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let id = task["id"].as_u64().unwrap();
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.trim_start().starts_with(&format!("{id} Compare"))),
+        "{id} in {listed}"
+    );
+    let names = |key: &str| -> Vec<String> {
+        resumed["since"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["description"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names("completed"), ["Fix the tokenizer test"]);
+    assert_eq!(names("added"), ["Write the related work"]);
+    assert_eq!(names("findings"), ["Batch 64 diverged on fp16"]);
+    assert_eq!(resumed["since"]["other_changes"], 0);
+    assert_eq!(resumed["since"]["commits"], 1);
+    assert_eq!(resumed["cleared"], false);
+
+    let text = env.cmd().args(["resume", "--clear"]).output().unwrap();
+    assert!(text.status.success(), "{text:?}");
+    let text = String::from_utf8_lossy(&text.stdout);
+    for expected in [
+        "Paused 1 h ago in paper.ablation · main@",
+        "  The baseline passed.",
+        &format!("#{id} Compare the tokenizer outputs · still started"),
+        "1 completed: Fix the tokenizer test",
+        "1 commit since",
+        "The pause note is deleted.",
+    ] {
+        assert!(text.contains(expected), "{expected:?} in {text}");
+    }
+    assert_eq!(json_result(&env, &["resume"])["pause"], Value::Null);
+
+    // A note belongs to a project.
+    let global = env
+        .cmd()
+        .args(["--no-project", "pause", "Somewhere else"])
+        .output()
+        .unwrap();
+    assert!(!global.status.success());
+    assert!(String::from_utf8_lossy(&global.stderr).contains("belongs to a project"));
+    // Nothing logs the note.
+    for log in ["perf.jsonl", "worker.log"] {
+        let text = fs::read_to_string(env.state_dir.join(log)).unwrap_or_default();
+        assert!(!text.contains("baseline passed"), "{log}");
+    }
+}

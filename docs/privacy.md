@@ -107,6 +107,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `meetings/` | Meeting summaries in Markdown, including the transcript, when no other folder is configured | Never. `meeting delete --delete-markdown` removes a summary |
 | `worker.log` | What the hotkey worker did: steps, counts, exit codes and paths. Never transcripts, task text, instructions, keys or Taskwarrior's own messages | Trimmed automatically |
 | `tmp/` | Drafts from the Review screen's editor | Deleted after editing. A draft that failed to parse is kept and deleted automatically later |
+| `paused/` | Notes from `taskvoice pause`: your text, when you paused, the repository path, branch and commit, and the started tasks' UUIDs and descriptions. Read only by `taskvoice resume` | Never. A new `pause` replaces the project's note; `resume --clear` deletes it |
 | `status_cooldown/` | Timestamps for `status --cooldown`, one per project and one per recently visited folder (folder stamps older than a day are removed) | Never |
 | `capture.pid` | Exists only while a hotkey recording runs | Removed when the recording ends. A leftover one is removed by the next `toggle` |
 | `*.lock` | Small files that keep parallel runs from clashing | Never |
