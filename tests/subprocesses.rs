@@ -24,7 +24,10 @@ fn commands_without_a_terminal_do_not_run_tput() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     for args in [
         &["status", "--oneline"][..],
         &["status", "--json"],
@@ -43,7 +46,10 @@ fn a_repeated_status_in_the_cooldown_runs_neither_git_nor_task() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     env.task(&["add", "project:paper.ablation", "--", "Rerun the baseline"]);
     let status = |dir: &std::path::Path, extra: &[&str]| {
         let mut cmd = without_terminal(&env);
@@ -84,7 +90,10 @@ fn only_findings_read_the_commit_for_their_git_annotation() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let head = String::from_utf8(
         Command::new("git")
             .args(["rev-parse", "--short", "HEAD"])
@@ -134,7 +143,10 @@ fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
         return;
     }
     // The repository's `.taskvoice.toml` asks for a mirror in `.taskvoice/TASKS.md`.
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let gate = env.state_dir.join("release-mirror");
     let real = String::from_utf8(
         Command::new("sh")
@@ -189,7 +201,10 @@ fn new_tasks_and_findings_are_written_with_their_notes_by_one_task_run() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     // `--global` must still keep Taskwarrior's default project away, as `project:` did.
     writeln!(
         OpenOptions::new().append(true).open(&env.taskrc).unwrap(),

@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod git;
+pub mod net;
 
 use serde_json::Value;
 use std::fs;

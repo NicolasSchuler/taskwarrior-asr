@@ -12,7 +12,10 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn env() -> IsolatedEnv {
-    IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1")
+    IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    )
 }
 
 fn run(env: &IsolatedEnv, args: &[&str]) -> (bool, String, String) {

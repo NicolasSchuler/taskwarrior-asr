@@ -341,10 +341,16 @@ fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
-    let notice = "LLM unreachable (127.0.0.1:9): kept your words as one task · [e] edit";
-    let screen = term.wait_until(notice);
+    let notice = format!(
+        "LLM unreachable ({}): kept your words as one task · [e] edit",
+        support::net::unreachable_addr()
+    );
+    let screen = term.wait_until(&notice);
     assert!(!screen.contains("LLM structuring failed"), "{screen:?}");
     assert!("  ⚠ ".chars().count() + notice.chars().count() <= 80);
     term.master().write_all(b"\r").unwrap();
@@ -861,7 +867,10 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         )
         .mount(&llm)
         .await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
     tokio::task::block_in_place(|| {
         // The card, then Review of the proposed task.
@@ -997,7 +1006,7 @@ fn an_answer_is_shown_while_it_arrives() {
         return;
     }
     let (url, release, server) = streaming_llm("<think>plan</think>- First line\n");
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &url);
+    let env = IsolatedEnv::new(&support::net::unreachable_url(), &url);
     let mut term = Terminal::launch(env.cmd().args(["ask", "what is due"]));
     let shown = term.wait_until("First line");
     assert!(
@@ -1027,7 +1036,7 @@ fn esc_stops_a_streamed_answer() {
         return;
     }
     let (url, release, server) = streaming_llm("- First line\n");
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &url);
+    let env = IsolatedEnv::new(&support::net::unreachable_url(), &url);
     let mut term = Terminal::launch(env.cmd().args(["ask", "what is due"]));
     term.wait_until("First line");
     term.master().write_all(b"\x1b").unwrap();

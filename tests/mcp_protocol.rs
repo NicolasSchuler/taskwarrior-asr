@@ -197,7 +197,10 @@ fn remembered_git_details_follow_commits_branches_settings_and_repositories() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let cwd = env.repo.to_str().unwrap().to_string();
     // A `git` stand-in that counts the server's calls before running the real one.
     let shims = env._tmp.path().join("shims");
@@ -316,7 +319,10 @@ fn pipelined_calls_are_answered_and_applied_in_request_order() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut client = Client::mcp(&env, &[]);
     initialize(&mut client, "2025-11-25");
     let calls = [
@@ -454,7 +460,10 @@ fn every_legacy_version_is_served_as_before_over_stdio() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     for version in LEGACY_VERSIONS {
         let structured = version >= "2025-06-18";
         let mut client = Client::mcp(&env, &[]);
@@ -519,7 +528,10 @@ fn the_2026_07_28_revision_is_served_per_request_over_stdio() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let meta = modern_meta(MODERN);
     let mut client = Client::mcp(&env, &[]);
 
@@ -645,7 +657,10 @@ fn a_discovery_probe_leaves_the_legacy_handshake_open() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut client = Client::mcp(&env, &[]);
     let probe = client.request(rpc(
         json!(1),
@@ -874,7 +889,10 @@ fn prompts_templates_and_completions_are_served_at_every_version() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     seed_world(&env);
     for version in LEGACY_VERSIONS.into_iter().chain([MODERN]) {
         let modern = version == MODERN;
@@ -1083,7 +1101,10 @@ fn a_locked_server_keeps_prompts_resources_and_completions_inside_its_project() 
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let foreign_repo = seed_world(&env);
     let before = env.export();
     let projects = [
@@ -1240,7 +1261,10 @@ fn a_read_only_server_offers_no_prompt_that_changes_tasks() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     seed_world(&env);
     for version in ["2024-11-05", MODERN] {
         let mut client = Client::mcp(&env, &["--read-only"]);

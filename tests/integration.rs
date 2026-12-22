@@ -200,7 +200,10 @@ fn researcher_cli_workflows_add_note_done_today_status_digest_and_findings() {
         return;
     }
 
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
 
     // 1. Zero-LLM direct `add` with relative due date, priority, and tag.
     let add_out = env
@@ -341,7 +344,10 @@ async fn non_interactive_plain_refuses_silent_commit_and_timings_records_perf() 
         .mount(&llm_server)
         .await;
 
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm_server.uri()),
+    );
 
     // Non-TTY `--plain` without `--yes` must refuse to commit unreviewed.
     let refused = env
@@ -503,7 +509,10 @@ fn mcp_stdio_subprocess_emits_pure_jsonrpc_batch_and_full_tool_list() {
         return;
     }
 
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut child = env
         .cmd()
         .arg("mcp")
@@ -1148,7 +1157,10 @@ fn today_plain_renders_15_tasks_and_counts_native_waiting_tasks() {
         return;
     }
 
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     // Keep a CLI addition for each status. The other rows only exercise list length.
     let rows: Vec<_> = (1..=14)
         .map(|n| {
@@ -1359,7 +1371,10 @@ fn mcp_sigterm_exits_cleanly_with_stdin_open_and_honors_project_flag() {
         return;
     }
 
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut child = env
         .cmd()
         .args(["-p", "override.proj", "mcp"])
@@ -1652,7 +1667,10 @@ fn undo_warns_when_a_corrupt_trailing_history_line_is_skipped() {
         return;
     }
     // No ASR/LLM traffic: the URLs are never contacted by `undo`.
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let batch = json!({
         "batch_id": "cli-older-batch",
         "timestamp": "2026-12-01T00:00:00Z",
@@ -1725,7 +1743,10 @@ fn done_with_yes_refuses_an_ambiguous_query_unless_first_is_given() {
         return;
     }
     // No ASR/LLM traffic: `add`, `done` and `today` never contact the URLs.
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     for description in [
         "Benchmark attention kernels",
         "Benchmark optimizer kernels",
@@ -1875,7 +1896,10 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
         .mount(&llm_server)
         .await;
 
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm_server.uri()),
+    );
     let transcript = env.repo.join("kernel-sync.txt");
     fs::write(
         &transcript,
@@ -2058,7 +2082,10 @@ async fn inbox_tag_marks_yes_captures_but_not_direct_commands() {
         .mount(&llm_server)
         .await;
 
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm_server.uri()),
+    );
     let config = fs::read_to_string(&env.config_path).unwrap();
     fs::write(
         &env.config_path,
@@ -2159,7 +2186,10 @@ async fn sigterm_during_retry_transcription_keeps_the_capture_and_exits_non_zero
         )
         .mount(&asr_server)
         .await;
-    let env = IsolatedEnv::new(&format!("{}/v1", asr_server.uri()), "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &format!("{}/v1", asr_server.uri()),
+        &support::net::unreachable_url(),
+    );
     let wav = encode_mono_wav_i16(&vec![0.1_f32; 1600], 16_000).unwrap();
     let saved = save_failed_audio_with_meta(&env.state_dir, &wav, None).unwrap();
 
@@ -2334,7 +2364,10 @@ async fn sighup_during_text_structuring_exits_non_zero_instead_of_dying() {
         )
         .mount(&llm_server)
         .await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm_server.uri()),
+    );
 
     let mut child = env
         .cmd()
@@ -2360,7 +2393,10 @@ async fn sighup_during_text_structuring_exits_non_zero_instead_of_dying() {
 fn retry_never_sees_a_capture_still_being_processed_but_recovers_one_whose_process_died() {
     use taskvoice::testing::{InFlightCapture, processing_dir};
 
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let listed = |env: &IsolatedEnv| -> Vec<Value> {
         let out = env
             .cmd()
@@ -2496,7 +2532,10 @@ exec task "$@"
 #[cfg(unix)]
 #[test]
 fn status_and_today_point_at_failed_captures_waiting_for_retry() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     // Every export is empty: the counts here come from the state directory only.
     let task = task_substitute(&env, "#!/bin/sh\necho '[]'\n");
     let run = |args: &[&str]| -> String {
@@ -2575,7 +2614,10 @@ async fn text_capture_says_when_taskwarrior_could_not_be_read() {
         })))
         .mount(&llm_server)
         .await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm_server.uri()),
+    );
     let task = task_substitute(
         &env,
         "#!/bin/sh\necho \"simulated export failure\" >&2\nexit 1\n",
@@ -2613,7 +2655,10 @@ async fn json_capture_output_carries_the_taskwarrior_read_warning() {
         })))
         .mount(&llm_server)
         .await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm_server.uri()),
+    );
     // Reading open tasks fails; committing works.
     let path_env = path_with_task_failing_on(&env, "status:pending");
 
@@ -2652,7 +2697,10 @@ async fn text_json_without_yes_is_refused_before_the_llm_is_called() {
         })))
         .mount(&llm_server)
         .await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm_server.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm_server.uri()),
+    );
 
     let out = env
         .cmd()
@@ -2681,7 +2729,10 @@ async fn text_json_without_yes_is_refused_before_the_llm_is_called() {
 
 #[test]
 fn flags_that_would_be_ignored_are_usage_errors() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let out = env
         .cmd()
         .args(["--file", "/nonexistent.wav", "status", "--oneline"])
@@ -2698,7 +2749,10 @@ fn flags_that_would_be_ignored_are_usage_errors() {
 
 #[test]
 fn a_missing_config_file_is_reported_once_with_a_pointer_to_init() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let missing = env.state_dir.join("no-such-config.toml");
     let out = env
         .cmd()
@@ -2719,7 +2773,10 @@ fn a_missing_config_file_is_reported_once_with_a_pointer_to_init() {
 
 #[test]
 fn config_warnings_go_to_stderr_but_never_into_json_or_the_status_hook() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut config = fs::read_to_string(&env.config_path).unwrap();
     config.push_str("\n[llmm]\nmodel = \"x\"\n\n[behaviour]\nnotify = false\n");
     fs::write(&env.config_path, config).unwrap();
@@ -2777,7 +2834,10 @@ fn digest_summarize_without_an_llm_still_prints_the_digest() {
         return;
     }
     // Nothing listens on port 9: the LLM is unavailable.
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let note = env
         .cmd()
         .args(["note", "AdamW lr=1e-2 diverged on fp16", "--json"])
@@ -2825,7 +2885,10 @@ fn yes_json_includes_llm_fallback_warning() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let out = env
         .cmd()
         // `--yes` alone keeps the capture for `retry` instead (decision D3).
@@ -2862,7 +2925,10 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let meta = FailedCaptureMeta {
         project: Some("paper.ablation".into()),
         cwd: env.repo.clone(),
@@ -2987,7 +3053,10 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
 #[cfg(unix)]
 #[test]
 fn doctor_plain_prints_header_once_on_stdout_only() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let task = task_substitute(
         &env,
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '3.4.0'; else echo '[]'; fi\n",

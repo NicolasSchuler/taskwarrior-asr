@@ -31,7 +31,10 @@ async fn changing_servers_in_init_never_forwards_old_keys_on_doctor_requests() {
             .mount(&server)
             .await;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let mut config = Config::load_from_file(&env.config_path).unwrap();
     config.asr.api_key = Some("sk-synthetic-old-asr".into());
     config.llm.api_key_env = Some("OLD_TEST_LLM_KEY".into());
@@ -95,7 +98,10 @@ async fn changing_servers_in_init_never_forwards_old_keys_on_doctor_requests() {
 
 #[test]
 fn malformed_config_diagnostics_do_not_repeat_values_in_either_output_stream() {
-    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     for (raw, secret) in [
         ("[asr]\napi_key=12345678", "12345678"),
         ("[llm]\ntimeout_secs='synthetic-secret'", "synthetic-secret"),
@@ -125,8 +131,14 @@ fn malformed_config_diagnostics_do_not_repeat_values_in_either_output_stream() {
 /// capture. The worker log gets the same load warnings (see the unit test in `src/lib.rs`).
 #[test]
 fn keys_pasted_into_the_wrong_setting_never_reach_any_output() {
-    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1");
-    let file = "[asr]\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key_env = \"sk-pasted-secret\"\n\n[llm]\nbase_url = \"sk-pasted-secret\"\n";
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let file = format!(
+        "[asr]\nbase_url = \"{}\"\napi_key_env = \"sk-pasted-secret\"\n\n[llm]\nbase_url = \"sk-pasted-secret\"\n",
+        support::net::unreachable_url()
+    );
     let runs: &[&[&str]] = &[
         &["config", "get"],
         &["--json", "config", "get"],
@@ -140,7 +152,7 @@ fn keys_pasted_into_the_wrong_setting_never_reach_any_output() {
         &["--yes", "text", "buy milk"],
     ];
     for args in runs {
-        std::fs::write(&env.config_path, file).unwrap();
+        std::fs::write(&env.config_path, &file).unwrap();
         let output = env
             .cmd()
             .env("TASKVOICE_DOCTOR_SKIP_MIC", "true")

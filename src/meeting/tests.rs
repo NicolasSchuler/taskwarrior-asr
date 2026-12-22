@@ -485,7 +485,7 @@ async fn stopping_the_live_pipeline_joins_disk_writes_before_releasing_the_sessi
     let session = SessionLock::start(state, &record.id).unwrap();
     session.save(&record).unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();
@@ -507,7 +507,7 @@ async fn live_storage_failure_releases_the_workers_and_reports_missing_audio() {
     session.save(&rec).unwrap();
     fs::write(session_chunks_dir(state, &rec.id), "not a directory").unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();
@@ -533,7 +533,7 @@ async fn an_unwritten_chunk_cannot_be_recovered_by_reprocessing() {
     session.save(&rec).unwrap();
     fs::create_dir_all(session.chunks_dir().unwrap().join("chunk_0000.wav")).unwrap();
     let asr = AsrClient::new(crate::config::AsrConfig {
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: crate::http::tests::closed_local_port_url(),
         ..Default::default()
     })
     .unwrap();

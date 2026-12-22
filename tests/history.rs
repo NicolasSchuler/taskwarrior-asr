@@ -10,7 +10,10 @@ use taskvoice::testing::{
 };
 
 fn isolated() -> (IsolatedEnv, TaskwarriorClient) {
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let tw = TaskwarriorClient::with_isolated_store("task", &env.taskrc, &env.taskdata);
     (env, tw)
 }
@@ -1130,7 +1133,10 @@ async fn a_captured_annotation_saved_before_a_failing_hook_is_not_queued_or_repe
         return;
     }
     let llm = MockServer::start().await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     env.task(&["add", "project:paper.ablation", "--", "Write related work"]);
     let uuid = env.export()[0]["uuid"].as_str().unwrap().to_owned();
     let reply = serde_json::json!({ "items": [{
@@ -1179,7 +1185,10 @@ fn exit_codes_and_signals_are_described_in_words() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let failing = env._tmp.path().join("failing-task");
     for (script, expected) in [
         ("echo boom >&2; exit 4", "exit code 4"),
@@ -1211,7 +1220,10 @@ fn a_conflicting_newest_batch_can_be_skipped_to_reach_older_ones() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     assert_eq!(run(&env, &["add", "Older task to undo later"]).0, 0);
     let (_, newer, _) = run(&env, &["--json", "add", "Newer task"]);
     let newer: serde_json::Value = serde_json::from_str(&newer).unwrap();
@@ -1329,7 +1341,10 @@ fn a_partial_undo_reports_what_it_reverted_and_refreshes_the_markdown_copy() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let (first, second) = two_new_tasks_first_edited(&env);
     let (code, stdout, stderr) = run(&env, &["--json", "undo"]);
     assert_eq!(code, 1, "{stdout}\n{stderr}");
@@ -1346,7 +1361,10 @@ fn a_partial_undo_reports_what_it_reverted_and_refreshes_the_markdown_copy() {
     assert!(!mirror.contains("Second new task"), "{mirror}");
 
     // The human report names the reverted and the remaining change.
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     two_new_tasks_first_edited(&env);
     let (code, stdout, stderr) = run(&env, &["undo"]);
     assert_eq!(code, 1, "{stdout}\n{stderr}");
@@ -1366,7 +1384,10 @@ fn undo_text_names_each_change_without_batch_ids_or_warning_signs() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let (_, added, _) = run(&env, &["--json", "add", "Buy oat milk"]);
     let added: serde_json::Value = serde_json::from_str(&added).unwrap();
     let batch_id = added["batch_id"].as_str().unwrap();
@@ -1448,7 +1469,10 @@ fn control_characters_never_reach_taskwarrior_and_old_ones_do_not_break_reads() 
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let (code, stdout, stderr) = run(
         &env,
         &[

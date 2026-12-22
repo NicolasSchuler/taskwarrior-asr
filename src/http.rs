@@ -572,12 +572,9 @@ pub(crate) mod tests {
         min_time_for_retry: Duration::from_millis(50),
     };
 
-    /// A port on this machine that nothing listens on.
+    /// A port on this machine that refuses connections (see `tests/support/net.rs`).
     pub(crate) fn closed_local_port_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        format!("http://{addr}/v1")
+        crate::test_net::unreachable_url()
     }
 
     #[test]

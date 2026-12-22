@@ -103,6 +103,10 @@ mod application;
 #[cfg(test)]
 #[path = "../tests/support/git.rs"]
 pub(crate) mod test_git;
+/// An address that refuses connections, for unit tests; shared with the integration tests too.
+#[cfg(test)]
+#[path = "../tests/support/net.rs"]
+pub(crate) mod test_net;
 
 // ---- Public surface -------------------------------------------------------------------------
 // The library target exists for the `taskvoice` binary (src/main.rs) and the integration tests

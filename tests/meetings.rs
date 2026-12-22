@@ -19,7 +19,10 @@ fn json_result(output: Output) -> Value {
 }
 
 fn meeting_environment(llm: &MockServer) -> IsolatedEnv {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     fs::write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
     env
 }
