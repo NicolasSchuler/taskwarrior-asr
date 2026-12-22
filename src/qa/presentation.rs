@@ -288,6 +288,44 @@ mod tests {
         assert!(full.contains("task UUID info"), "{full}");
     }
 
+    /// UX-27: `*word*` is shown in italics without its stars; arithmetic, globs, words joined
+    /// by stars and underscores stay as written.
+    #[test]
+    fn single_emphasis_is_rendered_and_lookalikes_are_left_alone() {
+        let italic = |text: &str| format!("\u{1b}[3m{text}\u{1b}[0m");
+        assert_eq!(
+            render_answer_line("Logged in the *paper* repo.", true),
+            format!("Logged in the {} repo.", italic("paper"))
+        );
+        assert_eq!(
+            render_answer_line("- *Kept v1*, not **v2**", true),
+            format!(
+                "  \u{1b}[1;32m•\u{1b}[0m {}, not \u{1b}[1;39mv2\u{1b}[0m",
+                italic("Kept v1")
+            )
+        );
+        for literal in [
+            "2 * 3 * 4 = 24",
+            "Match *.rs and *.toml",
+            "a*b*c",
+            "snake_case_name and _private_ stay",
+            "Unclosed *star",
+        ] {
+            let shown = render_answer_line(literal, true);
+            assert!(!shown.contains("\u{1b}[3m"), "{literal}: {shown:?}");
+            assert_eq!(crate::text::strip_ansi(&shown), literal);
+        }
+        // Stars inside a code span are code.
+        let code = render_answer_line("`*code*` * spaced*", true);
+        assert!(!code.contains("\u{1b}[3m"), "{code:?}");
+        assert_eq!(crate::text::strip_ansi(&code), "*code* * spaced*");
+        // Without colour the Markdown is printed as written.
+        assert_eq!(
+            render_answer_line("the *paper* repo", false),
+            "the *paper* repo"
+        );
+    }
+
     #[test]
     fn nothing_is_shown_before_the_first_line_with_text() {
         let mut lines = AnswerLines::new("paper", true);
