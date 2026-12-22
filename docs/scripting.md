@@ -29,6 +29,7 @@ Check `scope` and the `ready` array. For example, an empty project called `unuse
 - `--plain` turns off animations and color and gives line-oriented output. On a terminal, Review becomes a `Commit? [Y/n]` prompt ([Keyboard reference](keys.md)).
 - `NO_COLOR` set to any value turns off color. `--json` does too.
 - Color is only used on streams that are terminals, so piped output never contains escape codes.
+- Color uses the terminal's default text color and its 16 standard colors, so it follows the terminal's light or dark theme.
 - `today` and `triage` print a plain list instead of their interactive view when stdout is not a terminal, and with `--plain`.
 
 ## Input from stdin
@@ -171,6 +172,7 @@ A `--yes` capture that the LLM could not structure also prints this document, wi
 ### Signals
 
 - SIGTERM, SIGHUP (for example, closing the terminal), and SIGINT (<kbd>Ctrl</kbd>+<kbd>C</kbd>) stop watched commands cleanly, including `taskvoice`, `record`, `text`, `retry`, `meeting`, `ask`, `add`, `note`, `done`, `undo`, `today`, `triage`, `doctor`, and `init`. If stopped before completing, the command exits with code 1. A late signal after a commit or answer has already been delivered does not turn success into an error. Before commit, an interrupted microphone capture is saved for `taskvoice retry`. If a write may already have started, [check Taskwarrior before replay](undo-and-retry.md#if-a-write-might-have-succeeded). This also applies if stdout closes before a receipt is delivered.
+- Closing the terminal counts as SIGHUP even when no signal arrives (for example, when it was not the process's controlling terminal). An interactive screen notices it within a fraction of a second.
 - `taskvoice mcp` treats SIGTERM, SIGHUP, and SIGINT as a normal shutdown and exits with code 0.
 - Other read-only and snippet commands, such as `status`, `findings`, `context`, or `install`, are simply terminated by the signal.
 

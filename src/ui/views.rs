@@ -21,6 +21,7 @@ use crate::taskwarrior::{
     CommitOptions, CommittedItem, CommittedKind, ItemKind, Priority, StructuredItem, TwTask,
     format_dated_due_pill, format_due_pill, plan_batch, preview_operation, short_id,
 };
+use crate::text::search::SearchQuery;
 use crate::ui::renderer::{SelectionFrame, strip_ansi};
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
@@ -120,7 +121,7 @@ pub struct ReviewViewState {
     /// Whether this capture was recorded and transcribed, so the header shows those stages
     /// (`false` for typed text and saved transcripts or items).
     pub audio_stages: bool,
-    /// The first cancel key was pressed: the key-hint bar asks for a second press to discard.
+    /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? \[y\] yes".
     pub confirm_discard: bool,
 }
 
@@ -326,33 +327,32 @@ fn first_fitting<'a>(variants: &[&'a str], width: usize) -> &'a str {
         .unwrap_or_else(|| variants.last().copied().unwrap_or_default())
 }
 
-/// The notice that replaces the recording's key hints after the first cancel key.
+/// The question that replaces the recording's key hints after the first cancel key.
 const RECORDING_DISCARD_NOTICE: [&str; 4] = [
-    "⚠ Press Esc or q again to discard the recording, Enter to send it, or any other key to continue",
-    "⚠ Press Esc/q again to discard, Enter to send, or any other key to continue",
-    "⚠ Esc/q again: discard · Enter: send · other key: continue",
-    "⚠ Esc/q again to discard",
+    "⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it",
+    "⚠ Discard this recording? [y] yes · [Esc] keep recording",
+    "⚠ Discard recording? [y] yes · [Esc] no",
+    "⚠ Discard? [y] yes · [Esc] no",
 ];
 
-/// The notice that replaces Review's key hints after the first cancel key.
-const REVIEW_DISCARD_NOTICE: [&str; 4] = [
-    "⚠ Press Esc or q again to discard this capture, or any other key to keep reviewing",
-    "⚠ Press Esc/q again to discard, or any other key to keep reviewing",
-    "⚠ Esc/q again: discard · other key: keep reviewing",
-    "⚠ Esc/q again to discard",
+/// The question that replaces Review's key hints after the first cancel key.
+const REVIEW_DISCARD_NOTICE: [&str; 3] = [
+    "⚠ Discard this capture? [y] yes · [Esc] keep reviewing",
+    "⚠ Discard this capture? [y] yes · [Esc] no",
+    "⚠ Discard? [y] yes · [Esc] no",
 ];
 
-/// The notice shown below the transcribing or structuring progress after the first Esc, while
+/// The question shown below the transcribing or structuring progress after the first Esc, while
 /// a long recording is processed.
 const PROCESSING_DISCARD_NOTICE: [&str; 4] = [
-    "⚠ Press Esc again to discard the recording, or any other key to keep it (processing continues)",
-    "⚠ Press Esc again to discard the recording, or any other key to keep it",
-    "⚠ Esc again: discard recording · other key: keep it",
-    "⚠ Esc again to discard",
+    "⚠ Discard the recording? [y] yes · [Esc] keep it (processing continues)",
+    "⚠ Discard the recording? [y] yes · [Esc] keep it",
+    "⚠ Discard recording? [y] yes · [Esc] no",
+    "⚠ Discard? [y] yes · [Esc] no",
 ];
 
 /// The row added below the transcribing or structuring progress after the first Esc on a long
-/// recording, asking for a second press. Fits `width` columns.
+/// recording, asking whether to discard it. Fits `width` columns.
 pub fn render_processing_discard_notice(width: usize, color: bool) -> String {
     format!(
         "{HINT_INDENT}{}",
@@ -1129,13 +1129,16 @@ fn highlight_inline_tokens(line: &str) -> String {
     out
 }
 
-/// Table for `taskvoice findings` (alias `notes`), with annotations under each finding for `-v`.
+/// Table for `taskvoice findings` (alias `notes`), newest first as given, with annotations under
+/// each finding for `-v`. With a `query`, its matches in descriptions and (with `verbose`)
+/// annotations are shown bold and underlined.
 pub fn render_findings_table(
     findings: &[TwTask],
     scope: &str,
     finding_tag: &str,
     show_project: bool,
     verbose: bool,
+    query: Option<&SearchQuery>,
     color: bool,
 ) -> String {
     let safe_scope = sanitize_display_text(scope);
@@ -1182,23 +1185,61 @@ pub fn render_findings_table(
         lines.push(format!(
             "  {}{proj_col}  {}{tags_str}",
             style::dim(color, &date),
-            sanitize_display_text(&f.description)
+            highlight_matches(color, &sanitize_display_text(&f.description), query, plain)
         ));
 
         if verbose && !f.annotations.is_empty() {
             for ann in &f.annotations {
-                let text = sanitize_display_text(&ann.description);
-                let styled = if text.starts_with("git:") {
-                    style::cyan(color, &format!("    ↳ {text}"))
+                let text = format!("    ↳ {}", sanitize_display_text(&ann.description));
+                let base = if text.starts_with("    ↳ git:") {
+                    style::cyan
                 } else {
-                    style::dim(color, &format!("    ↳ {text}"))
+                    style::dim
                 };
-                lines.push(styled);
+                lines.push(highlight_matches(color, &text, query, base));
             }
         }
     }
 
     lines.join("\n")
+}
+
+fn plain(_color: bool, text: &str) -> String {
+    text.to_string()
+}
+
+/// `text` (already sanitized for display) styled with `base`, with every match of `query` also
+/// bold and underlined. Each span is styled on its own, so the reset after a highlighted word
+/// does not drop the line's style. Without colour the text is returned as it is.
+pub(crate) fn highlight_matches(
+    color: bool,
+    text: &str,
+    query: Option<&SearchQuery>,
+    base: fn(bool, &str) -> String,
+) -> String {
+    let ranges = match query {
+        Some(query) if color => query.highlight_ranges(text),
+        _ => return base(color, text),
+    };
+    if ranges.is_empty() {
+        return base(color, text);
+    }
+    let mut out = String::with_capacity(text.len() + ranges.len() * 16);
+    let mut at = 0;
+    for range in ranges {
+        if range.start > at {
+            out.push_str(&base(color, &text[at..range.start]));
+        }
+        out.push_str(&base(
+            color,
+            &style::paint(color, "1;4", &text[range.clone()]),
+        ));
+        at = range.end;
+    }
+    if at < text.len() {
+        out.push_str(&base(color, &text[at..]));
+    }
+    out
 }
 
 /// How serious a status message in the Today and Triage views is.
@@ -1957,7 +1998,7 @@ pub fn render_meeting_recording_frame(
             "  {}",
             style::amber(
                 color,
-                "⚠ Press Esc again to discard recording, Enter to finish & save, or any key to continue"
+                "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording · [Enter] finish & save"
             )
         ));
     } else {
@@ -2413,14 +2454,14 @@ mod tests {
         // Unmatched backtick must remain literal and not swallow **bold** or #42 styling.
         let stripped = strip_ansi(&styled);
         assert!(stripped.contains("Formula 2 * 3 = 6 and stray `backtick plus bold and #42"));
-        assert!(styled.contains("\x1b[1;38;2;224;230;246mbold\x1b[0m"));
-        assert!(styled.contains("\x1b[1;38;2;158;206;106m#42\x1b[0m"));
+        assert!(styled.contains("\x1b[1;39mbold\x1b[0m"));
+        assert!(styled.contains("\x1b[1;32m#42\x1b[0m"));
     }
 
     #[test]
     fn findings_table_today_triage_digest_and_doctor_views_render_cleanly() {
         assert_eq!(
-            render_findings_table(&[], "my-repo", "note", false, false, false),
+            render_findings_table(&[], "my-repo", "note", false, false, None, false),
             "No logged +note entries found in my-repo."
         );
 
@@ -2446,11 +2487,35 @@ mod tests {
             depends: vec![],
             urgency: Some(5.0),
         }];
-        let table = render_findings_table(&sample, "all projects", "finding", true, true, false);
+        let table =
+            render_findings_table(&sample, "all projects", "finding", true, true, None, false);
         assert!(table.contains("◆ Findings (+finding) [all projects] · 1 entry"));
         assert!(table.contains("AdamW lr=1e-2 diverged"));
         assert!(table.contains("#opt"));
         assert!(table.contains("git: main@abc1234"));
+
+        // Matches are bold and underlined only with colour, and the annotation keeps its style
+        // after a highlighted word.
+        let query = SearchQuery::parse("lr=1e-2 main").unwrap();
+        let plain =
+            render_findings_table(&sample, "p", "finding", false, true, Some(&query), false);
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        assert!(plain.contains("AdamW lr=1e-2 diverged"));
+        let styled =
+            render_findings_table(&sample, "p", "finding", false, true, Some(&query), true);
+        let mark = |s: &str| style::paint(true, "1;4", s);
+        assert!(
+            styled.contains(&format!("AdamW {} diverged", mark("lr=1e-2"))),
+            "{styled:?}"
+        );
+        let annotation = [
+            style::cyan(true, "    ↳ git: "),
+            style::cyan(true, &mark("main")),
+            style::cyan(true, "@abc1234"),
+        ]
+        .concat();
+        assert!(styled.contains(&annotation), "{styled:?}");
+        assert_eq!(strip_ansi(&styled), plain);
 
         let today = render_today_frame(
             &sample,
@@ -2970,7 +3035,9 @@ mod tests {
             );
             let notice = recording.last().unwrap();
             assert!(
-                notice.contains("Esc") && notice.contains("again"),
+                notice.contains("Discard")
+                    && notice.contains("[y] yes")
+                    && notice.contains("[Esc]"),
                 "{notice}"
             );
             assert!(display_width(notice) <= width, "{width}: {notice:?}");
@@ -2991,7 +3058,9 @@ mod tests {
             );
             let notice = review.last().unwrap();
             assert!(
-                notice.contains("Esc") && notice.contains("again") && notice.contains("discard"),
+                notice.contains("Discard")
+                    && notice.contains("[y] yes")
+                    && notice.contains("[Esc]"),
                 "{notice}"
             );
             assert!(display_width(notice) <= width, "{width}: {notice:?}");
@@ -3009,32 +3078,38 @@ mod tests {
         );
         assert_eq!(
             wide.last().unwrap(),
-            "  ⚠ Press Esc or q again to discard the recording, Enter to send it, or any other key to continue"
+            "  ⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it"
         );
     }
 
     #[test]
-    fn the_processing_discard_notice_fits_the_width_and_names_only_esc() {
+    fn the_processing_discard_question_fits_the_width_and_names_only_esc() {
         for width in [40, 60, 80, 120] {
             let notice = render_processing_discard_notice(width, false);
             assert!(
-                notice.contains("Esc again") && notice.contains("discard"),
+                notice.contains("Discard")
+                    && notice.contains("[y] yes")
+                    && notice.contains("[Esc]"),
                 "{notice}"
             );
             assert!(display_width(&notice) <= width, "{width}: {notice:?}");
             assert!(!notice.contains('q'), "q does not cancel here: {notice}");
         }
         assert_eq!(
-            render_processing_discard_notice(120, false),
-            "  ⚠ Press Esc again to discard the recording, or any other key to keep it (processing continues)"
-        );
-        assert_eq!(
             render_processing_discard_notice(80, false),
-            "  ⚠ Press Esc again to discard the recording, or any other key to keep it"
+            "  ⚠ Discard the recording? [y] yes · [Esc] keep it (processing continues)"
         );
         assert_eq!(
             render_processing_discard_notice(60, false),
-            "  ⚠ Esc again: discard recording · other key: keep it"
+            "  ⚠ Discard the recording? [y] yes · [Esc] keep it"
+        );
+        assert_eq!(
+            render_processing_discard_notice(45, false),
+            "  ⚠ Discard recording? [y] yes · [Esc] no"
+        );
+        assert_eq!(
+            render_processing_discard_notice(40, false),
+            "  ⚠ Discard? [y] yes · [Esc] no"
         );
     }
 
@@ -3106,10 +3181,10 @@ mod tests {
         .into_iter()
         .map(|m| render_status_line(&m, true))
         .collect();
-        assert!(coloured[0].contains("158;206;106"));
-        assert!(coloured[1].contains("224;175;104"));
-        assert!(coloured[2].contains("247;118;142"));
-        assert!(coloured[3].contains("125;207;255"));
+        assert!(coloured[0].contains("\x1b[1;32m"));
+        assert!(coloured[1].contains("\x1b[1;33m"));
+        assert!(coloured[2].contains("\x1b[1;31m"));
+        assert!(coloured[3].contains("\x1b[1;36m"));
     }
 
     #[test]

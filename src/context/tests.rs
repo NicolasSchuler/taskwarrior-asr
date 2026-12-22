@@ -189,6 +189,8 @@ fn markdown_brief_is_clean_and_ansi_free() {
         generated_at: Local::now(),
         project: Some("my-paper".into()),
         finding_tag: "finding".into(),
+        todo_count: 3,
+        finding_count: 1,
         todos: vec![BriefTask {
             id: Some(12),
             uuid: "11111111-1111-4111-8111-111111111111".into(),
@@ -216,13 +218,16 @@ fn markdown_brief_is_clean_and_ansi_free() {
 
     let md = render_brief_markdown(&brief);
     assert!(!md.contains('\x1b'));
-    assert!(md.contains("# Taskvoice Context (my-paper)"));
+    assert!(md.contains("# taskvoice context (my-paper)"));
+    // Two of the three open tasks were left out of the brief.
+    assert!(md.contains("## Open tasks (3)"));
+    assert!(md.contains("_2 more open tasks not shown._"));
     assert!(md.contains("_Generated:"));
     assert!(md.contains("- [ ] #12 Benchmark cosine warmup schedule"));
     assert!(md.contains("due:2026-12-11"));
     assert!(md.contains("P:H"));
     assert!(md.contains("#ablation"));
-    assert!(md.contains("## Recent Findings (+finding, 1)"));
+    assert!(md.contains("## Recent findings (+finding, 1)"));
     assert!(md.contains("- [2026-12-06] AdamW lr=3e-4 diverged after 1.2k steps (#opt)"));
 }
 

@@ -15,10 +15,10 @@ use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     ReviewViewState, render_review_selection, resolve_review_targets, review_visible_cards,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty, usable_size};
 use crate::{ConfirmationRequired, read_prompt_line, taskwarrior, termination_requested};
 use chrono::Local;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
@@ -160,11 +160,14 @@ pub(crate) fn review_items_interactive(
         if let Some(w) = combined_warning
             && !cli.json
         {
-            eprintln!(
+            // A permanent line, so the progress frame goes first and the line ends as usual.
+            renderer.clear()?;
+            let warning = format!(
                 "{} {}",
                 style::amber(ui.color, "⚠"),
                 sanitize_display_text(w)
             );
+            guard.without_raw_mode(|| eprintln!("{warning}"));
         }
         return Ok(ReviewDecision::Commit {
             items,
@@ -244,12 +247,12 @@ pub(crate) fn review_items_interactive(
         );
         renderer.render_selection(&frame)?;
 
-        while !event::poll(Duration::from_millis(50))? {
+        while !tty::poll_event(Duration::from_millis(50))? {
             if termination_requested() {
                 return Ok(ReviewDecision::Cancel);
             }
         }
-        let key = match event::read()? {
+        let key = match tty::read_event()? {
             Event::Key(key) => key,
             Event::Resize(new_cols, new_rows) => {
                 let (new_cols, new_rows) = usable_size(new_cols, new_rows);
@@ -413,7 +416,7 @@ pub(crate) fn review_items_interactive(
             }
             ReviewKey::ReRecord => return Ok(ReviewDecision::ReRecord),
             ReviewKey::AskDiscard => view_state.confirm_discard = true,
-            ReviewKey::DismissDiscard => view_state.confirm_discard = false,
+            ReviewKey::KeepReviewing => view_state.confirm_discard = false,
             ReviewKey::Discard => return Ok(ReviewDecision::Cancel),
             ReviewKey::Nothing => {}
         }
@@ -433,30 +436,31 @@ pub(crate) enum ReviewKey {
     ToggleCommands,
     Edit,
     ReRecord,
-    /// First Esc / q, or one inside [`super::input::HELD_KEY_GAP`] of the previous: show the "press again to
-    /// discard" notice, or keep it showing.
+    /// Esc / q: open the "Discard this capture? [y] yes · [Esc] keep reviewing" question.
     AskDiscard,
-    /// Any other key while the notice shows: hide it and do nothing else.
-    DismissDiscard,
-    /// Discard the capture: Ctrl-C, or a separate Esc / q press while the notice shows.
+    /// `n`, or a separate Esc / q press, while the question is open: close it and do nothing
+    /// else.
+    KeepReviewing,
+    /// Discard the capture: Ctrl-C, or `y` while the question is open.
     Discard,
     Nothing,
 }
 
 /// Decide what `key` does in Review with `item_count` items. Navigation also follows
-/// auto-repeat; every other key acts on a press only. Discarding always asks first and needs a
-/// separate second press (see [`discard_key`]).
+/// auto-repeat; every other key acts on a press only. Discarding always asks first; while the
+/// question is open only its answers act (see [`discard_key`]).
 pub(crate) fn review_key(
     key: &KeyEvent,
     item_count: usize,
     allow_rerecord: bool,
-    discard_notice_showing: bool,
+    discard_question_open: bool,
     since_previous_cancel_key: Option<Duration>,
 ) -> ReviewKey {
-    match discard_key(key, discard_notice_showing, true, since_previous_cancel_key) {
+    match discard_key(key, discard_question_open, true, since_previous_cancel_key) {
         DiscardKey::Discard => return ReviewKey::Discard,
-        DiscardKey::AskAgain => return ReviewKey::AskDiscard,
-        DiscardKey::Dismiss => return ReviewKey::DismissDiscard,
+        DiscardKey::Ask => return ReviewKey::AskDiscard,
+        DiscardKey::Keep => return ReviewKey::KeepReviewing,
+        DiscardKey::Ignore => return ReviewKey::Nothing,
         DiscardKey::Other => {}
     }
     if key.modifiers.intersects(

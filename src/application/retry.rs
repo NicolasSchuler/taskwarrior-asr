@@ -66,10 +66,8 @@ fn run_items_retry_flow(
     metrics.task_calls += tw.call_count();
     let workspace_warning = workspace_warning(&failures);
 
-    let commit_opts = CommitOptions {
-        source_annotation: source_annotation.map(ToString::to_string),
-        ..CommitOptions::for_capture(cfg, &ctx, CaptureReview::Confirmed, None)
-    };
+    let commit_opts = CommitOptions::for_capture(cfg, &ctx, CaptureReview::Confirmed, None)
+        .with_source_annotation(source_annotation.map(ToString::to_string));
     let origin = CaptureOrigin {
         meeting_id: meeting_id.map(ToString::to_string),
         ..capture_origin(

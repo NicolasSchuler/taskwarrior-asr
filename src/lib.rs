@@ -95,11 +95,11 @@ pub(crate) use application::capture::{
 pub use application::editor::{
     EditedReviewDraft, parse_edited_document, parse_edited_items, split_editor_command,
 };
+pub(crate) use application::input::{
+    DiscardKey, LastCancelKey, answer_discard_question, drain_pending_key_events, poll_cancel_key,
+};
 #[cfg(test)]
 pub(crate) use application::input::{HELD_KEY_GAP, HELD_KEY_TIMINGS, held_key_press_times};
-pub(crate) use application::input::{
-    LastCancelKey, drain_pending_key_events, is_separate_press, poll_cancel_key,
-};
 pub use application::review::compute_related_hints;
 pub(crate) use application::review::{ReviewDecision, ReviewRequest, review_items_interactive};
 pub(crate) use application::workspace::spawn_workspace_prefetch_at;
@@ -110,7 +110,7 @@ use crate::cli::{Cli, Command};
 use crate::config::{Config, state_dir};
 use crate::context::resolve_context;
 use crate::doctor::DoctorOptions;
-use crate::mcp::McpServer;
+use crate::mcp::{McpOptions, McpServer};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::{UiContext, sanitize_display_text, style};
 use anyhow::bail;
@@ -345,9 +345,17 @@ pub async fn run_with_start_and_notify(
         Some(Command::Context(args)) => {
             commands::run_context_flow(&cfg, &state, &cwd, args, &cli, ui)
         }
-        Some(Command::Mcp) => {
+        Some(Command::Mcp(args)) => {
             let tw = TaskwarriorClient::default();
-            let server = McpServer::new(cfg, state, cwd, cli.project.clone(), tw);
+            let server = McpServer::new(cfg, state, cwd, cli.project.clone(), tw).with_options(
+                McpOptions {
+                    read_only: args.read_only,
+                    lock_project: args.lock_project.clone(),
+                    client_project_dir: std::env::var_os("CLAUDE_PROJECT_DIR")
+                        .filter(|dir| !dir.is_empty())
+                        .map(PathBuf::from),
+                },
+            )?;
             if let Some(rx) = sigterm_rx {
                 server.run_stdio_with_shutdown(rx).await
             } else {
@@ -389,6 +397,8 @@ pub async fn run_with_start_and_notify(
         }
     };
 
+    // The caller prints the error next: not to a terminal that closed meanwhile.
+    ui::tty::notice_hangup();
     // A command stopped by a signal did not finish what it was asked to do. `mcp` is the
     // exception (SIGTERM is normal shutdown), and commands that already completed their work and
     // delivered output are not turned into failures if a signal arrives during overlay pause.
@@ -396,7 +406,7 @@ pub async fn run_with_start_and_notify(
         Some(signal)
             if result.is_ok()
                 && !work_completed()
-                && !matches!(cli.command, Some(Command::Mcp)) =>
+                && !matches!(cli.command, Some(Command::Mcp(_))) =>
         {
             bail!("stopped by {signal}")
         }
@@ -471,7 +481,7 @@ fn installs_termination_watcher(command: Option<&Command>) -> bool {
                 | Command::Today(_)
                 | Command::Triage(_)
                 | Command::Doctor(_)
-                | Command::Mcp
+                | Command::Mcp(_)
         )
     )
 }
@@ -479,10 +489,12 @@ fn installs_termination_watcher(command: Option<&Command>) -> bool {
 /// Catch SIGTERM, SIGHUP and SIGINT instead of dying: the flows poll [`termination_requested`]
 /// and end through their normal exit path (terminal restored, in-flight writes finished and
 /// recorded, unstarted captures preserved). The receiver fires on the first of them, for servers
-/// that wait instead of polling.
+/// that wait instead of polling. A terminal that closes without sending SIGHUP counts as one
+/// ([`ui::tty`] watches for it).
 fn install_termination_watcher() -> tokio::sync::watch::Receiver<bool> {
     let (tx, rx) = tokio::sync::watch::channel(false);
     TERMINATION_SIGNAL.store(0, Ordering::Relaxed);
+    ui::tty::watch_for_hangup();
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -511,11 +523,23 @@ fn install_termination_watcher() -> tokio::sync::watch::Receiver<bool> {
 
 /// The termination signal (`SIGTERM`, `SIGHUP`, or `SIGINT`) this process received, if any.
 pub fn termination_signal() -> Option<&'static str> {
-    match TERMINATION_SIGNAL.load(Ordering::Relaxed) {
+    let signal = match TERMINATION_SIGNAL.load(Ordering::Relaxed) {
         RECEIVED_SIGTERM => Some("SIGTERM"),
         RECEIVED_SIGHUP => Some("SIGHUP"),
         RECEIVED_SIGINT => Some("SIGINT"),
         _ => None,
+    };
+    match signal {
+        // A signal often comes with a closed terminal (SIGHUP always does). Notice that before
+        // the exit path writes to it.
+        Some(_) => {
+            ui::tty::notice_hangup();
+            signal
+        }
+        // A closed terminal ends the command like the SIGHUP that usually comes with it, also
+        // when it was not the controlling terminal (see `ui::tty`).
+        None if ui::tty::terminal_hung_up() => Some("SIGHUP"),
+        None => None,
     }
 }
 

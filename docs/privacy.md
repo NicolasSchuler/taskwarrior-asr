@@ -46,7 +46,7 @@ These limits can change between versions.
 - the task counts of every project
 - meeting summaries, decisions and attendee names, and full meeting transcripts when the agent asks for them
 
-Pinning a project with `-p` sets a default. An agent can still read any project. For a smaller, one-time brief, inspect `taskvoice context --no-findings` and share only the lines you choose. See [coding agents](coding-agents.md).
+Pinning a project with `-p` sets a default. An agent can still read any project. `taskvoice mcp --lock-project NAME` confines it to one project, and `--read-only` stops it from changing anything; see [limit what an agent can do](coding-agents.md#limit-what-an-agent-can-do). For a smaller, one-time brief, inspect `taskvoice context --no-findings` and share only the lines you choose. See [coding agents](coding-agents.md).
 
 ## Files written into your repository
 
@@ -88,7 +88,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `history.jsonl` | Undo history: each change and the earlier state of the tasks it touched | Trimmed automatically, oldest first |
 | `perf.jsonl` | Timings, counts, model names and project names, never transcripts or task text. Off with `behavior.record_metrics = false` | Trimmed automatically |
 | `last_repo` | Path and project of the last repository you used | Overwritten each time |
-| `processing/` | Recordings and transcripts in progress, including captures with a `commit-started` marker | Removed after success or cancellation. The next retry picks up an interrupted recording only when no write could have started. Cleanup failures can leave a `.consumed` directory. |
+| `processing/` | Recordings and transcripts in progress, including captures with a `commit-started` marker | Removed after success or cancellation. The next retry picks up an interrupted recording only when no write could have started. Cleanup failures can leave a `.consumed` directory, which the next `taskvoice retry` deletes once the process that owned it has exited. |
 | `failed/` | Captures waiting for `taskvoice retry`: a recording, a transcript or unsaved items, with their project and any instructions given for that capture | Never. Kept until a successful retry or `taskvoice retry NAME --drop` |
 | `failed/*.committing` and `failed/*.uncertain` | Original saved input or details of an operation whose result needs checking | Retained for [manual reconciliation](undo-and-retry.md#if-a-write-might-have-succeeded), excluded from the retry queue |
 | `meeting_sessions/` | Meeting records: transcript, summary, bookmarks, and chunk audio while `meeting.keep_audio` is on, if any chunk failed, or if all chunks were silent | Never. Kept until `taskvoice meeting delete` |

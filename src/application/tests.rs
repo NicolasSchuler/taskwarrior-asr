@@ -604,45 +604,54 @@ fn ms(millis: u64) -> Duration {
 }
 
 #[test]
-fn a_long_recording_asks_for_a_second_cancel_key_before_it_is_discarded() {
+fn a_long_recording_asks_first_and_only_y_discards() {
     let long = RECORDING_DISCARD_CONFIRM_AFTER + Duration::from_secs(1);
+    let y = press(KeyCode::Char('y'));
     for cancel in [KeyCode::Esc, KeyCode::Char('q')] {
-        // First press arms, second press (either cancel key) discards.
+        // The first press opens the question; `y` discards.
         assert_eq!(
             recording_discard_key(&press(cancel), false, long, None),
-            DiscardKey::AskAgain
+            DiscardKey::Ask
         );
         assert_eq!(
-            recording_discard_key(&press(KeyCode::Esc), true, long, None),
+            recording_discard_key(&y, true, long, Some(ms(10))),
             DiscardKey::Discard
         );
+        // A second, separate press keeps the recording, as does `n`.
         assert_eq!(
-            recording_discard_key(&press(KeyCode::Char('q')), true, long, None),
-            DiscardKey::Discard
+            recording_discard_key(&press(cancel), true, long, None),
+            DiscardKey::Keep
         );
     }
-    // Any other key dismisses the notice; Enter still sends the recording.
     assert_eq!(
-        recording_discard_key(&press(KeyCode::Char(' ')), true, long, None),
-        DiscardKey::Dismiss
+        recording_discard_key(&press(KeyCode::Char('n')), true, long, Some(ms(10))),
+        DiscardKey::Keep
     );
-    assert_eq!(
-        recording_discard_key(&press(KeyCode::Char('x')), true, long, None),
-        DiscardKey::Dismiss
-    );
+    // Other keys do nothing while the question is open; Enter still sends the recording.
+    for other in [KeyCode::Char(' '), KeyCode::Char('x')] {
+        assert_eq!(
+            recording_discard_key(&press(other), true, long, None),
+            DiscardKey::Ignore,
+            "{other:?}"
+        );
+    }
     assert_eq!(
         recording_discard_key(&press(KeyCode::Enter), true, long, None),
         DiscardKey::Other
     );
-    // Without the notice, other keys are the view's own.
+    // Without the question, other keys are the view's own.
     assert_eq!(
         recording_discard_key(&press(KeyCode::Char(' ')), false, long, None),
         DiscardKey::Other
     );
-    // Holding Esc down cannot confirm: its auto-repeat neither arms nor discards.
+    assert_eq!(
+        recording_discard_key(&y, false, long, None),
+        DiscardKey::Other
+    );
+    // Holding Esc down cannot answer: its auto-repeat neither opens nor answers the question.
     assert_eq!(
         recording_discard_key(&repeat(KeyCode::Esc), true, long, None),
-        DiscardKey::Other
+        DiscardKey::Ignore
     );
     assert_eq!(
         recording_discard_key(&repeat(KeyCode::Esc), false, long, None),
@@ -672,23 +681,48 @@ fn a_short_recording_is_discarded_at_once_and_ctrl_c_always_is() {
     );
 }
 
-/// Feed Esc or q presses at `times` (from the first) through `decide`, as a key loop does,
-/// starting with the notice hidden; returns each decision.
-fn press_cancel_key_at(
+/// Feed `key` presses at `times` (from the first) through `decide`, as a key loop does, starting
+/// with the question closed; returns each decision. Esc and q count as cancel keys.
+fn press_at(
+    key: KeyEvent,
     times: &[Duration],
-    mut decide: impl FnMut(bool, Option<Duration>) -> DiscardKey,
+    mut decide: impl FnMut(&KeyEvent, bool, Option<Duration>) -> DiscardKey,
 ) -> Vec<DiscardKey> {
     let start = Instant::now();
     let mut last = LastCancelKey::default();
-    let mut notice = false;
+    let mut question = false;
     let mut steps = Vec::new();
     for &at in times {
-        let since = last.since_previous(true, start + at);
-        let step = decide(notice, since);
-        notice = matches!(step, DiscardKey::AskAgain);
+        let since = last.since_previous(is_discard_key(&key), start + at);
+        let step = decide(&key, question, since);
+        question = match step {
+            DiscardKey::Ask => true,
+            DiscardKey::Keep => false,
+            _ => question,
+        };
         steps.push(step);
     }
     steps
+}
+
+/// [`press_at`] for Esc or q.
+fn press_cancel_key_at(
+    code: KeyCode,
+    times: &[Duration],
+    decide: impl FnMut(&KeyEvent, bool, Option<Duration>) -> DiscardKey,
+) -> Vec<DiscardKey> {
+    press_at(press(code), times, decide)
+}
+
+/// [`review_key`] as a [`DiscardKey`], for the discard steps.
+fn review_discard_step(key: &KeyEvent, question: bool, since: Option<Duration>) -> DiscardKey {
+    match review_key(key, 2, true, question, since) {
+        ReviewKey::AskDiscard => DiscardKey::Ask,
+        ReviewKey::KeepReviewing => DiscardKey::Keep,
+        ReviewKey::Discard => DiscardKey::Discard,
+        ReviewKey::Nothing => DiscardKey::Ignore,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn held_key_bursts() -> Vec<Vec<Duration>> {
@@ -707,83 +741,64 @@ fn held_key_bursts() -> Vec<Vec<Duration>> {
 #[test]
 fn holding_esc_or_q_never_discards_a_long_recording_or_a_reviewed_capture() {
     let long = RECORDING_DISCARD_CONFIRM_AFTER * 4;
+    let recording =
+        |key: &KeyEvent, question, since| recording_discard_key(key, question, long, since);
     for code in [KeyCode::Esc, KeyCode::Char('q')] {
         for burst in held_key_bursts() {
-            let recording = press_cancel_key_at(&burst, |notice, since| {
-                recording_discard_key(&press(code), notice, long, since)
-            });
-            assert!(
-                recording.iter().all(|s| *s == DiscardKey::AskAgain),
-                "{code:?} {recording:?}"
-            );
-            let review = press_cancel_key_at(&burst, |notice, since| {
-                match review_key(&press(code), 2, true, notice, since) {
-                    ReviewKey::AskDiscard => DiscardKey::AskAgain,
-                    ReviewKey::Discard => DiscardKey::Discard,
-                    other => panic!("{other:?}"),
-                }
-            });
-            assert!(
-                review.iter().all(|s| *s == DiscardKey::AskAgain),
-                "{code:?} {review:?}"
-            );
+            for steps in [
+                press_cancel_key_at(code, &burst, recording),
+                press_cancel_key_at(code, &burst, review_discard_step),
+            ] {
+                // The first press asks; the auto-repeats change nothing.
+                assert_eq!(steps[0], DiscardKey::Ask, "{code:?} {steps:?}");
+                assert!(
+                    steps[1..].iter().all(|s| *s == DiscardKey::Ignore),
+                    "{code:?} {steps:?}"
+                );
+            }
 
-            // Released, and pressed again after a pause: that press discards.
+            // Released, and pressed again after a pause: that press keeps going.
             let mut then = burst.clone();
             then.push(*burst.last().unwrap() + HELD_KEY_GAP + Duration::from_millis(200));
-            let steps = press_cancel_key_at(&then, |notice, since| {
-                recording_discard_key(&press(code), notice, long, since)
-            });
-            assert_eq!(steps.last(), Some(&DiscardKey::Discard));
+            for steps in [
+                press_cancel_key_at(code, &then, recording),
+                press_cancel_key_at(code, &then, review_discard_step),
+            ] {
+                assert_eq!(steps.last(), Some(&DiscardKey::Keep), "{code:?}");
+            }
         }
     }
 }
 
 #[test]
-fn a_second_cancel_press_discards_only_after_the_held_key_gap() {
+fn a_second_cancel_press_closes_the_question_only_after_the_held_key_gap() {
     let long = RECORDING_DISCARD_CONFIRM_AFTER * 4;
-    let recording = |times: &[Duration]| {
-        press_cancel_key_at(times, |notice, since| {
-            recording_discard_key(&press(KeyCode::Esc), notice, long, since)
-        })
-    };
-    let review = |times: &[Duration]| {
-        press_cancel_key_at(times, |notice, since| {
-            match review_key(&press(KeyCode::Char('q')), 3, false, notice, since) {
-                ReviewKey::AskDiscard => DiscardKey::AskAgain,
-                ReviewKey::Discard => DiscardKey::Discard,
-                other => panic!("{other:?}"),
-            }
-        })
-    };
     let ms = Duration::from_millis;
     let after_gap = HELD_KEY_GAP + ms(100);
-    for decide in [
-        &recording as &dyn Fn(&[Duration]) -> Vec<DiscardKey>,
-        &review,
-    ] {
-        // A separate press after the gap discards.
+    for (code, review) in [(KeyCode::Esc, false), (KeyCode::Char('q'), true)] {
+        let decide = |times: &[Duration]| {
+            if review {
+                press_cancel_key_at(code, times, review_discard_step)
+            } else {
+                press_cancel_key_at(code, times, |key, question, since| {
+                    recording_discard_key(key, question, long, since)
+                })
+            }
+        };
+        // A separate press after the gap closes the question.
         assert_eq!(
             decide(&[Duration::ZERO, after_gap]),
-            [DiscardKey::AskAgain, DiscardKey::Discard]
+            [DiscardKey::Ask, DiscardKey::Keep]
         );
-        // A quick second tap inside the gap keeps the notice, and restarts the gap: a third
-        // press one gap after the first but not after the second still does not discard.
+        // A quick second tap inside the gap changes nothing, and restarts the gap: a third
+        // press one gap after the first but not after the second still changes nothing.
         assert_eq!(
             decide(&[Duration::ZERO, ms(200), after_gap]),
-            [
-                DiscardKey::AskAgain,
-                DiscardKey::AskAgain,
-                DiscardKey::AskAgain
-            ]
+            [DiscardKey::Ask, DiscardKey::Ignore, DiscardKey::Ignore]
         );
         assert_eq!(
             decide(&[Duration::ZERO, ms(200), ms(200) + after_gap]),
-            [
-                DiscardKey::AskAgain,
-                DiscardKey::AskAgain,
-                DiscardKey::Discard
-            ]
+            [DiscardKey::Ask, DiscardKey::Ignore, DiscardKey::Keep]
         );
     }
     // Short recordings and Ctrl-C are unaffected by the gap.
@@ -804,35 +819,48 @@ fn a_second_cancel_press_discards_only_after_the_held_key_gap() {
         review_key(&ctrl_c(), 2, true, true, Some(ms(10))),
         ReviewKey::Discard
     );
-    // Other keys still dismiss the notice whatever the timing.
+    // `y` discards whatever the timing; other keys do nothing.
+    let y = press(KeyCode::Char('y'));
+    assert_eq!(
+        recording_discard_key(&y, true, long, Some(ms(10))),
+        DiscardKey::Discard
+    );
+    assert_eq!(
+        review_key(&y, 2, true, true, Some(ms(10))),
+        ReviewKey::Discard
+    );
     assert_eq!(
         recording_discard_key(&press(KeyCode::Char(' ')), true, long, Some(ms(10))),
-        DiscardKey::Dismiss
+        DiscardKey::Ignore
     );
     assert_eq!(
         review_key(&press(KeyCode::Enter), 2, true, true, Some(ms(10))),
-        ReviewKey::DismissDiscard
+        ReviewKey::Nothing
     );
 }
 
 #[test]
-fn processing_a_long_recording_asks_for_a_second_separate_esc() {
+fn processing_a_long_recording_asks_first_and_only_y_discards() {
     let long = ProcessingInput::Microphone(RECORDING_DISCARD_CONFIRM_AFTER + ms(1));
     let after_gap = Some(HELD_KEY_GAP + ms(100));
-    // The first Esc only shows the notice; a separate second one discards.
+    // The first Esc only opens the question; `y` discards and a separate Esc keeps going.
     assert_eq!(
         processing_discard_key(&press(KeyCode::Esc), false, long, None),
-        DiscardKey::AskAgain
+        DiscardKey::Ask
+    );
+    assert_eq!(
+        processing_discard_key(&press(KeyCode::Char('y')), true, long, Some(ms(10))),
+        DiscardKey::Discard
     );
     assert_eq!(
         processing_discard_key(&press(KeyCode::Esc), true, long, after_gap),
-        DiscardKey::Discard
+        DiscardKey::Keep
     );
-    // Any other key dismisses the notice, q and Enter included.
+    // Any other key does nothing while the question is open, q and Enter included.
     for other in [KeyCode::Char('x'), KeyCode::Char('q'), KeyCode::Enter] {
         assert_eq!(
             processing_discard_key(&press(other), true, long, after_gap),
-            DiscardKey::Dismiss,
+            DiscardKey::Ignore,
             "{other:?}"
         );
         assert_eq!(
@@ -841,7 +869,7 @@ fn processing_a_long_recording_asks_for_a_second_separate_esc() {
             "{other:?}"
         );
     }
-    // Ctrl-C discards at once, notice or not.
+    // Ctrl-C discards at once, question or not.
     assert_eq!(
         processing_discard_key(&ctrl_c(), false, long, None),
         DiscardKey::Discard
@@ -856,30 +884,31 @@ fn processing_a_long_recording_asks_for_a_second_separate_esc() {
 fn holding_or_double_tapping_esc_never_discards_a_long_recording_being_processed() {
     let long = ProcessingInput::Microphone(RECORDING_DISCARD_CONFIRM_AFTER * 4);
     let decide = |times: &[Duration]| {
-        press_cancel_key_at(times, |notice, since| {
-            processing_discard_key(&press(KeyCode::Esc), notice, long, since)
+        press_cancel_key_at(KeyCode::Esc, times, |key, question, since| {
+            processing_discard_key(key, question, long, since)
         })
     };
     for burst in held_key_bursts() {
         let steps = decide(&burst);
+        assert_eq!(steps[0], DiscardKey::Ask);
         assert!(
-            steps.iter().all(|s| *s == DiscardKey::AskAgain),
+            steps[1..].iter().all(|s| *s == DiscardKey::Ignore),
             "{steps:?}"
         );
-        // Released, and pressed again after a pause: that press discards.
+        // Released, and pressed again after a pause: that press keeps the recording.
         let mut then = burst.clone();
         then.push(*burst.last().unwrap() + HELD_KEY_GAP + ms(200));
-        assert_eq!(decide(&then).last(), Some(&DiscardKey::Discard));
+        assert_eq!(decide(&then).last(), Some(&DiscardKey::Keep));
     }
-    // A quick double tap inside the gap keeps asking.
+    // A quick double tap inside the gap leaves the question open.
     assert_eq!(
         decide(&[Duration::ZERO, ms(150)]),
-        [DiscardKey::AskAgain, DiscardKey::AskAgain]
+        [DiscardKey::Ask, DiscardKey::Ignore]
     );
-    // Auto-repeats reported as such neither show nor confirm the notice.
+    // Auto-repeats reported as such neither open nor answer the question.
     assert_eq!(
         processing_discard_key(&repeat(KeyCode::Esc), true, long, None),
-        DiscardKey::Other
+        DiscardKey::Ignore
     );
 }
 
@@ -920,27 +949,42 @@ fn processing_a_short_recording_a_file_or_text_cancels_on_one_esc() {
 }
 
 #[test]
-fn the_processing_notice_carries_its_state_between_key_events() {
+fn the_processing_question_carries_its_state_between_key_events() {
     let start = Instant::now();
     let mut cancel = ProcessingCancel::new(ProcessingInput::Microphone(
         RECORDING_DISCARD_CONFIRM_AFTER * 2,
     ));
     let esc = press(KeyCode::Esc);
-    assert_eq!(cancel.on_key(&esc, start), DiscardKey::AskAgain);
+    assert_eq!(cancel.on_key(&esc, start), DiscardKey::Ask);
     assert!(cancel.notice_showing);
     assert_eq!(
         cancel.on_key(&press(KeyCode::Char('x')), start + ms(300)),
-        DiscardKey::Dismiss
+        DiscardKey::Ignore
+    );
+    assert!(cancel.notice_showing);
+    assert_eq!(
+        cancel.on_key(&press(KeyCode::Char('n')), start + ms(400)),
+        DiscardKey::Keep
     );
     assert!(!cancel.notice_showing);
-    // The next Esc asks again, even more than a gap after the first one.
+    // The next Esc asks again; inside the gap a second one changes nothing, after it the
+    // question closes.
     let again = start + HELD_KEY_GAP * 2;
-    assert_eq!(cancel.on_key(&esc, again), DiscardKey::AskAgain);
+    assert_eq!(cancel.on_key(&esc, again), DiscardKey::Ask);
     assert!(cancel.notice_showing);
-    // Inside the gap it keeps asking; after it, it discards.
-    assert_eq!(cancel.on_key(&esc, again + ms(500)), DiscardKey::AskAgain);
+    assert_eq!(cancel.on_key(&esc, again + ms(500)), DiscardKey::Ignore);
+    assert!(cancel.notice_showing);
     assert_eq!(
         cancel.on_key(&esc, again + ms(500) + HELD_KEY_GAP + ms(1)),
+        DiscardKey::Keep
+    );
+    assert!(!cancel.notice_showing);
+    assert_eq!(
+        cancel.on_key(&esc, again + HELD_KEY_GAP * 3),
+        DiscardKey::Ask
+    );
+    assert_eq!(
+        cancel.on_key(&press(KeyCode::Char('y')), again + HELD_KEY_GAP * 3 + ms(5)),
         DiscardKey::Discard
     );
 
@@ -950,8 +994,8 @@ fn the_processing_notice_carries_its_state_between_key_events() {
 }
 
 #[test]
-fn review_asks_for_a_second_cancel_key_and_keeps_every_other_key() {
-    // First Esc or q arms; a second one discards.
+fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
+    // Esc or q opens the question; `y` discards, a separate Esc / q or `n` keeps reviewing.
     assert_eq!(
         review_key(&press(KeyCode::Esc), 2, true, false, None),
         ReviewKey::AskDiscard
@@ -960,22 +1004,33 @@ fn review_asks_for_a_second_cancel_key_and_keeps_every_other_key() {
         review_key(&press(KeyCode::Char('q')), 2, true, false, None),
         ReviewKey::AskDiscard
     );
-    assert_eq!(
-        review_key(&press(KeyCode::Char('q')), 2, true, true, None),
-        ReviewKey::Discard
-    );
-    assert_eq!(
-        review_key(&press(KeyCode::Esc), 2, true, true, None),
-        ReviewKey::Discard
-    );
-    // Any other key, Enter included, only dismisses the notice.
-    for code in [KeyCode::Enter, KeyCode::Char('x'), KeyCode::Down] {
+    for answer in ['y', 'Y'] {
         assert_eq!(
-            review_key(&press(code), 2, true, true, None),
-            ReviewKey::DismissDiscard
+            review_key(&press(KeyCode::Char(answer)), 2, true, true, None),
+            ReviewKey::Discard
         );
     }
-    // Ctrl-C discards at once, notice or not.
+    for keep in [KeyCode::Char('q'), KeyCode::Esc, KeyCode::Char('n')] {
+        assert_eq!(
+            review_key(&press(keep), 2, true, true, None),
+            ReviewKey::KeepReviewing,
+            "{keep:?}"
+        );
+    }
+    // Every other key does nothing while the question is open, Enter included.
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Char('x'),
+        KeyCode::Char('e'),
+        KeyCode::Down,
+    ] {
+        assert_eq!(
+            review_key(&press(code), 2, true, true, None),
+            ReviewKey::Nothing,
+            "{code:?}"
+        );
+    }
+    // Ctrl-C discards at once, question or not.
     assert_eq!(
         review_key(&ctrl_c(), 2, true, false, None),
         ReviewKey::Discard
@@ -984,7 +1039,7 @@ fn review_asks_for_a_second_cancel_key_and_keeps_every_other_key() {
         review_key(&ctrl_c(), 2, true, true, None),
         ReviewKey::Discard
     );
-    // A held Esc does not confirm.
+    // A held Esc does not answer.
     assert_eq!(
         review_key(&repeat(KeyCode::Esc), 2, true, true, None),
         ReviewKey::Nothing

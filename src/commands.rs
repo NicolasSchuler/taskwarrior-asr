@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 
 use crate::taskwarrior::{TaskwarriorClient, TwTask};
 
-pub use direct::{rank_local_task_matches, run_done_flow, run_quick_add_flow, run_quick_note_flow};
+pub use direct::{run_done_flow, run_quick_add_flow, run_quick_note_flow};
 pub use queries::{
     run_context_flow, run_digest_flow, run_findings_flow, run_perf_flow, run_status_flow,
     run_today_flow, run_triage_flow,

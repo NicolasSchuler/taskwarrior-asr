@@ -16,6 +16,19 @@ struct Terminal {
 
 impl Terminal {
     fn launch(cmd: &mut Command) -> Self {
+        Self::launch_with(cmd, true)
+    }
+
+    /// Run `cmd` on a new PTY. Unless `controlling`, the PTY is not the child's controlling
+    /// terminal, so closing it sends no SIGHUP: the child only sees its input end.
+    fn launch_with(cmd: &mut Command, controlling: bool) -> Self {
+        // `openpty` returns inheritable descriptors. Marked close-on-exec under this lock, which
+        // is also held while spawning, so no child (this one or another test's) keeps a master
+        // open: closing it would then not hang up the terminal.
+        static PTY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _pty_lock = PTY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 24,
@@ -34,6 +47,13 @@ impl Terminal {
             )
         };
         assert_eq!(result, 0);
+        for fd in [master, slave] {
+            // SAFETY: both descriptors were just returned by openpty and are open.
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
         // SAFETY: successful openpty gives ownership of two separate descriptors.
         let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
         cmd.env("TERM", "xterm-256color")
@@ -47,11 +67,11 @@ impl Terminal {
         // terminal and attach the child to our slave PTY so `/dev/tty` and `SIGWINCH`
         // refer to this PTY rather than the developer's terminal.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                if controlling && libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -97,29 +117,95 @@ impl Terminal {
         );
     }
 
+    /// Close the terminal, as closing its window or losing an SSH connection does.
+    fn hang_up(&mut self) {
+        drop(self.master.take());
+    }
+
+    /// The exit status once the child exits, or `None` if it is still running after `limit`.
+    fn exit_within(&mut self, limit: Duration) -> Option<ExitStatus> {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            self.drain(Duration::from_millis(20));
+        }
+        self.child.try_wait().unwrap()
+    }
+
+    /// Read and drop pending PTY output for up to `wait` so macOS `ttyclose()` never blocks a
+    /// session leader waiting for its controlling terminal buffer to empty on exit.
+    fn drain(&mut self, wait: Duration) {
+        let Some(master) = self.master.as_mut() else {
+            std::thread::sleep(wait);
+            return;
+        };
+        let mut fd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll references a single live pollfd for the call.
+        let ready = unsafe { libc::poll(&mut fd, 1, wait.as_millis() as i32) };
+        if ready > 0 && (fd.revents & libc::POLLIN) != 0 {
+            let mut buf = [0; 4096];
+            let _ = master.read(&mut buf);
+        }
+    }
+
+    /// Whether the terminal is back in its normal line mode (echo and line editing), as it must
+    /// be after the child exits.
+    fn in_line_mode(&mut self) -> bool {
+        // SAFETY: an all-zero termios is a valid out-parameter for tcgetattr.
+        let mut attrs: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: the master descriptor is open and `attrs` is writable for the call.
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.master().as_raw_fd(), &mut attrs) },
+            0
+        );
+        attrs.c_lflag & (libc::ICANON | libc::ECHO) == (libc::ICANON | libc::ECHO)
+    }
+
+    /// Everything the child writes until it exits, and its exit status.
+    fn output_until_exit(&mut self) -> (ExitStatus, String) {
+        let mut output = Vec::new();
+        let start = Instant::now();
+        loop {
+            let mut fd = libc::pollfd {
+                fd: self.master().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll references a single live pollfd for the call.
+            if unsafe { libc::poll(&mut fd, 1, 20) } > 0 {
+                let mut buf = [0; 4096];
+                match self.master().read(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        output.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return (status, String::from_utf8_lossy(&output).into_owned());
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "child did not exit: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+        }
+    }
+
     fn wait_exit(&mut self) -> ExitStatus {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
             }
-            // Drain unread PTY output so macOS `ttyclose()` never blocks a session leader
-            // waiting for its controlling terminal buffer to empty on exit.
-            if let Some(master) = self.master.as_mut() {
-                let mut fd = libc::pollfd {
-                    fd: master.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: poll references a single live pollfd for the call.
-                if unsafe { libc::poll(&mut fd, 1, 10) } > 0 && (fd.revents & libc::POLLIN) != 0 {
-                    let mut buf = [0; 4096];
-                    let _ = master.read(&mut buf);
-                    continue;
-                }
-            } else {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            self.drain(Duration::from_millis(10));
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "child ignored termination"
@@ -371,4 +457,241 @@ fn shrinking_the_terminal_prevents_completing_a_hidden_task() {
     term.master().write_all(b"dq").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(env.export()[0]["status"], "pending");
+}
+
+/// How long an interactive screen may take to end after its terminal closes.
+const HANG_UP_EXIT: Duration = Duration::from_secs(2);
+
+/// Run `args`, close the terminal once `shown` is on screen, and check the process ends promptly
+/// as stopped by a hang-up, with and without the PTY as its controlling terminal (only the former
+/// sends SIGHUP; the latter only sees its input end).
+fn assert_ends_when_the_terminal_closes(env: &IsolatedEnv, args: &[&str], shown: &str) {
+    for controlling in [true, false] {
+        let mut term = Terminal::launch_with(env.cmd().args(args), controlling);
+        term.wait_until(shown);
+        term.hang_up();
+        let status = term.exit_within(HANG_UP_EXIT).unwrap_or_else(|| {
+            panic!(
+                "`taskvoice {}` kept running after its terminal closed (controlling terminal: {controlling})",
+                args.join(" ")
+            )
+        });
+        assert_eq!(status.code(), Some(1), "{args:?}: {status}");
+    }
+}
+
+#[test]
+fn closing_the_terminal_ends_today_and_triage() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Revisit baseline"]);
+    assert_ends_when_the_terminal_closes(&env, &["today"], "Revisit baseline");
+    assert_ends_when_the_terminal_closes(
+        &env,
+        &["triage", "--stale-days", "0"],
+        "Revisit baseline",
+    );
+    assert_eq!(env.export()[0]["status"], "pending");
+}
+
+#[test]
+fn closing_the_terminal_in_review_keeps_the_saved_capture_for_retry() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let path = queue.join("closed.items.json");
+    write(
+        &path,
+        r#"{"items":[{"kind":"todo","description":"Survive the closed terminal"}]}"#,
+    )
+    .unwrap();
+    assert_ends_when_the_terminal_closes(&env, &["retry"], "Survive the closed terminal");
+    assert!(env.export().is_empty());
+    assert!(path.exists(), "the capture left the retry queue");
+    let retried = env
+        .cmd()
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(retried.status.success(), "{retried:?}");
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Survive the closed terminal");
+    assert!(!path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_terminal_in_text_review_ends_the_capture() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content":
+                    r#"{"items":[{"kind":"todo","description":"Send the draft","project":null,"due":null,"priority":null,"tags":[]}]}"#
+                }}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    tokio::task::block_in_place(|| {
+        assert_ends_when_the_terminal_closes(&env, &["text", "send the draft"], "Send the draft");
+    });
+}
+
+#[test]
+fn a_termination_signal_restores_a_live_terminal() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Revisit baseline"]);
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let mut term = Terminal::launch(env.cmd().arg("today"));
+        term.wait_until("Revisit baseline");
+        assert!(!term.in_line_mode(), "the view runs in raw mode");
+        // SAFETY: signal only our unreaped child.
+        assert_eq!(unsafe { libc::kill(term.child.id() as i32, signal) }, 0);
+        let status = term
+            .exit_within(HANG_UP_EXIT)
+            .expect("the view ignored the signal");
+        assert_eq!(status.code(), Some(1));
+        assert!(term.in_line_mode(), "the terminal was left in raw mode");
+    }
+}
+
+/// An LLM endpoint that answers `content` only after a long delay, so the command is still on
+/// its progress screen when the terminal closes.
+async fn slow_llm(content: &str) -> wiremock::MockServer {
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_json(serde_json::json!({"choices": [{"message": {"content": content}}]})),
+        )
+        .mount(&llm)
+        .await;
+    llm
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_terminal_on_a_progress_screen_ends_the_command() {
+    if !task_installed() {
+        return;
+    }
+    let llm = slow_llm(r#"{"items":[]}"#).await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    tokio::task::block_in_place(|| {
+        assert_ends_when_the_terminal_closes(&env, &["text", "send the draft"], "Structuring");
+        assert_ends_when_the_terminal_closes(&env, &["ask", "what is due"], "Querying");
+    });
+}
+
+/// Whether every line feed in `output` returns to the first column (`\r\n`), as on a terminal in
+/// its normal line mode. In raw mode a bare `\n` moves down without returning, so each line of a
+/// permanent print starts where the previous one ended.
+fn lines_start_at_column_zero(output: &str) -> bool {
+    output
+        .match_indices('\n')
+        .all(|(at, _)| output[..at].ends_with('\r'))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_meeting_summary_card_is_printed_in_line_mode() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": serde_json::json!({
+                    "title": "Design discussion",
+                    "summary": "We will meet next week.",
+                    "key_decisions": ["Ship the parser first"],
+                    "items": [{"kind": "todo", "description": "Schedule the next meeting"}]
+                }).to_string()}}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
+    tokio::task::block_in_place(|| {
+        // The card, then Review of the proposed task.
+        let mut term = Terminal::launch(env.cmd().args(["meeting", "--transcript", "notes.txt"]));
+        let shown = term.wait_until("Schedule the next meeting");
+        let card = &shown[shown.find("Design discussion").expect("card printed")..];
+        let card = &card[..card.find("Ship the parser first").expect("card complete")];
+        assert!(
+            card.contains('\n') && lines_start_at_column_zero(card),
+            "{card:?}"
+        );
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+        assert_eq!(env.export().len(), 1);
+
+        // Reprocessing a committed meeting prints the card and a note that the commit is
+        // skipped, both before any Review.
+        let mut term = Terminal::launch(env.cmd().args(["meeting", "reprocess", "latest"]));
+        let (status, output) = term.output_until_exit();
+        assert!(status.success(), "{output:?}");
+        let printed = &output[output.find("Design discussion").expect("card printed")..];
+        assert!(
+            printed.contains("Skipped Taskwarrior commit"),
+            "{printed:?}"
+        );
+        assert!(lines_start_at_column_zero(printed), "{printed:?}");
+    });
+}
+
+#[test]
+fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let path = queue.join("discard.items.json");
+    write(
+        &path,
+        r#"{"items":[{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"}]}"#,
+    )
+    .unwrap();
+    write(env.repo.join("editor.sh"), "touch editor-opened\n").unwrap();
+    let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
+    term.wait_until("Draft two");
+    // Esc, a quick second Esc (taken for the same key held down), then keys that would edit,
+    // skip and commit: while the question is open none of them acts on Review.
+    for keys in [&b"\x1b"[..], b"\x1b", b"e", b"x", b"\r", b"q"] {
+        term.master().write_all(keys).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    term.wait_until("Discard this capture? [y]");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !env.repo.join("editor-opened").exists(),
+        "a key reached Review"
+    );
+    assert!(
+        term.child.try_wait().unwrap().is_none(),
+        "Review ended early"
+    );
+    term.master().write_all(b"y").unwrap();
+    assert!(term.wait_exit().success());
+    assert!(env.export().is_empty());
+    assert!(path.exists(), "a discarded retry keeps its saved capture");
 }

@@ -595,7 +595,8 @@ fn aborted() -> io::Error {
 /// Read one line from the terminal in raw mode, so the typed or pasted text is not echoed.
 /// Enter ends the line, Backspace deletes, Ctrl+U clears, Ctrl+C or Ctrl+D aborts.
 fn read_hidden_line(out: &mut dyn Write) -> io::Result<String> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crate::ui::tty;
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use crossterm::terminal;
 
     struct RawMode;
@@ -612,10 +613,10 @@ fn read_hidden_line(out: &mut dyn Write) -> io::Result<String> {
         if crate::termination_requested() {
             break Err(aborted());
         }
-        if !event::poll(std::time::Duration::from_millis(50))? {
+        if !tty::poll_event(std::time::Duration::from_millis(50))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
+        let Event::Key(key) = tty::read_event()? else {
             continue;
         };
         if key.kind == KeyEventKind::Release {

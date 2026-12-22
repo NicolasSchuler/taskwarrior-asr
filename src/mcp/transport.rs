@@ -1,15 +1,148 @@
 //! Stdio, bounded framing, JSON-RPC envelopes and MCP method dispatch.
 //! Only this layer writes protocol output. Tool errors stay in ordinary MCP results.
 
+use std::path::PathBuf;
+
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::{McpServer, arguments::tool_definitions};
+use super::McpServer;
+use super::tools::{self, TOOLS};
 
-/// MCP protocol versions this server speaks. A client asking for another one gets the first.
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const RESOURCE_CURRENT_URI: &str = "taskvoice://context/current";
+/// Prefix of the IDs of requests this server sends to the client (`roots/list`).
+const SERVER_REQUEST_PREFIX: &str = "taskvoice-roots-";
+
+/// An MCP protocol revision this server speaks. What a result may contain depends on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ProtocolVersion {
+    V2024_11_05,
+    V2025_03_26,
+    V2025_06_18,
+    V2025_11_25,
+}
+
+impl ProtocolVersion {
+    /// Newest first. A client asking for a version not listed here gets the newest.
+    pub(super) const SUPPORTED: [Self; 4] = [
+        Self::V2025_11_25,
+        Self::V2025_06_18,
+        Self::V2025_03_26,
+        Self::V2024_11_05,
+    ];
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::V2024_11_05 => "2024-11-05",
+            Self::V2025_03_26 => "2025-03-26",
+            Self::V2025_06_18 => "2025-06-18",
+            Self::V2025_11_25 => "2025-11-25",
+        }
+    }
+
+    fn negotiate(requested: Option<&str>) -> Self {
+        Self::SUPPORTED
+            .into_iter()
+            .find(|v| Some(v.as_str()) == requested)
+            .unwrap_or(Self::SUPPORTED[0])
+    }
+
+    /// Tool `annotations` (read-only, destructive and idempotent hints) exist from 2025-03-26.
+    pub(super) fn has_tool_annotations(self) -> bool {
+        self >= Self::V2025_03_26
+    }
+
+    /// `structuredContent`, `outputSchema` and a tool's top-level `title` exist from 2025-06-18.
+    pub(super) fn has_structured_content(self) -> bool {
+        self >= Self::V2025_06_18
+    }
+}
+
+/// What this connection has negotiated and learned from the client.
+#[derive(Debug, Default)]
+pub(super) struct Session {
+    /// `None` until `initialize`; calls before it are answered as for the newest version.
+    pub protocol: Option<ProtocolVersion>,
+    /// The client declared the `roots` capability.
+    client_roots: bool,
+    /// Directories from the client's last `roots/list` answer, in its order.
+    pub roots: Vec<PathBuf>,
+    /// ID of the `roots/list` request still waiting for an answer.
+    pending_roots: Option<String>,
+    sent_requests: u64,
+    /// Requests to the client, written after the current message is answered.
+    outbox: Vec<Value>,
+}
+
+impl Session {
+    pub(super) fn protocol(&self) -> ProtocolVersion {
+        self.protocol.unwrap_or(ProtocolVersion::SUPPORTED[0])
+    }
+
+    fn request_roots(&mut self) {
+        if !self.client_roots {
+            return;
+        }
+        self.sent_requests += 1;
+        let id = format!("{SERVER_REQUEST_PREFIX}{}", self.sent_requests);
+        self.outbox
+            .push(json!({ "jsonrpc": "2.0", "id": id, "method": "roots/list" }));
+        self.pending_roots = Some(id);
+    }
+
+    fn receive(&mut self, id: &Value, result: Option<&Value>) {
+        if id.as_str().is_none() || self.pending_roots.as_deref() != id.as_str() {
+            return;
+        }
+        self.pending_roots = None;
+        // A client error or a malformed answer leaves the roots unknown.
+        self.roots = result
+            .and_then(|r| r.get("roots"))
+            .and_then(Value::as_array)
+            .map(|roots| {
+                roots
+                    .iter()
+                    .filter_map(|root| root.get("uri").and_then(Value::as_str))
+                    .filter_map(file_uri_to_path)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+}
+
+/// The local path of a `file://` URI (percent-decoded), or `None` for other URIs.
+pub(super) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = path.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(byte);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(decoded).ok().map(PathBuf::from)
+    }
+}
 
 // JSON-RPC 2.0 error codes, plus the MCP code for an unknown resource.
 const PARSE_ERROR: i64 = -32700;
@@ -309,6 +442,19 @@ impl McpServer {
             }
         };
 
+        let result = self.answer(raw, writer).await;
+        let outbox = std::mem::take(&mut self.session().outbox);
+        for request in outbox {
+            write_json_line(writer, &request).await?;
+        }
+        result
+    }
+
+    async fn answer<W: AsyncWrite + Unpin>(
+        &self,
+        raw: Value,
+        writer: &mut W,
+    ) -> anyhow::Result<()> {
         match raw {
             Value::Array(batch) => {
                 if batch.is_empty() {
@@ -361,6 +507,15 @@ impl McpServer {
             }
         };
 
+        // An answer to a request this server sent (`roots/list`) gets no reply.
+        if !obj.contains_key("method")
+            && let Some(id) = &id
+            && (obj.contains_key("result") || obj.contains_key("error"))
+        {
+            self.session().receive(id, obj.get("result"));
+            return None;
+        }
+
         // Require `"jsonrpc": "2.0"` per JSON-RPC 2.0 spec.
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Some(JsonRpcResponse::err(
@@ -396,12 +551,20 @@ impl McpServer {
         };
 
         // JSON-RPC notifications have no `id` and expect no reply.
-        let id = id?;
+        let Some(id) = id else {
+            if matches!(
+                method,
+                "notifications/initialized" | "notifications/roots/list_changed"
+            ) {
+                self.session().request_roots();
+            }
+            return None;
+        };
 
         let resp = match method {
             "initialize" => self.handle_initialize(id, &params),
             "ping" => JsonRpcResponse::ok(id, json!({})),
-            "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_definitions() })),
+            "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": self.tool_definitions() })),
             "tools/call" => self.handle_tool_call(id, &params),
             "resources/list" => {
                 JsonRpcResponse::ok(id, json!({ "resources": resource_definitions() }))
@@ -415,20 +578,22 @@ impl McpServer {
     }
 
     fn handle_initialize(&self, id: Value, params: &Value) -> JsonRpcResponse {
-        let requested = params
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .unwrap_or("2024-11-05");
-        let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
-            requested
-        } else {
-            SUPPORTED_PROTOCOL_VERSIONS[0]
-        };
+        let negotiated =
+            ProtocolVersion::negotiate(params.get("protocolVersion").and_then(Value::as_str));
+        {
+            let mut session = self.session();
+            session.protocol = Some(negotiated);
+            session.client_roots = params
+                .get("capabilities")
+                .and_then(|c| c.get("roots"))
+                .is_some_and(Value::is_object);
+            session.roots.clear();
+        }
 
         JsonRpcResponse::ok(
             id,
             json!({
-                "protocolVersion": negotiated,
+                "protocolVersion": negotiated.as_str(),
                 "capabilities": {
                     "tools": {},
                     "resources": {}
@@ -436,9 +601,20 @@ impl McpServer {
                 "serverInfo": {
                     "name": "taskvoice",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": self.instructions(),
             }),
         )
+    }
+
+    /// The `tools/list` entries for the negotiated version; `--read-only` lists only readers.
+    pub(super) fn tool_definitions(&self) -> Vec<Value> {
+        let version = self.session().protocol();
+        TOOLS
+            .iter()
+            .filter(|tool| !(self.options.read_only && tool.writes()))
+            .map(|tool| tool.definition(version))
+            .collect()
     }
 
     fn handle_resource_read(&self, id: Value, params: &Value) -> JsonRpcResponse {
@@ -487,21 +663,22 @@ impl McpServer {
             }
         };
 
-        let Some(result) = self.call_tool(name, args) else {
+        let Some(tool) = tools::find(name) else {
             return JsonRpcResponse::err(id, INVALID_PARAMS, format!("Unknown tool: {name}"));
         };
 
-        match result {
+        match self.call_tool(tool, args) {
             Ok(payload) => {
-                let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
-                JsonRpcResponse::ok(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": payload,
-                        "isError": false
-                    }),
-                )
+                // Compact JSON: the text block is what older clients hand to the model.
+                let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                let mut result = json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false
+                });
+                if self.session().protocol().has_structured_content() {
+                    result["structuredContent"] = payload;
+                }
+                JsonRpcResponse::ok(id, result)
             }
             Err(err_msg) => JsonRpcResponse::ok(
                 id,
@@ -529,8 +706,8 @@ fn resource_definitions() -> Value {
     json!([
         {
             "uri": RESOURCE_CURRENT_URI,
-            "name": "Current Project Context",
-            "description": "Markdown brief of open TODOs and recent logged findings for the current Git repository.",
+            "name": "Current project context",
+            "description": "Markdown brief of the most urgent open tasks and recent findings of the current project.",
             "mimeType": "text/markdown"
         }
     ])
