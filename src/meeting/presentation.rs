@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use chrono::Local;
 
-use super::store::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
+use super::store::{
+    MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration, format_offset_ts,
+};
 use crate::ui::views::{
     ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, Run, SHORTEST_DISCARD_NOTICE, Step, StepBadge,
     StepState, display_width, fit_notice, fit_stepper, fit_width, flow, plain, render_key_hints,
@@ -45,6 +47,12 @@ pub struct MeetingRecordingStatus<'a> {
     pub stream_warning: Option<&'a str>,
     /// Writing audio chunks to disk fell behind at least once; the audio was held in memory.
     pub disk_writer_behind: bool,
+    /// With `--system-audio`: where the computer's sound comes from (`the output \`Speakers\``).
+    pub system_source: Option<&'a str>,
+    /// With `--system-audio`: for how many seconds the computer has given no sound.
+    pub system_silent_secs: Option<f64>,
+    /// With `--system-audio`: the last error its stream reported.
+    pub system_audio_error: Option<&'a str>,
     pub bookmark_input: Option<&'a str>,
     pub confirm_discard: bool,
     pub flash_message: Option<&'a str>,
@@ -92,6 +100,21 @@ fn render_meeting_header(
         name,
     });
     fit_stepper(&steps, badge, env.width, env.color)
+}
+
+/// Seconds without any sound from the computer after which a recording with `--system-audio`
+/// says so: long enough for a pause in a call, short enough to notice a missing permission early.
+pub(super) const SYSTEM_SILENCE_NOTICE_SECS: f64 = 10.0;
+
+/// What a recording with `--system-audio` says once the computer has given no sound (exact
+/// zeros, or nothing at all) for [`SYSTEM_SILENCE_NOTICE_SECS`]: what macOS gives a program that
+/// may not record system audio, but also a call where nobody speaks.
+pub(super) fn system_silence_notice(silent_secs: Option<f64>) -> Option<String> {
+    let secs = silent_secs.filter(|&secs| secs >= SYSTEM_SILENCE_NOTICE_SECS)?;
+    Some(format!(
+        "No sound from the computer for {}: if the call is playing, taskvoice may not be allowed to record it",
+        format_human_duration(secs)
+    ))
 }
 
 /// The question that replaces the meeting recording's key hints after the first cancel key.
@@ -158,6 +181,30 @@ pub fn render_meeting_recording_frame(
     let room = width.saturating_sub(2);
     let row = |paint: Paint, text: &str| format!("  {}", paint(color, &fit_width(text, room)));
     lines.push(row(style::muted, &stats.join(" · ")));
+
+    // The computer's side, one row: an error of its stream, else a long silence (not while
+    // paused), else where it comes from.
+    if let Some(source) = st.system_source {
+        let warning = st
+            .system_audio_error
+            .map(|err| format!("Computer sound: {}", sanitize_display_text(err)))
+            .or_else(|| {
+                (!st.paused)
+                    .then(|| system_silence_notice(st.system_silent_secs))
+                    .flatten()
+            });
+        if let Some(warning) = warning {
+            let text = fit_width(&warning, room.saturating_sub(2));
+            lines.push(format!(
+                "  {} {}",
+                style::amber(color, "⚠"),
+                style::muted(color, &text)
+            ));
+        } else {
+            let source = sanitize_display_text(source);
+            lines.push(row(style::dim, &format!("+ computer sound from {source}")));
+        }
+    }
 
     if let Some(err) = st.last_error {
         let safe = truncate_chars(&sanitize_display_text(err), 92);
@@ -335,9 +382,17 @@ pub fn render_meeting_summary_card(
         if !analysis.key_decisions.is_empty() {
             lines.push(String::new());
             lines.push(format!("  {}", style::white_bold(color, "Key Decisions")));
-            for d in &analysis.key_decisions {
+            for (i, d) in analysis.key_decisions.iter().enumerate() {
                 let lead = format!("    {} ", style::green(color, "•"));
-                lines.extend(marked(lead, 6, &sanitize_display_text(d), plain));
+                let text = match analysis.decision_time(i) {
+                    Some(secs) => format!(
+                        "[{}] {}",
+                        format_offset_ts(f64::from(secs)),
+                        sanitize_display_text(d)
+                    ),
+                    None => sanitize_display_text(d),
+                };
+                lines.extend(marked(lead, 6, &text, plain));
             }
         }
 
@@ -464,6 +519,9 @@ mod tests {
             last_error: None,
             stream_warning: None,
             disk_writer_behind: false,
+            system_source: None,
+            system_silent_secs: None,
+            system_audio_error: None,
             bookmark_input: None,
             confirm_discard,
             flash_message: None,
@@ -526,6 +584,76 @@ mod tests {
             RenderEnv::plain(30),
         );
         assert_eq!(narrow.last().unwrap(), "  Enter finish · Esc cancel");
+    }
+
+    /// With `--system-audio` the recording says the computer is recorded too, and says so when
+    /// no sound has come from it for a while or its stream failed, at any width.
+    #[test]
+    fn a_recording_with_the_computers_sound_says_when_none_comes() {
+        let meter = WaveformMeter::new(12);
+        let text = |status: &MeetingRecordingStatus<'_>, width| {
+            render_meeting_recording_frame(&meter, status, None, RenderEnv::plain(width)).join("\n")
+        };
+        let mut status = recording(false, false);
+        let without = render_meeting_recording_frame(&meter, &status, None, RenderEnv::plain(120));
+        assert!(!without.join("\n").contains("computer"));
+
+        status.system_source = Some("the output `MacBook Speakers`");
+        status.system_silent_secs = Some(9.5);
+        let with = render_meeting_recording_frame(&meter, &status, None, RenderEnv::plain(120));
+        assert_eq!(with.len(), without.len() + 1);
+        let frame = with.join("\n");
+        assert!(
+            frame.contains("+ computer sound from the output `MacBook Speakers`"),
+            "{frame}"
+        );
+        assert!(!frame.contains("No sound"), "{frame}");
+
+        // A long silence takes the same row.
+        status.system_silent_secs = Some(12.0);
+        let silent = render_meeting_recording_frame(&meter, &status, None, RenderEnv::plain(120));
+        assert_eq!(silent.len(), with.len());
+        let frame = silent.join("\n");
+        assert!(
+            frame.contains(
+                "⚠ No sound from the computer for 12s: if the call is playing, taskvoice may not be allowed to record it"
+            ),
+            "{frame}"
+        );
+        assert!(!frame.contains("computer sound from"), "{frame}");
+        // Paused, nothing is recorded, so nothing is missing.
+        let paused = MeetingRecordingStatus {
+            system_source: status.system_source,
+            system_silent_secs: Some(60.0),
+            ..recording(false, true)
+        };
+        assert!(!text(&paused, 120).contains("No sound"));
+
+        // An error of the computer's stream is shown instead, cleaned of control characters.
+        status.system_audio_error = Some("device \x1b[31mgone");
+        status.system_source = Some("the output `\x1b[2JSpeakers`");
+        let frame = text(&status, 120);
+        assert!(frame.contains("⚠ Computer sound: device"), "{frame}");
+        assert!(
+            !frame.contains('\x1b') && !frame.contains("No sound"),
+            "{frame}"
+        );
+        status.system_audio_error = None;
+        status.system_silent_secs = Some(0.0);
+        let frame = text(&status, 120);
+        assert!(frame.contains("from the output `Speakers`"), "{frame}");
+        assert!(!frame.contains('\x1b'), "{frame}");
+
+        // Every row but the key hints, which fit from 30 columns.
+        for width in [20, 30, 50, 80] {
+            status.system_silent_secs = Some(3_600.0);
+            let meter = WaveformMeter::new(responsive_waveform_width(width));
+            let frame =
+                render_meeting_recording_frame(&meter, &status, None, RenderEnv::plain(width));
+            for row in &frame[..frame.len() - 1] {
+                assert!(display_width(row) <= width, "{width}: {row:?}");
+            }
+        }
     }
 
     /// UX-31: the meeting stepper shrinks like the capture one, and the meter and progress
@@ -617,6 +745,9 @@ mod tests {
             last_error: None,
             stream_warning: None,
             disk_writer_behind: false,
+            system_source: None,
+            system_silent_secs: None,
+            system_audio_error: None,
             bookmark_input: None,
             confirm_discard: false,
             flash_message: Some("★ Bookmarked 01:01:05"),
@@ -653,12 +784,15 @@ mod tests {
                 discussion_topics: vec![],
                 open_questions: vec!["Who owns appendix tables?".into()],
                 items: vec![],
+                decision_times: Vec::new(),
+                speakers: Vec::new(),
             }),
             markdown_path: Some(std::path::PathBuf::from("/tmp/meeting.md")),
             keep_audio: None,
             source_cwd: None,
             source_meetings_dir: None,
             instructions: None,
+            saved_tasks: Vec::new(),
             committed_task_count: 2,
             committed_uuids: vec![],
             progress: Default::default(),

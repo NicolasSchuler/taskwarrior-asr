@@ -247,6 +247,9 @@ fn audio_hint(err: &AudioError) -> Option<String> {
         AudioError::DeviceNotFound { .. } => Some(
             "fix `audio.device` (`taskvoice config set audio.device NAME`, or `unset` it for the system default); `taskvoice doctor` shows the microphone it finds".to_string(),
         ),
+        AudioError::SystemAudio(_) => Some(
+            "set `meeting.system_audio_device` (see `taskvoice config example`), or record without `--system-audio`".to_string(),
+        ),
         _ => None,
     }
 }
@@ -413,6 +416,11 @@ mod tests {
                 }
                 .into(),
                 "audio.device",
+            ),
+            (
+                "system audio device unusable",
+                AudioError::SystemAudio("`Speakers` is the microphone".into()).into(),
+                "meeting.system_audio_device",
             ),
             (
                 "confirmation needed",

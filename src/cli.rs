@@ -15,6 +15,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
+use crate::config::SpeakerLabels;
 use crate::domain::{InputError, Priority, normalize_due, sanitize_project, sanitize_tag};
 use crate::install::{InstallTarget, ShellKind, print_only_note};
 use crate::text::search::parse_date_bound;
@@ -46,14 +47,16 @@ Examples:
 const MEETING_EXAMPLES: &str = "\
 Examples:
   taskvoice meeting --title \"Weekly sync\" -a \"Ana,Ben\"   Record live; Enter stops
+  taskvoice meeting --system-audio                       Record a call: you and the computer
   taskvoice meeting --file call.wav                      Summarize a recording
   taskvoice meeting --transcript notes.txt --no-tasks    Summary only, no tasks
   taskvoice meeting list
   taskvoice meeting show latest
   taskvoice meeting reprocess latest --yes
+  taskvoice meeting share latest -o notes.md
 
 The options above are for recording or processing a new meeting; options of `list`, `show`,
-`reprocess` and `delete` go after the subcommand (`taskvoice meeting list --all`).";
+`reprocess`, `share` and `delete` go after the subcommand (`taskvoice meeting list --all`).";
 
 const TEXT_EXAMPLES: &str = "\
 Examples:
@@ -550,7 +553,10 @@ impl Command {
                 None => CommandPolicy::CAPTURE,
                 Some(MeetingCommand::Reprocess(_)) => CommandPolicy::REPROCESS,
                 Some(
-                    MeetingCommand::List(_) | MeetingCommand::Show(_) | MeetingCommand::Delete(_),
+                    MeetingCommand::List(_)
+                    | MeetingCommand::Show(_)
+                    | MeetingCommand::Share(_)
+                    | MeetingCommand::Delete(_),
                 ) => CommandPolicy::WATCHED,
             },
             Self::Retry(args) if args.list || args.drop => CommandPolicy::WATCHED,
@@ -659,6 +665,17 @@ pub struct MeetingArgs {
     #[arg(long)]
     pub keep_audio: bool,
 
+    /// Ask the speech-to-text server to tell speakers apart for this meeting: `off`,
+    /// `diarized_json` (OpenAI style) or `diarize` (Mistral style); overrides `meeting.speakers`.
+    #[arg(long, value_name = "MODE", value_parser = parse_speaker_labels, conflicts_with = "transcript")]
+    pub speakers: Option<SpeakerLabels>,
+
+    /// Also record what this computer plays (the other side of a call), mixed with the
+    /// microphone. Off unless given; tell everyone in the call. The source is
+    /// `meeting.system_audio_device` (macOS: default output when unset).
+    #[arg(long, conflicts_with_all = ["file", "transcript"])]
+    pub system_audio: bool,
+
     /// Save the meeting summary Markdown only; skip interactive Taskwarrior task review/commit.
     #[arg(long)]
     pub no_tasks: bool,
@@ -682,6 +699,11 @@ pub enum MeetingCommand {
 
     /// Re-run ASR on any failed/untranscribed chunks and re-summarize a saved meeting session.
     Reprocess(MeetingReprocessArgs),
+
+    /// Print a copy of a meeting's note to share, or write it to a local file. It leaves out the
+    /// transcript, bookmarks, meeting ID, warnings and task numbers, and shows your home folder as
+    /// `~`.
+    Share(MeetingShareArgs),
 
     /// Delete a saved meeting session (and its stored audio chunks, if any).
     #[command(visible_alias = "rm")]
@@ -751,6 +773,56 @@ pub struct MeetingReprocessArgs {
     /// Also propose a one-line meeting summary as a finding in Review.
     #[arg(long)]
     pub log_summary: bool,
+
+    /// Ask the model again for this one section of the note and replace only it: the rest of the
+    /// note, including your own edits, stays byte for byte. Refused when the note no longer
+    /// clearly has that section. Writes no tasks.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "SECTION",
+        conflicts_with_all = ["title", "attendees", "output", "recommit", "log_summary"]
+    )]
+    pub section: Option<MeetingSection>,
+}
+
+/// A section of a meeting note that `meeting reprocess --section` writes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MeetingSection {
+    /// The executive summary.
+    Summary,
+    /// The key decisions.
+    Decisions,
+    /// The discussion topics.
+    Topics,
+    /// The action items and findings.
+    Actions,
+    /// The open questions.
+    Questions,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingShareArgs {
+    /// Meeting ID, unique ID prefix, or `latest` (defaults to `latest`).
+    #[arg(default_value = "latest")]
+    pub id: String,
+
+    /// Search across all projects instead of scoping to the active repository.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Write the copy to this file instead of printing it. Shows the exact text first and asks
+    /// (without a terminal, pass `--yes`). Never replaces a meeting's own note.
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Include the transcript.
+    #[arg(long)]
+    pub transcript: bool,
+
+    /// Include the bookmarks and the notes typed with them.
+    #[arg(long)]
+    pub bookmarks: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1492,6 +1564,10 @@ fn parse_stale_days(raw: &str) -> Result<u64, String> {
     Ok(days)
 }
 
+fn parse_speaker_labels(raw: &str) -> Result<SpeakerLabels, String> {
+    SpeakerLabels::parse(raw).ok_or_else(|| "expected off, diarized_json or diarize".to_string())
+}
+
 fn parse_project(raw: &str) -> Result<String, String> {
     sanitize_project(raw).ok_or_else(|| "expected a valid Taskwarrior project name".to_string())
 }
@@ -2005,6 +2081,27 @@ mod tests {
         assert!(err.contains("cannot be used with"), "{err}");
         let err = rejection(&["retry", "--list", "abc"]);
         assert!(err.contains("cannot be used with"), "{err}");
+    }
+
+    #[test]
+    fn system_audio_is_off_unless_asked_for_and_only_for_a_live_recording() {
+        let meeting = |args: &[&str]| match parse(args).unwrap().command {
+            Some(Command::Meeting(meeting)) => meeting,
+            other => panic!("{args:?}: {other:?}"),
+        };
+        assert!(!meeting(&["meeting"]).system_audio);
+        assert!(!meeting(&["meeting", "--file", "x.wav"]).system_audio);
+        assert!(meeting(&["meeting", "--system-audio", "-a", "Ana"]).system_audio);
+        for args in [
+            &["meeting", "--system-audio", "--file", "x.wav"][..],
+            &["meeting", "--transcript", "t.txt", "--system-audio"],
+        ] {
+            assert!(rejection(args).contains("cannot be used with"), "{args:?}");
+        }
+        assert!(
+            rejection(&["meeting", "--system-audio", "list"]).contains("`--system-audio`"),
+            "a nested subcommand does not take it"
+        );
     }
 
     #[test]

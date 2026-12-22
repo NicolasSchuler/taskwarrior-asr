@@ -50,7 +50,7 @@ Review needs a terminal on both stdin and stderr. You can redirect stdout. Witho
 - `taskvoice`, `record`, `text` and `retry` refuse to run unless you pass `--yes`, or `--dry-run` to [preview the proposals](#preview-a-capture). They refuse before recording or contacting a server, so nothing is wasted. Retrying a saved spoken question needs no `--yes`, because it commits nothing.
 - `retry --drop` without a `NAME` asks for confirmation, so without a terminal or with `--json` it needs `--yes` (or a `NAME` from `retry --list`).
 - `meeting` checks after saving its summary. If proposals still need Review, it refuses to commit them. For [meeting scripts](meetings.md#from-scripts), choose `--no-tasks` for notes alone or `--yes` for automatic writes.
-- `meeting delete` asks for confirmation, so it needs `--yes` when it cannot prompt.
+- `meeting delete` and `meeting share -o PATH` ask for confirmation, so they need `--yes` when they cannot prompt.
 - `done` with a query that matches several tasks fails unless you pass `--first`.
 
 <details>
@@ -94,8 +94,9 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its `name`, `status` (`pass`, `warn`, `fail` or `skip`), `detail`, `required` (false for a server you have not set up, the microphone without voice capture, and the optional rows) and `next_steps`: one `{"text", "command"}` per problem, where `command` can be `null` |
 | `toggle` | Whether the press `started` or `stopped` a recording, and the worker's process ID (`pid`). With `--start` the `action` can also be `already_recording`; with `--stop`, `not_recording`, with `pid` `null`. `--inbox` queues the capture in the inbox instead of writing it |
 | `spellings`, `spellings add`, `spellings remove` | The list (`enabled`, the current `project` and `spellings`, each with `spelling`, `added_at`, `applies_here`, and `heard` and `project` when set), the spelling remembered, or the number `removed` |
-| `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success |
+| `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success; with `--section`, also `section`, the name of the section written again |
 | `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
+| `meeting share` | The meeting `id`, the shareable copy as `markdown`, and the `path` written, or `null` without `-o` |
 
 `--json` changes nothing for `init`, `install` and `mcp`.
 

@@ -137,6 +137,18 @@ live_transcribe = true
 keep_audio = false
 # LLM timeout in seconds for meeting summaries (the larger of this and llm.timeout_secs is used).
 llm_timeout_secs = 180
+# Audio chunks at the speech-to-text server at once for a --file, a reprocess and the chunks left
+# when a recording stops (1 = one after the other; at most 8; asr.command runs one at a time).
+asr_concurrency = 2
+# Ask the speech-to-text server to tell speakers apart: "off", "diarized_json" (OpenAI style, sent
+# without the vocabulary hint) or "diarize" (Mistral style). Speaker labels a server returns
+# unasked are kept either way. `meeting --speakers` overrides it for one meeting.
+speakers = "off"
+# Where `meeting --system-audio` records what the computer plays from (only with that flag). macOS:
+# an output device; unset means the default output, refused if it has a microphone of its own. A
+# named device with an input (a loopback device such as BlackHole) is recorded through that input.
+# Linux: an input that records the output (a monitor source); required there.
+# system_audio_device = "BlackHole 2ch"
 
 [ask]
 # Characters of task data sent with an `ask` question (about four per token; at least 2000): the

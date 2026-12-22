@@ -537,6 +537,9 @@ fn describe_error(cause: &(dyn std::error::Error + 'static)) -> Option<String> {
                 AudioError::NoMicrophoneSupport => {
                     "this taskvoice was built without microphone support"
                 }
+                AudioError::SystemAudio(_) => {
+                    "the computer's sound could not be recorded (`meeting --system-audio`)"
+                }
             }
             .to_string(),
         );
@@ -829,6 +832,7 @@ mod tests {
             .into(),
             AudioError::MicrophoneLost(PRIVATE.into()).into(),
             AudioError::NoMicrophoneSupport.into(),
+            AudioError::SystemAudio(PRIVATE.into()).into(),
             ConfigError::NoHomeDir.into(),
             ConfigError::ReadFailed {
                 path: "/cfg/config.toml".into(),

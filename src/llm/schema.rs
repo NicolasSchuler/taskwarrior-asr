@@ -57,6 +57,18 @@ impl ReplyShape {
                     "discussion_topics": topics,
                     "open_questions": strings,
                     "items": items,
+                    "speakers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "at": { "type": "string" },
+                                "label": { "type": "string" },
+                                "name": { "type": "string" },
+                            },
+                            "required": ["at", "label", "name"],
+                        },
+                    },
                 },
                 "required": ["title", "summary", "items"],
             }),

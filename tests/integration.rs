@@ -2175,7 +2175,7 @@ async fn meeting_partial_commit_keeps_the_tasks_before_the_failure_and_points_at
     let stderr = String::from_utf8_lossy(&partial.stderr);
     assert!(!partial.status.success(), "partial commit must fail");
     assert!(
-        stderr.contains("1 task(s) were committed and recorded in the session"),
+        stderr.contains("1 task was committed and recorded in the session"),
         "{stderr}"
     );
     assert!(stderr.contains("taskvoice retry"), "{stderr}");

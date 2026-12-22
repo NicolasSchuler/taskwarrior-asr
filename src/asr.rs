@@ -19,7 +19,7 @@ use thiserror::Error;
 
 mod command;
 
-use crate::config::{AsrConfig, extra_form_fields};
+use crate::config::{AsrConfig, SpeakerLabels, extra_form_fields};
 use crate::http::{
     ConnectFailure, RequestError, RetryPolicy, attempts_note, diagnostic_origin, request,
 };
@@ -83,7 +83,16 @@ impl AudioLength {
     }
 
     /// How the deadline was derived, for the timeout message.
-    fn deadline_basis(self) -> String {
+    fn deadline_basis(self, audio_ahead_secs: f64) -> String {
+        let basis = self.own_deadline_basis();
+        if audio_ahead_secs > 0.0 {
+            format!("{basis}, also for the {audio_ahead_secs:.0}s of audio sent just before it")
+        } else {
+            basis
+        }
+    }
+
+    fn own_deadline_basis(self) -> String {
         match self {
             Self::Exact { secs } => format!(
                 "allowed for a {secs:.0}s recording: asr.timeout_secs plus {ASR_SECS_PER_AUDIO_SEC}s per second of audio"
@@ -104,9 +113,25 @@ impl AudioLength {
 /// loading; each second of audio adds [`ASR_SECS_PER_AUDIO_SEC`] seconds, at most
 /// [`ASR_MAX_AUDIO_ALLOWANCE`] in total. Audio of unknown length gets just the minimum.
 pub fn asr_request_deadline(minimum: Duration, audio: AudioLength) -> Duration {
-    let allowance_secs =
-        (audio.secs() * ASR_SECS_PER_AUDIO_SEC).clamp(0.0, ASR_MAX_AUDIO_ALLOWANCE.as_secs_f64());
-    minimum.saturating_add(Duration::from_secs_f64(allowance_secs))
+    minimum.saturating_add(audio_allowance(audio.secs()))
+}
+
+/// What `secs` of audio add to a deadline.
+fn audio_allowance(secs: f64) -> Duration {
+    let secs = (secs * ASR_SECS_PER_AUDIO_SEC).clamp(0.0, ASR_MAX_AUDIO_ALLOWANCE.as_secs_f64());
+    Duration::from_secs_f64(secs)
+}
+
+/// How one meeting chunk is transcribed ([`AsrClient::transcribe_chunk`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChunkOptions<'a> {
+    pub prompt: Option<&'a str>,
+    /// How to ask the server to tell speakers apart.
+    pub speakers: SpeakerLabels,
+    /// Seconds of audio in the requests still in flight when this one is sent. A server that
+    /// works through requests one at a time takes those first, so their time is added to the
+    /// deadline.
+    pub audio_ahead_secs: f64,
 }
 
 /// Why a transcription request or reachability check failed.
@@ -167,10 +192,31 @@ pub enum AsrError {
 }
 
 /// JSON body of a successful transcription response (`response_format=json`, the API default).
-/// Extra fields are ignored.
+/// Extra fields are ignored; `segments` is read leniently (see [`speaker_segments`]).
 #[derive(Debug, Deserialize)]
 struct TranscriptionResponse {
     text: String,
+    #[serde(default)]
+    segments: Option<serde_json::Value>,
+}
+
+/// A stretch of speech the server attributed to one speaker, as it returned it. `speaker` is the
+/// server's own label (`A`, `speaker_0`, or a name): data, never an instruction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpokenSegment {
+    /// Seconds from the start of the audio sent.
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub speaker: String,
+    pub text: String,
+}
+
+/// A transcript and, when the server returned them, its speaker segments.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChunkTranscript {
+    pub text: String,
+    /// In the server's order; empty when the reply had no segment with a speaker.
+    pub segments: Vec<SpokenSegment>,
 }
 
 #[derive(Debug, Clone)]
@@ -337,11 +383,39 @@ impl AsrClient {
         filename: &str,
         prompt: Option<&str>,
     ) -> Result<String, AsrError> {
+        let options = ChunkOptions {
+            prompt,
+            ..ChunkOptions::default()
+        };
+        self.transcribe_chunk(audio_bytes, filename, options)
+            .await
+            .map(|transcript| transcript.text)
+    }
+
+    /// [`Self::transcribe_with_prompt`], asking the server to tell speakers apart as `options`
+    /// say, and keeping the speaker segments it returns (asked or not). `diarized_json` leaves
+    /// the prompt out, since that model refuses one. `asr.command` returns text only.
+    pub async fn transcribe_chunk(
+        &self,
+        audio_bytes: Vec<u8>,
+        filename: &str,
+        options: ChunkOptions<'_>,
+    ) -> Result<ChunkTranscript, AsrError> {
+        let ChunkOptions {
+            prompt,
+            speakers,
+            audio_ahead_secs,
+        } = options;
         let audio = AudioLength::of(&audio_bytes);
-        let deadline = asr_request_deadline(self.min_deadline, audio);
+        let deadline = asr_request_deadline(self.min_deadline, audio)
+            .saturating_add(audio_allowance(audio_ahead_secs));
         if self.uses_command() {
             return command::transcribe(&self.config.command, &audio_bytes, filename, deadline)
-                .await;
+                .await
+                .map(|text| ChunkTranscript {
+                    text,
+                    segments: Vec::new(),
+                });
         }
         let url = self.transcriptions_url();
         let mime = mime_for_filename(filename);
@@ -351,12 +425,23 @@ impl AsrClient {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let prompt = prompt
-            .map(str::trim)
-            .filter(|s| self.config.send_prompt && !s.is_empty());
+        let prompt = prompt.map(str::trim).filter(|s| {
+            self.config.send_prompt && !s.is_empty() && speakers != SpeakerLabels::DiarizedJson
+        });
+        let speaker_fields: &[(&str, &str)] = match speakers {
+            SpeakerLabels::Off => &[],
+            SpeakerLabels::DiarizedJson => &[
+                ("response_format", "diarized_json"),
+                ("chunking_strategy", "auto"),
+            ],
+            SpeakerLabels::Diarize => {
+                &[("diarize", "true"), ("timestamp_granularities", "segment")]
+            }
+        };
         let mut sent = vec!["file", "model"];
         sent.extend(language.map(|_| "language"));
         sent.extend(prompt.map(|_| "prompt"));
+        sent.extend(speaker_fields.iter().map(|(field, _)| *field));
         let api_key = self.config.resolve_api_key();
         let response = request(
             &url,
@@ -378,6 +463,9 @@ impl AsrClient {
                 if let Some(prompt) = prompt {
                     form = form.text("prompt", prompt.to_string());
                 }
+                for (field, value) in speaker_fields {
+                    form = form.text(*field, *value);
+                }
                 for (field, value) in extra_form_fields(&self.config.extra_fields, &sent) {
                     form = form.text(field.to_owned(), value);
                 }
@@ -385,13 +473,20 @@ impl AsrClient {
             },
         )
         .await
-        .map_err(|err| self.request_error(err, &url, deadline, Some(audio)))?;
-        let transcript = parse_asr_body(&response.text, &response.content_type)?;
-        let cleaned = transcript.trim();
-        if cleaned.is_empty() {
+        .map_err(|err| {
+            self.request_error(
+                err,
+                &url,
+                deadline,
+                Some(audio.deadline_basis(audio_ahead_secs)),
+            )
+        })?;
+        let mut transcript = parse_asr_body(&response.text, &response.content_type)?;
+        transcript.text = transcript.text.trim().to_owned();
+        if transcript.text.is_empty() {
             Err(AsrError::EmptyTranscript)
         } else {
-            Ok(cleaned.to_owned())
+            Ok(transcript)
         }
     }
 
@@ -400,16 +495,14 @@ impl AsrClient {
         err: RequestError,
         url: &str,
         deadline: Duration,
-        audio: Option<AudioLength>,
+        basis: Option<String>,
     ) -> AsrError {
         let url = diagnostic_origin(url);
         match err {
             RequestError::Timeout => AsrError::Timeout {
                 url,
                 timeout_secs: deadline.as_secs_f64().ceil() as u64,
-                basis: audio
-                    .map(AudioLength::deadline_basis)
-                    .unwrap_or_else(|| "the reachability probe waits 5s".into()),
+                basis: basis.unwrap_or_else(|| "the reachability probe waits 5s".into()),
             },
             RequestError::Connection {
                 failure,
@@ -452,14 +545,25 @@ impl AsrClient {
 /// Strictly validate ASR HTTP 200 bodies so HTML proxy error pages or JSON error envelopes
 /// can never be mistaken for spoken transcripts, while accepting bracket-prefixed plain-text
 /// transcripts such as `[00:01] Alice: hello`.
-fn parse_asr_body(body: &str, content_type: &str) -> Result<String, AsrError> {
+fn parse_asr_body(body: &str, content_type: &str) -> Result<ChunkTranscript, AsrError> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err(AsrError::EmptyTranscript);
     }
 
     if let Ok(parsed) = serde_json::from_str::<TranscriptionResponse>(trimmed) {
-        return Ok(parsed.text);
+        let segments = parsed
+            .segments
+            .as_ref()
+            .map(speaker_segments)
+            .unwrap_or_default();
+        let text = if parsed.text.trim().is_empty() {
+            let parts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
+            parts.join(" ")
+        } else {
+            parsed.text
+        };
+        return Ok(ChunkTranscript { text, segments });
     }
 
     // Reject HTML proxy / captive-portal pages returned with HTTP 200.
@@ -491,12 +595,46 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<String, AsrError> {
     // Accept plain-text transcription responses (`text/plain` or untyped plain body, including
     // timestamped lines like `[00:01] Speaker: ...`).
     if content_type.is_empty() || content_type.starts_with("text/plain") {
-        return Ok(trimmed.to_string());
+        return Ok(ChunkTranscript {
+            text: trimmed.to_string(),
+            segments: Vec::new(),
+        });
     }
 
     Err(AsrError::InvalidResponse(
         "unsupported ASR content-type".into(),
     ))
+}
+
+/// The segments of a reply that name a speaker: `speaker` (OpenAI `diarized_json`) or
+/// `speaker_id` (Mistral `diarize`), as text or a number, with `start`, `end` and `text`. Anything
+/// else (Whisper's segments without speakers, odd entries) is left out.
+fn speaker_segments(raw: &serde_json::Value) -> Vec<SpokenSegment> {
+    let label = |value: Option<&serde_json::Value>| match value? {
+        serde_json::Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    raw.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|segment| {
+            let speaker =
+                label(segment.get("speaker")).or_else(|| label(segment.get("speaker_id")))?;
+            let text = segment.get("text")?.as_str()?.trim();
+            let start = segment.get("start")?.as_f64()?;
+            let end = segment
+                .get("end")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(start);
+            (!text.is_empty() && start.is_finite() && start >= 0.0).then(|| SpokenSegment {
+                start_secs: start,
+                end_secs: end.max(start),
+                speaker,
+                text: text.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn mime_for_filename(filename: &str) -> &'static str {
@@ -565,6 +703,112 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(text, "Benchmark FlashAttention with RoPE by Friday");
+    }
+
+    /// The multipart fields of one recorded request, as `(name, value)`.
+    fn form_fields(request: &wiremock::Request) -> Vec<(String, String)> {
+        let body = String::from_utf8_lossy(&request.body);
+        body.split("Content-Disposition: form-data; name=\"")
+            .skip(1)
+            .filter_map(|part| {
+                let (name, rest) = part.split_once('"')?;
+                let value = rest.split("\r\n\r\n").nth(1)?.split("\r\n--").next()?;
+                Some((name.to_string(), value.to_string()))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn speakers_are_asked_for_only_when_set_and_kept_whenever_returned() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "Hello Ana. Hi Ben.",
+                "segments": [
+                    {"speaker": "A", "start": 0.0, "end": 1.5, "text": "Hello Ana."},
+                    {"speaker_id": 1, "start": 1.5, "end": 2.0, "text": " Hi Ben. "},
+                    {"start": 2.0, "end": 3.0, "text": "No speaker"},
+                    {"speaker": "B", "start": "x", "text": "Bad start"},
+                    "not a segment"
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let client = AsrClient::new(AsrConfig {
+            base_url: format!("{}/v1", server.uri()),
+            ..AsrConfig::default()
+        })
+        .unwrap();
+        let ask = |speakers| {
+            client.transcribe_chunk(
+                b"RIFF".to_vec(),
+                "c.wav",
+                ChunkOptions {
+                    prompt: Some("Domain vocabulary: RoPE"),
+                    speakers,
+                    ..ChunkOptions::default()
+                },
+            )
+        };
+        let off = ask(SpeakerLabels::Off).await.unwrap();
+        assert_eq!(off.text, "Hello Ana. Hi Ben.");
+        assert_eq!(
+            off.segments,
+            [
+                SpokenSegment {
+                    start_secs: 0.0,
+                    end_secs: 1.5,
+                    speaker: "A".into(),
+                    text: "Hello Ana.".into()
+                },
+                SpokenSegment {
+                    start_secs: 1.5,
+                    end_secs: 2.0,
+                    speaker: "1".into(),
+                    text: "Hi Ben.".into()
+                },
+            ]
+        );
+        ask(SpeakerLabels::DiarizedJson).await.unwrap();
+        ask(SpeakerLabels::Diarize).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let names = |i: usize| -> Vec<String> {
+            form_fields(&requests[i])
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(names(0), ["file", "model", "prompt"]);
+        assert_eq!(
+            form_fields(&requests[1])[2..],
+            [
+                ("response_format".to_string(), "diarized_json".to_string()),
+                ("chunking_strategy".to_string(), "auto".to_string()),
+            ],
+            "diarized_json sends no prompt"
+        );
+        assert_eq!(
+            form_fields(&requests[2])[2..],
+            [
+                ("prompt".to_string(), "Domain vocabulary: RoPE".to_string()),
+                ("diarize".to_string(), "true".to_string()),
+                ("timestamp_granularities".to_string(), "segment".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_with_only_segments_gets_its_text_from_them() {
+        let reply = parse_asr_body(
+            r#"{"text": "", "segments": [{"speaker_id": "speaker_0", "start": 0, "end": 1, "text": "One."}, {"speaker_id": "speaker_1", "start": 1, "end": 2, "text": "Two."}]}"#,
+            "application/json",
+        )
+        .unwrap();
+        assert_eq!(reply.text, "One. Two.");
+        assert_eq!(reply.segments.len(), 2);
+        assert_eq!(reply.segments[1].speaker, "speaker_1");
     }
 
     #[tokio::test]
@@ -789,6 +1033,22 @@ mod tests {
         );
         // A timeout uses up the deadline, so it is not retried.
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // A chunk sent while ten seconds of audio are still at the server may wait for them.
+        let behind = ChunkOptions {
+            audio_ahead_secs: 10.0,
+            ..ChunkOptions::default()
+        };
+        let waited = client
+            .transcribe_chunk(silent_wav(0.1), "chunk.wav", behind)
+            .await
+            .unwrap();
+        assert_eq!(waited.text, "slow but fine");
+        assert!(
+            AudioLength::Exact { secs: 5.0 }
+                .deadline_basis(10.0)
+                .ends_with("per second of audio, also for the 10s of audio sent just before it")
+        );
     }
 
     #[tokio::test]
@@ -971,7 +1231,8 @@ mod tests {
     fn parse_asr_body_accepts_timestamped_text_plain_and_rejects_json_errors() {
         let ok = parse_asr_body("[00:01] Alice: hello world", "text/plain; charset=utf-8")
             .expect("timestamped plain text should succeed");
-        assert_eq!(ok, "[00:01] Alice: hello world");
+        assert_eq!(ok.text, "[00:01] Alice: hello world");
+        assert!(ok.segments.is_empty());
 
         assert!(matches!(
             parse_asr_body(r#"{"error":"bad request"}"#, "application/json"),

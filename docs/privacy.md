@@ -18,12 +18,12 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 | --- | --- | --- |
 | Voice capture (`taskvoice`, `record`, the hotkey, retrying a saved recording) and a spoken `ask` question | Speech-to-text | The recording (a WAV `--file` converted to 16 kHz mono) and its file name (such as `audio.wav` or the `--file` name), the model name, the language hint if you set one, and your vocabulary as a spelling hint |
 | `taskvoice import DIR` | Speech-to-text | Each new recording in the folder as it is, with its file name, the model name, the language hint if you set one, and the vocabulary from your config and remembered spellings (never a repository's). The words go to the LLM only when you open the capture in `taskvoice inbox` |
-| A meeting recording or meeting audio file | Speech-to-text | The audio (live recordings and WAV files in chunks) and chunk/file name, with your vocabulary, the attendee names and the end of the previous chunk's transcript as hints |
+| A meeting recording or meeting audio file | Speech-to-text | The audio (live recordings and WAV files in chunks) and chunk/file name, with your vocabulary, the attendee names and the end of the previous chunk's transcript as hints. With [`--system-audio`](meetings.md#record-what-the-computer-plays) (off unless you pass it), the audio also holds what the computer played, such as the other people in a call. With [speaker labels](meetings.md#speakers) on (off by default), also the request to tell speakers apart; `diarized_json` sends no hints |
 | Voice or text capture, including the hotkey, retries from audio or a transcript, and opening a capture in the inbox whose words are not structured yet | LLM | Text, date, time, a short calendar, project, finding and repository tags, the repository's `language` if set, vocabulary, instructions, project and tag names, and relevant open tasks (ID, description, due date) |
 | `ask` | LLM | The question, plus a selection of open tasks, recently completed tasks and findings, with their annotations, up to `ask.context_chars` characters: the most urgent open tasks, then those matching the question's keywords, then the rest while there is room |
 | `ask` with `llm.embedding_model` set (off by default), when not everything fits in `ask.context_chars` | LLM server's `/embeddings` | The question and, unless already cached, the description and annotations of every open task, recently completed task and finding in scope (at most 256 per question), with the embedding model's name. See [Search by meaning](daily-use.md#search-by-meaning) |
 | `digest --summarize` | LLM | Descriptions of recently completed tasks and findings, a few counts and the project name |
-| A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript, the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
+| A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript (with `Speaker N` labels when the server told speakers apart), the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
 | `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models; with `llm.embedding_model` set, also the words "taskvoice doctor" to `/embeddings` |
 | While you record a capture or a spoken `ask` question, including with the hotkey, and while a `--file` is transcribed | Both (only the LLM for `--file`) | A bare `GET <base_url>/models`, repeated every 45 seconds during long recordings, so the connection is open when the recording ends. It carries neither your API key nor anything you said, and the reply is ignored. Servers on this machine (`localhost`, `127.0.0.1`) and `asr.command` are skipped. The server learns that you started recording, even if you cancel |
 
@@ -37,7 +37,11 @@ The clipboard is read only when you pass [`--clipboard`](capture.md#attach-the-c
 
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 
-Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `standup`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries and inbox captures, listing, showing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
+Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `standup`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries and inbox captures, listing, showing, sharing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
+
+### Other people's voices
+
+A meeting records the people in the room through your microphone. With `meeting --system-audio`, it also records what the computer plays: everyone else in a call, a video, a notification sound. That sound goes into the chunks, the transcript, the summary and the note like your own words. It is off unless you pass the flag, for one meeting at a time, and taskvoice reminds you before it starts to tell the others and record only with their consent. Recording people without it can be against the law where you or they are.
 
 ### Current limits
 
@@ -70,6 +74,8 @@ Check these two [repository settings](projects.md#per-repository-settings) befor
 - `sync_markdown` writes a brief with ready tasks and recent findings. It may include annotations with your original words, and the clipboard text you attached with `--clipboard`. Changes through MCP can update the file. Undo refreshes only the current directory’s file.
 - `meetings_dir` stores summaries with full transcripts.
 
+To pass a meeting's notes on, use [`meeting share`](meetings.md#share-a-meeting) instead of the note itself: its copy leaves out the transcript, bookmarks, meeting ID, warnings and task numbers unless you ask for them, and shows your home folder as `~`. It only prints or writes a local file.
+
 New files follow your process umask. Replacing an existing file preserves its Unix permission bits. For example, if both paths are under `.taskvoice/`, add this line to the repository’s `.gitignore` before staging the files.
 
 ```text
@@ -84,7 +90,7 @@ Server failure messages use the endpoint origin, status and a short error catego
 
 ## Notifications
 
-Notifications say what kind of change was saved, its task number and the project, for example `taskvoice · saved 2 (paper)` with `1 new task (#42) · 1 done (#7)`. They never show task descriptions, your words or a message from Taskwarrior or one of its hooks (which can name a task): a refused change says only that Taskwarrior refused it and that `taskvoice retry` shows why. When a command in an [overlay](integrations.md#kitty-overlay) fails, the notification names only a server address, status code, model or config file; any other error, such as `done` finding only a near match, says just that the command failed and the terminal shows why. A meeting with only a summary names its Markdown file, whose name comes from the meeting's title.
+Notifications say what kind of change was saved, its task number and the project, for example `taskvoice · saved 2 (paper)` with `1 new task (#42) · 1 done (#7)`. They never show task descriptions, your words or a message from Taskwarrior or one of its hooks (which can name a task): a refused change says only that Taskwarrior refused it and that `taskvoice retry` shows why. When a command in an [overlay](integrations.md#kitty-overlay) fails, the notification names only a server address, status code, model or config file; any other error, such as `done` finding only a near match, says just that the command failed and the terminal shows why. A meeting's notification names it by its ID, never by its attendees or note file, and by its title only with the setting below.
 
 Set `behavior.notify_task_text = true` to see the descriptions, the meeting's title and Taskwarrior's reason for a refused change, with your spoken words cut out of that reason. Your system may keep a history of these messages, and on a shared screen others can read them. `add`, `note` and `done` always show task numbers only.
 
@@ -119,7 +125,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `failed/*.inbox.json` | Captures waiting in [the inbox](capture.md#review-captures-later-the-inbox): your words, the proposed changes and the numbers of the tasks they act on, with the same project and instructions as a saved capture, and for an import the recording's file name. Older taskvoice versions do not list them | Never. Kept until you confirm one in `taskvoice inbox` or drop it with `taskvoice inbox NAME --drop` |
 | `imported.json` | The recordings `taskvoice import` took: file name, size, a 64-bit digest of the contents (not the audio), when, and the inbox capture each became. The recordings themselves stay where they are | Never. Delete it to import every file in a folder again |
 | `failed/*.committing` and `failed/*.uncertain` | Original saved input or details of an operation whose result needs checking | Retained for [manual reconciliation](undo-and-retry.md#if-a-write-might-have-succeeded), excluded from the retry queue |
-| `meeting_sessions/` | Meeting records: transcript, summary, bookmarks, and chunk audio while `meeting.keep_audio` is on, if any chunk failed, or if all chunks were silent | Never. Kept until `taskvoice meeting delete` |
+| `meeting_sessions/` | Meeting records: transcript, summary, bookmarks, speaker turns and the attendee names given to them when the server told speakers apart, the tasks saved from the meeting, and chunk audio while `meeting.keep_audio` is on, if any chunk failed, or if all chunks were silent | Never. Kept until `taskvoice meeting delete` |
 | `meetings/` | Meeting summaries in Markdown, including the transcript, when no other folder is configured | Never. `meeting delete --delete-markdown` removes a summary |
 | `worker.log` | What the hotkey worker did: steps, counts, exit codes and paths. Never transcripts, task text, instructions, keys or Taskwarrior's own messages | Trimmed automatically |
 | `tmp/` | Drafts from the Review screen's editor | Deleted after editing. A draft that failed to parse is kept and deleted automatically later |
