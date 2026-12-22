@@ -136,9 +136,14 @@ pub fn summarize_committed_items(
 /// Title and one-line body for a capture whose commit failed: what was saved (as in
 /// [`summarize_committed_items`]), what was not and whether `taskvoice retry` has it, then
 /// Taskwarrior's reason (last, so truncation never hides where the rest went).
+///
+/// Taskwarrior's reason is shown because it says what went wrong, and may name the task it
+/// refused to change. `transcript` (the words the capture came from) is cut out of it: a hook
+/// can echo a `transcript:` annotation, and notifications never show raw transcripts.
 pub fn summarize_commit_failure(
     failure: &CaptureCommitFailure,
     project: Option<&str>,
+    transcript: Option<&str>,
 ) -> (String, String) {
     let saved = failure.committed_items();
     let unsaved = failure.not_committed.len();
@@ -164,11 +169,28 @@ pub fn summarize_commit_failure(
         };
         parts.push(format!("not saved: {unsaved} item(s), {rest}"));
     }
-    let reason = failure.reason.trim();
+    let reason = transcript.map_or_else(
+        || failure.reason.trim().to_string(),
+        |words| without_words(failure.reason.trim(), words),
+    );
     if !reason.is_empty() {
-        parts.push(reason.to_string());
+        parts.push(reason);
     }
     (title, parts.join(" · "))
+}
+
+/// `text` with every copy of `words` (as given, or with its whitespace collapsed the way a
+/// `transcript:` annotation stores it) replaced by `[your words]`.
+fn without_words(text: &str, words: &str) -> String {
+    let given = words.trim();
+    let collapsed = given.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = text.to_string();
+    for form in [given, collapsed.as_str()] {
+        if !form.is_empty() {
+            out = out.replace(form, "[your words]");
+        }
+    }
+    out
 }
 
 fn truncate_notification_text(raw: &str, max_chars: usize) -> String {

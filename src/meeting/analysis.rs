@@ -579,7 +579,7 @@ impl SummaryRun<'_> {
             Err(e) => format!(
                 "meeting `{id}` could not save the commit outcome ({e}). Check Taskwarrior before recommitting"
             ),
-            Ok(()) if failure.uncertain => {
+            Ok(()) if failure.uncertain() => {
                 format!(
                     "meeting `{id}` has an unconfirmed task write. Automatic recommit is disabled"
                 )

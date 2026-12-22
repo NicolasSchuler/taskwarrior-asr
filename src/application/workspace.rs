@@ -51,6 +51,8 @@ pub(crate) struct PrefetchedWorkspace {
     /// Set when Taskwarrior could not be read: what failed is missing from the snapshot, so the
     /// LLM cannot match a request to an existing task. Shown wherever the user sees the result.
     pub(crate) warning: Option<String>,
+    /// `warning` without Taskwarrior's own message, for `worker.log`.
+    pub(crate) log_warning: Option<String>,
 }
 
 /// The warning for the Taskwarrior reads (`what`, error) that failed while gathering the
@@ -58,11 +60,24 @@ pub(crate) struct PrefetchedWorkspace {
 pub(crate) fn workspace_warning(
     failures: &[(&str, taskwarrior::TaskwarriorError)],
 ) -> Option<String> {
+    describe_read_failures(failures, ToString::to_string)
+}
+
+/// [`workspace_warning`] with only the facts of the first error ([`crate::worker_log::taskwarrior_fact`]).
+fn workspace_log_warning(failures: &[(&str, taskwarrior::TaskwarriorError)]) -> Option<String> {
+    describe_read_failures(failures, crate::worker_log::taskwarrior_fact)
+}
+
+fn describe_read_failures(
+    failures: &[(&str, taskwarrior::TaskwarriorError)],
+    describe: impl Fn(&taskwarrior::TaskwarriorError) -> String,
+) -> Option<String> {
     let (_, first) = failures.first()?;
     let what: Vec<&str> = failures.iter().map(|(what, _)| *what).collect();
     Some(format!(
-        "could not read your Taskwarrior {} ({first}); this capture was handled without your existing tasks, so a request about one of them may not match it",
-        what.join(", ")
+        "could not read your Taskwarrior {} ({}); this capture was handled without your existing tasks, so a request about one of them may not match it",
+        what.join(", "),
+        describe(first)
     ))
 }
 
@@ -158,6 +173,7 @@ pub(crate) fn spawn_workspace_prefetch_at(
             elapsed_ms: t0.elapsed().as_millis() as u64,
             task_calls: tw.call_count(),
             warning: workspace_warning(&failures),
+            log_warning: workspace_log_warning(&failures),
         }
     })
 }

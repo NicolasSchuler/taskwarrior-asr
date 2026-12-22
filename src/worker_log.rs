@@ -7,6 +7,9 @@
 //! It must never contain transcript text, task descriptions, instructions or API keys. Callers
 //! log stages, counts, paths and error messages only, and every line is additionally scrubbed of
 //! the values registered with [`WorkerLog::redact`] in case an error message echoes one.
+//! Taskwarrior's own messages are never logged: they can name an existing task, and hooks can
+//! print anything. `taskwarrior_fact` and `error_fact` keep only what failed and how (exit
+//! code, signal, timeout, path).
 //!
 //! The file is created `0600` and kept bounded: once it would grow past [`MAX_LOG_BYTES`], only
 //! its newest half is kept.
@@ -18,6 +21,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Local, SecondsFormat};
 
 use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
+use crate::taskwarrior::TaskwarriorError;
 
 /// Size above which the log is cut down to its newest half.
 pub const MAX_LOG_BYTES: u64 = 256 * 1024;
@@ -133,6 +137,63 @@ fn append_bounded(path: &Path, line: &[u8], max_bytes: u64) -> io::Result<()> {
     }
     let mut file = open_private_append(path)?;
     file.write_all(line)
+}
+
+/// What a Taskwarrior call that failed did, without any text Taskwarrior, a hook or the model
+/// supplied: safe for the worker log.
+pub(crate) fn taskwarrior_fact(err: &TaskwarriorError) -> String {
+    match err {
+        TaskwarriorError::Cancelled => "cancelled before writing to Taskwarrior".into(),
+        TaskwarriorError::NotFound { bin, .. } => {
+            format!("Taskwarrior binary `{}` not found", bin.display())
+        }
+        TaskwarriorError::Spawn { bin, error } => {
+            format!("could not run `{}` ({:?})", bin.display(), error.kind())
+        }
+        TaskwarriorError::TimedOut { timeout, .. } => format!(
+            "Taskwarrior did not finish within {}s and was stopped",
+            timeout.as_secs_f64()
+        ),
+        TaskwarriorError::CommandFailed {
+            code: Some(code), ..
+        } => {
+            format!("Taskwarrior failed with exit code {code}")
+        }
+        TaskwarriorError::CommandFailed { code: None, .. } => {
+            "Taskwarrior was stopped by a signal".into()
+        }
+        TaskwarriorError::InvalidDue { .. } => "invalid due/wait date".into(),
+        TaskwarriorError::InvalidIdentifier { .. } => "invalid task identifier".into(),
+        TaskwarriorError::InvalidFilter { field, .. } => format!("invalid `{field}` value"),
+        TaskwarriorError::NoOpUpdate { .. } => "an update that changes nothing".into(),
+        TaskwarriorError::EmptyDescription | TaskwarriorError::InvalidText => err.to_string(),
+        TaskwarriorError::PartialBatch {
+            committed_batch,
+            remaining,
+            ..
+        } => format!(
+            "partial batch: {} item(s) committed, {} not",
+            committed_batch.items.len(),
+            remaining.len()
+        ),
+        TaskwarriorError::MutationUnknown { .. } | TaskwarriorError::UnknownWrite { .. } => {
+            "the outcome of a Taskwarrior write is unknown".into()
+        }
+        TaskwarriorError::Conflict { uuid, .. } => format!("undo conflict for task {uuid}"),
+        TaskwarriorError::UndoIncomplete { .. } => {
+            "undo stopped before every item was reverted".into()
+        }
+        TaskwarriorError::ParseExport(_) => "Taskwarrior export was not readable JSON".into(),
+        TaskwarriorError::Io(error) => format!("taskvoice history I/O error ({:?})", error.kind()),
+    }
+}
+
+/// [`taskwarrior_fact`] for the first Taskwarrior error in `err`'s chain; other errors (file
+/// system problems, refusals naming a path) are kept whole.
+pub(crate) fn error_fact(err: &anyhow::Error) -> String {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<TaskwarriorError>())
+        .map_or_else(|| format!("{err:#}"), taskwarrior_fact)
 }
 
 /// The message of the last error the worker process `pid` logged, if any.

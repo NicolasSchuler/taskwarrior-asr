@@ -107,21 +107,23 @@ pub enum SavedRemainder {
 /// A capture commit that did not complete: what reached Taskwarrior and where the rest went.
 #[derive(Debug)]
 pub struct CaptureCommitFailure {
-    /// An external write may already have taken effect. Never replay it automatically.
-    pub uncertain: bool,
     /// The items committed before the failure, exactly as recorded in undo history. `None` when
     /// nothing was committed.
     pub committed: Option<Box<UndoBatch>>,
     /// The items that did not reach Taskwarrior, in commit order (the rejected one first). The
     /// item with an unknown outcome is in `uncertain_write` instead.
     pub not_committed: Vec<StructuredItem>,
-    /// The write with an unknown outcome, when `uncertain`.
+    /// The write with an unknown outcome: it may already have taken effect, so never replay it
+    /// automatically.
     pub uncertain_write: Option<Box<UncertainWrite>>,
     /// Set when the committed part could not be written to undo history.
     pub history_warning: Option<String>,
-    /// Why Taskwarrior failed. Never empty.
+    /// Why Taskwarrior failed. Never empty. Taskwarrior's own words: they can name an existing
+    /// task, so they go to the terminal, `--json` and notifications, never to `worker.log`.
     pub reason: String,
     pub remainder: SavedRemainder,
+    /// The error of a commit that wrote nothing, for [`Self::log_summary`].
+    total_failure: Option<Box<TaskwarriorError>>,
 }
 
 /// A write whose outcome is unknown: it may or may not have reached Taskwarrior.
@@ -134,6 +136,11 @@ pub struct UncertainWrite {
 }
 
 impl CaptureCommitFailure {
+    /// An external write may already have taken effect (see [`Self::uncertain_write`]).
+    pub fn uncertain(&self) -> bool {
+        self.uncertain_write.is_some()
+    }
+
     /// How many items were not committed (the uncertain one is not counted).
     pub fn uncommitted(&self) -> usize {
         self.not_committed.len()
@@ -142,7 +149,7 @@ impl CaptureCommitFailure {
     /// A replay of the original could duplicate a completed task. Keep that
     /// input outside the queue if we cannot account for every operation.
     pub(crate) fn needs_reconciliation(&self) -> bool {
-        self.uncertain || (self.committed.is_some() && self.saved_path().is_none())
+        self.uncertain() || (self.committed.is_some() && self.saved_path().is_none())
     }
 
     pub fn committed_items(&self) -> &[CommittedItem] {
@@ -161,7 +168,7 @@ impl CaptureCommitFailure {
     /// `commit_uncertain` when a write has an unknown outcome, `commit_partial` when some items
     /// were committed, else `commit` (the `stage` of the `--json` failure document).
     pub fn stage(&self) -> &'static str {
-        if self.uncertain {
+        if self.uncertain() {
             "commit_uncertain"
         } else if self.committed.is_some() {
             "commit_partial"
@@ -193,6 +200,48 @@ impl CaptureCommitFailure {
     /// what was committed (empty when nothing was) plus the `error` object.
     pub fn receipt_json(&self, project: Option<&str>) -> serde_json::Result<Value> {
         failure_document(self.committed.as_deref(), project, self.error_json())
+    }
+
+    /// One line for `worker.log`: stage, counts, exit code and paths, never task text. Unlike
+    /// [`Self::reason`] it does not quote Taskwarrior, which can name the task it refused to
+    /// change (and hooks can print anything).
+    pub(crate) fn log_summary(&self) -> String {
+        let committed = self.committed_items().len();
+        let unknown = usize::from(self.uncertain_write.is_some());
+        let total = committed + self.not_committed.len() + unknown;
+        let cause = match &self.total_failure {
+            Some(err) => crate::worker_log::taskwarrior_fact(err),
+            None if self.uncertain() => "the outcome of a Taskwarrior write is unknown".into(),
+            None => format!("Taskwarrior refused item {} of {total}", committed + 1),
+        };
+        let mut line = format!(
+            "{}: {committed} of {total} item(s) committed; {cause}",
+            self.stage()
+        );
+        if let Some(write) = self.uncertain_write.as_deref() {
+            match &write.evidence {
+                Some(path) => line.push_str(&format!(
+                    "; 1 write has an unknown outcome, details at {}",
+                    path.display()
+                )),
+                None => line.push_str("; 1 write has an unknown outcome, details not saved"),
+            }
+        }
+        match &self.remainder {
+            SavedRemainder::Saved(path) => line.push_str(&format!(
+                "; saved for `taskvoice retry` at {}",
+                path.display()
+            )),
+            SavedRemainder::SaveFailed(err) => line.push_str(&format!(
+                "; could NOT be saved for `taskvoice retry` ({:?})",
+                err.kind()
+            )),
+            SavedRemainder::NotRequested => {}
+        }
+        if self.history_warning.is_some() {
+            line.push_str("; undo history was not written");
+        }
+        line
     }
 }
 
@@ -291,7 +340,7 @@ impl fmt::Display for CaptureCommitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = self.uncommitted();
         let reason = non_empty_reason(&self.reason);
-        if self.uncertain {
+        if self.uncertain() {
             write!(
                 f,
                 "{} confirmed, one Taskwarrior write has an unknown outcome ({reason}). Check Taskwarrior before repeating it",
@@ -391,7 +440,6 @@ pub fn commit_capture(
                 save_remaining(state_dir, &remaining, opts, origin)
             };
             Err(CaptureCommitFailure {
-                uncertain: true,
                 committed: committed_batch,
                 not_committed: remaining,
                 uncertain_write: Some(Box::new(UncertainWrite {
@@ -401,6 +449,7 @@ pub fn commit_capture(
                 history_warning,
                 reason: format!("{}, {note}", non_empty_reason(&reason)),
                 remainder,
+                total_failure: None,
             })
         }
         Err(TaskwarriorError::PartialBatch {
@@ -411,13 +460,13 @@ pub fn commit_capture(
         }) => {
             let remainder = save_remaining(state_dir, &remaining, opts, origin);
             Err(CaptureCommitFailure {
-                uncertain: false,
                 committed: Some(committed_batch),
                 not_committed: remaining,
                 uncertain_write: None,
                 history_warning,
                 reason: non_empty_reason(&reason),
                 remainder,
+                total_failure: None,
             })
         }
         Err(err) => {
@@ -435,13 +484,13 @@ pub fn commit_capture(
                 None => SavedRemainder::NotRequested,
             };
             Err(CaptureCommitFailure {
-                uncertain: false,
                 committed: None,
                 not_committed: items.to_vec(),
                 uncertain_write: None,
                 history_warning: None,
                 reason: non_empty_reason(&err.to_string()),
                 remainder,
+                total_failure: Some(Box::new(err)),
             })
         }
     }
@@ -710,6 +759,15 @@ mod tests {
         assert!(
             msg.contains("committed 1 item(s), 2 remaining failed"),
             "{msg}"
+        );
+        assert!(msg.contains("simulated failure"), "{msg}");
+        // The worker log gets the facts only: no task text, no Taskwarrior message.
+        assert_eq!(
+            failure.log_summary(),
+            format!(
+                "commit_partial: 1 of 3 item(s) committed; Taskwarrior refused item 2 of 3; saved for `taskvoice retry` at {}",
+                saved.display()
+            )
         );
 
         // Same partial failure with nowhere to save the remainder: still reported, not hidden.

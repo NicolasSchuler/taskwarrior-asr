@@ -224,7 +224,7 @@ fn timed_out_task_write_only_queues_the_unattempted_suffix() {
         Some("do not replay both"),
     )
     .unwrap_err();
-    assert!(failure.uncertain, "{failure}");
+    assert!(failure.uncertain(), "{failure}");
     assert_eq!(env.export().len(), 1);
     let captures = list_failed_captures(&env.state_dir);
     assert_eq!(captures.len(), 1);

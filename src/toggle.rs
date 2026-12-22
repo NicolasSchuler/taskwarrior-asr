@@ -41,7 +41,7 @@ use crate::notify::{send_notification, summarize_commit_failure, summarize_commi
 use crate::perf::{RunMetrics, record_perf};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
-use crate::worker_log::{WorkerLog, last_logged_error, worker_log_path};
+use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
 use crate::{
     NOTHING_HEARD_TITLE, capture_origin, heard_nothing, nothing_heard_message,
     spawn_workspace_prefetch,
@@ -1008,7 +1008,7 @@ pub(crate) async fn process_worker_capture(
     );
     metrics.task_calls += prefetched.task_calls;
     if let Some(warning) = prefetched.warning {
-        log.error(&warning);
+        log.error(prefetched.log_warning.as_deref().unwrap_or_default());
         extra_warnings.push(warning);
     }
 
@@ -1104,9 +1104,10 @@ pub(crate) async fn process_worker_capture(
                     ))
                 }
             };
+            // Never `failure.reason`: Taskwarrior can name an existing task in it.
             let logged = match &note {
-                Some(note) => format!("{failure} — {note}"),
-                None => failure.to_string(),
+                Some(note) => format!("{} — {note}", failure.log_summary()),
+                None => failure.log_summary(),
             };
             log.error(&format!("commit failed: {logged}"));
             metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
@@ -1119,9 +1120,10 @@ pub(crate) async fn process_worker_capture(
             if !failure.committed_items().is_empty()
                 && let Err(err) = sync_markdown_if_configured(ctx, tw)
             {
-                log.error(&format!("markdown brief sync failed: {err}"));
+                log.error(&format!("markdown brief sync failed: {}", error_fact(&err)));
             }
-            let (title, summary) = summarize_commit_failure(&failure, ctx.project.as_deref());
+            let (title, summary) =
+                summarize_commit_failure(&failure, ctx.project.as_deref(), Some(&transcript));
             let body = match &note {
                 Some(note) => format!("{summary} · {note}"),
                 None => summary,
@@ -1183,7 +1185,7 @@ pub(crate) async fn process_worker_capture(
 
     let sync_t0 = Instant::now();
     if let Err(err) = sync_markdown_if_configured(ctx, tw) {
-        log.error(&format!("markdown brief sync failed: {err}"));
+        log.error(&format!("markdown brief sync failed: {}", error_fact(&err)));
     }
     metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
     metrics.task_calls += tw.call_count();
@@ -2020,6 +2022,86 @@ mod tests {
         assert!(harness.in_flight_dirs().is_empty());
     }
 
+    /// Taskwarrior names the task it refuses to change. That title is in neither the transcript
+    /// nor the proposal, so redaction cannot catch it: worker.log must not quote Taskwarrior.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::taskwarrior::task_available_for_tests(
+            "worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection",
+        ) {
+            return;
+        }
+        const TITLE: &str = "Renew the lab license";
+        const TRANSCRIPT: &str = "get going on the renewal thing";
+        for (kind, word, redirect, message) in [
+            (
+                "start",
+                "start",
+                "",
+                "Task 1 'Renew the lab license' already started.",
+            ),
+            (
+                "done",
+                "done",
+                " >&2",
+                "Task 1 'Renew the lab license' is not pending.",
+            ),
+            // A hook quoting the capture's `transcript:` annotation.
+            (
+                "done",
+                "done",
+                " >&2",
+                "hook refused: transcript: get going on the renewal thing",
+            ),
+        ] {
+            let asr = wiremock::MockServer::start().await;
+            let llm = wiremock::MockServer::start().await;
+            mount_transcript(&asr, TRANSCRIPT).await;
+            mount(
+                &llm,
+                "/v1/chat/completions",
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"content": format!(
+                        r#"{{"items":[{{"kind":"{kind}","target":"1","description":""}}]}}"#
+                    )}}]
+                })),
+            )
+            .await;
+            let mut harness = WorkerHarness::new(&asr, &llm);
+            harness.use_isolated_taskwarrior();
+            let seeded = std::process::Command::new("task")
+                .args(&harness.tw.extra_rc)
+                .args(["rc.confirmation=no", "add", "project:paper", TITLE])
+                .output()
+                .unwrap();
+            assert!(seeded.status.success(), "{seeded:?}");
+            let wrapper = harness.state().join("task-rejecting");
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"{word}\" ]; then echo \"{message}\"{redirect}; exit 1; fi\ndone\nexec task \"$@\"\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            harness.tw.task_bin = wrapper;
+
+            let (notice, result) = harness.run().await;
+            assert!(result.is_err(), "{kind}");
+            let shown = message.replace(TRANSCRIPT, "[your words]");
+            assert!(notice.body.contains(&shown), "{kind}: {}", notice.body);
+            assert!(!notice.body.contains(TRANSCRIPT), "{kind}: {}", notice.body);
+            let log = harness.log();
+            assert!(log.contains("ERROR commit failed"), "{kind}: {log}");
+            assert!(log.contains("exit code 1"), "{kind}: {log}");
+            for private in [TITLE, TRANSCRIPT] {
+                assert!(!log.contains(private), "{kind}: {private} in {log}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn worker_commits_a_capture_and_leaves_nothing_behind() {
         if !crate::taskwarrior::task_available_for_tests(
@@ -2193,7 +2275,18 @@ mod tests {
             log.contains("ERROR could not read your Taskwarrior open tasks, projects, tags"),
             "{log}"
         );
-        assert!(log.contains("simulated export failure"), "{log}");
+        // Taskwarrior's message reaches the notification, but the log keeps only the facts:
+        // Taskwarrior and its hooks can print task text.
+        assert!(
+            notice.body.contains("simulated export failure"),
+            "{}",
+            notice.body
+        );
+        assert!(
+            log.contains("(Taskwarrior failed with exit code 1)"),
+            "{log}"
+        );
+        assert!(!log.contains("simulated export failure"), "{log}");
         // The capture is kept for `retry`.
         assert_eq!(list_failed_captures(harness.state()).len(), 1);
         assert!(harness.in_flight_dirs().is_empty());
