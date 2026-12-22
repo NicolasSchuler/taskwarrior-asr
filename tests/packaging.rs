@@ -269,3 +269,41 @@ fn mcp_registry_entry_matches_the_crate_and_the_readme() {
     let env = env_without_usable_config();
     run(&env, &["mcp", "--help"]);
 }
+
+/// The pictures in `docs/assets/` and the scripts that record them (`demo/`) stay out of the
+/// published crate: `cargo package --list` follows `package.exclude`, and the guides link the
+/// pictures on GitHub and the website instead.
+#[test]
+fn the_published_crate_leaves_out_the_pictures_and_their_recording_scripts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest: toml::Table = fs::read_to_string(root.join("Cargo.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let exclude: Vec<&str> = manifest["package"]["exclude"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry.as_str())
+        .collect();
+    for dir in ["docs/assets/", "demo/"] {
+        assert!(exclude.contains(&dir), "{dir} is not in package.exclude");
+    }
+    let mut pending = vec![root.join("docs")];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| {
+                ["gif", "png", "jpg", "webp", "cast"].contains(&ext.to_str().unwrap_or(""))
+            }) {
+                assert!(
+                    path.starts_with(root.join("docs/assets")),
+                    "{} is a picture outside docs/assets/, so the crate would ship it",
+                    path.display()
+                );
+            }
+        }
+    }
+}
