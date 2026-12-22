@@ -243,7 +243,7 @@ impl TerminalGuard {
     }
 
     /// Explicitly restore terminal state before invoking an external program like `$EDITOR`.
-    /// Nothing is sent once the terminal has hung up ([`tty::terminal_hung_up`]): there is no
+    /// Nothing is sent once the terminal has hung up (see `ui::tty`): there is no
     /// terminal left to restore, and crossterm would fall back to another one (`/dev/tty`).
     pub fn restore(&mut self) {
         if tty::terminal_hung_up() {

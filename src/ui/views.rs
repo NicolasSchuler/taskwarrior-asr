@@ -120,7 +120,7 @@ pub struct ReviewViewState {
     /// Whether this capture was recorded and transcribed, so the header shows those stages
     /// (`false` for typed text and saved transcripts or items).
     pub audio_stages: bool,
-    /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? [y] yes".
+    /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? \[y\] yes".
     pub confirm_discard: bool,
 }
 
