@@ -47,7 +47,7 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
    In the demo repository `paper`, the receipt reads:
 
    ```text
-   ✓ #5  Send the draft  proj:paper  due:Tomorrow
+   ✓ #5  Send the draft  proj:paper  due:Wed Dec 23 · tomorrow
      undo: taskvoice undo
    ```
 
@@ -78,7 +78,7 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
 
 Typed capture uses a language model to interpret a sentence. It skips speech-to-text.
 
-1. [Connect just the language model](connect-servers.md#text-only-setup). If it is already configured, continue below.
+1. Run `taskvoice init` and choose typed text only, or [connect the language model by hand](connect-servers.md#text-only-setup). If it is already configured, continue below.
 2. Run this in an interactive terminal.
 
    ```bash
@@ -160,7 +160,7 @@ The recording shows these steps with simulated microphone input. The steps at th
 
 1. Check the task, due date and project on each card. A finding is a note you can look up later.
 2. Optional: use <kbd>↑</kbd> and <kbd>↓</kbd> to select a card. With several cards, <kbd>Space</kbd> skips one. Press <kbd>Tab</kbd> to [change a card's title, dates, priority, project or tags](capture.md#change-an-item) in place, <kbd>u</kbd> to undo, or <kbd>e</kbd> to [edit the draft](capture.md#edit-everything-in-your-editor). <kbd>?</kbd> lists every key.
-3. Press <kbd>Enter</kbd> to save every unskipped item. To leave without saving, press <kbd>Esc</kbd> and wait for the [discard prompt](keys.md#discarding) before pressing <kbd>Esc</kbd> again.
+3. Press <kbd>Enter</kbd> to save every unskipped item. To leave without saving, press <kbd>Esc</kbd>, then <kbd>y</kbd> ([Discarding](keys.md#discarding)).
 
 By default, new tasks and findings can include your original words as an [annotation](capture.md#transcript-annotations). You can edit or remove that text in the draft before saving.
 
@@ -214,7 +214,7 @@ taskvoice runs on macOS and Linux only: a build for another system, such as Wind
 
 ### Prebuilt binaries, `.deb` and `.rpm`
 
-Download the archive or package for your platform from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases) and verify it against `SHA256SUMS`. The Linux archives and packages need glibc 2.28 or newer, which Debian 10, Ubuntu 20.04, RHEL 8 and later releases have. Replace `VERSION` with the release number (for example `0.1.0`) and `ARCH` with your package architecture (`amd64` or `arm64` for `.deb`; `x86_64` or `aarch64` for `.rpm`).
+Download the archive or package for your platform from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases) and verify it against `SHA256SUMS`. The Linux archives and packages need glibc 2.28 or newer, which Debian 10, Ubuntu 20.04, RHEL 8 and later releases have. Replace `VERSION` with the release number (for example `0.1.1`) and `ARCH` with your package architecture (`amd64` or `arm64` for `.deb`; `x86_64` or `aarch64` for `.rpm`).
 
 - **Debian or Ubuntu (`.deb`):** `sudo apt install ./taskvoice_VERSION-1_ARCH.deb` (installs Taskwarrior and ALSA libraries automatically).
 - **Fedora, RHEL or openSUSE (`.rpm`):** `sudo dnf install ./taskvoice-VERSION-1.ARCH.rpm` (or `sudo zypper install ./taskvoice-VERSION-1.ARCH.rpm` on openSUSE).

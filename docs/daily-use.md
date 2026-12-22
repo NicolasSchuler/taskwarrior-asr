@@ -69,7 +69,7 @@ In a terminal, type the number of the task you mean, such as `#5` or `5`, or pre
 Example output from a script running `taskvoice done test` in a test repository follows.
 
 ```text
-  #5  Fix the flaky test  · paper · due 2026-12-28
+  #5  Fix the flaky test  · paper · due:Mon Dec 28 · in 6d
   #1  Fix the tokenizer test  · paper
 error: ambiguous query `test` matched 2 tasks; pass a task ID, or --first to complete the top match
 ```
@@ -77,7 +77,7 @@ error: ambiguous query `test` matched 2 tasks; pass a task ID, or --first to com
 For `taskvoice done send invoice --yes`, where only "Send manuscript" shares a word, the output is:
 
 ```text
-  #6  Send manuscript  · paper · due 2026-12-24
+  #6  Send manuscript  · paper · due:Thu Dec 24 · in 2d
     matched: send · missing: invoice
 error: no open task contains every word of `send invoice`, so nothing was completed; the closest is #6 "Send manuscript" (missing: invoice). To complete it, run `taskvoice done 6`
 ```
@@ -167,7 +167,7 @@ taskvoice sends up to 16,000 characters of task data (about 4,000 tokens; change
 
 In a terminal the answer appears line by line as your model writes it, and <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it. A server that does not stream shows it all at once. Reasoning a model writes inside `<think>` tags is never shown. Piped, with `--plain` or with `--json`, taskvoice prints the whole answer once it is complete: Markdown, plain text or JSON. If the connection breaks while the answer arrives, the part already shown stays and the command ends with an error.
 
-To speak your question, run `taskvoice ask` and press <kbd>Enter</kbd> to stop recording. To use a file, pass `--file` followed by its path. If microphone transcription fails, [check for a saved question](undo-and-retry.md#retry-a-saved-capture).
+To speak your question, run `taskvoice ask` and press <kbd>Enter</kbd> to stop recording. In a terminal, the question stays above the answer as it was understood. To use a file, pass `--file` followed by its path. If microphone transcription fails, [check for a saved question](undo-and-retry.md#retry-a-saved-capture).
 
 ### Check the sources of an answer
 

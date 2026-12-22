@@ -22,7 +22,7 @@ Command-line flags such as `--no-notify` or `--no-project` change a single run. 
 
 ## Create or edit the file
 
-For voice capture, the [setup wizard](getting-started.md#run-the-setup-wizard) writes a private file. Run again, it changes only the settings you answer differently and keeps the file's comments and other settings.
+The [setup wizard](getting-started.md#run-the-setup-wizard) writes a private file, for voice or for typed text only. Run again, it changes only the settings you answer differently and keeps the file's comments and other settings.
 
 To change a single setting, use `taskvoice config`. It writes only that setting, keeps comments and keys taskvoice does not know, and creates the file (readable only by you) when there is none.
 
@@ -50,7 +50,7 @@ taskvoice config example > "$(taskvoice config path)"
 chmod 600 "$(taskvoice config path)"
 ```
 
-For [text only](connect-servers.md#text-only-setup), an empty file or no file at all also works.
+For [typed text only](connect-servers.md#text-only-setup), `[llm]` is all you need. Without it, taskvoice expects a language model at `http://127.0.0.1:8080/v1`.
 
 ## All settings
 
@@ -127,7 +127,7 @@ api_key_env = "OPENAI_API_KEY"
 ```
 
 - In `taskvoice init`, type a variable name, paste a key, or type `none` to remove a saved key. Pressing <kbd>Enter</kbd> accepts the displayed default. If no default is shown, the file will have no key for that server.
-- In the wizard, changing the scheme, host or port clears the saved key and variable name for that server. Enter a credential again to use it there. Changing only the path or spelling out the default port keeps the same server. For an LLM without a key at the same base URL as speech-to-text, the wizard can offer the speech-to-text key as the default. It skips that offer when moving an existing LLM setup to another server.
+- In the wizard, changing the scheme, host or port clears the saved key and variable name for that server. Enter a credential again to use it there. Changing only the path or spelling out the default port keeps the same server.
 - A different server selected through `TASKVOICE_ASR_BASE_URL` or `TASKVOICE_LLM_BASE_URL` also ignores credentials saved for the original server. Explicit runtime key overrides still apply, even after choosing `none` in the wizard. Unset the matching `TASKVOICE_*_API_KEY` and `TASKVOICE_*_API_KEY_ENV` variables to disable those overrides.
 - An `api_key_env` value that is not a valid variable name is ignored, with a warning when the config loads. If the server then rejects the request, the error (also shown by `taskvoice doctor`) says the value looks like a pasted key.
 - Hotkey daemons do not read your shell's startup files, so the variable must also be set in the daemon's environment. See [Global hotkey](integrations.md#global-hotkey).

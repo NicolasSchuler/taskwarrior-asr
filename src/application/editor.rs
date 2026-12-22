@@ -6,11 +6,11 @@ use crate::planning::plan_batch;
 use crate::state::{Durability, FileAccess, ensure_private_dir, write_file_atomic_with};
 use crate::ui::sanitize_display_text;
 use crate::ui::views::{ReviewTargetInfo, kind_label};
-use anyhow::bail;
+use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::Duration;
 use uuid::Uuid;
@@ -235,9 +235,33 @@ pub(super) fn format_editable_draft(
     Ok(out)
 }
 
+/// A draft whose saved text Review could not use. The file stays, so no edit is lost, and the
+/// next `e` opens it again.
+#[derive(Debug, Clone)]
+pub(super) struct KeptDraft {
+    pub(super) path: PathBuf,
+    /// The draft as Review first wrote it, which tells whether the cards changed since.
+    written: String,
+}
+
+/// What a round trip through the editor brought back.
+pub(super) enum EditorOutcome {
+    Edited {
+        draft: EditedReviewDraft,
+        /// A kept draft was opened again, and the cards had changed since it was written: those
+        /// changes are not in it.
+        replaces_changes: bool,
+    },
+    /// The file was saved empty: nothing changes, and the next edit starts from the cards.
+    Emptied,
+    /// The saved text cannot be used, for `reason`.
+    Rejected { reason: String, kept: KeptDraft },
+}
+
 /// Open proposed items (and optional raw transcript) in `$EDITOR` as cleanly formatted TOML
-/// (accepting TOML or JSON on save). Uses a `0600` temp file inside `state_dir/tmp/` and
-/// preserves the file on parse error so user edits are never lost.
+/// (accepting TOML or JSON on save), or the draft `kept` from an earlier edit as the user left it.
+/// Uses a `0600` temp file inside `state_dir/tmp/`, which stays when its text cannot be used so
+/// user edits are never lost.
 pub(super) fn edit_items_in_editor(
     state_dir: &Path,
     entries: &[DraftEntry<'_>],
@@ -245,45 +269,44 @@ pub(super) fn edit_items_in_editor(
     annotate_transcript: bool,
     default_due_time: &str,
     open_tasks: &[TwTask],
-) -> anyhow::Result<EditedReviewDraft> {
-    let body = format_editable_draft(entries, transcript, annotate_transcript)?;
+    kept: Option<&KeptDraft>,
+) -> anyhow::Result<EditorOutcome> {
+    let current = format_editable_draft(entries, transcript, annotate_transcript)?;
 
     let tmp_dir = state_dir.join("tmp");
     ensure_private_dir(&tmp_dir)?;
     remove_stale_editor_drafts(&tmp_dir, KEPT_EDITOR_DRAFT_MAX_AGE);
-    let tmp_path = tmp_dir.join(format!("edit-{}.toml", Uuid::new_v4()));
-    // Generated again by the next edit; the editor saves the user's changes itself.
-    write_file_atomic_with(
-        &tmp_path,
-        body.as_bytes(),
-        FileAccess::Private,
-        Durability::Crash,
-    )?;
-
-    let editor = ["VISUAL", "EDITOR"]
-        .into_iter()
-        .find_map(|name| env::var(name).ok().filter(|v| !v.trim().is_empty()))
-        .unwrap_or_else(|| "vi".to_string());
-    let parts = split_editor_command(&editor);
-    let bin = parts.first().map(String::as_str).unwrap_or("vi");
-    let mut cmd = ProcessCommand::new(bin);
-    crate::process::without_taskvoice_variables(&mut cmd);
-    for arg in parts.iter().skip(1) {
-        cmd.arg(arg);
-    }
-    let status = match cmd.arg(&tmp_path).status() {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(anyhow::Error::from(e).context(format!("failed to launch editor `{bin}`")));
+    let reopened = kept.filter(|kept| kept.path.is_file());
+    let draft = match reopened {
+        Some(kept) => kept.clone(),
+        None => {
+            let path = tmp_dir.join(format!("edit-{}.toml", Uuid::new_v4()));
+            // Generated again by the next edit; the editor saves the user's changes itself.
+            write_file_atomic_with(
+                &path,
+                current.as_bytes(),
+                FileAccess::Private,
+                Durability::Crash,
+            )?;
+            KeptDraft {
+                path,
+                written: current.clone(),
+            }
         }
     };
 
-    if !status.success() {
-        let _ = fs::remove_file(&tmp_path);
-        bail!("editor exited with non-zero status");
+    if let Err(error) = run_editor(&draft.path) {
+        // Nothing was edited: only a draft with earlier edits is worth keeping.
+        if reopened.is_none() {
+            let _ = fs::remove_file(&draft.path);
+        }
+        return Err(error);
     }
-    let edited = read_edited_draft(&tmp_path)?;
+    let edited = read_edited_draft(&draft.path)?;
+    if edited.trim().is_empty() {
+        let _ = fs::remove_file(&draft.path);
+        return Ok(EditorOutcome::Emptied);
+    }
 
     match parse_edited_document(&edited, default_due_time).and_then(|mut draft| {
         // A skipped item may keep a target that is no longer open; Review flags it again.
@@ -295,14 +318,37 @@ pub(super) fn edit_items_in_editor(
         Ok(draft)
     }) {
         Ok(parsed) => {
-            let _ = fs::remove_file(&tmp_path);
-            Ok(parsed)
+            let _ = fs::remove_file(&draft.path);
+            Ok(EditorOutcome::Edited {
+                draft: parsed,
+                replaces_changes: draft.written != current,
+            })
         }
-        Err(err) => {
-            // The draft is kept so a syntax error does not lose the user's edits.
-            Err(err.context(format!("edited draft kept at {}", tmp_path.display())))
-        }
+        Err(error) => Ok(EditorOutcome::Rejected {
+            reason: format!("{error:#}"),
+            kept: draft,
+        }),
     }
+}
+
+/// Run the user's editor on `path` and wait until it exits.
+fn run_editor(path: &Path) -> anyhow::Result<()> {
+    let editor = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .find_map(|name| env::var(name).ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "vi".to_string());
+    let parts = split_editor_command(&editor);
+    let bin = parts.first().map(String::as_str).unwrap_or("vi");
+    let mut cmd = ProcessCommand::new(bin);
+    crate::process::without_taskvoice_variables(&mut cmd);
+    cmd.args(parts.iter().skip(1)).arg(path);
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to launch editor `{bin}`"))?;
+    if !status.success() {
+        bail!("editor exited with non-zero status");
+    }
+    Ok(())
 }
 
 /// How long an editor draft kept after a parse error stays in `state_dir/tmp/`: it contains the
@@ -357,12 +403,7 @@ pub fn parse_edited_document(
     raw: &str,
     default_due_time: &str,
 ) -> anyhow::Result<EditedReviewDraft> {
-    let trimmed = raw.trim();
-    let parsed: EditableDocument = if trimmed.starts_with('{') {
-        serde_json::from_str(trimmed)?
-    } else {
-        toml::from_str(trimmed)?
-    };
+    let parsed: EditableDocument = read_draft_text(raw)?;
     if parsed.items.is_empty() {
         bail!("items list cannot be empty");
     }
@@ -372,11 +413,7 @@ pub fn parse_edited_document(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let marks: SkipMarks = if trimmed.starts_with('{') {
-        serde_json::from_str(trimmed)?
-    } else {
-        toml::from_str(trimmed)?
-    };
+    let marks: SkipMarks = read_draft_text(raw)?;
     let skipped = (0..parsed.items.len())
         .map(|at| marks.items.get(at).is_some_and(|mark| mark.skip))
         .collect();
@@ -388,4 +425,37 @@ pub fn parse_edited_document(
         items: plan.items,
         skipped,
     })
+}
+
+/// Read a draft as JSON when it starts with `{`, else as TOML. The error says where the text is
+/// wrong (`line 11, column 8: ...`) in one line, without quoting the draft around it.
+fn read_draft_text<T: serde::de::DeserializeOwned>(raw: &str) -> anyhow::Result<T> {
+    if raw.trim_start().starts_with('{') {
+        serde_json::from_str(raw).map_err(|error| {
+            let message = error.to_string();
+            let what = message.split(" at line ").next().unwrap_or(&message);
+            anyhow!(
+                "line {}, column {}: {what}",
+                error.line(),
+                error.column().max(1)
+            )
+        })
+    } else {
+        toml::from_str(raw).map_err(|error: toml::de::Error| {
+            let what = error.message();
+            let Some(span) = error.span() else {
+                return anyhow!("{what}");
+            };
+            let before = raw.get(..span.start).unwrap_or_default();
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                + 1;
+            anyhow!("line {line}, column {column}: {what}")
+        })
+    }
 }

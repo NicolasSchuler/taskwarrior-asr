@@ -14,9 +14,9 @@ use super::store::{
     MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration, format_offset_ts,
 };
 use crate::ui::views::{
-    ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, Run, SHORTEST_DISCARD_NOTICE, Step, StepBadge,
-    StepState, display_width, fit_notice, fit_stepper, fit_width, flow, plain, render_key_hints,
-    render_meter_row, truncate_chars,
+    CaptureInput, ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, Run, SHORTEST_DISCARD_NOTICE,
+    Step, StepState, display_width, fit_notice, fit_stepper, fit_width, flow, plain,
+    render_key_hints, render_meter_row, truncate_chars,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
@@ -58,10 +58,12 @@ pub struct MeetingRecordingStatus<'a> {
     pub flash_message: Option<&'a str>,
 }
 
-/// The meeting stepper (`● MEETING ▸ Transcribe ▸ Summarize ▸ Review  [proj: name]`) at stage
-/// `active_step`, counted from 0, shrunk to fit `env.width`.
+/// The meeting stepper (`● MEETING ▸ Transcribe ▸ Summarize ▸ Review  [proj:name]`) at stage
+/// `active_step`, counted from 0, shrunk to fit `env.width`. As in the capture stepper, an audio
+/// file starts with `File` and a transcript has neither of the first two stages.
 fn render_meeting_header(
     active_step: usize,
+    input: CaptureInput,
     repo_badge: Option<&str>,
     paused: bool,
     env: RenderEnv,
@@ -71,8 +73,13 @@ fn render_meeting_header(
     } else {
         ("● MEETING", style::red)
     };
+    let first = match input {
+        CaptureInput::File => "File",
+        _ => "Record",
+    };
+    let skipped = if input == CaptureInput::Text { 2 } else { 0 };
     let stages: [(&str, &str, Paint); 4] = [
-        ("Record", rec, rec_paint),
+        (first, rec, rec_paint),
         ("Transcribe", "● Transcribe", style::cyan),
         ("Summarize", "● Summarize", style::cyan),
         ("Review", "● Review", style::green),
@@ -80,6 +87,7 @@ fn render_meeting_header(
     let steps: Vec<Step<'_>> = stages
         .iter()
         .enumerate()
+        .skip(skipped)
         .map(|(at, &(label, active, paint))| match at.cmp(&active_step) {
             Ordering::Less => Step {
                 label,
@@ -95,11 +103,16 @@ fn render_meeting_header(
             },
         })
         .collect();
-    let badge = repo_badge.map(|name| StepBadge {
-        label: "proj",
-        name,
-    });
-    fit_stepper(&steps, badge, env.width, env.color)
+    fit_stepper(&steps, repo_badge, env.width, env.color)
+}
+
+/// How `record`'s words were obtained, for the meeting stepper.
+pub(super) fn meeting_input(record: &MeetingRecord) -> CaptureInput {
+    match record.source.as_str() {
+        "transcript" => CaptureInput::Text,
+        "file" => CaptureInput::File,
+        _ => CaptureInput::Microphone,
+    }
 }
 
 /// Seconds without any sound from the computer after which a recording with `--system-audio`
@@ -137,7 +150,13 @@ pub fn render_meeting_recording_frame(
 ) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
     let mut lines = Vec::new();
-    lines.push(render_meeting_header(0, repo_badge, st.paused, env));
+    lines.push(render_meeting_header(
+        0,
+        CaptureInput::Microphone,
+        repo_badge,
+        st.paused,
+        env,
+    ));
 
     lines.extend(render_meter_row(
         meter,
@@ -301,10 +320,11 @@ pub fn render_meeting_transcribing_frame(
     progress: Progress<'_>,
     completed_chunks: usize,
     total_chunks: usize,
+    input: CaptureInput,
     repo_badge: Option<&str>,
     env: RenderEnv,
 ) -> Vec<String> {
-    let header = render_meeting_header(1, repo_badge, false, env);
+    let header = render_meeting_header(1, input, repo_badge, false, env);
     let label = format!(
         "Transcribing chunks ({}/{})",
         completed_chunks.min(total_chunks),
@@ -314,18 +334,23 @@ pub fn render_meeting_transcribing_frame(
 }
 
 /// The meeting stepper at its Review step, the header a meeting's Review keeps.
-pub(crate) fn render_meeting_review_header(repo_badge: Option<&str>, env: RenderEnv) -> String {
-    render_meeting_header(3, repo_badge, false, env)
+pub(crate) fn render_meeting_review_header(
+    input: CaptureInput,
+    repo_badge: Option<&str>,
+    env: RenderEnv,
+) -> String {
+    render_meeting_header(3, input, repo_badge, false, env)
 }
 
 /// Meeting LLM summarization spinner frame.
 pub fn render_meeting_summarizing_frame(
     progress: Progress<'_>,
     word_count: usize,
+    input: CaptureInput,
     repo_badge: Option<&str>,
     env: RenderEnv,
 ) -> Vec<String> {
-    let header = render_meeting_header(2, repo_badge, false, env);
+    let header = render_meeting_header(2, input, repo_badge, false, env);
     let label = format!(
         "Summarizing meeting ({})",
         count_noun(word_count, "word", "words")
@@ -469,9 +494,15 @@ pub fn render_meetings_table(
             }
             _ => style::dim(color, entry.status.label()),
         };
-        let task_info = format!(
-            "{} · {}",
-            count_noun(entry.extracted_item_count, "task", "tasks"),
+        // Findings and changes to tasks are among the items, so they are not all tasks.
+        let saved = match (entry.extracted_item_count, entry.committed_task_count) {
+            (0, 0) => String::new(),
+            (_, 0) => ", none saved".to_owned(),
+            (_, n) => format!(", {n} saved"),
+        };
+        let item_info = format!(
+            "{}{saved} · {}",
+            count_noun(entry.extracted_item_count, "item", "items"),
             count_noun(entry.word_count, "word", "words")
         );
         lines.push(format!(
@@ -484,7 +515,7 @@ pub fn render_meetings_table(
                 &truncate_chars(&sanitize_display_text(&entry.title), 46)
             ),
             status_pill,
-            style::dim(color, &task_info),
+            style::dim(color, &item_info),
         ));
     }
 
@@ -668,22 +699,62 @@ mod tests {
             elapsed: Duration::from_millis(2500),
         };
         assert_eq!(
-            render_meeting_transcribing_frame(progress, 1, 4, Some("paper"), RenderEnv::plain(120))
-                [0],
-            "✓ Record ▸ ● Transcribe ▸ Summarize ▸ Review  [proj: paper]"
+            render_meeting_transcribing_frame(
+                progress,
+                1,
+                4,
+                CaptureInput::Microphone,
+                Some("paper"),
+                RenderEnv::plain(120)
+            )[0],
+            "✓ Record ▸ ● Transcribe ▸ Summarize ▸ Review  [proj:paper]"
+        );
+        // As for a capture: a file is not recorded, and a transcript not transcribed either.
+        assert_eq!(
+            render_meeting_transcribing_frame(
+                progress,
+                1,
+                4,
+                CaptureInput::File,
+                Some("paper"),
+                RenderEnv::plain(120)
+            )[0],
+            "✓ File ▸ ● Transcribe ▸ Summarize ▸ Review  [proj:paper]"
         );
         assert_eq!(
-            render_meeting_transcribing_frame(progress, 1, 4, Some("paper"), RenderEnv::plain(30))
-                [0],
+            render_meeting_review_header(CaptureInput::Text, None, RenderEnv::plain(120)),
+            "✓ Summarize ▸ ● Review"
+        );
+        assert_eq!(
+            render_meeting_transcribing_frame(
+                progress,
+                1,
+                4,
+                CaptureInput::Microphone,
+                Some("paper"),
+                RenderEnv::plain(30)
+            )[0],
             "✓ ▸ ● Transcribe  [paper]"
         );
         assert_eq!(
-            render_meeting_summarizing_frame(progress, 1, Some("paper"), RenderEnv::plain(120))[1],
+            render_meeting_summarizing_frame(
+                progress,
+                1,
+                CaptureInput::Microphone,
+                Some("paper"),
+                RenderEnv::plain(120)
+            )[1],
             "  · Summarizing meeting (1 word) · whisper-large-v3-turbo-with-a-long-name · 2.5s"
         );
         // Narrow: the model goes first, then the label is shortened; the time stays.
         assert_eq!(
-            render_meeting_summarizing_frame(progress, 1, Some("paper"), RenderEnv::plain(30))[1],
+            render_meeting_summarizing_frame(
+                progress,
+                1,
+                CaptureInput::Microphone,
+                Some("paper"),
+                RenderEnv::plain(30)
+            )[1],
             "  · Summarizing meetin… · 2.5s"
         );
         for width in [20, 30, 40, 50, 80, 120] {
@@ -713,12 +784,14 @@ mod tests {
                     progress,
                     1,
                     4,
+                    CaptureInput::File,
                     Some("paper"),
                     env,
                 ));
                 rows.extend(render_meeting_summarizing_frame(
                     progress,
                     2412,
+                    CaptureInput::Text,
                     Some("paper"),
                     env,
                 ));
@@ -845,6 +918,17 @@ mod tests {
         assert!(!table.contains("1 sessions"), "{table}");
         assert!(table.contains("20261206-120000-abc123"));
         assert!(table.contains("Weekly Research Sync"));
-        assert!(table.contains("0 tasks · 2 words"), "{table}");
+        // A finding is no task, and a proposed item is not a saved one.
+        for (proposed, saved, shown) in [
+            (0, 0, "0 items · 2 words"),
+            (3, 0, "3 items, none saved · 2 words"),
+            (3, 2, "3 items, 2 saved · 2 words"),
+        ] {
+            let mut entry = entries[0].clone();
+            entry.extracted_item_count = proposed;
+            entry.committed_task_count = saved;
+            let table = render_meetings_table(&[entry], "paper", false, false);
+            assert!(table.contains(shown), "{table}");
+        }
     }
 }

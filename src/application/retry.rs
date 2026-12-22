@@ -17,6 +17,7 @@ use crate::in_flight::promote_orphaned_captures;
 use crate::meeting::store::lock_session_for_drop;
 use crate::perf::RunMetrics;
 use crate::recovery;
+use crate::recovery::inbox::SOURCE_NOTE;
 use crate::recovery::store::{
     CaptureKind, FailedCapture, FailedCaptureMeta, FailedItemsPayload, RetryLockGuard,
     acquire_retry_lock, delete_failed_capture, failed_capture_preview, failed_dir,
@@ -27,7 +28,7 @@ use crate::state::format::NewerFormat;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{display_width, fit_width};
+use crate::ui::views::{display_width, fit_width, quote_rows};
 use crate::ui::{TerminalGuard, sanitize_display_text, style, wrap_for_stderr};
 use anyhow::bail;
 use chrono::{DateTime, FixedOffset, Local};
@@ -114,6 +115,7 @@ pub(crate) fn run_saved_items_flow(
             allow_rerecord: false,
             audio_stages: false,
             extras: ReviewExtras {
+                proposed_from: source_annotation.and_then(|note| note.strip_prefix(SOURCE_NOTE)),
                 leaving: source.leaving(),
                 ..ReviewExtras::default()
             },
@@ -610,6 +612,12 @@ fn confirm_drop(saved: SavedCapture<'_>, output: CaptureOutput) -> anyhow::Resul
             "refusing to drop newest {summary} without a name or confirmation (pass a NAME from `taskvoice retry --list`, or `--yes`)"
         ))
         .into());
+    }
+    if let Some(words) = failed_capture_preview(saved.capture) {
+        let words = sanitize_display_text(&words);
+        for row in quote_rows(&words, usize::MAX, output.ui.width, output.ui.color) {
+            eprintln!("{row}");
+        }
     }
     eprint!("Drop newest {summary}? [y/N]: ");
     let _ = io::stderr().flush();

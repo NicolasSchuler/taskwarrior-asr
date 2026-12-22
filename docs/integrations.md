@@ -36,7 +36,10 @@ Choose how to start a capture from your keyboard and where to see the result.
    taskvoice install hotkey
    ```
 
-   On macOS it shows recipes for the Shortcuts app, a Raycast script command (which also takes typed text for `taskvoice add`), skhd (and skhd.zig), Hammerspoon and Karabiner-Elements, bound to <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Cmd</kbd>+<kbd>V</kbd>; earlier versions suggested <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>, which browsers and editors often use. On Linux it shows GNOME, KDE Plasma, Hyprland (Lua and the older `hyprland.conf`) and Sway/i3, bound to <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>. Other systems get all of them. Each recipe calls taskvoice by its absolute path, because hotkey daemons do not use your shell's `PATH`. The recipes follow each tool's documentation ([skhd](https://github.com/koekeishiya/skhd), [Hammerspoon](https://www.hammerspoon.org/docs/hs.hotkey.html), [Raycast](https://github.com/raycast/script-commands/blob/master/documentation/ARGUMENTS.md), [Karabiner](https://karabiner-elements.pqrs.org/docs/json/complex-modifications-manipulator-definition/to/shell-command/), [Hyprland](https://wiki.hypr.land/configuring/core/binds/)); **the project has not tried them with the real tools**.
+   - **macOS:** the Shortcuts app, a Raycast script command (which also takes typed text for `taskvoice add`), skhd (and skhd.zig), Hammerspoon and Karabiner-Elements, bound to <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Cmd</kbd>+<kbd>V</kbd>.
+   - **Linux:** GNOME, KDE Plasma, Hyprland (Lua and the older `hyprland.conf`) and Sway/i3, bound to <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>.
+
+   Each recipe calls taskvoice by its absolute path, because hotkey daemons do not use your shell's `PATH`. The recipes follow each tool's documentation ([skhd](https://github.com/koekeishiya/skhd), [Hammerspoon](https://www.hammerspoon.org/docs/hs.hotkey.html), [Raycast](https://github.com/raycast/script-commands/blob/master/documentation/ARGUMENTS.md), [Karabiner](https://karabiner-elements.pqrs.org/docs/json/complex-modifications-manipulator-definition/to/shell-command/), [Hyprland](https://wiki.hypr.land/configuring/core/binds/)); **the project has not tried them with the real tools**.
 
 2. Copy the binding into your hotkey tool's config file and reload the tool.
 3. Give the daemon the environment taskvoice needs. Hotkey daemons may not read your shell’s startup files.
@@ -296,7 +299,6 @@ taskvoice sends notifications after task commits and saved meeting summaries (in
 | In a Kitty window, not under tmux | Kitty's own notifications |
 | Elsewhere on macOS | `osascript` |
 | Elsewhere on Linux | `notify-send` |
-| Other systems | No notifications |
 
 If a notifier is missing or fails, taskvoice continues silently. To check, run `taskvoice doctor --notify`: it sends one test notification and says which notifier took it, or why none could be sent. On macOS, `osascript` notifications appear under Script Editor in System Settings → Notifications, where they may need to be allowed first.
 

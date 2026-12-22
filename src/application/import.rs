@@ -65,8 +65,10 @@ const SYNCING_SUFFIXES: &[&str] = &[
 /// Why a recording in the folder was not imported this time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Skipped {
-    /// A temporary or hidden name, empty, or changed moments ago: the next import takes it.
+    /// A temporary or hidden name, empty, or changed while it was read: the next import takes it.
     StillSyncing,
+    /// Changed within [`SETTLE_TIME`], so more of it may be on its way.
+    JustChanged,
     /// A symbolic link, which import never follows.
     SymbolicLink,
     /// A pipe, socket or device with a recording's name.
@@ -84,6 +86,10 @@ impl Skipped {
             Self::StillSyncing => {
                 "may still be syncing; the next import takes it once it is complete".into()
             }
+            Self::JustChanged => format!(
+                "changed less than {} seconds ago, so it may still be syncing; the next import takes it",
+                SETTLE_TIME.as_secs()
+            ),
             Self::SymbolicLink => "a symbolic link, which import does not follow".into(),
             Self::NotARegularFile => "not a regular file (a pipe, socket or device)".into(),
             Self::Unconvertible(reason) => reason.clone(),
@@ -305,8 +311,12 @@ fn scan_folder(dir: &Path, now: SystemTime, report: &mut Report) -> anyhow::Resu
             report.skipped.push((name, Skipped::NotARegularFile));
             continue;
         }
-        if audio == AudioName::Syncing || meta.len() == 0 || recently_changed(&meta, now) {
+        if audio == AudioName::Syncing || meta.len() == 0 {
             report.skipped.push((name, Skipped::StillSyncing));
+            continue;
+        }
+        if recently_changed(&meta, now) {
+            report.skipped.push((name, Skipped::JustChanged));
             continue;
         }
         if meta.len() > MAX_IMPORT_BYTES {
@@ -446,8 +456,11 @@ fn read_recording(path: &Path, now: SystemTime) -> Result<(Vec<u8>, SystemTime),
         Err(RegularFileError::NotFound) => return skipped(Skipped::StillSyncing),
         Err(err) => return failed("open", err),
     };
-    if before.len() == 0 || recently_changed(&before, now) {
+    if before.len() == 0 {
         return skipped(Skipped::StillSyncing);
+    }
+    if recently_changed(&before, now) {
+        return skipped(Skipped::JustChanged);
     }
     if before.len() > MAX_IMPORT_BYTES {
         return skipped(Skipped::TooLarge(before.len()));
@@ -502,9 +515,14 @@ fn print_report(report: &Report, dir: &Path, output: CaptureOutput) -> anyhow::R
     } else {
         writeln!(
             out,
-            "{} {} into the inbox: `taskvoice inbox` reviews them",
+            "{} {} into the inbox: `taskvoice inbox` reviews {}",
             style::cyan(color, "◆ Imported"),
             count_noun(report.imported.len(), "recording", "recordings"),
+            if report.imported.len() == 1 {
+                "it"
+            } else {
+                "them"
+            },
         )?;
     }
     for (file, entry) in &report.imported {
@@ -626,7 +644,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             read(SystemTime::now()),
-            Err(FileOutcome::Skipped(Skipped::StillSyncing))
+            Err(FileOutcome::Skipped(Skipped::JustChanged))
         ));
 
         let elsewhere = tmp.path().join("elsewhere.bin");

@@ -256,7 +256,7 @@ pub(crate) fn run_tour(
         )
         .context("could not create the practice tasks")?;
     eprintln!(
-        "  Suppose you just said the words below about your practice tasks,\n  #1 {} and #2 {}.\n  Review shows what taskvoice proposes: Enter saves it all, and the keys\n  at the bottom skip or edit an item first.\n",
+        "  Suppose you just said the words below about your practice tasks,\n  #1 {} and #2 {}.\n  Review shows what taskvoice proposes: Enter commits it all to your\n  practice tasks, and the keys at the bottom skip or edit an item first.\n",
         style::bold(ui.color, "Fix the tokenizer test"),
         style::bold(ui.color, "Write the related-work section"),
     );
@@ -264,7 +264,7 @@ pub(crate) fn run_tour(
         items: proposals(),
         transcript: Some(TRANSCRIPT.to_string()),
     };
-    let outcome = run_saved_items_flow(request, output, saved, CaptureSource::Text, None, None)?;
+    let outcome = run_saved_items_flow(request, output, saved, CaptureSource::Voice, None, None)?;
     if outcome == FlowOutcome::Committed && !termination_requested() {
         if ask_to_undo(ui)? {
             run_undo_flow(request, output, &UndoArgs::default())?;

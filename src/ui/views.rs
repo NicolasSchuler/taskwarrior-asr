@@ -29,6 +29,7 @@ mod stepper;
 mod tests;
 mod text;
 
+pub(crate) use answer::render_spoken_question;
 pub use answer::{
     render_answer_header, render_answer_line, render_markdown_answer, render_thinking_frame,
 };
@@ -38,14 +39,16 @@ pub use capture::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     render_unstructured_choice_frame, responsive_waveform_width,
 };
-pub use help::{HelpGroup, render_help};
+pub use help::{HelpGroup, HelpOverlay};
 pub use hints::LeavingReview;
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
 pub use inbox::{InboxRow, render_inbox_list};
+#[cfg(test)]
+pub use lists::Severity;
 pub use lists::{
-    DigestReport, PromptLine, Severity, StatusMessage, TodayView, TriageView,
-    render_digest_markdown, render_findings_table, render_today_frame, render_today_selection,
-    render_triage_selection, today_viewport_rows,
+    DigestReport, PromptLine, StatusMessage, TodayView, TriageView, render_digest_markdown,
+    render_findings_table, render_today_frame, render_today_selection, render_triage_selection,
+    today_viewport_rows,
 };
 pub use review::{
     CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, kind_label, plain_item_line,
@@ -55,10 +58,10 @@ pub use review::{
 pub use standup::{
     BlockedTask, StandupReport, StandupWindow, WindowReason, render_standup_markdown,
 };
-pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
+pub(crate) use stepper::{Paint, Step, StepState, fit_stepper};
 pub(crate) use text::{
-    Run, display_width, fit_width, flow, highlight_matches, plain, spinner_glyph, truncate_chars,
-    wrap_prose, wrap_words,
+    Run, display_width, fit_width, flow, highlight_matches, plain, quote_rows, spinner_glyph,
+    truncate_chars, wrap_prose, wrap_words,
 };
 
 use std::time::Duration;
@@ -67,7 +70,7 @@ use chrono::{DateTime, Local};
 
 use crate::ui::{UiContext, sanitize_display_text, style};
 
-/// What a frame is drawn for: the time that relative dates (`due:Tomorrow`, `3d stale`) count
+/// What a frame is drawn for: the time that relative dates (`due:Wed Dec 23 · tomorrow`, `3d stale`) count
 /// from, the columns the frame must fit, and whether it may use colour and animations. Build one
 /// per frame.
 #[derive(Debug, Clone, Copy)]

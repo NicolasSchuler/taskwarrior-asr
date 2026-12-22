@@ -3491,6 +3491,11 @@ async fn phone_recordings_are_imported_once_and_the_folder_is_left_alone() {
     assert!(reasons.contains("taskvoice meeting --file"), "{reasons}");
     assert!(reasons.contains("larger than the 25 MiB"), "{reasons}");
     assert!(reasons.contains("still be syncing"), "{reasons}");
+    // How long to wait before trying again.
+    assert!(
+        reasons.contains("changed less than 15 seconds ago"),
+        "{reasons}"
+    );
     assert_eq!(report["already_imported"], 0);
     assert_eq!(asr_server.received_requests().await.unwrap().len(), 3);
 

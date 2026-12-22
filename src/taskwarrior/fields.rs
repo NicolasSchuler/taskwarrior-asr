@@ -14,22 +14,10 @@ pub fn project_matches_scope(task_project: Option<&str>, scope: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('.'))
 }
 
-/// Format an ISO due date into a human-friendly pill such as `Fri Dec 11 · in 5d`.
+/// An ISO due date as shown everywhere: the day and how far away it is, such as `Fri Dec 11 · in
+/// 5d` or `Mon Dec 07 · tomorrow`. The day is always named, because a receipt stays on screen
+/// and a capture can be retried days later.
 pub fn format_due_pill(iso_due: &str, now: DateTime<Local>) -> String {
-    let Some((date, time_suffix, delta)) = due_pill_parts(iso_due, now) else {
-        return iso_due.to_string();
-    };
-    match delta {
-        0 => format!("Today{time_suffix}"),
-        1 => format!("Tomorrow{time_suffix}"),
-        -1 => format!("Yesterday{time_suffix}"),
-        d => format!("{date}{time_suffix} · {}", days_away(d)),
-    }
-}
-
-/// Like [`format_due_pill`], but always names the day, e.g. `Mon Dec 07 · tomorrow`. Review uses
-/// it so a capture retried days later shows which date "tomorrow" became.
-pub(crate) fn format_dated_due_pill(iso_due: &str, now: DateTime<Local>) -> String {
     let Some((date, time_suffix, delta)) = due_pill_parts(iso_due, now) else {
         return iso_due.to_string();
     };
@@ -70,7 +58,13 @@ fn due_pill_parts(iso_due: &str, now: DateTime<Local>) -> Option<(String, String
         _ => String::new(),
     };
     let delta = (date - now.date_naive()).num_days();
-    Some((date.format("%a %b %d").to_string(), time_suffix, delta))
+    // Within a year the weekday and month are clear on their own.
+    let label = if delta.abs() < 365 {
+        "%a %b %d"
+    } else {
+        "%a %b %d %Y"
+    };
+    Some((date.format(label).to_string(), time_suffix, delta))
 }
 
 /// First eight characters of a UUID or batch id for display, safe on any UTF-8 input

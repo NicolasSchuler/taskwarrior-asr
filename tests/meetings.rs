@@ -490,17 +490,21 @@ fn meetings_saved_by_0_1_1_list_and_show_and_a_damaged_one_is_named() {
 /// A chunk's index and the prompt it was sent with.
 type ChunkRequest = (usize, Option<String>);
 
-/// A speech-to-text server on a loopback port that answers each chunk after a delay of its own,
-/// so replies arrive out of order. It records every request (chunk index and prompt) and the
-/// most requests it held at once.
+/// A speech-to-text server on a loopback port that holds each reply until a condition on the
+/// requests received so far, so the order of the replies does not depend on the computer's speed.
+/// It records every request (chunk index and prompt) and the most requests it held at once.
 struct ChunkServer {
     url: String,
     requests: std::sync::Arc<std::sync::Mutex<Vec<ChunkRequest>>>,
     peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// `answer(chunk, attempt)` gives the HTTP status and the delay in milliseconds.
-fn chunk_server(answer: fn(usize, usize) -> (u16, u64)) -> ChunkServer {
+/// `status(chunk, attempt)` gives the HTTP status. The reply waits until
+/// `ready(chunk, attempt, received)` holds, where `received` is the chunk of every request so far.
+fn chunk_server(
+    status: fn(usize, usize) -> u16,
+    ready: fn(usize, usize, &[usize]) -> bool,
+) -> ChunkServer {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -544,8 +548,11 @@ fn chunk_server(answer: fn(usize, usize) -> (u16, u64)) -> ChunkServer {
                     log.push((chunk, prompt));
                     log.iter().filter(|(c, _)| *c == chunk).count()
                 };
-                let (status, delay) = answer(chunk, attempt);
-                std::thread::sleep(std::time::Duration::from_millis(delay));
+                support::wait::wait_until(&format!("the reply to chunk {chunk}"), || {
+                    let received: Vec<_> = log.lock().unwrap().iter().map(|(c, _)| *c).collect();
+                    ready(chunk, attempt, &received)
+                });
+                let status = status(chunk, attempt);
                 active.fetch_sub(1, Ordering::SeqCst);
                 let reply = json!({ "text": format!("words of chunk {chunk} end.") }).to_string();
                 let _ = write!(
@@ -579,13 +586,25 @@ fn six_part_wav() -> Vec<u8> {
 async fn file_chunks_go_out_in_parallel_and_keep_their_order_hints_and_retries() {
     let llm = MockServer::start().await;
     return_todo(&llm).await;
-    // Chunk 2 fails once with 503 (retried), chunk 4 is refused (400, kept for reprocess); the
-    // delays make later chunks answer before earlier ones.
-    let server = chunk_server(|chunk, attempt| match (chunk, attempt) {
-        (2, 1) => (503, 50),
-        (4, 1) => (400, 50),
-        _ => (200, [600, 50, 300, 50, 200, 50][chunk.min(5)]),
-    });
+    // Chunk 2 fails once with 503 (retried), chunk 4 is refused (400, kept for reprocess).
+    let server = chunk_server(
+        |chunk, attempt| match (chunk, attempt) {
+            (2, 1) => 503,
+            (4, 1) => 400,
+            _ => 200,
+        },
+        // Nothing is answered before three requests are there at once. From then on later chunks
+        // answer before earlier ones: chunk 2 when chunk 5 has been sent, and chunk 0 when chunk
+        // 2 was sent again.
+        |chunk, attempt, received| {
+            let times = |chunk| received.iter().filter(|&&c| c == chunk).count();
+            match (chunk, attempt) {
+                (0, _) => times(2) == 2,
+                (2, 1) => times(5) > 0,
+                _ => received.len() >= 3,
+            }
+        },
+    );
     let env = IsolatedEnv::new(&server.url, &format!("{}/v1", llm.uri()));
     let wav = env.repo.join("call.wav");
     fs::write(&wav, six_part_wav()).unwrap();
@@ -620,7 +639,7 @@ async fn file_chunks_go_out_in_parallel_and_keep_their_order_hints_and_retries()
     );
 
     let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
-    assert!((2..=3).contains(&peak), "{peak} requests at once");
+    assert_eq!(peak, 3, "requests at once");
     let requests = server.requests.lock().unwrap().clone();
     let mut sent: Vec<usize> = requests.iter().map(|(c, _)| *c).collect();
     sent.sort_unstable();
@@ -754,6 +773,185 @@ async fn answer_meeting(llm: &MockServer, analysis: Value) {
         })))
         .mount(llm)
         .await;
+}
+
+/// `meeting --transcript notes.txt --no-tasks --json` with `more` arguments.
+fn summarize_notes(env: &IsolatedEnv, more: &[&str]) -> Value {
+    let args = [
+        "meeting",
+        "--transcript",
+        "notes.txt",
+        "--no-tasks",
+        "--json",
+    ];
+    json_result(env.cmd().args(args).args(more).output().unwrap())
+}
+
+/// `meeting reprocess latest --no-tasks --json` with `more` arguments.
+fn reprocess_latest(env: &IsolatedEnv, more: &[&str]) -> Output {
+    let args = ["meeting", "reprocess", "latest", "--no-tasks", "--json"];
+    env.cmd().args(args).args(more).output().unwrap()
+}
+
+/// A title given with `--title` survives a later summary; the model's own title does not, and
+/// `--title` on the reprocess replaces either.
+#[tokio::test]
+async fn a_title_the_user_gave_survives_reprocessing_until_another_is_given() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let env = meeting_environment(&llm);
+    let title_of = |result: &Value| {
+        let meeting = &result["meeting"];
+        let note = fs::read_to_string(result["markdown_path"].as_str().unwrap()).unwrap();
+        let title = meeting["title"].as_str().unwrap().to_string();
+        assert_eq!(note.lines().next().unwrap(), format!("# {title}"));
+        assert_eq!(meeting["analysis"]["title"], title);
+        title
+    };
+    let first = summarize_notes(&env, &["--title", " Weekly sync "]);
+    assert_eq!(title_of(&first), "Weekly sync");
+    for (title, expected) in [
+        (None, "Weekly sync"),
+        (Some("Paper sync"), "Paper sync"),
+        (None, "Paper sync"),
+        // An empty title hands the choice back to the model.
+        (Some(""), "Design discussion"),
+        (None, "Design discussion"),
+    ] {
+        let more: Vec<&str> = title.map_or(Vec::new(), |title| vec!["--title", title]);
+        let result = json_result(reprocess_latest(&env, &more));
+        assert_eq!(title_of(&result), expected, "after --title {title:?}");
+    }
+}
+
+/// A meeting in a repository whose approved `meetings_dir` is `minutes`, and its note there.
+fn meeting_noted_in_the_repository(llm: &MockServer) -> (IsolatedEnv, std::path::PathBuf) {
+    let env = meeting_environment(llm);
+    fs::write(
+        env.repo.join(".taskvoice.toml"),
+        "project = \"paper\"\nmeetings_dir = \"minutes\"\n",
+    )
+    .unwrap();
+    env.approve_settings_in(&env.repo);
+    let first = summarize_notes(&env, &[]);
+    let note = std::path::PathBuf::from(first["markdown_path"].as_str().unwrap());
+    let minutes = env.repo.canonicalize().unwrap().join("minutes");
+    assert_eq!(note.parent(), Some(minutes.as_path()));
+    (env, note)
+}
+
+fn withdraw_approval(env: &IsolatedEnv) {
+    let revoked = env.cmd().args(["trust", "--revoke"]).output().unwrap();
+    assert!(revoked.status.success(), "{}", stderr(&revoked));
+}
+
+/// The user's own meetings folder may contain the repository (`~/Documents`): that allows no
+/// note inside the repository.
+#[tokio::test]
+async fn an_own_folder_around_the_repository_does_not_stand_in_for_its_approval() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let (env, in_repo) = meeting_noted_in_the_repository(&llm);
+    let before = fs::read_to_string(&in_repo).unwrap();
+    withdraw_approval(&env);
+    let around = env.repo.canonicalize().unwrap();
+    let around = around.parent().unwrap();
+    let moved = json_result(
+        env.cmd()
+            .env("TASKVOICE_MEETING_DIR", around)
+            .args(["meeting", "reprocess", "latest", "--all", "--title", "New"])
+            .args(["--no-tasks", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let note = std::path::Path::new(moved["markdown_path"].as_str().unwrap());
+    assert_eq!(note.parent(), Some(around));
+    assert_eq!(fs::read_to_string(&in_repo).unwrap(), before);
+}
+
+/// A session that does not name the repository of its note, as older ones, is recognized by where
+/// the note is, for `--section` too.
+#[tokio::test]
+async fn a_section_is_refused_too_when_the_session_does_not_name_the_repository() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let (env, in_repo) = meeting_noted_in_the_repository(&llm);
+    let session = fs::read_dir(env.state_dir.join("meeting_sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("session.json"))
+        .find(|path| path.exists())
+        .unwrap();
+    let mut record: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+    assert!(record["progress"]["note_repository"].is_string());
+    record["progress"]["note_repository"] = Value::Null;
+    fs::write(&session, record.to_string()).unwrap();
+    let section = ["--all", "--section", "summary"];
+    json_result(reprocess_latest(&env, &section));
+
+    withdraw_approval(&env);
+    let before = fs::read_to_string(&in_repo).unwrap();
+    let requests = llm.received_requests().await.unwrap().len();
+    let refused = reprocess_latest(&env, &section);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("`meetings_dir` is not approved"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(llm.received_requests().await.unwrap().len(), requests);
+    assert_eq!(fs::read_to_string(&in_repo).unwrap(), before);
+}
+
+/// Once the approval of a repository's `meetings_dir` is withdrawn, a meeting whose note is there
+/// is written where a new meeting's note goes, with a warning; the note in the repository stays
+/// as it was, and `--section`, which changes a note in place, is refused.
+#[tokio::test]
+async fn a_note_leaves_the_repository_once_its_folder_is_not_approved_any_more() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let (env, in_repo) = meeting_noted_in_the_repository(&llm);
+    let minutes = in_repo.parent().unwrap();
+    let before = fs::read_to_string(&in_repo).unwrap();
+
+    // While it is approved the note stays, also from outside the project.
+    let again = json_result(reprocess_latest(&env, &["--no-project"]));
+    assert_eq!(again["markdown_path"], in_repo.to_str().unwrap());
+    let before = {
+        let now = fs::read_to_string(&in_repo).unwrap();
+        assert_ne!(now, before, "the header has no project now");
+        now
+    };
+
+    withdraw_approval(&env);
+    let requests = llm.received_requests().await.unwrap().len();
+    let refused = reprocess_latest(&env, &["--all", "--section", "summary"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("`meetings_dir` is not approved"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let moved = reprocess_latest(&env, &["--all", "-p", "paper"]);
+    let warning = stderr(&moved);
+    let moved = json_result(moved);
+    assert_eq!(llm.received_requests().await.unwrap().len(), requests + 1);
+    let elsewhere = std::path::PathBuf::from(moved["markdown_path"].as_str().unwrap());
+    let own = env.state_dir.canonicalize().unwrap().join("meetings");
+    assert!(elsewhere.starts_with(&own), "{elsewhere:?}");
+    assert!(
+        warning.contains("The note went to") && warning.contains("the earlier one stays"),
+        "{warning}"
+    );
+    assert_eq!(fs::read_to_string(&in_repo).unwrap(), before);
+    assert_eq!(fs::read_dir(minutes).unwrap().count(), 1);
+
+    // The note has its new place now: no second copy and no second warning.
+    let again = reprocess_latest(&env, &["--all"]);
+    assert!(!stderr(&again).contains("The note went to"));
+    let again = json_result(again);
+    assert_eq!(again["markdown_path"], moved["markdown_path"]);
+    assert_eq!(fs::read_dir(&own).unwrap().count(), 1);
 }
 
 #[tokio::test]

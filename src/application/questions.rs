@@ -23,7 +23,9 @@ use crate::recovery::store::{
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{Progress, RenderEnv, render_markdown_answer, render_thinking_frame};
+use crate::ui::views::{
+    Progress, RenderEnv, render_markdown_answer, render_spoken_question, render_thinking_frame,
+};
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
 use presentation::{AnswerLines, render_sources};
 use std::io::{self, Write};
@@ -58,6 +60,7 @@ pub(crate) async fn run_ask_flow(
         guard: TerminalGuard::enter(output.ui)?,
         metrics,
         providers,
+        question_shown: false,
     };
 
     let Some((ctx, question)) = ask.question(args).await? else {
@@ -92,6 +95,8 @@ struct Ask<'a> {
     guard: TerminalGuard,
     metrics: RunMetrics,
     providers: Providers,
+    /// A spoken question is on the screen already, above the frames.
+    question_shown: bool,
 }
 
 /// A spoken question's audio, ready for speech-to-text.
@@ -293,6 +298,7 @@ impl Ask<'_> {
         match stage {
             Ok(StageResult::Ready(text)) => {
                 self.metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
+                self.show_question(&text)?;
                 Ok(Some(text))
             }
             Ok(StageResult::Cancelled) => {
@@ -301,6 +307,23 @@ impl Ask<'_> {
             }
             Err(err) => Err(self.transcription_failed(ctx, &audio, err)),
         }
+    }
+
+    /// On a terminal, where the answer replaces every frame, leave a spoken question above it as
+    /// speech-to-text understood it.
+    fn show_question(&mut self, question: &str) -> anyhow::Result<()> {
+        let CaptureOutput { mode, ui, .. } = self.output;
+        if mode.json || !ui.is_tty {
+            return Ok(());
+        }
+        self.renderer.clear()?;
+        self.guard.without_raw_mode(|| {
+            for row in render_spoken_question(question, RenderEnv::current(ui)) {
+                eprintln!("{row}");
+            }
+        });
+        self.question_shown = true;
+        Ok(())
     }
 
     /// Speech-to-text failed: a question recorded now is saved under `failed/` for
@@ -353,9 +376,10 @@ impl Ask<'_> {
         let started = Instant::now();
         let mut tick = 0usize;
 
+        let asked = (!self.question_shown).then_some(question);
         let initial = render_thinking_frame(
             Progress::start(&cfg.llm.model),
-            question,
+            asked,
             &scope_label,
             RenderEnv::current(ui),
         );
@@ -408,7 +432,7 @@ impl Ask<'_> {
                     }
                     if ui.animations && !lines.started() {
                         tick = tick.wrapping_add(1);
-                        let frame = render_thinking_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, question, &scope_label, RenderEnv::current(ui));
+                        let frame = render_thinking_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, asked, &scope_label, RenderEnv::current(ui));
                         let _ = self.renderer.render(&frame);
                     }
                 }

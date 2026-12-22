@@ -36,6 +36,9 @@ const ENTRY_SUFFIX: &str = ".inbox.json";
 /// File name suffix of an entry `taskvoice import` wrote but has not published yet.
 const STAGED_SUFFIX: &str = ".inbox.json.importing";
 
+/// How the note on the new tasks of an agent's session starts; its name and time follow.
+pub(crate) const SOURCE_NOTE: &str = "source: ";
+
 /// Where an inbox entry came from. A source this version does not know (a newer version wrote
 /// it) is kept as [`InboxSource::Other`] and shown as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +102,8 @@ pub struct TargetState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxPayload {
     pub source: InboxSource,
-    /// The words, shown as the preview and in Review.
+    /// The words, shown as the preview and in Review; for an agent's session, of which no words
+    /// are kept, its name (`Claude Code session`).
     pub transcript: String,
     /// What the model proposed, with every existing task pinned to its UUID; `None` when the
     /// words were not structured yet (the model was unavailable, or an import), which opening

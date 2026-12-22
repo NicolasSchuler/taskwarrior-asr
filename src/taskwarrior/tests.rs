@@ -281,15 +281,24 @@ fn identifier_validation_canonicalizes_uuids_and_blocks_injection() {
 }
 
 #[test]
-fn format_due_pill_covers_relative_days_and_clock_times() {
+fn a_due_date_always_names_the_day() {
     let now = Local
         .with_ymd_and_hms(2026, 12, 6, 10, 0, 0)
         .single()
         .unwrap();
-    assert_eq!(format_due_pill("2026-12-06T23:59:59", now), "Today");
-    assert_eq!(format_due_pill("2026-12-06T15:30:00", now), "Today 15:30");
-    assert_eq!(format_due_pill("2026-12-07T23:59:59", now), "Tomorrow");
-    assert_eq!(format_due_pill("2026-12-05T23:59:59", now), "Yesterday");
+    assert_eq!(
+        format_due_pill("2026-12-06T23:59:59", now),
+        "Sun Dec 06 · today"
+    );
+    assert_eq!(
+        format_due_pill("2026-12-06T15:30:00", now),
+        "Sun Dec 06 15:30 · today"
+    );
+    assert_eq!(format_due_pill("2026-12-07", now), "Mon Dec 07 · tomorrow");
+    assert_eq!(
+        format_due_pill("2026-12-05T23:59:59", now),
+        "Sat Dec 05 · yesterday"
+    );
     assert_eq!(
         format_due_pill("2026-12-11T23:59:59", now),
         "Fri Dec 11 · in 5d"
@@ -298,39 +307,11 @@ fn format_due_pill_covers_relative_days_and_clock_times() {
         format_due_pill("2026-12-03T23:59:59", now),
         "Thu Dec 03 · 3d ago"
     );
-}
-
-#[test]
-fn dated_due_pill_always_names_the_day() {
-    let now = Local
-        .with_ymd_and_hms(2026, 12, 6, 10, 0, 0)
-        .single()
-        .unwrap();
     assert_eq!(
-        format_dated_due_pill("2026-12-06T23:59:59", now),
-        "Sun Dec 06 · today"
+        format_due_pill("2028-01-07", now),
+        "Fri Jan 07 2028 · in 397d"
     );
-    assert_eq!(
-        format_dated_due_pill("2026-12-06T15:30:00", now),
-        "Sun Dec 06 15:30 · today"
-    );
-    assert_eq!(
-        format_dated_due_pill("2026-12-07", now),
-        "Mon Dec 07 · tomorrow"
-    );
-    assert_eq!(
-        format_dated_due_pill("2026-12-05T23:59:59", now),
-        "Sat Dec 05 · yesterday"
-    );
-    assert_eq!(
-        format_dated_due_pill("2026-12-11T23:59:59", now),
-        format_due_pill("2026-12-11T23:59:59", now)
-    );
-    assert_eq!(
-        format_dated_due_pill("2026-12-03T23:59:59", now),
-        "Thu Dec 03 · 3d ago"
-    );
-    assert_eq!(format_dated_due_pill("someday", now), "someday");
+    assert_eq!(format_due_pill("someday", now), "someday");
 }
 
 #[test]

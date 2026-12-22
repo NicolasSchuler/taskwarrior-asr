@@ -282,7 +282,7 @@ async fn harvest(
     }
     let queued = items.len();
     let origin = capture_origin(&ctx, cwd, None, Local::now().fixed_offset());
-    let label = format!("From a {agent} session");
+    let label = format!("{agent} session");
     let path = queue(QueueRequest {
         state_dir,
         origin: &origin,

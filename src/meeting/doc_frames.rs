@@ -16,7 +16,7 @@ use super::presentation::{
 use super::store::{MeetingRecord, MeetingStatus, format_offset_ts};
 use crate::llm::MeetingAnalysis;
 use crate::ui::views::doc_frames::{COLS, Cast, FRAME_SECS, env, push_speech};
-use crate::ui::views::{Progress, RenderEnv, responsive_waveform_width};
+use crate::ui::views::{CaptureInput, Progress, RenderEnv, responsive_waveform_width};
 use crate::ui::waveform::WaveformMeter;
 
 /// The picture's height: the command, the summary card and the room it needs.
@@ -154,7 +154,14 @@ fn meeting_cast() -> Cast {
             elapsed: Duration::from_secs_f64(tick as f64 * FRAME_SECS),
         };
         let done = if tick < 8 { 12 } else { 13 };
-        let rows = render_meeting_transcribing_frame(progress, done, 13, Some(REPO), env());
+        let rows = render_meeting_transcribing_frame(
+            progress,
+            done,
+            13,
+            CaptureInput::Microphone,
+            Some(REPO),
+            env(),
+        );
         cast.frame(FRAME_SECS, &rows);
     }
     for tick in 0..20 {
@@ -163,7 +170,13 @@ fn meeting_cast() -> Cast {
             model: "qwen3-8b",
             elapsed: Duration::from_secs_f64(tick as f64 * FRAME_SECS),
         };
-        let rows = render_meeting_summarizing_frame(progress, words + 230, Some(REPO), env());
+        let rows = render_meeting_summarizing_frame(
+            progress,
+            words + 230,
+            CaptureInput::Microphone,
+            Some(REPO),
+            env(),
+        );
         cast.frame(FRAME_SECS, &rows);
     }
     cast.clear(FRAME_SECS);

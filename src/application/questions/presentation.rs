@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
+use chrono::Local;
+
 use crate::qa::citations::{QaSource, SentSources, mark_line};
 use crate::qa::{AnswerEvent, QaAnswer, Retrieval};
+use crate::taskwarrior::format_due_pill;
 use crate::ui::views::{RenderEnv, Run, flow, plain, render_answer_header, render_answer_line};
 use crate::ui::{sanitize_display_text, style};
 
@@ -190,8 +193,9 @@ fn facts(source: &QaSource, full: bool) -> String {
             None => kind.to_string(),
         },
     }];
-    if let Some(due) = day(&source.due) {
-        parts.push(format!("due {due}"));
+    if let Some(due) = &source.due {
+        let due = format_due_pill(due, Local::now());
+        parts.push(format!("due:{}", sanitize_display_text(&due)));
     }
     if full {
         if let Some(project) = &source.project {

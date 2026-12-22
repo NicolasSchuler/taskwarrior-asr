@@ -17,6 +17,8 @@ You can use one server for both roles or choose different providers. [Check what
 
 > **If you’re changing servers**, editing `base_url` alone keeps existing credentials. Before making a request, remove or replace `api_key` and `api_key_env` for that server and [check environment overrides](configuration.md#api-keys).
 
+The quickest way is `taskvoice init`: choose typed text only, and it asks for the language model alone. To edit the file yourself instead:
+
 1. Open or [create your config file](configuration.md#create-or-edit-the-file). If it already has an `[llm]` section, edit that section in place.
 
 2. Set the server’s [base URL](#what-base_url-means) and model. Replace `YOUR_SERVER` with the host and optional port, and `LLM_MODEL` with the model ID your server lists.
@@ -35,7 +37,7 @@ You can use one server for both roles or choose different providers. [Check what
    taskvoice text "Email the reviewers by Friday."
    ```
 
-5. Look for a task with a due date in [Review](capture.md#the-review-screen). To leave without saving, press <kbd>Esc</kbd>, wait for the discard prompt and press <kbd>Esc</kbd> again. If taskvoice shows a warning and uses your original sentence, [check the model’s JSON](#reasoning-models-and-json).
+5. Look for a task with a due date in [Review](capture.md#the-review-screen). To leave without saving, press <kbd>Esc</kbd>, then <kbd>y</kbd>. If taskvoice shows a warning and uses your original sentence, [check the model’s JSON](#reasoning-models-and-json).
 
 For voice capture, use the [setup wizard](getting-started.md#run-the-setup-wizard) with one of the configurations below. With only `[llm]` set up, `taskvoice doctor` checks the language model and marks speech-to-text as not set up, without failing.
 
@@ -221,7 +223,7 @@ If the JSON check fails or captures are slow, try one of these changes in the ex
    response_format = "json_schema"
    ```
 
-   With it on, structuring and meeting requests also carry `max_tokens`, set well above any reply the prompt can ask for (4,096 to 16,384 tokens), so a model that repeats itself stops early. A reply cut off at that bound is requested once more without it. A server that answers 400 or 422 is asked again without `max_tokens`, then without `response_format`, and taskvoice remembers that until the command ends. Some reasoning models think less well when the output is constrained, so it is off by default.
+   With it on, structuring and meeting requests also carry `max_tokens`, set well above any reply the prompt can ask for, so a model that repeats itself stops early. A server that refuses either field is asked again without it. Some reasoning models think less well when the output is constrained, so it is off by default.
 
 4. If none of this helps, try a different `llm.model`.
 
@@ -276,7 +278,7 @@ top_p = 0.9
 
 ## Switch servers or models
 
-1. Run `taskvoice init` again, or edit the file directly. The wizard asks before rewriting the file and drops its comments.
+1. Run `taskvoice init` again, or edit the file directly.
 2. [Check the credentials](configuration.md#api-keys) before testing. A manual URL change keeps the old key settings. Environment overrides can also supply a key after the wizard clears one.
 3. For voice, test both servers. For text only, [try a short sentence](#text-only-setup).
 

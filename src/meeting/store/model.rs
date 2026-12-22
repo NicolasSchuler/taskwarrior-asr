@@ -118,6 +118,8 @@ pub struct MeetingProgress {
     /// Confine notes selected by repository configuration on later reprocessing too.
     pub note_repository: Option<PathBuf>,
     pub explicit_note: bool,
+    /// The title came from `--title`, so a later summary keeps it. Not set by 0.1.1.
+    pub explicit_title: bool,
     /// A later successful transcription cannot undo a shortened recording.
     pub recording_warning: Option<String>,
 }
@@ -136,7 +138,8 @@ pub struct MeetingRecord {
     pub created_at: DateTime<Utc>,
     /// Last time the session was saved.
     pub updated_at: DateTime<Utc>,
-    /// `--title`, or a dated placeholder until the LLM summary replaces it with its own title.
+    /// `--title`, which stays (see [`MeetingProgress::explicit_title`]), or a dated placeholder
+    /// until the LLM summary replaces it with its own title.
     pub title: String,
     /// Project the meeting was captured in; scopes `meeting list/show/delete` unless `--all`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

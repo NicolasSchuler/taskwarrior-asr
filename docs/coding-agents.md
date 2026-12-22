@@ -36,9 +36,9 @@ Each method starts `taskvoice mcp` as a local process communicating over standar
 - `--apply` changes nothing when the agent already runs taskvoice's server, and refuses to replace a different server named `taskvoice`: remove or rename it first. Running it again is safe.
 - A JSON file keeps its comments, order and other entries; the previous version is saved next to it as `FILE.taskvoice.bak`.
 - If the agent's command is not installed, `--apply` stops and prints the command to run yourself.
-- `install claude` also prints an optional allowlist for the read-only tools and a `SessionStart` hook that adds `taskvoice context` to each session; `install agy` prints the Antigravity allowlist. Both print lines for your `AGENTS.md`.
+- `install claude` also prints an optional allowlist for the read-only task tools and a `SessionStart` hook that adds `taskvoice context` to each session; `install agy` prints the Antigravity allowlist. The allowlists leave out `list_meetings` and `get_meeting`, so the agent asks before it reads your meetings. Both print lines for your `AGENTS.md`.
 
-Formats and commands were checked against each agent's documentation in December 2026 ([Claude Code](https://code.claude.com/docs/en/mcp), [Codex](https://learn.chatgpt.com/docs/extend/mcp), [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/), [Antigravity](https://antigravity.google/docs/mcp), [Cursor](https://docs.grok.com/build/agents-window/mcp), [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration), [Zed](https://zed.dev/docs/ai/mcp), [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)). **The project's tests use fake agent commands and temporary files; none of these setups has been tried with the real agent.**
+Formats and commands were checked against each agent's documentation in December 2026 ([Claude Code](https://code.claude.com/docs/en/mcp), [Codex](https://learn.chatgpt.com/docs/extend/mcp), [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/), [Antigravity](https://antigravity.google/docs/mcp), [Cursor](https://cursor.com/docs/mcp), [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration), [Zed](https://zed.dev/docs/ai/mcp), [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)). **The project's tests use fake agent commands and temporary files; none of these setups has been tried with the real agent.**
 
 ### Claude Code plugin
 
@@ -200,7 +200,7 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 
 - **Repository files.** [Markdown sync](projects.md#file-and-path-rules) requires a matching repository project. Explicitly global additions skip it. `synced_markdown` is the path written, or `null` when sync is off or skipped. When writing the file fails, the change is still saved and the result has a `sync_warning` saying why.
 - **No inbox tag.** `behavior.inbox_tag` is never added to tasks or findings created through MCP.
-- **Order and speed.** The server answers calls one at a time, in the order they arrive, so two writes never overlap and a read sent after a write sees it. It remembers each folder's Git repository, branch and commit between calls and checks a few files to see that they are unchanged. It runs `git` again after a commit, a branch switch, a repository created or removed, or one minute. `.taskvoice.toml` is read on every call.
+- **Order and speed.** The server answers calls one at a time, in the order they arrive, so two writes never overlap and a read sent after a write sees it. It remembers each folder's Git repository between calls and notices a commit, a branch switch or a change to `.taskvoice.toml`.
 
 ## Keep what a session found
 
@@ -222,7 +222,7 @@ When a session ends, the hook returns at once and a background process does the 
 - It reads at most the last 4 MB of the agent's transcript and keeps the newest messages you and the agent wrote, up to `agents.harvest_max_chars` characters (12,000 by default). Tool calls, tool output, the agent's reasoning, context the agent inserted and a subagent's messages are left out.
 - Known forms of keys and passwords are replaced by `[redacted]`: the value after a name such as `password`, `api_key`, `DB_PASS` or `--token`, quoted or not; `Authorization` and `Cookie` headers; a password in a URL (`postgres://user:pass@host`); private key blocks; and keys that look like one, such as `sk-…`, `ghp_…` or a long random string. This is a list of known forms, and no such list is complete: a key or password in a form it doesn't know, such as one written in ordinary prose ("the password is hunter2", "log in with hunter2"), is sent as written. Don't type secrets into a session you harvest.
 - It sends that text to your LLM the way a capture is sent, with the project's open tasks, and asks only for findings and follow-up tasks worth keeping.
-- It queues new findings and tasks in the inbox as `From a Claude Code session`; a proposal to complete or change an existing task is left out. An empty or unhelpful session queues nothing.
+- It queues new findings and tasks in the inbox as `Claude Code session`, and each task you save gets the note `source: Claude Code session` with the date and time; a proposal to complete or change an existing task is left out. An empty or unhelpful session queues nothing.
 - Every step and problem goes to `worker.log` in the state directory, never to the agent's screen, and never with the conversation or the proposals.
 
 Neither agent promises that its transcript format stays the same, so a later version of an agent may leave `harvest` with nothing to read until taskvoice follows it.

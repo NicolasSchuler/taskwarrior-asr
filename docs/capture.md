@@ -56,7 +56,7 @@ Set `audio.stop_after_silence_secs` (for example `3`) to end a recording by itse
 
 - It starts counting only after it heard speech, so thinking before you speak never ends a recording.
 - Quiet means close to your room's own background level, so a soft voice keeps the recording going. In a room about as loud as your voice it never stops by itself.
-- For the last seconds the key hints are replaced by `Stopping in 3s`; speaking again, or pausing with <kbd>Space</kbd>, starts the count over.
+- For the last seconds the key hints are replaced by a countdown such as `Stopping in 2s`; speaking again, or pausing with <kbd>Space</kbd>, starts the count over.
 - It applies to `taskvoice`, `record` and the hotkey (which then stops without a second press). Spoken `ask` questions and meetings ignore it.
 
 ## Capture typed or piped text
@@ -186,7 +186,7 @@ Here too, if your edit corrected a misheard name or term, press <kbd>m</kbd> to 
 
 The model can change only tasks included in the prompt it received. The same restriction applies to a repaired reply. In the editor you can target any open task in the current Review snapshot. taskvoice resolves a working ID to its UUID before confirmation, so renumbering cannot redirect the action. It checks the task status and project again before writing.
 
-If the draft has an invalid target or another error, Review shows the problem and keeps the draft file so your edits are not lost.
+If the draft has a mistake, such as a missing quote or an invalid target, Review says what is wrong, for syntax with the line and column, and keeps your draft. Press <kbd>e</kbd> again to open that draft and correct it. If you changed cards in between, the corrected draft replaces those changes; <kbd>u</kbd> brings them back. To give a draft up and start again from the cards, save it empty.
 
 ### Re-record
 
@@ -259,7 +259,10 @@ task +inbox list
 
 ## Review captures later: the inbox
 
-The inbox holds captures that nothing has written to Taskwarrior yet, until you review them. The [global hotkey](integrations.md#global-hotkey) puts captures there in inbox mode: set `behavior.hotkey_inbox = true` in your config file, or press `taskvoice toggle --inbox` for one capture (`--no-inbox` overrides the setting the other way). The hotkey still records, transcribes and asks the model, then queues the proposals, a spoken "done" included. The notification says how many proposals for which project wait. If the model is unavailable, the words wait unstructured, and opening them asks the model then. [`taskvoice import DIR`](integrations.md#import-recordings-from-a-synced-folder) queues recordings from a folder, such as your phone's synced voice memos, the same way: transcribed, not structured yet.
+The inbox holds captures that nothing has written to Taskwarrior yet, until you review them. Two things put captures there:
+
+- **The [global hotkey](integrations.md#global-hotkey) in inbox mode.** Set `behavior.hotkey_inbox = true` in your config file, or run `taskvoice toggle --inbox` for one capture (`--no-inbox` overrides the setting the other way). The hotkey still records, transcribes and asks the model, then queues the proposals, a spoken "done" included, and a notification says how many wait. If the model is unavailable, the words wait unstructured, and opening them asks the model then.
+- **[`taskvoice import DIR`](integrations.md#import-recordings-from-a-synced-folder)** queues recordings from a folder, such as your phone's synced voice memos: transcribed, not structured yet.
 
 List what waits, oldest first, with when it was said, the project, where it came from and the start of the words:
 
@@ -280,7 +283,12 @@ taskvoice inbox --list
 
 Here `taskvoice import -p paper` queued two phone recordings for the `paper` project. Their words are transcribed but not structured yet.
 
-`taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in, with relative dates such as "tomorrow" counted from when you spoke. The rest keep waiting. If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number. Confirming writes the capture and removes it from the inbox; leaving Review with <kbd>Esc</kbd> and <kbd>y</kbd>, or closing the terminal, keeps it there. `taskvoice inbox NAME --drop` discards one (without a name it asks first).
+`taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in. The rest keep waiting.
+
+- Relative dates such as "tomorrow" count from when you spoke.
+- If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number.
+- Confirming writes the capture and removes it from the inbox. Leaving Review with <kbd>Esc</kbd> and <kbd>y</kbd>, or closing the terminal, keeps it there.
+- `taskvoice inbox NAME --drop` discards one (without a name it asks first).
 
 The inbox opens only in Review: it needs a terminal and refuses `--yes`. Only one inbox or `retry` opens a capture at a time; a second one waits. `taskvoice status` counts the captures waiting. The inbox is not the [inbox tag](#captures-without-review), which marks tasks that reached Taskwarrior without Review.
 

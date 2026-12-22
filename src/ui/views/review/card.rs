@@ -6,7 +6,7 @@ use chrono::{DateTime, Local};
 use super::super::stepper::Paint;
 use super::super::text::{Run, flow};
 use crate::domain::{CommitOptions, ItemKind, Operation, Priority, StructuredItem};
-use crate::taskwarrior::{format_dated_due_pill, preview_operation};
+use crate::taskwarrior::{format_due_pill, preview_operation};
 use crate::ui::{sanitize_display_text, style};
 
 /// Where a card's text starts, after the pointer and the kind badge; its rows wrap back to here.
@@ -259,7 +259,7 @@ fn shown_project(item: &StructuredItem, opts: &CommitOptions) -> Option<String> 
 
 /// A date pill's text without the distance (`Fri Dec 25`), for the old side of a change.
 fn date_only(raw: &str, now: DateTime<Local>) -> String {
-    let pill = format_dated_due_pill(raw, now);
+    let pill = format_due_pill(raw, now);
     let date = pill.split(" · ").next().unwrap_or(&pill);
     sanitize_display_text(date)
 }
@@ -272,7 +272,7 @@ fn date_text(
 ) -> Option<String> {
     let shown = |raw: &str| match raw {
         "" => "(clear)".to_string(),
-        raw => sanitize_display_text(&format_dated_due_pill(raw, now)),
+        raw => sanitize_display_text(&format_due_pill(raw, now)),
     };
     match before {
         Some(old) if old != current => {

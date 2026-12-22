@@ -39,7 +39,7 @@ This recording is simulated: taskvoice's own screens, drawn with made-up sound, 
 - The recording is split into chunks of about `meeting.chunk_secs` each. When the microphone sample rate or configured chunk length would require too much memory, taskvoice uses shorter chunks.
 - taskvoice limits how much audio waits in memory for the disk writer. If the writer falls too far behind, recording stops early. taskvoice sends the last partial chunk to the writer, lets it finish saving the queued audio and warns you about the early stop. Check that the summary covers the end of the meeting.
 - While `meeting.live_transcribe` is on (the default), each finished chunk is transcribed in the background as you talk, so little is left to do when you stop.
-- Each chunk goes to the server with your vocabulary, the attendees and the last 220 characters of the chunk before it, so a sentence cut at the boundary and names said earlier carry over. While you record, chunks go one after the other. What is left when you stop, a `--file` and a reprocess go out up to `meeting.asr_concurrency` at a time (default 2). A chunk whose predecessor is still at the server goes without that text rather than with older text, so two at a time leave one chunk of a long file without it, and a file of two chunks still goes one after the other. A chunk sent behind another gets that one's time on top of its own, so a server that works through requests one at a time does not run into the limit. Set `meeting.asr_concurrency = 1` if your server cannot hold two requests at once. `asr.command` always runs one chunk at a time.
+- Each chunk goes to the server with your vocabulary, the attendees and the end of the chunk before it, so a sentence cut at the boundary and names said earlier carry over. While you record, chunks go one after the other. What is left when you stop, a `--file` and a reprocess go out up to `meeting.asr_concurrency` at a time (default 2). Set `meeting.asr_concurrency = 1` if your server cannot hold two requests at once. `asr.command` always runs one chunk at a time.
 - taskvoice removes chunk audio after saving a complete transcript unless you set `meeting.keep_audio` or `--keep-audio`. If removal fails, taskvoice warns you and keeps the file associated with its transcript so it will not be transcribed twice.
 - If transcription fails or all the audio is silent, saved chunks stay on disk. `meeting reprocess` can retry a failed transcription when the audio is still there. A missing chunk or audio that could not be encoded or written cannot be recovered from the session.
 - A live recording stops by itself at `meeting.max_duration_secs` (`0` means no limit). WAV files passed with `--file` are checked against the same limit.
@@ -93,7 +93,7 @@ taskvoice splits WAV files into chunks and checks them against `meeting.max_dura
 
 The header includes the title, date, meeting ID and available details such as project, duration and attendees. Below it you’ll find a summary, decisions, discussion topics, actions and findings, open questions, timestamped bookmarks and the full transcript. Empty sections are omitted. For a long meeting, taskvoice summarizes sections first and then combines them.
 
-The actions tell what was discussed from what you saved. Until you save tasks, a line says none were saved. Once you do, taskvoice rewrites only that section: each action says which task it became (`saved as task 12`) or `not saved`, and tasks you changed in Review are listed below them. If you renamed or removed that section, taskvoice leaves the file alone and says why. Task numbers are Taskwarrior’s IDs at the time; they change as tasks are completed.
+The actions tell what was discussed from what you saved. Until you save tasks, a line says none were saved. Once you do, taskvoice rewrites only that section: each action says which task it became (`saved as task 12`) or `not saved`, a finding shows the start of its UUID instead of a number, and tasks you changed in Review are listed below them. If you renamed or removed that section, taskvoice leaves the file alone and says why. Task numbers are Taskwarrior’s IDs at the time; they change as tasks are completed.
 
 A decision starts with the time in the recording it was made, such as `` `[12:30]` ``, when the transcript marks that time: a recording marks the start and end of each chunk, a transcript file can carry its own `[mm:ss]` or `[h:mm:ss]` marks, and bookmarks count too. taskvoice keeps a time from the LLM only if the transcript or a bookmark shows it, so a decision never points to a time that was guessed. With `--json` the times are in `analysis.decision_times`, in seconds, `null` for a decision without one.
 
@@ -208,6 +208,8 @@ taskvoice meeting reprocess MEETING_ID -i "focus on action items"
 
 - After task creation, reprocessing skips further task writes even if Taskwarrior returned no UUID. **`--recommit` can create duplicates.** Check [the previous outcome](#when-writing-tasks-fails) before using it.
 - Reprocessing normally keeps the original project, including a global meeting.
+- A title you gave with `--title` stays. Pass `--title` again to change it, or `--title ""` to let the LLM choose one.
+- If the repository's `meetings_dir` is not [approved](projects.md#approve-text-for-your-models) any more, the note goes where a new meeting's would and a warning names the folder. The earlier note stays in the repository as it was.
 - If the LLM fails while reprocessing a meeting that already has a summary, taskvoice keeps the existing summary and file. `-i` adds [instructions](configuration.md#custom-instructions) for the summary.
 
 ### Rewrite one section and keep your edits
@@ -218,7 +220,7 @@ taskvoice meeting reprocess MEETING_ID -i "focus on action items"
 taskvoice meeting reprocess MEETING_ID --section decisions
 ```
 
-taskvoice refuses, before it asks the LLM, when the section is no longer clear: the header no longer names the meeting, the heading appears twice, or a section that had content has lost its heading. It also refuses while audio is untranscribed, before the meeting has a summary, and with `-p` or `--no-project`, because those would change the other sections or the header. If the LLM fails, nothing changes. The JSON output adds `section`.
+taskvoice refuses, before it asks the LLM, when the section is no longer clear: the header no longer names the meeting, the heading appears twice, or a section that had content has lost its heading. It also refuses while audio is untranscribed, before the meeting has a summary, and with `-p` or `--no-project`, because those would change the other sections or the header. A note in a repository whose `meetings_dir` is no longer approved is refused too. If the LLM fails, nothing changes. The JSON output adds `section`.
 
 ### Share a meeting
 

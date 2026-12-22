@@ -58,6 +58,9 @@ pub(super) fn confirm_plain_commit(
     {
         eprintln!("  {fix}");
     }
+    if let Some(source) = request.extras.proposed_from {
+        eprintln!("Proposed from: {}", sanitize_display_text(source));
+    }
     if let Some(clipboard) = request.extras.clipboard {
         eprintln!("Clipboard: {}", sanitize_display_text(clipboard));
     }
