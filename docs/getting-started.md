@@ -42,6 +42,23 @@ Download the archive or package for your platform from [GitHub Releases](https:/
 - **Fedora, RHEL or openSUSE (`.rpm`):** `sudo dnf install ./taskvoice-VERSION-1.ARCH.rpm` (or `sudo zypper install ./taskvoice-VERSION-1.ARCH.rpm` on openSUSE).
 - **Tarballs (`.tar.gz`):** extract `taskvoice` onto your `PATH` and [install Taskwarrior](#install-taskwarrior) if needed.
 
+Optional: check that a file was built by this repository's release workflow. This needs the [GitHub CLI](https://cli.github.com/). Replace `FILE` with the name of the archive or package you downloaded.
+
+```bash
+gh attestation verify FILE --repo NicolasSchuler/taskwarrior-asr
+```
+
+#### macOS blocks the downloaded binary
+
+The macOS binaries aren't notarized by Apple. If a browser downloaded the tarball, macOS refuses to run `taskvoice` and says it can't verify the developer. Homebrew and Cargo installs aren't affected.
+
+1. Check the archive against `SHA256SUMS`, and optionally with `gh attestation verify` as above.
+2. In the folder you extracted, remove the quarantine flag from the binary.
+
+   ```bash
+   xattr -d com.apple.quarantine taskvoice
+   ```
+
 ### Cargo or `cargo-binstall`
 
 Install [Taskwarrior](#install-taskwarrior) first. On Linux, compiling from source also needs the C/ALSA headers from [Build taskvoice](#build-taskvoice); `cargo-binstall` downloads the prebuilt release binary instead.

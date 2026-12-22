@@ -155,6 +155,20 @@ jobs:
         if: matrix.package_linux
         run: python3 scripts/check_glibc.py target/release/taskvoice
 
+      - name: Sign and notarize macOS binaries (skipped without Apple secrets)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: >-
+          bash scripts/macos-sign-notarize.sh
+          target/release/taskvoice
+          target/x86_64-apple-darwin/release/taskvoice
+
       - name: Package release archives
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
