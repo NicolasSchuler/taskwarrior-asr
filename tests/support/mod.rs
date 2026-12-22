@@ -118,6 +118,12 @@ record_metrics = true
             taskrc,
             taskdata,
         };
+        // A store in use, as for anyone who runs taskvoice: Taskwarrior 3 creates its database
+        // on first use, and reads that run side by side while it does may be repeated once,
+        // which would change the counts of `task` calls tests assert.
+        if task_installed() {
+            env.task(&["count"]);
+        }
         // The repository's `.taskvoice.toml` text for models is approved, as after
         // `taskvoice trust`; tests about approval revoke it first.
         let trusted = env.cmd().args(["--yes", "trust"]).output().unwrap();
@@ -265,8 +271,9 @@ pub enum RejectOn {
 
 impl IsolatedEnv {
     /// A `task` stand-in for `TASKVOICE_TASK_BIN`: it rejects (exit 1, printing `message` on the
-    /// chosen stream) any write whose arguments contain `needle`, and otherwise runs the real
-    /// `task` in this environment's isolated database.
+    /// chosen stream) any write whose arguments, or for `task import` whose JSON on standard
+    /// input, contain `needle`, and otherwise runs the real `task` in this environment's
+    /// isolated database.
     #[cfg(unix)]
     pub fn task_rejecting(&self, needle: &str, message: &str, stream: RejectOn) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -283,7 +290,7 @@ impl IsolatedEnv {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"{message}\"{redirect}; exit 1 ;;\n  esac\ndone\nexec \"{real}\" \"$@\"\n"
+                "#!/bin/sh\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\nfor arg in \"$@\" \"$input\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"{message}\"{redirect}; exit 1 ;;\n  esac\ndone\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | \"{real}\" \"$@\"; exit $?; fi\nexec \"{real}\" \"$@\"\n"
             ),
         )
         .unwrap();

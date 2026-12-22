@@ -173,7 +173,7 @@ async fn a_failed_summary_is_never_logged_as_a_finding_or_allowed_to_block_recov
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_successful_receipt_without_uuid_still_prevents_automatic_recommit() {
+async fn a_successful_write_that_cannot_be_read_back_still_prevents_automatic_recommit() {
     use std::os::unix::fs::PermissionsExt;
     let llm = MockServer::start().await;
     return_todo(&llm).await;
@@ -184,7 +184,7 @@ async fn a_successful_receipt_without_uuid_still_prevents_automatic_recommit() {
         r#"#!/bin/sh
 for arg do
     case "$arg" in
-      add) echo add >> calls; exit 0 ;;
+      import) cat >/dev/null; echo import >> calls; exit 0 ;;
       export) echo '[]'; exit 0 ;;
     esac
 done
@@ -204,7 +204,13 @@ exit 0
     assert_eq!(first["meeting"]["committed_task_count"], 1);
     assert!(first["committed_batch"]["items"][0].get("undo").is_none());
     assert_eq!(first["committed_batch"]["undo_available"], false);
-    assert_eq!(first["meeting"]["committed_uuids"], json!([]));
+    // Taskvoice chooses the UUID of an imported task, so it is known even
+    // when Taskwarrior's answer names nothing and the read-back finds nothing.
+    assert_eq!(
+        first["meeting"]["committed_uuids"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
     let second = json_result(
         env.cmd()
             .env("PATH", path)
@@ -213,7 +219,10 @@ exit 0
             .unwrap(),
     );
     assert!(second["committed_batch"].is_null(), "{second}");
-    assert_eq!(fs::read_to_string(env.repo.join("calls")).unwrap(), "add\n");
+    assert_eq!(
+        fs::read_to_string(env.repo.join("calls")).unwrap(),
+        "import\n"
+    );
 }
 
 #[cfg(unix)]
@@ -232,8 +241,9 @@ async fn a_running_reprocess_excludes_a_second_write_and_deletion() {
         r#"#!/bin/sh
 for arg do
     case "$arg" in
-      add)
-        echo add >> calls
+      import)
+        cat >/dev/null
+        echo import >> calls
         i=0
         while [ ! -f release ] && [ "$i" -lt 200 ]; do
           sleep .05
@@ -287,7 +297,10 @@ exit 0
     }
     assert_eq!(result["meeting"]["committed_task_count"], 1);
     assert_eq!(result["meeting"]["progress"]["commit_pending"], false);
-    assert_eq!(fs::read_to_string(env.repo.join("calls")).unwrap(), "add\n");
+    assert_eq!(
+        fs::read_to_string(env.repo.join("calls")).unwrap(),
+        "import\n"
+    );
     assert!(during.markdown_path.unwrap().is_file());
 }
 

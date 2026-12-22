@@ -2059,6 +2059,10 @@ mod tests {
             )
             .unwrap();
             self.tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+            // Create the store, as for someone who uses Taskwarrior: reads of a store being
+            // created may run twice (`retry_alone`), which would change the counted calls.
+            self.tw.check_ready().unwrap();
+            self.tw.reset_call_count();
         }
 
         /// Replace `task` with a shell script.
@@ -2264,7 +2268,7 @@ mod tests {
         let wrapper = harness.state().join("task-rejecting");
         fs::write(
             &wrapper,
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Book the train\"*) echo \"Task 2 'Book the train' is locked by policy.\"; exit 1 ;;\n  esac\ndone\nexec task \"$@\"\n",
+            "#!/bin/sh\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"Book the train\"*) echo \"Task 2 'Book the train' is locked by policy.\"; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | task \"$@\"; exit $?; fi\nexec task \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
@@ -2395,14 +2399,16 @@ mod tests {
         let refuse_all = format!(
             "#!/bin/sh\ncat >/dev/null\necho \"refused: clashes with '{TITLE}'\"\nexit 1\n"
         );
+        // A new task reaches on-add hooks with its annotations, the transcript among them,
+        // which mentions the venue too: refuse by the title alone.
         let refuse_venue = format!(
-            "#!/bin/sh\nread -r task\ncase \"$task\" in *venue*) echo \"refused: clashes with '{TITLE}'\"; exit 1;; esac\necho \"$task\"\n"
+            "#!/bin/sh\nread -r task\ncase \"$task\" in *'Book the venue'*) echo \"refused: clashes with '{TITLE}'\"; exit 1;; esac\necho \"$task\"\n"
         );
         let failing_sync = format!(
             "#!/bin/sh\nif [ -n \"$(cat)\" ]; then echo \"sync failed for '{TITLE}'\"; exit 1; fi\nexit 0\n"
         );
         // After the write, every read fails: the outcome cannot be checked.
-        let unreadable_after_write = "#!/bin/sh\ndir=$(dirname \"$0\")\nfor arg in \"$@\"; do\n  if [ \"$arg\" = add ]; then task \"$@\"; status=$?; touch \"$dir/written\"; exit $status; fi\n  if [ \"$arg\" = export ] && [ -e \"$dir/written\" ]; then echo \"database locked\" >&2; exit 1; fi\ndone\nexec task \"$@\"\n";
+        let unreadable_after_write = "#!/bin/sh\ndir=$(dirname \"$0\")\nfor arg in \"$@\"; do\n  if [ \"$arg\" = import ]; then task \"$@\"; status=$?; touch \"$dir/written\"; exit $status; fi\n  if [ \"$arg\" = export ] && [ -e \"$dir/written\" ]; then echo \"database locked\" >&2; exit 1; fi\ndone\nexec task \"$@\"\n";
         let cases = [
             (
                 "rejected",

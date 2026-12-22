@@ -221,27 +221,6 @@ fn finding_routes_to_log_without_priority_and_configurable_tag() {
 }
 
 #[test]
-fn receipt_parser_extracts_id_and_uuid() {
-    let (id, uuid) = parse_mutation_receipt(
-        "Created task 42.\nCreated task 123e4567-e89b-12d3-a456-426614174000.\n",
-        "",
-    );
-    assert_eq!(id, Some(42));
-    assert_eq!(
-        uuid.as_deref(),
-        Some("123e4567-e89b-12d3-a456-426614174000")
-    );
-
-    let (id2, uuid2) =
-        parse_mutation_receipt("Logged task 987e6543-e21b-12d3-a456-426614174000.\n", "");
-    assert_eq!(id2, None);
-    assert_eq!(
-        uuid2.as_deref(),
-        Some("987e6543-e21b-12d3-a456-426614174000")
-    );
-}
-
-#[test]
 fn undo_history_exact_batch_removal_and_corrupt_tail_tolerance() {
     let tmp = TempDir::new().unwrap();
     let batch1 = UndoBatch {
@@ -1480,7 +1459,7 @@ fn partial_batch_error_carries_the_committed_items() {
     let failing = write_script(
         tmp.path(),
         "task-failing",
-        "for arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Third fails\"*) echo \"simulated failure\" >&2; exit 1 ;;\n  esac\ndone\nexec task \"$@\"",
+        "input=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"Third fails\"*) echo \"simulated failure\" >&2; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | task \"$@\"; exit $?; fi\nexec task \"$@\"",
     );
     let tw = TaskwarriorClient::with_isolated_store(failing, &taskrc, &data);
     let items = [

@@ -179,3 +179,122 @@ fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
     let mirror = std::fs::read_to_string(env.repo.join(".taskvoice/TASKS.md")).unwrap();
     assert!(mirror.contains("Check the receipt order"), "{mirror}");
 }
+
+/// A new task or finding and its notes cost one `task import`, not `add` or `log` plus one
+/// `annotate` per note, and Taskwarrior stores the same fields `task add` would.
+#[test]
+fn new_tasks_and_findings_are_written_with_their_notes_by_one_task_run() {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    // `--global` must still keep Taskwarrior's default project away, as `project:` did.
+    writeln!(
+        OpenOptions::new().append(true).open(&env.taskrc).unwrap(),
+        "default.project=inbox"
+    )
+    .unwrap();
+    let head = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&env.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let todo = [
+        "add",
+        "Rerun the baseline",
+        "--due",
+        "2027-01-15T09:30",
+        "--wait",
+        "2027-01-10",
+        "--priority",
+        "H",
+        "-t",
+        "gpu",
+    ];
+    for args in [
+        &todo[..],
+        &["note", "The tokenizer drops accents", "-t", "data"],
+        &["add", "--global", "Renew the lab license"],
+    ] {
+        let mut cmd = without_terminal(&env);
+        let log = env.log_subprocesses(&mut cmd, &["task"]);
+        let out = cmd.args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        let calls = log.calls("task");
+        let writes: Vec<&String> = calls
+            .iter()
+            .filter(|call| {
+                call.split_whitespace()
+                    .any(|word| matches!(word, "import" | "add" | "log" | "annotate"))
+            })
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                "rc.confirmation=no rc.bulk=0 rc.context=none rc.verbose=nothing rc.default.project= import"
+            ],
+            "{args:?}"
+        );
+    }
+
+    let tasks = env.export();
+    let find = |description: &str| {
+        tasks
+            .iter()
+            .find(|task| task["description"] == description)
+            .unwrap_or_else(|| panic!("{description} missing from {tasks:?}"))
+            .clone()
+    };
+    // The same task added by hand, for comparison (a date alone means 09:00, and the
+    // repository's settings add the tag `research`).
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "due:2027-01-15T09:30:00",
+        "wait:2027-01-10T09:00:00",
+        "priority:H",
+        "+gpu",
+        "+research",
+        "--",
+        "By hand",
+    ]);
+    let by_hand = env
+        .export()
+        .into_iter()
+        .find(|task| task["description"] == "By hand")
+        .unwrap();
+    let imported = find("Rerun the baseline");
+    for field in ["status", "project", "due", "wait", "priority", "tags"] {
+        assert_eq!(imported[field], by_hand[field], "{field}: {imported}");
+    }
+    assert!(imported["id"].as_u64().unwrap() > 0, "{imported}");
+
+    let finding = find("The tokenizer drops accents");
+    assert_eq!(finding["status"], "completed", "{finding}");
+    assert!(finding["end"].is_string(), "{finding}");
+    assert_eq!(finding["project"], "paper.ablation");
+    assert!(
+        finding["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tag| tag == "data"),
+        "{finding}"
+    );
+    let notes: Vec<&str> = finding["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(notes, [format!("git: main@{}", head.trim())]);
+
+    let global = find("Renew the lab license");
+    assert!(global.get("project").is_none(), "{global}");
+}

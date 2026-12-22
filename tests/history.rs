@@ -454,9 +454,10 @@ fn timeout_after_native_write_separates_uncertain_item_from_unattempted_suffix()
     let (env, _) = isolated();
     let mut timeout = substitute(
         &env,
-        r#"for arg in "$@"; do
-        if [ "$arg" = Uncertain ]; then task "$@"; exec sleep 15; fi
-    done"#,
+        r#"input=''
+for arg in "$@"; do [ "$arg" = import ] && input=$(cat); done
+case "$input" in *'"Uncertain"'*) printf '%s' "$input" | task "$@"; exec sleep 15 ;; esac
+if [ -n "$input" ]; then printf '%s' "$input" | task "$@"; exit $?; fi"#,
     );
     timeout.timeout = std::time::Duration::from_secs(2);
     let state = &env.state_dir;
@@ -877,6 +878,62 @@ fn creations_saved_before_a_failing_hook_are_recorded_with_their_notes() {
     let uuid = batch.items[0].uuid.clone().unwrap();
     assert_eq!(env.export().len(), 1);
     assert_eq!(notes(&env, &uuid).len(), 1);
+    let report = tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(report.reversals, [UndoOutcome::Reverted]);
+    assert_eq!(row(&env, &uuid)["status"], "deleted");
+}
+
+/// A new task reaches `on-add` hooks with its notes, in one `task import` (PERF-1): a hook that
+/// refuses it stops the batch with nothing of it saved, and a note a hook drops is reported.
+#[cfg(unix)]
+#[test]
+fn on_add_hooks_see_a_new_task_with_its_notes() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let opts = CommitOptions {
+        raw_transcript: Some("book the venue and order the posters".into()),
+        ..CommitOptions::default()
+    };
+    // Refuse a task whose notes mention posters, whatever its title.
+    env.install_hook(
+        "on-add.policy",
+        "#!/bin/sh\nread -r task\ncase \"$task\" in *posters*) echo \"refused by policy\"; exit 1;; esac\necho \"$task\"\n",
+    );
+    let err = tw
+        .commit_batch(&[todo("Book the venue")], &opts, state)
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskwarriorError::CommandFailed { .. }),
+        "{err}"
+    );
+    assert!(env.export().is_empty());
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+    env.remove_hook("on-add.policy");
+
+    // A hook that drops the notes, then a failing sync: the task is saved without them.
+    env.install_hook(
+        "on-add.strip",
+        "#!/bin/sh\nread -r task\necho \"$task\" | sed 's/,\"annotations\":\\[[^]]*\\]//'\n",
+    );
+    env.install_hook("on-exit.sync", FAILING_SYNC_HOOK);
+    let batch = tw
+        .commit_batch(&[todo("Order the posters")], &opts, state)
+        .unwrap();
+    let item = &batch.items[0];
+    let warning = item.warning.as_deref().unwrap_or_default();
+    assert!(
+        warning.contains("did not keep an additional annotation"),
+        "{warning}"
+    );
+    assert_eq!(
+        item.undo.as_ref().unwrap().follow_up_notes,
+        [taskvoice::testing::AnnotationOutcome::Rejected]
+    );
+    let uuid = item.uuid.clone().unwrap();
+    assert!(notes(&env, &uuid).is_empty());
     let report = tw.undo_last_batch(state).unwrap().unwrap();
     assert_eq!(report.reversals, [UndoOutcome::Reverted]);
     assert_eq!(row(&env, &uuid)["status"], "deleted");
@@ -1489,7 +1546,7 @@ fn the_lookup_after_creating_tasks_is_retried_once_and_its_failure_named() {
         &env,
         r#"dir=$(dirname "$0")
 for arg in "$@"; do
-    if [ "$arg" = add ]; then rm -f "$dir/failed-once"; task "$@"; s=$?; touch "$dir/added"; exit $s; fi
+    if [ "$arg" = import ]; then rm -f "$dir/failed-once"; task "$@"; s=$?; touch "$dir/added"; exit $s; fi
     if [ "$arg" = export ] && [ -e "$dir/added" ] && [ ! -e "$dir/failed-once" ]; then touch "$dir/failed-once"; echo busy >&2; exit 1; fi
 done"#,
     );

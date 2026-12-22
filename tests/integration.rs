@@ -1253,7 +1253,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
         fs::write(
             &fake_task,
             format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Second remaining task\"*) echo \"simulated task failure\" >&2; exit 1 ;;\n  esac\ndone\nexec \"{real_task}\" \"$@\"\n"
+                "#!/bin/sh\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"Second remaining task\"*) echo \"simulated task failure\" >&2; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | \"{real_task}\" \"$@\"; exit $?; fi\nexec \"{real_task}\" \"$@\"\n"
             ),
         )
         .unwrap();
@@ -1816,7 +1816,7 @@ fn path_with_task_failing_on(env: &IsolatedEnv, needle: &str) -> String {
     fs::write(
         &fake_task,
         format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"simulated task failure\" >&2; exit 1 ;;\n  esac\ndone\nexec \"{real_task}\" \"$@\"\n"
+            "#!/bin/sh\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"{needle}\"*) echo \"simulated task failure\" >&2; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | \"{real_task}\" \"$@\"; exit $?; fi\nexec \"{real_task}\" \"$@\"\n"
         ),
     )
     .unwrap();

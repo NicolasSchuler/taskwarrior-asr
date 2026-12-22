@@ -1,6 +1,5 @@
 //! Native Taskwarrior exports and mutation receipts.
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::domain::TwTask;
 
@@ -81,28 +80,6 @@ fn escape_raw_controls(json: &str) -> std::borrow::Cow<'_, str> {
             std::borrow::Cow::Owned(text)
         }
     }
-}
-
-/// Parse created/logged task ID and UUID from Taskwarrior output (supporting TW 2.x and 3.x).
-pub fn parse_mutation_receipt(stdout: &str, stderr: &str) -> (Option<u64>, Option<String>) {
-    let mut id = None;
-    let mut uuid = None;
-
-    for line in stdout.lines().chain(stderr.lines()) {
-        let trimmed = line.trim();
-        for prefix in ["Created task ", "Logged task "] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let token = rest.trim_end_matches('.').trim();
-                if let Ok(parsed_id) = token.parse::<u64>() {
-                    id = Some(parsed_id);
-                } else if let Ok(parsed_uuid) = Uuid::parse_str(token) {
-                    uuid = Some(parsed_uuid.hyphenated().to_string());
-                }
-            }
-        }
-    }
-
-    (id, uuid)
 }
 
 /// Cross-project task counts returned by `TaskwarriorClient::project_summaries`.

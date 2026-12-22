@@ -29,10 +29,35 @@ pub(crate) fn output_with_deadline(
 }
 
 fn spawn_piped(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    cmd.stdin(Stdio::null())
+    spawn_with_input(cmd, None)
+}
+
+/// Spawn `cmd` with its output piped and `input` written to its standard input on a thread of
+/// its own (so a child that writes before it has read everything cannot block on a full pipe),
+/// or with standard input closed when there is none.
+fn spawn_with_input(
+    cmd: &mut Command,
+    input: Option<Vec<u8>>,
+) -> std::io::Result<std::process::Child> {
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = cmd
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn()?;
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            // A child that exits without reading everything closes the pipe: its exit status
+            // tells what happened, so this error is not needed.
+            let _ = pipe.write_all(&input);
+        });
+    }
+    Ok(child)
 }
 
 /// What the helper threads of [`collect_output`] report.
@@ -160,13 +185,15 @@ fn wait_for_exit(pid: u32) -> std::io::Result<()> {
 ///   user's bulk threshold.
 /// - `rc.context=none`: the user's active context would otherwise add its filter to every read
 ///   (hiding tasks from exports and lookups) and its defaults to every write.
-/// - `LC_ALL=C`: the "Created task N." / "Logged task …" receipts are parsed as text.
+/// - `LC_ALL=C`: messages are read in one language (see `FailedExit`).
 ///
-/// Per-call overrides add `rc.verbose=nothing` (or `new-id,new-uuid` for `add`/`log`, whose
-/// receipt is parsed), and reads add `rc.gc=0` and `rc.recurrence=no` so a query never renumbers
-/// IDs or creates recurring instances, plus `rc.json.array=on` for exports.
+/// Per-call overrides add `rc.verbose=nothing`, and reads add `rc.gc=0` and `rc.recurrence=no`
+/// so a query never renumbers IDs or creates recurring instances (except the one read after a
+/// batch that closed a task, see `fetch_by_uuids_settled`), plus `rc.json.array=on` for
+/// exports. New tasks are written with `task import`, reading JSON from standard input; every
+/// other call has its standard input closed.
 ///
-/// Every call, `version` included, runs with stdin closed and is killed after [`Self::timeout`]
+/// Every call, `version` included, is killed after [`Self::timeout`]
 /// ([`DEFAULT_TASK_TIMEOUT`] by default). A read reports [`TaskwarriorError::TimedOut`].
 /// An interrupted write reports [`TaskwarriorError::UnknownWrite`] once the child was launched.
 /// The binary is resolved once, when the client is created, by [`resolve_task_bin`]
@@ -294,6 +321,17 @@ impl TaskwarriorClient {
         args: &[String],
         mutating: bool,
     ) -> Result<Output, TaskwarriorError> {
+        self.run_command_with_input(args, mutating, None)
+    }
+
+    /// [`Self::run_command`] with `input` on the command's standard input (closed afterwards)
+    /// instead of `/dev/null`, for `task import`.
+    pub(super) fn run_command_with_input(
+        &self,
+        args: &[String],
+        mutating: bool,
+        input: Option<Vec<u8>>,
+    ) -> Result<Output, TaskwarriorError> {
         self.call_counter.fetch_add(1, Ordering::Relaxed);
         let mut cmd = Command::new(&self.task_bin);
         for rc in &self.extra_rc {
@@ -304,7 +342,7 @@ impl TaskwarriorClient {
         cmd.arg("rc.context=none");
         cmd.args(args);
         cmd.env("LC_ALL", "C");
-        self.run_with_deadline(&mut cmd, mutating)
+        self.run_with_deadline(&mut cmd, mutating, input)
     }
 
     /// Run a prepared `task` command under `self.timeout`, mapping spawn and deadline failures
@@ -313,8 +351,9 @@ impl TaskwarriorClient {
         &self,
         cmd: &mut Command,
         mutating: bool,
+        input: Option<Vec<u8>>,
     ) -> Result<Output, TaskwarriorError> {
-        let child = spawn_piped(cmd).map_err(|error| {
+        let child = spawn_with_input(cmd, input).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 TaskwarriorError::NotFound {
                     bin: self.task_bin.clone(),
@@ -351,7 +390,7 @@ impl TaskwarriorClient {
     pub(crate) fn version(&self) -> Result<String, TaskwarriorError> {
         let mut cmd = Command::new(&self.task_bin);
         cmd.arg("--version").env("LC_ALL", "C");
-        let output = self.run_with_deadline(&mut cmd, false)?;
+        let output = self.run_with_deadline(&mut cmd, false, None)?;
         if !output.status.success() {
             return Err(TaskwarriorError::from_failed_output(&output));
         }

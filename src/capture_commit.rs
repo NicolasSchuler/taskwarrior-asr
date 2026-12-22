@@ -883,7 +883,7 @@ mod tests {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nexport TASKRC=\"{}\" TASKDATA=\"{}\"\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"simulated failure\" >&2; exit 1 ;;\n  esac\ndone\nexec task \"$@\"\n",
+                "#!/bin/sh\nexport TASKRC=\"{}\" TASKDATA=\"{}\"\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"{needle}\"*) echo \"simulated failure\" >&2; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | task \"$@\"; exit $?; fi\nexec task \"$@\"\n",
                 taskrc.display(),
                 data.display()
             ),
