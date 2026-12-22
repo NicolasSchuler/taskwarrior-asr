@@ -48,13 +48,11 @@ impl Terminal {
                 &raw mut size,
             )
         };
-        assert_eq!(result, 0);
+        support::assert_os_ok(result, "openpty");
         for fd in [master, slave] {
             // SAFETY: both descriptors were just returned by openpty and are open.
-            assert_eq!(
-                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
-                0
-            );
+            let result = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            support::assert_os_ok(result, "fcntl(FD_CLOEXEC)");
         }
         // SAFETY: successful openpty gives ownership of two separate descriptors.
         let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
@@ -198,10 +196,8 @@ impl Terminal {
         // SAFETY: an all-zero termios is a valid out-parameter for tcgetattr.
         let mut attrs: libc::termios = unsafe { std::mem::zeroed() };
         // SAFETY: the master descriptor is open and `attrs` is writable for the call.
-        assert_eq!(
-            unsafe { libc::tcgetattr(self.master().as_raw_fd(), &mut attrs) },
-            0
-        );
+        let result = unsafe { libc::tcgetattr(self.master().as_raw_fd(), &mut attrs) };
+        support::assert_os_ok(result, "tcgetattr");
         attrs.c_lflag & (libc::ICANON | libc::ECHO) == (libc::ICANON | libc::ECHO)
     }
 
@@ -480,10 +476,8 @@ fn termination_at_plain_review_preserves_the_saved_capture() {
     let frame = term.wait_until("Commit?");
     assert!(frame.contains("Proposed 1 item:"), "{frame}");
     // SAFETY: signal only our unreaped child.
-    assert_eq!(
-        unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) },
-        0
-    );
+    let result = unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) };
+    support::assert_os_ok(result, "kill");
     std::thread::sleep(Duration::from_millis(150));
     let _ = term.master().write_all(b"\n");
     assert_eq!(term.wait_exit().code(), Some(1));
@@ -550,10 +544,8 @@ fn cancel_after_review_while_waiting_for_the_history_lock() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // SAFETY: this PID belongs to our unreaped child.
-    assert_eq!(
-        unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) },
-        0
-    );
+    let result = unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) };
+    support::assert_os_ok(result, "kill");
     std::thread::sleep(Duration::from_millis(200));
     drop(guard);
     assert_eq!(term.wait_exit().code(), Some(1));
@@ -577,10 +569,8 @@ fn shrinking_the_terminal_prevents_completing_a_hidden_task() {
         ws_ypixel: 0,
     };
     // SAFETY: this is the test's own open PTY and a valid window size.
-    assert_eq!(
-        unsafe { libc::ioctl(term.master().as_raw_fd(), libc::TIOCSWINSZ, &size) },
-        0
-    );
+    let result = unsafe { libc::ioctl(term.master().as_raw_fd(), libc::TIOCSWINSZ, &size) };
+    support::assert_os_ok(result, "ioctl(TIOCSWINSZ)");
     term.wait_until("Enlarge terminal to act");
     term.master().write_all(b"dq").unwrap();
     assert!(term.wait_exit().success());
@@ -800,7 +790,8 @@ fn a_termination_signal_restores_a_live_terminal() {
         term.wait_until("Revisit baseline");
         assert!(!term.in_line_mode(), "the view runs in raw mode");
         // SAFETY: signal only our unreaped child.
-        assert_eq!(unsafe { libc::kill(term.child.id() as i32, signal) }, 0);
+        let result = unsafe { libc::kill(term.child.id() as i32, signal) };
+        support::assert_os_ok(result, "kill");
         let status = term
             .exit_within(HANG_UP_EXIT)
             .expect("the view ignored the signal");

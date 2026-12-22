@@ -16,6 +16,16 @@ fn taskvoice_bin() -> PathBuf {
 }
 
 pub fn task_installed() -> bool {
+/// Panic with the operating system's error unless a C library call (`openpty`, `kill`, ...)
+/// returned 0. Call it straight after the call, before anything else can change `errno`.
+#[cfg(unix)]
+#[track_caller]
+pub fn assert_os_ok(result: i32, call: &str) {
+    if result != 0 {
+        panic!("{call} failed: {}", std::io::Error::last_os_error());
+    }
+}
+
     let ok = Command::new("task")
         .arg("--version")
         .output()

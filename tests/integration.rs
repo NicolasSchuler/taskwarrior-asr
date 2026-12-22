@@ -1413,9 +1413,8 @@ fn mcp_sigterm_exits_cleanly_with_stdin_open_and_honors_project_flag() {
 
     // Send SIGTERM while stdin is still open.
     let pid = child.id() as libc::pid_t;
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
+    // SAFETY: signal only our unreaped child.
+    support::assert_os_ok(unsafe { libc::kill(pid, libc::SIGTERM) }, "kill");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let exited = loop {
@@ -2202,9 +2201,9 @@ async fn sigterm_during_retry_transcription_keeps_the_capture_and_exits_non_zero
         .spawn()
         .unwrap();
     wait_for_request(&asr_server).await;
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-    }
+    // SAFETY: signal only our unreaped child.
+    let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    support::assert_os_ok(result, "kill");
     let status = wait_with_deadline(&mut child, std::time::Duration::from_secs(10))
         .expect("retry must end promptly on SIGTERM");
     let mut stderr = String::new();
@@ -2378,9 +2377,9 @@ async fn sighup_during_text_structuring_exits_non_zero_instead_of_dying() {
         .spawn()
         .unwrap();
     wait_for_request(&llm_server).await;
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGHUP);
-    }
+    // SAFETY: signal only our unreaped child.
+    let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+    support::assert_os_ok(result, "kill");
     let status = wait_with_deadline(&mut child, std::time::Duration::from_secs(10))
         .expect("text must end promptly on SIGHUP");
     let mut stderr = String::new();
