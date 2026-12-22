@@ -26,6 +26,7 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 | `digest --summarize` | LLM | Descriptions of recently completed tasks and findings, a few counts and the project name |
 | A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript (with `Speaker N` labels when the server told speakers apart), the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
 | `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models; with `llm.embedding_model` set, also the words "taskvoice doctor" to `/embeddings` |
+| `taskvoice init` | Both | When it reaches a server question: a bare `GET /v1/models` to a few known ports on this computer (`127.0.0.1`), without a key. For each server you choose: the test `doctor` sends (one second of silence or a one-line test prompt, with the model and the key you chose), without asking for a server found on this computer and after a `[Y/n]` question for any other |
 | While you record a capture or a spoken `ask` question, including with the hotkey, and while a `--file` is transcribed | Both (only the LLM for `--file`) | A bare `GET <base_url>/models`, repeated every 45 seconds during long recordings, so the connection is open when the recording ends. It carries neither your API key, nor a user name, password or query written into `base_url`, nor anything you said, and the reply is ignored. Servers on this machine (`localhost`, `127.0.0.1`) and `asr.command` are skipped. The server learns that you started recording, even if you cancel |
 
 With `asr.command` set, recordings go to that program on your computer instead of the speech-to-text server. Fields you add to `[asr.extra_fields]` or `[llm.extra_body]` go with every request to that server, and `asr.send_prompt = false` leaves the vocabulary hint out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting).
@@ -40,7 +41,7 @@ The clipboard is read only when you pass [`--clipboard`](capture.md#attach-the-c
 
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 
-Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `standup`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries and inbox captures, listing, showing, sharing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
+Retrying saved `items` skips both providers. Direct task commands, `triage`, `findings`, `status`, `standup`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries and inbox captures, listing, showing, sharing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
 
 ### Other people's voices
 
@@ -156,7 +157,7 @@ Each leaf directory taskvoice creates inside its state directory is private to y
 
 5. Inspect that folder. If it is dedicated to taskvoice and you want to erase everything listed above, remove it in your file manager. In a shared folder, remove only the taskvoice files you identified.
 6. Find and remove the [config file](configuration.md#the-config-file) you used, including any custom path selected with `--config` or `TASKVOICE_CONFIG`. It may contain API keys.
-7. Optional: remove MCP registrations, hotkey bindings, Kitty mappings and shell snippets you added.
+7. Optional: remove MCP registrations, hotkey bindings, Kitty mappings and shell snippets you added. `taskvoice install … --apply` left the previous version of each agent settings file it changed next to it as `FILE.taskvoice.bak` (`settings.json.taskvoice.bak`, for example); these copies can hold other servers' keys.
 8. Optional: check separate copies in notification history, Git history, backups, synced devices and provider accounts.
 
 Next: [Share tasks with your coding agent](coding-agents.md) · [Configuration](configuration.md) · [Undo changes and recover failed captures](undo-and-retry.md)
