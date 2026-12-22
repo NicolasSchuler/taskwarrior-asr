@@ -32,9 +32,9 @@ mod wav;
 pub use capture::{
     AudioCapture, AudioCaptureResult, AudioLevel, MicProbe, RawCapturedAudio, probe_microphone,
 };
-pub use chunks::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary};
 #[cfg(test)]
-pub(crate) use chunks::{RawAudioChunk, chunk_channel};
+pub(crate) use chunks::chunk_channel;
+pub use chunks::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary, RawAudioChunk};
 pub use device::list_input_devices;
 pub use wav::{
     encode_mono_wav_i16, is_wav_bytes, is_wav_file, load_audio_file, load_speech_file,

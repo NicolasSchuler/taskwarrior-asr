@@ -4,6 +4,7 @@ use anyhow::Context;
 use chrono::Utc;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use super::{
 };
 use crate::asr::AsrClient;
 use crate::audio::speech::{MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS};
-use crate::audio::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary};
+use crate::audio::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary, RawAudioChunk};
 use crate::context::ResolvedContext;
 use crate::llm::MeetingBookmark;
 use crate::shutdown::termination_requested;
@@ -141,7 +142,7 @@ impl LivePipelineHandles {
 /// Spawn the disk spooler and live ASR task over a chunked capture's receiver. With
 /// `live_transcribe` off, chunks are only written and stay `Pending`.
 pub(crate) fn spawn_live_chunk_pipeline(
-    mut chunks: ChunkReceiver,
+    chunks: ChunkReceiver,
     asr: AsrClient,
     session: SessionLock,
     initial_record: MeetingRecord,
@@ -153,112 +154,56 @@ pub(crate) fn spawn_live_chunk_pipeline(
 
     let shared_record = Arc::new(Mutex::new(initial_record));
     // `(chunk index, WAV file name)` of each chunk written to disk and waiting for live ASR.
-    let (asr_tx, mut asr_rx) = mpsc::unbounded_channel::<(usize, String)>();
+    let (asr_tx, asr_rx) = mpsc::unbounded_channel::<(usize, String)>();
 
-    // Disk spooler (Tokio blocking thread pool; never waits on ASR).
-    let rec_spool = Arc::clone(&shared_record);
-    let prog_spool = Arc::clone(&progress);
-    let spool_session = session.clone();
-    let spool_handle = tokio::task::spawn_blocking(move || {
+    let spool_handle = spawn_spooler(
+        chunks,
+        session.clone(),
+        Arc::clone(&shared_record),
+        Arc::clone(&progress),
+        asr_tx,
+        live_transcribe,
+    );
+    let asr_handle = spawn_live_asr(
+        LiveAsr {
+            asr,
+            session,
+            record: Arc::clone(&shared_record),
+            progress: Arc::clone(&progress),
+            skip: Arc::clone(&skip_asr),
+            vocabulary,
+        },
+        asr_rx,
+    );
+
+    LivePipelineHandles {
+        shared_record,
+        progress,
+        skip_asr,
+        spool_handle,
+        asr_handle,
+    }
+}
+
+/// The disk spooler, on Tokio's blocking thread pool; it never waits on ASR. Each chunk is
+/// recorded in `session.json`, then queued on `asr_tx` when it holds sound and
+/// `live_transcribe` is on.
+fn spawn_spooler(
+    mut chunks: ChunkReceiver,
+    spool_session: SessionLock,
+    rec_spool: Arc<Mutex<MeetingRecord>>,
+    prog_spool: Arc<Mutex<LiveProgress>>,
+    asr_tx: mpsc::UnboundedSender<(usize, String)>,
+    live_transcribe: bool,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    tokio::task::spawn_blocking(move || {
         let chunks_dir = spool_session.chunks_dir()?;
         ensure_private_dir(&chunks_dir)?;
         while let Some(raw_chunk) = chunks.blocking_recv() {
             let idx = raw_chunk.index;
-            let start_secs = raw_chunk.start_secs;
-            let end_secs = raw_chunk.end_secs;
-            let peak_rms = raw_chunk.peak_rms;
-
             spool_session.chunks_dir()?;
-            let wav_name = format!("chunk_{idx:04}.wav");
-
-            let encoded_res = raw_chunk.encode_wav();
-            chunks.recycle(raw_chunk.mono_samples);
-            let (chunk_rec, queue_for_asr) = match encoded_res {
-                Ok(encoded) => {
-                    match write_private_file_atomic(
-                        &chunks_dir.join(&wav_name),
-                        &encoded.wav_bytes,
-                        true,
-                    ) {
-                        Ok(()) => {
-                            if let Ok(mut p) = prog_spool.lock() {
-                                p.chunks_saved += 1;
-                            }
-                            let is_silent = encoded.duration
-                                < Duration::from_millis(MIN_SPEECH_DURATION_MS)
-                                || peak_rms < MIN_SPEECH_PEAK_RMS;
-                            if is_silent {
-                                if let Ok(mut p) = prog_spool.lock() {
-                                    p.chunks_silent += 1;
-                                }
-                                (
-                                    MeetingChunkRecord {
-                                        index: idx,
-                                        start_secs,
-                                        end_secs,
-                                        audio_filename: Some(wav_name),
-                                        status: ChunkStatus::Silent,
-                                        transcript: None,
-                                        error: None,
-                                    },
-                                    false,
-                                )
-                            } else {
-                                (
-                                    MeetingChunkRecord {
-                                        index: idx,
-                                        start_secs,
-                                        end_secs,
-                                        audio_filename: Some(wav_name.clone()),
-                                        status: ChunkStatus::Pending,
-                                        transcript: None,
-                                        error: None,
-                                    },
-                                    true,
-                                )
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("failed writing audio chunk: {e}");
-                            if let Ok(mut p) = prog_spool.lock() {
-                                p.chunks_failed += 1;
-                                p.last_error = Some(msg.clone());
-                            }
-                            (
-                                MeetingChunkRecord {
-                                    index: idx,
-                                    start_secs,
-                                    end_secs,
-                                    audio_filename: None,
-                                    status: ChunkStatus::Failed,
-                                    transcript: None,
-                                    error: Some(msg),
-                                },
-                                false,
-                            )
-                        }
-                    }
-                }
-                Err(e) => {
-                    let msg = format!("failed encoding audio chunk: {e}");
-                    if let Ok(mut p) = prog_spool.lock() {
-                        p.chunks_failed += 1;
-                        p.last_error = Some(msg.clone());
-                    }
-                    (
-                        MeetingChunkRecord {
-                            index: idx,
-                            start_secs,
-                            end_secs,
-                            audio_filename: None,
-                            status: ChunkStatus::Failed,
-                            transcript: None,
-                            error: Some(msg),
-                        },
-                        false,
-                    )
-                }
-            };
+            let (chunk_rec, queue_for_asr) =
+                spool_chunk(raw_chunk, &chunks, &chunks_dir, &prog_spool);
 
             let asr_job = queue_for_asr
                 .then(|| chunk_rec.audio_filename.clone())
@@ -284,13 +229,133 @@ pub(crate) fn spawn_live_chunk_pipeline(
             }
         }
         Ok(())
-    });
+    })
+}
 
-    // Live ASR task (updates chunk records in place inside shared_record).
-    let rec_asr = Arc::clone(&shared_record);
-    let prog_asr = Arc::clone(&progress);
-    let skip_flag = Arc::clone(&skip_asr);
-    let asr_handle = tokio::spawn(async move {
+/// Encode one recorded chunk, hand its sample buffer back to the capture, and write its WAV:
+/// the chunk's record, and whether it holds sound to transcribe.
+fn spool_chunk(
+    raw_chunk: RawAudioChunk,
+    chunks: &ChunkReceiver,
+    chunks_dir: &Path,
+    prog_spool: &Mutex<LiveProgress>,
+) -> (MeetingChunkRecord, bool) {
+    let idx = raw_chunk.index;
+    let start_secs = raw_chunk.start_secs;
+    let end_secs = raw_chunk.end_secs;
+    let peak_rms = raw_chunk.peak_rms;
+    let wav_name = format!("chunk_{idx:04}.wav");
+
+    let encoded_res = raw_chunk.encode_wav();
+    chunks.recycle(raw_chunk.mono_samples);
+    match encoded_res {
+        Ok(encoded) => {
+            match write_private_file_atomic(&chunks_dir.join(&wav_name), &encoded.wav_bytes, true) {
+                Ok(()) => {
+                    if let Ok(mut p) = prog_spool.lock() {
+                        p.chunks_saved += 1;
+                    }
+                    let is_silent = encoded.duration
+                        < Duration::from_millis(MIN_SPEECH_DURATION_MS)
+                        || peak_rms < MIN_SPEECH_PEAK_RMS;
+                    if is_silent {
+                        if let Ok(mut p) = prog_spool.lock() {
+                            p.chunks_silent += 1;
+                        }
+                        (
+                            MeetingChunkRecord {
+                                index: idx,
+                                start_secs,
+                                end_secs,
+                                audio_filename: Some(wav_name),
+                                status: ChunkStatus::Silent,
+                                transcript: None,
+                                error: None,
+                            },
+                            false,
+                        )
+                    } else {
+                        (
+                            MeetingChunkRecord {
+                                index: idx,
+                                start_secs,
+                                end_secs,
+                                audio_filename: Some(wav_name.clone()),
+                                status: ChunkStatus::Pending,
+                                transcript: None,
+                                error: None,
+                            },
+                            true,
+                        )
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("failed writing audio chunk: {e}");
+                    if let Ok(mut p) = prog_spool.lock() {
+                        p.chunks_failed += 1;
+                        p.last_error = Some(msg.clone());
+                    }
+                    (
+                        MeetingChunkRecord {
+                            index: idx,
+                            start_secs,
+                            end_secs,
+                            audio_filename: None,
+                            status: ChunkStatus::Failed,
+                            transcript: None,
+                            error: Some(msg),
+                        },
+                        false,
+                    )
+                }
+            }
+        }
+        Err(e) => {
+            let msg = format!("failed encoding audio chunk: {e}");
+            if let Ok(mut p) = prog_spool.lock() {
+                p.chunks_failed += 1;
+                p.last_error = Some(msg.clone());
+            }
+            (
+                MeetingChunkRecord {
+                    index: idx,
+                    start_secs,
+                    end_secs,
+                    audio_filename: None,
+                    status: ChunkStatus::Failed,
+                    transcript: None,
+                    error: Some(msg),
+                },
+                false,
+            )
+        }
+    }
+}
+
+/// What the live ASR task works with.
+struct LiveAsr {
+    asr: AsrClient,
+    session: SessionLock,
+    record: Arc<Mutex<MeetingRecord>>,
+    progress: Arc<Mutex<LiveProgress>>,
+    skip: Arc<AtomicBool>,
+    vocabulary: Vec<String>,
+}
+
+/// The live ASR task: transcribes each queued chunk and updates its record in place.
+fn spawn_live_asr(
+    live: LiveAsr,
+    mut asr_rx: mpsc::UnboundedReceiver<(usize, String)>,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let LiveAsr {
+        asr,
+        session,
+        record: rec_asr,
+        progress: prog_asr,
+        skip: skip_flag,
+        vocabulary,
+    } = live;
+    tokio::spawn(async move {
         let mut previous_tail: Option<String> = None;
         while let Some((idx, wav_name)) = asr_rx.recv().await {
             if skip_flag.load(Ordering::Relaxed) {
@@ -376,15 +441,7 @@ pub(crate) fn spawn_live_chunk_pipeline(
             }
         }
         Ok(())
-    });
-
-    LivePipelineHandles {
-        shared_record,
-        progress,
-        skip_asr,
-        spool_handle,
-        asr_handle,
-    }
+    })
 }
 
 fn last_chars(text: &str, max: usize) -> String {
