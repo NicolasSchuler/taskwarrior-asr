@@ -8,16 +8,17 @@
 //! signal.
 //!
 //! A hang-up is handled once, by whichever notices it first: [`poll_event`] before it calls
-//! crossterm, the prompt reader ([`crate::prompt`]), or the watch thread started by
-//! [`watch_for_hangup`], which also frees a crossterm call that was already waiting when the
-//! terminal closed. Handling it means:
+//! crossterm, the prompt reader ([`crate::prompt`]), a termination signal ([`notice_hangup`]),
+//! or the watch thread started by [`watch_for_hangup`]. A screen spends most of its time waiting
+//! inside crossterm, so usually the watch thread notices first and frees that call within
+//! 100 ms. Handling it means:
 //! - [`terminal_hung_up`] turns true, and the command ends as if SIGHUP had arrived (which it
 //!   usually does too, when the terminal was the controlling one): every screen takes its
 //!   termination path, which keeps the capture for `taskvoice retry`.
-//! - Standard input becomes an empty pipe that never delivers data, so reads report "nothing
-//!   yet" (`WouldBlock`) instead of end-of-file and a crossterm call returns.
 //! - Standard output and error, where they are the same terminal, go to `/dev/null`: writing to a
 //!   closed terminal fails with `EIO`, which would make `eprintln!` panic on the way out.
+//! - Then standard input becomes an empty pipe that never delivers data, so reads report
+//!   "nothing yet" (`WouldBlock`) instead of end-of-file and a crossterm call returns.
 
 use std::io;
 use std::time::Duration;
@@ -75,13 +76,13 @@ pub(crate) fn note_poll_result(revents: libc::c_short) -> bool {
 
 #[cfg(unix)]
 mod imp {
-    use std::sync::Once;
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once, OnceLock, PoisonError};
     use std::time::Duration;
 
     pub(super) static HUNG_UP: AtomicBool = AtomicBool::new(false);
-    static DETACH: Once = Once::new();
+    /// Serializes noticing a hang-up with handling it (see [`check_hangup`]).
+    static DETACHING: Mutex<()> = Mutex::new(());
     static WATCH: Once = Once::new();
     /// The device of the terminal on standard input when first asked, before any hang-up (a
     /// hung-up terminal may no longer answer `isatty`). `None` when stdin is not a terminal.
@@ -139,6 +140,12 @@ mod imp {
         if stdin_terminal().is_none() {
             return false;
         }
+        // Held while looking, so nobody polls the replacement pipe of a detach in progress and
+        // takes it for a live terminal before the outputs are safe.
+        let _detaching = DETACHING.lock().unwrap_or_else(PoisonError::into_inner);
+        if HUNG_UP.load(Ordering::SeqCst) {
+            return true;
+        }
         let mut fd = libc::pollfd {
             fd: libc::STDIN_FILENO,
             events: libc::POLLIN,
@@ -146,61 +153,70 @@ mod imp {
         };
         // SAFETY: one initialized pollfd, writable for the call; zero timeout.
         let ready = unsafe { libc::poll(&mut fd, 1, 0) };
-        ready > 0 && note_poll_result(fd.revents)
+        if ready > 0 && reports_hangup(fd.revents) {
+            detach_from_terminal();
+            return true;
+        }
+        false
     }
 
     pub(super) fn note_poll_result(revents: libc::c_short) -> bool {
         if HUNG_UP.load(Ordering::SeqCst) {
             return true;
         }
-        // macOS reports a hang-up only to a poll that asked for input (`POLLIN | POLLHUP`);
-        // Linux adds `POLLERR`. A pipe whose writer closed also reports `POLLHUP`, so only a
-        // terminal counts.
-        if revents & (libc::POLLHUP | libc::POLLERR) == 0 || stdin_terminal().is_none() {
+        if !reports_hangup(revents) || stdin_terminal().is_none() {
             return false;
         }
-        detach_from_terminal();
+        let _detaching = DETACHING.lock().unwrap_or_else(PoisonError::into_inner);
+        if !HUNG_UP.load(Ordering::SeqCst) {
+            detach_from_terminal();
+        }
         true
     }
 
-    /// See the module documentation. Runs once; the descriptors are swapped before
-    /// [`HUNG_UP`] is published, so whoever sees the flag also sees the new descriptors.
+    /// macOS reports a hang-up only to a poll that asked for input (`POLLIN | POLLHUP`); Linux
+    /// adds `POLLERR`. A pipe whose writer closed also reports `POLLHUP`, so callers check that
+    /// standard input is a terminal.
+    fn reports_hangup(revents: libc::c_short) -> bool {
+        revents & (libc::POLLHUP | libc::POLLERR) != 0
+    }
+
+    /// See the module documentation. Called once, with [`DETACHING`] held. The outputs are
+    /// swapped first and [`HUNG_UP`] is published last: swapping standard input is what frees a
+    /// waiting crossterm call, and its caller may write right away.
     fn detach_from_terminal() {
-        DETACH.call_once(|| {
-            let terminal = stdin_terminal();
-            let mut fds = [0 as libc::c_int; 2];
-            // SAFETY: `fds` has room for the two descriptors pipe() writes.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
-                let [read_end, write_end] = fds;
-                // SAFETY: plain fcntl/dup2/close calls on descriptors this function owns, and
-                // dup2 onto standard input, which nothing else here closes. The write end stays
-                // open (and unwritten) for the life of the process, so the read end reports
-                // "no data yet" rather than end-of-file.
-                unsafe {
-                    for fd in [read_end, write_end] {
-                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    }
-                    let flags = libc::fcntl(read_end, libc::F_GETFL);
-                    libc::fcntl(read_end, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                    libc::dup2(read_end, libc::STDIN_FILENO);
-                    libc::close(read_end);
+        let terminal = stdin_terminal();
+        // SAFETY: open() of a constant, NUL-terminated path.
+        let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if null >= 0 {
+            for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                if terminal.is_some() && character_device(fd) == terminal {
+                    // SAFETY: dup2 of a descriptor this function owns onto a standard one.
+                    unsafe { libc::dup2(null, fd) };
                 }
             }
-            // SAFETY: open() of a constant, NUL-terminated path.
-            let null =
-                unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-            if null >= 0 {
-                for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-                    if terminal.is_some() && character_device(fd) == terminal {
-                        // SAFETY: dup2 of a descriptor this function owns onto a standard one.
-                        unsafe { libc::dup2(null, fd) };
-                    }
+            // SAFETY: `null` is owned here and no longer needed.
+            unsafe { libc::close(null) };
+        }
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe() writes.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
+            let [read_end, write_end] = fds;
+            // SAFETY: plain fcntl/dup2/close calls on descriptors this function owns, and dup2
+            // onto standard input, which nothing else here closes. The write end stays open (and
+            // unwritten) for the life of the process, so the read end reports "no data yet"
+            // rather than end-of-file.
+            unsafe {
+                for fd in [read_end, write_end] {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                 }
-                // SAFETY: `null` is owned here and no longer needed.
-                unsafe { libc::close(null) };
+                let flags = libc::fcntl(read_end, libc::F_GETFL);
+                libc::fcntl(read_end, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                libc::dup2(read_end, libc::STDIN_FILENO);
+                libc::close(read_end);
             }
-            HUNG_UP.store(true, Ordering::SeqCst);
-        });
+        }
+        HUNG_UP.store(true, Ordering::SeqCst);
     }
 }
 
