@@ -150,9 +150,9 @@ pub fn render_review_selection(
     lines.push(render_header(
         PipelineStage::Review,
         repo_badge,
-        color,
         false,
         state.audio_stages,
+        env,
     ));
 
     if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
@@ -390,7 +390,7 @@ pub fn render_review_selection(
         } else {
             "[Enter] commit".to_string()
         };
-        vec![KeyHint::new(commit_hint, ESSENTIAL)]
+        vec![KeyHint::new(commit_hint, ESSENTIAL).or_short("Enter commit")]
     };
     if multi {
         controls.push(KeyHint::new("[↑/↓] select", 1));
@@ -404,14 +404,15 @@ pub fn render_review_selection(
     } else {
         KeyHint::new("[d] cmds", 7)
     });
-    controls.push(KeyHint::new(
-        "[e] edit",
-        if plan.is_none() { ESSENTIAL } else { 2 },
-    ));
+    controls.push(if plan.is_none() {
+        KeyHint::new("[e] edit", ESSENTIAL).or_short("e edit")
+    } else {
+        KeyHint::new("[e] edit", 2)
+    });
     if state.allow_rerecord {
         controls.push(KeyHint::new("[r] re-record", 3));
     }
-    controls.push(KeyHint::new("[Esc/q] cancel", ESSENTIAL));
+    controls.push(KeyHint::new("[Esc/q] cancel", ESSENTIAL).or_short("Esc cancel"));
 
     lines.push(style::dim(color, &fit_key_hints(&controls, width)));
     finish(lines)
@@ -499,7 +500,7 @@ fn build_metadata_pills(
         .iter()
         .filter(|tag| Some(tag.as_str()) != shown_by_badge)
     {
-        let safe_tag = sanitize_display_text(&tag);
+        let safe_tag = sanitize_display_text(tag);
         pills.push(style::muted(color, &format!("#{safe_tag}")));
     }
     pills

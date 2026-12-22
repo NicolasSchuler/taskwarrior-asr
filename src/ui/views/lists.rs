@@ -312,11 +312,11 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
     let hints = [
         KeyHint::new("[↑/↓] select", 1),
         KeyHint::new("[s] start/stop", 2),
-        KeyHint::new("[d] done", ESSENTIAL),
+        KeyHint::new("[d] done", ESSENTIAL).or_short("d done"),
         KeyHint::new("[w] wait +7d", 3).or_short("[w] wait"),
         KeyHint::new("[a] note", 4),
         KeyHint::new("[x] del", 5),
-        KeyHint::new("[q] quit", ESSENTIAL),
+        KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
     ];
     lines.push(style::dim(color, &fit_key_hints(&hints, width)));
     SelectionFrame {
@@ -428,13 +428,13 @@ pub fn render_triage_selection(
     let end = lines.len();
     lines.push(String::new());
     let hints = [
-        KeyHint::new("[d] done", ESSENTIAL),
+        KeyHint::new("[d] done", ESSENTIAL).or_short("d done"),
         KeyHint::new("[w] wait +7d", 1).or_short("[w] +7d"),
         KeyHint::new("[W] wait +30d", 4).or_short("[W] +30d"),
         KeyHint::new("[p] promote P:H", 3).or_short("[p] P:H"),
-        KeyHint::new("[k] keep", ESSENTIAL),
+        KeyHint::new("[k] keep", ESSENTIAL).or_short("k keep"),
         KeyHint::new("[x] drop", 2),
-        KeyHint::new("[q] quit", ESSENTIAL),
+        KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
     ];
     lines.push(style::dim(color, &fit_key_hints(&hints, width)));
     SelectionFrame {

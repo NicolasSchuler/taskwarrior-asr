@@ -18,17 +18,19 @@ mod capture;
 mod hints;
 mod lists;
 mod review;
+mod stepper;
 #[cfg(test)]
 mod tests;
 mod text;
 
 pub use answer::{render_markdown_answer, render_thinking_frame};
+pub(crate) use capture::render_meter_row;
 pub use capture::{
     RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
-pub(crate) use hints::{ESSENTIAL, KeyHint, fit_key_hints, fit_notice};
+pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_key_hints, fit_notice};
 pub use lists::{
     DigestReport, Severity, StatusMessage, TodayView, render_digest_markdown,
     render_findings_table, render_today_frame, render_today_selection, render_triage_selection,
@@ -37,6 +39,7 @@ pub use lists::{
 pub use review::{
     CardView, ReviewTargetInfo, ReviewViewState, render_review_selection, review_visible_cards,
 };
+pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
 #[cfg(test)]
 pub(crate) use text::display_width;
 pub(crate) use text::{highlight_matches, spinner_glyph, truncate_chars, wrap_words};
@@ -45,7 +48,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 
-use crate::ui::UiContext;
+use crate::ui::{UiContext, sanitize_display_text, style};
 
 /// What a frame is drawn for: the time that relative dates (`due:Tomorrow`, `3d stale`) count
 /// from, the columns the frame must fit, and whether it may use colour and animations. Build one
@@ -103,5 +106,23 @@ impl<'a> Progress<'a> {
             model,
             elapsed: Duration::ZERO,
         }
+    }
+
+    /// The spinner row under a header (`  ⠋ Transcribing · whisper-large-v3 · 0.4s`) for the
+    /// work named by `label`, fitted to `env.width`: when it is too wide the model name goes
+    /// first, then `label` is shortened.
+    pub fn row(&self, label: &str, env: RenderEnv) -> String {
+        let spin = style::cyan_bold(env.color, spinner_glyph(self.tick, env.animations));
+        let secs = format!("{:.1}s", self.elapsed.as_secs_f64());
+        let model = sanitize_display_text(self.model);
+        // The indent, the spinner and the space after it.
+        let room = env.width.saturating_sub(4);
+        let mut detail = format!("{label} · {model} · {secs}");
+        if text::display_width(&detail) > room {
+            let tail = format!(" · {secs}");
+            let label = text::fit_width(label, room.saturating_sub(text::display_width(&tail)));
+            detail = format!("{label}{tail}");
+        }
+        format!("  {spin} {}", style::muted(env.color, &detail))
     }
 }

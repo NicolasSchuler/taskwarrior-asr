@@ -144,6 +144,29 @@ pub fn format_mm_ss_t(d: Duration) -> String {
     format!("{mins:02}:{secs:02}.{tenths}")
 }
 
+/// `text` cut to at most `width` columns on whole grapheme clusters, ending in `…` when
+/// anything was cut. Colour codes are not expected in `text`.
+pub(crate) fn fit_width(text: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for cluster in text.graphemes(true) {
+        let w = UnicodeWidthStr::width(cluster);
+        if used + w + 1 > width {
+            break;
+        }
+        used += w;
+        out.push_str(cluster);
+    }
+    out.push('…');
+    out
+}
+
 pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()

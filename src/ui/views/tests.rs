@@ -60,6 +60,151 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
     assert_eq!(review[0], "✓ Structure ▸ ● Review");
 }
 
+/// UX-31: the stepper gives up one piece at a time as the terminal narrows, and the active
+/// stage always stays.
+#[test]
+fn headers_shrink_one_step_at_a_time_to_the_width() {
+    let header = |stage, width| {
+        render_header(
+            stage,
+            Some("taskvoice"),
+            false,
+            true,
+            RenderEnv::plain(width),
+        )
+    };
+    let structuring = [
+        (
+            62,
+            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit  [repo: taskvoice]",
+        ),
+        (
+            61,
+            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit  [taskvoice]",
+        ),
+        (55, "✓ ▸ ✓ ▸ ● Structure ▸ Commit  [taskvoice]"),
+        (40, "✓ ▸ ✓ ▸ ● Structure  [taskvoice]"),
+        (31, "✓ ▸ ● Structure  [taskvoice]"),
+        (27, "● Structure  [taskvoice]"),
+        (23, "● Structure  [taskvoi…]"),
+        (20, "● Structure  [task…]"),
+        (18, "● Structure"),
+    ];
+    for (width, expected) in structuring {
+        assert_eq!(
+            header(PipelineStage::Structuring, width),
+            expected,
+            "{width}"
+        );
+    }
+    assert_eq!(
+        header(PipelineStage::Recording, 120),
+        "● REC ▸ Transcribe ▸ Structure ▸ Commit  [repo: taskvoice]"
+    );
+    assert_eq!(
+        header(PipelineStage::Recording, 50),
+        "● REC ▸ Transcribe ▸ Structure  [taskvoice]"
+    );
+    assert_eq!(header(PipelineStage::Recording, 30), "● REC  [taskvoice]");
+    assert_eq!(
+        header(PipelineStage::Review, 30),
+        "✓ ▸ ✓ ▸ ● Review  [taskvoice]"
+    );
+
+    for stage in [
+        PipelineStage::Recording,
+        PipelineStage::Transcribing,
+        PipelineStage::Structuring,
+        PipelineStage::Review,
+    ] {
+        let mut previous = 0;
+        for width in 20..=80 {
+            for color in [false, true] {
+                let env = RenderEnv {
+                    color,
+                    ..RenderEnv::plain(width)
+                };
+                let line = render_header(stage, Some("taskvoice"), true, true, env);
+                assert!(
+                    display_width(&line) <= width,
+                    "{stage:?} at {width}: {line:?}"
+                );
+            }
+            // A wider terminal never shows less.
+            let shown = display_width(&header(stage, width));
+            assert!(shown >= previous, "{stage:?} at {width}");
+            previous = shown;
+        }
+    }
+}
+
+/// UX-31: every row of the recording, transcribing and structuring frames apart from the
+/// transcript and the key hints (which fit from 30 columns) fits the terminal from 20 columns,
+/// with or without colour, and the VU meter makes room for the waveform below 50 columns.
+#[test]
+fn capture_progress_rows_fit_narrow_terminals() {
+    for width in [20, 30, 40, 50, 80, 120] {
+        for color in [false, true] {
+            let env = RenderEnv {
+                color,
+                ..RenderEnv::plain(width)
+            };
+            let meter = WaveformMeter::new(responsive_waveform_width(width));
+            let progress = Progress {
+                tick: 3,
+                model: "whisper-large-v3-turbo-with-a-long-name",
+                elapsed: Duration::from_millis(1234),
+            };
+            let recording = render_recording_frame(
+                &meter,
+                &RecordingStatus {
+                    elapsed: Duration::from_secs(75),
+                    paused: false,
+                    stream_warning: Some("the input device went away"),
+                    confirm_discard: false,
+                },
+                Some("taskvoice"),
+                env,
+            );
+            let mut rows = recording[..2].to_vec();
+            rows.extend(render_transcribing_frame(progress, Some("taskvoice"), env));
+            let structuring =
+                render_structuring_frame(progress, "fix it", Some("taskvoice"), true, env);
+            rows.push(structuring[0].clone());
+            rows.push(structuring[2].clone());
+            for row in &rows {
+                assert!(display_width(row) <= width, "{width}: {row:?}");
+            }
+            let wave = strip_ansi(&rows[1]);
+            assert_eq!(wave.contains('▱'), width >= 50, "{width}: {wave:?}");
+            assert!(
+                wave.contains("01:15.0") && wave.contains("mi"),
+                "{width}: {wave:?}"
+            );
+        }
+    }
+    let wide = render_transcribing_frame(
+        Progress {
+            tick: 0,
+            model: "whisper-large-v3",
+            elapsed: Duration::from_millis(400),
+        },
+        None,
+        RenderEnv::plain(80),
+    );
+    assert_eq!(wide[1], "  · Transcribing · whisper-large-v3 · 0.4s");
+    let narrow = render_transcribing_frame(
+        Progress {
+            tick: 0,
+            model: "whisper-large-v3",
+            elapsed: Duration::from_millis(400),
+        },
+        None,
+        RenderEnv::plain(30),
+    );
+    assert_eq!(narrow[1], "  · Transcribing · 0.4s");
+}
+
 /// P4a: Review names the resolved day, so a capture retried days later shows which date
 /// "tomorrow" became.
 #[test]
@@ -731,7 +876,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
                 Some("paper"),
                 RenderEnv::plain(width),
             )),
-            vec!["Enter send", "Esc/q cancel"],
+            vec!["Enter send", "Esc", "cancel"],
         ));
     }
     let items = [todo("one"), todo("two"), todo("three")];
@@ -753,7 +898,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
                 None,
                 RenderEnv::plain(width),
             )),
-            vec!["[Enter] commit", "[Esc/q] cancel"],
+            vec!["Enter", "commit", "Esc", "cancel"],
         ));
     }
     let tasks: Vec<TwTask> = (1..=3).map(stale_task).collect();
@@ -771,7 +916,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
             },
             RenderEnv::plain(width),
         )),
-        vec!["[d] done", "[q] quit"],
+        vec!["done", "quit"],
     ));
     bars.push((
         "triage",
@@ -783,14 +928,14 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
             None,
             RenderEnv::plain(width),
         )),
-        vec!["[d] done", "[k] keep", "[q] quit"],
+        vec!["done", "keep", "quit"],
     ));
     bars
 }
 
 #[test]
 fn key_hint_bars_fit_one_row_and_keep_the_primary_action_and_cancel() {
-    for width in [60, 80, 120] {
+    for width in [30, 50, 60, 80, 120] {
         for (view, bar, required) in hint_bars(width) {
             assert!(!bar.contains('\n'), "{view} at {width}: {bar:?}");
             assert!(
@@ -803,6 +948,19 @@ fn key_hint_bars_fit_one_row_and_keep_the_primary_action_and_cancel() {
             }
         }
     }
+    // At 30 columns the bars keep only their essential keys, in the short form.
+    let narrow: Vec<String> = hint_bars(30).into_iter().map(|(_, bar, _)| bar).collect();
+    assert_eq!(
+        narrow,
+        [
+            "  Enter send · Esc cancel · …",
+            "  Enter send · Esc cancel · …",
+            "  Enter commit · Esc cancel",
+            "  Enter commit · Esc cancel",
+            "  [d] done · [q] quit · …",
+            "  d done · k keep · q quit · …",
+        ]
+    );
     // At 120 columns the recording, Today and Triage bars show every hint.
     for (view, bar, _) in hint_bars(120) {
         if !view.starts_with("review") {
@@ -845,17 +1003,29 @@ fn fit_key_hints_shortens_then_drops_the_least_important_hints_first() {
         fit_key_hints(&hints, 40),
         "  [Enter] commit · [Esc] cancel · …"
     );
-    // Essential hints stay even when they do not fit.
+    // Below that the `…` goes, so the bar still fits one row; essential hints stay even when
+    // they do not fit.
+    assert_eq!(fit_key_hints(&hints, 33), "  [Enter] commit · [Esc] cancel");
+    assert_eq!(fit_key_hints(&hints, 10), "  [Enter] commit · [Esc] cancel");
+
+    // Essential hints with short forms switch to them together, before the `…` goes.
+    let hints = [
+        KeyHint::new("[Enter] commit", ESSENTIAL).or_short("Enter commit"),
+        KeyHint::new("[x] skip", 1),
+        KeyHint::new("[Esc/q] cancel", ESSENTIAL).or_short("Esc cancel"),
+    ];
     assert_eq!(
-        fit_key_hints(&hints, 10),
-        "  [Enter] commit · [Esc] cancel · …"
+        fit_key_hints(&hints, 40),
+        "  [Enter] commit · [Esc/q] cancel · …"
     );
+    assert_eq!(fit_key_hints(&hints, 35), "  Enter commit · Esc cancel · …");
+    assert_eq!(fit_key_hints(&hints, 28), "  Enter commit · Esc cancel");
 }
 
 #[test]
 fn discard_notices_replace_the_hints_and_fit_the_width() {
     let meter = WaveformMeter::new(16);
-    for width in [40, 60, 80, 120] {
+    for width in [30, 40, 60, 80, 120] {
         let recording = render_recording_frame(
             &meter,
             &RecordingStatus {
@@ -869,9 +1039,10 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
         );
         let notice = recording.last().unwrap();
         assert!(
-            notice.contains("Discard") && notice.contains("[y] yes") && notice.contains("[Esc]"),
+            notice.contains("Discard") && notice.contains("y yes") || notice.contains("[y] yes"),
             "{notice}"
         );
+        assert!(notice.contains("Esc"), "{notice}");
         assert!(display_width(notice) <= width, "{width}: {notice:?}");
         assert!(!notice.contains("Space pause"));
 
@@ -889,9 +1060,10 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
         );
         let notice = review.last().unwrap();
         assert!(
-            notice.contains("Discard") && notice.contains("[y] yes") && notice.contains("[Esc]"),
+            notice.contains("Discard") && notice.contains("y yes") || notice.contains("[y] yes"),
             "{notice}"
         );
+        assert!(notice.contains("Esc"), "{notice}");
         assert!(display_width(notice) <= width, "{width}: {notice:?}");
         assert!(!notice.contains("[Enter] commit"));
     }
@@ -914,10 +1086,10 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
 
 #[test]
 fn the_processing_discard_question_fits_the_width_and_names_only_esc() {
-    for width in [40, 60, 80, 120] {
+    for width in [30, 40, 60, 80, 120] {
         let notice = render_processing_discard_notice(width, false);
         assert!(
-            notice.contains("Discard") && notice.contains("[y] yes") && notice.contains("[Esc]"),
+            notice.contains("Discard") && notice.contains("yes") && notice.contains("Esc"),
             "{notice}"
         );
         assert!(display_width(&notice) <= width, "{width}: {notice:?}");
@@ -939,6 +1111,10 @@ fn the_processing_discard_question_fits_the_width_and_names_only_esc() {
         render_processing_discard_notice(40, false),
         "  ⚠ Discard? [y] yes · [Esc] no"
     );
+    assert_eq!(
+        render_processing_discard_notice(30, false),
+        "  ⚠ Discard? y yes · Esc no"
+    );
 }
 
 #[test]
@@ -949,7 +1125,11 @@ fn layout_follows_the_terminal_size() {
     assert_eq!(today_viewport_rows(10), 3);
     assert_eq!(today_viewport_rows(24), 16);
     assert_eq!(today_viewport_rows(50), 42);
-    assert_eq!(responsive_waveform_width(40), 12);
+    // Below 50 columns the VU meter is left out and the waveform takes its room.
+    assert_eq!(responsive_waveform_width(20), 4);
+    assert_eq!(responsive_waveform_width(30), 4);
+    assert_eq!(responsive_waveform_width(40), 14);
+    assert_eq!(responsive_waveform_width(50), 12);
     assert_eq!(responsive_waveform_width(60), 22);
 
     // The Today view shows as many tasks as its viewport holds, and fits the terminal.
@@ -1055,7 +1235,7 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
         depends: vec![],
         scheduled: None,
     };
-    let open_tasks = vec![
+    let open_tasks = [
         make_task(
             Some(3),
             "8045d1d7-aaaa-bbbb-cccc-dddddddddddd",

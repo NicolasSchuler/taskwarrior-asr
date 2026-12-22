@@ -4,6 +4,7 @@
 //! arguments; every piece of text that came from speech, the LLM or a session file passes
 //! through [`sanitize_display_text`] first.
 
+use std::cmp::Ordering;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,8 +12,8 @@ use chrono::Local;
 
 use super::model::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
 use crate::ui::views::{
-    ESSENTIAL, KeyHint, Progress, RenderEnv, fit_key_hints, fit_notice, spinner_glyph,
-    truncate_chars,
+    ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, SHORTEST_DISCARD_NOTICE, Step, StepBadge,
+    StepState, fit_key_hints, fit_notice, fit_stepper, render_meter_row, truncate_chars,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
@@ -47,49 +48,57 @@ pub struct MeetingRecordingStatus<'a> {
     pub flash_message: Option<&'a str>,
 }
 
+/// The meeting stepper (`● MEETING ▸ Transcribe ▸ Summarize ▸ Review  [proj: name]`) at stage
+/// `active_step`, counted from 0, shrunk to fit `env.width`.
 fn render_meeting_header(
     active_step: usize,
     repo_badge: Option<&str>,
-    color: bool,
     paused: bool,
+    env: RenderEnv,
 ) -> String {
-    let rec = match active_step {
-        0 if paused => style::amber(color, "❚❚ PAUSED"),
-        0 => style::red(color, "● MEETING"),
-        _ => style::dim(color, "✓ Record"),
+    let (rec, rec_paint): (&str, Paint) = if paused {
+        ("❚❚ PAUSED", style::amber)
+    } else {
+        ("● MEETING", style::red)
     };
-    let trans = match active_step {
-        1 => style::cyan_bold(color, "● Transcribe"),
-        2.. => style::dim(color, "✓ Transcribe"),
-        _ => style::dim(color, "Transcribe"),
-    };
-    let summ = match active_step {
-        2 => style::cyan_bold(color, "● Summarize"),
-        3.. => style::dim(color, "✓ Summarize"),
-        _ => style::dim(color, "Summarize"),
-    };
-    let rev = match active_step {
-        3 => style::green(color, "● Review"),
-        _ => style::dim(color, "Review"),
-    };
-    let sep = style::dim(color, " ▸ ");
-    let mut line = format!("{rec}{sep}{trans}{sep}{summ}{sep}{rev}");
-    if let Some(repo) = repo_badge {
-        let safe_repo = sanitize_display_text(repo);
-        line.push_str(&format!(
-            "  {}",
-            style::purple(color, &format!("[proj: {safe_repo}]"))
-        ));
-    }
-    line
+    let stages: [(&str, &str, Paint); 4] = [
+        ("Record", rec, rec_paint),
+        ("Transcribe", "● Transcribe", style::cyan_bold),
+        ("Summarize", "● Summarize", style::cyan_bold),
+        ("Review", "● Review", style::green),
+    ];
+    let steps: Vec<Step<'_>> = stages
+        .iter()
+        .enumerate()
+        .map(|(at, &(label, active, paint))| match at.cmp(&active_step) {
+            Ordering::Less => Step {
+                label,
+                state: StepState::Done,
+            },
+            Ordering::Equal => Step {
+                label: active,
+                state: StepState::Active(paint),
+            },
+            Ordering::Greater => Step {
+                label,
+                state: StepState::Upcoming,
+            },
+        })
+        .collect();
+    let badge = repo_badge.map(|name| StepBadge {
+        label: "proj",
+        name,
+    });
+    fit_stepper(&steps, badge, env.width, env.color)
 }
 
 /// The question that replaces the meeting recording's key hints after the first cancel key.
-const MEETING_DISCARD_NOTICE: [&str; 4] = [
+const MEETING_DISCARD_NOTICE: [&str; 5] = [
     "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording · [Enter] finish & save",
     "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording",
     "⚠ Discard recording? [y] yes · [Esc] no",
     "⚠ Discard? [y] yes · [Esc] no",
+    SHORTEST_DISCARD_NOTICE,
 ];
 
 /// Live inline recording frame for `taskvoice meeting`: header, meter and timer, chunk and
@@ -103,25 +112,15 @@ pub fn render_meeting_recording_frame(
 ) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
     let mut lines = Vec::new();
-    lines.push(render_meeting_header(0, repo_badge, color, st.paused));
+    lines.push(render_meeting_header(0, repo_badge, st.paused, env));
 
-    let bars = meter.render_bars(color, st.paused);
-    let vu = meter.render_vu(color, st.paused);
-    let timer = format_hh_mm_ss(st.elapsed);
-    let timer_styled = if st.paused {
-        style::amber(color, &timer)
-    } else {
-        style::white_bold(color, &timer)
-    };
-    let mut wave_line = format!("  {bars}  {vu}  {timer_styled}");
-    if let Some(err) = st.stream_warning {
-        wave_line.push_str(&format!(
-            "  {}",
-            style::red(color, &format!("mic: {}", sanitize_display_text(err)))
-        ));
-    } else if meter.is_quiet_warning() && !st.paused {
-        wave_line.push_str(&format!("  {}", style::amber(color, "quiet mic?")));
-    }
+    let wave_line = render_meter_row(
+        meter,
+        &format_hh_mm_ss(st.elapsed),
+        st.paused,
+        st.stream_warning,
+        env,
+    );
     lines.push(wave_line);
 
     // Compact live chunk + bookmark status line
@@ -214,22 +213,13 @@ pub fn render_meeting_transcribing_frame(
     repo_badge: Option<&str>,
     env: RenderEnv,
 ) -> Vec<String> {
-    let RenderEnv {
-        color, animations, ..
-    } = env;
-    let header = render_meeting_header(1, repo_badge, color, false);
-    let spin = style::cyan_bold(color, spinner_glyph(progress.tick, animations));
-    let secs = format!("{:.1}s", progress.elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(progress.model);
-    let detail = style::muted(
-        color,
-        &format!(
-            "Transcribing chunks ({}/{}) · {safe_model} · {secs}",
-            completed_chunks.min(total_chunks),
-            total_chunks
-        ),
+    let header = render_meeting_header(1, repo_badge, false, env);
+    let label = format!(
+        "Transcribing chunks ({}/{})",
+        completed_chunks.min(total_chunks),
+        total_chunks
     );
-    vec![header, format!("  {spin} {detail}")]
+    vec![header, progress.row(&label, env)]
 }
 
 /// Meeting LLM summarization spinner frame.
@@ -239,18 +229,12 @@ pub fn render_meeting_summarizing_frame(
     repo_badge: Option<&str>,
     env: RenderEnv,
 ) -> Vec<String> {
-    let RenderEnv {
-        color, animations, ..
-    } = env;
-    let header = render_meeting_header(2, repo_badge, color, false);
-    let spin = style::cyan_bold(color, spinner_glyph(progress.tick, animations));
-    let secs = format!("{:.1}s", progress.elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(progress.model);
-    let detail = style::muted(
-        color,
-        &format!("Summarizing meeting ({word_count} words) · {safe_model} · {secs}"),
+    let header = render_meeting_header(2, repo_badge, false, env);
+    let label = format!(
+        "Summarizing meeting ({})",
+        count_noun(word_count, "word", "words")
     );
-    vec![header, format!("  {spin} {detail}")]
+    vec![header, progress.row(&label, env)]
 }
 
 /// Summary printed to scrollback once a meeting is summarized and saved.
@@ -407,7 +391,7 @@ pub fn render_meetings_table(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::views::display_width;
+    use crate::ui::views::{display_width, responsive_waveform_width};
 
     fn recording(confirm_discard: bool, paused: bool) -> MeetingRecordingStatus<'static> {
         MeetingRecordingStatus {
@@ -436,7 +420,7 @@ mod tests {
     #[test]
     fn meeting_recording_hints_fit_the_width() {
         let meter = WaveformMeter::new(12);
-        for width in [40, 50, 80, 120] {
+        for width in [30, 40, 50, 80, 120] {
             for paused in [false, true] {
                 let frame = render_meeting_recording_frame(
                     &meter,
@@ -466,7 +450,7 @@ mod tests {
             let notice = frame.last().unwrap();
             assert!(display_width(notice) <= width, "{width}: {notice:?}");
             assert!(
-                notice.contains("Discard") && notice.contains("[y] yes"),
+                notice.contains("Discard") && notice.contains("yes") && notice.contains("Esc"),
                 "{width}: {notice:?}"
             );
         }
@@ -480,6 +464,72 @@ mod tests {
             wide.last().unwrap(),
             "  Enter finish · Space pause · m bookmark · b note bookmark · Esc cancel"
         );
+        let narrow = render_meeting_recording_frame(
+            &meter,
+            &recording(false, false),
+            None,
+            RenderEnv::plain(30),
+        );
+        assert_eq!(narrow.last().unwrap(), "  Enter finish · Esc cancel");
+    }
+
+    /// UX-31: the meeting stepper shrinks like the capture one, and the meter and progress
+    /// rows fit from 20 columns, with or without colour.
+    #[test]
+    fn meeting_headers_and_progress_rows_fit_narrow_terminals() {
+        let progress = Progress {
+            tick: 1,
+            model: "whisper-large-v3-turbo-with-a-long-name",
+            elapsed: Duration::from_millis(2500),
+        };
+        assert_eq!(
+            render_meeting_transcribing_frame(progress, 1, 4, Some("paper"), RenderEnv::plain(120))
+                [0],
+            "✓ Record ▸ ● Transcribe ▸ Summarize ▸ Review  [proj: paper]"
+        );
+        assert_eq!(
+            render_meeting_transcribing_frame(progress, 1, 4, Some("paper"), RenderEnv::plain(30))
+                [0],
+            "✓ ▸ ● Transcribe  [paper]"
+        );
+        assert_eq!(
+            render_meeting_summarizing_frame(progress, 1, Some("paper"), RenderEnv::plain(120))[1],
+            "  · Summarizing meeting (1 word) · whisper-large-v3-turbo-with-a-long-name · 2.5s"
+        );
+        // Narrow: the model goes first, then the label is shortened; the time stays.
+        assert_eq!(
+            render_meeting_summarizing_frame(progress, 1, Some("paper"), RenderEnv::plain(30))[1],
+            "  · Summarizing meetin… · 2.5s"
+        );
+        for width in [20, 30, 40, 50, 80, 120] {
+            for color in [false, true] {
+                let env = RenderEnv {
+                    color,
+                    ..RenderEnv::plain(width)
+                };
+                let meter = WaveformMeter::new(responsive_waveform_width(width));
+                let mut status = recording(false, false);
+                status.stream_warning = Some("the input device went away");
+                let frame = render_meeting_recording_frame(&meter, &status, Some("paper"), env);
+                let mut rows = vec![frame[0].clone(), frame[1].clone()];
+                rows.extend(render_meeting_transcribing_frame(
+                    progress,
+                    1,
+                    4,
+                    Some("paper"),
+                    env,
+                ));
+                rows.extend(render_meeting_summarizing_frame(
+                    progress,
+                    2412,
+                    Some("paper"),
+                    env,
+                ));
+                for row in &rows {
+                    assert!(display_width(row) <= width, "{width}: {row:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -39,12 +39,16 @@ pub(super) const HINT_SEPARATOR: &str = " · ";
 pub(super) const MORE_KEYS: &str = "…";
 
 /// Lay out `hints` (in display order) on one row of at most `width` columns, indented by two.
-/// While the bar is too wide, the least important hints are first shortened and then dropped
-/// (ending the bar with `…`); essential hints always stay. Returns plain text.
+/// While the bar is too wide it gives up, in this order: the long form of each non-essential
+/// hint, least important first; each non-essential hint, least important first (ending the bar
+/// with `…`); the long forms of all essential hints at once; and finally the `…`. Essential
+/// hints always stay, so a bar can still be wider than a very narrow `width`. Returns plain
+/// text.
 pub fn fit_key_hints(hints: &[KeyHint], width: usize) -> String {
     let mut shortened = vec![false; hints.len()];
     let mut shown = vec![true; hints.len()];
-    let layout = |shortened: &[bool], shown: &[bool]| {
+    let mut marker = true;
+    let layout = |shortened: &[bool], shown: &[bool], marker: bool| {
         let mut parts: Vec<&str> = hints
             .iter()
             .enumerate()
@@ -54,32 +58,48 @@ pub fn fit_key_hints(hints: &[KeyHint], width: usize) -> String {
                 _ => h.text.as_str(),
             })
             .collect();
-        if shown.iter().any(|s| !s) {
+        if marker && shown.iter().any(|s| !s) {
             parts.push(MORE_KEYS);
         }
         format!("{HINT_INDENT}{}", parts.join(HINT_SEPARATOR))
     };
+    let fits = |line: &str| display_width(line) <= width;
 
     // Least important first; among equals, the later hint gives way first.
     let mut order: Vec<usize> = (0..hints.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(hints[i].priority), std::cmp::Reverse(i)));
+    let (optional, essential): (Vec<usize>, Vec<usize>) = order
+        .into_iter()
+        .partition(|&i| hints[i].priority != ESSENTIAL);
 
-    let mut line = layout(&shortened, &shown);
-    for &i in &order {
-        if display_width(&line) <= width {
+    let mut line = layout(&shortened, &shown, marker);
+    for &i in &optional {
+        if fits(&line) {
             return line;
         }
         if hints[i].short.is_some() {
             shortened[i] = true;
-            line = layout(&shortened, &shown);
+            line = layout(&shortened, &shown, marker);
         }
     }
-    for &i in &order {
-        if display_width(&line) <= width || hints[i].priority == ESSENTIAL {
-            break;
+    for &i in &optional {
+        if fits(&line) {
+            return line;
         }
         shown[i] = false;
-        line = layout(&shortened, &shown);
+        line = layout(&shortened, &shown, marker);
+    }
+    if fits(&line) {
+        return line;
+    }
+    // Essential hints switch to their short forms together, so the bar keeps one style.
+    for &i in &essential {
+        shortened[i] = hints[i].short.is_some();
+    }
+    line = layout(&shortened, &shown, marker);
+    if !fits(&line) {
+        marker = false;
+        line = layout(&shortened, &shown, marker);
     }
     line
 }
@@ -103,26 +123,33 @@ pub fn fit_notice(variants: &[&str], width: usize, color: bool) -> String {
     )
 }
 
+/// The last variant of every discard question, written like the short key hints so it fits 30
+/// columns.
+pub const SHORTEST_DISCARD_NOTICE: &str = "⚠ Discard? y yes · Esc no";
+
 /// The question that replaces the recording's key hints after the first cancel key.
-pub(super) const RECORDING_DISCARD_NOTICE: [&str; 4] = [
+pub(super) const RECORDING_DISCARD_NOTICE: [&str; 5] = [
     "⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it",
     "⚠ Discard this recording? [y] yes · [Esc] keep recording",
     "⚠ Discard recording? [y] yes · [Esc] no",
     "⚠ Discard? [y] yes · [Esc] no",
+    SHORTEST_DISCARD_NOTICE,
 ];
 
 /// The question that replaces Review's key hints after the first cancel key.
-pub(super) const REVIEW_DISCARD_NOTICE: [&str; 3] = [
+pub(super) const REVIEW_DISCARD_NOTICE: [&str; 4] = [
     "⚠ Discard this capture? [y] yes · [Esc] keep reviewing",
     "⚠ Discard this capture? [y] yes · [Esc] no",
     "⚠ Discard? [y] yes · [Esc] no",
+    SHORTEST_DISCARD_NOTICE,
 ];
 
 /// The question shown below the transcribing or structuring progress after the first Esc, while
 /// a long recording is processed.
-pub(super) const PROCESSING_DISCARD_NOTICE: [&str; 4] = [
+pub(super) const PROCESSING_DISCARD_NOTICE: [&str; 5] = [
     "⚠ Discard the recording? [y] yes · [Esc] keep it (processing continues)",
     "⚠ Discard the recording? [y] yes · [Esc] keep it",
     "⚠ Discard recording? [y] yes · [Esc] no",
     "⚠ Discard? [y] yes · [Esc] no",
+    SHORTEST_DISCARD_NOTICE,
 ];

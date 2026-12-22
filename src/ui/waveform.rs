@@ -9,11 +9,14 @@ use crate::ui::style;
 
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// RMS (linear, full scale 1.0) below which unpaused input counts as quiet.
+/// The fewest and most bars the waveform shows.
+const MIN_BARS: usize = 4;
+const MAX_BARS: usize = 64;
 const QUIET_RMS_THRESHOLD: f32 = 0.004;
 /// How long input must stay quiet before [`WaveformMeter::is_quiet_warning`] reports it.
 const QUIET_WARNING_AFTER: Duration = Duration::from_secs(2);
 
-/// Rolling waveform and VU meter fed with microphone RMS values. Holds between 12 and 64
+/// Rolling waveform and VU meter fed with microphone RMS values. Holds between 4 and 64
 /// samples, one per bar.
 #[derive(Debug, Clone)]
 pub struct WaveformMeter {
@@ -27,7 +30,7 @@ pub struct WaveformMeter {
 
 impl WaveformMeter {
     pub fn new(width: usize) -> Self {
-        let cap = width.clamp(12, 64);
+        let cap = width.clamp(MIN_BARS, MAX_BARS);
         let mut samples = VecDeque::with_capacity(cap);
         for _ in 0..cap {
             samples.push_back(0.0);
@@ -45,7 +48,7 @@ impl WaveformMeter {
     /// Change how many bars the waveform shows (after a terminal resize), keeping the most
     /// recent samples and the quiet-microphone state.
     pub fn set_width(&mut self, width: usize) {
-        let cap = width.clamp(12, 64);
+        let cap = width.clamp(MIN_BARS, MAX_BARS);
         while self.samples.len() > cap {
             self.samples.pop_front();
         }

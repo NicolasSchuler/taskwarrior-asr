@@ -47,7 +47,7 @@ pub struct UiContext {
     pub is_kitty: bool,
     /// Set by `--json`: human-oriented progress output is suppressed.
     pub quiet: bool,
-    /// Terminal columns when the context was detected (80 when unknown, at least 40); use
+    /// Terminal columns when the context was detected (80 when unknown, at least 20); use
     /// [`UiContext::current_width`] for the width after a resize.
     pub width: usize,
 }
@@ -93,9 +93,15 @@ pub fn display_modes(
     }
 }
 
+/// The fewest columns the views lay themselves out for; a narrower terminal wraps their rows.
+pub(crate) const MIN_COLUMNS: usize = 20;
+
 /// Terminal columns and rows as the views use them, with the same lower bounds everywhere.
 pub fn usable_size(cols: u16, rows: u16) -> (usize, usize) {
-    (usize::from(cols).max(40), usize::from(rows).max(10))
+    (
+        usize::from(cols).max(MIN_COLUMNS),
+        usize::from(rows).max(10),
+    )
 }
 
 impl UiContext {
@@ -113,7 +119,7 @@ impl UiContext {
         let width = terminal::size()
             .map(|(w, _)| usize::from(w))
             .unwrap_or(80)
-            .max(40);
+            .max(MIN_COLUMNS);
         Self {
             color: modes.stderr_color,
             stdout_color: modes.stdout_color,
@@ -135,7 +141,7 @@ impl UiContext {
     pub fn current_size(&self) -> (usize, usize) {
         match terminal::size() {
             Ok((cols, rows)) => usable_size(cols, rows),
-            Err(_) => (self.width.max(40), 24),
+            Err(_) => (self.width.max(MIN_COLUMNS), 24),
         }
     }
 

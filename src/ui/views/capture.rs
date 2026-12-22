@@ -1,6 +1,7 @@
 //! The capture pipeline: the stage header, the recording, transcribing and structuring frames,
 //! and the permanent receipt printed after a commit.
 
+use std::cmp::Ordering;
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
@@ -9,7 +10,8 @@ use super::hints::{
     ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_key_hints,
     fit_notice,
 };
-use super::text::{format_mm_ss_t, spinner_glyph, truncate_chars};
+use super::stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
+use super::text::{display_width, fit_width, format_mm_ss_t, truncate_chars};
 use super::{Progress, RenderEnv};
 use crate::domain::CommittedKind;
 use crate::history::CommittedItem;
@@ -17,63 +19,70 @@ use crate::taskwarrior::{format_due_pill, short_id};
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{sanitize_display_text, style};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The capture stages in the order they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PipelineStage {
     Recording,
     Transcribing,
     Structuring,
     Review,
-    #[expect(
-        dead_code,
-        reason = "no capture flow reports a committing stage yet; package 2f decides"
-    )]
-    Committing,
 }
 
-/// Render the compact top pipeline header (`● REC ▸ Transcribe ▸ Structure ▸ Commit  [repo: name]`).
-/// Without `audio_stages` (typed input) the recording and transcription stages are left out.
-pub fn render_header(
+/// The capture stepper (`● REC ▸ Transcribe ▸ Structure ▸ Commit  [repo: name]`), shrunk to
+/// fit `env.width` as [`fit_stepper`] describes. Without `audio_stages` (typed input) the
+/// recording and transcription stages are left out.
+pub(super) fn render_header(
     stage: PipelineStage,
     repo_badge: Option<&str>,
-    color: bool,
     paused: bool,
     audio_stages: bool,
+    env: RenderEnv,
 ) -> String {
-    let rec = match stage {
-        PipelineStage::Recording if paused => style::amber(color, "❚❚ PAUSED"),
-        PipelineStage::Recording => style::red(color, "● REC"),
-        _ => style::dim(color, "✓ Rec"),
+    let step = |own: PipelineStage, label, active, paint| {
+        let state = match stage.cmp(&own) {
+            Ordering::Less => StepState::Upcoming,
+            Ordering::Equal => StepState::Active(paint),
+            Ordering::Greater => StepState::Done,
+        };
+        let label = if matches!(state, StepState::Active(_)) {
+            active
+        } else {
+            label
+        };
+        Step { label, state }
     };
-    let trans = match stage {
-        PipelineStage::Transcribing => style::cyan_bold(color, "● Transcribe"),
-        PipelineStage::Structuring | PipelineStage::Review | PipelineStage::Committing => {
-            style::dim(color, "✓ Transcribe")
-        }
-        _ => style::dim(color, "Transcribe"),
-    };
-    let struc = match stage {
-        PipelineStage::Structuring => style::cyan_bold(color, "● Structure"),
-        PipelineStage::Review | PipelineStage::Committing => style::dim(color, "✓ Structure"),
-        _ => style::dim(color, "Structure"),
-    };
-    let commit = match stage {
-        PipelineStage::Review => style::green(color, "● Review"),
-        PipelineStage::Committing => style::green(color, "● Commit"),
-        _ => style::dim(color, "Commit"),
-    };
-
-    let sep = style::dim(color, " ▸ ");
-    let mut line = if audio_stages {
-        format!("{rec}{sep}{trans}{sep}{struc}{sep}{commit}")
+    let (rec, rec_paint): (&str, Paint) = if paused {
+        ("❚❚ PAUSED", style::amber)
     } else {
-        format!("{struc}{sep}{commit}")
+        ("● REC", style::red)
     };
-    if let Some(repo) = repo_badge {
-        let safe_repo = sanitize_display_text(repo);
-        let badge = style::purple(color, &format!("[repo: {safe_repo}]"));
-        line.push_str(&format!("  {badge}"));
+    let mut steps = Vec::with_capacity(4);
+    if audio_stages {
+        steps.push(step(PipelineStage::Recording, "Rec", rec, rec_paint));
+        steps.push(step(
+            PipelineStage::Transcribing,
+            "Transcribe",
+            "● Transcribe",
+            style::cyan_bold,
+        ));
     }
-    line
+    steps.push(step(
+        PipelineStage::Structuring,
+        "Structure",
+        "● Structure",
+        style::cyan_bold,
+    ));
+    steps.push(step(
+        PipelineStage::Review,
+        "Commit",
+        "● Review",
+        style::green,
+    ));
+    let badge = repo_badge.map(|name| StepBadge {
+        label: "repo",
+        name,
+    });
+    fit_stepper(&steps, badge, env.width, env.color)
 }
 
 /// The row added below the transcribing or structuring progress after the first Esc on a long
@@ -82,9 +91,54 @@ pub fn render_processing_discard_notice(width: usize, color: bool) -> String {
     fit_notice(&PROCESSING_DISCARD_NOTICE, width, color)
 }
 
-/// Compute a responsive waveform bar width that prevents wrapping on narrow splits/overlays.
+/// Below this many columns the recording row leaves the VU meter out and gives its room to the
+/// waveform.
+const VU_MIN_WIDTH: usize = 50;
+
+/// How many waveform bars the recording row has room for in `term_cols` columns, next to the
+/// timer and a short microphone warning (and the VU meter from 50 columns).
 pub fn responsive_waveform_width(term_cols: usize) -> usize {
-    term_cols.saturating_sub(38).clamp(12, 36)
+    if term_cols >= VU_MIN_WIDTH {
+        term_cols.saturating_sub(38).clamp(12, 36)
+    } else {
+        term_cols.saturating_sub(26).max(4)
+    }
+}
+
+/// The meter row of the recording frames: waveform, VU meter (from 50 columns), `timer`, and a
+/// warning about the microphone cut to the columns left.
+pub(crate) fn render_meter_row(
+    meter: &WaveformMeter,
+    timer: &str,
+    paused: bool,
+    stream_warning: Option<&str>,
+    env: RenderEnv,
+) -> String {
+    let RenderEnv { width, color, .. } = env;
+    let mut row = format!("  {}", meter.render_bars(color, paused));
+    if width >= VU_MIN_WIDTH {
+        row.push_str("  ");
+        row.push_str(&meter.render_vu(color, paused));
+    }
+    row.push_str("  ");
+    row.push_str(&if paused {
+        style::amber(color, timer)
+    } else {
+        style::white_bold(color, timer)
+    });
+    let warning: Option<(String, Paint)> = match stream_warning {
+        Some(err) => Some((format!("mic: {}", sanitize_display_text(err)), style::red)),
+        None if meter.is_quiet_warning() && !paused => Some(("quiet mic?".into(), style::amber)),
+        None => None,
+    };
+    if let Some((text, paint)) = warning {
+        let room = width.saturating_sub(display_width(&row) + 2);
+        if room > 0 {
+            row.push_str("  ");
+            row.push_str(&paint(color, &fit_width(&text, room)));
+        }
+    }
+    row
 }
 
 /// What the recording frame shows besides the meter.
@@ -113,26 +167,8 @@ pub fn render_recording_frame(
         confirm_discard,
     } = *status;
     let RenderEnv { width, color, .. } = env;
-    let header = render_header(PipelineStage::Recording, repo_badge, color, paused, true);
-    let bars = meter.render_bars(color, paused);
-    let vu = meter.render_vu(color, paused);
-    let timer = format_mm_ss_t(elapsed);
-    let timer_styled = if paused {
-        style::amber(color, &timer)
-    } else {
-        style::white_bold(color, &timer)
-    };
-
-    let mut wave_line = format!("  {bars}  {vu}  {timer_styled}");
-    if let Some(err) = stream_warning {
-        let safe_err = sanitize_display_text(err);
-        wave_line.push_str(&format!(
-            "  {}",
-            style::red(color, &format!("mic: {safe_err}"))
-        ));
-    } else if meter.is_quiet_warning() && !paused {
-        wave_line.push_str(&format!("  {}", style::amber(color, "quiet mic?")));
-    }
+    let header = render_header(PipelineStage::Recording, repo_badge, paused, true, env);
+    let wave_line = render_meter_row(meter, &format_mm_ss_t(elapsed), paused, stream_warning, env);
 
     let hints = if confirm_discard {
         fit_notice(&RECORDING_DISCARD_NOTICE, width, color)
@@ -145,7 +181,7 @@ pub fn render_recording_frame(
         let hints = [
             KeyHint::new("Enter send", ESSENTIAL),
             KeyHint::new(pause, 1),
-            KeyHint::new("Esc/q cancel", ESSENTIAL),
+            KeyHint::new("Esc/q cancel", ESSENTIAL).or_short("Esc cancel"),
         ];
         style::dim(color, &fit_key_hints(&hints, width))
     };
@@ -159,15 +195,8 @@ pub fn render_transcribing_frame(
     repo_badge: Option<&str>,
     env: RenderEnv,
 ) -> Vec<String> {
-    let RenderEnv {
-        color, animations, ..
-    } = env;
-    let header = render_header(PipelineStage::Transcribing, repo_badge, color, false, true);
-    let spin = style::cyan_bold(color, spinner_glyph(progress.tick, animations));
-    let secs = format!("{:.1}s", progress.elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(progress.model);
-    let detail = style::muted(color, &format!("Transcribing · {safe_model} · {secs}"));
-    vec![header, format!("  {spin} {detail}")]
+    let header = render_header(PipelineStage::Transcribing, repo_badge, false, true, env);
+    vec![header, progress.row("Transcribing", env)]
 }
 
 /// Structuring progress frame: the transcript (first 120 characters, dimmed) above the spinner.
@@ -179,25 +208,18 @@ pub fn render_structuring_frame(
     audio_stages: bool,
     env: RenderEnv,
 ) -> Vec<String> {
-    let RenderEnv {
-        color, animations, ..
-    } = env;
+    let color = env.color;
     let header = render_header(
         PipelineStage::Structuring,
         repo_badge,
-        color,
         false,
         audio_stages,
+        env,
     );
     let safe_raw = sanitize_display_text(transcript.trim());
     let quoted = format!("“{}”", truncate_chars(&safe_raw, 120));
     let transcript_line = format!("  {}", style::dim(color, &quoted));
-
-    let spin = style::cyan_bold(color, spinner_glyph(progress.tick, animations));
-    let secs = format!("{:.1}s", progress.elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(progress.model);
-    let detail = style::muted(color, &format!("Structuring · {safe_model} · {secs}"));
-    vec![header, transcript_line, format!("  {spin} {detail}")]
+    vec![header, transcript_line, progress.row("Structuring", env)]
 }
 
 /// Compact permanent scrollback receipt printed after transient chrome is cleared.
