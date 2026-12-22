@@ -303,20 +303,33 @@ pub const SPEECH_SAMPLE_RATE: u32 = 16_000;
 /// (see [`stream_wav_into_chunks`]). Pieces are joined at their quietest point.
 const SPEECH_CONVERSION_CHUNK_SECS: u64 = 120;
 
+/// The most audio a WAV is converted for speech-to-text in one piece: two hours, 230 MB at
+/// 16 kHz. The converted samples are held in memory once, so this bounds what a file can make
+/// taskvoice allocate, also a small one whose header claims a very low sample rate (a 1 Hz
+/// header grows 16,000 times). A longer recording is a meeting: `taskvoice meeting --file`
+/// transcribes it in chunks.
+pub const MAX_SPEECH_CONVERSION_SECS: u64 = 2 * 60 * 60;
+
 /// An audio file given on the command line, read for transcription: see [`load_audio_file`]
 /// and [`prepare_for_speech`].
 pub fn load_speech_file(path: &Path) -> Result<(Vec<u8>, String), AudioError> {
     let (bytes, filename) = load_audio_file(path)?;
-    Ok((prepare_for_speech(bytes), filename))
+    Ok((prepare_for_speech(bytes)?, filename))
 }
 
 /// `bytes` as 16 kHz mono 16-bit PCM WAV, the format speech servers work in, when they are a WAV
 /// in another format: a 48 kHz stereo file shrinks to a sixth before upload. Anything else is
 /// returned unchanged, as it was always sent: a WAV already in that format, other formats (MP3,
 /// FLAC, ...), and WAV files the decoder cannot read.
-pub fn prepare_for_speech(bytes: Vec<u8>) -> Vec<u8> {
+///
+/// # Errors
+///
+/// [`AudioError::TooLongToConvert`] for a WAV that would convert to more than
+/// [`MAX_SPEECH_CONVERSION_SECS`] of audio, by its header or while converting. It is refused,
+/// never sent unconverted: its header may lie about its rate.
+pub fn prepare_for_speech(bytes: Vec<u8>) -> Result<Vec<u8>, AudioError> {
     let Ok(reader) = WavReader::new(Cursor::new(&bytes)) else {
-        return bytes;
+        return Ok(bytes);
     };
     let spec = reader.spec();
     let speech_format = spec.channels == 1
@@ -324,14 +337,41 @@ pub fn prepare_for_speech(bytes: Vec<u8>) -> Vec<u8> {
         && spec.bits_per_sample == 16
         && spec.sample_format == HoundSampleFormat::Int;
     if speech_format {
-        return bytes;
+        return Ok(bytes);
     }
-    convert_to_speech_wav(reader).unwrap_or(bytes)
+    match convert_to_speech_wav(reader) {
+        Ok(wav) => Ok(wav),
+        Err(err @ AudioError::TooLongToConvert { .. }) => Err(err),
+        Err(_) => Ok(bytes),
+    }
 }
 
-/// Decode, downmix and resample in bounded pieces, then encode one 16 kHz mono WAV.
-fn convert_to_speech_wav<R: Read>(reader: WavReader<R>) -> Option<Vec<u8>> {
-    let mut samples: Vec<i16> = Vec::new();
+/// Decode, downmix and resample in bounded pieces, writing one 16 kHz mono WAV as they come.
+/// Refused before any work when the header promises more than [`MAX_SPEECH_CONVERSION_SECS`],
+/// and stopped as soon as the output passes it.
+fn convert_to_speech_wav<R: Read>(reader: WavReader<R>) -> Result<Vec<u8>, AudioError> {
+    let max_frames = MAX_SPEECH_CONVERSION_SECS * u64::from(SPEECH_SAMPLE_RATE);
+    let source_rate = u64::from(reader.spec().sample_rate.max(1));
+    let promised =
+        u64::from(reader.duration()).saturating_mul(u64::from(SPEECH_SAMPLE_RATE)) / source_rate;
+    let too_long = |frames: u64| AudioError::TooLongToConvert {
+        secs: frames / u64::from(SPEECH_SAMPLE_RATE),
+        limit_secs: MAX_SPEECH_CONVERSION_SECS,
+    };
+    if promised > max_frames {
+        return Err(too_long(promised));
+    }
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: SPEECH_SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: HoundSampleFormat::Int,
+    };
+    let capacity = usize::try_from(promised.saturating_mul(2).saturating_add(64)).unwrap_or(0);
+    let mut cursor = Cursor::new(Vec::with_capacity(capacity));
+    let mut writer =
+        WavWriter::new(&mut cursor, spec).map_err(|e| AudioError::EncodeError(e.to_string()))?;
+    let mut written: u64 = 0;
     stream_wav_into_chunks(
         reader,
         SPEECH_CONVERSION_CHUNK_SECS,
@@ -340,29 +380,24 @@ fn convert_to_speech_wav<R: Read>(reader: WavReader<R>) -> Option<Vec<u8>> {
         |chunk| {
             let piece = WavReader::new(Cursor::new(chunk.wav_bytes))
                 .map_err(|e| AudioError::EncodeError(e.to_string()))?;
+            written += u64::from(piece.duration());
+            if written > max_frames {
+                // The header understated the audio.
+                return Err(too_long(written));
+            }
             for sample in piece.into_samples::<i16>() {
-                samples.push(sample.map_err(|e| AudioError::EncodeError(e.to_string()))?);
+                writer
+                    .write_sample(sample.map_err(|e| AudioError::EncodeError(e.to_string()))?)
+                    .map_err(|e| AudioError::EncodeError(e.to_string()))?;
             }
             Ok(())
         },
-    )
-    .ok()?;
-    validate_wav_size(SPEECH_SAMPLE_RATE, samples.len() as u64).ok()?;
-    let spec = WavSpec {
-        channels: 1,
-        sample_rate: SPEECH_SAMPLE_RATE,
-        bits_per_sample: 16,
-        sample_format: HoundSampleFormat::Int,
-    };
-    let mut cursor = Cursor::new(Vec::with_capacity(samples.len() * 2 + 64));
-    let mut writer = WavWriter::new(&mut cursor, spec).ok()?;
-    let mut ints = writer.get_i16_writer(u32::try_from(samples.len()).ok()?);
-    for sample in samples {
-        ints.write_sample(sample);
-    }
-    ints.flush().ok()?;
-    writer.finalize().ok()?;
-    Some(cursor.into_inner())
+    )?;
+    validate_wav_size(SPEECH_SAMPLE_RATE, written)?;
+    writer
+        .finalize()
+        .map_err(|e| AudioError::EncodeError(e.to_string()))?;
+    Ok(cursor.into_inner())
 }
 
 /// Downmix interleaved multi-channel f32 samples to mono f32.
@@ -586,6 +621,86 @@ mod tests {
         (reader.spec(), reader.duration())
     }
 
+    /// How the conversion worked before it wrote as it went: every sample collected, then
+    /// encoded with their count known.
+    fn collected_then_encoded(original: &[u8]) -> Vec<u8> {
+        let mut samples: Vec<i16> = Vec::new();
+        let reader = WavReader::new(Cursor::new(original)).unwrap();
+        stream_wav_into_chunks(
+            reader,
+            SPEECH_CONVERSION_CHUNK_SECS,
+            SPEECH_SAMPLE_RATE,
+            None,
+            |chunk| {
+                let piece = WavReader::new(Cursor::new(chunk.wav_bytes)).unwrap();
+                samples.extend(piece.into_samples::<i16>().map(Result::unwrap));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: SPEECH_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: HoundSampleFormat::Int,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = WavWriter::new(&mut cursor, spec).unwrap();
+        let mut ints = writer.get_i16_writer(u32::try_from(samples.len()).unwrap());
+        for sample in samples {
+            ints.write_sample(sample);
+        }
+        ints.flush().unwrap();
+        writer.finalize().unwrap();
+        cursor.into_inner()
+    }
+
+    /// A WAV of `frames` silent 16-bit mono samples whose header says `rate` Hz.
+    fn wav_at_rate(rate: u32, frames: usize) -> Vec<u8> {
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: HoundSampleFormat::Int,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = WavWriter::new(&mut cursor, spec).unwrap();
+        for _ in 0..frames {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        cursor.into_inner()
+    }
+
+    /// A small file whose header claims a very low rate would grow up to 16,000 times when
+    /// converted: it is refused from the header, before anything is decoded or allocated, and
+    /// never sent as it is. Within the limit, a low rate still converts.
+    #[test]
+    fn a_wav_converting_to_more_than_the_limit_is_refused_from_its_header() {
+        let frames = usize::try_from(MAX_SPEECH_CONVERSION_SECS).unwrap() + 1;
+        let tiny = wav_at_rate(1, frames);
+        assert!(tiny.len() < 16 * 1024, "{}", tiny.len());
+        let err = prepare_for_speech(tiny).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AudioError::TooLongToConvert {
+                    limit_secs: MAX_SPEECH_CONVERSION_SECS,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("taskvoice meeting --file"),
+            "{err}"
+        );
+
+        let short = prepare_for_speech(wav_at_rate(100, 50)).unwrap();
+        let (spec, duration) = spec_of(&short);
+        assert_eq!((spec.sample_rate, duration), (16_000, 8_000));
+    }
+
     #[test]
     fn speech_preparation_downmixes_and_resamples_other_wavs_only() {
         // 2.5 minutes of 48 kHz stereo crosses a conversion piece boundary.
@@ -610,7 +725,12 @@ mod tests {
         writer.finalize().unwrap();
         let original = cursor.into_inner();
 
-        let prepared = prepare_for_speech(original.clone());
+        let prepared = prepare_for_speech(original.clone()).unwrap();
+        assert_eq!(
+            prepared,
+            collected_then_encoded(&original),
+            "writing as it converts sends the same bytes as collecting first"
+        );
         let (spec, duration) = spec_of(&prepared);
         assert_eq!(
             (spec.channels, spec.sample_rate, spec.bits_per_sample),
@@ -631,13 +751,13 @@ mod tests {
         assert!((rms - 0.1 / 2f32.sqrt()).abs() < 0.005, "{rms}");
 
         let speech = encode_mono_wav_i16(&[0.1; 1_600], 16_000).unwrap();
-        assert_eq!(prepare_for_speech(speech.clone()), speech);
+        assert_eq!(prepare_for_speech(speech.clone()).unwrap(), speech);
         for other in [
             b"ID3 compressed".to_vec(),
             b"RIFF\0\0\0\0WAVEjunk".to_vec(),
             Vec::new(),
         ] {
-            assert_eq!(prepare_for_speech(other.clone()), other);
+            assert_eq!(prepare_for_speech(other.clone()).unwrap(), other);
         }
     }
 

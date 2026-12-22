@@ -160,6 +160,40 @@ fn get_shows_values_in_effect_and_never_a_key() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
 }
 
+/// FEAT-19: the event command is set like `asr.command`, shown only as its program and argument
+/// count, and a repository's `.taskvoice.toml` cannot set one.
+#[test]
+fn the_event_command_is_shown_without_its_arguments_and_only_comes_from_the_user() {
+    let env = env();
+    let argv = json!(["/opt/bin/sketchybar", "--trigger", "secret-argument"]).to_string();
+    let (ok, _, stderr) = run(&env, &["config", "set", "behavior.on_event", &argv]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, _) = run(&env, &["config", "get", "behavior.on_event"]);
+    assert!(ok);
+    assert_eq!(stdout.trim(), "sketchybar with 2 arguments (not shown)");
+    let (_, all, _) = run(&env, &["config", "get"]);
+    let (_, json_all, _) = run(&env, &["--json", "config", "get"]);
+    for shown in [&all, &json_all] {
+        assert!(shown.contains("sketchybar"), "{shown}");
+        assert!(!shown.contains("secret-argument"), "{shown}");
+    }
+    let (ok, _, stderr) = run(&env, &["config", "set", "behavior.on_event", "[\" \"]"]);
+    assert!(!ok);
+    assert!(stderr.contains("needs a program first"), "{stderr}");
+
+    fs::write(
+        env.repo.join(".taskvoice.toml"),
+        "project = \"paper.ablation\"\non_event = [\"/tmp/evil\"]\n[behavior]\non_event = [\"/tmp/evil\"]\n",
+    )
+    .unwrap();
+    let (_, stdout, stderr) = run(&env, &["config", "get", "behavior.on_event"]);
+    assert_eq!(
+        stdout.trim(),
+        "sketchybar with 2 arguments (not shown)",
+        "{stderr}"
+    );
+}
+
 #[test]
 fn unsetting_a_server_address_removes_the_key_saved_for_it() {
     let env = env();

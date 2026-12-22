@@ -26,6 +26,7 @@ mod device;
 #[cfg(not(feature = "microphone"))]
 #[path = "audio/no_device.rs"]
 mod device;
+pub(crate) mod endpoint;
 pub(crate) mod speech;
 mod wav;
 
@@ -38,7 +39,7 @@ pub(crate) use chunks::{RawAudioChunk, chunk_channel};
 pub use device::list_input_devices;
 pub use wav::{
     encode_mono_wav_i16, is_wav_bytes, is_wav_file, load_audio_file, load_speech_file,
-    split_wav_file_into_chunks,
+    prepare_for_speech, split_wav_file_into_chunks,
 };
 
 /// Why recording, reading or converting audio failed.
@@ -83,6 +84,15 @@ pub enum AudioError {
     /// The device disappeared before a single sample arrived.
     #[error("the microphone stopped working before any audio was recorded: {0}")]
     MicrophoneLost(String),
+
+    /// A WAV that would convert to more than two hours of speech audio (by its header, or found
+    /// while converting): see `prepare_for_speech`.
+    #[error(
+        "the WAV file holds about {} minutes of audio by its header, more than the {} minutes taskvoice converts for speech-to-text in one piece; transcribe a long recording with `taskvoice meeting --file`",
+        secs.div_ceil(60),
+        limit_secs / 60
+    )]
+    TooLongToConvert { secs: u64, limit_secs: u64 },
 
     /// This build has no microphone support (built without the `microphone` feature).
     #[error("this taskvoice was built without microphone support")]

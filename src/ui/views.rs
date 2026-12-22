@@ -18,6 +18,7 @@ mod answer;
 mod capture;
 mod help;
 mod hints;
+mod inbox;
 mod lists;
 mod review;
 mod standup;
@@ -33,10 +34,11 @@ pub(crate) use capture::render_meter_row;
 pub use capture::{
     CaptureInput, RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
-    responsive_waveform_width,
+    render_unstructured_choice_frame, responsive_waveform_width,
 };
 pub use help::{HelpGroup, render_help};
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
+pub use inbox::{InboxRow, render_inbox_list};
 pub use lists::{
     DigestReport, PromptLine, Severity, StatusMessage, TodayView, TriageView,
     render_digest_markdown, render_findings_table, render_today_frame, render_today_selection,

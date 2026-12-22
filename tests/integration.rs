@@ -2272,7 +2272,8 @@ async fn retrying_a_failed_spoken_question_answers_it_and_never_creates_tasks() 
     let list = env.cmd().args(["retry", "--list"]).output().unwrap();
     let listed = String::from_utf8_lossy(&list.stdout);
     assert!(listed.contains("[question]"), "{listed}");
-    assert!(listed.contains("stage:ask_asr"), "{listed}");
+    // P4b: the step that failed in words (the stage is in `--json`).
+    assert!(listed.contains("speech-to-text failed"), "{listed}");
 
     // A failed attempt keeps the question. Answering needs no confirmation: without `--yes` it
     // still reaches transcription.
@@ -3010,4 +3011,239 @@ fn doctor_plain_prints_header_once_on_stdout_only() {
         0,
         "stderr must not repeat header in --plain mode:\n{stderr}"
     );
+}
+
+/// Write `bytes` to `dir/name` and date it a minute back, past the time a syncing file needs.
+fn settled_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, bytes).unwrap();
+    age(&path);
+    path
+}
+
+fn age(path: &Path) {
+    let minute_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(minute_ago)
+        .unwrap();
+}
+
+fn folder_snapshot(dir: &Path) -> Vec<(String, Option<Vec<u8>>, std::time::SystemTime)> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|path| {
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let bytes =
+                (meta.is_file() && meta.len() < 1024 * 1024).then(|| fs::read(&path).unwrap());
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                bytes,
+                meta.modified().unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn names(list: &Value, key: &str) -> Vec<String> {
+    let mut names: Vec<String> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry[key].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// FEAT-28: `taskvoice import DIR` queues each new recording once, as words waiting in the
+/// inbox; files that may still be syncing, symbolic links and oversized files wait or are left
+/// alone, a failed transcription is tried again next time, the folder is never changed, and a
+/// ledger from a newer taskvoice stops the import before anything is sent.
+#[tokio::test]
+async fn phone_recordings_are_imported_once_and_the_folder_is_left_alone() {
+    let asr_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .and(BodyBytesContains(b"BROKEN".to_vec()))
+        .respond_with(ResponseTemplate::new(400).set_body_string("unsupported file"))
+        .with_priority(1)
+        .mount(&asr_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"text": "call the plumber about the leak"})),
+        )
+        .mount(&asr_server)
+        .await;
+    let env = IsolatedEnv::new(&format!("{}/v1", asr_server.uri()), "http://127.0.0.1:9/v1");
+    let phone = env._tmp.path().join("phone");
+    fs::create_dir_all(&phone).unwrap();
+    let wav = encode_mono_wav_i16(&vec![0.1_f32; 1600], 16_000).unwrap();
+    settled_file(&phone, "memo-1.wav", &wav);
+    settled_file(&phone, "Memo 2.M4A", b"fake m4a audio");
+    settled_file(&phone, "broken.m4a", b"BROKEN audio");
+    settled_file(&phone, "notes.txt", b"not a recording");
+    settled_file(&phone, ".memo-3.m4a.icloud", b"placeholder");
+    settled_file(&phone, "empty.wav", b"");
+    fs::write(phone.join("fresh.wav"), b"still arriving").unwrap();
+    let big = fs::File::create(phone.join("big.wav")).unwrap();
+    big.set_len(26 * 1024 * 1024).unwrap();
+    drop(big);
+    age(&phone.join("big.wav"));
+    std::os::unix::fs::symlink(phone.join("memo-1.wav"), phone.join("link.wav")).unwrap();
+    let mkfifo = Command::new("mkfifo")
+        .arg(phone.join("stream.wav"))
+        .status()
+        .unwrap();
+    assert!(mkfifo.success());
+    // A tiny WAV whose header says 1 Hz would convert to more than two hours.
+    let one_hz = encode_mono_wav_i16(&vec![0.0_f32; 7_201], 1).unwrap();
+    let one_hz = settled_file(&phone, "header-lies.wav", &one_hz);
+    let before = folder_snapshot(&phone);
+    let import = |env: &IsolatedEnv| {
+        let out = env
+            .cmd()
+            .args(["--json", "import"])
+            .arg(&phone)
+            .output()
+            .unwrap();
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("{err}: {out:?}"));
+        (
+            out.status.code(),
+            report,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, report, stderr) = import(&env);
+    assert_eq!(
+        code,
+        Some(1),
+        "a failed transcription is reported: {report}"
+    );
+    assert!(
+        stderr.contains("1 recording could not be imported"),
+        "{stderr}"
+    );
+    assert_eq!(
+        names(&report["imported"], "file"),
+        ["Memo 2.M4A", "memo-1.wav"]
+    );
+    assert_eq!(names(&report["failed"], "file"), ["broken.m4a"]);
+    assert_eq!(
+        names(&report["skipped"], "file"),
+        [
+            ".memo-3.m4a.icloud",
+            "big.wav",
+            "empty.wav",
+            "fresh.wav",
+            "header-lies.wav",
+            "link.wav",
+            "stream.wav"
+        ]
+    );
+    let reasons = report["skipped"].to_string();
+    assert!(reasons.contains("symbolic link"), "{reasons}");
+    assert!(reasons.contains("not a regular file"), "{reasons}");
+    assert!(reasons.contains("taskvoice meeting --file"), "{reasons}");
+    assert!(reasons.contains("larger than the 25 MiB"), "{reasons}");
+    assert!(reasons.contains("still be syncing"), "{reasons}");
+    assert_eq!(report["already_imported"], 0);
+    assert_eq!(asr_server.received_requests().await.unwrap().len(), 3);
+
+    let listed: Value = serde_json::from_slice(
+        &env.cmd()
+            .args(["inbox", "--list", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(names(&listed, "source_file"), ["Memo 2.M4A", "memo-1.wav"]);
+    for entry in listed.as_array().unwrap() {
+        assert_eq!(entry["source"], "import");
+        assert_eq!(entry["proposals"], Value::Null, "not structured yet");
+        assert_eq!(
+            entry["project"],
+            Value::Null,
+            "the repository is not the recording's"
+        );
+        assert!(
+            entry["preview"]
+                .as_str()
+                .unwrap()
+                .starts_with("call the plumber")
+        );
+    }
+    let ledger = fs::read_to_string(env.state_dir.join("imported.json")).unwrap();
+    assert!(
+        !ledger.contains("plumber"),
+        "the ledger holds no words: {ledger}"
+    );
+
+    // Nothing is imported twice, also under another name; the failed file is tried again.
+    fs::copy(phone.join("memo-1.wav"), phone.join("memo-1 copy.wav")).unwrap();
+    age(&phone.join("memo-1 copy.wav"));
+    age(&phone.join("fresh.wav"));
+    let (code, report, _) = import(&env);
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(names(&report["imported"], "file"), ["fresh.wav"]);
+    assert_eq!(names(&report["failed"], "file"), ["broken.m4a"]);
+    assert_eq!(report["already_imported"], 3);
+    assert_eq!(asr_server.received_requests().await.unwrap().len(), 5);
+    fs::remove_file(phone.join("memo-1 copy.wav")).unwrap();
+    let mut after = folder_snapshot(&phone);
+    for (name, _, modified) in &mut after {
+        if name == "fresh.wav" {
+            // Only this test touched it (to age it).
+            *modified = before.iter().find(|f| f.0 == *name).unwrap().2;
+        }
+    }
+    assert_eq!(after, before, "the folder is only read");
+
+    // `record --file` refuses the same file with a clear error instead of sending it as it is.
+    let out = env
+        .cmd()
+        .args(["--yes", "record", "--file"])
+        .arg(&one_hz)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("taskvoice meeting --file"),
+        "{out:?}"
+    );
+    assert_eq!(asr_server.received_requests().await.unwrap().len(), 5);
+
+    // A ledger a newer taskvoice wrote stops the import before any file is sent.
+    fs::write(
+        env.state_dir.join("imported.json"),
+        r#"{"v": 99, "files": []}"#,
+    )
+    .unwrap();
+    let out = env.cmd().arg("import").arg(&phone).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("newer"),
+        "{out:?}"
+    );
+    assert_eq!(asr_server.received_requests().await.unwrap().len(), 5);
+    let listed: Value = serde_json::from_slice(
+        &env.cmd()
+            .args(["inbox", "--list", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 3);
 }

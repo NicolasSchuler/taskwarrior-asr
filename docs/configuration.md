@@ -69,10 +69,14 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `ask.context_chars` | Send more or less task data with an [`ask` question](daily-use.md#ask-questions): more covers more tasks, less answers sooner on a slow local model |
 | `llm.embedding_model` | Let `ask` find tasks and findings [by meaning](daily-use.md#search-by-meaning) with an embedding model on your LLM server (off by default) |
 | `audio.device` | Record from a microphone other than the system default |
+| `audio.stop_after_silence_secs` | End a recording by itself after this many seconds of quiet once you have spoken (off by default). See [Stop after silence](capture.md#stop-after-silence) |
 | `behavior.finding_tag` | Mark findings with another tag |
 | `behavior.inbox_tag` | Tag what unreviewed captures save, so you can check it later. See [Captures without review](capture.md#captures-without-review) |
 | `behavior.annotate_transcript` | Stop adding the raw transcript to new tasks and findings from captures |
 | `behavior.notify` | Turn desktop notifications off |
+| `behavior.notify_task_text` | Show task descriptions in notifications, not only task numbers and counts. See [Notifications](privacy.md#notifications) |
+| `behavior.hotkey_inbox` | Queue hotkey captures in [the inbox](capture.md#review-captures-later-the-inbox) for Review instead of writing them to Taskwarrior. `toggle --inbox` / `--no-inbox` override it for one capture |
+| `behavior.on_event` | Run your own command when a recording starts or stops, when a capture is committed or fails, and when captures are queued in the inbox, for a status bar. Only in your config file. See [Show the recording in a status bar](integrations.md#show-the-recording-in-a-status-bar) |
 | `ui.plain` | Always run as with `--plain`: no animations or color, and Review as lines of text with prompts ([Plain mode](keys.md#plain-mode)). `init`, `config` and `trust` run before the file is read, so they still need `--plain` |
 | `behavior.remember_spellings` | Stop sending the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add`, without deleting them |
 | `behavior.single_active` | Keep one task active at a time: starting a task in [Today or Triage](keys.md#today) stops the others of the list in the same change (off by default) |

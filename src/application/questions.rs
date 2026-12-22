@@ -105,7 +105,7 @@ pub(crate) async fn run_ask_flow(
             emit_context_warning(&ctx, mode, ui);
             // Blocking loop: `block_in_place` keeps other runtime tasks running.
             let out = tokio::task::block_in_place(|| {
-                capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui)
+                capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui, None)
             })?;
             (ctx, out, Some(device_name), warming)
         };

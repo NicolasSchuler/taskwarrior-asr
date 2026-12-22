@@ -136,15 +136,16 @@ pub fn responsive_waveform_width(term_cols: usize) -> usize {
     }
 }
 
-/// The meter row of the recording frames: waveform, VU meter (from 50 columns), `timer`, and a
-/// warning about the microphone cut to the columns left.
+/// The meter rows of the recording frames: waveform, VU meter (from 50 columns), `timer` and a
+/// short "quiet mic?" hint, then a microphone error on a row of its own (cut to `env.width`),
+/// so it never wraps onto the waveform.
 pub(crate) fn render_meter_row(
     meter: &WaveformMeter,
     timer: &str,
     paused: bool,
     stream_warning: Option<&str>,
     env: RenderEnv,
-) -> String {
+) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
     let mut row = format!("  {}", meter.render_bars(color, paused));
     if width >= VU_MIN_WIDTH {
@@ -157,19 +158,23 @@ pub(crate) fn render_meter_row(
     } else {
         style::white_bold(color, timer)
     });
-    let warning: Option<(String, Paint)> = match stream_warning {
-        Some(err) => Some((format!("mic: {}", sanitize_display_text(err)), style::red)),
-        None if meter.is_quiet_warning() && !paused => Some(("quiet mic?".into(), style::amber)),
-        None => None,
-    };
-    if let Some((text, paint)) = warning {
+    if stream_warning.is_none() && meter.is_quiet_warning() && !paused {
         let room = width.saturating_sub(display_width(&row) + 2);
         if room > 0 {
             row.push_str("  ");
-            row.push_str(&paint(color, &fit_width(&text, room)));
+            row.push_str(&style::amber(color, &fit_width("quiet mic?", room)));
         }
     }
-    row
+    let mut rows = vec![row];
+    if let Some(err) = stream_warning {
+        let text = format!("mic: {}", sanitize_display_text(err));
+        rows.push(format!(
+            "  {} {}",
+            style::red(color, "⚠"),
+            style::red(color, &fit_width(&text, width.saturating_sub(4)))
+        ));
+    }
+    rows
 }
 
 /// What the recording frame shows besides the meter.
@@ -181,6 +186,9 @@ pub struct RecordingStatus<'a> {
     pub stream_warning: Option<&'a str>,
     /// The first cancel key was pressed: the key hints ask whether to discard the recording.
     pub confirm_discard: bool,
+    /// Quiet after speech with `audio.stop_after_silence_secs` set: the recording stops in this
+    /// many seconds unless speech resumes. Replaces the key hints.
+    pub stopping_in_secs: Option<u64>,
 }
 
 /// Recording frame with live waveform, VU meter, timer, quiet-mic warning, and key hints (or,
@@ -196,6 +204,7 @@ pub fn render_recording_frame(
         paused,
         stream_warning,
         confirm_discard,
+        stopping_in_secs,
     } = *status;
     let RenderEnv { width, color, .. } = env;
     let header = render_header(
@@ -205,10 +214,19 @@ pub fn render_recording_frame(
         CaptureInput::Microphone,
         env,
     );
-    let wave_line = render_meter_row(meter, &format_mm_ss_t(elapsed), paused, stream_warning, env);
+    let meter_rows = render_meter_row(meter, &format_mm_ss_t(elapsed), paused, stream_warning, env);
 
     let hints = if confirm_discard {
         fit_notice(&RECORDING_DISCARD_NOTICE, width, color)
+    } else if let Some(secs) = stopping_in_secs.filter(|_| !paused) {
+        let notices = [
+            format!("Stopping in {secs}s · speak to keep recording · Enter send now"),
+            format!("Stopping in {secs}s · speak to keep recording"),
+            format!("Stopping in {secs}s · speak to continue"),
+            format!("Stopping in {secs}s"),
+        ];
+        let notices: Vec<&str> = notices.iter().map(String::as_str).collect();
+        fit_notice(&notices, width, color)
     } else {
         let pause = if paused {
             "Space resume"
@@ -223,7 +241,10 @@ pub fn render_recording_frame(
         render_key_hints(&hints, width, color)
     };
 
-    vec![header, wave_line, hints]
+    let mut rows = vec![header];
+    rows.extend(meter_rows);
+    rows.push(hints);
+    rows
 }
 
 /// Transcription progress frame (`⠋ Transcribing · whisper-large-v3 · 0.4s`) for a recording or
@@ -253,6 +274,43 @@ pub fn render_structuring_frame(
     let mut rows = vec![header];
     rows.extend(quote_rows(&safe_raw, 2, env.width, color));
     rows.push(progress.row("Structuring", env));
+    rows
+}
+
+/// The question asked when the language model could not structure a capture: the transcript (at
+/// most two rows, dimmed), why (`summary`, such as `LLM unreachable (host)`), and the three
+/// answers: Review the words as one task, save them for `taskvoice retry`, or discard them.
+pub fn render_unstructured_choice_frame(
+    summary: &str,
+    transcript: &str,
+    repo_badge: Option<&str>,
+    input: CaptureInput,
+    env: RenderEnv,
+) -> Vec<String> {
+    let RenderEnv { width, color, .. } = env;
+    let header = render_header(PipelineStage::Structuring, repo_badge, false, input, env);
+    let mut rows = vec![header];
+    rows.extend(quote_rows(
+        &sanitize_display_text(transcript.trim()),
+        2,
+        width,
+        color,
+    ));
+    let why = format!(
+        "{}: your words are not structured",
+        sanitize_display_text(summary)
+    );
+    rows.push(format!(
+        "  {} {}",
+        style::amber(color, "⚠"),
+        fit_width(&why, width.saturating_sub(4))
+    ));
+    let hints = [
+        KeyHint::new("Enter review as one task", ESSENTIAL).or_short("Enter review"),
+        KeyHint::new("s save for later", ESSENTIAL).or_short("s save"),
+        KeyHint::new("Esc discard", ESSENTIAL),
+    ];
+    rows.push(render_key_hints(&hints, width, color));
     rows
 }
 

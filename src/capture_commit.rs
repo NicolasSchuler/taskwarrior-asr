@@ -19,9 +19,10 @@ use crate::llm::LlmError;
 use crate::recovery::RetryClaim;
 use crate::recovery::store::{
     CaptureKind, CaptureStage, FailedCapture, FailedCaptureMeta, save_failed_items_with_meta,
-    save_failed_transcript_with_meta,
+    save_failed_transcript_with_meta, save_reviewed_items,
 };
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
+use crate::text::count_noun;
 
 /// Whether a person confirmed a capture's items before they were committed. Unreviewed captures
 /// get the configured `inbox_tag` so they can be found and checked later.
@@ -541,6 +542,8 @@ pub enum KeptWords {
     Saved(PathBuf),
     /// The capture came from the retry queue and is still there, at this path.
     StillQueued(PathBuf),
+    /// The capture came from the inbox and is still there, at this path.
+    StillInInbox(PathBuf),
     /// They could not be kept, for this reason.
     NotKept(String),
     /// A meeting keeps its transcript in its session, with this ID, for `meeting reprocess`.
@@ -564,7 +567,9 @@ impl ModelUnavailable {
     /// The capture `taskvoice retry` will pick up, if it was kept.
     pub fn saved_path(&self) -> Option<&Path> {
         match &self.kept {
-            KeptWords::Saved(path) | KeptWords::StillQueued(path) => Some(path),
+            KeptWords::Saved(path)
+            | KeptWords::StillQueued(path)
+            | KeptWords::StillInInbox(path) => Some(path),
             KeptWords::NotKept(_) | KeptWords::Meeting(_) => None,
         }
     }
@@ -611,6 +616,11 @@ impl fmt::Display for ModelUnavailable {
                 "{} stays in the retry queue: run `taskvoice retry` again once the model works, or add `--allow-fallback` to save the words as one task, word for word",
                 path.display()
             ),
+            KeptWords::StillInInbox(path) => write!(
+                f,
+                "{} stays in the inbox: run `taskvoice inbox` again once the model works",
+                path.display()
+            ),
             KeptWords::NotKept(why) => write!(f, "Your words could NOT be kept for retry ({why})"),
             KeptWords::Meeting(id) => write!(
                 f,
@@ -651,29 +661,36 @@ impl fmt::Display for CaptureCommitFailure {
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
                     f,
-                    ". Only the {n} unattempted item(s) are available for retry at {}",
+                    ". Only the {} are available for retry at {}",
+                    count_noun(n, "unattempted item", "unattempted items"),
                     path.display()
                 )?,
-                SavedRemainder::SaveFailed(err) => {
-                    write!(f, ". Could not preserve {n} unattempted item(s): {err}")?
-                }
+                SavedRemainder::SaveFailed(err) => write!(
+                    f,
+                    ". Could not preserve {}: {err}",
+                    count_noun(n, "unattempted item", "unattempted items")
+                )?,
                 SavedRemainder::NotRequested => {}
             }
         } else if self.committed.is_some() {
             write!(
                 f,
-                "committed {} item(s), {n} remaining failed: {reason}",
-                self.committed_items().len(),
+                "committed {}, {n} remaining failed: {reason}",
+                count_noun(self.committed_items().len(), "item", "items"),
             )?;
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
                     f,
-                    "; the {n} uncommitted item(s) were saved to {} (run `taskvoice retry` to commit only those)",
+                    "; the {} {} saved to {} (run `taskvoice retry` to commit only those)",
+                    count_noun(n, "uncommitted item", "uncommitted items"),
+                    if n == 1 { "was" } else { "were" },
                     path.display()
                 )?,
-                SavedRemainder::SaveFailed(err) => {
-                    write!(f, "; the {n} uncommitted item(s) could NOT be saved: {err}")?
-                }
+                SavedRemainder::SaveFailed(err) => write!(
+                    f,
+                    "; the {} could NOT be saved: {err}",
+                    count_noun(n, "uncommitted item", "uncommitted items")
+                )?,
                 SavedRemainder::NotRequested => {}
             }
         } else {
@@ -699,6 +716,18 @@ impl fmt::Display for CaptureCommitFailure {
 
 impl std::error::Error for CaptureCommitFailure {}
 
+/// What [`commit_capture_saving`] keeps for `taskvoice retry` when nothing could be committed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SaveOnTotalFailure<'a> {
+    /// Nothing: the caller keeps its own copy (the capture being retried, a meeting session).
+    Nothing,
+    /// The words, which `retry` structures again.
+    Transcript(&'a str),
+    /// The items as reviewed, which `retry` reopens in Review with every edit, with the transcript
+    /// they were made from (annotated on their tasks as it would have been).
+    ReviewedItems { transcript: Option<&'a str> },
+}
+
 /// Commit `items` and record them for `taskvoice undo`. On failure, save what remains for
 /// `taskvoice retry`: the uncommitted items after a partial commit, or
 /// `transcript_on_total_failure` when nothing was committed (pass `None` when the caller keeps
@@ -712,6 +741,22 @@ pub fn commit_capture(
     source: &str,
     origin: &CaptureOrigin,
     transcript_on_total_failure: Option<&str>,
+) -> Result<UndoBatch, CaptureCommitFailure> {
+    let save = transcript_on_total_failure.map_or(SaveOnTotalFailure::Nothing, |text| {
+        SaveOnTotalFailure::Transcript(text)
+    });
+    commit_capture_saving(tw, state_dir, items, opts, source, origin, save)
+}
+
+/// [`commit_capture`], choosing what to keep when nothing could be committed (`save`).
+pub(crate) fn commit_capture_saving(
+    tw: &TaskwarriorClient,
+    state_dir: &Path,
+    items: &[StructuredItem],
+    opts: &CommitOptions,
+    source: &str,
+    origin: &CaptureOrigin,
+    save: SaveOnTotalFailure<'_>,
 ) -> Result<UndoBatch, CaptureCommitFailure> {
     match tw.commit_batch_scoped(
         items,
@@ -772,17 +817,27 @@ pub fn commit_capture(
             })
         }
         Err(err) => {
-            let remainder = match transcript_on_total_failure {
-                Some(text) => {
-                    let meta = FailedCaptureMeta {
-                        source_annotation: opts.source_annotation.clone(),
-                        ..origin.failed_meta(CaptureStage::Commit)
-                    };
-                    match save_failed_transcript_with_meta(state_dir, text, Some(&meta)) {
-                        Ok(path) => SavedRemainder::Saved(path),
-                        Err(err) => SavedRemainder::SaveFailed(err),
-                    }
-                }
+            let meta = FailedCaptureMeta {
+                source_annotation: opts.source_annotation.clone(),
+                ..origin.failed_meta(CaptureStage::Commit)
+            };
+            let saved = match save {
+                SaveOnTotalFailure::Nothing => None,
+                SaveOnTotalFailure::Transcript(text) => Some(save_failed_transcript_with_meta(
+                    state_dir,
+                    text,
+                    Some(&meta),
+                )),
+                SaveOnTotalFailure::ReviewedItems { transcript } => Some(save_reviewed_items(
+                    state_dir,
+                    items,
+                    transcript,
+                    Some(&meta),
+                )),
+            };
+            let remainder = match saved {
+                Some(Ok(path)) => SavedRemainder::Saved(path),
+                Some(Err(err)) => SavedRemainder::SaveFailed(err),
                 None => SavedRemainder::NotRequested,
             };
             Err(CaptureCommitFailure {
@@ -1079,7 +1134,7 @@ mod tests {
         );
         let msg = failure.to_string();
         assert!(
-            msg.contains("committed 1 item(s), 2 remaining failed"),
+            msg.contains("committed 1 item, 2 remaining failed"),
             "{msg}"
         );
         assert!(msg.contains("simulated failure"), "{msg}");
@@ -1111,7 +1166,7 @@ mod tests {
         assert!(matches!(failure.remainder, SavedRemainder::SaveFailed(_)));
         let msg = failure.to_string();
         assert!(
-            msg.contains("the 2 uncommitted item(s) could NOT be saved"),
+            msg.contains("the 2 uncommitted items could NOT be saved"),
             "{msg}"
         );
     }

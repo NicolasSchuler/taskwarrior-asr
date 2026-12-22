@@ -46,7 +46,11 @@ async fn main() -> ExitCode {
                 eprintln!("  {} {hint}", style::cyan(use_color, "hint:"));
             }
             if overlay {
-                taskvoice::send_notification(notify_enabled, "taskvoice · error", &safe_err);
+                taskvoice::send_notification(
+                    notify_enabled,
+                    "taskvoice · error",
+                    &taskvoice::error_notification_body(&err),
+                );
                 taskvoice::handle_overlay_error(true, plain);
             }
             ExitCode::FAILURE

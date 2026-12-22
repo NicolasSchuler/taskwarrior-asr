@@ -84,6 +84,22 @@ Examples:
   taskvoice retry <NAME> --yes       Retry one capture (file name or prefix) without review
   taskvoice retry <NAME> --drop      Discard one";
 
+const INBOX_EXAMPLES: &str = "\
+Examples:
+  taskvoice inbox --list             What waits for review
+  taskvoice inbox                    Review the oldest capture
+  taskvoice inbox <NAME>             Review one capture (file name or prefix)
+  taskvoice inbox <NAME> --drop      Discard one
+  taskvoice toggle --inbox           Queue this hotkey capture instead of saving it";
+
+const IMPORT_EXAMPLES: &str = "\
+Examples:
+  taskvoice import ~/Sync/voice-memos        Queue new recordings for review
+  taskvoice import ~/Sync/voice-memos -p home   ... for project home
+  taskvoice import ~/Sync/voice-memos --json    What was imported, skipped or failed
+
+Each file is imported once; the folder is never changed. See docs/integrations.md.";
+
 const MCP_EXAMPLES: &str = "\
 Examples:
   claude mcp add taskvoice -- taskvoice mcp
@@ -309,6 +325,17 @@ pub enum Command {
     #[command(after_help = RETRY_EXAMPLES)]
     Retry(RetryArgs),
 
+    /// Review captures queued for later (hotkey in inbox mode, `import`): list them, or open one
+    /// in Review. Nothing in the inbox has changed your tasks yet.
+    #[command(after_help = INBOX_EXAMPLES)]
+    Inbox(InboxArgs),
+
+    /// Queue new audio files from a folder (a phone's synced voice memos) in the inbox, as
+    /// transcripts waiting for Review. Files are only read, each is imported once, and files
+    /// that may still be syncing wait for the next run.
+    #[command(after_help = IMPORT_EXAMPLES)]
+    Import(ImportArgs),
+
     /// Ask a spoken or typed question about your tasks and findings.
     Ask(AskArgs),
 
@@ -507,6 +534,10 @@ impl Command {
             },
             Self::Retry(args) if args.list || args.drop => CommandPolicy::WATCHED,
             Self::Retry(_) => CommandPolicy::REPROCESS,
+            Self::Inbox(args) if args.list || args.drop => CommandPolicy::WATCHED,
+            Self::Inbox(_) => CommandPolicy::REPROCESS,
+            // Transcribes into the inbox; the model sees the words only when one is opened.
+            Self::Import(_) => CommandPolicy::WATCHED,
             Self::Ask(_) => CommandPolicy {
                 runs_model_pass: false,
                 ..CommandPolicy::CAPTURE
@@ -833,6 +864,26 @@ pub struct ToggleArgs {
     /// Override working directory recorded in PID metadata.
     #[arg(long, hide = true)]
     pub cwd: Option<PathBuf>,
+
+    /// Start recording unless a recording runs already (for push-to-talk: bind it to the key
+    /// going down). Repeating it does nothing.
+    #[arg(long, conflicts_with = "stop")]
+    pub start: bool,
+
+    /// Stop the recording if one runs, and save it (bind it to the key going up). Without a
+    /// recording it does nothing, and a `--start` pressed before it but still starting is
+    /// cancelled.
+    #[arg(long)]
+    pub stop: bool,
+
+    /// Queue the capture in the inbox (`taskvoice inbox`) for Review instead of saving it to
+    /// Taskwarrior, whatever `behavior.hotkey_inbox` says.
+    #[arg(long, conflicts_with = "no_inbox")]
+    pub inbox: bool,
+
+    /// Save the capture to Taskwarrior even when `behavior.hotkey_inbox` is on.
+    #[arg(long)]
+    pub no_inbox: bool,
 }
 
 #[derive(Debug, Args)]
@@ -844,6 +895,14 @@ pub struct CaptureWorkerArgs {
     /// Explicit PID file path for worker lifecycle management.
     #[arg(long)]
     pub pid_file: Option<PathBuf>,
+
+    /// Queue the capture in the inbox instead of saving it (as `toggle --inbox`).
+    #[arg(long, conflicts_with = "no_inbox")]
+    pub inbox: bool,
+
+    /// Save the capture even when `behavior.hotkey_inbox` is on (as `toggle --no-inbox`).
+    #[arg(long)]
+    pub no_inbox: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1018,6 +1077,29 @@ pub struct RetryArgs {
     /// works with `--json`.
     #[arg(long, conflicts_with_all = ["list", "drop"])]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct InboxArgs {
+    /// File name or prefix of the inbox capture to open or drop (defaults to the oldest).
+    #[arg(value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// List the captures waiting in the inbox: when, project, source and the start of the words.
+    #[arg(long, conflicts_with_all = ["drop", "name"])]
+    pub list: bool,
+
+    /// Discard the capture instead of opening it (without NAME, asks for confirmation unless
+    /// --yes).
+    #[arg(long)]
+    pub drop: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct ImportArgs {
+    /// The folder to take new recordings from (not its subfolders).
+    #[arg(value_name = "DIR")]
+    pub dir: PathBuf,
 }
 
 #[derive(Debug, Args, Default)]
@@ -1484,6 +1566,8 @@ impl Cli {
             let shown = match &self.command {
                 Some(Command::Retry(args)) if args.list => "retry --list".to_string(),
                 Some(Command::Retry(_)) => "retry --drop".to_string(),
+                Some(Command::Inbox(args)) if args.list => "inbox --list".to_string(),
+                Some(Command::Inbox(_)) => "inbox --drop".to_string(),
                 _ => command.clone(),
             };
             for (given, flag) in [

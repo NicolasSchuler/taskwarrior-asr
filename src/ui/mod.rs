@@ -176,10 +176,7 @@ impl UiContext {
     }
 }
 
-/// `n` with the singular or plural noun: `1 entry`, `2 entries`.
-pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
-    format!("{n} {}", if n == 1 { singular } else { plural })
-}
+pub use crate::text::count_noun;
 
 /// Sanitize untrusted display text (speech transcripts, LLM output, Taskwarrior descriptions)
 /// by stripping ANSI CSI/OSC sequences and C0/C1 control characters so external text can never

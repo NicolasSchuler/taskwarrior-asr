@@ -112,11 +112,13 @@ Taskvoice reverts what it still can, names each dropped change, and leaves those
    Example output for a saved transcript follows.
 
    ```text
-   ◆ Saved failed captures (1 saved)
-     [transcript] /Users/you/.local/state/taskvoice/failed/20261210-204418-578-0ddd92.txt  stage:commit · proj:paper
+   ◆ Saved failed captures (1 saved in /Users/you/.local/state/taskvoice/failed)
+     [transcript] 20261210-204418-578-0ddd92.txt  the language model could not structure it · proj:paper
+         Email the reviewers by Friday and book the room
+     `taskvoice retry` takes the newest, `taskvoice retry NAME` a given one
    ```
 
-   Each line shows what was saved (`audio`, `transcript`, `items` or `question`), the file, the stage where it stopped, and the project.
+   Each entry shows what was saved (`audio`, `transcript`, `items` or `question`), its name, the step that failed and the project, then the start of your words on a second line (none for a recording, which has no words yet). `--json` gives the same as `name`, `step` and `preview`, next to the full `path` and the saved `meta` with its `stage`.
 
 2. If the newest capture is the one you want, retry it.
 
@@ -139,8 +141,8 @@ After a successful commit, taskvoice removes the saved copy. Adding `--yes` skip
 | Saved | Retry continues with |
 | --- | --- |
 | Audio | Transcription, structuring and Review |
-| Transcript | Structuring and Review |
-| Items (the rest of a partly committed capture) | Review, with only the items that were not committed |
+| Transcript | Structuring and Review, without recording or transcribing again |
+| Items (the rest of a partly committed capture, or a reviewed capture Taskwarrior refused) | Review, with only the items that were not committed, as you left them in Review |
 | Question (a spoken `ask` question) | Transcribing and answering the question |
 
 - Retry uses the default project (including no project, when the original capture was global), directory and `-i` instructions saved with the capture. `-p PROJECT`, `--no-project` and `-i TEXT` override the defaults for this run. An [explicit project on a saved item](projects.md#turn-it-off) still applies. Instructions from the config file and the repository apply as usual (unless `--no-project` or a global capture turns repository detection off).
@@ -197,9 +199,11 @@ Use the stage in `taskvoice retry --list` to see what happened.
 | --- | --- | --- |
 | Transcription (speech-to-text server error) | The recording | `asr` |
 | The LLM request fails, or its reply stays unusable, on a `--yes` or hotkey capture | The transcript ([without `--allow-fallback`](capture.md#when-the-llm-cannot-structure-a-capture)) | `llm` |
-| The same in Review | Nothing. Review offers the transcript as one task ([Capture and review](capture.md#when-the-llm-cannot-structure-a-capture)) | none |
+| The same in an interactive capture, when you choose **save for later** or close the terminal | The transcript ([Capture and review](capture.md#when-the-llm-cannot-structure-a-capture)) | `llm` |
+| The same, when you review the words as one task instead | Nothing until you confirm; then as any reviewed capture | none |
 | Structuring or Review hits an error (for example, the terminal fails) | The transcript | `review` |
-| Taskwarrior rejects the batch before anything is applied | The transcript, or the typed text | `commit` |
+| Taskwarrior rejects the batch before anything is applied, after Review | The items as you confirmed them, with your edits and the transcript, in place of the recording or saved capture they came from | `commit` |
+| The same with `--yes` | The transcript, or the typed text (a retried saved capture stays as it was) | `commit` |
 | Taskwarrior rejects a write after earlier changes succeeded | Only the items that were not committed | `commit_partial` |
 | A write times out with an unknown outcome | Only later, unattempted items. [Check the uncertain write](#if-a-write-might-have-succeeded) separately. | `commit_partial` if items remain |
 | An interrupt before commit, such as closing the terminal or pressing <kbd>Ctrl</kbd>+<kbd>C</kbd> during a [plain-mode](keys.md#plain-mode) capture | The transcript if transcription had finished, else the recording | `interrupted` |
