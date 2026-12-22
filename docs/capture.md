@@ -248,7 +248,7 @@ New tasks and findings from unreviewed captures then carry `+inbox`. The tag is 
 task +inbox list
 ```
 
-[Preview undo](undo-and-retry.md#preview-and-undo) before reversing an automatic write. Undo follows the most recent recorded batch across all projects.
+[Preview undo](undo-and-retry.md#preview-and-undo) before reversing an automatic write.
 
 ## Review captures later: the inbox
 

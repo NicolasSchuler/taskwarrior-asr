@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="docs/getting-started.md#run-the-setup-wizard">Voice setup</a> ·
   <a href="https://nicolasschuler.github.io/taskwarrior-asr/">Guides</a> ·
   <a href="docs/privacy.md">Privacy</a>
@@ -42,46 +42,34 @@ This demo runs taskvoice against a temporary Taskwarrior database with simulated
 </details>
 
 <a name="what-you-need"></a>
-
-## Install
-
-On macOS or Linux with [Homebrew](https://brew.sh/), install taskvoice and Taskwarrior together:
-
-```bash
-brew install NicolasSchuler/tap/taskvoice
-```
-
-Or install via Cargo (`cargo install --locked taskvoice` / `cargo binstall taskvoice`), download a `.tar.gz`, `.deb`, or `.rpm` from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases), use Nix, or [build from source](docs/getting-started.md#build-taskvoice) (requires [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x and Rust 1.89+). See [Getting started](docs/getting-started.md) for details.
-
-Run Taskwarrior once and answer `yes` if it asks to create `~/.taskrc`. Until that file exists, Taskwarrior cannot save anything, and neither can taskvoice. `taskvoice init` checks this and offers to do it for you.
-
-```bash
-task
-```
-
+<a name="install"></a>
 <a name="quick-start"></a>
 
-Open a terminal in a Git repository you work on. List its ready tasks without a microphone or model server.
+## Quick start
+
+On macOS or Linux with [Homebrew](https://brew.sh/), this adds your first task. It needs no microphone and no model server.
 
 ```bash
-taskvoice today --plain
+brew install NicolasSchuler/tap/taskvoice   # installs Taskwarrior too
+task                                        # once: answer yes to create ~/.taskrc
+cd REPOSITORY                               # a Git repository you work on
+taskvoice add "Send the draft" --due tomorrow
+taskvoice today --plain                     # the project's open tasks
 ```
 
-Look for the project name in brackets. An empty list is fine.
+Replace `REPOSITORY` with the folder of one of your repositories: its name becomes the Taskwarrior project. `taskvoice undo` takes the task back. [Getting started](docs/getting-started.md) explains each step and the other ways to install: `.deb` and `.rpm` packages, archives from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases), Cargo (`cargo install --locked taskvoice`), Nix, or a build from source.
 
 <a name="more-than-quick-capture"></a>
 <a name="use-it-from-your-coding-agent"></a>
 
 ## Choose how to start
 
-- [Manage tasks directly](docs/daily-use.md#quick-commands-no-ai-needed) with `taskvoice add` and `taskvoice note`. Both save immediately and need no model.
-- [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. Your language model proposes changes for Review.
-- [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. Connect speech-to-text and a language model first: `taskvoice init` lists servers running on this computer and common providers, and tests the connection before saving. You can also [summarize meetings](docs/meetings.md).
-- [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), or print a project brief with `taskvoice context`. Neither requires a model server in taskvoice.
+- [Manage tasks directly](docs/daily-use.md#quick-commands-no-ai-needed) with `taskvoice add`, `note`, `done` and `today`. They need no model.
+- [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. A language model proposes changes for Review.
+- [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. `taskvoice init` finds speech-to-text and language model servers on this computer or sets up a provider, and tests the connection. You can also [summarize meetings](docs/meetings.md).
+- [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), or print a project brief with `taskvoice context`. Neither needs a model server in taskvoice.
 
-For typed or voice captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` skip Review.
-
-To check what undo would change, run `taskvoice undo --dry-run`. It previews the newest recorded batch **across all projects**. [Undo and recovery](docs/undo-and-retry.md) explains what to check after a failed capture.
+Before typing or speaking captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` save without Review.
 
 ---
 

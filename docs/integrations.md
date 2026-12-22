@@ -20,7 +20,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 > **The hotkey saves without Review.** The first `taskvoice toggle` starts recording in the background. The next stops recording and sends the capture for transcription and automatic task changes. Check the project in the start notification. To review hotkey captures before anything changes, use [the inbox](capture.md#review-captures-later-the-inbox) (`behavior.hotkey_inbox = true` or `taskvoice toggle --inbox`).
 
 - Desktop notifications tell you when recording starts (with the project), when it stops, what was saved, and what went wrong.
-- To reverse a capture, [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run`. Check the preview because undo covers every project.
+- To reverse a capture, [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run` first.
 - The project is the Git repository of the directory `toggle` runs in. Hotkey daemons usually run outside any repository, so it then falls back to the last repository you used ([How the project is chosen](projects.md#how-the-project-is-chosen)). The [shell hook](#shell-aliases-and-the-repository-hook) keeps that up to date as you `cd`.
 - New tasks and findings get your `behavior.inbox_tag`, if you set one, because nobody reviewed them ([Captures without review](capture.md#captures-without-review)).
 - A silent recording sends a "Nothing heard" notification and saves nothing.
