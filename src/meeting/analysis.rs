@@ -115,6 +115,29 @@ impl SummaryRun<'_> {
         options: &SummaryOptions<'_>,
         metrics: &mut RunMetrics,
     ) -> anyhow::Result<Option<Analyzed>> {
+        let Some((outcome, workspace)) = self
+            .summarize(renderer, guard, record, options, metrics)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let model_error = apply_outcome(renderer, guard, record, outcome, metrics)?;
+        Ok(Some(Analyzed {
+            workspace,
+            model_error,
+        }))
+    }
+
+    /// Fetch the workspace and ask the model for the summary while showing progress; `None` when
+    /// the user cancelled (the session is saved when `options.save_on_cancel`).
+    async fn summarize(
+        &self,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        options: &SummaryOptions<'_>,
+        metrics: &mut RunMetrics,
+    ) -> anyhow::Result<Option<(MeetingAnalysisOutcome, PrefetchedWorkspace)>> {
         let cfg = self.request.cfg;
         let CaptureOutput { mode, ui, .. } = self.output;
         let Self {
@@ -222,62 +245,7 @@ impl SummaryRun<'_> {
         // Release the future's borrow of `record.transcript` before the record is updated below.
         drop(fut);
         metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
-
-        let had_prior_good_summary = has_prior_good_summary(record);
-        let mut model_error = None;
-
-        let (analysis, llm_warning) = match outcome {
-            MeetingAnalysisOutcome::Analyzed {
-                analysis,
-                repaired,
-                map_reduced: _,
-                usage,
-            } => {
-                metrics.llm_repaired = repaired;
-                metrics.prompt_tokens = usage.prompt_tokens;
-                metrics.completion_tokens = usage.completion_tokens;
-                if record.status != MeetingStatus::PartialAsrError {
-                    record.status = MeetingStatus::Summarized;
-                }
-                record.progress.analysis = Some(AnalysisStatus::Summarized);
-                (analysis, None)
-            }
-            MeetingAnalysisOutcome::Fallback {
-                analysis,
-                warning,
-                usage,
-                error,
-            } => {
-                metrics.llm_fallback = true;
-                metrics.prompt_tokens = usage.prompt_tokens;
-                metrics.completion_tokens = usage.completion_tokens;
-                if had_prior_good_summary {
-                    // An LLM outage during reprocess keeps the previous summary and Markdown note.
-                    renderer.clear()?;
-                    guard.restore();
-                    return Err(anyhow::Error::new(error).context(
-                        "reprocess aborted; preserved previous summary and Markdown export intact",
-                    ));
-                }
-                if record.status != MeetingStatus::PartialAsrError {
-                    record.status = MeetingStatus::LlmFallback;
-                }
-                record.progress.analysis = Some(AnalysisStatus::Fallback);
-                model_error = Some(error);
-                (analysis, Some(warning))
-            }
-        };
-
-        record.title = analysis.title.clone();
-        if let Some(ref w) = llm_warning {
-            record.add_warning(w);
-        }
-        record.analysis = Some(analysis);
-        record.updated_at = Utc::now();
-        Ok(Some(Analyzed {
-            workspace: prefetched,
-            model_error,
-        }))
+        Ok(Some((outcome, prefetched)))
     }
 
     /// Analyze, write the note, show the summary, then offer the proposed tasks in Review and
@@ -748,6 +716,70 @@ impl SummaryRun<'_> {
         };
         anyhow::Error::new(failure).context(recovery)
     }
+}
+
+/// Record the model's outcome in `record`: its analysis (or the fallback), title, status and
+/// warning. Returns why the model produced no summary, if it did not; an outage while
+/// reprocessing a meeting that already has a good summary is an error that keeps the old one.
+fn apply_outcome(
+    renderer: &mut InlineRenderer,
+    guard: &mut TerminalGuard,
+    record: &mut MeetingRecord,
+    outcome: MeetingAnalysisOutcome,
+    metrics: &mut RunMetrics,
+) -> anyhow::Result<Option<LlmError>> {
+    let had_prior_good_summary = has_prior_good_summary(record);
+    let mut model_error = None;
+
+    let (analysis, llm_warning) = match outcome {
+        MeetingAnalysisOutcome::Analyzed {
+            analysis,
+            repaired,
+            map_reduced: _,
+            usage,
+        } => {
+            metrics.llm_repaired = repaired;
+            metrics.prompt_tokens = usage.prompt_tokens;
+            metrics.completion_tokens = usage.completion_tokens;
+            if record.status != MeetingStatus::PartialAsrError {
+                record.status = MeetingStatus::Summarized;
+            }
+            record.progress.analysis = Some(AnalysisStatus::Summarized);
+            (analysis, None)
+        }
+        MeetingAnalysisOutcome::Fallback {
+            analysis,
+            warning,
+            usage,
+            error,
+        } => {
+            metrics.llm_fallback = true;
+            metrics.prompt_tokens = usage.prompt_tokens;
+            metrics.completion_tokens = usage.completion_tokens;
+            if had_prior_good_summary {
+                // An LLM outage during reprocess keeps the previous summary and Markdown note.
+                renderer.clear()?;
+                guard.restore();
+                return Err(anyhow::Error::new(error).context(
+                    "reprocess aborted; preserved previous summary and Markdown export intact",
+                ));
+            }
+            if record.status != MeetingStatus::PartialAsrError {
+                record.status = MeetingStatus::LlmFallback;
+            }
+            record.progress.analysis = Some(AnalysisStatus::Fallback);
+            model_error = Some(error);
+            (analysis, Some(warning))
+        }
+    };
+
+    record.title = analysis.title.clone();
+    if let Some(ref w) = llm_warning {
+        record.add_warning(w);
+    }
+    record.analysis = Some(analysis);
+    record.updated_at = Utc::now();
+    Ok(model_error)
 }
 
 /// Only a successful analysis can justify proposing any tasks, including a summary finding.
