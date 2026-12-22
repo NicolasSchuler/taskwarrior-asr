@@ -12,6 +12,8 @@ use support::{IsolatedEnv, task_installed};
 struct Terminal {
     master: Option<File>,
     child: Child,
+    /// The child is a shell that started the program (see [`Terminal::launch_in_shell`]).
+    in_shell: bool,
 }
 
 impl Terminal {
@@ -81,7 +83,43 @@ impl Terminal {
         Self {
             master: Some(master),
             child,
+            in_shell: false,
         }
+    }
+
+    /// Run `cmd` the way a terminal window does: started by a shell that owns the terminal. When
+    /// the window closes, the shell exits with it, and macOS then revokes the terminal from the
+    /// programs still using it. The reader reaches its end once every program started here has
+    /// exited.
+    fn launch_in_shell(cmd: &Command) -> (Self, std::io::PipeReader) {
+        let (ended, held_open) = std::io::pipe().unwrap();
+        let mut shell = Command::new("/bin/sh");
+        // The second command keeps the shell from replacing itself with the first.
+        shell.args(["-c", "\"$@\"; exit $?", "sh"]);
+        shell.arg(cmd.get_program()).args(cmd.get_args());
+        for (name, value) in cmd.get_envs() {
+            match value {
+                Some(value) => shell.env(name, value),
+                None => shell.env_remove(name),
+            };
+        }
+        if let Some(dir) = cmd.get_current_dir() {
+            shell.current_dir(dir);
+        }
+        let fd = held_open.as_raw_fd();
+        // SAFETY: fcntl is async-signal-safe, and the descriptor stays open until after spawn.
+        unsafe {
+            shell.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut term = Self::launch(&mut shell);
+        term.in_shell = true;
+        drop(held_open);
+        (term, ended)
     }
 
     fn master(&mut self) -> &mut File {
@@ -218,6 +256,12 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // Close the master side before waiting so an exiting child cannot stall in `ttyclose()`.
         drop(self.master.take());
+        if self.in_shell {
+            // End what the shell started, too.
+            // SAFETY: nothing reaps the shell before this, so its ID still names the process
+            // group it leads.
+            unsafe { libc::killpg(self.child.id() as i32, libc::SIGKILL) };
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -548,7 +592,8 @@ const HANG_UP_EXIT: Duration = Duration::from_secs(2);
 
 /// Run `args`, close the terminal once `shown` is on screen, and check the process ends promptly
 /// as stopped by a hang-up, with and without the PTY as its controlling terminal (only the former
-/// sends SIGHUP; the latter only sees its input end).
+/// sends SIGHUP; the latter only sees its input end), and when a shell that owns the terminal
+/// exits along with it.
 fn assert_ends_when_the_terminal_closes(env: &IsolatedEnv, args: &[&str], shown: &str) {
     for controlling in [true, false] {
         let mut term = Terminal::launch_with(env.cmd().args(args), controlling);
@@ -562,6 +607,33 @@ fn assert_ends_when_the_terminal_closes(env: &IsolatedEnv, args: &[&str], shown:
         });
         assert_eq!(status.code(), Some(1), "{args:?}: {status}");
     }
+    let (mut term, ended) = Terminal::launch_in_shell(env.cmd().args(args));
+    term.wait_until(shown);
+    term.hang_up();
+    let mut fd = libc::pollfd {
+        fd: ended.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll references a single live pollfd for the call.
+    let ready = unsafe { libc::poll(&mut fd, 1, HANG_UP_EXIT.as_millis() as i32) };
+    assert_eq!(
+        ready,
+        1,
+        "`taskvoice {}` kept running after its terminal and shell were gone",
+        args.join(" ")
+    );
+}
+
+#[test]
+fn closing_the_terminal_ends_the_setup_wizard() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let before = std::fs::read(&env.config_path).unwrap();
+    assert_ends_when_the_terminal_closes(&env, &["init"], "Update it?");
+    assert_eq!(std::fs::read(&env.config_path).unwrap(), before);
 }
 
 #[test]
