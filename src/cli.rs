@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::bail;
-use chrono::{DateTime, Days, Local, Utc};
+use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -18,6 +18,7 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
 use crate::taskwarrior::{
     Priority, TaskwarriorError, normalize_due, sanitize_project, sanitize_tag,
 };
+use crate::text::search::parse_date_bound;
 
 /// Heading under which every subcommand's help lists the options shared by all commands, so they
 /// are not interleaved with the subcommand's own options.
@@ -545,13 +546,36 @@ pub struct AskArgs {
 
 #[derive(Debug, Args)]
 pub struct FindingsArgs {
-    /// Optional keyword search across descriptions, tags, and annotations.
+    /// Words to search for. Every word must appear in the description, project, a tag or an
+    /// annotation; letter case is ignored and words are matched exactly as typed (`LR`, `C++`,
+    /// `lr=1e-2`). A word of one or two characters must stand alone. Put a phrase in double
+    /// quotes, and `--` before a word that starts with a dash.
     #[arg(value_name = "QUERY")]
     pub query: Vec<String>,
 
-    /// Filter by an additional tag (e.g. `--tag lora`).
+    /// Only findings with this tag; repeat to require several (e.g. `-t lora -t opt`).
     #[arg(short = 't', long, value_name = "TAG", value_parser = parse_tag_flag)]
-    pub tag: Option<String>,
+    pub tag: Vec<String>,
+
+    /// Only findings logged on or after DATE: `YYYY-MM-DD`, `today`, `yesterday`, or a number
+    /// of days back (`7` or `7d`).
+    #[arg(long, value_name = "DATE", value_parser = parse_date_bound_flag)]
+    pub since: Option<NaiveDate>,
+
+    /// Only findings logged on or before DATE (same forms as `--since`).
+    #[arg(long, value_name = "DATE", value_parser = parse_date_bound_flag)]
+    pub until: Option<NaiveDate>,
+
+    /// Only findings logged on a Git branch: `--branch=NAME`, or `--branch` alone for the
+    /// branch the repository is on now.
+    #[arg(
+        long,
+        value_name = "NAME",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ""
+    )]
+    pub branch: Option<String>,
 
     /// Display attached annotations (`git:`, `transcript:`, etc.) beneath each finding.
     #[arg(short = 'v', long)]
@@ -783,6 +807,11 @@ fn parse_priority_flag(raw: &str) -> Result<String, String> {
     Priority::parse_loose(raw)
         .map(|p| p.as_str().to_string())
         .ok_or_else(|| format!("invalid priority `{}` (expected H, M, or L)", raw.trim()))
+}
+
+/// Clap value parser for `findings --since` / `--until`, relative to today's local date.
+fn parse_date_bound_flag(raw: &str) -> Result<NaiveDate, String> {
+    parse_date_bound(raw, Local::now().date_naive())
 }
 
 fn parse_tag_flag(raw: &str) -> Result<String, String> {

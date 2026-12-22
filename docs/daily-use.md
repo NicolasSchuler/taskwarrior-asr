@@ -115,11 +115,17 @@ In the `paper` example the result includes the note you saved.
   2026-12-13  Editor needs a PDF
 ```
 
-`findings` (alias `notes`) lists the newest entries first. Omit the query to browse. Every search word must appear in the description, project, a tag or an annotation; letter case is ignored. Words are searched exactly as typed, so `LR`, `C++`, `lr=1e-2` and `-- --flag` work (put `--` before a word that starts with a dash). A word of one or two characters must stand alone: `LR` finds "LR 0.1" and "lr=1e-2" but not "LRU". Longer words also match inside other words: `token` finds "tokenizer". Put a phrase in double quotes inside single quotes: `taskvoice findings '"small split"'`. Coding agents get the same results from the MCP `search_findings` tool.
+`findings` (alias `notes`) lists the newest entries first. Omit the query to browse. Every search word must appear in the description, project, a tag or an annotation; letter case is ignored. Words are searched exactly as typed, so `LR`, `C++`, `lr=1e-2` and `-- --flag` work (put `--` before a word that starts with a dash). A word of one or two characters must stand alone: `LR` finds "LR 0.1" and "lr=1e-2" but not "LRU". Longer words also match inside other words: `token` finds "tokenizer". Put a phrase in double quotes inside single quotes: `taskvoice findings '"small split"'`. Coding agents get the same results from the MCP `search_findings` tool. In a terminal, the matching words are bold and underlined.
 
-- To show annotations such as `git:`, `transcript:` and `meeting:`, add `-v`.
-- To filter by tag, add `--tag paper` for the `paper` tag. Use `-n 5` to see at most five results (default 25).
-- In Taskwarrior, use `task +finding completed`. Substitute your tag if you changed `behavior.finding_tag`.
+| To do this | Add to the command |
+| --- | --- |
+| Show annotations such as `git:`, `transcript:` and `meeting:` | `-v` |
+| Keep findings with a tag (repeat to require several) | `-t paper` |
+| Keep findings logged in a date range | `--since 2026-12-01`, `--until yesterday` or `--since 7d` |
+| Keep findings logged on a Git branch | `--branch=NAME`, or `--branch` for the current branch |
+| Show at most five results (default 25) | `-n 5` |
+
+The branch comes from the `git:` annotation that `note` adds inside a repository. Run `taskvoice findings --help` for every date form. In Taskwarrior, use `task +finding completed`. Substitute your tag if you changed `behavior.finding_tag`.
 
 ## Ask questions
 

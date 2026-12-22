@@ -577,3 +577,88 @@ fn commit_options_are_built_only_by_named_constructors() {
         offenders.join("\n")
     );
 }
+
+// --- 1d CLI: findings filters and done matching ---
+
+fn findings_json(env: &IsolatedEnv, args: &[&str]) -> Vec<String> {
+    let out = env
+        .cmd()
+        .args(["--json", "findings"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    descriptions(&serde_json::from_slice(&out.stdout).unwrap())
+}
+
+#[test]
+fn findings_narrow_by_tags_dates_and_branch() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    seed_findings(&env);
+    let lr_opt = [
+        "AdamW lr=1e-2 diverged, lr=1e-3 converged",
+        "LR 0.1 diverges on the small split",
+    ];
+    assert_eq!(findings_json(&env, &["-t", "opt"]), lr_opt);
+    assert_eq!(findings_json(&env, &["-t", "OPT", "lr"]), lr_opt);
+    assert!(findings_json(&env, &["-t", "opt", "-t", "perf"]).is_empty());
+    assert_eq!(
+        findings_json(&env, &["--since", "2026-12-03", "--until", "2026-12-04"]),
+        ["Port kernel to C++ 20 was slower", "Tokenizer drops emoji"]
+    );
+    assert_eq!(
+        findings_json(&env, &["--branch=feature/tok"]),
+        [
+            "Running with --flag hides the warning",
+            "Tokenizer drops emoji"
+        ]
+    );
+    assert_eq!(
+        findings_json(&env, &["--branch=feature/tok", "--since", "2026-12-04"]),
+        ["Running with --flag hides the warning"]
+    );
+
+    // A bare `--branch` means the branch the repository is on now.
+    let checkout = std::process::Command::new("git")
+        .args(["checkout", "-q", "-b", "topic/bare-branch"])
+        .current_dir(&env.repo)
+        .status()
+        .unwrap();
+    assert!(checkout.success());
+    json_result(&env, &["note", "Logged on the topic branch"]);
+    assert_eq!(
+        findings_json(&env, &["--branch"]),
+        ["Logged on the topic branch"]
+    );
+
+    for bad in [
+        &["--since", "tomorrow"][..],
+        &["--until", "2026-13-01"],
+        &["--since", "2026-12-05", "--until", "2026-12-01"],
+    ] {
+        let out = env.cmd().arg("findings").args(bad).output().unwrap();
+        assert!(!out.status.success(), "{bad:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{bad:?}");
+    }
+}
+
+#[test]
+fn findings_table_without_colour_has_no_escape_sequences() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    seed_findings(&env);
+    let out = env.cmd().args(["findings", "-v", "lr"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let table = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        table.contains("LR 0.1 diverges on the small split"),
+        "{table}"
+    );
+    assert!(table.contains("git: main@aaaaaaa"), "{table}");
+    assert!(!table.contains('\x1b'), "{table:?}");
+}
