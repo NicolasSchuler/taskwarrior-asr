@@ -14,7 +14,7 @@ use super::{
     default_pid_file, inspect_lock_payload, inspect_pid_file, is_capture_lock_held,
     remove_pid_file_if_matches,
 };
-use crate::application::capture::check_speech_to_text_is_set_up;
+use crate::application::capture::{VoiceNotSetUp, check_speech_to_text_is_set_up};
 use crate::config::Config;
 use crate::context::resolve_context;
 use crate::notify::send_notification;
@@ -175,11 +175,12 @@ pub fn run_toggle(request: ToggleRequest<'_>) -> anyhow::Result<ToggleOutcome> {
     // Only a press that would start a recording gets here, so a stop is never held up. With a
     // server set up this costs nothing; otherwise one local connection attempt.
     if let Err(err) = check_speech_to_text_is_set_up(cfg, asr_configured) {
-        send_notification(
-            notify_enabled,
-            NOT_RECORDING,
-            "No speech-to-text server is set up, so nothing was recorded. Run `taskvoice init` in a terminal to set one up.",
-        );
+        let body = if err.is::<VoiceNotSetUp>() {
+            "No speech-to-text server is set up, so nothing was recorded. Run `taskvoice init` in a terminal to set one up."
+        } else {
+            "The address of the speech-to-text server is not a whole http:// or https:// address, so nothing was recorded. Run `taskvoice doctor` in a terminal."
+        };
+        send_notification(notify_enabled, NOT_RECORDING, body);
         return Err(err);
     }
     if lock_file.exists()

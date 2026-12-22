@@ -199,6 +199,9 @@ exec cat '{}'
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        // macOS checks a new executable the first time it runs, which on a busy computer can take
+        // longer than taskvoice waits for a clipboard program.
+        assert!(Command::new(&program).output().unwrap().status.success());
         program
     }
 

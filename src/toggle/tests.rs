@@ -733,6 +733,20 @@ fn a_press_without_a_speech_to_text_server_starts_nothing_but_still_stops() {
         assert!(!is_capture_lock_held(&default_lock_file(state)));
     }
 
+    // Nor does one with an address that nothing can be sent to, whoever set it.
+    let mut unusable = Config::default();
+    unusable.asr.base_url = "asr.example/v1".into();
+    let err = run_toggle(ToggleRequest {
+        cfg: &unusable,
+        ..press(state, ToggleIntent::Toggle)
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("address is not usable"),
+        "{err:#}"
+    );
+    assert!(!default_pid_file(state).exists());
+
     let mut worker = spawn_stand_in_worker();
     let slot = claim_capture_slot(
         &default_lock_file(state),

@@ -816,6 +816,28 @@ async fn a_configured_key_wins_over_credentials_in_the_base_url() {
     );
 }
 
+/// An address nothing can be sent to is called that, not a server that does not answer, and the
+/// words of an unattended capture wait for `retry`.
+#[test]
+fn an_address_without_a_scheme_is_named_as_the_problem() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "localhost:8080");
+    let out = env
+        .cmd()
+        .args(["--yes", "text", "Buy milk"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not an http:// or https:// address with a host, so nothing was sent"),
+        "{stderr}"
+    );
+    assert_eq!(env.failed_captures().len(), 1);
+}
+
 /// The programs taskvoice runs for you get none of its `TASKVOICE_*` variables, where keys and a
 /// capture's instructions can be set: Taskwarrior (and so its hooks), `asr.command`, the
 /// clipboard program and the editor.

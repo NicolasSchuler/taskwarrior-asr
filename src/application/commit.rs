@@ -160,7 +160,8 @@ pub(super) fn keep_unstructured_capture(
         let ui = output.ui;
         let reason = error.summary();
         eprintln!(
-            "{notice}\n  {}",
+            "{}\n  {}",
+            wrap_for_stderr(notice, 0),
             style::dim(
                 ui.color,
                 &wrap_for_stderr(&sanitize_display_text(&reason), 2)

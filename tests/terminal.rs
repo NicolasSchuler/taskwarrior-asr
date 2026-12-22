@@ -218,6 +218,7 @@ impl Terminal {
     fn output_until_exit(&mut self) -> (ExitStatus, String) {
         let mut output = Vec::new();
         let start = Instant::now();
+        let mut exited = None;
         loop {
             let mut fd = libc::pollfd {
                 fd: self.master().as_raw_fd(),
@@ -235,9 +236,12 @@ impl Terminal {
                     _ => {}
                 }
             }
-            if let Some(status) = self.child.try_wait().unwrap() {
+            // What the child wrote just before it exited may have arrived after the last read, so
+            // the output is complete only when nothing is left once it is known to have exited.
+            if let Some(status) = exited {
                 return (status, String::from_utf8_lossy(&output).into_owned());
             }
+            exited = self.child.try_wait().unwrap();
             assert!(
                 start.elapsed() < PATIENCE,
                 "child did not exit: {:?}",

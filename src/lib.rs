@@ -204,7 +204,8 @@ pub fn parse_command_line() -> Cli {
             Cli::try_parse_validated_from(&free.as_text_command).unwrap_or_else(|err| err.exit())
         }
         _ => {
-            eprintln!("Nothing was captured; `taskvoice --help` lists the commands.");
+            let message = "Nothing was captured; `taskvoice --help` lists the commands.";
+            eprintln!("{}", wrap_for_stderr(message, 0));
             std::process::exit(2)
         }
     }
