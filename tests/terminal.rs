@@ -864,6 +864,62 @@ fn interactive_capture_asks_once_about_the_repository_text() {
     assert!(!last_body().contains("urgent"));
 }
 
+/// A capture from an audio file starts at `File`, not at a recording that never happened, and goes
+/// through Review like a spoken one.
+#[test]
+fn a_capture_from_an_audio_file_starts_at_file_and_goes_through_review() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    if !task_installed() {
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "buy oat milk"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(support::chat_reply(
+                    r#"{"items":[{"kind":"todo","description":"Buy oat milk"}]}"#,
+                )),
+            )
+            .mount(&server)
+            .await;
+        server
+    });
+    let url = format!("{}/v1", server.uri());
+    let env = IsolatedEnv::new(&url, &url);
+    let wav = env.repo.join("memo.wav");
+    let samples: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+    write(
+        &wav,
+        taskvoice::testing::encode_mono_wav_i16(&samples, 16_000).unwrap(),
+    )
+    .unwrap();
+
+    let mut term = Terminal::launch(
+        env.cmd()
+            .args(["--no-notify", "record", "--file"])
+            .arg(&wav),
+    );
+    let shown = term.wait_until_all(&["Buy oat milk", "commit"]);
+    assert!(shown.contains("File ▸"), "{shown}");
+    assert!(!shown.contains("Rec ▸"), "{shown}");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Buy oat milk");
+}
+
 /// How long an interactive screen may take to end after its terminal closes. Generous for a loaded
 /// machine, yet below the 15 s an [`IsolatedEnv`] gives a server to answer: a progress screen that
 /// waited for its slow server instead of ending still fails.
