@@ -132,6 +132,23 @@ impl ItemKind {
         }
     }
 
+    /// Adds `tags`: to the new task, or (for `Update`) to the existing one.
+    pub const fn accepts_tags(self) -> bool {
+        match self {
+            Self::Todo | Self::Finding | Self::Update => true,
+            Self::Complete | Self::Annotate | Self::Start | Self::Stop => false,
+        }
+    }
+
+    /// Uses `description` at all: the new task's text, the new description of an `Update`, or the
+    /// note of a `Complete` or `Annotate`. `Start` and `Stop` ignore it.
+    pub const fn uses_description(self) -> bool {
+        match self {
+            Self::Todo | Self::Finding | Self::Complete | Self::Update | Self::Annotate => true,
+            Self::Start | Self::Stop => false,
+        }
+    }
+
     /// Means nothing without a `description`: the new task's text, or the annotation to add.
     pub const fn requires_description(self) -> bool {
         match self {
@@ -626,6 +643,11 @@ mod tests {
         };
         assert_eq!(pick(ItemKind::accepts_project), [Todo, Finding, Update]);
         assert_eq!(pick(ItemKind::accepts_schedule), [Todo, Update]);
+        assert_eq!(pick(ItemKind::accepts_tags), [Todo, Finding, Update]);
+        assert_eq!(
+            pick(ItemKind::uses_description),
+            [Todo, Finding, Complete, Update, Annotate]
+        );
         assert_eq!(
             pick(ItemKind::requires_description),
             [Todo, Finding, Annotate]

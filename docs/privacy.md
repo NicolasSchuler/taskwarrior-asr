@@ -29,7 +29,9 @@ With `asr.command` set, recordings go to that program on your computer instead o
 
 With `audio.stop_after_silence_secs` set (off by default), a recording also ends after that many seconds of quiet following speech. taskvoice decides this on your computer from the loudness of the input alone; nothing extra is recorded or sent, but a long pause can end a capture before you meant to.
 
-Your vocabulary includes the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add` for the capture's project, not the words they were heard as. Review only suggests that command, and `behavior.remember_spellings = false` stops sending them.
+Your vocabulary includes the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add` for the capture's project, not the words they were heard as. Review only offers to remember a spelling you corrected (you press <kbd>m</kbd>), and `behavior.remember_spellings = false` stops sending them.
+
+The clipboard is read only when you pass [`--clipboard`](capture.md#attach-the-clipboard) to a capture. Its text is shown in Review and saved as an annotation on the new tasks. The capture never sends it to the speech or language model, but `ask` sends task annotations, so a later question can include it.
 
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 
@@ -63,7 +65,7 @@ Pinning a project with `-p` sets a default. An agent can still read any project.
 
 Check these two [repository settings](projects.md#per-repository-settings) before you commit files.
 
-- `sync_markdown` writes a brief with ready tasks and recent findings. It may include annotations with your original words. Changes through MCP can update the file. Undo refreshes only the current directory’s file.
+- `sync_markdown` writes a brief with ready tasks and recent findings. It may include annotations with your original words, and the clipboard text you attached with `--clipboard`. Changes through MCP can update the file. Undo refreshes only the current directory’s file.
 - `meetings_dir` stores summaries with full transcripts.
 
 New files follow your process umask. Replacing an existing file preserves its Unix permission bits. For example, if both paths are under `.taskvoice/`, add this line to the repository’s `.gitignore` before staging the files.
@@ -98,6 +100,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
   - `git: BRANCH@COMMIT` can mark findings logged inside a Git repository. `taskvoice note --global` skips it. Turn off `behavior.attach_git_context` to disable Git annotations.
   - `ref: PATH:LINE@COMMIT` marks a finding with code you named (`note --ref`, `log_finding.refs`). Only the path relative to the repository, the lines and the commit are stored, never the file's contents. Without `behavior.attach_git_context` the commit is left out.
   - `meeting: TITLE (FILE)` marks tasks from a meeting.
+  - `clipboard: …` holds the clipboard text on the new tasks of a capture made with [`--clipboard`](capture.md#attach-the-clipboard). If the commit fails partway, the items saved for `taskvoice retry` keep it.
 - **The config file** holds your server addresses, models, vocabulary and possibly API keys. `taskvoice init` writes it readable only by you. See [Configuration](configuration.md).
 - **The state directory** defaults to `$XDG_STATE_HOME/taskvoice` or `~/.local/state/taskvoice`. `TASKVOICE_STATE_DIR` overrides both.
 

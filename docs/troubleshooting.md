@@ -242,6 +242,7 @@ Check the warning above your words, or in Review if you chose to review them as 
 
 ```text
 ⚠ LLM reply was unusable: kept your words as one task · [e] edit
+    ↳ To get usable replies, set llm.response_format = "json_schema" and llm.disable_thinking = true (taskvoice config edit)
 ```
 
 ```text
@@ -275,10 +276,10 @@ The receipt after each capture shows how long taskvoice spent processing it (rec
    taskvoice text "email the reviewers by Friday" --timings
    ```
 
-   In this example from a `text` capture, most of the time went to the model. A voice capture also lists `mic_open`, `encode` and `asr`.
+   In this example from a `text` capture, most of the time went to the model. A voice capture also lists `mic open`, `encode` and `asr`.
 
    ```text
-   timings: snapshot 33ms · llm 5905ms (385 tok/s) · commit 56ms · sync_md 0ms · 10 task calls  [total 5.99s]
+   timings: snapshot 33ms · llm 5905ms (385 tok/s) · commit 56ms · markdown sync 0ms · 10 task calls  [total 5.99s]
    ```
 
    The task count covers the whole run, including workspace reads and Markdown sync. For `ask`, `snapshot` includes the task queries and preparation of the question context. The model request appears under `llm`.

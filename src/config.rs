@@ -661,6 +661,8 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
     ("ui.animations", "TASKVOICE_UI_ANIMATIONS"),
     ("ui.overlay_exit", "TASKVOICE_UI_OVERLAY_EXIT"),
     ("ui.show_raw_commands", "TASKVOICE_UI_SHOW_RAW_COMMANDS"),
+    // Named like the `--plain` flag it makes permanent.
+    ("ui.plain", "TASKVOICE_PLAIN"),
     ("behavior.default_due_time", "TASKVOICE_DEFAULT_DUE_TIME"),
     ("behavior.auto_detect_repo", "TASKVOICE_AUTO_DETECT_REPO"),
     ("behavior.notify", "TASKVOICE_NOTIFY"),
@@ -826,9 +828,12 @@ pub struct UiConfig {
     pub animations: bool,
     /// See [`OverlayExit`]. Default `notify`. Env: `TASKVOICE_UI_OVERLAY_EXIT`.
     pub overlay_exit: OverlayExit,
-    /// Open Review with the drawer of `task …` commands shown (toggled with `d`).
+    /// Open Review with the drawer of `task …` commands shown (toggled with `c`).
     /// Default false. Env: `TASKVOICE_UI_SHOW_RAW_COMMANDS`.
     pub show_raw_commands: bool,
+    /// Always run as with `--plain`: no animations or colour, and Review as lines of text with
+    /// prompts. Default false. Env: `TASKVOICE_PLAIN`.
+    pub plain: bool,
 }
 
 impl Default for UiConfig {
@@ -837,6 +842,7 @@ impl Default for UiConfig {
             animations: true,
             overlay_exit: OverlayExit::Notify,
             show_raw_commands: false,
+            plain: false,
         }
     }
 }
@@ -1208,6 +1214,7 @@ impl Config {
                 animations: false,
                 overlay_exit: OverlayExit::Pause,
                 show_raw_commands: true,
+                plain: true,
             },
             behavior: BehaviorConfig {
                 default_due_time: "18:00".into(),
@@ -1412,6 +1419,9 @@ impl Config {
             parse_bool,
         ) {
             self.ui.show_raw_commands = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_PLAIN", BOOL, parse_bool) {
+            self.ui.plain = v;
         }
 
         if let Some(v) = read_env(

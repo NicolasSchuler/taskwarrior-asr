@@ -14,8 +14,31 @@ use super::{Progress, RenderEnv};
 use crate::domain::CommittedKind;
 use crate::history::CommittedItem;
 use crate::taskwarrior::{format_due_pill, short_id};
+use crate::ui::input::ProcessingInput;
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{sanitize_display_text, style};
+
+/// Where a capture's words came from, which decides the stepper's first steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureInput {
+    /// Recorded from the microphone: `Rec ▸ Transcribe ▸ …`.
+    Microphone,
+    /// An audio file (`record --file`, or a saved recording `retry` runs again):
+    /// `File ▸ Transcribe ▸ …`.
+    File,
+    /// Typed text, a saved transcript or saved items: no recording or transcription steps.
+    Text,
+}
+
+impl From<ProcessingInput> for CaptureInput {
+    fn from(input: ProcessingInput) -> Self {
+        match input {
+            ProcessingInput::Microphone(_) => Self::Microphone,
+            ProcessingInput::File => Self::File,
+            ProcessingInput::Text | ProcessingInput::Question => Self::Text,
+        }
+    }
+}
 
 /// The capture stages in the order they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,13 +50,13 @@ pub enum PipelineStage {
 }
 
 /// The capture stepper (`● REC ▸ Transcribe ▸ Structure ▸ Commit  [repo: name]`), shrunk to
-/// fit `env.width` as [`fit_stepper`] describes. Without `audio_stages` (typed input) the
-/// recording and transcription stages are left out.
+/// fit `env.width` as [`fit_stepper`] describes. An audio file starts with `File` instead of
+/// `Rec`; typed input leaves the recording and transcription stages out.
 pub(super) fn render_header(
     stage: PipelineStage,
     repo_badge: Option<&str>,
     paused: bool,
-    audio_stages: bool,
+    input: CaptureInput,
     env: RenderEnv,
 ) -> String {
     let step = |own: PipelineStage, label, active, paint| {
@@ -55,8 +78,18 @@ pub(super) fn render_header(
         ("● REC", style::red)
     };
     let mut steps = Vec::with_capacity(4);
-    if audio_stages {
-        steps.push(step(PipelineStage::Recording, "Rec", rec, rec_paint));
+    let first = match input {
+        CaptureInput::Microphone => Some(step(PipelineStage::Recording, "Rec", rec, rec_paint)),
+        CaptureInput::File => Some(step(
+            PipelineStage::Recording,
+            "File",
+            "● File",
+            style::cyan,
+        )),
+        CaptureInput::Text => None,
+    };
+    if let Some(first) = first {
+        steps.push(first);
         steps.push(step(
             PipelineStage::Transcribing,
             "Transcribe",
@@ -174,7 +207,13 @@ pub fn render_recording_frame(
         stopping_in_secs,
     } = *status;
     let RenderEnv { width, color, .. } = env;
-    let header = render_header(PipelineStage::Recording, repo_badge, paused, true, env);
+    let header = render_header(
+        PipelineStage::Recording,
+        repo_badge,
+        paused,
+        CaptureInput::Microphone,
+        env,
+    );
     let meter_rows = render_meter_row(meter, &format_mm_ss_t(elapsed), paused, stream_warning, env);
 
     let hints = if confirm_discard {
@@ -208,33 +247,29 @@ pub fn render_recording_frame(
     rows
 }
 
-/// Transcription progress frame (`⠋ Transcribing · whisper-large-v3 · 0.4s`).
+/// Transcription progress frame (`⠋ Transcribing · whisper-large-v3 · 0.4s`) for a recording or
+/// an audio file (`input`).
 pub fn render_transcribing_frame(
     progress: Progress<'_>,
     repo_badge: Option<&str>,
+    input: CaptureInput,
     env: RenderEnv,
 ) -> Vec<String> {
-    let header = render_header(PipelineStage::Transcribing, repo_badge, false, true, env);
+    let header = render_header(PipelineStage::Transcribing, repo_badge, false, input, env);
     vec![header, progress.row("Transcribing", env)]
 }
 
 /// Structuring progress frame: the transcript (at most two rows, dimmed) above the spinner.
-/// `audio_stages` shows the recording and transcription stages in the header.
+/// `input` decides the header's first steps.
 pub fn render_structuring_frame(
     progress: Progress<'_>,
     transcript: &str,
     repo_badge: Option<&str>,
-    audio_stages: bool,
+    input: CaptureInput,
     env: RenderEnv,
 ) -> Vec<String> {
     let color = env.color;
-    let header = render_header(
-        PipelineStage::Structuring,
-        repo_badge,
-        false,
-        audio_stages,
-        env,
-    );
+    let header = render_header(PipelineStage::Structuring, repo_badge, false, input, env);
     let safe_raw = sanitize_display_text(transcript.trim());
     let mut rows = vec![header];
     rows.extend(quote_rows(&safe_raw, 2, env.width, color));
@@ -249,17 +284,11 @@ pub fn render_unstructured_choice_frame(
     summary: &str,
     transcript: &str,
     repo_badge: Option<&str>,
-    audio_stages: bool,
+    input: CaptureInput,
     env: RenderEnv,
 ) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
-    let header = render_header(
-        PipelineStage::Structuring,
-        repo_badge,
-        false,
-        audio_stages,
-        env,
-    );
+    let header = render_header(PipelineStage::Structuring, repo_badge, false, input, env);
     let mut rows = vec![header];
     rows.extend(quote_rows(
         &sanitize_display_text(transcript.trim()),

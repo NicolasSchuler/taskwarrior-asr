@@ -1,63 +1,35 @@
 //! The Review frame: one card per proposed item with its badge, target, metadata pills and
-//! related-task hint, the optional preview of the `task` commands, and the key hints.
+//! related-task hint, the open form of the selected card, the optional preview of the `task`
+//! commands, what a commit would save, and the key hints.
 
-use chrono::{DateTime, Local};
+mod card;
+mod form;
+mod keys;
+mod plain;
+#[cfg(test)]
+mod tests;
+
+pub use card::{CardView, ReviewTargetInfo, kind_label};
+pub use form::{CardField, FormView};
+pub use keys::render_review_help;
+pub use plain::plain_item_line;
 
 use super::RenderEnv;
-use super::capture::{PipelineStage, render_header};
-use super::help::{HelpGroup, render_help};
-use super::hints::{ESSENTIAL, KeyHint, REVIEW_DISCARD_NOTICE, fit_notice, render_key_hints};
-use super::stepper::Paint;
-use super::text::{Run, flow, quote_rows, viewport_window};
-use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
-use crate::planning::plan_batch;
-use crate::taskwarrior::{format_dated_due_pill, preview_operation};
+use super::capture::{CaptureInput, PipelineStage, render_header};
+use super::hints::{REVIEW_DISCARD_NOTICE, fit_notice};
+use super::text::{Run, flow, quote_rows, viewport_window, wrap_words};
+use crate::domain::CommitOptions;
+use crate::planning::{BatchPlan, plan_batch};
 use crate::ui::renderer::SelectionFrame;
 use crate::ui::{sanitize_display_text, style};
+use card::{CARD_INDENT, CardBody, badge, body_rows, target_label, title_and_detail};
 
-/// Where a card's text starts, after the pointer and the kind badge; its rows wrap back to here.
-const CARD_INDENT: usize = 13;
 /// The most rows the transcript above the cards takes.
 const TRANSCRIPT_ROWS: usize = 2;
 
-/// Resolved display metadata for an existing task targeted by a Review card (`Complete`,
-/// `Update`, `Annotate`, `Start`, `Stop`). Keeps Review human-readable without mutating the
-/// item's pinned UUID (`target`) or its note/rename text (`description`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewTargetInfo {
-    pub id: Option<u64>,
-    pub description: String,
-}
-
-/// One Review card as the view draws it: the proposed item, whether it is skipped, the existing
-/// task it acts on, whether its target is unusable (not open in the workspace: it must be
-/// skipped or edited), and the "similar to …" hint. Built for each frame from the card that the
-/// application keeps (`application::review::ReviewCard`).
-#[derive(Debug, Clone, Copy)]
-pub struct CardView<'a> {
-    pub item: &'a StructuredItem,
-    pub skipped: bool,
-    pub target: Option<&'a ReviewTargetInfo>,
-    pub unresolved: bool,
-    pub hint: Option<&'a str>,
-}
-
-impl<'a> CardView<'a> {
-    /// A card for `item` with nothing looked up and nothing skipped.
-    #[cfg(test)]
-    pub fn new(item: &'a StructuredItem) -> Self {
-        Self {
-            item,
-            skipped: false,
-            target: None,
-            unresolved: false,
-            hint: None,
-        }
-    }
-}
-
-/// How Review is shown, apart from the cards: the selection, the command preview, the keys on
-/// offer and the size of the window of cards.
+/// How Review is shown, apart from the cards: the selection, the open form or overlay, the
+/// command preview, the keys on offer, the size of the window of cards, and the lines the
+/// workflow adds (header, summary, how to fix a warning, clipboard text).
 #[derive(Debug, Clone)]
 pub struct ReviewViewState {
     pub selected: usize,
@@ -65,13 +37,34 @@ pub struct ReviewViewState {
     pub allow_rerecord: bool,
     /// Optional viewport cap on visible cards (auto-windows around `selected` for big batches).
     pub max_visible_cards: Option<usize>,
-    /// Whether this capture was recorded and transcribed, so the header shows those stages
-    /// (`false` for typed text and saved transcripts or items).
-    pub audio_stages: bool,
+    /// Where the capture's words came from, for the header's first steps (`Rec` or `File`, then
+    /// `Transcribe`; none for typed text and saved transcripts or items).
+    pub input: CaptureInput,
     /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? \[y\] yes".
     pub confirm_discard: bool,
     /// `?` was pressed: the help overlay shows until the next key.
     pub help_open: bool,
+    /// `v` was pressed: the whole transcript shows until the next key.
+    pub transcript_open: bool,
+    /// The header row drawn by the workflow, when it is not the capture stepper (a meeting keeps
+    /// its own).
+    pub header: Option<String>,
+    /// What a commit would save, shown above the keys.
+    pub summary: Option<String>,
+    /// What to change so that the warning does not happen again, shown beneath it.
+    pub warning_hint: Option<String>,
+    /// Clipboard text that will be attached to the new tasks (`--clipboard`).
+    pub clipboard: Option<String>,
+    /// The selected card's fields are open for editing.
+    pub form: Option<FormView>,
+    /// A change made in Review can be undone with `u`.
+    pub can_undo: bool,
+    /// A corrected spelling can be remembered with `m`.
+    pub spelling_offered: bool,
+    /// The transcript is longer than the rows above the cards (`v` shows all of it).
+    pub transcript_cut: bool,
+    /// The status line is information (what a key did, or why it did nothing), not a warning.
+    pub informational: bool,
 }
 
 impl ReviewViewState {
@@ -81,9 +74,19 @@ impl ReviewViewState {
             show_raw_commands,
             allow_rerecord,
             max_visible_cards: None,
-            audio_stages: true,
+            input: CaptureInput::Microphone,
             confirm_discard: false,
             help_open: false,
+            transcript_open: false,
+            header: None,
+            summary: None,
+            warning_hint: None,
+            clipboard: None,
+            form: None,
+            can_undo: false,
+            spelling_offered: false,
+            transcript_cut: false,
+            informational: false,
         }
     }
 
@@ -117,8 +120,30 @@ pub fn review_visible_cards(rows: usize) -> usize {
     (rows.saturating_sub(9) / 3).max(2)
 }
 
+/// Whether `transcript` takes more than the rows Review shows above the cards at `width`.
+pub fn review_transcript_is_cut(transcript: Option<&str>, width: usize) -> bool {
+    transcript
+        .map(|raw| sanitize_display_text(raw.trim()))
+        .filter(|text| !text.is_empty())
+        .is_some_and(|text| {
+            wrap_words(&format!("“{text}”"), width.saturating_sub(3).max(1)).len() > TRANSCRIPT_ROWS
+        })
+}
+
+/// The whole transcript, wrapped, for `v`; the next key closes it.
+pub fn render_transcript_overlay(transcript: &str, width: usize, color: bool) -> Vec<String> {
+    let mut lines = vec![format!("  {}", style::white_bold(color, "Transcript"))];
+    lines.push(String::new());
+    let text = sanitize_display_text(transcript.trim());
+    let runs = [Run::words(&text, style::muted).gap(0)];
+    lines.extend(flow("  ", &runs, 2, width, color));
+    lines.push(String::new());
+    lines.push(format!("  {}", style::dim(color, "Any key closes")));
+    lines
+}
+
 /// The Review frame: one card per proposed item (kind badge, metadata pills, related-task hint,
-/// skipped state), the optional `[d]` preview of the `task` commands a commit would run, a window
+/// skipped state), the optional `[c]` preview of the `task` commands a commit would run, a window
 /// of at most `state.max_visible_cards` cards around the selection, and a key-hint bar that fits
 /// `env.width` columns.
 #[cfg(test)]
@@ -143,6 +168,55 @@ pub fn render_review_frame(
     .lines
 }
 
+/// The rows above the cards: the header, the transcript, clipboard text, and the status line (a
+/// warning, or information when the flag says so; its row index is returned) with how to fix a
+/// warning.
+fn top_rows(
+    transcript: Option<&str>,
+    repo_badge: Option<&str>,
+    state: &ReviewViewState,
+    (warning, informational): (Option<&str>, bool),
+    env: RenderEnv,
+) -> (Vec<String>, Option<usize>) {
+    let RenderEnv { width, color, .. } = env;
+    let mut lines = vec![state.header.clone().unwrap_or_else(|| {
+        render_header(PipelineStage::Review, repo_badge, false, state.input, env)
+    })];
+    if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
+        let safe_raw = sanitize_display_text(raw.trim());
+        lines.extend(quote_rows(&safe_raw, TRANSCRIPT_ROWS, width, color));
+    }
+    if let Some(clipboard) = state.clipboard.as_deref() {
+        let lead = format!("  {} ", style::cyan(color, "⧉ clipboard:"));
+        let text = sanitize_display_text(clipboard);
+        let runs = [Run::words(&text, style::dim).gap(0)];
+        let mut rows = flow(&lead, &runs, 4, width, color);
+        rows.truncate(TRANSCRIPT_ROWS);
+        lines.extend(rows);
+    }
+    let status = warning.map(|_| lines.len());
+    if let Some(warn) = warning {
+        let safe_warn = sanitize_display_text(warn);
+        let glyph = if informational {
+            style::cyan(color, "›")
+        } else {
+            style::amber(color, "⚠")
+        };
+        lines.push(format!("  {glyph} {}", style::muted(color, &safe_warn)));
+        if let Some(fix) = state.warning_hint.as_deref() {
+            let runs = [Run::words(fix, style::dim).gap(0)];
+            lines.extend(flow(
+                &format!("    {} ", style::dim(color, "↳")),
+                &runs,
+                6,
+                width,
+                color,
+            ));
+        }
+    }
+    (lines, status)
+}
+
 /// The Review frame with explicit card boundaries for the interactive renderer.
 pub fn render_review_selection(
     transcript: Option<&str>,
@@ -153,23 +227,7 @@ pub fn render_review_selection(
     warning: Option<&str>,
     env: RenderEnv,
 ) -> SelectionFrame {
-    let RenderEnv {
-        now, width, color, ..
-    } = env;
-    let mut lines = Vec::new();
-    lines.push(render_header(
-        PipelineStage::Review,
-        repo_badge,
-        false,
-        state.audio_stages,
-        env,
-    ));
-
-    if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
-        let safe_raw = sanitize_display_text(raw.trim());
-        lines.extend(quote_rows(&safe_raw, TRANSCRIPT_ROWS, width, color));
-    }
-
+    let RenderEnv { width, color, .. } = env;
     let active: Vec<_> = cards
         .iter()
         .filter(|card| !card.skipped)
@@ -179,24 +237,18 @@ pub fn render_review_selection(
     let plan = (!has_unresolved_active_target)
         .then(|| plan_batch(&active, commit_opts).ok())
         .flatten();
-    let warning = if plan.is_some() {
-        warning
+    let (warning, informational) = if plan.is_some() {
+        (warning, state.informational)
     } else {
-        Some("Cannot commit these items. Edit or skip invalid entries.")
+        (
+            Some("Cannot commit these items. Edit or skip invalid entries."),
+            false,
+        )
     };
-    let status = warning.map(|_| lines.len());
-    if let Some(warn) = warning {
-        let safe_warn = sanitize_display_text(warn);
-        lines.push(format!(
-            "  {} {}",
-            style::amber(color, "⚠"),
-            style::muted(color, &safe_warn)
-        ));
-    }
-
+    let (mut lines, status) =
+        top_rows(transcript, repo_badge, state, (warning, informational), env);
     lines.push(String::new());
 
-    let multi = cards.len() > 1;
     let (win_start, win_end) =
         viewport_window(cards.len(), state.selected, state.max_visible_cards);
     if win_start > 0 {
@@ -205,7 +257,6 @@ pub fn render_review_selection(
             style::dim(color, &format!("↑ {win_start} more above"))
         ));
     }
-
     let mut card_rows = Vec::new();
     let mut planned_index = win_start
         - cards
@@ -213,169 +264,25 @@ pub fn render_review_selection(
             .take(win_start)
             .filter(|card| card.skipped)
             .count();
-    let commit_opts = plan.as_ref().map_or(commit_opts, |p| p.options());
     for (idx, card) in cards.iter().enumerate().take(win_end).skip(win_start) {
         let start = lines.len();
-        let is_selected = idx == state.selected;
-        let is_skipped = card.skipped;
-        let planned = if is_skipped {
-            None
-        } else {
-            let index = planned_index;
+        let planned = (!card.skipped).then(|| {
             planned_index += 1;
-            plan.as_ref()
-                .map(|p| (&p.items()[index], &p.operations()[index]))
-        };
-        let item = planned.map_or(card.item, |(item, _)| item);
-        let pointer = if is_selected {
-            style::cyan(color, "▸")
-        } else {
-            " ".to_string()
-        };
-
-        let badge = if is_skipped {
-            style::dim(color, "⊘ SKIP   ")
-        } else {
-            match item.kind {
-                ItemKind::Todo => style::green(color, "+ TODO   "),
-                ItemKind::Finding => style::amber(color, "◆ FINDING"),
-                ItemKind::Complete => style::cyan(color, "✓ DONE   "),
-                ItemKind::Update => style::cyan(color, "✎ EDIT   "),
-                ItemKind::Annotate => style::cyan(color, "✎ NOTE   "),
-                ItemKind::Start => style::green(color, "▶ START  "),
-                ItemKind::Stop => style::amber(color, "■ STOP   "),
-            }
-        };
-
-        let target_info = card.target;
-        let target_label = if let Some(info) = target_info {
-            if let Some(id) = info.id {
-                format!("#{id}")
-            } else if let Some(t) = item
-                .target
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let short: String = sanitize_display_text(t).chars().take(8).collect();
-                format!("[{short}]")
-            } else {
-                String::new()
-            }
-        } else {
-            item.target
-                .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| {
-                    let safe_t = sanitize_display_text(t.trim());
-                    if safe_t.chars().all(|c| c.is_ascii_digit()) {
-                        format!("#{safe_t}")
-                    } else {
-                        let short: String = safe_t.chars().take(8).collect();
-                        format!("[{short}]")
-                    }
-                })
-                .unwrap_or_default()
-        };
-
-        let safe_desc = sanitize_display_text(item.description.trim());
-        let (desc_text, action_detail) = if let Some(info) = target_info {
-            let existing = sanitize_display_text(info.description.trim());
-            let title = if existing.is_empty() {
-                safe_desc.clone()
-            } else {
-                existing
-            };
-            let detail = match item.kind {
-                ItemKind::Complete | ItemKind::Annotate => {
-                    (!safe_desc.is_empty()).then(|| format!("note: {safe_desc}"))
-                }
-                ItemKind::Update => (!safe_desc.is_empty() && safe_desc != title)
-                    .then(|| format!("rename: {safe_desc}")),
-                ItemKind::Todo | ItemKind::Finding | ItemKind::Start | ItemKind::Stop => None,
-            };
-            (title, detail)
-        } else {
-            let title = if safe_desc.is_empty() {
-                match item.kind {
-                    ItemKind::Complete => "(mark task complete)".to_string(),
-                    ItemKind::Start => "(start active timer)".to_string(),
-                    ItemKind::Stop => "(stop active timer)".to_string(),
-                    ItemKind::Update => "(update task metadata)".to_string(),
-                    ItemKind::Todo | ItemKind::Finding | ItemKind::Annotate => safe_desc,
-                }
-            } else {
-                safe_desc
-            };
-            (title, None)
-        };
-
-        let (label_paint, title_paint): (Paint, Paint) = if is_skipped {
-            (style::dim, style::dim)
-        } else {
-            (style::cyan, style::white_bold)
-        };
-        let lead = format!("{pointer} {badge}  ");
-        let title = [
-            Run::pill(&target_label, label_paint).gap(0),
-            Run::words(&desc_text, title_paint),
-        ];
-        lines.extend(flow(&lead, &title, CARD_INDENT, width, color));
-
-        if !is_skipped {
-            let pad = " ".repeat(CARD_INDENT);
-            // The mark in `mark_paint`, the text after it in `paint`.
-            let marked = |mark: &str, mark_paint: Paint, text: &str, paint: Paint| {
-                let lead = format!("{pad}{}", mark_paint(color, mark));
-                flow(
-                    &lead,
-                    &[Run::words(text, paint).gap(0)],
-                    CARD_INDENT + 2,
-                    width,
-                    color,
-                )
-            };
-            if let Some(detail) = action_detail {
-                lines.extend(marked("↳ ", style::dim, &detail, style::dim));
-            }
-            let pills = build_metadata_pills(item, commit_opts, now);
-            if !pills.is_empty() {
-                let runs: Vec<Run<'_>> = pills
-                    .iter()
-                    .map(|(text, paint)| Run::pill(text, *paint))
-                    .collect();
-                lines.extend(flow(&pad, &runs, CARD_INDENT, width, color));
-            }
-
-            if let Some(hint) = card.hint {
-                lines.extend(marked(
-                    "↳ ",
-                    style::amber,
-                    &sanitize_display_text(hint),
-                    style::muted,
-                ));
-            }
-
-            if state.show_raw_commands
-                && let Some((_, operation)) = planned
-            {
-                for cmd in preview_operation(operation) {
-                    lines.extend(marked(
-                        "$ ",
-                        style::dim,
-                        &sanitize_display_text(&cmd),
-                        style::dim,
-                    ));
-                }
-            }
-        }
-
+            planned_index - 1
+        });
+        lines.extend(card_lines(
+            card,
+            idx == state.selected,
+            plan.as_ref().zip(planned),
+            commit_opts,
+            state,
+            env,
+        ));
         card_rows.push(start..lines.len());
         if idx + 1 < win_end {
             lines.push(String::new());
         }
     }
-
     if win_end < cards.len() {
         lines.push(format!(
             "  {}",
@@ -384,7 +291,18 @@ pub fn render_review_selection(
     }
 
     lines.push(String::new());
-    let finish = |lines| SelectionFrame {
+    if let Some(summary) = state.summary.as_deref().filter(|_| plan.is_some()) {
+        let runs = [Run::words(summary, style::muted).gap(0)];
+        lines.extend(flow("  ", &runs, 2, width, color));
+    }
+    lines.push(if state.confirm_discard {
+        fit_notice(&REVIEW_DISCARD_NOTICE, width, color)
+    } else if state.form.is_some() {
+        form::form_key_bar(width, color)
+    } else {
+        keys::review_key_bar(cards, state, plan.is_some(), width, color)
+    });
+    SelectionFrame {
         lines,
         cards: card_rows,
         first: win_start,
@@ -392,193 +310,69 @@ pub fn render_review_selection(
         total: cards.len(),
         status,
         enabled: plan.is_some(),
-    };
-    if state.confirm_discard {
-        lines.push(fit_notice(&REVIEW_DISCARD_NOTICE, width, color));
-        return finish(lines);
     }
-    let active = cards.iter().filter(|card| !card.skipped).count();
-    let mut controls = if plan.is_none() {
-        Vec::new()
-    } else {
-        let commit_hint = if multi && active < cards.len() {
-            format!("[Enter] commit ({active}/{})", cards.len())
-        } else {
-            "[Enter] commit".to_string()
-        };
-        vec![KeyHint::new(commit_hint, ESSENTIAL).or_short("Enter commit")]
-    };
-    if multi {
-        controls.push(KeyHint::new("[↑/↓] select", 1));
-        controls.push(KeyHint::new("[x] skip", 2));
-    }
-    controls.push(KeyHint::new("[t] type", 4));
-    controls.push(KeyHint::new("[g] global", 6));
-    controls.push(KeyHint::new("[p] prio", 5));
-    controls.push(if state.show_raw_commands {
-        KeyHint::new("[d] hide cmds", 7).or_short("[d] cmds")
-    } else {
-        KeyHint::new("[d] cmds", 7)
-    });
-    controls.push(if plan.is_none() {
-        KeyHint::new("[e] edit", ESSENTIAL).or_short("e edit")
-    } else {
-        KeyHint::new("[e] edit", 2)
-    });
-    if state.allow_rerecord {
-        controls.push(KeyHint::new("[r] re-record", 3));
-    }
-    controls.push(KeyHint::new("[?] help", 1));
-    controls.push(KeyHint::new("[Esc/q] cancel", ESSENTIAL).or_short("Esc cancel"));
-
-    lines.push(render_key_hints(&controls, width, color));
-    finish(lines)
 }
 
-/// The `?` overlay for Review with `card_count` cards: every key Review takes right now.
-pub fn render_review_help(
+/// The rows of one card: its title row and, unless it is skipped, its open form or its body.
+/// `planned` is the batch plan with this card's index in it.
+fn card_lines(
+    card: &CardView<'_>,
+    selected: bool,
+    planned: Option<(&BatchPlan, usize)>,
+    commit_opts: &CommitOptions,
     state: &ReviewViewState,
-    card_count: usize,
-    width: usize,
-    color: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
-    let multi = card_count > 1;
-    let mut save = vec![("Enter", "Commit the items that are not skipped")];
-    if state.allow_rerecord {
-        save.push(("r", "Throw the recording away and record again"));
-    }
-    save.push(("Esc or q", "Ask whether to discard, then y discards"));
-    save.push(("Ctrl+C", "Discard at once"));
-    let mut items = Vec::new();
-    if multi {
-        items.push(("↑/↓ or k/j", "Select an item"));
-        items.push(("Space or x", "Skip the selected item, or bring it back"));
-    }
-    items.extend([
-        ("t", "Switch a new item between task and finding"),
-        (
-            "g",
-            "Switch a new item between no project and the current one",
-        ),
-        ("p", "Cycle the priority: high, medium, low, none"),
-        ("e", "Edit every item and the transcript in your editor"),
-    ]);
-    let groups = [
-        HelpGroup::new("Save or leave", save),
-        HelpGroup::new(if multi { "Items" } else { "The item" }, items),
-        HelpGroup::new(
-            "Show",
-            vec![("d", "Show or hide the task commands that will run")],
-        ),
+    let RenderEnv {
+        now, width, color, ..
+    } = env;
+    let item = planned.map_or(card.item, |(plan, at)| &plan.items()[at]);
+    let operation = planned.map(|(plan, at)| &plan.operations()[at]);
+    let opts = planned.map_or(commit_opts, |(plan, _)| plan.options());
+    let pointer = if selected {
+        style::cyan(color, "▸")
+    } else {
+        " ".to_string()
+    };
+    let (badge, label_paint, title_paint): (String, super::Paint, super::Paint) = if card.skipped {
+        (style::dim(color, "⊘ SKIP   "), style::dim, style::dim)
+    } else {
+        (badge(item.kind, color), style::cyan, style::white_bold)
+    };
+    let label = target_label(item, card.target);
+    let (title, detail) = title_and_detail(item, card.target);
+    let lead = format!("{pointer} {badge}  ");
+    let runs = [
+        Run::pill(&label, label_paint).gap(0),
+        Run::words(&title, title_paint),
     ];
-    render_help("Review", &groups, width, color)
-}
-
-fn build_metadata_pills(
-    item: &StructuredItem,
-    opts: &CommitOptions,
-    now: DateTime<Local>,
-) -> Vec<(String, Paint)> {
-    let mut pills = Vec::new();
-    if item.kind.accepts_project() {
-        // A new task without a project goes to the default one; an update leaves it alone.
-        let project = item.project.as_deref().or(item
-            .kind
-            .creates_task()
-            .then_some(opts.default_project.as_deref())
-            .flatten());
-        match project {
-            Some("") if item.kind.creates_task() => {
-                pills.push(("proj:global".to_string(), style::cyan as Paint));
-            }
-            Some("") => pills.push(("proj:(clear)".to_string(), style::cyan)),
-            Some(p) => pills.push((format!("proj:{}", sanitize_display_text(p)), style::purple)),
-            None => {}
-        }
+    let mut rows = flow(&lead, &runs, CARD_INDENT, width, color);
+    if card.skipped {
+        return rows;
     }
-
-    if item.kind.accepts_schedule()
-        && let Some(due) = item.due.as_deref()
-    {
-        let pill = format_dated_due_pill(due, now);
-        pills.push((format!("due:{}", sanitize_display_text(&pill)), style::cyan));
+    match state.form.as_ref().filter(|_| selected) {
+        Some(form_view) => rows.extend(form::form_rows(
+            form_view,
+            item,
+            card.original,
+            opts,
+            now,
+            width,
+            color,
+        )),
+        None => rows.extend(body_rows(
+            &CardBody {
+                card,
+                item,
+                operation,
+                opts,
+                show_commands: state.show_raw_commands,
+            },
+            detail,
+            now,
+            width,
+            color,
+        )),
     }
-    if item.kind.accepts_schedule()
-        && let Some(wait) = item.wait.as_deref()
-    {
-        let pill = format_dated_due_pill(wait, now);
-        pills.push((
-            format!("wait:{}", sanitize_display_text(&pill)),
-            style::amber,
-        ));
-    }
-    if item.kind.accepts_schedule()
-        && let Some(prio) = item.priority
-    {
-        let paint: Paint = match prio {
-            Priority::H => style::red,
-            Priority::M => style::amber,
-            Priority::L => style::dim,
-        };
-        pills.push((format!("P:{}", prio.as_str()), paint));
-    }
-
-    // A finding always gets the finding tag, and its FINDING badge already says so.
-    let mut all_tags = Vec::new();
-    if item.kind == ItemKind::Finding {
-        all_tags.push(opts.finding_tag.clone());
-    }
-    if item.kind.creates_task() {
-        if let Some(extra) = opts.extra_tag.as_deref()
-            && !all_tags.iter().any(|t| t == extra)
-        {
-            all_tags.push(extra.to_string());
-        }
-        for t in &opts.default_tags {
-            if !all_tags.contains(t) {
-                all_tags.push(t.clone());
-            }
-        }
-    }
-    for t in &item.tags {
-        if !all_tags.contains(t) {
-            all_tags.push(t.clone());
-        }
-    }
-    let shown_by_badge = (item.kind == ItemKind::Finding).then_some(opts.finding_tag.as_str());
-    for tag in all_tags
-        .iter()
-        .filter(|tag| Some(tag.as_str()) != shown_by_badge)
-    {
-        pills.push((format!("#{}", sanitize_display_text(tag)), style::muted));
-    }
-    pills
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::views::display_width;
-
-    #[test]
-    fn help_lists_only_the_keys_review_takes_and_fits_every_width() {
-        let mut state = ReviewViewState::new(false, false);
-        for width in [30, 50, 80, 120] {
-            let single = render_review_help(&state, 1, width, false).join("\n");
-            let multi = render_review_help(&state, 3, width, false);
-            for line in &multi {
-                assert!(display_width(line) <= width, "{width}: {line:?}");
-            }
-            let multi = multi.join("\n");
-            assert!(multi.contains("Skip the"), "{multi}");
-            assert!(
-                !single.contains("Skip") && !single.contains("Select"),
-                "{single}"
-            );
-            assert!(!multi.contains("record again"), "{multi}");
-        }
-        state.allow_rerecord = true;
-        let rerecord = render_review_help(&state, 1, 80, false).join("\n");
-        assert!(rerecord.contains("record again"), "{rerecord}");
-    }
+    rows
 }

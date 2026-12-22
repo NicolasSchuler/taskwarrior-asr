@@ -4,9 +4,9 @@ Choose the screen you’re on to find a shortcut or check what happens when you 
 
 [Recording](#recording) · [Processing](#transcribing-and-structuring) · [Review](#review) · [Meeting](#meeting-recording) · [Today](#today) · [Triage](#triage) · [Plain mode](#plain-mode) · [Discarding](#discarding)
 
-A `…` at the end of the key bar means some shortcuts are hidden. Make the terminal wider to see more, or press <kbd>?</kbd> in Review, Today or Triage to list every key. In a very narrow terminal (about 30 columns) the bar keeps only the main action and cancel, written short, such as `Enter commit · Esc cancel`. Long tasks wrap beneath their own text, and Today, Triage and Review keep the selection in view as they wrap. If actions are unavailable, enlarge the window.
+A `…` at the end of the key bar means some shortcuts are hidden. Make the terminal wider to see more, or press <kbd>?</kbd> in Review, Today or Triage to list every key. In a very narrow terminal (about 30 columns) the bar keeps only the main action and cancel, written short, such as `Enter commit · Esc cancel`; Review keeps `? help` between them from about 36 columns. Long tasks wrap beneath their own text, and Today, Triage and Review keep the selection in view as they wrap. If actions are unavailable, enlarge the window.
 
-> In **Review**, <kbd>Enter</kbd> saves every unskipped item, including those outside the visible area. In **Today**, <kbd>d</kbd> completes a task immediately. The same key in Review only shows the proposed commands.
+> In **Review**, <kbd>Enter</kbd> saves every unskipped item, including those outside the visible area. In **Today**, <kbd>d</kbd> completes a task immediately; in Review it only says that the proposed commands are on <kbd>c</kbd>.
 
 ## Recording
 
@@ -42,22 +42,41 @@ These screens show progress but no key bar.
 
 ## Review
 
-See [an example of Review](capture.md#the-review-screen) for the item labels and how to edit the draft.
+See [an example of Review](capture.md#the-review-screen) for the item labels and how to change an item. The key bar shows only the keys that act on the selected item; a key that does not apply says why in the line above the items.
 
 | Key | Action |
 | --- | --- |
 | <kbd>Enter</kbd> | Commit the items that are not skipped |
 | <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd> | Select an item (with more than one item) |
-| <kbd>x</kbd> or <kbd>Space</kbd> | Skip or unskip the selected item (with more than one item) |
+| <kbd>Space</kbd> or <kbd>x</kbd> | Skip or unskip the selected item (with more than one item) |
+| <kbd>a</kbd> | When a new item looks like an open task: add it to that task as a note, then update the task instead, then keep it separate ([Similar-task hints](capture.md#similar-task-hints)) |
+| <kbd>Tab</kbd> | Change the selected item's fields in place: title or note, due, wait, priority, project and tags, as its kind allows ([keys in the form](#changing-an-item-in-place)) |
 | <kbd>t</kbd> | Switch between task and finding (new tasks and findings) |
 | <kbd>g</kbd> | Switch between global and the current project (new tasks and findings) |
 | <kbd>p</kbd> | Cycle through H, M, L and no priority (new tasks and updates) |
-| <kbd>d</kbd> | Show or hide the `task` commands that will run |
+| <kbd>u</kbd> | Undo the last change made in Review (a skip, a field, <kbd>t</kbd>, <kbd>g</kbd>, <kbd>p</kbd> or an edit in the editor) |
+| <kbd>m</kbd> | Remember a name or term your last change corrected, such as “Laura” to “LoRA” (offered only then; see [Remember corrected spellings](capture.md#remember-corrected-spellings)) |
 | <kbd>e</kbd> | Edit all items and the transcript in `$VISUAL` or `$EDITOR` (default `vi`) |
+| <kbd>v</kbd> | Show the whole transcript when it is longer than the two lines above the items |
+| <kbd>c</kbd> | Show or hide the `task` commands that will run |
 | <kbd>r</kbd> | Re-record (microphone captures only) |
 | <kbd>?</kbd> | List every key; the next key closes the list |
 | <kbd>Esc</kbd> or <kbd>q</kbd> | Ask whether to discard, then <kbd>y</kbd> discards ([Discarding](#discarding)) |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard at once |
+
+### Changing an item in place
+
+<kbd>Tab</kbd> opens the selected item's fields beneath its title. Only the fields its kind uses are offered: a finding has no dates or priority, a note has only its text, and starting or stopping a task has nothing to fill in.
+
+| Key | Action |
+| --- | --- |
+| Typing | Changes the focused field. <kbd>←</kbd>/<kbd>→</kbd>, <kbd>Home</kbd>/<kbd>End</kbd> (or <kbd>Ctrl</kbd>+<kbd>A</kbd>/<kbd>E</kbd>) move; <kbd>Ctrl</kbd>+<kbd>U</kbd> clears, <kbd>Ctrl</kbd>+<kbd>W</kbd> deletes a word |
+| <kbd>Tab</kbd> or <kbd>↓</kbd> | Keep the field and go to the next one |
+| <kbd>Shift</kbd>+<kbd>Tab</kbd> or <kbd>↑</kbd> | Keep the field and go to the previous one |
+| <kbd>Enter</kbd> | Keep the field and save the item |
+| <kbd>Esc</kbd> | Close the fields and leave the item as it was |
+
+Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, `+3d`, `+2w`, or `2026-12-24` (add `T14:30` for a time). A value that does not fit keeps the field open with the reason. An empty field means none; for a change to an existing task it keeps the task's value, and `-` clears it. Changed fields show `old → new` on the item.
 
 ## Meeting recording
 
@@ -91,7 +110,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>?</kbd> | List every key; the next key closes the list |
 | <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit |
 
-While you type a note or title, <kbd>Backspace</kbd> removes a character, <kbd>Ctrl</kbd>+<kbd>W</kbd> a word and <kbd>Ctrl</kbd>+<kbd>U</kbd> the line.
+While you type a note or title, the line edits like [a field in Review](#changing-an-item-in-place): <kbd>←</kbd>/<kbd>→</kbd> and <kbd>Home</kbd>/<kbd>End</kbd> (or <kbd>Ctrl</kbd>+<kbd>A</kbd>/<kbd>E</kbd>) move, <kbd>Backspace</kbd> removes a character, <kbd>Ctrl</kbd>+<kbd>W</kbd> a word and <kbd>Ctrl</kbd>+<kbd>U</kbd> everything before the cursor.
 
 ## Triage
 
@@ -140,19 +159,19 @@ No key that was harmless in 0.1.1 now completes or deletes a task, and delete st
 
 ## Plain mode
 
-With `--plain`, prompts use lines of text.
+With `--plain`, prompts use lines of text. To have that every time, for a screen reader or a log that should stay readable, set `ui.plain = true` in the [config file](configuration.md) or `TASKVOICE_PLAIN=1`.
 
 | Screen | What to type |
 | --- | --- |
 | Recording | <kbd>Enter</kbd> stops. There is no pause or discard key. <kbd>Ctrl</kbd>+<kbd>C</kbd> interrupts the process. A non-silent capture can be saved for retry. |
 | The model could not structure your words | <kbd>Enter</kbd> reviews them as one task, `d` discards them, `s` or any other answer saves them for retry. |
-| Review | A numbered list and a `Commit? [Y/n]` prompt. <kbd>Enter</kbd>, `y` or `yes` commits every item. Any other answer discards them. Items cannot be changed. |
+| Review | A numbered list with the same labels and dates as the cards, what a commit saves, and a `Commit? [Y/n/e]` prompt. <kbd>Enter</kbd>, `y` or `yes` commits every item that is not skipped. `e` goes through the items one by one: at `Keep? [Y/n/e]`, <kbd>Enter</kbd> keeps the item, `n` skips it and `e` asks for each of its fields (<kbd>Enter</kbd> keeps a value, `-` clears it, and a date that does not fit is asked for again); then the list and the prompt come back. Any other answer discards the items. |
 | Meeting recording | <kbd>Enter</kbd> finishes. |
 | Today, triage | They print a list without shortcuts. |
 
 After interrupting a microphone capture in plain mode, check [`taskvoice retry --list`](undo-and-retry.md#retry-a-saved-capture) for saved audio. Interrupting a spoken `ask` question drops the recording.
 
-To try the plain prompt, use a terminal. Type `n` and press <kbd>Enter</kbd> at `Commit? [Y/n]` to leave without saving.
+To try the plain prompt, use a terminal. Type `n` and press <kbd>Enter</kbd> at `Commit? [Y/n/e]` to leave without saving.
 
 ```bash
 taskvoice --plain text "Send the draft tomorrow."
