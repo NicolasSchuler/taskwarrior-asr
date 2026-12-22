@@ -1283,6 +1283,78 @@ fn correcting_a_misheard_term_in_the_editor_offers_to_remember_it() {
     assert!(!env.state_dir.join("spellings.json").exists());
 }
 
+/// FEAT-13: what `taskvoice harvest` proposed from an agent session opens in Review like any
+/// inbox capture, and only confirming it writes the tasks, which name the session they came from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harvested_session_waits_in_the_inbox_until_review_confirms_it() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            support::chat_reply(
+                r#"{"items":[{"kind":"finding","description":"Pinning tokenizer v1 fixed the BPE test","project":null,"due":null,"priority":null,"tags":[]},{"kind":"todo","description":"Report the BPE change upstream","project":null,"due":null,"priority":null,"tags":[]}]}"#,
+            ),
+        ))
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&env.config_path)
+        .unwrap();
+    writeln!(config, "\n[agents]\nharvest_sessions = true").unwrap();
+    let transcript = env._tmp.path().join("rollout.jsonl");
+    write(
+        &transcript,
+        serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "Pinning tokenizer v1 fixed it."}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    // The worker `harvest` starts, run in the foreground here.
+    let worker = env
+        .cmd()
+        .args(["_harvest", "--agent", "codex", "--transcript"])
+        .arg(&transcript)
+        .output()
+        .unwrap();
+    assert!(worker.status.success(), "{worker:?}");
+    assert!(env.export().is_empty());
+
+    let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.contains("agent · 2 proposals") && listed.contains("From a Codex session"),
+        "{listed}"
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
+    let frame = term.wait_until("Commit?");
+    assert!(frame.contains("Report the BPE change upstream"), "{frame}");
+    term.master().write_all(b"y\n").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let todo = tasks
+        .iter()
+        .find(|task| task["status"] == "pending")
+        .unwrap();
+    assert_eq!(todo["description"], "Report the BPE change upstream");
+    assert_eq!(todo["project"], "paper.ablation");
+    assert!(
+        todo["annotations"].as_array().is_some_and(|notes| notes
+            .iter()
+            .any(|note| note["description"] == "transcript: From a Codex session")),
+        "{todo}"
+    );
+}
+
 /// Put an entry in the inbox as the hotkey would: `body` is the payload after `"v": 1`.
 fn queue_in_inbox(env: &IsolatedEnv, name: &str, body: &str) -> std::path::PathBuf {
     let queue = env.state_dir.join("failed");
@@ -1814,6 +1886,91 @@ async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_mo
     }
 }
 
+/// Words saved for `retry` before their commit keep the `--clipboard` text: `retry` shows it in
+/// Review and attaches it; `retry --yes`, which skips Review, leaves it out and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let paste = env.clipboard_command("see https://example.org/review-42\n");
+    let save_for_later = |words: &str| {
+        let mut term =
+            Terminal::launch(env.cmd().env("TASKVOICE_CLIPBOARD_COMMAND", &paste).args([
+                "text",
+                "--clipboard",
+                words,
+            ]));
+        term.wait_until("s save for later");
+        term.master().write_all(b"s").unwrap();
+        let (status, output) = term.output_until_exit();
+        assert_eq!(status.code(), Some(1), "{output:?}");
+        assert!(output.contains("kept for `taskvoice retry`"), "{output:?}");
+    };
+    tokio::task::block_in_place(|| save_for_later("reply to the reviewers"));
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let meta = env.failed_meta(&saved[0]);
+    assert_eq!(
+        meta["clipboard"], "see https://example.org/review-42",
+        "{meta}"
+    );
+
+    let llm = reply_to_the_reviewers_llm().await;
+    let model = format!("{}/v1", llm.uri());
+    tokio::task::block_in_place(|| {
+        let mut term =
+            Terminal::launch(env.cmd().env("TASKVOICE_LLM_BASE_URL", &model).arg("retry"));
+        term.wait_until_all(&[
+            "clipboard: see https://example.org/review-42",
+            "The transcript and the clipboard text are attached",
+        ]);
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(
+        tasks[0]["annotations"]
+            .to_string()
+            .contains("clipboard: see https://example.org/review-42"),
+        "{tasks:?}"
+    );
+    assert!(env.failed_captures().is_empty());
+    for request in llm.received_requests().await.unwrap() {
+        assert!(!String::from_utf8_lossy(&request.body).contains("review-42"));
+    }
+
+    tokio::task::block_in_place(|| save_for_later("reply to the editor"));
+    let out = env
+        .cmd()
+        .env("TASKVOICE_LLM_BASE_URL", &model)
+        .args(["retry", "--yes"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("The clipboard text saved with this capture is left out"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("review-42"), "{stderr}");
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|task| task["annotations"].to_string().contains("review-42"))
+            .count(),
+        1,
+        "{tasks:?}"
+    );
+}
+
 /// An LLM endpoint that proposes one task, "Reply to the reviewers".
 async fn reply_to_the_reviewers_llm() -> wiremock::MockServer {
     let llm = wiremock::MockServer::start().await;
@@ -2095,4 +2252,148 @@ async fn the_single_task_fallback_names_the_settings_that_fix_it() {
         assert_eq!(term.wait_exit().code(), Some(0));
     });
     assert!(env.export().is_empty());
+}
+
+#[test]
+fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+
+    // No: nothing is captured or sent.
+    let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
+    term.wait_until("\"Email reviewers by Friday\" is not a command");
+    term.master().write_all(b"n\r").unwrap();
+    let (status, output) = term.output_until_exit();
+    assert_eq!(status.code(), Some(2), "{output:?}");
+    assert!(output.contains("Nothing was captured"), "{output:?}");
+
+    // A closed terminal at the question declines too.
+    let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
+    term.wait_until("[Y/n]");
+    term.hang_up();
+    let status = term
+        .exit_within(HANG_UP_EXIT)
+        .expect("the question ends when its terminal closes");
+    // Ended by the hang-up signal itself: nothing was started that needs saving.
+    assert!(!status.success(), "{status}");
+    assert!(env.export().is_empty());
+
+    // Enter: the words go to `taskvoice text` and its Review.
+    let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
+    term.wait_until("[Y/n]");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("Enter review as one task");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("kept your words as one task");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("saved word for word");
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
+}
+
+/// The practice folders `taskvoice try` has in `temp`.
+fn practice_folders(temp: &std::path::Path) -> usize {
+    std::fs::read_dir(temp)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("taskvoice-try-")
+        })
+        .count()
+}
+
+/// FEAT-33: `taskvoice try` opens the normal Review on practice tasks, saves, undoes, and leaves
+/// nothing behind: no practice folder, and the user's own tasks and state are unchanged.
+#[test]
+fn try_tours_review_and_undo_on_practice_tasks_and_leaves_nothing_behind() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    env.task(&["add", "My own task"]);
+    let before = env.export();
+    let temp = tempfile::TempDir::new().unwrap();
+
+    let mut term = Terminal::launch(env.cmd().env("TMPDIR", temp.path()).arg("try"));
+    term.wait_until_all(&[
+        "Your own tasks and settings stay untouched",
+        "Fix the tokenizer test",
+        "Saves 3 items",
+    ]);
+    assert_eq!(practice_folders(temp.path()), 1);
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("Undo this one now?");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until_all(&["Reverted 3 changes", "That was the tour"]);
+    assert!(term.wait_exit().success());
+
+    assert_eq!(practice_folders(temp.path()), 0);
+    assert_eq!(env.export(), before);
+    assert!(!env.state_dir.join("history.jsonl").exists());
+}
+
+/// FEAT-33: Ctrl+C in Review, or a closed terminal (with or without SIGHUP, or with the shell
+/// that owns it), ends the tour, and its practice folder goes with it.
+#[test]
+fn try_ends_on_ctrl_c_or_a_closed_terminal_without_leaving_its_practice_folder() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    env.task(&["add", "My own task"]);
+    let before = env.export();
+    let temp = tempfile::TempDir::new().unwrap();
+    let command = || {
+        let mut cmd = env.cmd();
+        cmd.env("TMPDIR", temp.path()).arg("try");
+        cmd
+    };
+
+    let mut term = Terminal::launch(&mut command());
+    term.wait_until("Saves 3 items");
+    term.master().write_all(b"\x03").unwrap();
+    term.wait_until("That was the tour");
+    assert!(term.wait_exit().success());
+    assert_eq!(practice_folders(temp.path()), 0);
+
+    for controlling in [true, false] {
+        let mut term = Terminal::launch_with(&mut command(), controlling);
+        term.wait_until("Saves 3 items");
+        term.hang_up();
+        let status = term
+            .exit_within(HANG_UP_EXIT)
+            .expect("`try` ends when its terminal closes");
+        assert_eq!(status.code(), Some(1), "controlling: {controlling}");
+        assert_eq!(practice_folders(temp.path()), 0);
+    }
+
+    let (mut term, ended) = Terminal::launch_in_shell(&command());
+    term.wait_until("Saves 3 items");
+    term.hang_up();
+    let mut fd = libc::pollfd {
+        fd: ended.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll references a single live pollfd for the call.
+    let ready = unsafe { libc::poll(&mut fd, 1, HANG_UP_EXIT.as_millis() as i32) };
+    assert_eq!(
+        ready, 1,
+        "`try` kept running after its terminal and shell were gone"
+    );
+    assert_eq!(practice_folders(temp.path()), 0);
+    assert_eq!(env.export(), before);
 }

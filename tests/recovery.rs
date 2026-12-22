@@ -146,6 +146,7 @@ async fn reasoning_without_an_answer_keeps_a_saved_question() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -272,6 +273,7 @@ fn an_orphaned_meeting_retry_can_be_dropped_but_cannot_write() {
         instructions: None,
         meeting_id: Some("missing".into()),
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };

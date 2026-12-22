@@ -328,6 +328,108 @@ pub(crate) fn insert_server(
     Ok(JsonInsert::Inserted(updated))
 }
 
+/// `value`, pretty-printed, every line after the first indented by `indent`.
+fn render_value(value: &Value, indent: &str) -> String {
+    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    pretty.replace('\n', &format!("\n{indent}"))
+}
+
+/// Add the matcher group `group` to the hooks of `event` in `text` (`{"hooks": {event: [...]}}`,
+/// Claude Code's settings and Codex's `hooks.json`), creating the keys that are missing and the
+/// whole file when `text` is blank. `is_ours` tells whether an existing hook handler already does
+/// what `group` does; then nothing changes. Edited as text, like [`insert_server`].
+pub(crate) fn insert_hook(
+    text: &str,
+    event: &str,
+    group: &Value,
+    is_ours: impl Fn(&Value) -> bool,
+) -> Result<JsonInsert, String> {
+    if text.trim().is_empty() {
+        let file = serde_json::json!({ "hooks": { event: [group] } });
+        let mut out = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+        out.push('\n');
+        return Ok(JsonInsert::Inserted(out));
+    }
+    let tokens = tokenize(text)?;
+    if tokens.first().map(|t| t.kind) != Some(Kind::Open) {
+        return Err("the file does not hold a JSON object".into());
+    }
+    let parsed: Value =
+        serde_json::from_str(&strict(text, &tokens)).map_err(|err| err.to_string())?;
+    let present = parsed
+        .get("hooks")
+        .and_then(|hooks| hooks.get(event))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("hooks").and_then(Value::as_array))
+        .flatten()
+        .any(&is_ours);
+    if present {
+        return Ok(JsonInsert::AlreadyPresent(event.to_string()));
+    }
+    let (top, top_close) = members(text, &tokens, 0)?;
+    if top_close + 1 != tokens.len() {
+        return Err("unexpected text after the JSON object".into());
+    }
+    let unit = top
+        .first()
+        .map(|m| line_indent(text, tokens[m.key_token].start).to_string())
+        .filter(|indent| !indent.is_empty())
+        .unwrap_or_else(|| "  ".to_string());
+    let updated = match top.iter().find(|m| m.key == "hooks") {
+        None => insert_member(
+            text,
+            &tokens,
+            (0, top_close),
+            !top.is_empty(),
+            |indent| render_member("hooks", &serde_json::json!({ event: [group] }), indent),
+            &unit,
+        ),
+        Some(hooks) => {
+            let open = hooks.value.0;
+            if tokens[open].kind != Kind::Open {
+                return Err("`hooks` is not an object".into());
+            }
+            let (events, close) = members(text, &tokens, open)?;
+            match events.iter().find(|m| m.key == event) {
+                None => insert_member(
+                    text,
+                    &tokens,
+                    (open, close),
+                    !events.is_empty(),
+                    |indent| render_member(event, &serde_json::json!([group]), indent),
+                    &unit,
+                ),
+                Some(groups) => {
+                    let (open, close) = groups.value;
+                    if tokens[open].kind != Kind::OpenArray {
+                        return Err(format!("`hooks.{event}` is not a list"));
+                    }
+                    insert_member(
+                        text,
+                        &tokens,
+                        (open, close),
+                        close > open + 1,
+                        |indent| render_value(group, indent),
+                        &unit,
+                    )
+                }
+            }
+        }
+    };
+    let check = parse_jsonc(&updated)?;
+    let holds = check
+        .get("hooks")
+        .and_then(|hooks| hooks.get(event))
+        .and_then(Value::as_array)
+        .is_some_and(|groups| groups.last() == Some(group));
+    if !holds {
+        return Err("the edited file did not hold the new hook".into());
+    }
+    Ok(JsonInsert::Inserted(updated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +564,77 @@ mod tests {
         let parsed = parse_jsonc(&out).unwrap();
         assert_eq!(parsed["url"], "http://x/{y}//z\"");
         assert_eq!(parsed["mcpServers"]["a"]["command"], "//");
+    }
+
+    fn hook_group() -> Value {
+        json!({"hooks": [{"type": "command", "command": "/bin/taskvoice harvest --agent claude", "timeout": 3}]})
+    }
+
+    fn harvest_hook(handler: &Value) -> bool {
+        handler
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| command.contains("taskvoice harvest"))
+    }
+
+    fn with_hook(text: &str) -> String {
+        match insert_hook(text, "SessionEnd", &hook_group(), harvest_hook).unwrap() {
+            JsonInsert::Inserted(out) => out,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hook_joins_settings_and_hooks_already_there_without_disturbing_them() {
+        let created = parse_jsonc(&with_hook("")).unwrap();
+        assert_eq!(created, json!({"hooks": {"SessionEnd": [hook_group()]}}));
+
+        // No `hooks` yet: the rest of the file, comments included, stays.
+        let text = "{\n  // mine\n  \"model\": \"opus\",\n  \"permissions\": {\"allow\": []}\n}\n";
+        let out = with_hook(text);
+        assert!(
+            out.starts_with("{\n  // mine\n  \"model\": \"opus\",\n"),
+            "{out}"
+        );
+        let parsed = parse_jsonc(&out).unwrap();
+        assert_eq!(parsed["model"], "opus");
+        assert_eq!(parsed["hooks"]["SessionEnd"], json!([hook_group()]));
+
+        // Another event's hooks stay, and the event is added beside them.
+        let text = "{\n  \"hooks\": {\n    \"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"x\"}]}]\n  }\n}\n";
+        let parsed = parse_jsonc(&with_hook(text)).unwrap();
+        assert_eq!(
+            parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "x"
+        );
+        assert_eq!(parsed["hooks"]["SessionEnd"], json!([hook_group()]));
+
+        // Another session-end hook stays first; ours is added after it.
+        let text = "{\"hooks\": {\"SessionEnd\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"cleanup.sh\"}]},]}}";
+        let parsed = parse_jsonc(&with_hook(text)).unwrap();
+        let groups = parsed["hooks"]["SessionEnd"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["hooks"][0]["command"], "cleanup.sh");
+        assert_eq!(groups[1], hook_group());
+    }
+
+    #[test]
+    fn a_hook_already_there_or_a_file_of_another_shape_changes_nothing() {
+        let once = with_hook("{}");
+        assert_eq!(
+            insert_hook(&once, "SessionEnd", &hook_group(), harvest_hook).unwrap(),
+            JsonInsert::AlreadyPresent("SessionEnd".into())
+        );
+        for text in [
+            "{\"hooks\": []}",
+            "{\"hooks\": {\"SessionEnd\": {}}}",
+            "[]",
+            "{ not json",
+        ] {
+            assert!(
+                insert_hook(text, "SessionEnd", &hook_group(), harvest_hook).is_err(),
+                "{text}"
+            );
+        }
     }
 }

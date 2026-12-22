@@ -1,8 +1,8 @@
 # Getting started
 
-Install taskvoice on macOS or Linux, add a first task without any model server, then choose whether to type or speak your captures.
+Install taskvoice on macOS or Linux, take a tour on practice tasks, add a first task without any model server, then choose whether to type or speak your captures.
 
-[Quick start](#quick-start) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Other ways to install](#other-ways-to-install) · [Connect an agent](coding-agents.md)
+[Quick start](#quick-start) · [Tour](#take-the-tour) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Other ways to install](#other-ways-to-install) · [Connect an agent](coding-agents.md)
 
 <a name="install-taskvoice"></a>
 <a name="check-your-project"></a>
@@ -18,19 +18,27 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
    brew install NicolasSchuler/tap/taskvoice
    ```
 
-2. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`. Until that file exists, neither Taskwarrior nor taskvoice can save anything.
+2. <a name="take-the-tour"></a>Take the tour. It shows Review, the receipt and undo on two practice tasks, in a terminal, before you set anything up.
+
+   ```bash
+   taskvoice try
+   ```
+
+   Press <kbd>Enter</kbd> to save what it proposes, then <kbd>Enter</kbd> again to undo it. The tour never reads or changes your own tasks, settings or `TASKVOICE_*` variables, and sends nothing anywhere. Its practice tasks live in a folder in the system's temporary directory, deleted when the tour ends, also after <kbd>Ctrl</kbd>+<kbd>C</kbd> or a closed terminal; if the tour is killed first, the next `taskvoice try` deletes it.
+
+3. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`. Until that file exists, neither Taskwarrior nor taskvoice can save anything.
 
    ```bash
    task
    ```
 
-3. Go to a Git repository you work on. Replace `REPOSITORY` with its folder. taskvoice files tasks under the repository's name as the Taskwarrior project.
+4. Go to a Git repository you work on. Replace `REPOSITORY` with its folder. taskvoice files tasks under the repository's name as the Taskwarrior project.
 
    ```bash
    cd REPOSITORY
    ```
 
-4. Add a task. `add` saves it at once, without a model.
+5. Add a task. `add` saves it at once, without a model.
 
    ```bash
    taskvoice add "Send the draft" --due tomorrow
@@ -43,13 +51,13 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
      undo: taskvoice undo
    ```
 
-5. List the tasks you can work on now. The heading names the project in brackets, such as `[paper] · 5 ready`; outside Git the list covers all projects. In another repository, `0 ready` is fine: it has no open tasks yet, or they are all waiting.
+6. List the tasks you can work on now. The heading names the project in brackets, such as `[paper] · 5 ready`, and the new task is in the list. Outside Git the list covers all projects.
 
    ```bash
    taskvoice today --plain
    ```
 
-6. Optional: take the task back. `taskvoice undo` reverts the newest change taskvoice recorded, in any project, without asking ([Undo and retry](undo-and-retry.md#preview-and-undo)).
+7. Optional: take the task back. `taskvoice undo` reverts the newest change taskvoice recorded, in any project, without asking ([Undo and retry](undo-and-retry.md#preview-and-undo)).
 
    ```bash
    taskvoice undo

@@ -14,6 +14,7 @@ use super::{
     default_pid_file, inspect_lock_payload, inspect_pid_file, is_capture_lock_held,
     remove_pid_file_if_matches,
 };
+use crate::application::capture::check_speech_to_text_is_set_up;
 use crate::config::Config;
 use crate::context::resolve_context;
 use crate::notify::send_notification;
@@ -91,7 +92,14 @@ pub struct ToggleRequest<'a> {
     /// When this press began, as early as the caller can tell: a `--start` that began before a
     /// `--stop` which found nothing to stop was overtaken by it, and starts nothing.
     pub pressed_at: DateTime<Utc>,
+    /// Whether the config file or a `TASKVOICE_ASR_*` variable set up a speech-to-text server.
+    /// Without one (and without `asr.command`), a press that would start a recording first checks
+    /// that something answers at the built-in address, as the first recording in a terminal does.
+    pub asr_configured: bool,
 }
+
+/// Title of the notification for a press that started no recording.
+const NOT_RECORDING: &str = "taskvoice · not recording";
 
 pub(super) fn toggle_mutex_file(state_dir: &Path) -> PathBuf {
     state_dir.join("toggle.lock")
@@ -136,6 +144,7 @@ pub fn run_toggle(request: ToggleRequest<'_>) -> anyhow::Result<ToggleOutcome> {
         notify_enabled,
         intent,
         pressed_at,
+        asr_configured,
     } = request;
     let toggle_guard = acquire_blocking_lock(&toggle_mutex_file(state_dir))?;
     let pid_file = default_pid_file(state_dir);
@@ -162,6 +171,16 @@ pub fn run_toggle(request: ToggleRequest<'_>) -> anyhow::Result<ToggleOutcome> {
             return Ok(ToggleOutcome::not_recording());
         }
         ToggleIntent::Start | ToggleIntent::Toggle => {}
+    }
+    // Only a press that would start a recording gets here, so a stop is never held up. With a
+    // server set up this costs nothing; otherwise one local connection attempt.
+    if let Err(err) = check_speech_to_text_is_set_up(cfg, asr_configured) {
+        send_notification(
+            notify_enabled,
+            NOT_RECORDING,
+            "No speech-to-text server is set up, so nothing was recorded. Run `taskvoice init` in a terminal to set one up.",
+        );
+        return Err(err);
     }
     if lock_file.exists()
         && let Ok(Some(stale_lock)) = try_acquire_exclusive_lock(&lock_file)

@@ -27,6 +27,7 @@ taskvoice doctor
 - A ✓ marks a pass, ⚠ a warning, ✗ a failure and ○ a part that was not checked. Only failures set the exit code to 1.
 - A server you have not set up (no `[asr]` or `[llm]` settings and no `TASKVOICE_ASR_*` or `TASKVOICE_LLM_*` variable) is optional. `doctor` still tries its built-in local address, and marks it ○ "not set up" when nothing usable answers there. The microphone is checked only when voice capture is set up. So a typed-only or agent-only setup passes.
 - **Next steps** under the table lists what to do about each failure, then each warning, with the command to run where one does it. UPPERCASE words in a command, such as `ADDRESS`, stand for your own values.
+- With `asr.command` set, the speech-to-text row runs your program on the silent clip; an API key variable does not matter then. With `llm.embedding_model` set, the language model row also embeds one short text with it, and warns when that fails (`ask` then matches words only).
 - `--skip-mic`, `--skip-asr` and `--skip-llm` leave the microphone or that server alone. `TASKVOICE_DOCTOR_SKIP_MIC=true` also skips the microphone.
 - The **Integrations** row reports Kitty overlay keys and the coding agents whose configuration registers taskvoice's MCP server: Claude Code, Codex, Gemini CLI, Antigravity, Cursor, VS Code and Claude Desktop. Nothing set up there is not a problem.
 - For scripts, [`--json`](scripting.md#json-output) reports each check, whether it belongs to your setup and its next steps.
@@ -58,7 +59,7 @@ hint: no config file was found at PATH, so taskvoice used its built-in endpoints
 
 `PATH` is where taskvoice looked for the config file. No file exists there, so taskvoice is using its built-in local endpoints. The Configuration row warns about this too.
 
-When you set up no speech-to-text server and nothing answers at `127.0.0.1:8081`, `taskvoice` and `record` say `no speech-to-text server is set up, so taskvoice did not start recording` before the microphone opens, so you don't speak for nothing. A server you did set up is not checked first: if it is down, your recording waits for `taskvoice retry`.
+When you set up no speech-to-text server and nothing answers at `127.0.0.1:8081`, `taskvoice` and `record` say `no speech-to-text server is set up, so taskvoice did not start recording` before the microphone opens, so you don't speak for nothing. A hotkey press (`taskvoice toggle`) starts no recording either and shows a `taskvoice · not recording` notification instead; a press that stops a recording is never held up. A server you did set up is not checked first: if it is down, your recording waits for `taskvoice retry`.
 
 - If you intended to use local servers on those ports, start them.
 - Otherwise, [set the addresses of your own servers](connect-servers.md). For typed captures, only the language model is required.

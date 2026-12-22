@@ -234,6 +234,11 @@ pub struct FailedCaptureMeta {
     /// Annotation the original commit added to every task (e.g. `meeting: <title> (<file>)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_annotation: Option<String>,
+    /// The `--clipboard` text of a capture kept before its commit, so `retry` shows it in Review
+    /// and attaches it to the new tasks as the capture would have. Captures saved after a failed
+    /// commit carry it in `source_annotation` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<String>,
     /// When the capture was made, with the UTC offset of the machine that made it, so `retry`
     /// resolves "tomorrow" from the speaker's own date and time. Kept when the capture is saved
     /// again. Missing in captures saved by taskvoice 0.1.1 or earlier, which `retry` dates by

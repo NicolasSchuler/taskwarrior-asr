@@ -77,9 +77,10 @@ impl Edit {
         })
     }
 
-    /// Check and clean values read from undo history before they are put back on `uuid`. The
-    /// journal is a file, so nothing in it is trusted to be a value taskvoice wrote.
-    pub(crate) fn restoring(mut self, uuid: &str) -> Result<Self, Error> {
+    /// Check and clean values read from undo history before they are put back on `uuid`, task
+    /// number `id` when it has one. The journal is a file, so nothing in it is trusted to be a
+    /// value taskvoice wrote.
+    pub(crate) fn restoring(mut self, uuid: &str, id: Option<u64>) -> Result<Self, Error> {
         for (field, value) in &mut self.fields {
             if let (Field::Description, Some(text)) = (*field, &mut *value) {
                 // An older value may hold control characters that make `task export` invalid
@@ -91,6 +92,7 @@ impl Edit {
             if !is_restorable(*field, value.as_deref()) {
                 return Err(Error::Conflict {
                     uuid: uuid.to_owned(),
+                    id,
                     reason: format!("Cannot safely restore the recorded {} value", field.label()),
                 });
             }

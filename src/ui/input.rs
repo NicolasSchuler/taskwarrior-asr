@@ -359,8 +359,12 @@ impl ProcessingCancel {
 // outlive a recording and consume the next confirmation instead.
 
 pub(crate) fn poll_prompt_line() -> io::Result<bool> {
+    poll_prompt_input(libc::STDIN_FILENO)
+}
+
+fn poll_prompt_input(input: libc::c_int) -> io::Result<bool> {
     let mut fd = libc::pollfd {
-        fd: libc::STDIN_FILENO,
+        fd: input,
         events: libc::POLLIN,
         revents: 0,
     };
@@ -385,15 +389,24 @@ pub(crate) fn poll_prompt_line() -> io::Result<bool> {
 /// Reads directly from `STDIN_FILENO` on Unix without userspace lookahead so consecutive
 /// prompts never strand bytes in `io::stdin()`'s buffer and partial lines without `\n` never
 /// block signal handling.
+/// A line longer than [`PROMPT_LINE_LIMIT`] bytes keeps its start; the rest is read and dropped,
+/// so piped input without line breaks cannot grow memory without bound.
 pub(crate) fn read_prompt_line() -> io::Result<String> {
+    read_prompt_line_from(libc::STDIN_FILENO)
+}
+
+/// The most of one answer [`read_prompt_line`] keeps, in bytes: far more than any prompt needs.
+const PROMPT_LINE_LIMIT: usize = 4096;
+
+fn read_prompt_line_from(input: libc::c_int) -> io::Result<String> {
     let mut bytes = Vec::new();
     while !termination_requested() {
-        if !poll_prompt_line()? {
+        if !poll_prompt_input(input)? {
             continue;
         }
         let mut byte = [0u8; 1];
-        // SAFETY: reading one byte into an initialized stack buffer from STDIN_FILENO.
-        let n = unsafe { libc::read(libc::STDIN_FILENO, byte.as_mut_ptr().cast(), 1) };
+        // SAFETY: reading one byte into an initialized stack buffer from an open descriptor.
+        let n = unsafe { libc::read(input, byte.as_mut_ptr().cast(), 1) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -404,13 +417,41 @@ pub(crate) fn read_prompt_line() -> io::Result<String> {
         if n == 0 {
             break;
         }
-        bytes.push(byte[0]);
         if byte[0] == b'\n' {
+            bytes.push(byte[0]);
             break;
+        }
+        if bytes.len() < PROMPT_LINE_LIMIT {
+            bytes.push(byte[0]);
         }
     }
     if termination_requested() {
         return Ok(String::new());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn a_prompt_line_keeps_a_bounded_start_and_consumes_the_rest() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let long = "y".repeat(PROMPT_LINE_LIMIT * 3);
+        writer
+            .write_all(format!("{long}\nnext\n").as_bytes())
+            .unwrap();
+        let first = read_prompt_line_from(reader.as_raw_fd()).unwrap();
+        assert_eq!(
+            first.len(),
+            PROMPT_LINE_LIMIT + 1,
+            "the start and the line break"
+        );
+        assert!(first.ends_with("y\n"));
+        assert_eq!(read_prompt_line_from(reader.as_raw_fd()).unwrap(), "next\n");
+        drop(writer);
+    }
 }

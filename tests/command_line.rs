@@ -1,0 +1,250 @@
+//! The command line itself: what taskvoice does with words where a command belongs, with values
+//! it changes, and with output nobody reads any more.
+mod support;
+use support::{IsolatedEnv, task_installed};
+
+#[test]
+fn words_typed_as_a_command_without_a_terminal_are_a_usage_error_naming_text() {
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let out = env
+        .cmd()
+        .arg("send the draft tomorrow")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("run `taskvoice text 'send the draft tomorrow'`"),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty());
+
+    // A mistyped command keeps clap's suggestion and gets no such tip.
+    let out = env.cmd().arg("tody").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("'today'"), "{stderr}");
+    assert!(!stderr.contains("taskvoice text"), "{stderr}");
+}
+
+#[test]
+fn a_project_saved_in_another_form_is_named_on_stderr() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let out = env
+        .cmd()
+        .args(["add", "-p", "My Paper", "Draft the intro"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("note: project `My Paper` is saved as `My-Paper`"),
+        "{stderr}"
+    );
+    assert_eq!(env.export()[0]["project"], "My-Paper");
+
+    // `--json` keeps stdout clean; the note stays on stderr.
+    let out = env
+        .cmd()
+        .args(["add", "--json", "-p", "My Paper", "Second"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+}
+
+/// Run `args` with a standard output whose reader is already gone, as at the end of `| head -1`.
+#[cfg(unix)]
+fn with_closed_stdout(env: &IsolatedEnv, args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    env.cmd()
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(writer)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_that_stops_early_gets_no_broken_pipe_message() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    env.task(&["add", "project:paper.ablation", "Revisit baseline"]);
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "+finding",
+        "LR 1e-2 diverged",
+    ]);
+    let printing: &[&[&str]] = &[
+        &["completions", "zsh"],
+        &["completions", "bash"],
+        &["man"],
+        &["--help"],
+        &["findings"],
+        &["findings", "--json"],
+        &["status"],
+        &["status", "--json"],
+        &["context"],
+        &["context", "--format", "json"],
+        &["digest"],
+        &["standup"],
+        &["perf"],
+        &["spellings"],
+        &["config", "path"],
+        &["config", "get"],
+        &["config", "example"],
+        &["trust", "--list"],
+        &["install", "claude"],
+        &["install", "shell"],
+        &["meeting", "list"],
+        &["retry", "--list"],
+        &["today"],
+        &["undo", "--dry-run"],
+    ];
+    for args in printing {
+        let out = with_closed_stdout(&env, args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("Broken pipe") && !stderr.contains("panicked"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.is_empty(), "{args:?} printed: {stderr}");
+        // A command that only prints succeeded; one that holds a screen or a write keeps
+        // exit code 1, without a message.
+        let code = out.status.code();
+        assert!(
+            code == Some(0) || code == Some(1),
+            "{args:?}: {:?}",
+            out.status
+        );
+    }
+    for args in [
+        &["completions", "zsh"][..],
+        &["findings"],
+        &["context"],
+        &["man"],
+    ] {
+        assert!(with_closed_stdout(&env, args).status.success(), "{args:?}");
+    }
+
+    // A change that was saved still says so: the receipt is the only record of it.
+    let out = with_closed_stdout(&env, &["add", "Write the abstract"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Do not repeat the change"), "{stderr}");
+    assert_eq!(env.export().len(), 3);
+}
+
+#[test]
+fn ask_without_a_question_or_a_terminal_refuses_before_the_microphone() {
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let out = env
+        .cmd()
+        .arg("ask")
+        // Should the refusal ever break, this fails on a missing device instead of recording.
+        .env("TASKVOICE_AUDIO_DEVICE", "taskvoice-test-no-such-device")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("taskvoice ask \""), "{stderr}");
+    assert!(!stderr.contains("Recording"), "{stderr}");
+    assert!(!stderr.contains("device"), "{stderr}");
+}
+
+#[test]
+fn a_missing_task_and_an_undo_conflict_are_named_by_their_number() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let out = env.cmd().args(["done", "99"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error: no task #99"), "{stderr}");
+    assert!(!stderr.contains("taskwarrior command failed"), "{stderr}");
+    assert!(stderr.contains("hint:"), "{stderr}");
+
+    let added = env
+        .cmd()
+        .args(["add", "--json", "Edited elsewhere"])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{added:?}");
+    let batch: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    let uuid = batch["items"][0]["uuid"].as_str().unwrap().to_owned();
+    env.task(&[&uuid, "modify", "priority:H"]);
+    let out = env.cmd().arg("undo").output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("undo conflict for task #1:"), "{stderr}");
+    assert!(!stderr.contains(&uuid), "{stderr}");
+
+    // Done tasks have no number: the UUID names them.
+    env.task(&[&uuid, "modify", "priority:"]);
+    env.task(&[&uuid, "done"]);
+    let out = env.cmd().args(["done", &uuid]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is already done"), "{stderr}");
+}
+
+/// FEAT-33: without a terminal `try` refuses, after deleting the practice folder a killed `try`
+/// left behind; its hidden tour refuses to run outside a practice folder, so it can never add
+/// practice tasks to the user's own list.
+#[test]
+fn try_needs_a_terminal_and_its_tour_never_runs_on_the_users_tasks() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut exited = std::process::Command::new("true").spawn().unwrap();
+    exited.wait().unwrap();
+    let abandoned = temp.path().join(format!("taskvoice-try-{}-0", exited.id()));
+    std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join(".taskvoice-try"), "").unwrap();
+
+    let out = env
+        .cmd()
+        .env("TMPDIR", temp.path())
+        .arg("try")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("needs a terminal"), "{stderr}");
+    assert!(!abandoned.exists());
+
+    let out = env
+        .cmd()
+        .args(["_try-tour", "--dir"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("run `taskvoice try`"), "{stderr}");
+    assert!(env.export().is_empty());
+}

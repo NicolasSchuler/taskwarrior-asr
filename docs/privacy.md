@@ -8,6 +8,8 @@ Before sharing a recording, repository or project brief, check where the data go
 
 To keep a workflow independent of speech and language providers, use [direct commands](daily-use.md#quick-commands-no-ai-needed) such as `add`, `note`, `done` and `today`. `taskvoice context` also works locally. What you do with its output matters.
 
+[`taskvoice try`](getting-started.md#take-the-tour) sends nothing. It works on practice tasks in a folder of its own in the system's temporary directory, never reads your config, tasks or `TASKVOICE_*` settings, and deletes the folder when the tour ends.
+
 For captures, taskvoice connects to the [servers you configure](connect-servers.md). It blocks cross-host redirects and has no built-in telemetry or update check. Local endpoints can still forward requests, so check the provider’s settings and retention policy. Taskwarrior sync, [coding agents](#coding-agents) and notifications are separate ways data can travel.
 
 > **Project scope matters.** A capture can send project and tag names from your whole Taskwarrior database. With no active project, it can also include open tasks across projects. Check [project selection](projects.md#how-the-project-is-chosen) before capturing.
@@ -20,9 +22,10 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 | Voice or text capture, including the hotkey, retries from audio or a transcript, and opening a capture in the inbox whose words are not structured yet | LLM | Text, date, time, a short calendar, project, finding and repository tags, the repository's `language` if set, vocabulary, instructions, project and tag names, and relevant open tasks (ID, description, due date) |
 | `ask` | LLM | The question, plus a selection of open tasks, recently completed tasks and findings, with their annotations, up to `ask.context_chars` characters: the most urgent open tasks, then those matching the question's keywords, then the rest while there is room |
 | `ask` with `llm.embedding_model` set (off by default), when not everything fits in `ask.context_chars` | LLM server's `/embeddings` | The question and, unless already cached, the description and annotations of every open task, recently completed task and finding in scope (at most 256 per question), with the embedding model's name. See [Search by meaning](daily-use.md#search-by-meaning) |
+| `taskvoice harvest`, run by a coding agent's session-end hook, only with `agents.harvest_sessions = true` in your own config (off by default) | LLM | The newest messages you and the agent wrote in that session, up to `agents.harvest_max_chars` characters (12,000 by default), without tool calls, tool output, the agent's reasoning or context the agent inserted, and with known forms of keys and passwords replaced (the list of forms is not complete: a password written in ordinary prose, for example, is sent as written); with the same task snapshot, repository text and instructions a capture sends. See [Keep what a session found](coding-agents.md#keep-what-a-session-found) |
 | `digest --summarize` | LLM | Descriptions of recently completed tasks and findings, a few counts and the project name |
 | A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript (with `Speaker N` labels when the server told speakers apart), the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
-| `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models |
+| `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models; with `llm.embedding_model` set, also the words "taskvoice doctor" to `/embeddings` |
 | While you record a capture or a spoken `ask` question, including with the hotkey, and while a `--file` is transcribed | Both (only the LLM for `--file`) | A bare `GET <base_url>/models`, repeated every 45 seconds during long recordings, so the connection is open when the recording ends. It carries neither your API key nor anything you said, and the reply is ignored. Servers on this machine (`localhost`, `127.0.0.1`) and `asr.command` are skipped. The server learns that you started recording, even if you cancel |
 
 With `asr.command` set, recordings go to that program on your computer instead of the speech-to-text server. Fields you add to `[asr.extra_fields]` or `[llm.extra_body]` go with every request to that server, and `asr.send_prompt = false` leaves the vocabulary hint out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting).
@@ -54,6 +57,8 @@ These limits can change between versions.
 | `doctor` audio check | One second of silence |
 
 ## Coding agents
+
+A [session-end hook](coding-agents.md#keep-what-a-session-found) that runs `taskvoice harvest` reads the agent's own transcript of the session and, only once you allow it, sends its end to your LLM (see the table above). What it proposes waits in the inbox, which keeps only a label such as "From a Claude Code session" and the proposals, never the conversation; `worker.log` notes what it did without either.
 
 `taskvoice mcp` communicates with the client that launched it over standard input and output. It never records audio or contacts your model servers. A connected client sees everything its tool calls, prompts, resources and completions return and may send this information to a cloud provider.
 
@@ -106,7 +111,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
   - `git: BRANCH@COMMIT` can mark findings logged inside a Git repository. `taskvoice note --global` skips it. Turn off `behavior.attach_git_context` to disable Git annotations.
   - `ref: PATH:LINE@COMMIT` marks a finding with code you named (`note --ref`, `log_finding.refs`). Only the path relative to the repository, the lines and the commit are stored, never the file's contents. Without `behavior.attach_git_context` the commit is left out.
   - `meeting: TITLE (FILE)` marks tasks from a meeting.
-  - `clipboard: …` holds the clipboard text on the new tasks of a capture made with [`--clipboard`](capture.md#attach-the-clipboard). If the commit fails partway, the items saved for `taskvoice retry` keep it.
+  - `clipboard: …` holds the clipboard text on the new tasks of a capture made with [`--clipboard`](capture.md#attach-the-clipboard). Words or a recording saved for `taskvoice retry` keep it too, and so do the items saved after a commit that failed partway.
 - **The config file** holds your server addresses, models, vocabulary and possibly API keys. `taskvoice init` writes it readable only by you. See [Configuration](configuration.md).
 - **The state directory** defaults to `$XDG_STATE_HOME/taskvoice` or `~/.local/state/taskvoice`. `TASKVOICE_STATE_DIR` overrides both.
 
@@ -119,7 +124,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `spellings.json` | Spellings you remembered with `taskvoice spellings add`: the spelling, what it was heard as if you said, its project and when | Never. `taskvoice spellings remove` forgets one; at most 200 are kept |
 | `repo_trust.json` | Your decisions about repositories' `.taskvoice.toml` text: the file's path, a SHA-256 digest of the text (not the text), approved or declined, and when | Never. `taskvoice trust --revoke` removes one |
 | `processing/` | Recordings and transcripts in progress, including captures with a `commit-started` marker | Removed after success or cancellation. The next retry picks up an interrupted recording only when no write could have started. Cleanup failures can leave a `.consumed` directory, which the next `taskvoice retry` deletes once the process that owned it has exited. |
-| `failed/` | Captures waiting for `taskvoice retry`: a recording, a transcript or unsaved items (after Review with the transcript they came from), with their project and any instructions given for that capture | Never. Kept until a successful retry or `taskvoice retry NAME --drop` |
+| `failed/` | Captures waiting for `taskvoice retry`: a recording, a transcript or unsaved items (after Review with the transcript they came from), with their project, any instructions given for that capture and its `--clipboard` text | Never. Kept until a successful retry or `taskvoice retry NAME --drop` |
 | `failed/*.inbox.json` | Captures waiting in [the inbox](capture.md#review-captures-later-the-inbox): your words, the proposed changes and the numbers of the tasks they act on, with the same project and instructions as a saved capture, and for an import the recording's file name. Older taskvoice versions do not list them | Never. Kept until you confirm one in `taskvoice inbox` or drop it with `taskvoice inbox NAME --drop` |
 | `imported.json` | The recordings `taskvoice import` took: file name, size, a 64-bit digest of the contents (not the audio), when, and the inbox capture each became. The recordings themselves stay where they are | Never. Delete it to import every file in a folder again |
 | `failed/*.committing` and `failed/*.uncertain` | Original saved input or details of an operation whose result needs checking | Retained for [manual reconciliation](undo-and-retry.md#if-a-write-might-have-succeeded), excluded from the retry queue |

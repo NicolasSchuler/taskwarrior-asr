@@ -42,17 +42,18 @@ The recording at the top shows this example from a voice memo of the sentence. I
 
 ## Quick start
 
-On macOS or Linux with [Homebrew](https://brew.sh/), this adds your first task. It needs no microphone and no model server.
+On macOS or Linux with [Homebrew](https://brew.sh/), this takes a short tour of Review and undo on practice tasks, then adds your first task. It needs no microphone and no model server.
 
 ```bash
 brew install NicolasSchuler/tap/taskvoice   # installs Taskwarrior too
+taskvoice try                               # a tour on practice tasks, no server
 task                                        # once: answer yes to create ~/.taskrc
 cd REPOSITORY                               # a Git repository you work on
 taskvoice add "Send the draft" --due tomorrow
 taskvoice today --plain                     # the project's open tasks
 ```
 
-Replace `REPOSITORY` with the folder of one of your repositories: its name becomes the Taskwarrior project. `taskvoice undo` takes the task back. [Getting started](docs/getting-started.md) explains each step and the other ways to install: `.deb` and `.rpm` packages, archives from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases), Cargo (`cargo install --locked taskvoice`), Nix, or a build from source.
+[The tour](docs/getting-started.md#take-the-tour) leaves your own tasks alone. Replace `REPOSITORY` with the folder of one of your repositories: its name becomes the Taskwarrior project. `taskvoice undo` takes the task back. [Getting started](docs/getting-started.md) explains each step and the other ways to install: `.deb` and `.rpm` packages, archives from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases), Cargo (`cargo install --locked taskvoice`), Nix, or a build from source.
 
 <a name="more-than-quick-capture"></a>
 <a name="use-it-from-your-coding-agent"></a>
@@ -63,6 +64,7 @@ Replace `REPOSITORY` with the folder of one of your repositories: its name becom
 - [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. A language model proposes changes for Review.
 - [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. `taskvoice init` finds speech-to-text and language model servers on this computer or sets up a provider, and tests the connection. You can also [summarize meetings](docs/meetings.md).
 - [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), or print a project brief with `taskvoice context`. Neither needs a model server in taskvoice.
+- [Keep what an agent session found](docs/coding-agents.md#keep-what-a-session-found): an opt-in session-end hook proposes its findings and open tasks in the inbox for Review.
 
 Before typing or speaking captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` save without Review.
 

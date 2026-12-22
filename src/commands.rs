@@ -1,8 +1,9 @@
 //! The commands that work on existing tasks or add them without the ASR/LLM capture pipeline:
 //! `add`, `note`, `done`, `today`, `triage`, `findings`, `status`, `digest`, `standup`, `perf`,
-//! `undo`, `context`, `spellings`, which manages the remembered spellings, and `pause` and
+//! `undo`, `context`, `spellings`, which manages the remembered spellings, `pause` and
 //! `resume`, which keep a note on where you left off in a project (`paused/` in the state
-//! directory).
+//! directory), and the [`tour`] of `try` on practice tasks. [`harvest`] is the exception that
+//! uses the model: it proposes findings from a coding agent's session in the inbox.
 //!
 //! Capture, meeting, hotkey and MCP flows live elsewhere ([`crate`], [`crate::meeting`],
 //! [`crate::toggle`], [`crate::mcp`]). Every Taskwarrior read and write goes through
@@ -12,10 +13,12 @@
 //! timestamp file per scope in `status_cooldown/` in the state directory.
 
 mod direct;
+pub(crate) mod harvest;
 mod pause;
 mod queries;
 mod spellings;
 mod standup;
+pub(crate) mod tour;
 mod undo;
 mod views;
 
