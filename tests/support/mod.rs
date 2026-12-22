@@ -1,6 +1,8 @@
 //! Each integration test binary uses a subset of these isolated test helpers.
 #![allow(dead_code)]
 
+pub mod git;
+
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -54,47 +56,8 @@ impl IsolatedEnv {
         fs::create_dir_all(&taskdata).unwrap();
         fs::write(&taskrc, format!("data.location={}\n", taskdata.display())).unwrap();
 
-        let status = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .expect("git init");
-        assert!(status.success());
-
         // Create an initial commit so `git rev-parse --short HEAD` yields branch@sha provenance.
-        fs::write(repo.join("README.md"), "# paper-ablation\n").unwrap();
-        assert!(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "add",
-                    "README.md",
-                ])
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "-q",
-                    "-m",
-                    "init",
-                ])
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success()
-        );
+        git::init_with_commit(&repo, "README.md", "# paper-ablation\n");
 
         fs::write(
             repo.join(".taskvoice.toml"),
@@ -153,6 +116,8 @@ record_metrics = true
                 c.env_remove(k);
             }
         }
+        // The binary's own `git` children inherit this hermetic Git configuration.
+        git::isolate(&mut c);
         c.current_dir(&self.repo)
             .env("HOME", self._tmp.path())
             .env("XDG_CONFIG_HOME", self._tmp.path().join("config"))

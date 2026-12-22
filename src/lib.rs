@@ -83,6 +83,11 @@ pub mod worker_log;
 
 mod application;
 
+/// Hermetic Git for unit tests; the same file serves the integration-test harness.
+#[cfg(test)]
+#[path = "../tests/support/git.rs"]
+pub(crate) mod test_git;
+
 pub(crate) use application::capture::{
     MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, NOTHING_HEARD_TITLE, heard_nothing, mic_warning,
     nothing_heard_message,

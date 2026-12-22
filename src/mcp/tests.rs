@@ -3,7 +3,6 @@ use super::transport::{MAX_REQUEST_LINE_BYTES, RequestLine, read_request_line_bl
 use super::*;
 use crate::context::write_last_repo;
 use std::fs;
-use std::process::Command;
 use tempfile::TempDir;
 use tokio::io::BufReader;
 
@@ -49,14 +48,7 @@ async fn mcp_lifecycle_every_tool_batch_and_sync_markdown() {
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&data).unwrap();
     fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::test_git::init(&repo);
     fs::write(
         repo.join(".taskvoice.toml"),
         "project = \"mcp.proj\"\nsync_markdown = \".taskvoice/TASKS.md\"\n",
@@ -276,14 +268,7 @@ async fn mcp_error_paths_jsonrpc_batch_and_last_repo_fallback() {
     fs::create_dir_all(&outside).unwrap();
     fs::create_dir_all(&data).unwrap();
     fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::test_git::init(&repo);
     write_last_repo(&state, &repo, Some("active-repo"));
 
     // Server launched from non-git `$HOME` still resolves `active-repo` via `last_repo`.
@@ -513,14 +498,7 @@ async fn missing_cwd_and_unresolved_repositories_cannot_expose_other_projects() 
     let foreign = add_in_project(&server, "Other project task", "other");
     let repo = tmp.path().join("+++");
     fs::create_dir(&repo).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::test_git::init(&repo);
     server.default_cwd = repo;
 
     for (name, args) in [
@@ -998,14 +976,7 @@ fn mcp_explicit_cwd_overrides_default_project_and_explicit_global_skips_last_rep
     let home_dir = tmp.path().join("home");
     fs::create_dir_all(&repo_beta).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo_beta)
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::test_git::init(&repo_beta);
     fs::write(
         repo_beta.join(".taskvoice.toml"),
         "project = \"beta\"\ntags = [\"repo_only\"]\nsync_markdown = \"TASKS.md\"\n",

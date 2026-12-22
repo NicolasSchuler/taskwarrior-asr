@@ -956,14 +956,7 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
     // Create a second unrelated repo B to verify `reprocess` stays anchored to repo A.
     let repo_b = env._tmp.path().join("other-repo-b");
     fs::create_dir_all(&repo_b).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo_b)
-            .status()
-            .unwrap()
-            .success()
-    );
+    support::git::init(&repo_b);
     fs::write(
         repo_b.join(".taskvoice.toml"),
         "project = \"other.proj\"\nmeetings_dir = \".taskvoice/meetings\"\n",

@@ -6,6 +6,39 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use support::{IsolatedEnv, task_installed};
 
+/// The harness never reads the developer's Git configuration: run the suite under a
+/// deliberately broken signing setup (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_COUNT`) and it still passes.
+#[test]
+fn harness_git_commits_are_unsigned_with_the_test_identity() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let log = support::git::command(&env.repo)
+        .args(["log", "-1", "--format=%an <%ae> %G?"])
+        .output()
+        .unwrap();
+    let (name, email) = support::git::TEST_IDENTITY;
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).trim(),
+        format!("{name} <{email}> N"),
+        "{log:?}"
+    );
+    let sign = support::git::command(&env.repo)
+        .args(["config", "--get", "commit.gpgsign"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&sign.stdout).trim(), "false");
+    let origins = support::git::command(&env.repo)
+        .args(["config", "--list", "--show-scope"])
+        .output()
+        .unwrap();
+    let origins = String::from_utf8_lossy(&origins.stdout);
+    assert!(
+        origins
+            .lines()
+            .all(|line| line.starts_with("local") || line.starts_with("command")),
+        "only repository and harness settings may apply: {origins}"
+    );
+}
+
 #[test]
 fn broken_receipt_pipe_does_not_repeat_a_successful_retry() {
     if !task_installed() {
