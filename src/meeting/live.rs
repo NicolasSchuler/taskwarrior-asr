@@ -18,16 +18,17 @@ use crate::asr::AsrClient;
 use crate::audio::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary};
 use crate::context::ResolvedContext;
 use crate::llm::MeetingBookmark;
+use crate::shutdown::termination_requested;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
+use crate::tty;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     MeetingRecordingStatus, render_meeting_recording_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{UiContext, tty, usable_size};
+use crate::ui::{UiContext, usable_size};
 use crate::{
-    DiscardKey, LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS,
-    answer_discard_question, termination_requested,
+    DiscardKey, LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, answer_discard_question,
 };
 
 #[derive(Debug, Default, Clone)]

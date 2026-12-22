@@ -336,8 +336,10 @@ pub struct RetryLockGuard {
 
 /// Serialize concurrent `taskvoice retry` invocations so two processes cannot double-commit the same capture.
 pub fn acquire_retry_lock(state_dir: &Path) -> std::io::Result<RetryLockGuard> {
-    let lock =
-        acquire_interruptible_lock(&state_dir.join("retry.lock"), crate::termination_requested)?;
+    let lock = acquire_interruptible_lock(
+        &state_dir.join("retry.lock"),
+        crate::shutdown::termination_requested,
+    )?;
     Ok(RetryLockGuard { _lock: lock })
 }
 

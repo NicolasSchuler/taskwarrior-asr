@@ -13,7 +13,7 @@ use crossterm::event::{Event, KeyEventKind};
 use crossterm::terminal;
 
 use crate::config::OverlayExit;
-use crate::ui::tty;
+use crate::tty;
 
 /// How long, in milliseconds, an overlay in `notify` exit mode stays open after the command
 /// finished, unless a key is pressed first.
@@ -118,7 +118,7 @@ pub fn send_osc99_notification(id: &str, title: &str, body: &str) -> bool {
 /// immediately. After SIGTERM / SIGHUP it returns at once instead of waiting for a key nobody may
 /// be able to press.
 pub fn handle_overlay_exit(overlay: bool, mode: OverlayExit, plain: bool) {
-    if !overlay || crate::termination_requested() {
+    if !overlay || crate::shutdown::termination_requested() {
         return;
     }
     match mode {
@@ -141,7 +141,7 @@ pub fn handle_overlay_error(overlay: bool, plain: bool) {
 /// Keep a Kitty overlay open with `prompt` until a key is pressed, so a message above it can be
 /// read (not after SIGTERM / SIGHUP: the process should exit at once).
 pub fn hold_overlay_open(overlay: bool, plain: bool, prompt: &str) {
-    if !overlay || crate::termination_requested() {
+    if !overlay || crate::shutdown::termination_requested() {
         return;
     }
     wait_for_overlay_keypress(plain, prompt);
@@ -187,7 +187,7 @@ fn wait_for_key(deadline: Option<Instant>) {
         }
         return;
     }
-    while !crate::termination_requested() {
+    while !crate::shutdown::termination_requested() {
         let mut timeout = Duration::from_millis(50);
         if let Some(deadline) = deadline {
             timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));

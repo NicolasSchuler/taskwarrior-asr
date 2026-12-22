@@ -13,11 +13,12 @@ use crate::llm::LlmError;
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
 use crate::recovery::store::save_failed_transcript_with_meta;
+use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::style;
 use crate::ui::views::render_permanent_receipt;
-use crate::{kitty, meeting, recovery, stopped_by_signal_error, termination_requested};
+use crate::{kitty, meeting, recovery};
 use chrono::Local;
 use serde_json::json;
 use std::io::{self, Write};
@@ -364,7 +365,7 @@ pub(super) fn commit_and_finalize(
     delivery.map_err(|error|anyhow::anyhow!(
         "Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."
     ))?;
-    crate::mark_work_completed();
+    crate::shutdown::mark_work_completed();
     if cli.timings && !cli.json {
         eprintln!("\n{}", format_timings_waterfall(&final_record, ui.color));
     }

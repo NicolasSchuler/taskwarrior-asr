@@ -75,10 +75,12 @@ mod recovery;
 pub(crate) use prompt::{poll_prompt_line, read_prompt_line};
 pub mod qa;
 mod settings;
+mod shutdown;
 mod state;
 pub mod taskwarrior;
 mod text;
 pub mod toggle;
+mod tty;
 pub mod ui;
 pub mod worker_log;
 
@@ -112,74 +114,23 @@ use crate::config::{Config, state_dir};
 use crate::context::resolve_context;
 use crate::doctor::DoctorOptions;
 use crate::mcp::{McpOptions, McpServer};
+use crate::shutdown::{
+    install_termination_watcher, stopped_by_signal_error, termination_requested,
+    termination_signal, work_completed,
+};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::{UiContext, sanitize_display_text, style};
 use anyhow::bail;
+pub use application::ConfirmationRequired;
 use application::capture::{run_text_flow, run_voice_flow};
 use application::commit::CaptureSource;
 use application::questions::run_ask_flow;
+use application::require_confirmation_possible;
 use application::retry::run_retry_flow;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
-
-/// The termination signal received while a watched command ran: 0 for none, else one of the
-/// codes below. See [`install_termination_watcher`].
-static TERMINATION_SIGNAL: AtomicU8 = AtomicU8::new(0);
-const RECEIVED_SIGTERM: u8 = 1;
-const RECEIVED_SIGHUP: u8 = 2;
-const RECEIVED_SIGINT: u8 = 3;
-
-/// Set once a command has already completed its primary effect and delivered its result, so a
-/// late signal (such as closing a Kitty overlay window while reading the receipt) does not turn
-/// success into an error.
-static WORK_COMPLETED: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn mark_work_completed() {
-    WORK_COMPLETED.store(true, Ordering::Relaxed);
-}
-
-fn work_completed() -> bool {
-    WORK_COMPLETED.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Lets a test act as if a termination signal arrived, without signalling the process.
-    static TEST_TERMINATION_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A command refused to act without a confirmation it could not ask for (no terminal, or
-/// `--json`). The message says what was refused and to pass `--yes`.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct ConfirmationRequired(pub String);
-
-/// `Err` when a capture run (`what` it would do) would end in Review without any way to confirm
-/// it: no `--yes`, and either `--json` or no terminal to ask on. Checked before the microphone,
-/// ASR or LLM are used, so nothing is spent on a result that would be refused; Review keeps
-/// the same check as a backstop.
-fn require_confirmation_possible(
-    cli: &Cli,
-    ui: UiContext,
-    what: &str,
-) -> Result<(), ConfirmationRequired> {
-    if cli.yes {
-        return Ok(());
-    }
-    let reason = if cli.json {
-        "`--json` output has no interactive review"
-    } else if !ui.can_prompt {
-        "there is no terminal to review on (stdin or stderr is not a terminal)"
-    } else {
-        return Ok(());
-    };
-    Err(ConfirmationRequired(format!(
-        "refusing to {what}: {reason}, so the proposed items could not be confirmed (pass --yes to commit them without review)"
-    )))
-}
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     run_with_start(cli, Instant::now()).await
@@ -195,7 +146,7 @@ pub async fn run_with_start_and_notify(
     process_start: Instant,
     notify_out: &mut bool,
 ) -> anyhow::Result<()> {
-    WORK_COMPLETED.store(false, Ordering::Relaxed);
+    shutdown::begin_run();
     // Handle `taskvoice init` BEFORE strict `Config::load` so a broken/missing `--config`
     // never prevents the onboarding wizard from launching.
     if matches!(cli.command, Some(Command::Init)) {
@@ -431,7 +382,7 @@ pub async fn run_with_start_and_notify(
     };
 
     // The caller prints the error next: not to a terminal that closed meanwhile.
-    ui::tty::notice_hangup();
+    tty::notice_hangup();
     if cli.sends_repository_text() {
         settings::report_withheld_repository_text(&cli, &state, ui);
     }
@@ -542,80 +493,6 @@ fn installs_termination_watcher(command: Option<&Command>) -> bool {
                 | Command::Doctor(_)
                 | Command::Mcp(_)
         )
-    )
-}
-
-/// Catch SIGTERM, SIGHUP and SIGINT instead of dying: the flows poll [`termination_requested`]
-/// and end through their normal exit path (terminal restored, in-flight writes finished and
-/// recorded, unstarted captures preserved). The receiver fires on the first of them, for servers
-/// that wait instead of polling. A terminal that closes without sending SIGHUP counts as one
-/// ([`ui::tty`] watches for it).
-fn install_termination_watcher() -> tokio::sync::watch::Receiver<bool> {
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    TERMINATION_SIGNAL.store(0, Ordering::Relaxed);
-    ui::tty::watch_for_hangup();
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        for (kind, code) in [
-            (SignalKind::terminate(), RECEIVED_SIGTERM),
-            (SignalKind::hangup(), RECEIVED_SIGHUP),
-            (SignalKind::interrupt(), RECEIVED_SIGINT),
-        ] {
-            if let Ok(mut sig) = signal(kind) {
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    sig.recv().await;
-                    let _ = TERMINATION_SIGNAL.compare_exchange(
-                        0,
-                        code,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                    let _ = tx.send(true);
-                });
-            }
-        }
-    }
-    rx
-}
-
-/// The termination signal (`SIGTERM`, `SIGHUP`, or `SIGINT`) this process received, if any.
-pub fn termination_signal() -> Option<&'static str> {
-    let signal = match TERMINATION_SIGNAL.load(Ordering::Relaxed) {
-        RECEIVED_SIGTERM => Some("SIGTERM"),
-        RECEIVED_SIGHUP => Some("SIGHUP"),
-        RECEIVED_SIGINT => Some("SIGINT"),
-        _ => None,
-    };
-    match signal {
-        // A signal often comes with a closed terminal (SIGHUP always does). Notice that before
-        // the exit path writes to it.
-        Some(_) => {
-            ui::tty::notice_hangup();
-            signal
-        }
-        // A closed terminal ends the command like the SIGHUP that usually comes with it, also
-        // when it was not the controlling terminal (see `ui::tty`).
-        None if ui::tty::terminal_hung_up() => Some("SIGHUP"),
-        None => None,
-    }
-}
-
-/// True once SIGTERM or SIGHUP arrived: the running flow should stop and preserve its capture.
-pub(crate) fn termination_requested() -> bool {
-    #[cfg(test)]
-    if TEST_TERMINATION_REQUESTED.with(std::cell::Cell::get) {
-        return true;
-    }
-    termination_signal().is_some()
-}
-
-/// The error a flow ends with when a termination signal stopped it.
-fn stopped_by_signal_error() -> anyhow::Error {
-    anyhow::anyhow!(
-        "stopped by {}",
-        termination_signal().unwrap_or("a termination signal")
     )
 }
 

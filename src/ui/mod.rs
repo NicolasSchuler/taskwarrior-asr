@@ -10,7 +10,6 @@
 
 mod layout;
 pub mod renderer;
-pub(crate) mod tty;
 pub mod views;
 pub mod waveform;
 
@@ -23,6 +22,7 @@ use crossterm::event::{
 use crossterm::{cursor, execute, terminal};
 
 use crate::kitty;
+use crate::tty;
 
 static SUPPORTS_KBD_ENHANCEMENT: OnceLock<bool> = OnceLock::new();
 
@@ -288,7 +288,7 @@ impl TerminalGuard {
     }
 
     /// Explicitly restore terminal state before invoking an external program like `$EDITOR`.
-    /// Nothing is sent once the terminal has hung up (see `ui::tty`): there is no
+    /// Nothing is sent once the terminal has hung up (see `tty`): there is no
     /// terminal left to restore, and crossterm would fall back to another one (`/dev/tty`).
     pub fn restore(&mut self) {
         if tty::terminal_hung_up() {

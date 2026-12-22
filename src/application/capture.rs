@@ -26,18 +26,17 @@ use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
+use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
+use crate::tty;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty, usable_size};
-use crate::{
-    audio, kitty, poll_prompt_line, read_prompt_line, stopped_by_signal_error,
-    termination_requested,
-};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
+use crate::{audio, kitty, poll_prompt_line, read_prompt_line};
 use anyhow::bail;
 use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEventKind};
@@ -102,7 +101,8 @@ pub(super) fn report_nothing_heard(device: &str, cli: &Cli, ui: UiContext, notif
 pub(super) enum CaptureStageOutput {
     RawMic {
         raw: RawCapturedAudio,
-        /// Recording stopped because SIGTERM or SIGHUP arrived, not because the user finished.
+        /// Recording stopped because a termination signal arrived or the terminal hung up, not
+        /// because the user finished.
         stopped_by_signal: bool,
     },
     File {

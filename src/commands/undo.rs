@@ -10,11 +10,11 @@ use super::sync_markdown_warn;
 use crate::cli::{Cli, UndoArgs};
 use crate::config::Config;
 use crate::context::resolve_context;
+use crate::shutdown::termination_requested;
 use crate::taskwarrior::{
     CommittedItem, CommittedKind, TaskwarriorClient, TaskwarriorError, UndoBatchReport,
     UndoOutcome, UndoRequest,
 };
-use crate::termination_requested;
 use crate::ui::{UiContext, sanitize_display_text, style};
 
 pub fn run_undo_flow(
@@ -102,7 +102,7 @@ pub fn run_undo_flow(
         return Err(err.into());
     }
     if !args.dry_run {
-        crate::mark_work_completed();
+        crate::shutdown::mark_work_completed();
     }
     Ok(())
 }

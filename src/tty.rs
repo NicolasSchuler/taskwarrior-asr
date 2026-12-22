@@ -27,7 +27,7 @@ use crossterm::event::{self, Event};
 
 /// Wait up to `timeout` for a terminal event, like `crossterm::event::poll`. Once the terminal
 /// has hung up this returns `Ok(false)` after waiting at most `timeout`, so the caller's loop
-/// sees the termination signal ([`crate::termination_requested`]) without spinning.
+/// sees the termination signal ([`crate::shutdown::termination_requested`]) without spinning.
 pub(crate) fn poll_event(timeout: Duration) -> io::Result<bool> {
     if notice_hangup() {
         std::thread::sleep(timeout.min(imp::WATCH_INTERVAL));

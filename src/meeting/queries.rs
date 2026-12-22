@@ -96,7 +96,7 @@ pub(super) fn run_meeting_delete(
 
     if !cli.yes {
         if !ui.can_prompt || cli.json {
-            return Err(crate::ConfirmationRequired(format!(
+            return Err(crate::application::ConfirmationRequired(format!(
                 "refusing to delete meeting `{}` ({}) without confirmation in non-interactive mode (pass --yes)",
                 target.id,
                 sanitize_display_text(&target.title)
@@ -118,7 +118,7 @@ pub(super) fn run_meeting_delete(
         }
     }
 
-    if crate::termination_requested() {
+    if crate::shutdown::termination_requested() {
         return Ok(());
     }
     let md_deleted = session.delete(&target, args.delete_markdown)?;

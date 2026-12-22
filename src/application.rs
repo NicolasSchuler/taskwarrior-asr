@@ -43,6 +43,36 @@ pub(crate) struct CaptureOutput<'a> {
     pub(crate) notify_enabled: bool,
 }
 
+/// A command refused to act without a confirmation it could not ask for (no terminal, or
+/// `--json`). The message says what was refused and to pass `--yes`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfirmationRequired(pub String);
+
+/// `Err` when a capture run (`what` it would do) would end in Review without any way to confirm
+/// it: no `--yes`, and either `--json` or no terminal to ask on. Checked before the microphone,
+/// ASR or LLM are used, so nothing is spent on a result that would be refused; Review keeps
+/// the same check as a backstop.
+pub(crate) fn require_confirmation_possible(
+    cli: &Cli,
+    ui: UiContext,
+    what: &str,
+) -> Result<(), ConfirmationRequired> {
+    if cli.yes {
+        return Ok(());
+    }
+    let reason = if cli.json {
+        "`--json` output has no interactive review"
+    } else if !ui.can_prompt {
+        "there is no terminal to review on (stdin or stderr is not a terminal)"
+    } else {
+        return Ok(());
+    };
+    Err(ConfirmationRequired(format!(
+        "refusing to {what}: {reason}, so the proposed items could not be confirmed (pass --yes to commit them without review)"
+    )))
+}
+
 /// Where a capture in `ctx` was made, for anything saved for `taskvoice retry`. Only the
 /// instructions given for this capture are stored; `retry` resolves config and repo ones again.
 pub(crate) fn capture_origin(

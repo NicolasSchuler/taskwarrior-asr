@@ -2,7 +2,7 @@
 //! reader could outlive a recording and consume the next confirmation instead.
 use std::io;
 
-use crate::termination_requested;
+use crate::shutdown::termination_requested;
 
 #[cfg(unix)]
 pub(crate) fn poll_prompt_line() -> io::Result<bool> {
@@ -19,10 +19,10 @@ pub(crate) fn poll_prompt_line() -> io::Result<bool> {
             return Err(err);
         }
     }
-    // A closed terminal ends the command as a SIGHUP would ([`crate::termination_requested`]),
+    // A closed terminal ends the command as a SIGHUP would ([`crate::shutdown::termination_requested`]),
     // so the caller keeps its capture instead of reading end-of-file as "no". The end of piped
     // input still wakes us so read_line can report EOF.
-    if ready > 0 && crate::ui::tty::note_poll_result(fd.revents) {
+    if ready > 0 && crate::tty::note_poll_result(fd.revents) {
         return Ok(false);
     }
     Ok(ready > 0)
@@ -30,7 +30,7 @@ pub(crate) fn poll_prompt_line() -> io::Result<bool> {
 
 #[cfg(not(unix))]
 pub(crate) fn poll_prompt_line() -> io::Result<bool> {
-    crate::ui::tty::poll_event(std::time::Duration::from_millis(50))
+    crate::tty::poll_event(std::time::Duration::from_millis(50))
 }
 
 /// EOF and termination both decline a prompt, even when Enter arrived with the signal.

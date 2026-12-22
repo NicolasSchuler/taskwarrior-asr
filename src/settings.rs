@@ -19,6 +19,7 @@ use std::process::Command as ProcessCommand;
 use anyhow::{Context, bail};
 use serde_json::json;
 
+use crate::application::ConfirmationRequired;
 use crate::cli::{Cli, Command, ConfigCommand, TrustArgs};
 use crate::config::{
     CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
@@ -30,7 +31,7 @@ use crate::context::{
     detect_git_root, repo_trust, revoke, take_withheld,
 };
 use crate::ui::{UiContext, reveal_hidden_characters, sanitize_display_text, style};
-use crate::{ConfirmationRequired, split_editor_command, worker_log};
+use crate::{split_editor_command, worker_log};
 
 /// Run `taskvoice config <action>` on the file named by `--config` / `TASKVOICE_CONFIG`, else
 /// the default config file.

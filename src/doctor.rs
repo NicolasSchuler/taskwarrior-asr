@@ -1145,7 +1145,7 @@ where
         let frame = render_doctor_checks(rows, *tick, ui.color, ui.animations, ui.current_width());
         let _ = r.render(&frame);
     }
-    if crate::termination_requested() {
+    if crate::shutdown::termination_requested() {
         return None;
     }
 
@@ -1278,7 +1278,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_also_stops_a_probe_without_a_terminal() {
         let mut tick = 0;
-        crate::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(true));
+        crate::shutdown::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(true));
         let result = run_with_spinner(
             &mut None,
             &[],
@@ -1287,7 +1287,7 @@ mod tests {
             async { true },
         )
         .await;
-        crate::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(false));
+        crate::shutdown::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(false));
         assert!(result.is_none());
     }
 

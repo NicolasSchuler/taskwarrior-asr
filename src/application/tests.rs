@@ -1,3 +1,4 @@
+use crate::application::require_confirmation_possible;
 use crate::audio::{AudioCapture, AudioCaptureResult};
 use crate::capture_commit::CaptureOrigin;
 use crate::cli::Cli;
@@ -7,13 +8,13 @@ use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::perf::RunMetrics;
 use crate::recovery::store::{FailedCapture, list_failed_captures, read_failed_meta};
+use crate::shutdown::TEST_TERMINATION_REQUESTED;
 use crate::taskwarrior::{ItemKind, Priority, StructuredItem, TaskwarriorClient, TwTask};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::{TerminalGuard, UiContext};
 use crate::{
-    ConfigWarningDestination, TEST_TERMINATION_REQUESTED, audio, config_warning_destination,
-    in_flight, installs_termination_watcher, report_config_warnings, require_confirmation_possible,
-    worker_log,
+    ConfigWarningDestination, audio, config_warning_destination, in_flight,
+    installs_termination_watcher, report_config_warnings, worker_log,
 };
 use clap::Parser;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};

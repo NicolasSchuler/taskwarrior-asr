@@ -227,7 +227,7 @@ pub fn run_init_with(
             ),
             false,
         )?;
-    if crate::termination_requested() {
+    if crate::shutdown::termination_requested() {
         return Err(aborted().into());
     }
     document.update(&cfg);
@@ -239,7 +239,7 @@ pub fn run_init_with(
         config_path.display()
     )?;
 
-    if install_kitty && !crate::termination_requested() {
+    if install_kitty && !crate::shutdown::termination_requested() {
         let msg = install::install_kitty(true)?;
         writeln!(p.out, "{msg}")?;
     } else {
@@ -430,7 +430,7 @@ impl Prompter<'_> {
         } else {
             self.input.read_line(&mut line)?;
         }
-        if line.is_empty() || crate::termination_requested() {
+        if line.is_empty() || crate::shutdown::termination_requested() {
             return Err(aborted());
         }
         Ok(answer_or_default(&line, default))
@@ -597,7 +597,7 @@ fn aborted() -> io::Error {
 /// Read one line from the terminal in raw mode, so the typed or pasted text is not echoed.
 /// Enter ends the line, Backspace deletes, Ctrl+U clears, Ctrl+C or Ctrl+D aborts.
 fn read_hidden_line(out: &mut dyn Write) -> io::Result<String> {
-    use crate::ui::tty;
+    use crate::tty;
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use crossterm::terminal;
 
@@ -612,7 +612,7 @@ fn read_hidden_line(out: &mut dyn Write) -> io::Result<String> {
     let raw_mode = RawMode;
     let mut line = String::new();
     let outcome = loop {
-        if crate::termination_requested() {
+        if crate::shutdown::termination_requested() {
             break Err(aborted());
         }
         if !tty::poll_event(std::time::Duration::from_millis(50))? {

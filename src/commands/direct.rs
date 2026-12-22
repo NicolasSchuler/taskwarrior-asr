@@ -12,11 +12,11 @@ use crate::cli::{Cli, DoneArgs, QuickAddArgs, QuickNoteArgs, resolve_cli_date};
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
 use crate::notify::{send_notification, summarize_committed_items};
+use crate::shutdown::termination_requested;
 use crate::taskwarrior::{
     CommitOptions, DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TaskwarriorClient,
     TwTask, UndoBatch, sanitize_tag, validate_task_identifier,
 };
-use crate::termination_requested;
 use crate::text::search::{MatchStrength, SearchQuery, TaskMatch, rank_task_matches};
 use crate::ui::views::{highlight_matches, render_permanent_receipt};
 use crate::ui::{UiContext, sanitize_display_text, style};
@@ -65,7 +65,7 @@ fn finish_change(
     };
     writeln!(io::stdout().lock(), "{receipt}")
         .map_err(|error| anyhow::anyhow!("Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."))?;
-    crate::mark_work_completed();
+    crate::shutdown::mark_work_completed();
     Ok(())
 }
 

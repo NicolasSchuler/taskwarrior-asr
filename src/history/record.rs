@@ -23,7 +23,7 @@ use crate::taskwarrior::{
 const READ_BACK_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn check_before_write() -> Result<(), Error> {
-    if crate::termination_requested() {
+    if crate::shutdown::termination_requested() {
         return Err(Error::Cancelled);
     }
     Ok(())

@@ -1,8 +1,9 @@
 //! Keyboard events, cancellation and repeated-key handling for interactive workflows.
 
-use crate::termination_requested;
+use crate::shutdown::termination_requested;
+use crate::tty;
+use crate::ui::UiContext;
 use crate::ui::views::render_processing_discard_notice;
-use crate::ui::{UiContext, tty};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::{Duration, Instant};
 

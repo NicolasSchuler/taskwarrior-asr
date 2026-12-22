@@ -392,7 +392,7 @@ impl SummaryRun<'_> {
                     ..
                 } => {
                     guard.restore();
-                    if crate::termination_requested() {
+                    if crate::shutdown::termination_requested() {
                         return Ok(());
                     }
                     let commit_opts = CommitOptions::for_capture(cfg, ctx, review, None)
@@ -416,10 +416,10 @@ impl SummaryRun<'_> {
                     session
                         .save(record)
                         .context("could not mark the meeting for commit. No tasks were written")?;
-                    if crate::termination_requested() {
+                    if crate::shutdown::termination_requested() {
                         record.progress.commit_pending = previous_pending;
                         session.save(record)?;
-                        return Err(crate::stopped_by_signal_error());
+                        return Err(crate::shutdown::stopped_by_signal_error());
                     }
                     tw.reset_call_count();
                     let commit_t0 = Instant::now();
@@ -532,7 +532,7 @@ impl SummaryRun<'_> {
                 serde_json::to_string_pretty(&doc)?
             )?;
         }
-        crate::mark_work_completed();
+        crate::shutdown::mark_work_completed();
 
         let final_record = metrics.into_record(if unsummarized.is_some() {
             "llm_error"

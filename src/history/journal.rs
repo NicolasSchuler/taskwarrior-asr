@@ -25,10 +25,11 @@ fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
 pub(super) fn acquire_history_lock(state_dir: &Path) -> Result<LockGuard, TaskwarriorError> {
     acquire_interruptible_lock(
         &state_dir.join("history.lock"),
-        crate::termination_requested,
+        crate::shutdown::termination_requested,
     )
     .map_err(|err| {
-        if err.kind() == std::io::ErrorKind::Interrupted && crate::termination_requested() {
+        if err.kind() == std::io::ErrorKind::Interrupted && crate::shutdown::termination_requested()
+        {
             TaskwarriorError::Cancelled
         } else {
             err.into()

@@ -11,16 +11,18 @@ use chrono::{Days, Local, NaiveDate};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::load_today_tasks;
+use crate::shutdown::termination_requested;
 use crate::taskwarrior::{
     CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate, TaskwarriorClient,
     TaskwarriorError, TwTask, UndoBatch, short_id,
 };
+use crate::tty;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     Severity, StatusMessage, render_today_selection, render_triage_selection, today_viewport_rows,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty};
-use crate::{drain_pending_key_events, read_prompt_line, termination_requested};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
+use crate::{drain_pending_key_events, read_prompt_line};
 
 /// A change the `today` or `triage` view applies to the selected task. Every action is recorded
 /// in undo history as its own batch, so `taskvoice undo` reverts the most recent one.

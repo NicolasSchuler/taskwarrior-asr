@@ -117,7 +117,7 @@ pub(crate) async fn run_ask_flow(
                             return Err(err.into());
                         }
                     };
-                if crate::termination_requested() {
+                if crate::shutdown::termination_requested() {
                     let _ = renderer.clear();
                     guard.restore();
                     if !cli.json {
@@ -307,7 +307,7 @@ pub(crate) async fn run_ask_flow(
             render_markdown_answer(&answer.answer_markdown, &answer.scope, ui.stdout_color)
         )?;
     }
-    crate::mark_work_completed();
+    crate::shutdown::mark_work_completed();
 
     let perf_rec = metrics.into_record("ok");
     record_perf(state_dir, cfg.behavior.record_metrics, &perf_rec);

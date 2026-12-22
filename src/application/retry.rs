@@ -7,6 +7,7 @@ use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
 use super::workspace::{export_open_tasks_and_findings, workspace_warning};
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin};
 use crate::application::workspace::emit_context_warning;
+use crate::application::{ConfirmationRequired, require_confirmation_possible};
 use crate::capture_commit::{CaptureOrigin, CaptureReview};
 use crate::cli::{AskArgs, RetryArgs};
 use crate::context::resolve_context;
@@ -20,9 +21,7 @@ use crate::recovery::store::{
 use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
-use crate::{
-    ConfirmationRequired, meeting, read_prompt_line, recovery, require_confirmation_possible,
-};
+use crate::{meeting, read_prompt_line, recovery};
 use anyhow::bail;
 use chrono::Local;
 use serde_json::json;
@@ -210,8 +209,8 @@ pub(crate) async fn run_retry_flow(
     } else {
         Some(acquire_retry_lock(state_dir)?)
     };
-    if crate::termination_requested() {
-        return Err(crate::stopped_by_signal_error());
+    if crate::shutdown::termination_requested() {
+        return Err(crate::shutdown::stopped_by_signal_error());
     }
     for path in recovery::pending_checks(state_dir) {
         if lock.is_none() && path.extension().is_some_and(|ext| ext == "committing") {
@@ -357,8 +356,8 @@ pub(crate) async fn run_retry_flow(
             .map(|id| meeting::lock_session_for_drop(state_dir, id))
             .transpose()?
             .flatten();
-        if crate::termination_requested() {
-            return Err(crate::stopped_by_signal_error());
+        if crate::shutdown::termination_requested() {
+            return Err(crate::shutdown::stopped_by_signal_error());
         }
         // Remove the retryable capture file first, immediately clear the meeting's pending_retry
         // flag so a sidecar unlink error cannot strand the meeting, then remove `.meta.json`.
