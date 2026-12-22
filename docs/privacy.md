@@ -48,7 +48,7 @@ These limits can change between versions.
 - the task counts of every project
 - meeting summaries, decisions and attendee names, and full meeting transcripts when the agent asks for them
 
-Pinning a project with `-p` sets a default. An agent can still read any project. For a smaller, one-time brief, inspect `taskvoice context --no-findings` and share only the lines you choose. See [coding agents](coding-agents.md).
+Pinning a project with `-p` sets a default. An agent can still read any project. `taskvoice mcp --lock-project NAME` confines it to one project, and `--read-only` stops it from changing anything; see [limit what an agent can do](coding-agents.md#limit-what-an-agent-can-do). For a smaller, one-time brief, inspect `taskvoice context --no-findings` and share only the lines you choose. See [coding agents](coding-agents.md).
 
 ## Files written into your repository
 

@@ -30,7 +30,7 @@ Direct additions, completions, screen actions, and MCP writes use the same recor
 Add new variants along these seams without modifying core domain or history code:
 
 - **CLI commands, flags, and interactive views:** Add flags and validation in [cli](../src/cli.rs), workflow handlers in [commands](../src/commands.rs) or [application](../src/application.rs), and single-pass row measurement in [layout](../src/ui/layout.rs) / [views](../src/ui/views.rs).
-- **MCP tools and schemas:** Change each tool's schema and typed decoder together in [arguments](../src/mcp/arguments.rs), keeping JSON-RPC framing isolated in [transport](../src/mcp/transport.rs).
+- **MCP tools and schemas:** Add or change a tool as one row of the [tool table](../src/mcp/tools.rs) (name, title, read or write hints, input and output schema, handler) with its typed decoder in [arguments](../src/mcp/arguments.rs); the row drives `tools/list`, dispatch and `--read-only`. Call scope (`cwd`, client folder, `--lock-project`) is decided in [scope](../src/mcp/scope.rs), and JSON-RPC framing and protocol versions stay isolated in [transport](../src/mcp/transport.rs). Text search for findings, tasks and `done` lives in [text::search](../src/text/search.rs).
 - **OpenAI-compatible ASR and LLM behavior:** Keep HTTP client policy, deadlines, retries, and safe diagnostics in [http](../src/http.rs); extend provider decoding, prompts, or validation in [asr](../src/asr.rs) and [llm](../src/llm.rs), and local keyword ranking in [text](../src/text.rs).
 - **Integration targets and audio sinks:** Add desktop/shell/agent snippets in [install](../src/install.rs) and new live-capture consumers behind `InputSink` in [audio](../src/audio.rs).
 
