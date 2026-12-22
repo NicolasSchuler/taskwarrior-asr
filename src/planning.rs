@@ -43,13 +43,10 @@ pub fn plan_batch(items: &[StructuredItem], opts: &CommitOptions) -> Result<Batc
     let mut first_scope = None;
     for item in &mut items {
         item.description = normalize_text(&item.description)?;
-        if matches!(
-            item.kind,
-            ItemKind::Todo | ItemKind::Finding | ItemKind::Update
-        ) {
+        if item.kind.accepts_project() {
             item.project = normalize_project(item.project.as_deref())?;
         }
-        if matches!(item.kind, ItemKind::Todo | ItemKind::Finding) {
+        if item.kind.creates_task() {
             if item.description.is_empty() {
                 return Err(Error::EmptyDescription);
             }

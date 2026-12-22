@@ -1,25 +1,52 @@
 //! Prepare prompt text and the only mutation targets its reply is allowed to reference.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use chrono::Duration as ChronoDuration;
 use serde_json::{Value, json};
 
 use super::{LlmClient, MeetingAnalysisContext, WorkspaceSnapshot};
+use crate::domain::ItemKind;
 use crate::taskwarrior::TwTask;
 use crate::text::rank_relevant_tasks;
 
 /// System prompt for structuring. It is identical on every call, so servers that cache prompt
 /// prefixes (such as llama.cpp) can reuse it; all workspace data and the transcript go into the
 /// user message.
-pub(super) const STATIC_STRUCTURING_SYSTEM_PROMPT: &str = r#"You convert spoken or typed researcher/engineer notes into structured Taskwarrior actions.
+pub(super) static STATIC_STRUCTURING_SYSTEM_PROMPT: LazyLock<String> =
+    LazyLock::new(|| with_kinds(STRUCTURING_TEMPLATE));
+
+/// System prompt for meeting analysis (the reduce pass over the whole meeting).
+pub(super) static STATIC_MEETING_SYSTEM_PROMPT: LazyLock<String> =
+    LazyLock::new(|| with_kinds(MEETING_TEMPLATE));
+
+/// `template` with the item kinds filled in from [`ItemKind`], so the prompts name exactly the
+/// kinds the validator accepts: `{KIND_UNION}` becomes `"todo" | "finding" | ...` and
+/// `{TARGETING_KINDS}` the kinds that act on an existing task, `done/update/...`.
+fn with_kinds(template: &str) -> String {
+    let union = ItemKind::ALL
+        .map(|kind| format!("\"{}\"", kind.prompt_name()))
+        .join(" | ");
+    let targeting = ItemKind::ALL
+        .into_iter()
+        .filter(|kind| kind.targets_existing())
+        .map(ItemKind::prompt_name)
+        .collect::<Vec<_>>()
+        .join("/");
+    template
+        .replace("{KIND_UNION}", &union)
+        .replace("{TARGETING_KINDS}", &targeting)
+}
+
+const STRUCTURING_TEMPLATE: &str = r#"You convert spoken or typed researcher/engineer notes into structured Taskwarrior actions.
 Return ONLY a single valid JSON object matching this exact schema (no markdown, no prose):
 {
   "items": [
     {
-      "kind": "todo" | "finding" | "done" | "update" | "annotate" | "start" | "stop",
+      "kind": {KIND_UNION},
       "description": "Crisp, grammatically clean text preserving exact technical terms (or closing/annotation note)",
-      "target": "existing task #ID or UUID ONLY for done/update/annotate/start/stop, else null",
+      "target": "existing task #ID or UUID ONLY for {TARGETING_KINDS}, else null",
       "project": "optional project override, empty string \"\" for explicit personal/global task, or null to inherit active repo",
       "due": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS (local wall time, NEVER append Z) or null",
       "wait": "YYYY-MM-DD deferral date when user says 'after Friday' / 'next week' / 'snooze', else null",
@@ -40,7 +67,7 @@ Rules:
 - Be conservative with "tags": prefer existing tags when clearly relevant; leave "tags": [] for plain todos instead of inventing noisy tags. Never manually add workspace.finding_tag.
 - If a "Custom instructions:" block is provided in the user message, follow those focus instructions while still adhering strictly to the JSON schema and rules above."#;
 
-pub(super) const STATIC_MEETING_SYSTEM_PROMPT: &str = r#"You are an expert technical meeting note-taker and Taskwarrior assistant.
+const MEETING_TEMPLATE: &str = r#"You are an expert technical meeting note-taker and Taskwarrior assistant.
 Given a meeting transcript (plus optional attendees, user bookmarks, and workspace data), produce a crisp structured meeting summary and extract concrete Taskwarrior items.
 Return ONLY a single valid JSON object matching this exact schema (no markdown fences, no prose):
 {
@@ -56,9 +83,9 @@ Return ONLY a single valid JSON object matching this exact schema (no markdown f
   "open_questions": ["Unresolved question, risk, or follow-up blocker"],
   "items": [
     {
-      "kind": "todo" | "finding" | "done" | "update" | "annotate" | "start" | "stop",
+      "kind": {KIND_UNION},
       "description": "Actionable task or logged technical finding (prefix owner like `[Alice] ...` when clearly assigned to someone from attendees)",
-      "target": "existing task #ID or UUID ONLY for done/update/annotate/start/stop, else null",
+      "target": "existing task #ID or UUID ONLY for {TARGETING_KINDS}, else null",
       "project": "optional project override, empty string \"\" for explicit personal/global task, or null to inherit active repo",
       "due": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS (local wall time, NEVER append Z) or null",
       "wait": "YYYY-MM-DD deferral date when deferred to a future date, else null",

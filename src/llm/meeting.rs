@@ -64,7 +64,7 @@ impl LlmClient {
         let prompt = meeting_prompt(effective_input, meeting_ctx, ctx);
         let result = self.complete_validated(
             ChatPrompt {
-                system: STATIC_MEETING_SYSTEM_PROMPT,
+                system: &STATIC_MEETING_SYSTEM_PROMPT,
                 user: &prompt.user,
                 temperature: MEETING_TEMPERATURE,
                 shape: Some(ReplyShape::Meeting),
