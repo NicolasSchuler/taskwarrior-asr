@@ -319,6 +319,10 @@ pub fn detect_git_root(cwd: &Path) -> Option<PathBuf> {
     detect_git_metadata(cwd).map(|m| m.toplevel)
 }
 
+// Declared here, away from the other submodules, to keep merges with `context/trust.rs` apart.
+mod git_cache;
+pub(crate) use git_cache::GitCache;
+
 fn resolve_common_repo_name(cwd: &Path, toplevel: &Path, git_common_dir: &str) -> Option<String> {
     let common_path = {
         let p = PathBuf::from(git_common_dir);
@@ -570,8 +574,30 @@ pub fn resolve_context(
     use_last_repo_fallback: bool,
     persist_last_repo: bool,
 ) -> ResolvedContext {
+    resolve_context_using(
+        detect_git_metadata,
+        cfg,
+        cwd,
+        state_dir,
+        explicit_project,
+        use_last_repo_fallback,
+        persist_last_repo,
+    )
+}
+
+/// [`resolve_context`] with the Git metadata from `git` instead of [`detect_git_metadata`]
+/// (the MCP server passes a [`GitCache`] lookup).
+pub(crate) fn resolve_context_using(
+    git: impl Fn(&Path) -> Option<GitMetadata>,
+    cfg: &Config,
+    cwd: &Path,
+    state_dir: &Path,
+    explicit_project: Option<&str>,
+    use_last_repo_fallback: bool,
+    persist_last_repo: bool,
+) -> ResolvedContext {
     let git_meta = if cfg.behavior.auto_detect_repo {
-        detect_git_metadata(cwd)
+        git(cwd)
     } else {
         None
     };
@@ -588,7 +614,7 @@ pub fn resolve_context(
         None if cfg.behavior.auto_detect_repo && use_last_repo_fallback => {
             match read_last_repo(state_dir) {
                 Some(last) => {
-                    let meta = detect_git_metadata(&last.repo_root);
+                    let meta = git(&last.repo_root);
                     let common = meta.as_ref().and_then(|m| m.common_repo_name.clone());
                     let gref = meta.and_then(|m| m.branch_sha);
                     (Some(last.repo_root), true, last.project, gref, common)

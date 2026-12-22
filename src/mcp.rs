@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::cli::resolve_cli_date;
 use crate::config::Config;
 use crate::context::{
-    BriefFinding, BriefTask, ProjectBrief, ResolvedContext, build_project_brief,
+    BriefFinding, BriefTask, GitCache, ProjectBrief, ResolvedContext, build_project_brief,
     render_brief_markdown, sync_markdown_if_configured,
 };
 use crate::meeting::{
@@ -86,6 +86,8 @@ pub struct McpServer {
     pub tw: TaskwarriorClient,
     options: McpOptions,
     session: Mutex<Session>,
+    /// Git metadata per directory, so calls in the same repository do not run `git` again.
+    git: GitCache,
 }
 
 impl McpServer {
@@ -106,6 +108,7 @@ impl McpServer {
             tw,
             options: McpOptions::default(),
             session: Mutex::new(Session::default()),
+            git: GitCache::default(),
         }
     }
 

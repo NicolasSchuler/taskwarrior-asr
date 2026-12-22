@@ -170,6 +170,7 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 
 - **Repository files.** [Markdown sync](projects.md#file-and-path-rules) requires a matching repository project. Explicitly global additions skip it. `synced_markdown` is the path written, or `null` when sync is off or skipped. When writing the file fails, the change is still saved and the result has a `sync_warning` saying why.
 - **No inbox tag.** `behavior.inbox_tag` is never added to tasks or findings created through MCP.
+- **Order and speed.** The server answers calls one at a time, in the order they arrive, so two writes never overlap and a read sent after a write sees it. It remembers each folder's Git repository, branch and commit between calls and checks a few files to see that they are unchanged. It runs `git` again after a commit, a branch switch, a repository created or removed, or one minute. `.taskvoice.toml` is read on every call.
 
 ## Agents without MCP
 

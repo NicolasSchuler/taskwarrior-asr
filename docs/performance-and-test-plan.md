@@ -44,6 +44,20 @@ The new digest also matched the ordered task and finding UUIDs from a full expor
 
 Two component measurements help explain the changes to Review and receipt rendering. After checking that the hints matched, timing ten proposals against 1,000 open tasks gave medians of 42.7 ms before and 3.2 ms after across 11 paired samples. Preparing the badge from a log with 5,000 records took 6.8 ms before and 0.4 ms after across 17 paired samples. For 20 records both paths took about 0.02 ms. JSON receipts skip this work.
 
+### MCP calls
+
+The MCP server used to run `git rev-parse` twice for every call. It now keeps each folder's Git details and checks with a few file reads that the repository, branch and commit are unchanged. A repeated call in the same repository runs no `git` at all. The table shows median milliseconds for five paired sessions of release builds over stdio, alternating the two builds, five calls each. The large store held 1,250 open tasks, 300 findings and 2,000 older completions in 30 projects; the small one held 62 open tasks, 14 findings and 100 completions. The machine was heavily loaded (load average about 30 on 10 cores), so the absolute times are high. `list_meetings` reads no tasks, so it shows the Git cost alone.
+
+| Call | Large before | After | Small before | After |
+| --- | ---: | ---: | ---: | ---: |
+| `list_todos` with `limit: 10` | 56.1 | 27.5 | 17.9 | 8.7 |
+| `search_findings` with a query | 49.9 | 30.1 | 17.5 | 8.3 |
+| `get_project_context` | 67.2 | 54.1 | 28.9 | 18.5 |
+| `list_meetings` | 10.8 | 0.2 | 10.0 | 0.1 |
+| Four `list_todos` sent together, last reply | 140.6 | 119.6 | 68.9 | 33.7 |
+
+Calls still run one after another. Running reads side by side would save at most one call's time when a client sends several reads at once: four `task export` processes in parallel took 179 ms against 247 ms one after another on the same loaded machine. It would also reorder replies and need a write barrier, so the server keeps its strict order. Every reply was checked in both builds, including a read sent right after a write.
+
 ## Test feedback
 
 The Today listing test now seeds 14 tasks in one native import and uses the CLI to add one ready and one waiting task. The isolated test took a median of 2.89 seconds before and 0.56 seconds after across five paired runs with warm binaries.
