@@ -277,11 +277,12 @@ pub(crate) async fn run_retry_flow(
         );
     }
     let retry_cfg = scope.config(request.cfg);
-    let saved = scope.request(
+    let mut saved = scope.request(
         &request,
         &retry_cfg,
         saved_capture_time(capture.path(), meta.as_ref()),
     );
+    saved.clipboard = saved_clipboard(meta.as_ref(), question, output);
     let result = match &capture {
         FailedCapture::AudioWav(path) if question => {
             let ask = AskArgs {
@@ -635,6 +636,26 @@ fn drop_summary(saved: SavedCapture<'_>) -> String {
     format!("saved {what} `{name}` ({})", details.join(", "))
 }
 
+/// The `--clipboard` text a capture was kept with before its commit, for Review to show and the
+/// new tasks to get. `--yes` skips Review, so it leaves the text out and says so.
+fn saved_clipboard(
+    meta: Option<&FailedCaptureMeta>,
+    question: bool,
+    output: CaptureOutput,
+) -> Option<&str> {
+    let clipboard = meta
+        .and_then(|meta| meta.clipboard.as_deref())
+        .filter(|_| !question)?;
+    if output.mode.yes {
+        eprintln!(
+            "{} The clipboard text saved with this capture is left out: `--yes` skips Review, which has to show it first. Retry without `--yes` to attach it.",
+            style::amber(output.ui.color, "⚠")
+        );
+        return None;
+    }
+    Some(clipboard)
+}
+
 /// Where and for which project a saved capture is replayed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RetryScope<'a> {
@@ -728,6 +749,7 @@ mod tests {
             instructions: instructions.map(str::to_string),
             meeting_id: None,
             source_annotation: None,
+            clipboard: None,
             captured_at: None,
             kind: CaptureKind::Tasks,
         }

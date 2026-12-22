@@ -178,8 +178,22 @@ impl CaptureOrigin {
             instructions: self.instructions.clone(),
             meeting_id: self.meeting_id.clone(),
             source_annotation: None,
+            clipboard: None,
             captured_at: Some(self.captured_at),
             kind: CaptureKind::Tasks,
+        }
+    }
+
+    /// [`Self::failed_meta`] for a capture kept before its commit, with its `--clipboard` text,
+    /// which `retry` shows in Review and attaches to the new tasks.
+    pub(crate) fn failed_meta_with_clipboard(
+        &self,
+        stage: CaptureStage,
+        clipboard: Option<&str>,
+    ) -> FailedCaptureMeta {
+        FailedCaptureMeta {
+            clipboard: clipboard.map(ToString::to_string),
+            ..self.failed_meta(stage)
         }
     }
 }

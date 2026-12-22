@@ -1738,7 +1738,7 @@ async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed(
     let secured = secure_recording(
         &harness.cfg,
         harness.state(),
-        &harness.origin,
+        &harness.origin.failed_meta(CaptureStage::Processing),
         raw_tone(0.0),
         false,
         &mut metrics,
@@ -1752,7 +1752,7 @@ async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed(
     let secured = secure_recording(
         &harness.cfg,
         harness.state(),
-        &harness.origin,
+        &harness.origin.failed_meta(CaptureStage::Processing),
         raw_tone(0.2),
         false,
         &mut metrics,
@@ -1771,7 +1771,7 @@ async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed(
     let secured = secure_recording(
         &harness.cfg,
         harness.state(),
-        &harness.origin,
+        &harness.origin.failed_meta(CaptureStage::Processing),
         raw_tone(0.2),
         false,
         &mut metrics,

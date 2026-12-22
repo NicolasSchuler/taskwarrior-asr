@@ -442,6 +442,7 @@ async fn retry_list_preserves_on_unconfirmed_and_recovers_with_yes() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -1326,6 +1327,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -2251,6 +2253,7 @@ async fn retrying_a_failed_spoken_question_answers_it_and_never_creates_tasks() 
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -2383,6 +2386,7 @@ fn retry_never_sees_a_capture_still_being_processed_but_recovers_one_whose_proce
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -2532,6 +2536,7 @@ fn status_and_today_point_at_failed_captures_waiting_for_retry() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -2872,6 +2877,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -2959,6 +2965,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };

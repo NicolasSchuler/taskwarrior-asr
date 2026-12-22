@@ -275,6 +275,7 @@ mod tests {
             instructions: None,
             meeting_id: None,
             source_annotation: None,
+            clipboard: None,
             captured_at: None,
             kind: Default::default(),
         }

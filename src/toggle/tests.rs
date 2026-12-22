@@ -92,6 +92,7 @@ fn failed_capture_preservation_sidecar_meta_and_removal() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };
@@ -1693,6 +1694,7 @@ fn failed_captures_are_counted_without_metadata_or_stray_files() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        clipboard: None,
         captured_at: None,
         kind: Default::default(),
     };

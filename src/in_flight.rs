@@ -358,6 +358,7 @@ mod tests {
             instructions: Some("focus on deadlines".into()),
             meeting_id: None,
             source_annotation: None,
+            clipboard: None,
             captured_at: Some(
                 chrono::DateTime::parse_from_rfc3339("2026-12-10T09:30:00+01:00").unwrap(),
             ),

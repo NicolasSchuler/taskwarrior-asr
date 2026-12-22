@@ -1738,6 +1738,88 @@ async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_mo
     }
 }
 
+/// Words saved for `retry` before their commit keep the `--clipboard` text: `retry` shows it in
+/// Review and attaches it; `retry --yes`, which skips Review, leaves it out and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let paste = env.clipboard_command("see https://example.org/review-42\n");
+    let save_for_later = |words: &str| {
+        let mut term =
+            Terminal::launch(env.cmd().env("TASKVOICE_CLIPBOARD_COMMAND", &paste).args([
+                "text",
+                "--clipboard",
+                words,
+            ]));
+        term.wait_until("s save for later");
+        term.master().write_all(b"s").unwrap();
+        let (status, output) = term.output_until_exit();
+        assert_eq!(status.code(), Some(1), "{output:?}");
+        assert!(output.contains("kept for `taskvoice retry`"), "{output:?}");
+    };
+    tokio::task::block_in_place(|| save_for_later("reply to the reviewers"));
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let meta = env.failed_meta(&saved[0]);
+    assert_eq!(
+        meta["clipboard"], "see https://example.org/review-42",
+        "{meta}"
+    );
+
+    let llm = reply_to_the_reviewers_llm().await;
+    let model = format!("{}/v1", llm.uri());
+    tokio::task::block_in_place(|| {
+        let mut term =
+            Terminal::launch(env.cmd().env("TASKVOICE_LLM_BASE_URL", &model).arg("retry"));
+        term.wait_until_all(&[
+            "clipboard: see https://example.org/review-42",
+            "The transcript and the clipboard text are attached",
+        ]);
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(
+        tasks[0]["annotations"]
+            .to_string()
+            .contains("clipboard: see https://example.org/review-42"),
+        "{tasks:?}"
+    );
+    assert!(env.failed_captures().is_empty());
+    for request in llm.received_requests().await.unwrap() {
+        assert!(!String::from_utf8_lossy(&request.body).contains("review-42"));
+    }
+
+    tokio::task::block_in_place(|| save_for_later("reply to the editor"));
+    let out = env
+        .cmd()
+        .env("TASKVOICE_LLM_BASE_URL", &model)
+        .args(["retry", "--yes"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("The clipboard text saved with this capture is left out"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("review-42"), "{stderr}");
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|task| task["annotations"].to_string().contains("review-42"))
+            .count(),
+        1,
+        "{tasks:?}"
+    );
+}
+
 /// An LLM endpoint that proposes one task, "Reply to the reviewers".
 async fn reply_to_the_reviewers_llm() -> wiremock::MockServer {
     let llm = wiremock::MockServer::start().await;
