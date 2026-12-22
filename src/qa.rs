@@ -10,12 +10,17 @@
 //! context changes little between questions and servers that cache prompt prefixes can reuse it.
 //! The payload tells the model how many tasks were left out.
 
+pub(crate) mod citations;
 pub(crate) mod presentation;
 
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
+
+pub use citations::QaSource;
+use citations::SentSources;
 
 use crate::llm::{AnswerPrompt, LlmClient, TokenUsage};
 use crate::taskwarrior::{TaskwarriorClient, TwTask, parse_tw_utc};
@@ -33,9 +38,11 @@ const URGENT_PENDING: usize = 5;
 const COMPLETED_TODO_WINDOW_DAYS: i64 = 30;
 
 /// One task as the LLM sees it. Findings carry no id, due date or priority; `uuid` is the short
-/// form.
+/// form. `ref` is how the answer cites it: `#ID` for an open task, the short UUID otherwise.
 #[derive(Debug, Serialize)]
 struct QaTaskView {
+    #[serde(rename = "ref")]
+    reference: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<u64>,
     uuid: String,
@@ -90,8 +97,26 @@ pub struct QaAnswer {
     pub finding_count: usize,
     /// Completed tasks carrying the finding tag in scope.
     pub total_findings: usize,
+    /// Todos completed in the last 30 days sent to the LLM.
+    pub completed_count: usize,
+    /// Todos completed in the last 30 days in scope.
+    pub total_completed: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// The tasks and findings the answer cites that were sent with the question, in the order
+    /// first cited, with the words they were sent with.
+    pub sources: Vec<QaSource>,
+    /// References in the answer that name nothing that was sent, as written; each is marked
+    /// `(unverified)` in `answer_markdown`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unverified_references: Vec<String>,
+}
+
+/// What a streamed answer sends as it goes: first what was sent with the question (so lines can
+/// be checked as they arrive), then pieces of visible text.
+pub(crate) enum AnswerEvent {
+    Sent(Arc<SentSources>),
+    Text(String),
 }
 
 /// What `ask` was asked and where to look.
@@ -109,6 +134,7 @@ pub(crate) struct PreparedQuestion {
     question: String,
     payload: QaContextPayload,
     context_json: String,
+    sent: Arc<SentSources>,
 }
 
 /// Export pending tasks, todos completed in the last `COMPLETED_TODO_WINDOW_DAYS` days and
@@ -126,22 +152,24 @@ pub(crate) async fn prepare_question(
         Ok((pending, all_completed))
     })
     .await??;
-    let payload = question_context(pending, all_completed, request);
+    let (payload, sent) = question_context(pending, all_completed, request);
     // Compact rather than pretty-printed JSON, to keep the prompt small.
     let context_json = serde_json::to_string(&payload)?;
     Ok(PreparedQuestion {
         question: request.question.trim().to_string(),
         payload,
         context_json,
+        sent: Arc::new(sent),
     })
 }
 
-/// Have the LLM answer `prepared`. With `stream_to`, the server is asked to stream the answer
-/// and its visible text goes there as it arrives (see [`LlmClient::answer_question_streaming`]).
+/// Have the LLM answer `prepared`, and check the answer's references against what was sent.
+/// With `stream_to`, the server is asked to stream the answer and its visible text goes there as
+/// it arrives (see [`LlmClient::answer_question_streaming`]).
 pub(crate) async fn answer_question(
     llm: &LlmClient,
     prepared: &PreparedQuestion,
-    stream_to: Option<&UnboundedSender<String>>,
+    stream_to: Option<&UnboundedSender<AnswerEvent>>,
 ) -> anyhow::Result<QaAnswer> {
     let prompt = AnswerPrompt {
         question: &prepared.question,
@@ -154,21 +182,26 @@ pub(crate) async fn answer_question(
         Some(sender) => {
             llm.answer_question_streaming(prompt, &mut |text| {
                 // The receiver is gone only once the command stopped listening.
-                let _ = sender.send(text.to_string());
+                let _ = sender.send(AnswerEvent::Text(text.to_string()));
             })
             .await?
         }
     };
     let payload = &prepared.payload;
+    let checked = citations::check(&answer_markdown, &prepared.sent);
     Ok(QaAnswer {
         question: prepared.question.clone(),
         scope: payload.scope.clone(),
-        answer_markdown,
+        answer_markdown: checked.text,
         todo_count: payload.shown_pending,
         total_todos: payload.total_pending,
         finding_count: payload.shown_findings,
         total_findings: payload.total_findings,
+        completed_count: payload.shown_recent_completed,
+        total_completed: payload.total_recent_completed,
         usage: Some(usage),
+        sources: checked.sources,
+        unverified_references: checked.unverified,
     })
 }
 
@@ -178,12 +211,15 @@ pub(crate) async fn run_qa_timed(
     tw: &TaskwarriorClient,
     llm: &LlmClient,
     request: &QaRequest<'_>,
-    stream_to: Option<&UnboundedSender<String>>,
+    stream_to: Option<&UnboundedSender<AnswerEvent>>,
     timings: &mut crate::perf::StageTimingsMs,
 ) -> anyhow::Result<QaAnswer> {
     let started = Instant::now();
     let prepared = prepare_question(tw, request).await?;
     timings.snapshot = Some(started.elapsed().as_millis() as u64);
+    if let Some(sender) = stream_to {
+        let _ = sender.send(AnswerEvent::Sent(Arc::clone(&prepared.sent)));
+    }
     let started = Instant::now();
     let answer = answer_question(llm, &prepared, stream_to).await?;
     timings.llm = Some(started.elapsed().as_millis() as u64);
@@ -231,7 +267,7 @@ fn question_context(
     mut pending: Vec<TwTask>,
     all_completed: Vec<TwTask>,
     request: &QaRequest<'_>,
-) -> QaContextPayload {
+) -> (QaContextPayload, SentSources) {
     let cutoff_30d = Utc::now() - ChronoDuration::days(COMPLETED_TODO_WINDOW_DAYS);
 
     let mut findings: Vec<TwTask> = Vec::new();
@@ -268,6 +304,7 @@ fn question_context(
     findings.sort_by(newest_first);
 
     let to_view = |t: &TwTask, is_finding: bool| QaTaskView {
+        reference: reference(t, is_finding),
         id: if is_finding {
             None
         } else {
@@ -313,9 +350,12 @@ fn question_context(
 
     let chosen = select_within_budget(&candidates, request.context_chars);
     let mut sent: [Vec<(usize, QaTaskView)>; 3] = Default::default();
+    let mut sources = SentSources::default();
     for index in chosen {
         let candidate = &candidates[index];
         if let Some(view) = views[candidate.list.index()][candidate.position].take() {
+            let task = &lists[candidate.list.index()].1[candidate.position];
+            sources.add(source(task, &view, candidate.list));
             sent[candidate.list.index()].push((candidate.position, view));
         }
     }
@@ -324,7 +364,7 @@ fn question_context(
         list.into_iter().map(|(_, view)| view).collect::<Vec<_>>()
     });
 
-    QaContextPayload {
+    let payload = QaContextPayload {
         scope: request.project.unwrap_or("all projects").to_string(),
         finding_tag: request.finding_tag.to_string(),
         total_pending: pending.len(),
@@ -336,6 +376,33 @@ fn question_context(
         pending_todos: pending_sent,
         recent_completed_todos: completed_sent,
         logged_findings: findings_sent,
+    };
+    (payload, sources)
+}
+
+/// How an answer cites `task`: `#ID` for an open task with an ID, the short UUID otherwise.
+fn reference(task: &TwTask, is_finding: bool) -> String {
+    match task.id.filter(|&id| id > 0 && !is_finding) {
+        Some(id) => format!("#{id}"),
+        None => crate::taskwarrior::short_id(&task.uuid).to_ascii_lowercase(),
+    }
+}
+
+/// `task` as a source the answer can cite, with the words it was sent with.
+fn source(task: &TwTask, view: &QaTaskView, list: List) -> QaSource {
+    QaSource {
+        reference: view.reference.clone(),
+        uuid: task.uuid.clone(),
+        kind: match list {
+            List::Pending => "todo",
+            List::Completed => "completed",
+            List::Finding => "finding",
+        },
+        description: view.description.clone(),
+        project: view.project.clone(),
+        due: view.due.clone(),
+        date: view.logged_at.clone(),
+        annotations: view.annotations.clone(),
     }
 }
 
@@ -441,7 +508,7 @@ mod tests {
     fn pending(id: u64, description: &str, urgency: f64) -> TwTask {
         serde_json::from_value(json!({
             "id": id,
-            "uuid": format!("22222222-2222-4222-8222-{id:012}"),
+            "uuid": format!("{id:08x}-2222-4222-8222-{id:012}"),
             "description": description,
             "status": "pending",
             "urgency": urgency,
@@ -467,7 +534,7 @@ mod tests {
         last.description = "matching task".into();
         last.annotations
             .push(serde_json::from_value(json!({"description": "RoPE"})).unwrap());
-        let payload = question_context(Vec::new(), completed, &request("RoPE", 1_000_000));
+        let (payload, _) = question_context(Vec::new(), completed, &request("RoPE", 1_000_000));
         assert_eq!(payload.shown_recent_completed, MAX_COMPLETED_TODOS);
         assert_eq!(payload.total_recent_completed, MAX_COMPLETED_TODOS + 1);
         assert!(
@@ -488,7 +555,8 @@ mod tests {
             .chain([pending(201, "Tune the tokenizer merges", 0.0)])
             .collect();
         let budget = 4_000;
-        let payload = question_context(tasks.clone(), Vec::new(), &request("tokenizer", budget));
+        let (payload, sent) =
+            question_context(tasks.clone(), Vec::new(), &request("tokenizer", budget));
         let sent_chars: usize = payload
             .pending_todos
             .iter()
@@ -505,9 +573,11 @@ mod tests {
         assert!(ids.len() < 30, "{ids:?}");
         assert_eq!(payload.total_pending, 201);
         assert_eq!(payload.shown_pending, ids.len());
+        // Only what was sent can be cited: by ID or by UUID prefix.
+        assert_eq!(sent.len(), 2 * ids.len());
 
         // Another question: the same leading tasks, in the same order.
-        let other = question_context(tasks, Vec::new(), &request("what is due", budget));
+        let (other, _) = question_context(tasks, Vec::new(), &request("what is due", budget));
         let other_ids: Vec<u64> = other.pending_todos.iter().filter_map(|v| v.id).collect();
         assert_eq!(&other_ids[..URGENT_PENDING], &ids[..URGENT_PENDING]);
         assert!(!other_ids.contains(&201));
@@ -524,7 +594,7 @@ mod tests {
             pending(1, &"y".repeat(5_000), 10.0),
             pending(2, "Short one", 5.0),
         ];
-        let payload = question_context(tasks, Vec::new(), &request("anything", 2_000));
+        let (payload, _) = question_context(tasks, Vec::new(), &request("anything", 2_000));
         let ids: Vec<u64> = payload.pending_todos.iter().filter_map(|v| v.id).collect();
         assert_eq!(ids, [2]);
     }

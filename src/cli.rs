@@ -792,6 +792,12 @@ pub struct AskArgs {
     /// Use an existing audio file for the spoken question.
     #[arg(long, value_name = "PATH", conflicts_with = "question")]
     pub file: Option<PathBuf>,
+
+    /// After the answer, show each task or finding it cites in full: its description, every
+    /// annotation, its dates and the UUID to open it with. A terminal shows a one-line list
+    /// without it; `--json` always includes `sources`.
+    #[arg(long)]
+    pub sources: bool,
 }
 
 #[derive(Debug, Args)]

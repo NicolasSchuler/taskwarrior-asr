@@ -15,7 +15,7 @@ use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, WarmUp};
 use crate::qa;
-use crate::qa::presentation::AnswerLines;
+use crate::qa::presentation::{AnswerLines, render_sources};
 use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
@@ -256,7 +256,7 @@ pub(crate) async fn run_ask_flow(
     // On a terminal the answer is shown line by line as it arrives; `--json`, `--plain` and
     // piped output get it whole, as before.
     let streaming = ui.interactive_lists && !mode.json;
-    let (sender, mut pieces) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (sender, mut pieces) = tokio::sync::mpsc::unbounded_channel::<qa::AnswerEvent>();
     let mut lines = AnswerLines::new(&scope_label, ui.stdout_color);
     let mut fut = Box::pin(qa::run_qa_timed(
         &tw,
@@ -271,7 +271,7 @@ pub(crate) async fn run_ask_flow(
     let result = loop {
         tokio::select! {
             res = &mut fut => break res,
-            Some(piece) = pieces.recv() => show_answer_piece(&mut lines, &mut renderer, &piece)?,
+            Some(piece) = pieces.recv() => show_answer_piece(&mut lines, &mut renderer, piece)?,
             _ = interval.tick() => {
                 if poll_cancel_key(ui) {
                     drop(fut);
@@ -306,7 +306,7 @@ pub(crate) async fn run_ask_flow(
     drop(fut);
     // Pieces sent just before the answer was complete, then its last line.
     while let Ok(piece) = pieces.try_recv() {
-        show_answer_piece(&mut lines, &mut renderer, &piece)?;
+        show_answer_piece(&mut lines, &mut renderer, piece)?;
     }
     let lines_shown = lines.started();
     if lines_shown {
@@ -333,12 +333,21 @@ pub(crate) async fn run_ask_flow(
             "{}",
             serde_json::to_string_pretty(&answer)?
         )?;
-    } else if !lines_shown {
-        writeln!(
-            io::stdout().lock(),
-            "{}",
-            render_markdown_answer(&answer.answer_markdown, &answer.scope, ui.stdout_color)
-        )?;
+    } else {
+        let mut out = io::stdout().lock();
+        if !lines_shown {
+            writeln!(
+                out,
+                "{}",
+                render_markdown_answer(&answer.answer_markdown, &answer.scope, ui.stdout_color)
+            )?;
+        }
+        // A terminal gets the list of sources; piped output only when asked for.
+        if args.sources || ui.interactive_lists {
+            for line in render_sources(&answer, args.sources, ui.stdout_color) {
+                writeln!(out, "{line}")?;
+            }
+        }
     }
     crate::shutdown::mark_work_completed();
 
@@ -366,10 +375,10 @@ pub(crate) async fn run_ask_flow(
 fn show_answer_piece(
     lines: &mut AnswerLines,
     renderer: &mut InlineRenderer,
-    piece: &str,
+    piece: qa::AnswerEvent,
 ) -> io::Result<()> {
     let was_shown = lines.started();
-    let ready = lines.push(piece);
+    let ready = lines.event(piece);
     if !was_shown && lines.started() {
         renderer.clear()?;
     }

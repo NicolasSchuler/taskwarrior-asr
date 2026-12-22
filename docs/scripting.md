@@ -86,7 +86,7 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `retry --list`, `retry NAME --drop` (or `retry --drop --yes`) | The saved captures with their stage and project, or the dropped capture |
 | `today`, `triage`, `findings`, `status`, `digest`, `context` | The same information as the normal output |
 | `perf` | A `summary` and matching `records`, newest first. An empty selection has zero runs and an empty array |
-| `ask` | The question, its scope, the answer as Markdown, and counts |
+| `ask` | The question, its scope, the answer as Markdown, and counts of what was sent and what is in scope. `sources` lists the tasks and findings the answer cites (`ref`, `uuid`, `kind`, `description`, and `project`, `due`, `date` and `annotations` when set); `unverified_references`, present only when there are any, lists references that match nothing sent, which the answer marks `(unverified)` |
 | `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its `name`, `status` (`pass`, `warn`, `fail` or `skip`), `detail`, `required` (false for a server you have not set up, the microphone without voice capture, and the optional rows) and `next_steps`: one `{"text", "command"}` per problem, where `command` can be `null` |
 | `toggle` | Whether the press started or stopped a recording, and the worker's process ID |
 | `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success |

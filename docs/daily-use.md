@@ -148,6 +148,18 @@ In a terminal the answer appears line by line as your model writes it, and <kbd>
 
 To speak your question, run `taskvoice ask` and press <kbd>Enter</kbd> to stop recording. To use a file, pass `--file` followed by its path. If microphone transcription fails, [check for a saved question](undo-and-retry.md#retry-a-saved-capture).
 
+### Check the sources of an answer
+
+Every task and finding sent with the question carries a reference: `#12` for an open task, the first eight characters of its UUID (such as `1a2b3c4d`) for a finding or completed task. The model is asked to cite them in brackets, and taskvoice checks each one against what it sent:
+
+- In a terminal, a **Sources** list follows the answer, one line per cited task or finding, and a last line says how many open tasks, recent completions and findings were searched in which project.
+- A reference that matches nothing sent is marked `(unverified)` in the answer and named below it. Treat that part of the answer as unsupported.
+- `--sources` shows each cited record in full instead, with every annotation, its dates and its UUID, also when the output is piped. Open one in Taskwarrior with `task UUID info`.
+
+```bash
+taskvoice ask --sources "Why did we keep the old tokenizer?"
+```
+
 ## Status and digest
 
 Use `status` to count active, overdue, ready, stale and waiting tasks and check for captures awaiting retry.

@@ -930,6 +930,8 @@ fn an_answer_is_shown_while_it_arrives() {
     let (status, output) = term.output_until_exit();
     assert!(status.success(), "{output:?}");
     assert!(output.contains("Second line"), "{output:?}");
+    // P10: a terminal gets the scope searched after the answer.
+    assert!(output.contains("Searched 0 of 0 open tasks"), "{output:?}");
     let answer = &shown[shown.find("First line").unwrap()..];
     assert!(
         lines_start_at_column_zero(&format!("{answer}{output}")),
