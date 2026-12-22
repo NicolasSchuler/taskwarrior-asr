@@ -563,6 +563,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
     SelectionFrame {
         lines,
         cards,
+        fields: Vec::new(),
         first: win_start,
         selected: selected.unwrap_or(0),
         total: tasks.len(),
@@ -652,6 +653,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         return SelectionFrame {
             lines,
             cards: std::iter::once(start..end).collect(),
+            fields: Vec::new(),
             first: last,
             selected: last,
             total,
@@ -741,6 +743,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
     SelectionFrame {
         lines,
         cards: std::iter::once(start..end).collect(),
+        fields: Vec::new(),
         first: index,
         selected: index,
         total,

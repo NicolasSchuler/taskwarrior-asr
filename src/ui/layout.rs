@@ -11,6 +11,9 @@ use unicode_width::UnicodeWidthStr;
 pub struct SelectionFrame {
     pub(super) lines: Vec<String>,
     pub(super) cards: Vec<Range<usize>>,
+    /// The selected card's open form up to the field being typed in: each field's rows, the last
+    /// with its hint or error. That one shows even when the card does not fit. Empty without a form.
+    pub(super) fields: Vec<Range<usize>>,
     pub(super) first: usize,
     pub(super) selected: usize,
     pub(super) total: usize,
@@ -234,9 +237,11 @@ impl MeasuredFrame {
         out.rows += 1;
 
         let window = self.neighboring_cards(&frame.cards, slot, spare);
-        // Keep the beginning of an exceptionally long task or preview. The final row
-        // always belongs to the controls, even when the selection alone fills the rest.
-        for index in window {
+        // Keep the beginning of an exceptionally long task or preview, but for what a field
+        // being typed in further down needs. The final row always belongs to the controls, even
+        // when the selection alone fills the rest.
+        let left_out = self.above_field(&selected, &frame.fields, self.max_rows - 1 - out.rows);
+        for index in window.filter(|index| !left_out.contains(index)) {
             let remaining = self.max_rows - 1 - out.rows;
             if remaining == 0 {
                 break;
@@ -245,6 +250,31 @@ impl MeasuredFrame {
         }
         self.push(&mut out, self.lines.len() - 1, 1);
         out
+    }
+
+    /// The rows of `card` to leave out so that the last of `fields` shows within `room` rows,
+    /// beneath the card's first row and with as many of the fields before it as fit. Empty when
+    /// it shows anyway.
+    fn above_field(
+        &self,
+        card: &Range<usize>,
+        fields: &[Range<usize>],
+        room: usize,
+    ) -> Range<usize> {
+        let first = card.start + 1;
+        let Some(field) = fields.last() else {
+            return first..first;
+        };
+        if self.height(card.start..field.end) <= room {
+            return first..first;
+        }
+        let room = room.saturating_sub(self.heights[card.start]);
+        let from = fields
+            .iter()
+            .map(|field| field.start)
+            .find(|&from| self.height(from..field.end) <= room)
+            .unwrap_or(field.start);
+        first..from
     }
 
     /// Expand around the selection by whole cards, including their separators.

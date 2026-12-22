@@ -2057,6 +2057,42 @@ fn a_due_date_typed_into_a_card_is_checked_then_committed() {
     );
 }
 
+/// In a window too small for the whole card, the field being typed in shows, under the first row
+/// of its title.
+#[test]
+fn the_field_being_typed_in_stays_on_a_small_screen() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Write to the editor and ask whether the appendix with all of the ablation tables may stay in the main document or has to move to the supplement"}"#,
+        "supplement",
+    );
+    term.resize(40, 10);
+    // The first line of the smaller frame: keys count again once it is drawn.
+    let mut shown = term.wait_until("1/1 · …");
+    // Tab opens the title; five more go to the last field.
+    term.master()
+        .write_all(b"\t\t\t\t\t\tcamera-ready")
+        .unwrap();
+    shown.push_str(&term.wait_until("camera-ready"));
+    let last = &shown[shown.rfind("tags").unwrap_or_else(|| panic!("{shown:?}"))..];
+    assert!(last.contains("camera-ready"), "{shown:?}");
+    assert!(shown.contains("Write to the editor"), "{shown:?}");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("Enter commit");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let task = &env.export()[0];
+    // The other tag is the repository's own.
+    assert_eq!(
+        task["tags"],
+        serde_json::json!(["camera-ready", "research"])
+    );
+}
+
 /// P1: a skip, a change typed into another card and `u` work together: undo takes back the last
 /// change only, and the summary says what will be saved.
 #[test]

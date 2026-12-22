@@ -1,6 +1,8 @@
 //! The fields of the selected Review card, opened in place with Tab: one row per field the
 //! item's kind uses, the focused one holding a [`LineEdit`], with what may be typed beneath it.
 
+use std::ops::Range;
+
 use chrono::{DateTime, Local};
 
 use super::super::hints::{ESSENTIAL, KeyHint, render_key_hints};
@@ -123,7 +125,8 @@ pub struct FormView {
 const FORM_INDENT: usize = 4;
 
 /// The form's rows beneath the card's title: each field's label and value (`old → new` when it
-/// changed), the focused field as an editor with its error and hint beneath it.
+/// changed), the focused field as an editor with its error and hint beneath it. Also the
+/// rows of each field, up to the focused one.
 pub(super) fn form_rows(
     form: &FormView,
     item: &StructuredItem,
@@ -132,7 +135,7 @@ pub(super) fn form_rows(
     now: DateTime<Local>,
     width: usize,
     color: bool,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<Range<usize>>) {
     let column = form
         .fields
         .iter()
@@ -141,7 +144,9 @@ pub(super) fn form_rows(
         .unwrap_or(0);
     let indent = FORM_INDENT + column + 2;
     let mut rows = Vec::new();
+    let mut fields = Vec::new();
     for (at, field) in form.fields.iter().enumerate() {
+        let start = rows.len();
         let label = field.label(item.kind);
         let pointer = if at == form.focused {
             style::cyan(color, "▸")
@@ -165,6 +170,7 @@ pub(super) fn form_rows(
                 let runs = [Run::words(&form.hint, style::dim).gap(0)];
                 rows.extend(flow(&" ".repeat(indent), &runs, indent, width, color));
             }
+            fields.push(start..rows.len());
             continue;
         }
         let now_shown = field.shown(item, opts, now);
@@ -174,8 +180,11 @@ pub(super) fn form_rows(
         };
         let runs = [Run::words(&value, style::muted).gap(0)];
         rows.extend(flow(&lead, &runs, indent, width, color));
+        if at < form.focused {
+            fields.push(start..rows.len());
+        }
     }
-    rows
+    (rows, fields)
 }
 
 /// The key bar while a field is open.

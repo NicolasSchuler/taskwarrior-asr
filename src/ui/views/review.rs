@@ -266,6 +266,7 @@ pub fn render_review_selection(
         ));
     }
     let mut card_rows = Vec::new();
+    let mut form_fields = Vec::new();
     let mut planned_index = win_start
         - cards
             .iter()
@@ -278,14 +279,16 @@ pub fn render_review_selection(
             planned_index += 1;
             planned_index - 1
         });
-        lines.extend(card_lines(
+        let (rows, fields) = card_lines(
             card,
             idx == state.selected,
             plan.as_ref().zip(planned),
             commit_opts,
             state,
             env,
-        ));
+        );
+        lines.extend(rows);
+        form_fields.extend(fields.iter().map(|f| start + f.start..start + f.end));
         card_rows.push(start..lines.len());
         if idx + 1 < win_end {
             lines.push(String::new());
@@ -313,6 +316,7 @@ pub fn render_review_selection(
     SelectionFrame {
         lines,
         cards: card_rows,
+        fields: form_fields,
         first: win_start,
         selected: state.selected,
         total: cards.len(),
@@ -322,7 +326,8 @@ pub fn render_review_selection(
 }
 
 /// The rows of one card: its title row and, unless it is skipped, its open form or its body.
-/// `planned` is the batch plan with this card's index in it.
+/// `planned` is the batch plan with this card's index in it. Also the rows of
+/// each field of the form, up to the focused one (none without a form).
 fn card_lines(
     card: &CardView<'_>,
     selected: bool,
@@ -330,7 +335,7 @@ fn card_lines(
     commit_opts: &CommitOptions,
     state: &ReviewViewState,
     env: RenderEnv,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<Range<usize>>) {
     let RenderEnv {
         now, width, color, ..
     } = env;
@@ -356,18 +361,17 @@ fn card_lines(
     ];
     let mut rows = flow(&lead, &runs, CARD_INDENT, width, color);
     if card.skipped {
-        return rows;
+        return (rows, Vec::new());
     }
+    let mut fields = Vec::new();
     match state.form.as_ref().filter(|_| selected) {
-        Some(form_view) => rows.extend(form::form_rows(
-            form_view,
-            item,
-            card.original,
-            opts,
-            now,
-            width,
-            color,
-        )),
+        Some(form_view) => {
+            let (form, form_fields) =
+                form::form_rows(form_view, item, card.original, opts, now, width, color);
+            let title = rows.len();
+            fields.extend(form_fields.iter().map(|f| title + f.start..title + f.end));
+            rows.extend(form);
+        }
         None => rows.extend(body_rows(
             &CardBody {
                 card,
@@ -382,5 +386,5 @@ fn card_lines(
             color,
         )),
     }
-    rows
+    (rows, fields)
 }
