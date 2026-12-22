@@ -12,6 +12,16 @@ pub fn count_noun(n: usize, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
+/// A Unicode control that reorders the text around it when shown (the bidirectional embeddings,
+/// overrides, isolates and marks, `General_Category=Cf`): text from a model or a task can use
+/// them to make a list on screen read differently from what it holds.
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Characters terminals draw as nothing or that reorder their neighbours: fillers, zero-width
 /// and direction controls, variation selectors other than the usual text and emoji ones, and
 /// tag characters.
