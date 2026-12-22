@@ -73,9 +73,11 @@ A key taskvoice does not know is ignored, with a warning that names it. When the
 ⚠ key `asr.timeout_sec` (did you mean `asr.timeout_secs`?) in /home/you/.config/taskvoice/config.toml is not a taskvoice setting and is ignored
 ```
 
+- A server address without `http://` or `https://` (such as `localhost:8080`) is reported when the config loads, with the corrected address when it is safe to print (`http://localhost:8080`). Requests to that server fail until you fix it. Other commands keep working.
+- An `api_key_env` that is not a valid variable name (letters, digits and `_`, not starting with a digit) is reported and ignored. If it holds a pasted key, move it to `api_key`.
 - Warnings never show the values from your file or environment, and TOML parse errors (for both `config.toml` and `.taskvoice.toml`) never quote the file or echo invalid option values, so neither can leak a key.
-- Commands print warnings on stderr, except with `--json` and `status --oneline` (the hotkey worker writes them to its log). `taskvoice doctor` shows them all in its Configuration row, together with the file in use and the names of the `TASKVOICE_*` variables that are set.
-- Invalid TOML stops the command. The error gives the location and a diagnosis such as a duplicate key or a wrong value type. An invalid `behavior.default_due_time` names the field and the accepted time formats.
+- Commands print warnings on stderr, except with `--json` and `status --oneline` (the hotkey worker writes them to its log). `taskvoice doctor` shows them all in its Configuration row, together with the file in use and the names of the `TASKVOICE_*` variables that override a setting.
+- Invalid TOML stops the command. The error gives the location and a diagnosis. A value of the wrong type names the setting and what it must be, for example ``line 2, col 16: `asr.timeout_secs` must be a whole number``. An invalid `behavior.default_due_time` names the field and the accepted time formats.
 
 ## API keys
 
@@ -102,7 +104,7 @@ api_key_env = "OPENAI_API_KEY"
 - In `taskvoice init`, type a variable name, paste a key, or type `none` to remove a saved key. Pressing <kbd>Enter</kbd> accepts the displayed default. If no default is shown, the file will have no key for that server.
 - In the wizard, changing the scheme, host or port clears the saved key and variable name for that server. Enter a credential again to use it there. Changing only the path or spelling out the default port keeps the same server. For an LLM without a key at the same base URL as speech-to-text, the wizard can offer the speech-to-text key as the default. It skips that offer when moving an existing LLM setup to another server.
 - A different server selected through `TASKVOICE_ASR_BASE_URL` or `TASKVOICE_LLM_BASE_URL` also ignores credentials saved for the original server. Explicit runtime key overrides still apply, even after choosing `none` in the wizard. Unset the matching `TASKVOICE_*_API_KEY` and `TASKVOICE_*_API_KEY_ENV` variables to disable those overrides.
-- An `api_key_env` value that is not a valid variable name is ignored. If the server then rejects the request, the error (also shown by `taskvoice doctor`) says the value looks like a pasted key.
+- An `api_key_env` value that is not a valid variable name is ignored, with a warning when the config loads. If the server then rejects the request, the error (also shown by `taskvoice doctor`) says the value looks like a pasted key.
 - Hotkey daemons do not read your shell's startup files, so the variable must also be set in the daemon's environment. See [Global hotkey](integrations.md#global-hotkey).
 
 ## Custom instructions

@@ -23,11 +23,20 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, sanitize_toml_parse_error, unknown_keys, unknown_settings_warning};
+use crate::config::{
+    Config, TomlSchema, describe_toml_error, unknown_keys, unknown_settings_warning,
+};
 use crate::state::{
     ensure_private_dir, write_file_atomic_preserving_mode, write_private_file_atomic,
 };
 use crate::taskwarrior::{output_with_deadline, sanitize_project, sanitize_tag};
+
+/// Where `.taskvoice.toml` is documented, for its error messages.
+const REPO_SETTINGS_DOCS: &str = concat!(
+    "see ",
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/master/docs/projects.md#per-repository-settings"
+);
 
 /// Deadline for each `git rev-parse` metadata call. A repository on a hung network filesystem
 /// then degrades to "no git metadata" instead of freezing the CLI or MCP server.
@@ -72,6 +81,11 @@ impl RepoConfig {
         }
     }
 
+    /// The keys `.taskvoice.toml` may hold, for warnings and parse errors.
+    fn schema() -> TomlSchema {
+        TomlSchema::new(&Self::all_fields_exemplar(), &[], REPO_SETTINGS_DOCS)
+    }
+
     /// Load `<repo_root>/.taskvoice.toml`. Returns the settings (`None` when the file is absent,
     /// unreadable or malformed) and a warning to show the user, if any.
     pub fn load_from_repo(repo_root: &Path) -> (Option<Self>, Option<String>) {
@@ -88,11 +102,12 @@ impl RepoConfig {
                 );
             }
         };
+        let schema = Self::schema();
         let parsed = toml::from_str::<toml::Table>(&raw)
             .and_then(|table| Ok((toml::from_str::<Self>(&raw)?, table)));
         match parsed {
             Ok((cfg, table)) => {
-                let unknown = unknown_keys(&table, &Self::all_fields_exemplar());
+                let unknown = unknown_keys(&table, &schema.table);
                 let warning =
                     (!unknown.is_empty()).then(|| unknown_settings_warning(&unknown, &path));
                 (Some(cfg), warning)
@@ -102,7 +117,7 @@ impl RepoConfig {
                 Some(format!(
                     "ignoring malformed {}: {}",
                     path.display(),
-                    sanitize_toml_parse_error(&raw, &e)
+                    describe_toml_error(&raw, &e, &schema)
                 )),
             ),
         }

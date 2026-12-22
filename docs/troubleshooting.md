@@ -71,7 +71,7 @@ hint: no config file was found at PATH, so taskvoice used its built-in endpoints
 
 Match the beginning of the message to the cause.
 
-- `failed to parse config file PATH: …` means the file contains invalid TOML.
+- `failed to parse config file PATH: …` means the file contains invalid TOML, or a value of the wrong type. The message names the line, the setting and what it must be, such as ``line 2, col 16: `asr.timeout_secs` must be a whole number``.
 - ``invalid `KEY` in PATH: expected …`` means a value has the wrong form (the raw value is omitted so secrets are not printed).
 - `failed to read config file PATH` means the file named by `--config` or `TASKVOICE_CONFIG` does not exist or cannot be read.
 

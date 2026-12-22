@@ -15,6 +15,7 @@
 //! - Files under the state directory are written with [`write_private_file_atomic`] (`0600`,
 //!   temporary file plus rename) and directories with [`ensure_private_dir`] (`0700`).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +85,46 @@ pub struct LoadedConfig {
     pub source: ConfigSource,
     /// One line per problem, never containing a configured value.
     pub warnings: Vec<String>,
+    /// Which servers the file or the environment set up, as opposed to leaving the built-in
+    /// local default in place.
+    pub configured: ConfiguredServers,
+}
+
+/// Whether the config file has a non-empty `[asr]` / `[llm]` table, or a `TASKVOICE_ASR_*` /
+/// `TASKVOICE_LLM_*` setting variable is set. `doctor` treats a server nobody set up as optional.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfiguredServers {
+    pub asr: bool,
+    pub llm: bool,
+}
+
+impl ConfiguredServers {
+    pub fn get(self, section: ProviderSection) -> bool {
+        match section {
+            ProviderSection::Asr => self.asr,
+            ProviderSection::Llm => self.llm,
+        }
+    }
+
+    fn set(&mut self, section: ProviderSection, value: bool) {
+        match section {
+            ProviderSection::Asr => self.asr = value,
+            ProviderSection::Llm => self.llm = value,
+        }
+    }
+
+    /// True when at least one server is set up.
+    pub fn any(self) -> bool {
+        self.asr || self.llm
+    }
+}
+
+/// A parsed config file: its settings, its unknown-key warnings and the raw table.
+#[derive(Debug, Default)]
+struct ParsedFile {
+    config: Config,
+    warnings: Vec<String>,
+    table: toml::Table,
 }
 
 /// The whole `config.toml`. Each field is one table of the file.
@@ -154,36 +195,15 @@ impl AsrConfig {
         &self,
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<String> {
-        if let Some(val) = env_lookup("TASKVOICE_ASR_API_KEY")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(val);
-        }
-        if let Some(env_name) = self.api_key_env.as_deref().map(str::trim)
-            && is_valid_env_var_name(env_name)
-            && let Some(val) = env_lookup(env_name)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        {
-            return Some(val);
-        }
-        self.api_key
-            .as_deref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        ProviderSection::Asr.resolve_api_key_with(
+            self.api_key_env.as_deref(),
+            self.api_key.as_deref(),
+            env_lookup,
+        )
     }
 
     pub fn api_key_hint(&self) -> String {
-        if let Some(env_name) = &self.api_key_env {
-            if looks_like_literal_secret(env_name) {
-                return "`asr.api_key_env` looks like a literal API key rather than an env var name — rename `api_key_env` to `api_key` in config.toml or set it to an env var name like `TASKVOICE_ASR_API_KEY`".to_string();
-            }
-            format!("set environment variable `{env_name}` (or `TASKVOICE_ASR_API_KEY`)")
-        } else {
-            "set `asr.api_key` / `asr.api_key_env` in config.toml or export `TASKVOICE_ASR_API_KEY`"
-                .to_string()
-        }
+        ProviderSection::Asr.api_key_hint(self.api_key_env.as_deref())
     }
 }
 
@@ -250,36 +270,197 @@ impl LlmConfig {
         &self,
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<String> {
-        if let Some(val) = env_lookup("TASKVOICE_LLM_API_KEY")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(val);
-        }
-        if let Some(env_name) = self.api_key_env.as_deref().map(str::trim)
-            && is_valid_env_var_name(env_name)
-            && let Some(val) = env_lookup(env_name)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        {
-            return Some(val);
-        }
-        self.api_key
-            .as_deref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        ProviderSection::Llm.resolve_api_key_with(
+            self.api_key_env.as_deref(),
+            self.api_key.as_deref(),
+            env_lookup,
+        )
     }
 
     pub fn api_key_hint(&self) -> String {
-        if let Some(env_name) = &self.api_key_env {
-            if looks_like_literal_secret(env_name) {
-                return "`llm.api_key_env` looks like a literal API key rather than an env var name — rename `api_key_env` to `api_key` in config.toml or set it to an env var name like `TASKVOICE_LLM_API_KEY`".to_string();
-            }
-            format!("set environment variable `{env_name}` (or `TASKVOICE_LLM_API_KEY`)")
-        } else {
-            "set `llm.api_key` / `llm.api_key_env` in config.toml or export `TASKVOICE_LLM_API_KEY`"
-                .to_string()
+        ProviderSection::Llm.api_key_hint(self.api_key_env.as_deref())
+    }
+}
+
+/// The two OpenAI-compatible servers: speech-to-text (`[asr]`) and the language model (`[llm]`).
+/// Their URL and credential settings follow the same rules, implemented once here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSection {
+    Asr,
+    Llm,
+}
+
+impl ProviderSection {
+    pub const ALL: [Self; 2] = [Self::Asr, Self::Llm];
+
+    /// The table name in `config.toml` (`asr`, `llm`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Asr => "asr",
+            Self::Llm => "llm",
         }
+    }
+
+    /// The variable that holds this server's key itself and wins over the file.
+    pub fn api_key_var(self) -> &'static str {
+        match self {
+            Self::Asr => "TASKVOICE_ASR_API_KEY",
+            Self::Llm => "TASKVOICE_LLM_API_KEY",
+        }
+    }
+
+    /// The variable that overrides `base_url`.
+    pub fn base_url_var(self) -> &'static str {
+        match self {
+            Self::Asr => "TASKVOICE_ASR_BASE_URL",
+            Self::Llm => "TASKVOICE_LLM_BASE_URL",
+        }
+    }
+
+    /// This section's `(base_url, api_key_env, api_key)` in `cfg`.
+    pub fn endpoint(self, cfg: &Config) -> (&str, Option<&str>, Option<&str>) {
+        match self {
+            Self::Asr => (
+                &cfg.asr.base_url,
+                cfg.asr.api_key_env.as_deref(),
+                cfg.asr.api_key.as_deref(),
+            ),
+            Self::Llm => (
+                &cfg.llm.base_url,
+                cfg.llm.api_key_env.as_deref(),
+                cfg.llm.api_key.as_deref(),
+            ),
+        }
+    }
+
+    /// The key to send, first non-blank of: [`ProviderSection::api_key_var`], the variable named
+    /// by `api_key_env` (only when that is a valid variable name), `api_key`.
+    pub fn resolve_api_key_with(
+        self,
+        api_key_env: Option<&str>,
+        api_key: Option<&str>,
+        env_lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let non_blank = |value: Option<String>| {
+            value
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(val) = non_blank(env_lookup(self.api_key_var())) {
+            return Some(val);
+        }
+        if let Some(env_name) = api_key_env.map(str::trim)
+            && is_valid_env_var_name(env_name)
+            && let Some(val) = non_blank(env_lookup(env_name))
+        {
+            return Some(val);
+        }
+        non_blank(api_key.map(ToString::to_string))
+    }
+
+    /// What to set when the server rejected the key, never repeating a configured value.
+    pub fn api_key_hint(self, api_key_env: Option<&str>) -> String {
+        let section = self.key();
+        let var = self.api_key_var();
+        match api_key_env {
+            Some(env_name) if looks_like_literal_secret(env_name) => format!(
+                "`{section}.api_key_env` looks like a literal API key rather than an env var name — rename `api_key_env` to `api_key` in config.toml or set it to an env var name like `{var}`"
+            ),
+            Some(env_name) => format!("set environment variable `{env_name}` (or `{var}`)"),
+            None => format!(
+                "set `{section}.api_key` / `{section}.api_key_env` in config.toml or export `{var}`"
+            ),
+        }
+    }
+
+    /// The warning for a configured `api_key_env` that is not a valid variable name (it is
+    /// ignored when the key is looked up), or `None`. Never contains the value.
+    fn api_key_env_warning(self, api_key_env: Option<&str>) -> Option<String> {
+        let name = api_key_env.map(str::trim).filter(|s| !s.is_empty())?;
+        if is_valid_env_var_name(name) {
+            return None;
+        }
+        let section = self.key();
+        Some(format!(
+            "`{section}.api_key_env` is not a valid environment variable name, so it is ignored; if it holds the key itself, move it to `{section}.api_key` or set `{}`",
+            self.api_key_var()
+        ))
+    }
+
+    /// The warning for a `base_url` that is not an `http://` or `https://` address with a host,
+    /// with the corrected address when it can be shown safely, or `None`.
+    fn base_url_warning(self, base_url: &str, from_env: bool) -> Option<String> {
+        let suggestion = check_base_url(base_url).err()?;
+        let section = self.key();
+        let source = if from_env {
+            format!(" (from {})", self.base_url_var())
+        } else {
+            String::new()
+        };
+        let fix = match suggestion {
+            Some(url) => format!("did you mean `{url}`?"),
+            None => "it must start with http:// or https:// and name a host".to_string(),
+        };
+        Some(format!(
+            "`{section}.base_url`{source} is not an http:// or https:// address ({fix}); requests to that server fail until it is fixed"
+        ))
+    }
+}
+
+/// `Ok` when `raw` is an `http://` or `https://` URL with a host. Otherwise `Err` with the
+/// corrected address when one is obvious and safe to print (a bare `host[:port][/path]` without
+/// credentials or a query, given `http://` for local and private addresses and `https://`
+/// otherwise), else `Err(None)`.
+pub fn check_base_url(raw: &str) -> Result<(), Option<String>> {
+    let trimmed = raw.trim();
+    let valid = |candidate: &str| {
+        reqwest::Url::parse(candidate)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    };
+    if valid(trimmed) {
+        return Ok(());
+    }
+    let printable = !trimmed.is_empty()
+        && !trimmed.contains("://")
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._:/[]%~".contains(c));
+    if !printable {
+        return Err(None);
+    }
+    let authority = trimmed.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _port)| host),
+    };
+    let scheme = if is_private_host(host) {
+        "http"
+    } else {
+        "https"
+    };
+    let candidate = format!("{scheme}://{trimmed}");
+    Err(valid(&candidate).then_some(candidate))
+}
+
+/// Whether `host` is this machine or a private network address, where servers usually speak
+/// plain HTTP.
+fn is_private_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost")
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => false,
     }
 }
 
@@ -316,6 +497,88 @@ pub(crate) fn replace_provider_url(
 
 /// Minimum supported sample rate (Hz) to prevent degenerate DSP/chunking math.
 pub const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000;
+
+/// Every setting that an environment variable overrides, as `(setting, variable)`. The two
+/// `*_API_KEY` variables hold a key that wins over `api_key_env` and `api_key`, and
+/// `TASKVOICE_VOCABULARY` adds terms instead of replacing the list. A test keeps this in step with
+/// [`Config::apply_env_with`].
+pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
+    ("vocabulary", "TASKVOICE_VOCABULARY"),
+    ("asr.base_url", "TASKVOICE_ASR_BASE_URL"),
+    ("asr.api_key", "TASKVOICE_ASR_API_KEY"),
+    ("asr.api_key_env", "TASKVOICE_ASR_API_KEY_ENV"),
+    ("asr.model", "TASKVOICE_ASR_MODEL"),
+    ("asr.timeout_secs", "TASKVOICE_ASR_TIMEOUT_SECS"),
+    ("asr.language", "TASKVOICE_ASR_LANGUAGE"),
+    ("llm.base_url", "TASKVOICE_LLM_BASE_URL"),
+    ("llm.api_key", "TASKVOICE_LLM_API_KEY"),
+    ("llm.api_key_env", "TASKVOICE_LLM_API_KEY_ENV"),
+    ("llm.model", "TASKVOICE_LLM_MODEL"),
+    ("llm.timeout_secs", "TASKVOICE_LLM_TIMEOUT_SECS"),
+    ("llm.reasoning_effort", "TASKVOICE_LLM_REASONING_EFFORT"),
+    ("llm.disable_thinking", "TASKVOICE_LLM_DISABLE_THINKING"),
+    ("llm.instructions", "TASKVOICE_LLM_INSTRUCTIONS"),
+    ("audio.device", "TASKVOICE_AUDIO_DEVICE"),
+    ("audio.sample_rate", "TASKVOICE_AUDIO_SAMPLE_RATE"),
+    (
+        "audio.max_duration_secs",
+        "TASKVOICE_AUDIO_MAX_DURATION_SECS",
+    ),
+    ("ui.animations", "TASKVOICE_UI_ANIMATIONS"),
+    ("ui.overlay_exit", "TASKVOICE_UI_OVERLAY_EXIT"),
+    ("ui.show_raw_commands", "TASKVOICE_UI_SHOW_RAW_COMMANDS"),
+    ("behavior.default_due_time", "TASKVOICE_DEFAULT_DUE_TIME"),
+    ("behavior.auto_detect_repo", "TASKVOICE_AUTO_DETECT_REPO"),
+    ("behavior.notify", "TASKVOICE_NOTIFY"),
+    ("behavior.finding_tag", "TASKVOICE_FINDING_TAG"),
+    (
+        "behavior.annotate_transcript",
+        "TASKVOICE_ANNOTATE_TRANSCRIPT",
+    ),
+    ("behavior.record_metrics", "TASKVOICE_RECORD_METRICS"),
+    (
+        "behavior.attach_git_context",
+        "TASKVOICE_ATTACH_GIT_CONTEXT",
+    ),
+    ("behavior.inbox_tag", "TASKVOICE_INBOX_TAG"),
+    ("meeting.dir", "TASKVOICE_MEETING_DIR"),
+    ("meeting.chunk_secs", "TASKVOICE_MEETING_CHUNK_SECS"),
+    (
+        "meeting.max_duration_secs",
+        "TASKVOICE_MEETING_MAX_DURATION_SECS",
+    ),
+    (
+        "meeting.live_transcribe",
+        "TASKVOICE_MEETING_LIVE_TRANSCRIBE",
+    ),
+    ("meeting.keep_audio", "TASKVOICE_MEETING_KEEP_AUDIO"),
+    (
+        "meeting.llm_timeout_secs",
+        "TASKVOICE_MEETING_LLM_TIMEOUT_SECS",
+    ),
+];
+
+/// Variables whose blank value deliberately clears a setting (every other blank variable counts
+/// as unset).
+pub const CLEAR_ON_BLANK_ENV_VARS: &[&str] = &[
+    "TASKVOICE_INBOX_TAG",
+    "TASKVOICE_LLM_INSTRUCTIONS",
+    "TASKVOICE_MEETING_DIR",
+];
+
+/// The variable that overrides `setting` (a dotted key such as `llm.model`), if any.
+pub fn setting_env_var(setting: &str) -> Option<&'static str> {
+    SETTING_ENV_VARS
+        .iter()
+        .find(|(key, _)| *key == setting)
+        .map(|(_, var)| *var)
+}
+
+/// Read a yes/no switch the way every `TASKVOICE_*` switch is read: `true`/`false`, `yes`/`no`,
+/// `on`/`off` or `1`/`0` in any letter case. `None` for anything else.
+pub fn parse_switch(raw: &str) -> Option<bool> {
+    parse_bool(raw)
+}
 
 /// Returns true iff `raw` is a valid POSIX environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
 pub fn is_valid_env_var_name(raw: &str) -> bool {
@@ -584,25 +847,31 @@ impl Config {
         explicit_path: Option<&Path>,
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<LoadedConfig, ConfigError> {
-        let (mut config, source, mut warnings) = match explicit_path {
-            Some(path) => {
-                let (cfg, warnings) = Self::read_file(path)?;
-                (cfg, ConfigSource::File(path.to_path_buf()), warnings)
-            }
+        let (parsed, source) = match explicit_path {
+            Some(path) => (
+                Self::read_file(path)?,
+                ConfigSource::File(path.to_path_buf()),
+            ),
             None => {
                 let default_path = default_config_path()?;
                 if default_path.exists() {
-                    let (cfg, warnings) = Self::read_file(&default_path)?;
-                    (cfg, ConfigSource::File(default_path), warnings)
+                    (
+                        Self::read_file(&default_path)?,
+                        ConfigSource::File(default_path),
+                    )
                 } else {
                     (
-                        Self::default(),
+                        ParsedFile::default(),
                         ConfigSource::Defaults { default_path },
-                        Vec::new(),
                     )
                 }
             }
         };
+        let ParsedFile {
+            mut config,
+            mut warnings,
+            table,
+        } = parsed;
         if let ConfigSource::File(path) = &source
             && parse_time_of_day(&config.behavior.default_due_time).is_none()
         {
@@ -614,20 +883,37 @@ impl Config {
                 expected: TIME_OF_DAY_FORMS,
             });
         }
-        warnings.extend(config.apply_env_with(env_lookup));
+        warnings.extend(config.apply_env_with(&env_lookup));
+        let env_set = |name: &str| env_lookup(name).is_some_and(|v| !v.trim().is_empty());
+        let mut configured = ConfiguredServers::default();
+        for section in ProviderSection::ALL {
+            let in_file = table
+                .get(section.key())
+                .and_then(toml::Value::as_table)
+                .is_some_and(|t| !t.is_empty());
+            let prefix = format!("TASKVOICE_{}_", section.key().to_ascii_uppercase());
+            let in_env = SETTING_ENV_VARS
+                .iter()
+                .any(|(_, name)| name.starts_with(&prefix) && env_set(name));
+            configured.set(section, in_file || in_env);
+            let (base_url, api_key_env, _) = section.endpoint(&config);
+            warnings.extend(section.base_url_warning(base_url, env_set(section.base_url_var())));
+            warnings.extend(section.api_key_env_warning(api_key_env));
+        }
         Ok(LoadedConfig {
             config,
             source,
             warnings,
+            configured,
         })
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, ConfigError> {
-        Ok(Self::read_file(path)?.0)
+        Ok(Self::read_file(path)?.config)
     }
 
     /// Parse the config file at `path`, with a warning for each table or key it does not know.
-    fn read_file(path: &Path) -> Result<(Self, Vec<String>), ConfigError> {
+    fn read_file(path: &Path) -> Result<ParsedFile, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::ReadFailed {
             path: path.to_path_buf(),
             source,
@@ -637,19 +923,24 @@ impl Config {
 
     /// Parse `raw`, the contents of the config file at `path` (named in errors and warnings),
     /// with a warning for each table or key it does not know.
-    fn parse_file_contents(raw: &str, path: &Path) -> Result<(Self, Vec<String>), ConfigError> {
+    fn parse_file_contents(raw: &str, path: &Path) -> Result<ParsedFile, ConfigError> {
+        let schema = TomlSchema::config();
         let parse_failed = |err: toml::de::Error| ConfigError::ParseFailed {
             path: path.to_path_buf(),
-            message: sanitize_toml_parse_error(raw, &err),
+            message: describe_toml_error(raw, &err, &schema),
         };
         let table: toml::Table = toml::from_str(raw).map_err(parse_failed)?;
-        let mut cfg: Self = toml::from_str(raw).map_err(parse_failed)?;
-        let warnings = unknown_keys(&table, &Self::all_fields_exemplar())
+        let mut config: Self = toml::from_str(raw).map_err(parse_failed)?;
+        let warnings = unknown_keys(&table, &schema.table)
             .into_iter()
             .map(|key| unknown_settings_warning(&[key], path))
             .collect();
-        cfg.normalize();
-        Ok((cfg, warnings))
+        config.normalize();
+        Ok(ParsedFile {
+            config,
+            warnings,
+            table,
+        })
     }
 
     /// A `Config` with every field — including every `Option` — populated with a non-default
@@ -950,6 +1241,445 @@ impl Config {
     }
 }
 
+/// A config file opened for changes. Changes rewrite only the settings whose value changes and
+/// keep everything else as written: comments, key order, formatting and keys taskvoice does not
+/// know. A missing file starts empty, so a new file holds only what was set.
+#[derive(Debug, Clone)]
+pub struct ConfigDocument {
+    path: PathBuf,
+    doc: toml_edit::DocumentMut,
+    /// The file's settings, without environment overrides.
+    settings: Config,
+}
+
+impl ConfigDocument {
+    /// Open the config file at `path`; a missing file opens as an empty document. A file that is
+    /// not valid TOML, or whose settings do not parse, is an error and is never rewritten.
+    pub fn open(path: &Path) -> Result<Self, ConfigError> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(source) => {
+                return Err(ConfigError::ReadFailed {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let settings = Config::parse_file_contents(&raw, path)?.config;
+        let doc = raw
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| ConfigError::ParseFailed {
+                path: path.to_path_buf(),
+                message: "invalid TOML".to_string(),
+            })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            doc,
+            settings,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file's settings (defaults for what it leaves out), without environment overrides.
+    pub fn settings(&self) -> &Config {
+        &self.settings
+    }
+
+    /// Whether the file itself sets `setting` (a dotted key such as `llm.model`).
+    pub fn contains(&self, setting: &str) -> bool {
+        let mut parts = setting.split('.');
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        let mut item = self.doc.get(first);
+        for part in parts {
+            item = item.and_then(|item| item.get(part));
+        }
+        item.is_some_and(|item| !item.is_none())
+    }
+
+    /// Change the document so that its settings become `next`. A setting whose value differs is
+    /// replaced in place (keeping its comment) or added; one `next` leaves unset is removed.
+    pub fn update(&mut self, next: &Config) {
+        let before = settings_table(&self.settings);
+        let after = settings_table(next);
+        for setting in setting_names() {
+            let old = table_value(&before, &setting);
+            let new = table_value(&after, &setting);
+            if old == new {
+                continue;
+            }
+            match new {
+                Some(value) => self.set_item(&setting, value),
+                None => {
+                    self.remove_item(&setting);
+                }
+            }
+        }
+        self.settings = next.clone();
+    }
+
+    /// Remove `setting` from the file, so its default applies. Returns whether the file set it.
+    pub fn unset(&mut self, setting: &str) -> Result<bool, ConfigError> {
+        let removed = self.remove_item(setting);
+        if removed {
+            self.settings = Config::parse_file_contents(&self.doc.to_string(), &self.path)?.config;
+        }
+        Ok(removed)
+    }
+
+    /// The file's text as it would be saved.
+    pub fn render(&self) -> String {
+        self.doc.to_string()
+    }
+
+    /// Write the document atomically with owner-only permissions (`0600`), after checking that
+    /// it still loads.
+    pub fn save(&self) -> Result<(), ConfigError> {
+        let body = self.render();
+        Config::parse_file_contents(&body, &self.path)?;
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
+                path: self.path.clone(),
+                source,
+            })?;
+        }
+        write_private_file_atomic(&self.path, body.as_bytes(), true).map_err(|source| {
+            ConfigError::WriteFailed {
+                path: self.path.clone(),
+                source,
+            }
+        })
+    }
+
+    fn set_item(&mut self, setting: &str, value: &toml::Value) {
+        let mut new = edit_value(value);
+        let (table, key) = match setting.split_once('.') {
+            Some((table, key)) => (Some(table), key),
+            None => (None, setting),
+        };
+        let slot = match table {
+            Some(table) => {
+                if self.doc.get(table).is_none_or(toml_edit::Item::is_none) {
+                    self.doc
+                        .insert(table, toml_edit::Item::Table(toml_edit::Table::new()));
+                }
+                &mut self.doc[table][key]
+            }
+            None => &mut self.doc[key],
+        };
+        if let Some(old) = slot.as_value() {
+            *new.decor_mut() = old.decor().clone();
+        }
+        *slot = toml_edit::Item::Value(new);
+    }
+
+    fn remove_item(&mut self, setting: &str) -> bool {
+        match setting.split_once('.') {
+            Some((table, key)) => self
+                .doc
+                .get_mut(table)
+                .and_then(toml_edit::Item::as_table_like_mut)
+                .and_then(|table| table.remove(key))
+                .is_some(),
+            None => self.doc.remove(setting).is_some(),
+        }
+    }
+}
+
+/// Every setting's dotted name, in the order of the config file (`vocabulary`, then each table
+/// in turn, keys in declaration order).
+pub fn setting_names() -> Vec<String> {
+    let text = toml::to_string(&Config::all_fields_exemplar()).unwrap_or_default();
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (key, item) in doc.iter() {
+        match item.as_table() {
+            Some(table) => names.extend(table.iter().map(|(inner, _)| format!("{key}.{inner}"))),
+            None => names.push(key.to_string()),
+        }
+    }
+    names
+}
+
+/// `cfg` as a TOML table; unset optional settings are absent.
+fn settings_table(cfg: &Config) -> toml::Table {
+    toml::Table::try_from(cfg).unwrap_or_default()
+}
+
+/// The dotted names of the values (not tables) in `table`.
+fn collect_leaf_keys(table: &toml::Table, prefix: &str, out: &mut BTreeSet<String>) {
+    for (key, value) in table {
+        match value {
+            toml::Value::Table(inner) => collect_leaf_keys(inner, &format!("{prefix}{key}."), out),
+            _ => {
+                out.insert(format!("{prefix}{key}"));
+            }
+        }
+    }
+}
+
+/// The value at dotted `setting` in `table`.
+fn table_value<'a>(table: &'a toml::Table, setting: &str) -> Option<&'a toml::Value> {
+    let mut parts = setting.split('.');
+    let mut value = table.get(parts.next()?)?;
+    for part in parts {
+        value = value.as_table()?.get(part)?;
+    }
+    Some(value)
+}
+
+/// `value` as a formatting-preserving `toml_edit` value.
+fn edit_value(value: &toml::Value) -> toml_edit::Value {
+    match value {
+        toml::Value::String(s) => s.as_str().into(),
+        toml::Value::Integer(i) => (*i).into(),
+        toml::Value::Float(f) => (*f).into(),
+        toml::Value::Boolean(b) => (*b).into(),
+        toml::Value::Datetime(d) => d.to_string().into(),
+        toml::Value::Array(items) => {
+            toml_edit::Value::Array(items.iter().map(edit_value).collect())
+        }
+        toml::Value::Table(table) => {
+            let mut inline = toml_edit::InlineTable::new();
+            for (key, value) in table {
+                inline.insert(key, edit_value(value));
+            }
+            toml_edit::Value::InlineTable(inline)
+        }
+    }
+}
+
+/// How a setting is shown by `taskvoice config get`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingDisplay {
+    /// The setting is unset (an optional setting with no value).
+    Unset,
+    /// A secret that is set; its value is never shown.
+    Hidden,
+    /// The value, as TOML (strings without quotes).
+    Value(String),
+}
+
+/// Settings whose value is never printed.
+const SECRET_SETTINGS: &[&str] = &["asr.api_key", "llm.api_key"];
+
+impl Config {
+    /// The value of `setting` (a dotted key) for display, with secrets hidden and credentials
+    /// in URLs masked. `None` when `setting` is not a setting.
+    pub fn display_setting(&self, setting: &str) -> Option<SettingDisplay> {
+        let schema = TomlSchema::config();
+        let kind = schema.value(setting)?;
+        if kind.is_table() {
+            return None;
+        }
+        let table = settings_table(self);
+        let Some(value) = table_value(&table, setting) else {
+            return Some(SettingDisplay::Unset);
+        };
+        if SECRET_SETTINGS.contains(&setting) {
+            return Some(SettingDisplay::Hidden);
+        }
+        Some(SettingDisplay::Value(match value {
+            toml::Value::String(s) if setting.ends_with("base_url") => mask_url_credentials(s),
+            toml::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }))
+    }
+
+    /// Every setting with its display value, in file order (`vocabulary`, then each table).
+    pub fn display_settings(&self) -> Vec<(String, SettingDisplay)> {
+        setting_names()
+            .into_iter()
+            .filter_map(|key| {
+                let shown = self.display_setting(&key)?;
+                Some((key, shown))
+            })
+            .collect()
+    }
+
+    /// Set `setting` (a dotted key) from command-line text, checked the way the config file is:
+    /// numbers, `true`/`false` (or yes/no, on/off, 1/0), the overlay mode, a time of day, a
+    /// server address and a variable name must be valid. `vocabulary` takes comma-separated
+    /// terms. Changing a server's scheme, host or port clears its saved key settings, as the
+    /// setup wizard does; the returned list names what was cleared.
+    pub fn set_setting(&mut self, setting: &str, raw: &str) -> Result<Vec<String>, String> {
+        let schema = TomlSchema::config();
+        let kind = match schema.value(setting) {
+            Some(kind) if !kind.is_table() => kind,
+            _ => return Err(unknown_setting_message(setting, &schema)),
+        };
+        let trimmed = raw.trim();
+        let expected = || {
+            format!(
+                "`{setting}` must be {}",
+                schema.expected(setting).unwrap_or_default()
+            )
+        };
+        let value = match kind {
+            toml::Value::Integer(_) => toml::Value::Integer(
+                trimmed
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|n| i64::try_from(n).ok())
+                    .ok_or_else(expected)?,
+            ),
+            toml::Value::Boolean(_) => {
+                toml::Value::Boolean(parse_switch(trimmed).ok_or_else(|| {
+                    format!("`{setting}` must be true/false, yes/no, on/off or 1/0")
+                })?)
+            }
+            toml::Value::Array(_) => toml::Value::Array(
+                trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|term| !term.is_empty())
+                    .map(|term| toml::Value::String(term.to_string()))
+                    .collect(),
+            ),
+            _ if setting == "ui.overlay_exit" => toml::Value::String(trimmed.to_ascii_lowercase()),
+            _ => toml::Value::String(trimmed.to_string()),
+        };
+        if trimmed.is_empty() && !matches!(kind, toml::Value::Array(_)) {
+            return Err(format!(
+                "give a value for `{setting}`, or use `taskvoice config unset {setting}` to return to its default"
+            ));
+        }
+        match setting {
+            "ui.overlay_exit" if OverlayExit::parse(trimmed).is_none() => return Err(expected()),
+            "behavior.default_due_time" if parse_time_of_day(trimmed).is_none() => {
+                return Err(format!(
+                    "`behavior.default_due_time` must be {TIME_OF_DAY_FORMS}"
+                ));
+            }
+            "asr.base_url" | "llm.base_url" => {
+                if let Err(suggestion) = check_base_url(trimmed) {
+                    return Err(match suggestion {
+                        Some(url) => format!(
+                            "`{setting}` must be an http:// or https:// address: did you mean `{url}`?"
+                        ),
+                        None => format!(
+                            "`{setting}` must be an http:// or https:// address with a host"
+                        ),
+                    });
+                }
+            }
+            "asr.api_key_env" | "llm.api_key_env" if !is_valid_env_var_name(trimmed) => {
+                let section = setting.split('.').next().unwrap_or_default();
+                return Err(format!(
+                    "`{setting}` must be the name of an environment variable (letters, digits and _); to store the key itself, use `taskvoice config set {section}.api_key`"
+                ));
+            }
+            _ => {}
+        }
+
+        let mut table = settings_table(self);
+        let (section, key) = match setting.split_once('.') {
+            Some((section, key)) => (Some(section), key),
+            None => (None, setting),
+        };
+        let slot = match section {
+            Some(section) => table
+                .entry(section)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(expected)?,
+            None => &mut table,
+        };
+        slot.insert(key.to_string(), value);
+        let mut next: Config = toml::Value::Table(table)
+            .try_into()
+            .map_err(|_| expected())?;
+        next.normalize();
+
+        let mut cleared = Vec::new();
+        for provider in ProviderSection::ALL {
+            if setting != format!("{}.base_url", provider.key()) {
+                continue;
+            }
+            let (old_url, ..) = provider.endpoint(self);
+            let (url, key, env_name) = match provider {
+                ProviderSection::Asr => (
+                    &mut next.asr.base_url,
+                    &mut next.asr.api_key,
+                    &mut next.asr.api_key_env,
+                ),
+                ProviderSection::Llm => (
+                    &mut next.llm.base_url,
+                    &mut next.llm.api_key,
+                    &mut next.llm.api_key_env,
+                ),
+            };
+            let had = [
+                (key.is_some(), format!("{}.api_key", provider.key())),
+                (
+                    env_name.is_some(),
+                    format!("{}.api_key_env", provider.key()),
+                ),
+            ];
+            let new_url = std::mem::replace(url, old_url.to_string());
+            if replace_provider_url(url, new_url, key, env_name) {
+                cleared.extend(
+                    had.into_iter()
+                        .filter(|(set, _)| *set)
+                        .map(|(_, name)| name),
+                );
+            }
+        }
+        *self = next;
+        Ok(cleared)
+    }
+}
+
+/// "unknown setting `x`", with the closest real setting when one is near.
+fn unknown_setting_message(setting: &str, schema: &TomlSchema) -> String {
+    let mut leaves = BTreeSet::new();
+    collect_leaf_keys(&schema.table, "", &mut leaves);
+    let suggestion = closest_name(setting, leaves.iter().map(String::as_str))
+        .map(|candidate| format!(" (did you mean `{candidate}`?)"))
+        .unwrap_or_default();
+    format!(
+        "`{setting}` is not a taskvoice setting{suggestion}; `taskvoice config example` lists them all"
+    )
+}
+
+/// Check that `setting` names a setting, for `config get` and `config unset`.
+pub fn check_setting_name(setting: &str) -> Result<(), String> {
+    let schema = TomlSchema::config();
+    match schema.value(setting) {
+        Some(value) if !value.is_table() => Ok(()),
+        _ => Err(unknown_setting_message(setting, &schema)),
+    }
+}
+
+/// `url` with any password in it replaced by `***` and any query string dropped.
+fn mask_url_credentials(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut parsed) => {
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+            if parsed.query().is_some() {
+                parsed.set_query(Some("***"));
+            }
+            parsed.to_string()
+        }
+        Err(_) => url.to_string(),
+    }
+}
+
+/// The example configuration shipped with taskvoice: every setting with its default and a
+/// comment (`taskvoice config example`).
+pub const EXAMPLE_CONFIG: &str = include_str!("../config.example.toml");
+
 /// The value of environment variable `name` read with `parse`, or `None` when it is unset or
 /// blank (no warning: blank means unset) or cannot be read (with a warning naming the variable
 /// and `expected`, never the value).
@@ -980,16 +1710,74 @@ pub fn parse_time_of_day(raw: &str) -> Option<chrono::NaiveTime> {
         .ok()
 }
 
-/// The tables and keys of a parsed config file that `schema` (an exemplar with every field
-/// populated, including optional ones) does not have, as `[table]` or `table.key`, each with a
-/// suggestion when a known name is close.
+/// The settings a TOML file may hold, as a table with every setting populated (see
+/// [`Config::all_fields_exemplar`]), plus the allowed values of enum settings and where to read
+/// about the file, for warnings and parse errors.
+#[derive(Debug, Clone)]
+pub(crate) struct TomlSchema {
+    pub(crate) table: toml::Table,
+    enums: &'static [(&'static str, &'static str)],
+    pointer: &'static str,
+}
+
+impl TomlSchema {
+    pub(crate) fn new<T: Serialize>(
+        exemplar: &T,
+        enums: &'static [(&'static str, &'static str)],
+        pointer: &'static str,
+    ) -> Self {
+        Self {
+            table: toml::Table::try_from(exemplar).unwrap_or_default(),
+            enums,
+            pointer,
+        }
+    }
+
+    /// The schema of `config.toml`.
+    pub(crate) fn config() -> Self {
+        Self::new(
+            &Config::all_fields_exemplar(),
+            &[("ui.overlay_exit", "one of `notify`, `pause`, `instant`")],
+            "`taskvoice config example` shows every setting",
+        )
+    }
+
+    /// The value `setting` (a dotted key) holds in the exemplar, if it is a setting.
+    pub(crate) fn value(&self, setting: &str) -> Option<&toml::Value> {
+        let mut parts = setting.split('.');
+        let mut value = self.table.get(parts.next()?)?;
+        for part in parts {
+            value = value.as_table()?.get(part)?;
+        }
+        Some(value)
+    }
+
+    /// What `setting` must be, in words (`a whole number`), if it is a setting.
+    pub(crate) fn expected(&self, setting: &str) -> Option<String> {
+        if let Some((_, values)) = self.enums.iter().find(|(key, _)| *key == setting) {
+            return Some((*values).to_string());
+        }
+        let expected = match self.value(setting)? {
+            toml::Value::String(_) => "text in quotes, like \"…\"",
+            toml::Value::Integer(_) => "a whole number",
+            toml::Value::Float(_) => "a number",
+            toml::Value::Boolean(_) => "`true` or `false`",
+            toml::Value::Datetime(_) => "a date",
+            toml::Value::Array(_) => "a list of text in quotes, like [\"a\", \"b\"]",
+            toml::Value::Table(_) => "a table of settings",
+        };
+        Some(expected.to_string())
+    }
+}
+
+/// The tables and keys of a parsed config file that `known` (the table of a [`TomlSchema`]) does
+/// not have, as `[table]` or `table.key`, each with a suggestion when a known name is close.
 ///
 /// Using an all-fields exemplar ensures unset optional settings (`api_key`, `language`,
 /// `inbox_tag`, etc.) are still present as typo-suggestion candidates.
-pub(crate) fn unknown_keys<T: Serialize>(raw: &toml::Table, schema: &T) -> Vec<String> {
-    let known = toml::Table::try_from(schema).unwrap_or_default();
+pub(crate) fn unknown_keys(raw: &toml::Table, known: &toml::Table) -> Vec<String> {
     let mut out = Vec::new();
-    collect_unknown_keys(raw, &known, "", &mut out);
+    collect_unknown_keys(raw, known, "", &mut out);
     out
 }
 
@@ -1024,16 +1812,23 @@ fn collect_unknown_keys(
                 } else {
                     format!("key `{path}`")
                 };
-                let suggestion = known
-                    .keys()
-                    .filter(|candidate| edit_distance(candidate, key) <= 2)
-                    .min_by_key(|candidate| edit_distance(candidate, key))
+                let suggestion = closest_name(key, known.keys().map(String::as_str))
                     .map(|candidate| format!(" (did you mean `{prefix}{candidate}`?)"))
                     .unwrap_or_default();
                 out.push(format!("{label}{suggestion}"));
             }
         }
     }
+}
+
+/// The candidate closest to `name` within an edit distance of 2, for "did you mean" hints.
+pub(crate) fn closest_name<'a>(
+    name: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    candidates
+        .filter(|candidate| edit_distance(candidate, name) <= 2)
+        .min_by_key(|candidate| edit_distance(candidate, name))
 }
 
 /// Levenshtein distance, for "did you mean" suggestions on short key names.
@@ -1052,9 +1847,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Keep the source position and a fixed diagnostic. Both TOML and Serde can embed
-/// configuration values in the error message itself, including backticks and newlines.
-pub(crate) fn sanitize_toml_parse_error(raw: &str, err: &toml::de::Error) -> String {
+/// Describe a TOML error by its position and a fixed diagnosis, naming the setting and the type
+/// it expects when the value has the wrong type. Both TOML and Serde can embed configuration
+/// values in the error message itself, including backticks and newlines, so the message is never
+/// repeated.
+pub(crate) fn describe_toml_error(raw: &str, err: &toml::de::Error, schema: &TomlSchema) -> String {
     let loc = err
         .span()
         .map(|span| {
@@ -1069,18 +1866,66 @@ pub(crate) fn sanitize_toml_parse_error(raw: &str, err: &toml::de::Error) -> Str
         })
         .unwrap_or_default();
     let message = err.message();
-    let diagnostic = if message.starts_with("unknown variant") {
-        "invalid `ui.overlay_exit`, expected one of `notify`, `pause`, `instant`"
-    } else if message.starts_with("invalid type") {
-        "wrong value type, check the setting in config.example.toml"
+    // Serde's and TOML's wordings for a value of the wrong type or out of range.
+    let wrong_value = [
+        "unknown variant",
+        "invalid type",
+        "invalid value",
+        "wanted ",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix));
+    let diagnostic = if wrong_value {
+        let setting = err.span().and_then(|span| setting_at(raw, span.start));
+        let expected = setting.as_deref().and_then(|key| schema.expected(key));
+        let what = match (setting, expected) {
+            (Some(setting), Some(expected)) => format!("`{setting}` must be {expected}"),
+            (Some(setting), None) => format!("`{setting}` has the wrong value type"),
+            (None, _) => "wrong value type".to_string(),
+        };
+        format!("{what} ({})", schema.pointer)
     } else if message.starts_with("duplicate key") {
-        "duplicate key"
+        "duplicate key".to_string()
     } else if message.starts_with("invalid basic string") {
-        "invalid quoted string, check the closing quote and escapes"
+        "invalid quoted string, check the closing quote and escapes".to_string()
     } else {
-        "invalid TOML, check the syntax and value type at this location"
+        "invalid TOML, check the syntax and value type at this location".to_string()
     };
     format!("{loc}{diagnostic}")
+}
+
+/// The dotted name of the setting whose value covers byte `offset` of `raw` (`asr.timeout_secs`),
+/// when `raw` is valid TOML.
+fn setting_at(raw: &str, offset: usize) -> Option<String> {
+    let doc = toml_edit::Document::parse(raw).ok()?;
+    find_setting_in_table(doc.as_table(), offset, "")
+}
+
+fn find_setting_in_table(table: &toml_edit::Table, offset: usize, prefix: &str) -> Option<String> {
+    table.iter().find_map(|(key, item)| {
+        let path = format!("{prefix}{key}");
+        match item {
+            toml_edit::Item::Value(value) => find_setting_in_value(value, offset, &path),
+            toml_edit::Item::Table(inner) => {
+                find_setting_in_table(inner, offset, &format!("{path}."))
+            }
+            toml_edit::Item::None | toml_edit::Item::ArrayOfTables(_) => None,
+        }
+    })
+}
+
+fn find_setting_in_value(value: &toml_edit::Value, offset: usize, path: &str) -> Option<String> {
+    if let toml_edit::Value::InlineTable(inline) = value
+        && let Some(found) = inline
+            .iter()
+            .find_map(|(key, inner)| find_setting_in_value(inner, offset, &format!("{path}.{key}")))
+    {
+        return Some(found);
+    }
+    value
+        .span()
+        .is_some_and(|span| span.contains(&offset))
+        .then(|| path.to_string())
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -1243,10 +2088,6 @@ mod tests {
         assert_eq!(loaded.source, ConfigSource::File(path));
     }
 
-    /// The repository's `config.example.toml`.
-    const EXAMPLE_CONFIG: &str =
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml"));
-
     /// `raw` with every commented-out setting (`# key = value`, the key in lower-case letters,
     /// digits and underscores) turned into a live one; prose comments stay comments.
     fn uncomment_settings(raw: &str) -> String {
@@ -1271,7 +2112,11 @@ mod tests {
     #[test]
     fn the_example_config_is_the_defaults_and_names_only_real_settings() {
         let path = Path::new("config.example.toml");
-        let (cfg, warnings) = Config::parse_file_contents(EXAMPLE_CONFIG, path).unwrap();
+        let ParsedFile {
+            config: cfg,
+            warnings,
+            ..
+        } = Config::parse_file_contents(EXAMPLE_CONFIG, path).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg, Config::default());
 
@@ -1284,7 +2129,11 @@ mod tests {
             .filter(|(before, after)| before != after)
             .count();
         assert!(commented_settings > 0, "no commented-out settings found");
-        let (all_set, warnings) = Config::parse_file_contents(&uncommented, path).unwrap();
+        let ParsedFile {
+            config: all_set,
+            warnings,
+            ..
+        } = Config::parse_file_contents(&uncommented, path).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_ne!(all_set, Config::default());
 
@@ -1471,7 +2320,10 @@ mod tests {
             !err_msg.contains("secret-bad-token"),
             "invalid enum value must not leak: {err_msg}"
         );
-        assert!(err_msg.contains("expected one of"), "{err_msg}");
+        assert!(
+            err_msg.contains("`ui.overlay_exit` must be one of"),
+            "{err_msg}"
+        );
     }
 
     #[test]
@@ -1658,6 +2510,444 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn type_errors_name_the_setting_and_the_expected_type_but_never_the_value() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        for (raw, expected) in [
+            (
+                "[asr]\ntimeout_secs = \"sixty-secret\"\n",
+                "line 2, col 16: `asr.timeout_secs` must be a whole number",
+            ),
+            (
+                "vocabulary = \"RoPE-secret\"\n",
+                "`vocabulary` must be a list of text in quotes",
+            ),
+            (
+                "[ui]\noverlay_exit = \"secret-mode\"\n",
+                "`ui.overlay_exit` must be one of `notify`, `pause`, `instant`",
+            ),
+            (
+                "[ui]\noverlay_exit = 7\n",
+                "`ui.overlay_exit` must be one of `notify`, `pause`, `instant`",
+            ),
+            (
+                "[behavior]\nnotify = \"yes-secret\"\n",
+                "`behavior.notify` must be `true` or `false`",
+            ),
+            (
+                "asr = { timeout_secs = \"x-secret\" }\n",
+                "`asr.timeout_secs` must be a whole number",
+            ),
+            ("asr = \"secret\"\n", "`asr` must be a table of settings"),
+        ] {
+            fs::write(&path, raw).unwrap();
+            let err = Config::load_with_env(Some(&path), |_| None).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(expected), "{raw:?}: {msg}");
+            assert!(
+                msg.contains("`taskvoice config example` shows every setting"),
+                "{msg}"
+            );
+            assert!(!msg.contains("secret"), "value leaked: {msg}");
+            assert!(!msg.contains("config.example.toml"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn server_addresses_without_a_scheme_are_reported_with_the_corrected_address() {
+        assert_eq!(check_base_url("http://127.0.0.1:8080/v1"), Ok(()));
+        assert_eq!(check_base_url("https://api.example.com/v1"), Ok(()));
+        for (raw, suggestion) in [
+            ("localhost:8080", Some("http://localhost:8080")),
+            ("127.0.0.1:8081/v1", Some("http://127.0.0.1:8081/v1")),
+            ("192.168.1.20:8080/v1", Some("http://192.168.1.20:8080/v1")),
+            ("[::1]:8080", Some("http://[::1]:8080")),
+            (
+                "gpu-box.local:8080/v1",
+                Some("http://gpu-box.local:8080/v1"),
+            ),
+            ("api.example.com/v1", Some("https://api.example.com/v1")),
+            ("ftp://files.example.com", None),
+            ("user:secret@host.example", None),
+            ("host.example/v1?token=secret", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                check_base_url(raw),
+                Err(suggestion.map(ToString::to_string)),
+                "{raw}"
+            );
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[llm]\nbase_url = \"localhost:8080\"\n").unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        let all = loaded.warnings.join("\n");
+        assert_eq!(loaded.warnings.len(), 1, "{all}");
+        assert!(
+            all.contains("`llm.base_url` is not an http:// or https:// address (did you mean `http://localhost:8080`?)"),
+            "{all}"
+        );
+
+        let env = |name: &str| {
+            (name == "TASKVOICE_ASR_BASE_URL").then(|| "user:pw-secret@asr.example".to_string())
+        };
+        let loaded = Config::load_with_env(Some(&path), env).unwrap();
+        let all = loaded.warnings.join("\n");
+        assert!(
+            all.contains("`asr.base_url` (from TASKVOICE_ASR_BASE_URL) is not an http:// or https:// address (it must start with http:// or https:// and name a host)"),
+            "{all}"
+        );
+        assert!(!all.contains("pw-secret"), "{all}");
+
+        fs::write(&path, "").unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn an_api_key_env_that_is_not_a_variable_name_is_reported_without_its_value() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[asr]\napi_key_env = \"sk-pasted-secret\"\n[llm]\napi_key_env = \"OPENAI_API_KEY\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        let all = loaded.warnings.join("\n");
+        assert_eq!(loaded.warnings.len(), 1, "{all}");
+        assert!(
+            all.contains("`asr.api_key_env` is not a valid environment variable name, so it is ignored; if it holds the key itself, move it to `asr.api_key` or set `TASKVOICE_ASR_API_KEY`"),
+            "{all}"
+        );
+        assert!(!all.contains("sk-pasted-secret"), "{all}");
+
+        // The same rule through the environment override.
+        let env =
+            |name: &str| (name == "TASKVOICE_LLM_API_KEY_ENV").then(|| "not a name".to_string());
+        let loaded = Config::load_with_env(Some(&path), env).unwrap();
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("`llm.api_key_env` is not a valid")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn both_servers_resolve_keys_and_hints_by_the_same_rules() {
+        for section in ProviderSection::ALL {
+            let var = section.api_key_var();
+            let lookup = |name: &str| match name {
+                "MY_KEY" => Some(" from-variable ".to_string()),
+                _ => None,
+            };
+            assert_eq!(
+                section.resolve_api_key_with(Some("MY_KEY"), Some("inline"), lookup),
+                Some("from-variable".into())
+            );
+            assert_eq!(
+                section.resolve_api_key_with(Some("sk-not-a-name"), Some(" inline "), lookup),
+                Some("inline".into()),
+                "an invalid variable name falls through to the inline key"
+            );
+            let with_override = |name: &str| (name == var).then(|| "override".to_string());
+            assert_eq!(
+                section.resolve_api_key_with(Some("MY_KEY"), Some("inline"), with_override),
+                Some("override".into())
+            );
+            assert!(section.api_key_hint(None).contains(var));
+            assert!(
+                section
+                    .api_key_hint(Some("sk-pasted"))
+                    .contains("looks like a literal API key")
+            );
+        }
+        let asr = AsrConfig {
+            api_key_env: Some("ASR_KEY".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            asr.api_key_hint(),
+            "set environment variable `ASR_KEY` (or `TASKVOICE_ASR_API_KEY`)"
+        );
+        let llm = LlmConfig::default();
+        assert_eq!(
+            llm.api_key_hint(),
+            "set `llm.api_key` / `llm.api_key_env` in config.toml or export `TASKVOICE_LLM_API_KEY`"
+        );
+    }
+
+    #[test]
+    fn the_setting_variable_table_matches_the_variables_taskvoice_reads() {
+        let read = std::cell::RefCell::new(Vec::new());
+        let record = |name: &str| {
+            read.borrow_mut().push(name.to_string());
+            None
+        };
+        let mut cfg = Config::default();
+        let _ = cfg.apply_env_with(record);
+        let _ = cfg.asr.resolve_api_key_with(record);
+        let _ = cfg.llm.resolve_api_key_with(record);
+        let mut read = read.into_inner();
+        read.sort();
+        read.dedup();
+        let mut listed: Vec<String> = SETTING_ENV_VARS
+            .iter()
+            .map(|(_, var)| (*var).to_string())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, read);
+
+        let schema = TomlSchema::config();
+        for (setting, var) in SETTING_ENV_VARS {
+            assert!(
+                schema.value(setting).is_some(),
+                "{setting} is not a setting"
+            );
+            assert_eq!(setting_env_var(setting), Some(*var));
+        }
+        for var in CLEAR_ON_BLANK_ENV_VARS {
+            assert!(listed.iter().any(|v| v == var), "{var}");
+        }
+    }
+
+    #[test]
+    fn configured_servers_come_from_the_file_or_the_environment() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "vocabulary = [\"x\"]\n[asr]\n").unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        assert_eq!(loaded.configured, ConfiguredServers::default());
+        assert!(!loaded.configured.any());
+
+        fs::write(&path, "[llm]\nmodel = \"m\"\n").unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        assert!(loaded.configured.llm && !loaded.configured.asr);
+
+        let env = |name: &str| (name == "TASKVOICE_ASR_MODEL").then(|| "w".to_string());
+        let loaded = Config::load_with_env(Some(&path), env).unwrap();
+        assert!(loaded.configured.get(ProviderSection::Asr));
+        let blank = |name: &str| (name == "TASKVOICE_ASR_MODEL").then(|| " ".to_string());
+        let loaded = Config::load_with_env(Some(&path), blank).unwrap();
+        assert!(!loaded.configured.get(ProviderSection::Asr));
+    }
+
+    #[test]
+    fn updating_a_config_document_keeps_comments_unknown_keys_and_unchanged_settings() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# my endpoints\n[asr]\nbase_url = \"http://10.0.0.5:8081/v1\" # GPU box\nmodel = \"whisper-large-v3\"\napi_key = \"sk-old\"\n\n[custom]\nkept = true\n";
+        fs::write(&path, original).unwrap();
+
+        let mut doc = ConfigDocument::open(&path).unwrap();
+        assert!(doc.contains("asr.base_url"));
+        assert!(!doc.contains("asr.timeout_secs"));
+        let mut next = doc.settings().clone();
+        next.asr.base_url = "http://10.0.0.6:8081/v1".into();
+        next.asr.api_key = None;
+        next.llm.model = "gpt-5-mini".into();
+        next.vocabulary = vec!["RoPE".into()];
+        doc.update(&next);
+        doc.save().unwrap();
+
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.starts_with("vocabulary = [\"RoPE\"]\n# my endpoints\n"),
+            "{saved}"
+        );
+        assert!(
+            saved.contains("base_url = \"http://10.0.0.6:8081/v1\" # GPU box\n"),
+            "{saved}"
+        );
+        assert!(saved.contains("model = \"whisper-large-v3\"\n"), "{saved}");
+        assert!(!saved.contains("api_key"), "{saved}");
+        assert!(saved.contains("[custom]\nkept = true\n"), "{saved}");
+        assert!(saved.contains("[llm]\nmodel = \"gpt-5-mini\"\n"), "{saved}");
+        // Nothing else was written: defaults stay implicit.
+        assert!(!saved.contains("timeout_secs"), "{saved}");
+        assert!(!saved.contains("[behavior]"), "{saved}");
+        let loaded = Config::load_from_file(&path).unwrap();
+        assert_eq!(loaded, next);
+
+        // Unset removes the key and returns to the default.
+        let mut doc = ConfigDocument::open(&path).unwrap();
+        assert!(doc.unset("llm.model").unwrap());
+        assert!(!doc.unset("llm.model").unwrap());
+        doc.save().unwrap();
+        let loaded = Config::load_from_file(&path).unwrap();
+        assert_eq!(loaded.llm.model, LlmConfig::default().model);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_new_config_document_holds_only_the_settings_that_differ_from_the_defaults() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested/config.toml");
+        let mut doc = ConfigDocument::open(&path).unwrap();
+        let mut next = Config::default();
+        next.llm.base_url = "https://api.example.com/v1".into();
+        next.llm.api_key_env = Some("OPENAI_API_KEY".into());
+        doc.update(&next);
+        doc.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[llm]\nbase_url = \"https://api.example.com/v1\"\napi_key_env = \"OPENAI_API_KEY\"\n"
+        );
+    }
+
+    #[test]
+    fn a_broken_config_file_is_never_opened_for_changes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[asr\napi_key = \"sk-keep\"\n").unwrap();
+        assert!(matches!(
+            ConfigDocument::open(&path).unwrap_err(),
+            ConfigError::ParseFailed { .. }
+        ));
+        fs::write(&path, "[asr]\ntimeout_secs = \"x\"\n").unwrap();
+        assert!(ConfigDocument::open(&path).is_err());
+    }
+
+    #[test]
+    fn setting_values_from_text_are_checked_like_the_file() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.set_setting("asr.timeout_secs", " 90 "), Ok(Vec::new()));
+        assert_eq!(cfg.asr.timeout_secs, 90);
+        cfg.set_setting("behavior.notify", "off").unwrap();
+        assert!(!cfg.behavior.notify);
+        cfg.set_setting("ui.overlay_exit", "Pause").unwrap();
+        assert_eq!(cfg.ui.overlay_exit, OverlayExit::Pause);
+        cfg.set_setting("vocabulary", "RoPE, FlashAttention-3,,")
+            .unwrap();
+        assert_eq!(cfg.vocabulary, ["RoPE", "FlashAttention-3"]);
+        cfg.set_setting("behavior.default_due_time", "18:00")
+            .unwrap();
+        cfg.set_setting("llm.base_url", "http://localhost:8080/v1")
+            .unwrap();
+
+        for (setting, raw, problem) in [
+            (
+                "asr.timeout_secs",
+                "sixty",
+                "`asr.timeout_secs` must be a whole number",
+            ),
+            ("asr.timeout_secs", "-5", "must be a whole number"),
+            ("behavior.notify", "maybe", "must be true/false"),
+            (
+                "ui.overlay_exit",
+                "sometimes",
+                "must be one of `notify`, `pause`, `instant`",
+            ),
+            ("behavior.default_due_time", "5pm", "HH:MM or HH:MM:SS"),
+            (
+                "llm.base_url",
+                "localhost:8080",
+                "did you mean `http://localhost:8080`?",
+            ),
+            (
+                "asr.api_key_env",
+                "sk-secret",
+                "must be the name of an environment variable",
+            ),
+            (
+                "llm.modle",
+                "x",
+                "`llm.modle` is not a taskvoice setting (did you mean `llm.model`?)",
+            ),
+            ("asr", "x", "is not a taskvoice setting"),
+            ("llm.model", " ", "taskvoice config unset llm.model"),
+        ] {
+            let before = cfg.clone();
+            let err = cfg.set_setting(setting, raw).unwrap_err();
+            assert!(err.contains(problem), "{setting}={raw}: {err}");
+            assert!(!err.contains("sk-secret"), "{err}");
+            assert_eq!(cfg, before, "a rejected value changes nothing");
+        }
+    }
+
+    #[test]
+    fn moving_a_server_to_another_origin_clears_its_saved_key_settings() {
+        let mut cfg = Config::default();
+        cfg.llm.base_url = "https://llm.example/v1".into();
+        cfg.llm.api_key = Some("sk-old".into());
+        cfg.llm.api_key_env = Some("OLD_KEY".into());
+        cfg.asr.api_key = Some("sk-asr".into());
+
+        // Same origin, other path: the key stays.
+        assert_eq!(
+            cfg.set_setting("llm.base_url", "https://llm.example/v2"),
+            Ok(Vec::new())
+        );
+        assert_eq!(cfg.llm.api_key.as_deref(), Some("sk-old"));
+
+        let cleared = cfg
+            .set_setting("llm.base_url", "https://other.example/v1")
+            .unwrap();
+        assert_eq!(cleared, ["llm.api_key", "llm.api_key_env"]);
+        assert!(cfg.llm.api_key.is_none() && cfg.llm.api_key_env.is_none());
+        assert_eq!(cfg.llm.base_url, "https://other.example/v1");
+        assert_eq!(
+            cfg.asr.api_key.as_deref(),
+            Some("sk-asr"),
+            "other server untouched"
+        );
+    }
+
+    #[test]
+    fn displayed_settings_hide_keys_and_url_credentials() {
+        let mut cfg = Config::default();
+        cfg.asr.api_key = Some("sk-shown-never".into());
+        cfg.llm.base_url = "https://user:pw-secret@llm.example/v1?token=tok-secret".into();
+        assert_eq!(
+            cfg.display_setting("asr.api_key"),
+            Some(SettingDisplay::Hidden)
+        );
+        assert_eq!(
+            cfg.display_setting("llm.api_key"),
+            Some(SettingDisplay::Unset)
+        );
+        assert_eq!(
+            cfg.display_setting("asr.timeout_secs"),
+            Some(SettingDisplay::Value("60".into()))
+        );
+        assert_eq!(
+            cfg.display_setting("asr.model"),
+            Some(SettingDisplay::Value("whisper-large-v3".into()))
+        );
+        let Some(SettingDisplay::Value(url)) = cfg.display_setting("llm.base_url") else {
+            panic!()
+        };
+        assert!(!url.contains("secret"), "{url}");
+        assert!(url.contains("llm.example"), "{url}");
+        assert_eq!(cfg.display_setting("asr"), None);
+        assert_eq!(cfg.display_setting("nope"), None);
+
+        let all = cfg.display_settings();
+        assert_eq!(all[0].0, "vocabulary");
+        assert_eq!(all.len(), {
+            let mut leaves = BTreeSet::new();
+            collect_leaf_keys(&TomlSchema::config().table, "", &mut leaves);
+            leaves.len()
+        });
+        let shown = format!("{all:?}");
+        assert!(
+            !shown.contains("secret") && !shown.contains("sk-shown-never"),
+            "{shown}"
+        );
     }
 
     #[test]
