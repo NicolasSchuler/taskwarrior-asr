@@ -18,7 +18,6 @@ use std::{
 
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::{load_today_tasks, today_order};
 use crate::domain::{
@@ -30,6 +29,7 @@ use crate::shutdown::termination_requested;
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, format_dated_due_pill, short_id};
 use crate::tty;
 use crate::ui::input::drain_pending_key_events;
+use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     HelpGroup, PromptLine, RenderEnv, Severity, StatusMessage, TodayView, TriageView, render_help,
@@ -351,7 +351,7 @@ enum Mode {
     Prompt {
         kind: PromptKind,
         uuid: String,
-        draft: String,
+        draft: LineEdit,
     },
     /// The `?` overlay, until the next key.
     Help,
@@ -363,8 +363,13 @@ enum PromptKind {
     Title,
 }
 
-/// The longest note or title the prompt takes, in characters.
+/// The longest note or title typing reaches, in characters.
 const PROMPT_LIMIT: usize = 500;
+
+/// A prompt's line, holding `text` to start with.
+fn prompt_draft(text: &str) -> LineEdit {
+    LineEdit::with_limit(text, PROMPT_LIMIT)
+}
 
 /// What a key typed into a prompt did.
 #[derive(Debug, PartialEq, Eq)]
@@ -374,40 +379,23 @@ enum PromptKey {
     Cancel,
 }
 
-/// Apply one key to a prompt's `draft`: Enter saves, Esc or Ctrl+C cancels, Backspace removes
-/// the last character, Ctrl+U clears the line and Ctrl+W removes the last word.
-fn edit_prompt(draft: &mut String, key: &KeyEvent) -> PromptKey {
-    if key.kind == KeyEventKind::Release {
-        return PromptKey::Typing;
+/// Apply one key to a prompt's `draft`, which [`LineEdit`] edits (typing, Backspace, ←/→,
+/// Home/End, Ctrl+U before the cursor, Ctrl+W the last word): a fresh Enter saves, Esc or Ctrl+C
+/// cancels, and Tab or ↑/↓ do nothing.
+fn edit_prompt(draft: &mut LineEdit, key: &KeyEvent) -> PromptKey {
+    if key.kind != KeyEventKind::Release
+        && key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        return PromptKey::Cancel;
     }
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    match key.code {
-        KeyCode::Enter if key.kind == KeyEventKind::Press => {
-            return PromptKey::Save(draft.trim().to_owned());
+    match draft.handle(key) {
+        LineEditKey::Submit if key.kind == KeyEventKind::Press => {
+            PromptKey::Save(draft.text().trim().to_owned())
         }
-        KeyCode::Esc => return PromptKey::Cancel,
-        KeyCode::Char('c') if ctrl => return PromptKey::Cancel,
-        KeyCode::Char('u') if ctrl => draft.clear(),
-        KeyCode::Char('w') if ctrl => {
-            draft.truncate(draft.trim_end().len());
-            let cut = draft.rfind(char::is_whitespace).map_or(0, |at| at + 1);
-            draft.truncate(cut);
-        }
-        KeyCode::Backspace => {
-            if let Some((at, _)) = draft.grapheme_indices(true).next_back() {
-                draft.truncate(at);
-            }
-        }
-        KeyCode::Char(c)
-            if !key.modifiers.intersects(NOT_PLAIN)
-                && !c.is_control()
-                && draft.chars().count() < PROMPT_LIMIT =>
-        {
-            draft.push(c);
-        }
-        _ => {}
+        LineEditKey::Cancel => PromptKey::Cancel,
+        _ => PromptKey::Typing,
     }
-    PromptKey::Typing
 }
 
 /// A change this screen recorded that `u` can still take back.
@@ -653,7 +641,7 @@ impl Screen<'_> {
                 };
                 Some(PromptLine {
                     label: &label,
-                    draft,
+                    edit: draft,
                 })
             }
             _ => None,
@@ -850,14 +838,14 @@ impl Screen<'_> {
                 self.mode = Mode::Prompt {
                     kind: PromptKind::Note,
                     uuid,
-                    draft: String::new(),
+                    draft: prompt_draft(""),
                 };
             }
             Input::Edit => {
                 self.mode = Mode::Prompt {
                     kind: PromptKind::Title,
                     uuid,
-                    draft: task.description.clone(),
+                    draft: prompt_draft(&task.description),
                 };
             }
             Input::ConfirmDelete => {
@@ -1201,33 +1189,34 @@ mod tests {
 
     #[test]
     fn the_prompt_edits_one_line_and_esc_cancels_only_the_prompt() {
-        let mut draft = String::new();
+        // The draft is a `LineEdit`; `text()` is what has been typed.
+        let mut draft = prompt_draft("");
         for c in "Checked with Ana e\u{301}".chars() {
             assert_eq!(edit_prompt(&mut draft, &press(c)), PromptKey::Typing);
         }
         // Backspace removes the whole last character, accent included.
         edit_prompt(&mut draft, &key(KeyCode::Backspace));
-        assert_eq!(draft, "Checked with Ana ");
+        assert_eq!(draft.text(), "Checked with Ana ");
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
         edit_prompt(&mut draft, &ctrl('w'));
-        assert_eq!(draft, "Checked with ");
+        assert_eq!(draft.text(), "Checked with ");
         assert_eq!(
             edit_prompt(&mut draft, &key(KeyCode::Enter)),
             PromptKey::Save("Checked with".into())
         );
         edit_prompt(&mut draft, &ctrl('u'));
-        assert_eq!(draft, "");
+        assert_eq!(draft.text(), "");
         // Control characters and modified keys are not typed; the line has a limit.
         edit_prompt(
             &mut draft,
             &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
         );
         edit_prompt(&mut draft, &press('\u{7}'));
-        assert_eq!(draft, "");
+        assert_eq!(draft.text(), "");
         for _ in 0..PROMPT_LIMIT + 5 {
             edit_prompt(&mut draft, &press('a'));
         }
-        assert_eq!(draft.chars().count(), PROMPT_LIMIT);
+        assert_eq!(draft.text().chars().count(), PROMPT_LIMIT);
         assert_eq!(
             edit_prompt(&mut draft, &key(KeyCode::Esc)),
             PromptKey::Cancel
@@ -1259,6 +1248,39 @@ mod tests {
             Some(StatusMessage::information("No note added."))
         );
         assert_eq!(tw.call_count(), 0);
+    }
+
+    /// The prompt is the Review form's line editor: the cursor moves, typing goes where it is,
+    /// and the keys that move between Review's fields do nothing here.
+    #[test]
+    fn the_prompt_edits_at_the_cursor() {
+        let mut draft = prompt_draft("Send draft");
+        assert_eq!(
+            edit_prompt(&mut draft, &key(KeyCode::Home)),
+            PromptKey::Typing
+        );
+        for _ in "Send ".chars() {
+            edit_prompt(&mut draft, &key(KeyCode::Right));
+        }
+        for c in "the ".chars() {
+            edit_prompt(&mut draft, &press(c));
+        }
+        assert_eq!(draft.text(), "Send the draft");
+        for code in [KeyCode::Tab, KeyCode::BackTab, KeyCode::Up, KeyCode::Down] {
+            assert_eq!(edit_prompt(&mut draft, &key(code)), PromptKey::Typing);
+        }
+        assert_eq!(
+            edit_prompt(&mut draft, &key(KeyCode::Enter)),
+            PromptKey::Save("Send the draft".into())
+        );
+        // A title longer than what typing reaches is kept whole, so saving it unchanged
+        // changes nothing.
+        let long = "word ".repeat(PROMPT_LIMIT / 4);
+        let mut title = prompt_draft(&long);
+        assert_eq!(
+            edit_prompt(&mut title, &key(KeyCode::Enter)),
+            PromptKey::Save(long.trim().to_owned())
+        );
     }
 
     #[test]

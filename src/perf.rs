@@ -540,6 +540,22 @@ mod tests {
         let report = render_perf_report(&summary, &[680, 700, 730, 690], false);
         assert!(report.contains("◆ taskvoice perf"));
         assert!(report.contains("ASR RTF"));
+        // Human labels, not field names (UX-26).
+        assert!(report.contains("replies repaired"), "{report}");
+        assert!(report.contains("kept as one task"), "{report}");
+        assert!(!report.contains("fallback"), "{report}");
+    }
+
+    #[test]
+    fn the_timings_line_uses_words_not_field_names() {
+        let mut run = RunMetrics::new("record");
+        run.ms.mic_open = Some(12);
+        run.ms.sync_md = Some(3);
+        let line =
+            super::presentation::format_timings_waterfall(&run.into_record("committed"), false);
+        assert!(line.contains("mic open 12ms"), "{line}");
+        assert!(line.contains("markdown sync 3ms"), "{line}");
+        assert!(!line.contains('_'), "{line}");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::recovery::store::*;
 use crate::state::try_acquire_exclusive_lock;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::worker_log::{WorkerLog, worker_log_path};
-use chrono::Local;
+use chrono::{Local, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -166,6 +166,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
         capture: WorkerCapture {
             instructions: Some("  focus on deadlines  "),
             allow_fallback: false,
+            inbox: false,
         },
         cwd,
         pid_file: pid,
@@ -180,6 +181,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
             "paper",
             "--no-notify",
             "_capture-worker",
+            "--no-inbox",
             "--cwd",
             "/work/paper",
             "--pid-file",
@@ -203,6 +205,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
         capture: WorkerCapture {
             instructions: Some("  "),
             allow_fallback: true,
+            inbox: true,
         },
         cwd,
         pid_file: pid,
@@ -213,6 +216,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
             "--no-project",
             "--allow-fallback",
             "_capture-worker",
+            "--inbox",
             "--cwd",
             "/work/paper",
             "--pid-file",
@@ -260,6 +264,57 @@ fn pid_record(pid: u32) -> CapturePidRecord {
     }
 }
 
+/// A press of kind `intent` now, in `state`, with the default config and no notifications.
+fn press(state: &Path, intent: ToggleIntent) -> ToggleRequest<'_> {
+    static CONFIG: std::sync::LazyLock<Config> = std::sync::LazyLock::new(Config::default);
+    ToggleRequest {
+        cfg: &CONFIG,
+        state_dir: state,
+        cwd: state,
+        explicit_project: None,
+        capture: WorkerCapture::default(),
+        config_path: None,
+        notify_enabled: false,
+        intent,
+        pressed_at: Utc::now(),
+    }
+}
+
+/// A `behavior.on_event` command that appends each event's `TASKVOICE_*` variables, sorted, as
+/// one line to `dir/events.log`.
+fn event_recorder(dir: &Path) -> Vec<String> {
+    let log = dir.join("events.log");
+    let script = format!(
+        "printf '%s\\n' \"$(env | grep '^TASKVOICE_' | sort | tr '\\n' ' ')\" >> '{}'",
+        log.display()
+    );
+    vec!["/bin/sh".into(), "-c".into(), script]
+}
+
+/// The events [`event_recorder`] saw, sorted, waiting up to a minute for `count` of them.
+fn recorded_events(dir: &Path, count: usize) -> Vec<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut events: Vec<String> = fs::read_to_string(dir.join("events.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect();
+        if events.len() >= count || std::time::Instant::now() > deadline {
+            events.sort();
+            return events;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+type LevelReceiver = tokio::sync::mpsc::UnboundedReceiver<crate::audio::AudioLevel>;
+
+/// A level channel whose sender is gone, as from a microphone that sends no levels.
+fn no_levels() -> LevelReceiver {
+    tokio::sync::mpsc::unbounded_channel().1
+}
+
 /// A process this test owns, standing in for a recording worker that a toggle press stops.
 #[cfg(unix)]
 fn spawn_stand_in_worker() -> std::process::Child {
@@ -296,7 +351,7 @@ async fn worker_without_stop_signal_handlers_stops_before_the_microphone_opens()
     FAIL_SIGNAL_REGISTRATION.with(|fail| fail.set(true));
     let result = run_capture_worker_with(
         worker_run(&cfg, state),
-        || -> Result<AudioCapture, crate::audio::AudioError> {
+        || -> Result<(AudioCapture, LevelReceiver), crate::audio::AudioError> {
             panic!("the microphone must not open without stop-signal handlers")
         },
     )
@@ -357,9 +412,9 @@ async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
             }
             send_stop_signal(std::process::id()).unwrap();
             // Too short to enter transcription or touch Taskwarrior.
-            Ok(AudioCapture::without_device_for_tests(
-                vec![0.0; 160],
-                16_000,
+            Ok((
+                AudioCapture::without_device_for_tests(vec![0.0; 160], 16_000),
+                no_levels(),
             ))
         });
         let result = tokio::time::timeout(crate::test_wait::PATIENCE, run)
@@ -378,6 +433,68 @@ async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].outcome, "silent");
     assert_eq!(records[0].task_calls, 0);
+}
+
+/// FEAT-18: with `audio.stop_after_silence_secs`, the worker stops by itself once the levels
+/// show quiet after speech, then goes on with the recording as after a stop press (here to a
+/// refused speech-to-text server, so the recording waits for `retry`).
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_stops_after_quiet_following_speech() {
+    // Real stop-signal handlers, so in a process of its own as below.
+    const CHILD: &str = "TASKVOICE_TEST_WORKER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "toggle::tests::worker_stops_after_quiet_following_speech",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut cfg = Config::default();
+    cfg.behavior.auto_detect_repo = false;
+    cfg.behavior.record_metrics = false;
+    cfg.asr.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.llm.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.audio.stop_after_silence_secs = 2;
+    let level = |rms: f32| crate::audio::AudioLevel {
+        rms,
+        peak: rms * 2.0,
+        paused: false,
+        duration: Duration::from_millis(100),
+    };
+    let worker = run_capture_worker_with(worker_run(&cfg, state), || {
+        let (tx, levels) = tokio::sync::mpsc::unbounded_channel();
+        // Quiet before speaking does not count; 1 s of speech, then 3 s of quiet.
+        for rms in [vec![0.001; 30], vec![0.08; 10], vec![0.001; 30]].concat() {
+            tx.send(level(rms)).unwrap();
+        }
+        let samples = (0..16_000).map(|i| (i as f32 * 0.09).sin() * 0.1).collect();
+        Ok((
+            AudioCapture::without_device_for_tests(samples, 16_000),
+            levels,
+        ))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(60), worker)
+        .await
+        .expect("the worker kept recording");
+    assert!(result.is_err(), "the speech-to-text server refuses");
+    let log = fs::read_to_string(worker_log_path(state)).unwrap();
+    assert!(
+        log.contains("recording stopped (quiet after speech)"),
+        "{log}"
+    );
+    assert!(!is_capture_lock_held(&default_lock_file(state)));
+    assert_eq!(count_failed_captures(state), 1, "{log}");
 }
 
 #[cfg(unix)]
@@ -405,17 +522,20 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
     let mut cfg = Config::default();
     cfg.behavior.auto_detect_repo = false;
     let instructions = "private instruction words";
+    let events = TempDir::new().unwrap();
+    cfg.behavior.on_event = event_recorder(events.path());
     let run = WorkerRun {
         capture: WorkerCapture {
             instructions: Some(instructions),
             allow_fallback: false,
+            inbox: false,
         },
         ..worker_run(&cfg, state)
     };
     let worker = run_capture_worker_with(run, || {
         let capture = AudioCapture::without_device_for_tests(Vec::new(), 16_000);
         capture.report_microphone_lost_for_tests();
-        Ok(capture)
+        Ok((capture, no_levels()))
     });
     let result = tokio::time::timeout(crate::test_wait::PATIENCE, worker)
         .await
@@ -442,6 +562,17 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
     assert!(!log.contains(instructions), "{log}");
     // Nothing was recorded, so nothing is offered for retry.
     assert_eq!(count_failed_captures(state), 0);
+    // FEAT-19: the event command heard each step, with only the documented variables (not even
+    // this test's own `TASKVOICE_TEST_WORKER_CHILD`).
+    let project = "TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey";
+    assert_eq!(
+        recorded_events(events.path(), 3),
+        [
+            format!("TASKVOICE_COUNT= TASKVOICE_EVENT=failed {project}"),
+            format!("TASKVOICE_COUNT= TASKVOICE_EVENT=recording_started {project}"),
+            format!("TASKVOICE_COUNT= TASKVOICE_EVENT=recording_stopped {project}"),
+        ]
+    );
 }
 
 #[cfg(unix)]
@@ -502,22 +633,78 @@ fn a_second_toggle_stops_a_worker_that_claimed_the_slot_before_its_microphone_op
     .unwrap()
     .expect("the slot is free");
 
-    let outcome = run_toggle(
-        &Config::default(),
-        state,
-        state,
-        None,
-        WorkerCapture::default(),
-        None,
-        false,
-    )
-    .unwrap();
+    let outcome = run_toggle(press(state, ToggleIntent::Toggle)).unwrap();
     assert_eq!(outcome.action, "stopped");
-    assert_eq!(outcome.pid, worker.id());
+    assert_eq!(outcome.pid, Some(worker.id()));
     assert_stopped_by_sigterm(&mut worker);
     drop(slot);
     assert!(!default_pid_file(state).exists());
     assert!(!is_capture_lock_held(&default_lock_file(state)));
+}
+
+/// FEAT-14: a repeated key-down (`--start`) leaves the recording alone; the key-up (`--stop`)
+/// stops it.
+#[cfg(unix)]
+#[test]
+fn push_to_talk_start_repeats_harmlessly_and_stop_stops_the_recording() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut worker = spawn_stand_in_worker();
+    let slot = claim_capture_slot(
+        &default_lock_file(state),
+        &default_pid_file(state),
+        &pid_record(worker.id()),
+    )
+    .unwrap()
+    .expect("the slot is free");
+
+    for _ in 0..3 {
+        let outcome = run_toggle(press(state, ToggleIntent::Start)).unwrap();
+        assert_eq!(outcome.action, "already_recording");
+        assert_eq!(outcome.pid, Some(worker.id()));
+        assert_eq!(outcome.project.as_deref(), Some("paper"));
+        assert!(
+            worker.try_wait().unwrap().is_none(),
+            "--start signalled the worker"
+        );
+    }
+    let outcome = run_toggle(press(state, ToggleIntent::Stop)).unwrap();
+    assert_eq!(outcome.action, "stopped");
+    assert_eq!(outcome.pid, Some(worker.id()));
+    assert_stopped_by_sigterm(&mut worker);
+    drop(slot);
+}
+
+/// FEAT-14: a key-up with nothing recording does nothing, again and again, and a key-down that
+/// was pressed before it but reached the lock after it starts nothing. A key-down pressed later
+/// starts a worker as usual.
+#[cfg(unix)]
+#[test]
+fn a_stop_without_a_recording_does_nothing_and_cancels_the_start_it_overtook() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let overtaken = ToggleRequest {
+        pressed_at: Utc::now() - chrono::Duration::milliseconds(50),
+        ..press(state, ToggleIntent::Start)
+    };
+    for _ in 0..2 {
+        let outcome = run_toggle(press(state, ToggleIntent::Stop)).unwrap();
+        assert_eq!(outcome.action, "not_recording");
+        assert_eq!(outcome.pid, None);
+        assert_eq!(outcome.summary(), "taskvoice toggle: not recording");
+    }
+    let outcome = run_toggle(overtaken).unwrap();
+    assert_eq!(outcome.action, "not_recording");
+    assert!(!default_pid_file(state).exists());
+    assert!(!is_capture_lock_held(&default_lock_file(state)));
+
+    // A later key-down starts a worker: here this test binary, which refuses the worker's
+    // arguments and exits at once, so the start fails instead of recording.
+    let err = run_toggle(press(state, ToggleIntent::Start)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("background capture worker"),
+        "{err:#}"
+    );
 }
 
 #[cfg(unix)]
@@ -539,19 +726,10 @@ fn a_toggle_while_the_lock_is_held_waits_for_the_pid_instead_of_starting_a_worke
         })
     };
 
-    let outcome = run_toggle(
-        &Config::default(),
-        &state,
-        &state,
-        None,
-        WorkerCapture::default(),
-        None,
-        false,
-    )
-    .unwrap();
+    let outcome = run_toggle(press(&state, ToggleIntent::Toggle)).unwrap();
     publisher.join().unwrap();
     assert_eq!(outcome.action, "stopped");
-    assert_eq!(outcome.pid, worker.id());
+    assert_eq!(outcome.pid, Some(worker.id()));
     assert_stopped_by_sigterm(&mut worker);
     drop(lock);
 }
@@ -564,17 +742,9 @@ fn a_toggle_while_the_lock_is_held_without_a_pid_is_an_error_not_a_second_worker
     let _lock = try_acquire_exclusive_lock(&default_lock_file(state))
         .unwrap()
         .unwrap();
-    let err = run_toggle(
-        &Config::default(),
-        state,
-        state,
-        None,
-        WorkerCapture::default(),
-        None,
-        false,
-    )
-    .unwrap_err()
-    .to_string();
+    let err = run_toggle(press(state, ToggleIntent::Toggle))
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("published no PID"), "{err}");
     assert!(err.contains("worker.log"), "{err}");
 }
@@ -667,6 +837,8 @@ struct WorkerHarness {
     tw: TaskwarriorClient,
     /// `toggle --allow-fallback`.
     allow_fallback: bool,
+    /// `toggle --inbox`.
+    inbox: bool,
 }
 
 impl WorkerHarness {
@@ -695,6 +867,7 @@ impl WorkerHarness {
             origin,
             tw,
             allow_fallback: false,
+            inbox: false,
         }
     }
 
@@ -776,6 +949,7 @@ impl WorkerHarness {
             tw: &self.tw,
             device_name: "Test Microphone",
             allow_fallback: self.allow_fallback,
+            inbox: self.inbox,
         };
         let clients = WorkerProviders {
             providers: None,
@@ -917,38 +1091,62 @@ async fn worker_partial_commit_notification_says_what_was_saved_and_where_the_re
         })),
     )
     .await;
-    let mut harness = WorkerHarness::new(&asr, &llm);
-    harness.use_isolated_taskwarrior();
-    let wrapper = harness.state().join("task-rejecting");
-    fs::write(
+    // By default the notification carries task numbers and counts, never task text (CQ-11);
+    // `behavior.notify_task_text` brings the descriptions and Taskwarrior's reason back.
+    for task_text in [false, true] {
+        let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.cfg.behavior.notify_task_text = task_text;
+        harness.use_isolated_taskwarrior();
+        let wrapper = harness.state().join("task-rejecting");
+        fs::write(
             &wrapper,
             "#!/bin/sh\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"Book the train\"*) echo \"Task 2 'Book the train' is locked by policy.\"; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | task \"$@\"; exit $?; fi\nexec task \"$@\"\n",
         )
         .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    harness.tw.task_bin = wrapper;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        harness.tw.task_bin = wrapper;
 
-    let (notice, result) = harness.run().await;
-    assert!(result.is_err());
-    assert_eq!(notice.title, "taskvoice · saved 1 of 2 (paper)");
-    for expected in [
-        "#1 Email the reviewers",
-        "not saved: 1 item(s), kept for `taskvoice retry`",
-        "Task 2 'Book the train' is locked by policy.",
-    ] {
-        assert!(
-            notice.body.contains(expected),
-            "{expected}: {}",
-            notice.body
+        let (notice, result) = harness.run().await;
+        assert!(result.is_err());
+        assert_eq!(notice.title, "taskvoice · saved 1 of 2 (paper)");
+        let (shown, hidden): (&[&str], &[&str]) = if task_text {
+            (
+                &[
+                    "#1 Email the reviewers",
+                    "Task 2 'Book the train' is locked by policy.",
+                ],
+                &[],
+            )
+        } else {
+            (
+                &[
+                    "1 new task (#1)",
+                    "Taskwarrior refused a change; `taskvoice retry` shows why",
+                ],
+                &["Email the reviewers", "Book the train"],
+            )
+        };
+        for expected in shown
+            .iter()
+            .chain(&["not saved: 1 item, kept for `taskvoice retry`"])
+        {
+            assert!(
+                notice.body.contains(expected),
+                "{expected}: {}",
+                notice.body
+            );
+        }
+        for private in hidden {
+            assert!(!notice.body.contains(private), "{private}: {}", notice.body);
+        }
+        let saved = list_failed_captures(harness.state());
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            read_failed_items(saved[0].path()).unwrap()[0].description,
+            "Book the train"
         );
+        assert!(harness.in_flight_dirs().is_empty());
     }
-    let saved = list_failed_captures(harness.state());
-    assert_eq!(saved.len(), 1);
-    assert_eq!(
-        read_failed_items(saved[0].path()).unwrap()[0].description,
-        "Book the train"
-    );
-    assert!(harness.in_flight_dirs().is_empty());
 }
 
 /// Taskwarrior names the task it refuses to change. That title is in neither the transcript
@@ -964,18 +1162,27 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
     }
     const TITLE: &str = "Renew the lab license";
     const TRANSCRIPT: &str = "get going on the renewal thing";
-    for (kind, word, redirect, message) in [
+    for (kind, word, redirect, message, task_text) in [
         (
             "start",
             "start",
             "",
             "Task 1 'Renew the lab license' is locked by policy.",
+            false,
+        ),
+        (
+            "start",
+            "start",
+            "",
+            "Task 1 'Renew the lab license' is locked by policy.",
+            true,
         ),
         (
             "done",
             "done",
             " >&2",
             "Task 1 'Renew the lab license' cannot be completed now.",
+            true,
         ),
         // A hook quoting the capture's `transcript:` annotation.
         (
@@ -983,6 +1190,7 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
             "done",
             " >&2",
             "hook refused: transcript: get going on the renewal thing",
+            true,
         ),
     ] {
         let asr = wiremock::MockServer::start().await;
@@ -999,6 +1207,7 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
         )
         .await;
         let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.cfg.behavior.notify_task_text = task_text;
         harness.use_isolated_taskwarrior();
         let seeded = std::process::Command::new("task")
             .args(&harness.tw.extra_rc)
@@ -1019,8 +1228,17 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
 
         let (notice, result) = harness.run().await;
         assert!(result.is_err(), "{kind}");
-        let shown = message.replace(TRANSCRIPT, "[your words]");
-        assert!(notice.body.contains(&shown), "{kind}: {}", notice.body);
+        if task_text {
+            let shown = message.replace(TRANSCRIPT, "[your words]");
+            assert!(notice.body.contains(&shown), "{kind}: {}", notice.body);
+        } else {
+            assert!(!notice.body.contains(TITLE), "{kind}: {}", notice.body);
+            assert!(
+                notice.body.contains("Taskwarrior refused a change"),
+                "{kind}: {}",
+                notice.body
+            );
+        }
         assert!(!notice.body.contains(TRANSCRIPT), "{kind}: {}", notice.body);
         let log = harness.log();
         assert!(log.contains("ERROR commit failed"), "{kind}: {log}");
@@ -1091,11 +1309,14 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
             false,
             (
                 "saved 1 of 2",
-                "not saved: 1 item(s), kept for `taskvoice retry`",
+                "not saved: 1 item, kept for `taskvoice retry`",
             ),
         ),
     ];
-    for (case, reply, (hook, script), unknown, (title, body)) in cases {
+    for ((case, reply, (hook, script), unknown, (title, body)), task_text) in cases
+        .iter()
+        .flat_map(|case| [(*case, true), (*case, false)])
+    {
         let asr = wiremock::MockServer::start().await;
         let llm = wiremock::MockServer::start().await;
         mount_transcript(&asr, TRANSCRIPT).await;
@@ -1108,6 +1329,7 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
         )
         .await;
         let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.cfg.behavior.notify_task_text = task_text;
         harness.use_isolated_taskwarrior();
         let hook_path = harness.state().join("hooks").join(hook);
         fs::write(&hook_path, script).unwrap();
@@ -1127,8 +1349,27 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
             "{case}: {result:?}"
         );
         assert!(notice.title.contains(title), "{case}: {}", notice.title);
+        // Without the opt-in a saved item is a task number, and a hook's words stay out.
+        let body = match (task_text, case) {
+            (false, "saved with a warning") => "1 new task (#1)",
+            _ => body,
+        };
         assert!(notice.body.contains(body), "{case}: {}", notice.body);
-        assert!(notice.body.contains(TITLE), "{case}: {}", notice.body);
+        assert_eq!(
+            notice.body.contains(TITLE),
+            task_text,
+            "{case}: {}",
+            notice.body
+        );
+        if !task_text && case == "saved with a warning" {
+            assert!(
+                notice
+                    .body
+                    .contains("Taskwarrior saved 1 change but reported an error"),
+                "{case}: {}",
+                notice.body
+            );
+        }
         assert!(!notice.body.contains(TRANSCRIPT), "{case}: {}", notice.body);
         let log = harness.log();
         for private in [TITLE, TRANSCRIPT, "clashes with", "sync failed"] {
@@ -1151,9 +1392,17 @@ async fn worker_commits_a_capture_and_leaves_nothing_behind() {
     let mut harness = WorkerHarness::new(&asr, &llm);
     harness.use_isolated_taskwarrior();
     harness.cfg.behavior.record_metrics = true;
+    let events = TempDir::new().unwrap();
+    harness.cfg.behavior.on_event = event_recorder(events.path());
 
     let (notice, result) = harness.run().await;
     result.unwrap();
+    assert_eq!(
+        recorded_events(events.path(), 1),
+        [
+            "TASKVOICE_COUNT=1 TASKVOICE_EVENT=committed TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey"
+        ]
+    );
     let metrics = crate::perf::load_perf_records(harness.state());
     // The worker has no Review cards. Only pending, projects and tags precede commit.
     assert_eq!(metrics[0].task_calls, 3 + harness.tw.call_count());
@@ -1193,11 +1442,17 @@ async fn worker_asr_failure_leaves_a_retryable_capture_and_a_log_entry() {
         wiremock::ResponseTemplate::new(400),
     )
     .await;
-    let harness = WorkerHarness::new(&asr, &llm);
+    let mut harness = WorkerHarness::new(&asr, &llm);
+    let events = TempDir::new().unwrap();
+    harness.cfg.behavior.on_event = event_recorder(events.path());
 
     let (notice, result) = harness.run().await;
     assert!(result.is_err());
     assert_eq!(notice.title, "taskvoice · ASR error");
+    assert_eq!(
+        recorded_events(events.path(), 1),
+        ["TASKVOICE_COUNT= TASKVOICE_EVENT=failed TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey"]
+    );
     let failed = list_failed_captures(harness.state());
     assert_eq!(failed.len(), 1);
     assert!(matches!(failed[0], FailedCapture::AudioWav(_)));
@@ -1449,4 +1704,108 @@ fn failed_captures_are_counted_without_metadata_or_stray_files() {
         count_failed_captures(tmp.path()),
         list_failed_captures(tmp.path()).len()
     );
+}
+
+/// P3: in inbox mode the hotkey records, transcribes and structures, then queues the proposals
+/// for Review: a spoken "done" leaves the task open, the entry holds the target's UUID and its
+/// state at capture, the recording is retired, the notification says where it went (no task
+/// text), and the event command hears `queued` with the count.
+#[tokio::test]
+async fn inbox_mode_queues_a_spoken_done_without_touching_taskwarrior() {
+    if !crate::taskwarrior::task_available_for_tests(
+        "inbox_mode_queues_a_spoken_done_without_touching_taskwarrior",
+    ) {
+        return;
+    }
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_transcript(&asr, "the ablation run is done").await;
+    mount(
+        &llm,
+        "/v1/chat/completions",
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"content":
+                r#"{"items":[{"kind":"complete","target":"1","description":"","tags":[]}]}"#
+            }}]
+        })),
+    )
+    .await;
+    let mut harness = WorkerHarness::new(&asr, &llm);
+    harness.use_isolated_taskwarrior();
+    harness.inbox = true;
+    let events = TempDir::new().unwrap();
+    harness.cfg.behavior.on_event = event_recorder(events.path());
+    let seeded = std::process::Command::new("task")
+        .args(&harness.tw.extra_rc)
+        .args([
+            "rc.confirmation=no",
+            "add",
+            "project:paper",
+            "Run the ablation",
+        ])
+        .output()
+        .unwrap();
+    assert!(seeded.status.success(), "{seeded:?}");
+    let task = harness.tw.fetch_task("1").unwrap().unwrap();
+
+    let (notice, result) = harness.run().await;
+    result.unwrap();
+    assert_eq!(notice.title, "taskvoice · in the inbox");
+    assert!(
+        notice
+            .body
+            .contains("1 proposal for proj:paper wait for review")
+            && notice.body.contains("taskvoice inbox"),
+        "{}",
+        notice.body
+    );
+    assert!(!notice.body.contains("ablation"), "{}", notice.body);
+    let still = harness.tw.fetch_task(&task.uuid).unwrap().unwrap();
+    assert_eq!(still.status, "pending");
+    assert!(harness.in_flight_dirs().is_empty());
+    assert!(list_failed_captures(harness.state()).is_empty());
+    let entries = crate::recovery::inbox::list_entries(harness.state());
+    assert_eq!(entries.len(), 1);
+    let entry = crate::recovery::inbox::read_entry(&entries[0]).unwrap();
+    assert_eq!(entry.transcript, "the ablation run is done");
+    let items = entry.items.unwrap();
+    assert_eq!(items[0].target.as_deref(), Some(task.uuid.as_str()));
+    assert_eq!(entry.targets[0].uuid, task.uuid);
+    assert_eq!(entry.targets[0].modified, task.modified);
+    let log = harness.log();
+    assert!(log.contains("queued 1 item(s) in the inbox"), "{log}");
+    assert!(!log.contains("ablation"), "{log}");
+    let events = recorded_events(events.path(), 1);
+    assert_eq!(
+        events,
+        [
+            "TASKVOICE_COUNT=1 TASKVOICE_EVENT=queued TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey"
+        ]
+    );
+}
+
+/// P3: in inbox mode, words the model could not structure wait in the inbox too, instead of
+/// the retry queue, and opening them structures them then.
+#[tokio::test]
+async fn inbox_mode_queues_the_words_when_the_model_is_unavailable() {
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_transcript(&asr, "email the reviewers").await;
+    let mut harness = WorkerHarness::new(&asr, &llm);
+    harness.inbox = true;
+
+    let (notice, result) = harness.run().await;
+    result.unwrap();
+    assert!(
+        notice
+            .body
+            .contains("your words for proj:paper wait unstructured"),
+        "{}",
+        notice.body
+    );
+    assert!(list_failed_captures(harness.state()).is_empty());
+    let entries = crate::recovery::inbox::list_entries(harness.state());
+    let entry = crate::recovery::inbox::read_entry(&entries[0]).unwrap();
+    assert_eq!(entry.items, None);
+    assert_eq!(entry.transcript, "email the reviewers");
 }

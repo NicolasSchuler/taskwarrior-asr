@@ -18,6 +18,7 @@ mod answer;
 mod capture;
 mod help;
 mod hints;
+mod inbox;
 mod lists;
 mod review;
 mod standup;
@@ -31,20 +32,22 @@ pub use answer::{
 };
 pub(crate) use capture::render_meter_row;
 pub use capture::{
-    RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
+    CaptureInput, RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
-    responsive_waveform_width,
+    render_unstructured_choice_frame, responsive_waveform_width,
 };
 pub use help::{HelpGroup, render_help};
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
+pub use inbox::{InboxRow, render_inbox_list};
 pub use lists::{
     DigestReport, PromptLine, Severity, StatusMessage, TodayView, TriageView,
     render_digest_markdown, render_findings_table, render_today_frame, render_today_selection,
     render_triage_selection, today_viewport_rows,
 };
 pub use review::{
-    CardView, ReviewTargetInfo, ReviewViewState, render_review_help, render_review_selection,
-    review_visible_cards,
+    CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, kind_label, plain_item_line,
+    render_review_help, render_review_selection, render_transcript_overlay,
+    review_transcript_is_cut, review_visible_cards,
 };
 pub use standup::{
     BlockedTask, StandupReport, StandupWindow, WindowReason, render_standup_markdown,

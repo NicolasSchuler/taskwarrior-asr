@@ -265,7 +265,7 @@ This excerpt from a run with `--skip-mic` omits the server address and shortens 
 ### Review your capture
 
 1. Check the task, due date and project on each card. A finding is a note you can look up later.
-2. Optional: use <kbd>↑</kbd> and <kbd>↓</kbd> to select a card. With several cards, <kbd>x</kbd> skips one. Press <kbd>t</kbd> to switch a new task to a finding or back, or <kbd>e</kbd> to [edit the draft](capture.md#edit-everything-in-your-editor).
+2. Optional: use <kbd>↑</kbd> and <kbd>↓</kbd> to select a card. With several cards, <kbd>Space</kbd> skips one. Press <kbd>Tab</kbd> to [change a card's title, dates, priority, project or tags](capture.md#change-an-item) in place, <kbd>u</kbd> to undo, or <kbd>e</kbd> to [edit the draft](capture.md#edit-everything-in-your-editor). <kbd>?</kbd> lists every key.
 3. Press <kbd>Enter</kbd> to save every unskipped item. To leave without saving, press <kbd>Esc</kbd> and wait for the [discard prompt](keys.md#discarding) before pressing <kbd>Esc</kbd> again.
 
 By default, new tasks and findings can include your original words as an [annotation](capture.md#transcript-annotations). You can edit or remove that text in the draft before saving.

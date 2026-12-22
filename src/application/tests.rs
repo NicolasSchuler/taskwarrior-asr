@@ -172,6 +172,7 @@ impl RecordingHarness {
                 prefetch_handle: prefetch,
                 allow_rerecord: true,
                 allow_fallback: cli.allow_fallback,
+                clipboard: None,
                 recording: Recording {
                     bytes: wav,
                     filename: "audio.wav".into(),
@@ -607,7 +608,8 @@ fn a_lost_microphone_ends_the_recording_and_keeps_what_was_captured() {
     let (_level_tx, mut level_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let t0 = Instant::now();
-    let out = capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui).unwrap();
+    let out =
+        capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui, None).unwrap();
     assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     let CaptureStageOutput::RawMic {
         raw,
@@ -1126,7 +1128,14 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         (press(KeyCode::Char('t')), ReviewKey::ToggleType),
         (press(KeyCode::Char('g')), ReviewKey::ToggleGlobal),
         (press(KeyCode::Char('P')), ReviewKey::CyclePriority),
-        (press(KeyCode::Char('d')), ReviewKey::ToggleCommands),
+        (press(KeyCode::Char('c')), ReviewKey::ToggleCommands),
+        (press(KeyCode::Char('d')), ReviewKey::CommandsMoved),
+        (press(KeyCode::Tab), ReviewKey::EditFields),
+        (press(KeyCode::Char('a')), ReviewKey::Merge),
+        (press(KeyCode::Char('u')), ReviewKey::Undo),
+        (press(KeyCode::Char('m')), ReviewKey::RememberSpelling),
+        (press(KeyCode::Char('v')), ReviewKey::ShowTranscript),
+        (press(KeyCode::Char('?')), ReviewKey::Help),
         (press(KeyCode::Char('e')), ReviewKey::Edit),
         (press(KeyCode::Char('r')), ReviewKey::ReRecord),
         (repeat(KeyCode::Enter), ReviewKey::Nothing),
@@ -1298,12 +1307,18 @@ fn review_cards_keep_each_items_proposal_skip_target_and_hint_together() {
 
     cards[1].item.description = "Closed after the rerun".into();
     cards[1].skipped = true;
-    let view = cards[1].view();
+    let opts = crate::domain::CommitOptions::default();
+    let extras: Vec<_> = cards
+        .iter()
+        .map(|card| CardExtras::of(card, &opts))
+        .collect();
+    let view = extras[1].view(&cards[1]);
     assert_eq!(view.item.description, "Closed after the rerun");
     assert!(view.skipped);
     assert_eq!(view.target.and_then(|t| t.id), Some(3));
+    assert_eq!(view.original.map(|o| o.description.as_str()), Some(""));
     assert_eq!(cards[1].original, items[1]);
-    assert!(!cards[0].view().skipped && !cards[2].view().skipped);
+    assert!(!extras[0].view(&cards[0]).skipped && !extras[2].view(&cards[2]).skipped);
 }
 
 /// Review shows a target's number and title only when the commit would accept the target: a
@@ -1405,7 +1420,7 @@ description = ""
 
 #[test]
 fn editable_draft_includes_and_roundtrips_raw_transcript() {
-    let items = vec![StructuredItem {
+    let items = [StructuredItem {
         kind: ItemKind::Todo,
         description: "Run final eval".into(),
         target: None,
@@ -1416,18 +1431,19 @@ fn editable_draft_includes_and_roundtrips_raw_transcript() {
         tags: vec!["eval".into()],
     }];
 
+    let entries: Vec<_> = items.iter().map(DraftEntry::of).collect();
     let rendered = format_editable_draft(
-        &items,
+        &entries,
         Some("Remember to run the final eval by Saturday"),
         true,
     )
     .unwrap();
     assert!(rendered.contains("transcript = \"Remember to run the final eval by Saturday\""));
     assert!(rendered.contains("[[items]]"));
-    // The kind list is built from `ItemKind`; it reads as it did when it was written by hand.
+    // The kind list is built from `ItemKind`, with `done` as the CLI and Review say it (UX-30).
     assert!(rendered.starts_with(
         "# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
-         # kind = \"todo\" | \"finding\" | \"complete\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n"
+         # kind = \"todo\" | \"finding\" | \"done\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n"
     ));
 
     let parsed = parse_edited_document(&rendered, "23:59:59").unwrap();
@@ -1446,8 +1462,74 @@ fn editable_draft_includes_and_roundtrips_raw_transcript() {
     assert_eq!(parsed_cleared.transcript, None);
 
     // When no transcript exists (e.g. meeting review), `transcript` is omitted.
-    let no_tx = format_editable_draft(&items, None, true).unwrap();
+    let no_tx = format_editable_draft(&entries, None, true).unwrap();
     assert!(!no_tx.contains("transcript ="));
+}
+
+/// UX-30: the draft names a target by its working ID with the task's title beside it, says
+/// `done` for completing a task, marks skipped items, and reads all of it back.
+#[test]
+fn the_editor_draft_names_targets_and_marks_skipped_items() {
+    let uuid = "8045d1d7-aaaa-4bbb-8ccc-dddddddddddd";
+    let done = StructuredItem {
+        kind: ItemKind::Complete,
+        description: String::new(),
+        target: Some(uuid.into()),
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    };
+    let todo = StructuredItem {
+        kind: ItemKind::Todo,
+        description: "Buy a present".into(),
+        target: None,
+        ..done.clone()
+    };
+    let figures = crate::ui::views::ReviewTargetInfo {
+        id: Some(5),
+        description: "Prepare figures".into(),
+    };
+    let entries = [
+        DraftEntry {
+            item: &done,
+            skipped: false,
+            target: Some(&figures),
+        },
+        DraftEntry {
+            item: &todo,
+            skipped: true,
+            target: None,
+        },
+    ];
+    let rendered = format_editable_draft(&entries, None, true).unwrap();
+    assert!(
+        rendered.contains("# 1. DONE #5 Prepare figures\n[[items]]\nkind = \"done\"\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("target = \"#5\"  # Prepare figures\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("# 2. TODO Buy a present (skipped)\n"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("skip = true"), "{rendered}");
+    assert!(!rendered.contains(uuid), "{rendered}");
+
+    let parsed = parse_edited_document(&rendered, "23:59:59").unwrap();
+    assert_eq!(parsed.items[0].kind, ItemKind::Complete);
+    assert_eq!(parsed.items[0].target.as_deref(), Some("5"));
+    assert_eq!(parsed.skipped, [false, true]);
+    let unmarked = rendered.replace("skip = true\n", "");
+    assert_eq!(
+        parse_edited_document(&unmarked, "23:59:59")
+            .unwrap()
+            .skipped,
+        [false, false]
+    );
 }
 
 #[test]
@@ -1602,4 +1684,112 @@ fn editor_rejects_unusable_projects_and_distinguishes_cleared_dates() {
     let items = parse_edited_items(patch, "23:59:59").unwrap();
     assert_eq!(items[0].due.as_deref(), Some(""));
     assert_eq!(items[0].wait, None);
+}
+
+/// DX-8: with no speech-to-text server set up, a recording is refused before the microphone
+/// opens when nothing answers at the built-in address, and allowed when something does, when a
+/// server was set up, or with `asr.command`.
+#[test]
+fn a_first_recording_needs_a_speech_to_text_server_that_answers() {
+    use super::capture::check_speech_to_text_is_set_up;
+    let mut cfg = Config::default();
+    cfg.asr.base_url = "http://127.0.0.1:1/v1".into();
+    let err = check_speech_to_text_is_set_up(&cfg, false).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("did not start recording"),
+        "{err:#}"
+    );
+    assert!(matches!(
+        err.downcast_ref::<crate::asr::AsrError>(),
+        Some(crate::asr::AsrError::ConnectionFailed { .. })
+    ));
+    check_speech_to_text_is_set_up(&cfg, true).unwrap();
+    cfg.asr.command = vec!["whisper-cli".into(), "{file}".into()];
+    check_speech_to_text_is_set_up(&cfg, false).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut answering = Config::default();
+    answering.asr.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    check_speech_to_text_is_set_up(&answering, false).unwrap();
+}
+
+/// A second of a loud tone at 16 kHz, as the microphone loop hands it over.
+fn raw_tone(peak_rms: f32) -> audio::RawCapturedAudio {
+    let rate = 16_000;
+    audio::RawCapturedAudio {
+        mono_samples: (0..rate)
+            .map(|i| 0.3 * (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin())
+            .collect(),
+        source_sample_rate: rate,
+        target_sample_rate: rate,
+        peak_rms,
+        first_audio_ms: Some(40),
+        stream_error: None,
+        microphone_lost: false,
+        truncated_by_limit: false,
+    }
+}
+
+/// CQ-7: the step between the microphone and transcription keeps a recording on disk, moves it
+/// into `failed/` when a stop arrived meanwhile, and keeps nothing when nothing was heard.
+#[tokio::test]
+async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed() {
+    let _reset = SimulatedSignalReset;
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    let harness = RecordingHarness::new(&asr, &llm);
+    let mut metrics = RunMetrics::new("voice");
+
+    let secured = secure_recording(
+        &harness.cfg,
+        harness.state(),
+        &harness.origin,
+        raw_tone(0.0),
+        false,
+        &mut metrics,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(secured, Secured::NothingHeard));
+    assert!(harness.in_flight_dirs().is_empty());
+    assert!(list_failed_captures(harness.state()).is_empty());
+
+    let secured = secure_recording(
+        &harness.cfg,
+        harness.state(),
+        &harness.origin,
+        raw_tone(0.2),
+        false,
+        &mut metrics,
+    )
+    .await
+    .unwrap();
+    let Secured::Ready(recording) = secured else {
+        panic!("a heard recording is ready to transcribe");
+    };
+    assert!(recording.in_flight.is_some());
+    assert_eq!(harness.in_flight_dirs().len(), 1);
+    assert!(metrics.audio_secs.is_some_and(|secs| secs > 0.9));
+    drop(recording);
+
+    simulate_termination_signal();
+    let secured = secure_recording(
+        &harness.cfg,
+        harness.state(),
+        &harness.origin,
+        raw_tone(0.2),
+        false,
+        &mut metrics,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(secured, Secured::Interrupted(_)));
+    let failed = list_failed_captures(harness.state());
+    assert!(
+        failed
+            .iter()
+            .any(|capture| matches!(capture, FailedCapture::AudioWav(_))
+                && read_failed_meta(capture.path()).unwrap().stage == CaptureStage::Interrupted),
+        "{failed:?}"
+    );
 }

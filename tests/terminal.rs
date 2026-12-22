@@ -154,6 +154,18 @@ impl Terminal {
         );
     }
 
+    /// Read until each of `needles` has appeared in what this call read, which it returns. One
+    /// frame can arrive in several reads, so text after the first needle may come later.
+    fn wait_until_all(&mut self, needles: &[&str]) -> String {
+        let mut read = String::new();
+        for needle in needles {
+            if !read.contains(needle) {
+                read.push_str(&self.wait_until(needle));
+            }
+        }
+        read
+    }
+
     /// Close the terminal, as closing its window or losing an SSH connection does.
     fn hang_up(&mut self) {
         drop(self.master.take());
@@ -330,6 +342,7 @@ fn cancelling_after_an_invalid_edit_keeps_the_draft_and_original_queue_entry() {
 
 /// UX-17: when the LLM is down, Review still offers the raw words as one task, explained in one
 /// line that fits an 80-column terminal, and the receipt says the task holds them word for word.
+/// (P4b: Enter at the question before it chooses Review.)
 #[test]
 fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
     if !task_installed() {
@@ -340,6 +353,8 @@ fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
         &support::net::unreachable_url(),
     );
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
+    term.wait_until("s save for later");
+    term.master().write_all(b"\r").unwrap();
     let notice = format!(
         "LLM unreachable ({}): kept your words as one task · [e] edit",
         support::net::unreachable_addr()
@@ -354,6 +369,198 @@ fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
     let tasks = env.export();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
+    assert!(env.failed_captures().is_empty());
+}
+
+/// P4b: with the LLM down, `s` keeps the words for `taskvoice retry` (which starts again at
+/// structuring), Esc discards them, and a closed terminal keeps them too.
+#[test]
+fn unstructured_words_can_be_saved_for_later_or_discarded() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
+    let screen = term.wait_until("Esc discard");
+    assert!(
+        screen.contains(&format!(
+            "LLM unreachable ({}): your words are not structured",
+            support::net::unreachable_addr()
+        )),
+        "{screen}"
+    );
+    term.master().write_all(b"s").unwrap();
+    let status = term.wait_exit();
+    assert_eq!(status.code(), Some(1), "{status}");
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(
+        std::fs::read_to_string(&saved[0]).unwrap(),
+        "Email reviewers by Friday"
+    );
+    assert_eq!(env.failed_meta(&saved[0])["stage"], "llm");
+    assert!(env.export().is_empty());
+
+    let mut term = Terminal::launch(env.cmd().args(["text", "Book the room"]));
+    term.wait_until("Esc discard");
+    term.master().write_all(b"\x1b").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.failed_captures().len(), 1);
+
+    assert_ends_when_the_terminal_closes(&env, &["text", "Call the printer"], "s save for later");
+    // Each of the helper's three runs (two direct, one under a shell) kept the words.
+    assert_eq!(env.failed_captures().len(), 4);
+    assert!(env.export().is_empty());
+}
+
+/// P4b: when Taskwarrior refuses a capture after Review, the reviewed items are kept with their
+/// transcript; `retry --list` names the file, the failed step and the words, and `retry`
+/// reopens Review with the items and annotates them as the first attempt would have.
+#[test]
+fn a_capture_refused_after_review_is_kept_as_reviewed_items() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    if !task_installed() {
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let llm = runtime.block_on(async {
+        let llm = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": r#"{"items":[{"kind":"todo","description":"Buy oat milk","project":null,"due":null,"priority":null,"tags":[]}]}"#}}]
+            })))
+            .mount(&llm)
+            .await;
+        llm
+    });
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let refusing = env.task_rejecting(
+        "Buy oat milk",
+        "locked by policy",
+        support::RejectOn::Stderr,
+    );
+    let mut term = Terminal::launch(env.cmd().env("TASKVOICE_TASK_BIN", &refusing).args([
+        "--plain",
+        "--no-notify",
+        "text",
+        "please buy oat milk",
+    ]));
+    term.wait_until("Commit?");
+    term.master().write_all(b"y\n").unwrap();
+    assert_eq!(term.wait_exit().code(), Some(1));
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(
+        saved[0].to_string_lossy().ends_with(".items.json"),
+        "{saved:?}"
+    );
+    assert_eq!(env.failed_meta(&saved[0])["stage"], "commit");
+    let payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&saved[0]).unwrap()).unwrap();
+    assert_eq!(payload["items"][0]["description"], "Buy oat milk");
+    assert_eq!(payload["transcript"], "please buy oat milk");
+
+    let name = saved[0].file_name().unwrap().to_string_lossy().into_owned();
+    let listed = env
+        .cmd()
+        .args(["retry", "--list", "--json"])
+        .output()
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed[0]["name"], name.as_str());
+    assert_eq!(listed[0]["step"], "Taskwarrior refused it");
+    assert_eq!(listed[0]["preview"], "please buy oat milk");
+    let listed = env.cmd().args(["retry", "--list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.contains(&format!("[items] {name}  Taskwarrior refused it")),
+        "{listed}"
+    );
+    assert!(listed.contains("\n      please buy oat milk\n"), "{listed}");
+
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "retry"]));
+    let frame = term.wait_until("Commit?");
+    assert!(frame.contains("Buy oat milk"), "{frame}");
+    assert!(frame.contains(&format!("Retrying {name}")), "{frame}");
+    term.master().write_all(b"y\n").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Buy oat milk");
+    let annotations = tasks[0]["annotations"].to_string();
+    assert!(
+        annotations.contains("transcript: please buy oat milk"),
+        "{annotations}"
+    );
+    assert!(env.failed_captures().is_empty());
+}
+
+/// P4b: a retried capture that Taskwarrior refuses again after Review is kept as Review left it
+/// (edited, without the item that was unselected) in place of the original, so the next retry
+/// starts from those edits.
+#[test]
+fn a_retry_refused_after_edits_keeps_the_edited_items() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let refusing = env.task_rejecting(
+        "Edited first",
+        "locked by policy",
+        support::RejectOn::Stderr,
+    );
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let original = queue.join("review.items.json");
+    write(&original, r#"{"items":[{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"}]}"#).unwrap();
+    write(
+        env.repo.join("editor.sh"),
+        "cat > \"$1\" <<'END'\n{\"items\":[{\"kind\":\"todo\",\"description\":\"Edited first\"},{\"kind\":\"todo\",\"description\":\"Edited second\"}]}\nEND\n",
+    )
+    .unwrap();
+    let mut term = Terminal::launch(
+        env.cmd()
+            .args(["--no-notify", "retry"])
+            .env("VISUAL", "sh ./editor.sh")
+            .env("TASKVOICE_TASK_BIN", &refusing),
+    );
+    term.wait_until("Draft two");
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("Edited second");
+    term.master().write_all(b"jx\r").unwrap();
+    assert_eq!(term.wait_exit().code(), Some(1));
+    assert!(env.export().is_empty());
+    assert!(
+        !original.exists(),
+        "the original stayed next to its edited copy"
+    );
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved[0]).unwrap()).unwrap();
+    let descriptions: Vec<&str> = payload["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(descriptions, ["Edited first"]);
+    assert_eq!(env.failed_meta(&saved[0])["stage"], "commit");
+
+    let retried = env
+        .cmd()
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(retried.status.success(), "{retried:?}");
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Edited first");
     assert!(env.failed_captures().is_empty());
 }
 
@@ -865,6 +1072,11 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         // The card, then Review of the proposed task.
         let mut term = Terminal::launch(env.cmd().args(["meeting", "--transcript", "notes.txt"]));
         let shown = term.wait_until("Schedule the next meeting");
+        // UX-26: Review keeps the meeting's stepper instead of switching to the capture one.
+        let review = &shown[shown.rfind("Ship the parser first").expect("card printed")..];
+        assert!(review.contains("● Review"), "{review:?}");
+        assert!(review.contains("Summarize"), "{review:?}");
+        assert!(!review.contains("Structure"), "{review:?}");
         let card = &shown[shown.find("Design discussion").expect("card printed")..];
         let card = &card[..card.find("Ship the parser first").expect("card complete")];
         assert!(
@@ -1038,10 +1250,10 @@ fn esc_stops_a_streamed_answer() {
     server.join().unwrap();
 }
 
-/// P11: correcting a misheard term in the editor suggests the command that remembers its
-/// spelling; nothing is remembered unless the user runs it.
+/// P11: correcting a misheard term in the editor offers to remember its spelling with `m`;
+/// nothing is remembered without that key.
 #[test]
-fn correcting_a_misheard_term_in_the_editor_suggests_remembering_it() {
+fn correcting_a_misheard_term_in_the_editor_offers_to_remember_it() {
     if !task_installed() {
         return;
     }
@@ -1061,7 +1273,7 @@ fn correcting_a_misheard_term_in_the_editor_suggests_remembering_it() {
     let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
     term.wait_until("Fine-tune Laura");
     term.master().write_all(b"e").unwrap();
-    term.wait_until("Keep this spelling: taskvoice spellings add LoRA --heard Laura");
+    term.wait_until("Corrected “Laura” to “LoRA”: press m to remember the spelling.");
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(
@@ -1069,6 +1281,214 @@ fn correcting_a_misheard_term_in_the_editor_suggests_remembering_it() {
         "Fine-tune LoRA on the benchmark"
     );
     assert!(!env.state_dir.join("spellings.json").exists());
+}
+
+/// Put an entry in the inbox as the hotkey would: `body` is the payload after `"v": 1`.
+fn queue_in_inbox(env: &IsolatedEnv, name: &str, body: &str) -> std::path::PathBuf {
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let path = queue.join(format!("{name}.inbox.json"));
+    write(&path, format!(r#"{{"v": 1, {body}}}"#)).unwrap();
+    write(
+        queue.join(format!("{name}.inbox.json.meta.json")),
+        serde_json::to_string(&serde_json::json!({
+            "v": 1,
+            "project": "paper.ablation",
+            "cwd": env.repo,
+            "stage": "inbox",
+            "created_at": "2026-12-22T09:15:00Z",
+            "captured_at": "2026-12-22T10:15:00+01:00",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+/// P3: `taskvoice inbox` opens the oldest capture in Review, commits it once and leaves the
+/// rest waiting; the list shows when, where from and the words; a target changed since the
+/// capture is flagged, and cancelling keeps the capture.
+#[test]
+fn the_inbox_reviews_the_oldest_capture_and_lets_the_rest_wait() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Run the ablation"]);
+    let task = env.export()[0].clone();
+    let uuid = task["uuid"].as_str().unwrap();
+    let modified = task["modified"].as_str().unwrap();
+    let done = queue_in_inbox(
+        &env,
+        "20261222-091500-000-aaaaaa",
+        &format!(
+            r#""source": "hotkey", "transcript": "the ablation run is done",
+            "items": [{{"kind": "complete", "target": "{uuid}"}}],
+            "targets": [{{"uuid": "{uuid}", "id": 1, "modified": "{modified}"}}]"#
+        ),
+    );
+    let email = queue_in_inbox(
+        &env,
+        "20261222-093000-000-bbbbbb",
+        r#""source": "hotkey", "transcript": "email the reviewers",
+        "items": [{"kind": "todo", "description": "Email the reviewers"}]"#,
+    );
+
+    let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.contains("◆ Inbox: 2 captures wait for review"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("  20261222-091500-000-aaaaaa  ")
+            && listed.contains("proj:paper.ablation · hotkey · 1 proposal")
+            && listed.contains("\n      the ablation run is done\n"),
+        "{listed}"
+    );
+    let status = env.cmd().args(["status", "--json"]).output().unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["inbox"], 2);
+
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
+    let frame = term.wait_until("Commit?");
+    assert!(
+        frame.contains("Opening 20261222-091500-000-aaaaaa"),
+        "{frame}"
+    );
+    assert!(!frame.contains("changed since"), "{frame}");
+    term.master().write_all(b"y\n").unwrap();
+    let frame = term.wait_until("more capture waits in the inbox");
+    assert!(term.wait_exit().success(), "{frame}");
+    assert_eq!(env.export()[0]["status"], "completed");
+    assert!(
+        !done.exists()
+            && !env
+                .state_dir
+                .join("failed/20261222-091500-000-aaaaaa.inbox.json.meta.json")
+                .exists()
+    );
+    assert!(email.exists());
+
+    // Someone edits the target of a waiting capture: opening it says so.
+    env.task(&["add", "project:paper.ablation", "Book the room"]);
+    let room = env
+        .export()
+        .into_iter()
+        .find(|t| t["description"] == "Book the room")
+        .unwrap();
+    let room_uuid = room["uuid"].as_str().unwrap().to_string();
+    let changed = queue_in_inbox(
+        &env,
+        "20261222-080000-000-cccccc",
+        &format!(
+            r#""source": "hotkey", "transcript": "the room is booked",
+            "items": [{{"kind": "complete", "target": "{room_uuid}"}}],
+            "targets": [{{"uuid": "{room_uuid}", "id": 1, "modified": "20200101T000000Z"}}]"#
+        ),
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
+    let frame = term.wait_until("Commit?");
+    assert!(
+        frame.contains("changed since this was captured: #1 was edited"),
+        "{frame}"
+    );
+    term.master().write_all(b"n\n").unwrap();
+    term.wait_until("Kept in the inbox");
+    assert!(term.wait_exit().success());
+    assert!(changed.exists());
+    assert_eq!(
+        env.export()
+            .into_iter()
+            .filter(|t| t["status"] == "pending")
+            .count(),
+        1
+    );
+}
+
+/// P3: an inbox capture a newer taskvoice wrote is listed with a warning and never opened, a
+/// claim left by a crash is a pending check rather than a capture to open again, and closing
+/// the terminal in the inbox's Review keeps the capture.
+#[test]
+fn the_inbox_refuses_newer_entries_reports_claims_and_survives_a_closed_terminal() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let newer = env
+        .state_dir
+        .join("failed/20261222-070000-000-dddddd.inbox.json");
+    create_dir_all(newer.parent().unwrap()).unwrap();
+    write(
+        &newer,
+        r#"{"v": 2, "source": "watch", "transcript": "x", "plan": {}}"#,
+    )
+    .unwrap();
+    let listed = env.cmd().args(["inbox", "--json"]).output().unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(
+        listed[0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("newer taskvoice")),
+        "{listed}"
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "inbox"]));
+    let frame = term.wait_until("newer taskvoice");
+    assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
+    assert!(newer.exists());
+    std::fs::remove_file(&newer).unwrap();
+
+    let claimed = env
+        .state_dir
+        .join("failed/20261222-071500-000-eeeeee.inbox.json.committing");
+    write(
+        &claimed,
+        r#"{"v": 1, "source": "hotkey", "transcript": "x"}"#,
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "inbox"]));
+    let frame = term.wait_until("The inbox is empty.");
+    assert!(
+        frame.contains("Check Taskwarrior before manually recovering"),
+        "{frame}"
+    );
+    assert!(term.wait_exit().success());
+    assert!(claimed.exists());
+
+    let waiting = queue_in_inbox(
+        &env,
+        "20261222-093000-000-ffffff",
+        r#""source": "hotkey", "transcript": "email the reviewers",
+        "items": [{"kind": "todo", "description": "Email the reviewers"}]"#,
+    );
+    assert_ends_when_the_terminal_closes(&env, &["inbox"], "Email the reviewers");
+    assert!(waiting.exists());
+    assert!(env.export().is_empty());
+}
+
+/// P3: words queued without proposals are structured when opened; when the model is still
+/// unavailable, saving them for later keeps them in the inbox, not the retry queue.
+#[test]
+fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let entry = queue_in_inbox(
+        &env,
+        "20261222-093000-000-gggggg",
+        r#""source": "import", "transcript": "email the reviewers", "source_file": "memo.m4a""#,
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
+    term.wait_until("s save for later");
+    term.master().write_all(b"s").unwrap();
+    let frame = term.wait_until("stays in the inbox");
+    assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
+    assert!(entry.exists());
+    assert!(env.failed_captures().is_empty());
 }
 
 /// Open Review on a saved batch of `items` (JSON array entries) through `retry`, which needs no
@@ -1108,4 +1528,503 @@ fn question_mark_shows_the_review_keys_and_the_next_key_only_closes_them() {
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(env.export().len(), 2);
+}
+
+/// Taskwarrior's export form of a local date and time, as the commit stores it.
+fn exported(local: chrono::NaiveDateTime) -> String {
+    local
+        .and_local_timezone(chrono::Local)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string()
+}
+
+/// P1: Tab opens the selected card's fields in place. A date that the command line would refuse
+/// keeps the field open with the reason; a valid one is saved and committed as typed.
+#[test]
+fn a_due_date_typed_into_a_card_is_checked_then_committed() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Send the plots","due":"2026-12-28"}"#,
+        "Send the plots",
+    );
+    term.master().write_all(b"\t").unwrap();
+    term.wait_until("project");
+    // Tab to the due date, clear it (Ctrl+U), type a weekday and save.
+    term.master().write_all(b"\t\x15friday\r").unwrap();
+    // The error names the forms that work, after the refused value.
+    term.wait_until_all(&["invalid date `friday`", "tomorrow"]);
+    term.master().write_all(b"\x15tomorrow\r").unwrap();
+    term.wait_until("· tomorrow");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let tomorrow = chrono::Local::now().date_naive() + chrono::Days::new(1);
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0]["due"],
+        exported(tomorrow.and_hms_opt(23, 59, 59).unwrap())
+    );
+}
+
+/// P1: a skip, a change typed into another card and `u` work together: undo takes back the last
+/// change only, and the summary says what will be saved.
+#[test]
+fn skips_and_card_edits_survive_each_other_and_u_takes_back_the_last() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"First draft"},{"kind":"todo","description":"Second draft"},{"kind":"todo","description":"Third draft"}"#,
+        "Third draft",
+    );
+    // Skip the first card, then retitle the second and the third.
+    term.master().write_all(b" ").unwrap();
+    term.wait_until("Saves 2 of 3 items.");
+    term.master().write_all(b"j\t\x15Second plan\r").unwrap();
+    term.wait_until("was “Second draft”");
+    term.master().write_all(b"j\t\x15Third plan\r").unwrap();
+    term.wait_until("was “Third draft”");
+    term.master().write_all(b"u").unwrap();
+    // The renderer rewrites only rows that changed, and the summary still reads "Saves 2 of 3
+    // items.", so it is not sent again; the commit below shows that the skip survived.
+    term.wait_until_all(&["Undid the last change.", "Third draft"]);
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let mut titles: Vec<String> = env
+        .export()
+        .iter()
+        .map(|task| task["description"].as_str().unwrap().to_string())
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["Second plan", "Third draft"]);
+}
+
+/// P11: a corrected name typed into a card is remembered only when `m` is pressed.
+#[test]
+fn m_remembers_a_spelling_corrected_in_a_card() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Fine-tune Laura on the benchmark"}"#,
+        "Fine-tune Laura",
+    );
+    term.master()
+        .write_all(b"\t\x15Fine-tune LoRA on the benchmark\r")
+        .unwrap();
+    term.wait_until("press m to remember the spelling");
+    assert!(!env.state_dir.join("spellings.json").exists());
+    term.master().write_all(b"m").unwrap();
+    term.wait_until("Remembered “LoRA”");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let stored = std::fs::read_to_string(env.state_dir.join("spellings.json")).unwrap();
+    assert!(stored.contains("\"LoRA\""), "{stored}");
+    assert!(stored.contains("\"Laura\""), "{stored}");
+}
+
+/// Closing the terminal while a card's fields or the help are open ends Review like anywhere
+/// else, without saving anything.
+#[test]
+fn closing_the_terminal_with_a_card_open_or_help_showing_ends_review() {
+    if !task_installed() {
+        return;
+    }
+    for keys in [&b"\t"[..], b"?"] {
+        let env = IsolatedEnv::new("unused", "unused");
+        let mut term = review_saved_items(
+            &env,
+            r#"{"kind":"todo","description":"Send the plots"}"#,
+            "Send the plots",
+        );
+        term.master().write_all(keys).unwrap();
+        term.wait_until(if keys == b"?" {
+            "Review · keys"
+        } else {
+            "project"
+        });
+        term.hang_up();
+        let status = term
+            .exit_within(HANG_UP_EXIT)
+            .expect("Review kept running after its terminal closed");
+        assert_eq!(status.code(), Some(1), "{status}");
+        assert!(env.export().is_empty());
+    }
+}
+
+/// P1: the line above the keys says what a commit saves and whether the transcript goes with
+/// it; after a skip the whole transcript stays off the other tasks, as the commit then does.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_says_whether_the_transcript_is_attached_and_a_skip_leaves_it_off() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content":
+                    r#"{"items":[{"kind":"todo","description":"Send the draft"},{"kind":"todo","description":"Book the room"}]}"#
+                }}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(
+            env.cmd()
+                .args(["text", "send the draft and book the room for friday"]),
+        );
+        term.wait_until("The transcript is attached to each new task.");
+        term.master().write_all(b" ").unwrap();
+        term.wait_until(
+            "Saves 1 of 2 items. The transcript is left off because an item is skipped",
+        );
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Book the room");
+    assert!(tasks[0].get("annotations").is_none(), "{:?}", tasks[0]);
+}
+
+/// FEAT-21: `--clipboard` shows the clipboard in Review, says it goes with the new tasks, and the
+/// commit attaches it as a note. The model never sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_model() {
+    if !task_installed() {
+        return;
+    }
+    let llm = reply_to_the_reviewers_llm().await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let paste = env.clipboard_command("see https://example.org/review-42\n\x1b[31msecond line\n");
+    tokio::task::block_in_place(|| {
+        let mut term =
+            Terminal::launch(env.cmd().env("TASKVOICE_CLIPBOARD_COMMAND", &paste).args([
+                "text",
+                "--clipboard",
+                "reply to the reviewers",
+            ]));
+        term.wait_until_all(&[
+            "clipboard: see https://example.org/review-42 second line",
+            "The transcript and the clipboard text are attached",
+        ]);
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let notes: Vec<&str> = tasks[0]["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note["description"].as_str().unwrap())
+        .collect();
+    assert!(
+        notes.contains(&"clipboard: see https://example.org/review-42 second line"),
+        "{notes:?}"
+    );
+    for request in llm.received_requests().await.unwrap() {
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(
+            !body.contains("review-42"),
+            "the model saw the clipboard: {body}"
+        );
+    }
+}
+
+/// An LLM endpoint that proposes one task, "Reply to the reviewers".
+async fn reply_to_the_reviewers_llm() -> wiremock::MockServer {
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content":
+                    r#"{"items":[{"kind":"todo","description":"Reply to the reviewers"}]}"#
+                }}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    llm
+}
+
+/// FEAT-21, FEAT-26: plain Review prints the tidied clipboard text before it asks, and Enter
+/// attaches it to the new task.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_review_shows_the_clipboard_before_it_is_attached() {
+    if !task_installed() {
+        return;
+    }
+    let llm = reply_to_the_reviewers_llm().await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let paste = env.clipboard_command("see https://example.org/review-42\n\x1b[31msecond line\n");
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(
+            env.cmd()
+                .env("TASKVOICE_CLIPBOARD_COMMAND", &paste)
+                .env("TASKVOICE_PLAIN", "1")
+                .args(["text", "--clipboard", "reply to the reviewers"]),
+        );
+        let frame = term.wait_until("Commit? [Y/n/e]");
+        assert!(
+            frame.contains("Clipboard: see https://example.org/review-42 second line"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("The transcript and the clipboard text are attached"),
+            "{frame}"
+        );
+        assert!(
+            !frame.contains('\x1b'),
+            "no colour or cursor codes: {frame:?}"
+        );
+        term.master().write_all(b"\n").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(
+        tasks[0]["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note["description"]
+                == "clipboard: see https://example.org/review-42 second line"),
+        "{tasks:?}"
+    );
+}
+
+/// P5: `a` turns a new item that looks like an open task into a note on that task; the commit
+/// adds the note instead of a new task, and `undo` takes it back like any other change.
+#[test]
+fn a_adds_a_new_item_to_the_matching_open_task_as_a_note() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "Rerun the baseline on the new data split",
+    ]);
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Rerun the baseline with seed 42"}"#,
+        "similar to open #1",
+    );
+    term.master().write_all(b"a").unwrap();
+    term.wait_until("added to #1 as a note instead of a new task");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(
+        tasks[0]["annotations"][0]["description"],
+        "Rerun the baseline with seed 42"
+    );
+    let undo = env.cmd().args(["undo", "--json"]).output().unwrap();
+    assert!(undo.status.success(), "{undo:?}");
+    assert!(env.export()[0].get("annotations").is_none());
+}
+
+/// P5: pressed twice, `a` makes the item a change to the matching open task: its title and dates
+/// go to that task, and no new task is created.
+#[test]
+fn a_twice_updates_the_matching_open_task_instead() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "Rerun the baseline on the new data split",
+    ]);
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Rerun the baseline with seed 42","priority":"H"}"#,
+        "similar to open #1",
+    );
+    term.master().write_all(b"a").unwrap();
+    term.wait_until("added to #1");
+    term.master().write_all(b"a").unwrap();
+    term.wait_until("changes #1 instead of a new task");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0]["description"], "Rerun the baseline with seed 42");
+    assert_eq!(tasks[0]["priority"], "H");
+}
+
+/// P1, UX-30: the editor gets the skip marks, and cards that come back unchanged keep their skip
+/// and the changes made in Review; `u` brings back the cards from before the editor.
+#[test]
+fn the_editor_round_trip_keeps_skips_and_card_changes() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    write(
+        env.repo.join("editor.sh"),
+        "grep -q 'skip = true' \"$1\" || exit 1\n\
+         sed 's/Third draft/Third final/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    )
+    .unwrap();
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"First draft"},{"kind":"todo","description":"Second draft"},{"kind":"todo","description":"Third draft"}"#,
+        "Third draft",
+    );
+    term.master().write_all(b" ").unwrap();
+    term.wait_until("Saves 2 of 3 items.");
+    term.master().write_all(b"j\t\x15Second plan\r").unwrap();
+    term.wait_until("was “Second draft”");
+    term.master().write_all(b"e").unwrap();
+    // The second card comes before the third, and the summary after it.
+    let back = term.wait_until_all(&["Third final", "Saves 2 of 3 items."]);
+    assert!(back.contains("was “Second draft”"), "{back}");
+    term.master().write_all(b"u").unwrap();
+    term.wait_until("Third draft");
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("Third final");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let mut titles: Vec<String> = env
+        .export()
+        .iter()
+        .map(|task| task["description"].as_str().unwrap().to_string())
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["Second plan", "Third final"]);
+}
+
+/// FEAT-26, UX-20, D9: `TASKVOICE_PLAIN` makes `--plain` permanent. Plain Review shows the
+/// cards' labels and dates, and Enter alone still commits every item.
+#[test]
+fn plain_review_reads_like_the_cards_and_enter_still_commits_everything() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("plain.items.json"),
+        r#"{"items":[{"kind":"todo","description":"Send the plots","due":"2026-12-28","priority":"M"},{"kind":"finding","description":"Rank 16 matched"}]}"#,
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().arg("retry").env("TASKVOICE_PLAIN", "1"));
+    let frame = term.wait_until("Commit? [Y/n/e]");
+    assert!(frame.contains("1. TODO  Send the plots"), "{frame}");
+    assert!(frame.contains("due:Mon Dec 28"), "{frame}");
+    assert!(!frame.contains("2026-12-28"), "{frame}");
+    assert!(frame.contains("2. FINDING  Rank 16 matched"), "{frame}");
+    assert!(frame.contains("Saves 2 items."), "{frame}");
+    assert!(
+        !frame.contains('\x1b'),
+        "no colour or cursor codes: {frame:?}"
+    );
+    term.master().write_all(b"\n").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.export().len(), 2);
+}
+
+/// FEAT-26: `e` at the plain prompt walks through the items: keep, skip, or change each field
+/// with the same date parser as everywhere; a refused date is asked for again.
+#[test]
+fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("plain.items.json"),
+        r#"{"items":[{"kind":"todo","description":"Send the plots","due":"2026-12-28"},{"kind":"todo","description":"Book a room"}]}"#,
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "retry"]));
+    term.wait_until("Commit? [Y/n/e]");
+    term.master().write_all(b"e\n").unwrap();
+    term.wait_until("Keep? [Y/n/e]");
+    term.master().write_all(b"e\n").unwrap();
+    term.wait_until("title [Send the plots]");
+    term.master().write_all(b"\n").unwrap();
+    term.wait_until("due [2026-12-28]");
+    term.master().write_all(b"friday\n").unwrap();
+    term.wait_until("invalid date `friday`");
+    term.master().write_all(b"tomorrow\n").unwrap();
+    for field in ["wait [none]", "priority [none]", "project [", "tags [none]"] {
+        term.wait_until(field);
+        term.master().write_all(b"\n").unwrap();
+    }
+    term.wait_until("2/2 TODO  Book a room");
+    term.master().write_all(b"n\n").unwrap();
+    let summary = term.wait_until("Commit? [Y/n/e]");
+    assert!(
+        summary.contains("2. (skipped) TODO  Book a room"),
+        "{summary}"
+    );
+    assert!(summary.contains("Saves 1 of 2 items."), "{summary}");
+    term.master().write_all(b"y\n").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let tomorrow = chrono::Local::now().date_naive() + chrono::Days::new(1);
+    assert_eq!(
+        tasks[0]["due"],
+        exported(tomorrow.and_hms_opt(23, 59, 59).unwrap())
+    );
+}
+
+/// FEAT-34: when the model's reply stays unusable and Review offers the words as one task, it
+/// names the settings that usually fix that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_single_task_fallback_names_the_settings_that_fix_it() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "I would rather chat about it."}}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(env.cmd().args(["text", "send the draft"]));
+        // First the question what to do with the unstructured words (P4b); Enter reviews them.
+        term.wait_until("your words are not structured");
+        term.master().write_all(b"\r").unwrap();
+        let frame = term.wait_until("llm.disable_thinking = true");
+        assert!(frame.contains("LLM reply was unusable"), "{frame}");
+        assert!(
+            frame.contains("llm.response_format = \"json_schema\""),
+            "{frame}"
+        );
+        term.master().write_all(b"\x03").unwrap();
+        assert_eq!(term.wait_exit().code(), Some(0));
+    });
+    assert!(env.export().is_empty());
 }

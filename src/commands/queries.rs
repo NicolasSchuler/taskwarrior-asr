@@ -24,10 +24,13 @@ use crate::context::{
 use crate::domain::{CommitOptions, sanitize_tag};
 use crate::perf::presentation::render_perf_report;
 use crate::perf::{PerfLog, load_perf_log, select_perf_records, summarize_selected};
+use crate::recovery::inbox::count_entries;
+use crate::recovery::inbox_hint;
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, retry_alone, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
+use crate::toggle::{RecordingNow, current_recording};
 use crate::ui::views::{
     DigestReport, RenderEnv, TodayView, render_digest_markdown, render_findings_table,
     render_today_frame,
@@ -382,6 +385,8 @@ pub fn run_status_flow(
     let now = Utc::now();
     let (ready_tasks, waiting) = export_open_tasks_split(&tw, scope_project, now)?;
     let failed_captures = count_failed_captures(state_dir);
+    let inbox = count_entries(state_dir);
+    let recording = current_recording(state_dir);
 
     let mut active = 0usize;
     let mut overdue = 0usize;
@@ -416,16 +421,28 @@ pub fn run_status_flow(
                 "stale": stale,
                 "waiting": waiting,
                 "failed_captures": failed_captures,
+                "inbox": inbox,
+                "recording": RecordingNow::json(recording.as_ref()),
             }))?
         )?;
         return Ok(());
     }
 
     if args.oneline {
-        if cooldown.is_some() && active == 0 && overdue == 0 && ready == 0 && failed_captures == 0 {
+        if cooldown.is_some()
+            && active == 0
+            && overdue == 0
+            && ready == 0
+            && failed_captures == 0
+            && inbox == 0
+            && recording.is_none()
+        {
             return Ok(());
         }
         let mut parts = Vec::new();
+        if recording.is_some() {
+            parts.push(style::red(ui.stdout_color, "● recording"));
+        }
         if active > 0 {
             parts.push(style::green(ui.stdout_color, &format!("▶ {active} active")));
         }
@@ -443,6 +460,12 @@ pub fn run_status_flow(
             parts.push(style::amber(
                 ui.stdout_color,
                 &format!("⚠ {failed_captures} failed (taskvoice retry)"),
+            ));
+        }
+        if inbox > 0 {
+            parts.push(style::cyan(
+                ui.stdout_color,
+                &format!("{inbox} in inbox (taskvoice inbox)"),
             ));
         }
         writeln!(
@@ -465,11 +488,31 @@ pub fn run_status_flow(
     writeln!(io::stdout().lock(), "  ready:   {ready}")?;
     writeln!(io::stdout().lock(), "  stale:   {stale} (≥14d untouched)")?;
     writeln!(io::stdout().lock(), "  waiting: {waiting}")?;
+    if let Some(rec) = &recording {
+        let since = rec.since.with_timezone(&Local).format("%H:%M");
+        let project = rec
+            .project
+            .as_deref()
+            .map(|p| format!(" for {}", sanitize_display_text(p)))
+            .unwrap_or_default();
+        writeln!(
+            io::stdout().lock(),
+            "  {} recording{project} since {since} (taskvoice toggle stops it)",
+            style::red(ui.stdout_color, "●")
+        )?;
+    }
     if let Some(hint) = failed_captures_hint(failed_captures) {
         writeln!(
             io::stdout().lock(),
             "  {} {hint}",
             style::amber(ui.stdout_color, "⚠")
+        )?;
+    }
+    if let Some(hint) = inbox_hint(inbox) {
+        writeln!(
+            io::stdout().lock(),
+            "  {} {hint}",
+            style::cyan(ui.stdout_color, "◆")
         )?;
     }
     Ok(())

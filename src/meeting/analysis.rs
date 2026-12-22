@@ -1,6 +1,8 @@
 //! Meeting analysis, Review, and recording the Taskwarrior outcome.
 
-use super::presentation::{render_meeting_summarizing_frame, render_meeting_summary_card};
+use super::presentation::{
+    render_meeting_review_header, render_meeting_summarizing_frame, render_meeting_summary_card,
+};
 use super::{AnalysisStatus, MeetingRecord, MeetingStatus, SessionLock, notes};
 use crate::application::review::{ReviewDecision, review_items_interactive};
 use crate::application::workspace::PrefetchedWorkspace;
@@ -457,6 +459,8 @@ impl SummaryRun<'_> {
         // Meetings never annotate tasks with the (long) meeting transcript; they link the note instead.
         let preview_opts = CommitOptions::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
             .with_source_annotation(Some(provenance.clone()));
+        let repo_badge = ctx.badge_label();
+        let header = |env| render_meeting_review_header(repo_badge.as_deref(), env);
         let decision = review_items_interactive(
             renderer,
             guard,
@@ -474,6 +478,10 @@ impl SummaryRun<'_> {
                 ui,
                 allow_rerecord: false,
                 audio_stages: record.source != "transcript",
+                extras: crate::application::review::ReviewExtras {
+                    header: Some(&header),
+                    ..Default::default()
+                },
             },
         )?;
         match decision {
@@ -585,7 +593,11 @@ impl SummaryRun<'_> {
             writeln!(io::stdout().lock(), "\n{receipt}")?;
         }
 
-        let (title, body) = summarize_committed_items(&batch.items, ctx.project.as_deref());
+        let (title, body) = summarize_committed_items(
+            &batch.items,
+            ctx.project.as_deref(),
+            self.request.cfg.behavior.notify_task_text,
+        );
         send_notification(notify_enabled, &title, &body);
 
         let sync_t0 = Instant::now();
@@ -611,11 +623,13 @@ impl SummaryRun<'_> {
             ),
             None => format!("Saved summary to {}", md_path.display()),
         };
-        send_notification(
-            self.output.notify_enabled,
-            &format!("taskvoice meeting · {}", record.title),
-            &body,
-        );
+        // The title comes from what was said: shown only with `behavior.notify_task_text`.
+        let title = if self.request.cfg.behavior.notify_task_text {
+            format!("taskvoice meeting · {}", record.title)
+        } else {
+            "taskvoice meeting · saved".to_string()
+        };
+        send_notification(self.output.notify_enabled, &title, &body);
     }
 
     /// Print the `--json` document, record the run, and exit with the model's error when the

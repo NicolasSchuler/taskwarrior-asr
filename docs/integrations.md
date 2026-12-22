@@ -6,6 +6,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 | --- | --- |
 | Review changes in the current terminal directory | [Kitty overlay](#kitty-overlay), or [tmux, Zellij or WezTerm](#tmux-zellij-and-wezterm) |
 | Capture in the background without Review | [Global hotkey](#global-hotkey) |
+| Capture on my phone and review at my desk | [Phone recordings](#phone-recordings) |
 | Remember the last repository and see a reminder | [Shell hook](#shell-aliases-and-the-repository-hook) |
 | Complete commands with <kbd>Tab</kbd> and read man pages | [Tab completion and man pages](#tab-completion-and-man-pages) |
 | Change what appears on my desktop | [Notifications](#desktop-notifications) |
@@ -14,7 +15,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 
 ## Global hotkey
 
-> **The hotkey saves without Review.** The first `taskvoice toggle` starts recording in the background. The next stops recording and sends the capture for transcription and automatic task changes. Check the project in the start notification.
+> **The hotkey saves without Review.** The first `taskvoice toggle` starts recording in the background. The next stops recording and sends the capture for transcription and automatic task changes. Check the project in the start notification. To review hotkey captures before anything changes, use [the inbox](capture.md#review-captures-later-the-inbox) (`behavior.hotkey_inbox = true` or `taskvoice toggle --inbox`).
 
 - Desktop notifications tell you when recording starts (with the project), when it stops, what was saved, and what went wrong.
 - To reverse a capture, [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run`. Check the preview because undo covers every project.
@@ -43,6 +44,41 @@ Choose how to start a capture from your keyboard and where to see the result.
 5. Press the hotkey, speak, and press it again.
 
 If a hotkey capture fails, [check for a saved capture](undo-and-retry.md#when-something-fails) before repeating it. `taskvoice doctor` shows the last error the hotkey worker logged.
+
+### Hold to talk
+
+For push-to-talk, bind `taskvoice toggle --start` to the key going down and `taskvoice toggle --stop` to it going up. Both are safe to repeat: `--start` leaves a running recording alone (`already_recording`), and `--stop` without a recording does nothing (`not_recording`). If the key-up arrives before the key-down's `--start` got going, that `--start` records nothing.
+
+Hammerspoon and Karabiner-Elements can run a command when a key is released. For example in Hammerspoon (with taskvoice's absolute path, as `taskvoice install hotkey` prints it):
+
+```lua
+local tv = "/opt/homebrew/bin/taskvoice"
+hs.hotkey.bind({"ctrl", "alt", "cmd"}, "V",
+  function() hs.task.new(tv, nil, {"toggle", "--start"}):start() end,
+  function() hs.task.new(tv, nil, {"toggle", "--stop"}):start() end)
+```
+
+In Karabiner-Elements, put the `--start` command in `to` and the `--stop` command in `to_after_key_up`. The project has not tried these with the real tools.
+
+### Show the recording in a status bar
+
+`taskvoice status --json` has a `recording` object: `{"active": false}`, or while a hotkey recording runs `active`, its `project`, `since` (when it started) and `mic_open`. `status --oneline` starts with `● recording` then.
+
+To react at once instead of polling, set `behavior.on_event` in [your config file](configuration.md) to a command. taskvoice runs it, without a shell and without waiting for it, when a recording starts or stops, when a capture is committed or fails, and when captures are queued in [the inbox](capture.md#review-captures-later-the-inbox), with these variables:
+
+| Variable | Value |
+| --- | --- |
+| `TASKVOICE_EVENT` | `recording_started`, `recording_stopped`, `committed`, `failed` or `queued` |
+| `TASKVOICE_PROJECT` | The capture's project, empty when it has none |
+| `TASKVOICE_COUNT` | How many changes were committed, or for `queued` how many proposals wait (0 when the words are not structured yet) or how many recordings an import queued; empty for the other events |
+| `TASKVOICE_SOURCE` | `hotkey`, `voice` (`taskvoice` or `record`), `text`, `retry`, `inbox` or `import` |
+
+```toml
+[behavior]
+on_event = ["sketchybar", "--trigger", "taskvoice"]
+```
+
+The command gets nothing else from taskvoice: never task text, your words or an error message, and none of the other `TASKVOICE_*` variables of the environment taskvoice runs in ([privacy](privacy.md#your-event-command)). A command that is missing, slow or fails changes nothing about the capture. A silent recording sends only the two recording events.
 
 ## Kitty overlay
 
@@ -74,7 +110,7 @@ In the [Kitty](https://sw.kovidgoyal.net/kitty/) terminal, a key can open taskvo
 | `instant` | Closes at once |
 
 - `ask` waits for a key so you can read the answer, unless the mode is `instant`.
-- After an error or a silent recording, the overlay stays open until you press a key, and a notification is sent.
+- After an error or a silent recording, the overlay stays open until you press a key, and a notification is sent. The overlay shows the whole error; the notification never quotes a task or your words ([privacy](privacy.md#notifications)).
 
 ## tmux, Zellij and WezTerm
 
@@ -156,9 +192,43 @@ If you installed with Cargo or from a tarball, set them up yourself.
 
 The scripts and pages come from the installed version, so generate them again after an upgrade.
 
+## Phone recordings
+
+taskvoice does not run on a phone. Three routes reach it from one; **the project has not tried them with the real apps.**
+
+### Import recordings from a synced folder
+
+Record on the phone, let a sync tool you already use (iCloud Drive, Syncthing, Nextcloud) put the files in a folder on your computer, and queue the new ones in [the inbox](capture.md#review-captures-later-the-inbox):
+
+```bash
+taskvoice import ~/Sync/voice-memos
+```
+
+- Each new recording (WAV, M4A, MP3, AAC, FLAC, Ogg, Opus, WebM, CAF, AMR, 3GP or AIFF) goes to your speech-to-text server, and its words wait in the inbox. `taskvoice inbox` asks the model when you open one, then shows it in Review. Nothing changes your tasks before you confirm.
+- The folder is only read: no file is moved, renamed or deleted. Remove recordings yourself once you reviewed them.
+- Each file is imported once. taskvoice knows a file by its contents, so a file synced again or renamed is not imported twice ([`imported.json`](privacy.md#what-is-stored-on-your-machine)).
+- A file that may still be syncing waits for the next import: a temporary or hidden name (`memo.m4a.part`, `.memo.m4a.icloud`), an empty file, or one changed less than 15 seconds ago. A recording the server could not transcribe is tried again next time, and the import exits with code 1.
+- Symbolic links, pipes and subfolders are not followed. Files above 25 MiB are left alone, and so is a WAV file longer than two hours; transcribe those with `taskvoice record --file` or `taskvoice meeting --file`.
+- The captures get the project of `-p PROJECT`, or none: never the repository of the directory you run the command in. Relative dates such as "tomorrow" count from the file's modification time, usually when you recorded it.
+- Only one import runs at a time. To import regularly, run it from cron, a launchd agent or a systemd timer. `--json` reports what was imported, skipped or failed ([scripting](scripting.md#json-output)).
+
+On an iPhone, a shortcut with the actions **Record Audio** and **Save File** (to a folder in iCloud Drive, with "Ask Where to Save" off) does the recording; add it to the Home Screen or the Action button. On the Mac, that folder is under `~/Library/Mobile Documents/com~apple~CloudDocs/`. Keep it downloaded (Finder: **Keep Downloaded**), or files stay `.icloud` placeholders that wait. On Android, any recorder that saves into a Syncthing folder works the same way.
+
+### Send typed or dictated words over SSH
+
+The iOS Shortcuts actions **Dictate Text** and **Run Script Over SSH** can send words to your computer, where `taskvoice text` structures them. Pass the dictated text as the action's input, which reaches the command on standard input, so quotes in what you said cannot break the command. Without a terminal there is no Review, so the command needs `--yes` and writes at once; set `behavior.inbox_tag` to find these tasks later ([Captures without review](capture.md#captures-without-review)). SSH sessions often do not use your shell's `PATH`, so call taskvoice by its absolute path:
+
+```bash
+/opt/homebrew/bin/taskvoice text --yes -p home
+```
+
+### Use a Taskwarrior app on the phone
+
+Taskwarrior 3 syncs through a TaskChampion sync server. Phone apps that sync with it (Taskchamp on iOS, TaskSquire and TaskStrider on Android) add tasks to the same task list that taskvoice reads, without taskvoice. Give them a tag such as `+inbox` to triage them later with `taskvoice triage`.
+
 ## Desktop notifications
 
-Notifications can show task text. Your system may keep it in its [notification history](privacy.md#notifications). Use `--no-notify` for one run or set `behavior.notify = false` in your [config](configuration.md) to turn them off.
+Notifications name the project and say what kind of change was saved with its task number, never the task text ([why](privacy.md#notifications)); `behavior.notify_task_text = true` shows the descriptions too. Use `--no-notify` for one run or set `behavior.notify = false` in your [config](configuration.md) to turn them off.
 
 taskvoice sends notifications after task commits and saved meeting summaries (including `--no-tasks`). The hotkey also reports starts, stops, failures and silence. With `--overlay` you’ll hear about failed commands and silent recordings.
 

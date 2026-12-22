@@ -115,6 +115,119 @@ fn invalid_numeric_targets_do_not_fall_back_to_description_search() {
     assert!(task.get("annotations").is_none());
 }
 
+/// FEAT-14: a key-up with nothing recording succeeds and does nothing; `--start` and `--stop`
+/// together are a usage error. (A `--start` here would open the microphone, so it is tested
+/// against a stand-in worker in the unit tests.)
+#[test]
+fn toggle_stop_without_a_recording_does_nothing() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let out = env.cmd().args(["toggle", "--stop"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "taskvoice toggle: not recording"
+    );
+    let json = json_result(&env, &["toggle", "--stop"]);
+    assert_eq!(json["action"], "not_recording");
+    assert_eq!(json["pid"], Value::Null);
+    assert!(!env.state_dir.join("capture.pid").exists());
+    let both = env
+        .cmd()
+        .args(["toggle", "--start", "--stop"])
+        .output()
+        .unwrap();
+    assert_eq!(both.status.code(), Some(2), "{both:?}");
+}
+
+/// FEAT-19: `status` reports the hotkey recording a live worker published in `capture.lock`,
+/// and nothing once the record is cleared or its process is gone.
+#[test]
+fn status_reports_the_hotkey_recording_in_progress() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    assert_eq!(
+        json_result(&env, &["status"])["recording"],
+        json!({ "active": false })
+    );
+    let lock = env.state_dir.join("capture.lock");
+    let record = |pid: u32| {
+        json!({
+            "pid": pid,
+            "started_at": "2026-12-01T09:30:00Z",
+            "project": "paper.ablation",
+            "cwd": env.repo,
+            "mic_open": true,
+        })
+    };
+    // This test's own process stands in for a live worker.
+    fs::write(&lock, record(std::process::id()).to_string()).unwrap();
+    let recording = json_result(&env, &["status"])["recording"].clone();
+    assert_eq!(recording["active"], true);
+    assert_eq!(recording["project"], "paper.ablation");
+    assert_eq!(recording["mic_open"], true);
+    assert!(
+        recording["since"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-12-01T09:30:00")
+    );
+    let oneline = env.cmd().args(["status", "--oneline"]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&oneline.stdout).contains("● recording"),
+        "{oneline:?}"
+    );
+    let text = env.cmd().arg("status").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains("recording for paper.ablation since"),
+        "{text:?}"
+    );
+    // A worker that died without clearing its record is not recording; the file stays as it was.
+    fs::write(&lock, record(u32::MAX >> 2).to_string()).unwrap();
+    assert_eq!(
+        json_result(&env, &["status"])["recording"],
+        json!({ "active": false })
+    );
+    assert!(lock.exists());
+    fs::write(&lock, "").unwrap();
+    assert_eq!(
+        json_result(&env, &["status"])["recording"],
+        json!({ "active": false })
+    );
+}
+
+/// CQ-11: the notification `--overlay` sends on an error says the command failed, never which
+/// task came close or what was asked: both are in the terminal.
+#[cfg(unix)]
+#[test]
+fn an_overlay_error_notification_quotes_neither_the_task_nor_the_query() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    json_result(&env, &["add", "Rerun the ablation sweep for Marta"]);
+    let notifier = env.notifier_stub();
+    let out = notifier
+        .attach(&mut env.cmd())
+        .args(["--overlay", "done", "ablation", "zebrafish"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Marta") && stderr.contains("zebrafish"),
+        "{stderr}"
+    );
+    let shown = notifier.wait_for(1);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].contains("taskvoice"), "{shown:?}");
+    for private in ["Marta", "ablation", "zebrafish"] {
+        assert!(!shown[0].contains(private), "{private}: {shown:?}");
+    }
+    assert_eq!(env.export()[0]["status"], "pending");
+}
+
 #[test]
 fn undo_preview_explains_conflicts_without_changing_the_task_or_history() {
     if !task_installed() {
@@ -998,6 +1111,63 @@ fn done_never_completes_a_weak_match_without_asking() {
             .find(|t| t["description"] == "Send manuscript")
             .unwrap()["status"],
         "completed"
+    );
+}
+
+/// P3: the inbox never writes without Review: `--yes` and a missing terminal are refused and
+/// leave the capture; `--drop` needs a name or a confirmation; `status` counts what waits.
+#[test]
+fn the_inbox_opens_only_in_review_and_drops_only_what_is_named() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    std::fs::create_dir_all(&queue).unwrap();
+    let entry = queue.join("20261222-093000-000-aaaaaa.inbox.json");
+    std::fs::write(
+        &entry,
+        r#"{"v": 1, "source": "hotkey", "transcript": "email the reviewers",
+        "items": [{"kind": "todo", "description": "Email the reviewers"}]}"#,
+    )
+    .unwrap();
+
+    for args in [&["--yes", "inbox"][..], &["inbox"], &["inbox", "20261222"]] {
+        let out = env.cmd().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Review"), "{args:?}: {stderr}");
+        assert!(entry.exists());
+    }
+    let status = env.cmd().args(["status"]).output().unwrap();
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.contains("1 capture waits in the inbox — run `taskvoice inbox`"),
+        "{status}"
+    );
+    // Retry never sees an inbox capture.
+    let retry = env
+        .cmd()
+        .args(["retry", "--list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&retry.stdout).trim(), "[]");
+
+    let unnamed = env
+        .cmd()
+        .args(["--json", "inbox", "--drop"])
+        .output()
+        .unwrap();
+    assert_eq!(unnamed.status.code(), Some(1), "{unnamed:?}");
+    assert!(entry.exists());
+    let dropped = env
+        .cmd()
+        .args(["--json", "inbox", "20261222-0930", "--drop"])
+        .output()
+        .unwrap();
+    assert!(dropped.status.success(), "{dropped:?}");
+    assert!(!entry.exists());
+    let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout).trim(),
+        "The inbox is empty."
     );
 }
 
