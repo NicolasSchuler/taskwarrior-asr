@@ -3,13 +3,14 @@ use serde_json::json;
 use std::io::{self, Write};
 
 use super::notes::delete_session;
+use super::presentation::render_meetings_table;
 use super::store::{lock_selected, newer_meeting_ids};
 use super::{list_meeting_entries, load_meeting_session_scoped, render_meeting_markdown};
 use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest};
 use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShowArgs};
 use crate::context::resolve_context;
-use crate::ui::views::{render_markdown_answer, render_meetings_table};
+use crate::ui::views::render_markdown_answer;
 use crate::ui::{sanitize_display_text, style};
 
 pub(super) fn run_meeting_list(

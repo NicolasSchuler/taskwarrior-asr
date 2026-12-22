@@ -222,11 +222,7 @@ pub async fn run_init_with(
     };
     let cfg = document.settings().clone();
 
-    writeln!(
-        p.out,
-        "{}",
-        style::cyan_bold(color, "◆ taskvoice init — setup")
-    )?;
+    writeln!(p.out, "{}", style::cyan(color, "◆ taskvoice init — setup"))?;
     writeln!(
         p.out,
         "  {}\n",

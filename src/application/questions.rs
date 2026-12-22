@@ -21,7 +21,7 @@ use crate::recovery::store::{
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{render_markdown_answer, render_thinking_frame};
+use crate::ui::views::{Progress, RenderEnv, render_markdown_answer, render_thinking_frame};
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -242,13 +242,10 @@ pub(crate) async fn run_ask_flow(
     let mut tick = 0usize;
 
     let initial = render_thinking_frame(
-        0,
+        Progress::start(&cfg.llm.model),
         &question,
-        &cfg.llm.model,
-        Duration::ZERO,
         &scope_label,
-        ui.color,
-        ui.animations,
+        RenderEnv::current(ui),
     );
     let _ = renderer.render(&initial);
 
@@ -284,15 +281,7 @@ pub(crate) async fn run_ask_flow(
                 }
                 if ui.animations {
                     tick = tick.wrapping_add(1);
-                    let frame = render_thinking_frame(
-                        tick,
-                        &question,
-                        &cfg.llm.model,
-                        started.elapsed(),
-                        &scope_label,
-                        ui.color,
-                        true,
-                    );
+                    let frame = render_thinking_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, &question, &scope_label, RenderEnv::current(ui));
                     let _ = renderer.render(&frame);
                 }
             }

@@ -1,5 +1,6 @@
 //! Meeting analysis, Review, and recording the Taskwarrior outcome.
 
+use super::presentation::{render_meeting_summarizing_frame, render_meeting_summary_card};
 use super::{AnalysisStatus, MeetingRecord, MeetingStatus, SessionLock, notes};
 use crate::application::review::{ReviewDecision, review_items_interactive};
 use crate::application::workspace::PrefetchedWorkspace;
@@ -23,10 +24,8 @@ use crate::perf::{RunMetrics, record_perf};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{
-    render_meeting_summarizing_frame, render_meeting_summary_card, render_permanent_receipt,
-};
-use crate::ui::{TerminalGuard, style};
+use crate::ui::views::{Progress, RenderEnv, render_permanent_receipt};
+use crate::ui::{TerminalGuard, count_noun, style};
 use anyhow::Context;
 use chrono::{Local, Utc};
 use serde_json::json;
@@ -142,13 +141,10 @@ impl SummaryRun<'_> {
         let mut tick = 0usize;
 
         let initial = render_meeting_summarizing_frame(
-            0,
+            Progress::start(&cfg.llm.model),
             word_count,
-            &cfg.llm.model,
-            Duration::ZERO,
             repo_badge.as_deref(),
-            ui.color,
-            ui.animations,
+            RenderEnv::current(ui),
         );
         let _ = renderer.render(&initial);
 
@@ -207,14 +203,16 @@ impl SummaryRun<'_> {
                     }
                     if ui.animations {
                         tick = tick.wrapping_add(1);
-                        let frame = render_meeting_summarizing_frame(
+                        let progress = Progress {
                             tick,
+                            model: &cfg.llm.model,
+                            elapsed: started.elapsed(),
+                        };
+                        let frame = render_meeting_summarizing_frame(
+                            progress,
                             word_count,
-                            &cfg.llm.model,
-                            started.elapsed(),
                             repo_badge.as_deref(),
-                            ui.color,
-                            true,
+                            RenderEnv::current(ui),
                         );
                         let _ = renderer.render(&frame);
                     }
@@ -324,7 +322,7 @@ impl SummaryRun<'_> {
         // Clear the spinner before printing the permanent Meeting Summary card.
         renderer.clear()?;
         if !mode.json {
-            let card = render_meeting_summary_card(record, &md_path, ui.stdout_color);
+            let card = render_meeting_summary_card(record, &md_path, RenderEnv::stdout(ui));
             guard.without_raw_mode(|| {
                 let mut out = io::stdout().lock();
                 writeln!(out, "{card}").and_then(|()| out.flush())
@@ -343,10 +341,14 @@ impl SummaryRun<'_> {
             let note = style::dim(
                 ui.color,
                 &format!(
-                    "  Skipped Taskwarrior commit ({} task(s) already committed for this meeting; pass `--recommit` to re-run).",
-                    record
-                        .committed_task_count
-                        .max(record.committed_uuids.len())
+                    "  Skipped Taskwarrior commit ({} already committed for this meeting; pass `--recommit` to re-run).",
+                    count_noun(
+                        record
+                            .committed_task_count
+                            .max(record.committed_uuids.len()),
+                        "task",
+                        "tasks"
+                    )
                 ),
             );
             guard.without_raw_mode(|| eprintln!("{note}"));
@@ -578,8 +580,7 @@ impl SummaryRun<'_> {
                 &batch.items,
                 &ctx.finding_tag,
                 Some(&perf_badge),
-                Local::now(),
-                ui.stdout_color,
+                RenderEnv::stdout(ui),
             );
             writeln!(io::stdout().lock(), "\n{receipt}")?;
         }
@@ -722,13 +723,8 @@ impl SummaryRun<'_> {
                 let _ = writeln!(io::stdout().lock(), "{text}");
             }
         } else if !committed.is_empty() {
-            let receipt = render_permanent_receipt(
-                &committed,
-                &ctx.finding_tag,
-                None,
-                Local::now(),
-                ui.stdout_color,
-            );
+            let receipt =
+                render_permanent_receipt(&committed, &ctx.finding_tag, None, RenderEnv::stdout(ui));
             let _ = writeln!(io::stdout().lock(), "\n{receipt}");
         }
 

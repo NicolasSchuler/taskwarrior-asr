@@ -23,8 +23,7 @@ use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::style;
-use crate::ui::views::render_permanent_receipt;
-use chrono::Local;
+use crate::ui::views::{RenderEnv, render_permanent_receipt};
 use serde_json::json;
 use std::io::{self, Write};
 use std::path::Path;
@@ -417,8 +416,7 @@ fn deliver_receipt(
             &batch.items,
             &ctx.finding_tag,
             perf_badge.as_deref(),
-            Local::now(),
-            ui.stdout_color,
+            RenderEnv::stdout(ui),
         )
     };
     let delivered = writeln!(io::stdout().lock(), "{receipt}");
@@ -491,8 +489,7 @@ fn print_failure_receipt(
             failure.committed_items(),
             &ctx.finding_tag,
             None,
-            Local::now(),
-            ui.stdout_color,
+            RenderEnv::stdout(ui),
         )
     };
     let _ = writeln!(io::stdout().lock(), "{text}");
