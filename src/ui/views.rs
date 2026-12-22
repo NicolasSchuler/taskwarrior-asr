@@ -2378,8 +2378,8 @@ mod tests {
         // Unmatched backtick must remain literal and not swallow **bold** or #42 styling.
         let stripped = strip_ansi(&styled);
         assert!(stripped.contains("Formula 2 * 3 = 6 and stray `backtick plus bold and #42"));
-        assert!(styled.contains("\x1b[1;38;2;224;230;246mbold\x1b[0m"));
-        assert!(styled.contains("\x1b[1;38;2;158;206;106m#42\x1b[0m"));
+        assert!(styled.contains("\x1b[1;39mbold\x1b[0m"));
+        assert!(styled.contains("\x1b[1;32m#42\x1b[0m"));
     }
 
     #[test]
@@ -3081,10 +3081,10 @@ mod tests {
         .into_iter()
         .map(|m| render_status_line(&m, true))
         .collect();
-        assert!(coloured[0].contains("158;206;106"));
-        assert!(coloured[1].contains("224;175;104"));
-        assert!(coloured[2].contains("247;118;142"));
-        assert!(coloured[3].contains("125;207;255"));
+        assert!(coloured[0].contains("\x1b[1;32m"));
+        assert!(coloured[1].contains("\x1b[1;33m"));
+        assert!(coloured[2].contains("\x1b[1;31m"));
+        assert!(coloured[3].contains("\x1b[1;36m"));
     }
 
     #[test]

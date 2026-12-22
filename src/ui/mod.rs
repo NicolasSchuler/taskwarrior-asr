@@ -293,8 +293,12 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// 24-bit colour ANSI formatting helpers. Each returns `text` unchanged when `color` is false
+/// ANSI formatting helpers. Each returns `text` unchanged when `color` is false
 /// (`NO_COLOR`, `--plain`, `--json`, or the stream is not a terminal).
+///
+/// Main text keeps the terminal's default foreground (bold, plain or faint) and accents use the
+/// 16 ANSI colours, so the terminal's own theme picks the actual colours and they stay readable
+/// on light and dark backgrounds alike. No helper uses a fixed RGB value.
 pub mod style {
     pub const RESET: &str = "\x1b[0m";
 
@@ -310,40 +314,44 @@ pub mod style {
         paint(color, "1", text)
     }
 
+    /// Least important text (key hints, skipped items, finished steps): faint default foreground.
     pub fn dim(color: bool, text: &str) -> String {
-        paint(color, "38;2;122;132;158", text)
+        paint(color, "2", text)
     }
 
+    /// Secondary text (tags, details, statistics): the plain default foreground, between
+    /// [`white_bold`] and [`dim`].
     pub fn muted(color: bool, text: &str) -> String {
-        paint(color, "38;2;148;158;184", text)
+        paint(color, "39", text)
     }
 
     pub fn red(color: bool, text: &str) -> String {
-        paint(color, "1;38;2;247;118;142", text)
+        paint(color, "1;31", text)
     }
 
     pub fn cyan(color: bool, text: &str) -> String {
-        paint(color, "38;2;125;207;255", text)
+        paint(color, "36", text)
     }
 
     pub fn cyan_bold(color: bool, text: &str) -> String {
-        paint(color, "1;38;2;125;207;255", text)
+        paint(color, "1;36", text)
     }
 
     pub fn green(color: bool, text: &str) -> String {
-        paint(color, "1;38;2;158;206;106", text)
+        paint(color, "1;32", text)
     }
 
     pub fn amber(color: bool, text: &str) -> String {
-        paint(color, "1;38;2;224;175;104", text)
+        paint(color, "1;33", text)
     }
 
     pub fn purple(color: bool, text: &str) -> String {
-        paint(color, "38;2;187;154;247", text)
+        paint(color, "35", text)
     }
 
+    /// Primary text: bold in the terminal's default foreground (the name predates that).
     pub fn white_bold(color: bool, text: &str) -> String {
-        paint(color, "1;38;2;224;230;246", text)
+        paint(color, "1;39", text)
     }
 }
 

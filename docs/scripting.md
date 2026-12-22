@@ -29,6 +29,7 @@ Check `scope` and the `ready` array. For example, an empty project called `unuse
 - `--plain` turns off animations and color and gives line-oriented output. On a terminal, Review becomes a `Commit? [Y/n]` prompt ([Keyboard reference](keys.md)).
 - `NO_COLOR` set to any value turns off color. `--json` does too.
 - Color is only used on streams that are terminals, so piped output never contains escape codes.
+- Color uses the terminal's default text color and its 16 standard colors, so it follows the terminal's light or dark theme.
 - `today` and `triage` print a plain list instead of their interactive view when stdout is not a terminal, and with `--plain`.
 
 ## Input from stdin
