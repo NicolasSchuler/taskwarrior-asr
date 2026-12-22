@@ -97,11 +97,12 @@ impl Prompter<'_> {
         }
     }
 
-    /// A yes/no question; a blank answer is `default_yes`.
+    /// A yes/no question; a blank answer is `default_yes`. The label shows the default itself, as
+    /// `[Y/n]` or `[y/N]`.
     pub fn confirm(&mut self, label: &str, default_yes: bool) -> io::Result<Option<bool>> {
-        let default = if default_yes { "y" } else { "n" };
-        self.ask_valid(label, default, |answer| {
+        self.ask_valid(label, "", |answer| {
             match answer.trim().to_ascii_lowercase().as_str() {
+                "" => Ok(default_yes),
                 "y" | "yes" => Ok(true),
                 "n" | "no" => Ok(false),
                 other => Err(format!("answer y or n, not `{other}`")),
@@ -313,6 +314,23 @@ mod tests {
         );
         let shown = String::from_utf8(out).unwrap();
         assert_eq!(shown, "Name [x]: Key [VAR]: Again: More: ");
+    }
+
+    #[test]
+    fn a_yes_no_question_shows_its_default_once_and_takes_it_on_enter() {
+        let (mut input, mut out) = scripted("\n\nmaybe\nNO\n");
+        let mut p = Prompter {
+            input: &mut input,
+            out: &mut out,
+            terminal: false,
+            color: false,
+        };
+        assert_eq!(p.confirm("Save? [Y/n]", true).unwrap(), Some(true));
+        assert_eq!(p.confirm("Delete? [y/N]", false).unwrap(), Some(false));
+        assert_eq!(p.confirm("Save? [Y/n]", true).unwrap(), Some(false));
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.starts_with("Save? [Y/n]: Delete? [y/N]: "), "{shown}");
+        assert!(shown.contains("answer y or n, not `maybe`"), "{shown}");
     }
 
     #[test]
