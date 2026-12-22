@@ -23,6 +23,7 @@ use crate::capture_commit::CaptureCommitFailure;
 use crate::domain::CommittedKind;
 use crate::history::CommittedItem;
 use crate::kitty;
+use crate::process::without_taskvoice_variables;
 
 /// Longest notification title, in characters (an ellipsis replaces the excess).
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
@@ -106,7 +107,7 @@ pub fn send_notification(enabled: bool, title: &str, body: &str) {
     else {
         return;
     };
-    spawn_and_forget(Command::new(program).args(&args));
+    spawn_and_forget(without_taskvoice_variables(&mut Command::new(program)).args(&args));
 }
 
 /// Start `cmd` with no input or output and reap it on a thread of its own, never waiting for it
@@ -137,7 +138,7 @@ pub fn send_test_notification(title: &str, body: &str) -> Result<Notifier, Strin
     let Some((program, args)) = notifier.command(title, body) else {
         return Err("this system has no notifier taskvoice can use".into());
     };
-    match Command::new(program)
+    match without_taskvoice_variables(&mut Command::new(program))
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

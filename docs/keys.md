@@ -76,7 +76,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>Enter</kbd> | Keep the field and save the item |
 | <kbd>Esc</kbd> | Close the fields and leave the item as it was |
 
-Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, `+3d`, `+2w`, or `2026-12-24` (add `T14:30` for a time). A value that does not fit keeps the field open with the reason. An empty field means none; for a change to an existing task it keeps the task's value, and `-` clears it. Changed fields show `old → new` on the item.
+Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, a weekday such as `fri` or `friday` (the next one, never today), `+3d`, `+2w`, or `2026-12-24` (add `T14:30` for a time). A value that does not fit keeps the field open with the reason. An empty field means none; for a change to an existing task it keeps the task's value, and `-` clears it. Changed fields show `old → new` on the item.
 
 ## Meeting recording
 
@@ -196,7 +196,7 @@ The following keys apply to the interactive screens. In [plain mode](#plain-mode
 
 While recording a capture or a spoken question, and in Review, <kbd>q</kbd> works like <kbd>Esc</kbd>.
 
-When taskvoice asks first, a question replaces the key bar, such as "Discard this capture? [y] yes · [Esc] keep reviewing". Recording, transcription and structuring continue meanwhile.
+When taskvoice asks first, a question replaces the key bar, such as "Discard this capture? [y] yes · [Esc] keep reviewing". For a capture from the inbox or the retry queue it asks whether to leave Review and says that the capture stays. Recording, transcription and structuring continue meanwhile.
 
 - To discard, press <kbd>y</kbd>.
 - To carry on, press <kbd>n</kbd>, or the cancel key again. Holding the key down or tapping it twice quickly leaves the question open, so a repeated key never discards.
@@ -210,7 +210,7 @@ When taskvoice asks first, a question replaces the key bar, such as "Discard thi
 | Meeting recording | taskvoice discards the local session. Chunks may already have reached the server |
 | Audio file (`--file`) | The file stays where it is |
 | Typed text | The text may remain in shell history |
-| Capture you are retrying | It stays saved for the next `taskvoice retry` |
+| Capture you are retrying, or one from the inbox | It stays saved or in the inbox; `--drop` with its name deletes it |
 | Meeting Review | Tasks stay unchanged. The summary stays saved |
 
 A discard ends the command with exit code 0 ([Scripting](scripting.md)).

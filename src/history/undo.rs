@@ -2,7 +2,8 @@
 //! Dry runs simulate the same reverse order without sending write commands.
 use super::effects::WriteVerdict;
 use super::{
-    CommittedItem, CreationSnapshot, Field, UndoBatchReport, UndoOutcome, UndoStep, journal,
+    CommittedItem, CreationSnapshot, Field, UndoBatch, UndoBatchReport, UndoOutcome, UndoStep,
+    journal,
 };
 use crate::domain::{InputError, TwTask};
 use crate::taskwarrior::{Edit, ExportedTask, TaskwarriorClient, TaskwarriorError as Error};
@@ -87,26 +88,17 @@ impl TaskwarriorClient {
         // Preview can read the entire batch in one export and then simulate
         // earlier steps against the same snapshot. Real undo always fetches
         // the latest row immediately before applying each reversal.
+        let uuids = report.batch.task_uuids();
         let mut simulated = if preview {
-            let ids: HashSet<_> = report
-                .batch
-                .items
-                .iter()
-                .filter(|item| item.undo_available())
-                .filter_map(|item| Uuid::parse_str(item.uuid.as_deref()?).ok())
-                .map(|uuid| uuid.to_string())
-                .collect();
-            if ids.len() > 1 {
-                // Missing rows and failures are rechecked individually in
-                // reverse() so a bad UUID cannot hide an unrelated conflict.
-                self.fetch_by_uuids(&Vec::from_iter(ids))
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            }
+            // Missing rows and failures are rechecked individually in
+            // reverse() so a bad UUID cannot hide an unrelated conflict.
+            self.fetch_by_uuids(&uuids).unwrap_or_default()
         } else {
             HashMap::new()
         };
+        if preview {
+            report.batch.renumber(&simulated);
+        }
         let mut failure = None;
         let mut conflicts = 0;
         let mut done = Reversed::default();
@@ -163,7 +155,12 @@ impl TaskwarriorClient {
         if preview {
             return Ok(Some(report));
         }
-        self.check_restored(&mut done);
+        // One more read of every task, for the check of what undo put back and for the numbers
+        // the tasks have now: closed ones got a new number when they were reopened. The writes
+        // themselves succeeded, so a failed read only leaves the numbers out.
+        let now = self.fetch_by_uuids_settled(&uuids).unwrap_or_default();
+        report.batch.renumber(&now);
+        check_restored(&mut done, &now);
         report.warnings.append(&mut done.warnings);
         let id = report.batch.batch_id.clone();
         if let Some(reason) = failure {
@@ -235,7 +232,7 @@ impl TaskwarriorClient {
             {
                 return Err(Error::Conflict {
                     uuid,
-                    id: row.task.id,
+                    id: row.task.number(),
                     reason: "Task has additional native attributes. Refusing to delete it".into(),
                 });
             }
@@ -295,46 +292,65 @@ impl TaskwarriorClient {
         });
         Ok(UndoOutcome::Reverted)
     }
+}
 
-    /// Read every reverted task once more and add a warning for each that does not show what
-    /// undo put back. The writes themselves succeeded, so a failed read changes nothing.
-    fn check_restored(&self, done: &mut Reversed) {
-        let uuids: HashSet<&String> = done.tasks.iter().map(|task| &task.uuid).collect();
-        if uuids.is_empty() {
-            return;
+impl UndoBatch {
+    /// The UUIDs of the batch's tasks, each once.
+    fn task_uuids(&self) -> Vec<String> {
+        let uuids: HashSet<String> = self
+            .items
+            .iter()
+            .filter_map(|item| Uuid::parse_str(item.uuid.as_deref()?).ok())
+            .map(|uuid| uuid.to_string())
+            .collect();
+        Vec::from_iter(uuids)
+    }
+
+    /// Give each change the number its task has in `rows` instead of the one it had when the
+    /// change was made, which may name another task by now. A task that is closed or was not
+    /// read has none.
+    fn renumber(&mut self, rows: &HashMap<String, ExportedTask>) {
+        for item in &mut self.items {
+            item.id = item
+                .uuid
+                .as_deref()
+                .and_then(|uuid| rows.get(&canonical_uuid_key(uuid)))
+                .and_then(|row| row.task.number());
         }
-        let Ok(rows) = self.fetch_by_uuids(&Vec::from_iter(uuids.into_iter().cloned())) else {
-            return;
+    }
+}
+
+/// Add a warning for each reverted task that does not show in `rows`, read after the undo, what
+/// was put back.
+fn check_restored(done: &mut Reversed, rows: &HashMap<String, ExportedTask>) {
+    // Several changes to one task are undone newest first, so the last value put back into a
+    // field or tag is the one that must be there now.
+    let mut checked: HashMap<&str, Edit> = HashMap::new();
+    for task in &done.tasks {
+        let last = checked.entry(&task.uuid).or_default();
+        for (field, value) in &task.edit.fields {
+            last.fields.retain(|(other, _)| other != field);
+            last.fields.push((*field, value.clone()));
+        }
+        for (tag, add) in &task.edit.tags {
+            last.tags.retain(|(other, _)| other != tag);
+            last.tags.push((tag.clone(), *add));
+        }
+    }
+    for task in &done.tasks {
+        let Some(edit) = checked.remove(task.uuid.as_str()) else {
+            continue;
         };
-        // Several changes to one task are undone newest first, so the last value put back into a
-        // field or tag is the one that must be there now.
-        let mut checked: HashMap<&str, Edit> = HashMap::new();
-        for task in &done.tasks {
-            let last = checked.entry(&task.uuid).or_default();
-            for (field, value) in &task.edit.fields {
-                last.fields.retain(|(other, _)| other != field);
-                last.fields.push((*field, value.clone()));
-            }
-            for (tag, add) in &task.edit.tags {
-                last.tags.retain(|(other, _)| other != tag);
-                last.tags.push((tag.clone(), *add));
-            }
-        }
-        for task in &done.tasks {
-            let Some(edit) = checked.remove(task.uuid.as_str()) else {
-                continue;
-            };
-            let differing = rows
-                .get(&task.uuid)
-                .map(|row| edit.unmet(&row.task))
-                .unwrap_or_default();
-            if !differing.is_empty() {
-                done.warnings.push(format!(
-                    "\"{}\" was reverted, but Taskwarrior now shows another {} than before the change. A hook or another program may have changed it",
-                    task.description,
-                    super::effects::joined(&differing)
-                ));
-            }
+        let differing = rows
+            .get(&task.uuid)
+            .map(|row| edit.unmet(&row.task))
+            .unwrap_or_default();
+        if !differing.is_empty() {
+            done.warnings.push(format!(
+                "\"{}\" was reverted, but Taskwarrior now shows another {} than before the change. A hook or another program may have changed it",
+                task.description,
+                super::effects::joined(&differing)
+            ));
         }
     }
 }
@@ -401,7 +417,7 @@ fn canonical_uuid_key(raw: &str) -> String {
 fn check_step(step: &UndoStep, task: &mut TwTask, inverse: &mut Inverse) -> Result<(), Error> {
     let conflict = |reason: &str| Error::Conflict {
         uuid: task.uuid.clone(),
-        id: task.id,
+        id: task.number(),
         reason: reason.to_owned(),
     };
     match step {

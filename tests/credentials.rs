@@ -180,6 +180,46 @@ fn keys_pasted_into_the_wrong_setting_never_reach_any_output() {
     }
 }
 
+/// Some servers take their key in the path of the address: it is hidden wherever the address is
+/// shown, and the rest of the path stays.
+#[test]
+fn a_key_in_the_path_of_an_address_is_hidden() {
+    let env = IsolatedEnv::new("unused", "unused");
+    // Assembled so that secret scanners don't take it for a real key.
+    let key = ["sk", "synthetic0123456789abcdefABCDEF"].join("-");
+    let address = support::net::unreachable_url().replace("/v1", &format!("/{key}/v1"));
+    std::fs::write(
+        &env.config_path,
+        format!("[asr]\nbase_url = \"{address}\"\n\n[llm]\nbase_url = \"{address}\"\n"),
+    )
+    .unwrap();
+    let runs: [&[&str]; 6] = [
+        &["config", "get"],
+        &["--json", "config", "get"],
+        &["config", "get", "llm.base_url"],
+        &["config", "set", "llm.base_url", &address],
+        &["doctor"],
+        &["--json", "doctor"],
+    ];
+    for args in runs {
+        let output = env
+            .cmd()
+            .env("TASKVOICE_DOCTOR_SKIP_MIC", "true")
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains(&key) && !stderr.contains(&key),
+            "{args:?}\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        if args == ["config", "get", "llm.base_url"] {
+            assert!(stdout.contains("/***/v1"), "{stdout}");
+        }
+    }
+}
+
 /// A key typed where a model's name or a setting's name belongs is treated as a key: `config
 /// get`, `doctor` (text and JSON), a refused `config set|get|unset` and a failing capture never
 /// repeat it. `config set llm.api_key -` takes a key from standard input, off the command line.

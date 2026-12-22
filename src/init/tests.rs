@@ -348,6 +348,31 @@ async fn a_voice_setup_asks_for_both_servers_the_language_and_the_microphone() {
     );
 }
 
+/// "The language model's server" for speech to text means the provider's own speech model, as
+/// choosing the provider again does, not taskvoice's default for local servers.
+#[tokio::test]
+async fn the_language_models_provider_suggests_its_speech_model() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let env = environment(&tmp, false);
+    let openai = PRESETS.iter().position(|p| p.label == "OpenAI").unwrap();
+    let llm_choice = PRESETS[..=openai]
+        .iter()
+        .filter(|p| p.llm_model.is_some())
+        .count();
+    // Voice; OpenAI with its model and key; no test; the language model's server; its model.
+    let script = format!("1\n{llm_choice}\n\n\nn\n1\n\nn\n\n\n\n\n");
+    let (result, out) = run_scripted(&config, &env, &script).await;
+    result.unwrap();
+    assert!(
+        out.contains("gpt-transcribe takes no `language` field"),
+        "{out}"
+    );
+    let saved = Config::load_from_file(&config).unwrap();
+    assert_eq!(saved.asr.base_url, saved.llm.base_url);
+    assert_eq!(saved.asr.model, "gpt-transcribe");
+}
+
 #[tokio::test]
 async fn invalid_urls_are_asked_again_with_a_suggestion() {
     let tmp = TempDir::new().unwrap();

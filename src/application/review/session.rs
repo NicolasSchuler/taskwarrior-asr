@@ -174,6 +174,7 @@ impl<'a> Session<'a> {
         };
         view.clipboard = request.extras.clipboard.map(ToString::to_string);
         view.proposed_from = request.extras.proposed_from.map(ToString::to_string);
+        view.leaving = request.extras.leaving;
         let notice = (!unresolved.is_empty()).then(|| {
             (
                 "Some targets are no longer open in this workspace: skip them with Space or \

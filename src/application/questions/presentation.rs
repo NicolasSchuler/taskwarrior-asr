@@ -7,7 +7,7 @@ use chrono::Local;
 use crate::qa::citations::{QaSource, SentSources, mark_line};
 use crate::qa::{AnswerEvent, QaAnswer, Retrieval};
 use crate::taskwarrior::format_due_pill;
-use crate::ui::views::{render_answer_header, render_answer_line};
+use crate::ui::views::{RenderEnv, Run, flow, plain, render_answer_header, render_answer_line};
 use crate::ui::{sanitize_display_text, style};
 
 /// Turns a streamed answer into terminal lines as each line completes, styled like
@@ -98,8 +98,16 @@ impl AnswerLines {
 
 /// What follows an answer: the tasks and findings it cites (one line each, or with `full` their
 /// whole record: every annotation, the project, the dates and the UUID to open it with), a
-/// warning naming references that match nothing sent, and how much was searched.
-pub(crate) fn render_sources(answer: &QaAnswer, full: bool, color: bool) -> Vec<String> {
+/// warning naming references that match nothing sent, and how much was searched. Long rows wrap
+/// beneath their own text at `env.width`.
+pub(crate) fn render_sources(answer: &QaAnswer, full: bool, env: RenderEnv) -> Vec<String> {
+    let RenderEnv {
+        width: columns,
+        color,
+        ..
+    } = env;
+    let row =
+        |lead: &str, runs: &[Run<'_>], indent: usize| flow(lead, runs, indent, columns, color);
     let mut out = Vec::new();
     if !answer.sources.is_empty() {
         out.push(String::new());
@@ -113,21 +121,22 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, color: bool) -> Vec<
         let indent = " ".repeat(width + 4);
         for source in &answer.sources {
             let reference = style::green(color, &format!("{:<width$}", source.reference));
+            let lead = format!("  {reference}  ");
             let description = sanitize_display_text(&source.description);
+            let description = Run::words(&description, plain).gap(0);
+            let facts = facts(source, full);
             if full {
-                out.push(format!("  {reference}  {description}"));
-                out.push(format!(
-                    "{indent}{}",
-                    style::dim(color, &facts(source, true))
-                ));
+                out.extend(row(&lead, &[description], indent.len()));
+                let facts = Run::words(&facts, style::dim).gap(0);
+                out.extend(row(&indent, &[facts], indent.len()));
                 for note in &source.annotations {
-                    out.push(format!("{indent}› {}", sanitize_display_text(note)));
+                    let note = sanitize_display_text(note);
+                    let note = Run::words(&note, plain).gap(0);
+                    out.extend(row(&format!("{indent}› "), &[note], indent.len() + 2));
                 }
             } else {
-                out.push(format!(
-                    "  {reference}  {description}  {}",
-                    style::dim(color, &facts(source, false))
-                ));
+                let facts = Run::pill(&facts, style::dim);
+                out.extend(row(&lead, &[description, facts], indent.len()));
             }
         }
         if full {
@@ -144,31 +153,30 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, color: bool) -> Vec<
             .map(|reference| sanitize_display_text(reference))
             .collect();
         out.push(String::new());
-        out.push(format!(
-            "{} {} {} not among the tasks sent with the question: check those parts of the answer.",
-            style::amber(color, "⚠"),
+        let text = format!(
+            "{} {} not among the tasks sent with the question: check those parts of the answer.",
             listed.join(", "),
             if listed.len() == 1 { "is" } else { "are" },
-        ));
+        );
+        let lead = format!("{} ", style::amber(color, "⚠"));
+        out.extend(row(&lead, &[Run::words(&text, plain).gap(0)], 2));
     }
     out.push(String::new());
-    out.push(style::dim(
-        color,
-        &format!(
-            "Searched {} of {} open tasks, {} of {} completed in the last 30 days and {} of {} findings in {}{}.",
-            answer.todo_count,
-            answer.total_todos,
-            answer.completed_count,
-            answer.total_completed,
-            answer.finding_count,
-            answer.total_findings,
-            sanitize_display_text(&answer.scope),
-            match answer.retrieval {
-                Retrieval::Embeddings => ", keyword matches and the closest in meaning first",
-                Retrieval::Everything | Retrieval::Keywords => "",
-            },
-        ),
-    ));
+    let searched = format!(
+        "Searched {} of {} open tasks, {} of {} completed in the last 30 days and {} of {} findings in {}{}.",
+        answer.todo_count,
+        answer.total_todos,
+        answer.completed_count,
+        answer.total_completed,
+        answer.finding_count,
+        answer.total_findings,
+        sanitize_display_text(&answer.scope),
+        match answer.retrieval {
+            Retrieval::Embeddings => ", keyword matches and the closest in meaning first",
+            Retrieval::Everything | Retrieval::Keywords => "",
+        },
+    );
+    out.extend(row("", &[Run::words(&searched, style::dim).gap(0)], 2));
     out
 }
 
@@ -274,7 +282,7 @@ mod tests {
     #[test]
     fn sources_show_one_line_each_or_the_whole_record() {
         let answer = answer_with_sources();
-        let compact = render_sources(&answer, false, false).join("\n");
+        let compact = render_sources(&answer, false, RenderEnv::plain(200)).join("\n");
         assert!(
             compact.contains("  1a2b3c4d  Kept v1 tokenizer  finding 2026-12-06"),
             "{compact}"
@@ -289,7 +297,7 @@ mod tests {
         ));
         assert!(!compact.contains('\u{1b}'));
 
-        let full = render_sources(&answer, true, false).join("\n");
+        let full = render_sources(&answer, true, RenderEnv::plain(200)).join("\n");
         assert!(full.contains("  1a2b3c4d  Kept v1 tokenizer\n"), "{full}");
         assert!(full.contains(
             "finding 2026-12-06 · project paper · uuid 1a2b3c4d-1111-4111-8111-000000000001"

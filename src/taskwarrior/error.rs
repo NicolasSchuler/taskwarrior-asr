@@ -136,7 +136,11 @@ pub enum UnavailableTarget {
     /// No task has this ID or UUID.
     Missing,
     /// The task exists but is no longer open: its Taskwarrior status (`completed`, `deleted`).
-    Closed { status: String },
+    Closed {
+        status: String,
+        /// The task's text: a closed task has no number to name it by.
+        title: String,
+    },
     /// The task is open, but in another project than the one the change is limited to.
     OutsideProject {
         /// The task's project.
@@ -173,10 +177,10 @@ fn describe_unavailable_target(target: &str, reason: &UnavailableTarget) -> Stri
     };
     match reason {
         UnavailableTarget::Missing => format!("no task {task}"),
-        UnavailableTarget::Closed { status } => match status.as_str() {
-            "completed" => format!("task {task} is already done"),
-            "deleted" => format!("task {task} was deleted"),
-            other => format!("task {task} is not open (status `{other}`)"),
+        UnavailableTarget::Closed { status, title } => match status.as_str() {
+            "completed" => format!("task \"{title}\" is already done"),
+            "deleted" => format!("task \"{title}\" was deleted"),
+            other => format!("task \"{title}\" is not open (status `{other}`)"),
         },
         UnavailableTarget::OutsideProject {
             project: actual,

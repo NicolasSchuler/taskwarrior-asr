@@ -30,7 +30,7 @@ use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
 use crate::llm::LlmError;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::RenderEnv;
+use crate::ui::views::{LeavingReview, RenderEnv};
 use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
 use std::path::Path;
 
@@ -79,6 +79,8 @@ pub(crate) struct ReviewExtras<'a> {
     /// What the items were proposed from when that is not the user's words, such as `Codex
     /// session, 2026-12-22 21:19`; shown where the transcript would be.
     pub(crate) proposed_from: Option<&'a str>,
+    /// What becomes of the capture when Review ends without a commit: a saved one stays saved.
+    pub(crate) leaving: LeavingReview,
 }
 
 pub(crate) fn review_items_interactive(

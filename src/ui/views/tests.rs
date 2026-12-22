@@ -1575,8 +1575,41 @@ fn accents_are_never_bold_and_sentences_keep_the_default_foreground() {
         fit_key_hints(&hints, 30)
     );
     assert_eq!(
-        fit_notice(&REVIEW_DISCARD_NOTICE, 80, true),
+        fit_notice(LeavingReview::Discards.question(), 80, true),
         "  \x1b[33m⚠\x1b[0m \x1b[1;39mDiscard this capture? [y] yes · [Esc] keep reviewing\x1b[0m"
+    );
+}
+
+/// Every question fits the narrowest supported screen, and only a new capture is "discarded".
+#[test]
+fn leaving_review_asks_what_becomes_of_the_capture() {
+    for (leaving, says) in [
+        (LeavingReview::Discards, "Discard"),
+        (LeavingReview::KeepsInInbox, "Leave"),
+        (LeavingReview::KeepsSaved, "Leave"),
+    ] {
+        for width in [30, 40, 80] {
+            let asked = fit_notice(leaving.question(), width, false);
+            assert!(display_width(&asked) <= width, "{width}: {asked}");
+            assert!(asked.contains(says), "{asked}");
+        }
+    }
+    let at_40 = fit_notice(LeavingReview::KeepsInInbox.question(), 40, false);
+    assert!(at_40.contains("inbox"), "{at_40}");
+}
+
+/// Messages break between words; a command in backquotes and a long path stay whole.
+#[test]
+fn wrap_prose_keeps_commands_and_paths_whole() {
+    assert_eq!(wrap_prose("one two three", 20, 0), "one two three");
+    assert_eq!(wrap_prose("one two three", 8, 0), "one two\n  three");
+    assert_eq!(
+        wrap_prose("run `taskvoice inbox NAME --drop` now", 20, 0),
+        "run\n  `taskvoice inbox NAME --drop`\n  now"
+    );
+    assert_eq!(
+        wrap_prose("in ~/notes/paper/ablation.md now", 12, 7),
+        "in\n  ~/notes/paper/ablation.md\n  now"
     );
 }
 

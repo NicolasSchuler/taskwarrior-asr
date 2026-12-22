@@ -40,6 +40,7 @@ pub use capture::{
     render_unstructured_choice_frame, responsive_waveform_width,
 };
 pub use help::{HelpGroup, HelpOverlay};
+pub use hints::LeavingReview;
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
 pub use inbox::{InboxRow, render_inbox_list};
 #[cfg(test)]
@@ -60,7 +61,7 @@ pub use standup::{
 pub(crate) use stepper::{Paint, Step, StepState, fit_stepper};
 pub(crate) use text::{
     Run, display_width, fit_width, flow, highlight_matches, plain, quote_rows, spinner_glyph,
-    truncate_chars, wrap_words,
+    truncate_chars, wrap_prose, wrap_words,
 };
 
 use std::time::Duration;

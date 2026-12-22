@@ -1,6 +1,6 @@
 //! Changing one field of a Review card from typed text: what the field starts with, what may be
 //! typed, and how a value is checked. Dates go through the same parser as `add --due` (today,
-//! tomorrow, +3d, +2w, ISO dates); a value that does not parse is refused with the reason, and the
+//! tomorrow, friday, +3d, +2w, ISO dates); a value that does not parse is refused with the reason, and the
 //! card is left as it was.
 
 use crate::cli::resolve_cli_date;
@@ -73,7 +73,7 @@ pub(crate) fn field_hint(field: CardField, kind: ItemKind, opts: &CommitOptions)
             ItemKind::Todo | ItemKind::Finding | ItemKind::Start | ItemKind::Stop => String::new(),
         },
         CardField::Due | CardField::Wait => {
-            let forms = "today, tomorrow, +3d, +2w or 2026-12-24 (T14:30 for a time)";
+            let forms = "today, tomorrow, fri, +3d, +2w or 2026-12-24 (T14:30 for a time)";
             if update {
                 format!("{forms} · {keep}")
             } else {
@@ -275,8 +275,8 @@ mod tests {
         apply_field(CardField::Wait, &mut item, "+2d", &opts()).unwrap();
         assert!(item.wait.as_deref().unwrap().ends_with("T09:00:00"));
         let before = item.clone();
-        let err = apply_field(CardField::Due, &mut item, "friday", &opts()).unwrap_err();
-        assert!(err.contains("invalid date `friday`"), "{err}");
+        let err = apply_field(CardField::Due, &mut item, "someday", &opts()).unwrap_err();
+        assert!(err.contains("invalid date `someday`"), "{err}");
         assert!(err.contains("tomorrow"), "{err}");
         assert_eq!(item, before, "a refused value changes nothing");
         apply_field(CardField::Due, &mut item, "", &opts()).unwrap();

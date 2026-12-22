@@ -245,14 +245,21 @@ impl GitRef {
     }
 }
 
+/// `git -C dir`, answering in English and without taskvoice's own variables, which can hold keys
+/// and which a program Git starts (a credential helper, say) would inherit.
+fn git(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    crate::process::without_taskvoice_variables(&mut cmd)
+        .arg("-C")
+        .arg(dir)
+        .env("LC_ALL", "C");
+    cmd
+}
+
 /// The abbreviated commit `HEAD` names in the repository at `root`, if it has one.
 fn short_head_sha(root: &Path) -> Option<String> {
     output_with_deadline(
-        Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "--short", "HEAD"])
-            .env("LC_ALL", "C"),
+        git(root).args(["rev-parse", "--short", "HEAD"]),
         GIT_METADATA_TIMEOUT,
     )
     .ok()
@@ -269,11 +276,7 @@ pub(crate) fn commits_since(root: &Path, commit: &str) -> Option<u64> {
         return None;
     }
     output_with_deadline(
-        Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["rev-list", "--count", &format!("{commit}..HEAD")])
-            .env("LC_ALL", "C"),
+        git(root).args(["rev-list", "--count", &format!("{commit}..HEAD")]),
         GIT_METADATA_TIMEOUT,
     )
     .ok()
@@ -388,28 +391,20 @@ pub struct LastRepoRecord {
 /// only when a finding needs it ([`GitRef::resolve`]).
 pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
     let output = output_with_deadline(
-        Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args([
-                "rev-parse",
-                "--show-toplevel",
-                "--git-common-dir",
-                "--abbrev-ref",
-                "HEAD",
-            ])
-            .env("LC_ALL", "C"),
+        git(cwd).args([
+            "rev-parse",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--abbrev-ref",
+            "HEAD",
+        ]),
         GIT_METADATA_TIMEOUT,
     )
     .ok()?;
     if !output.status.success() {
         // Fallback for unborn repos where HEAD does not exist yet.
         let root_only = output_with_deadline(
-            Command::new("git")
-                .arg("-C")
-                .arg(cwd)
-                .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
-                .env("LC_ALL", "C"),
+            git(cwd).args(["rev-parse", "--show-toplevel", "--git-common-dir"]),
             GIT_METADATA_TIMEOUT,
         )
         .ok()?;

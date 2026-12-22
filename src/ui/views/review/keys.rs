@@ -3,7 +3,7 @@
 //! before the first change.
 
 use super::super::help::{HelpGroup, HelpOverlay};
-use super::super::hints::{ESSENTIAL, KeyHint, render_key_hints};
+use super::super::hints::{ESSENTIAL, KeyHint, LeavingReview, render_key_hints};
 use super::ReviewViewState;
 use super::card::CardView;
 use super::form::CardField;
@@ -139,8 +139,14 @@ pub fn render_review_help(
     if state.allow_rerecord {
         save.push(("r", "Record again"));
     }
-    save.push(("Esc or q", "Discard (y confirms)"));
-    save.push(("Ctrl+C", "Discard at once"));
+    let (ask, at_once) = match state.leaving {
+        LeavingReview::Discards => ("Discard (y confirms)", "Discard at once"),
+        LeavingReview::KeepsInInbox | LeavingReview::KeepsSaved => {
+            ("Leave, keep it (y confirms)", "Leave at once")
+        }
+    };
+    save.push(("Esc or q", ask));
+    save.push(("Ctrl+C", at_once));
 
     let mut moving = Vec::new();
     if multi {

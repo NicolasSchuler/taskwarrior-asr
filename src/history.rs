@@ -261,7 +261,8 @@ impl From<&TwTask> for PriorTaskState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommittedItem {
     pub kind: CommittedKind,
-    /// Working ID at commit time, for display only: IDs shift, undo uses `uuid`.
+    /// The task's number when the change was made, for display only: numbers shift, undo uses
+    /// `uuid`. In an [`UndoBatchReport`], the number the task has now, if it is open.
     pub id: Option<u64>,
     /// The task's UUID; `None` when Taskwarrior did not report one, which makes the item
     /// impossible to revert.

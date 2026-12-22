@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::json_edit::{JsonInsert, insert_server, parse_jsonc};
 use super::{Apply, InstallTarget, IntegrationPaths, shell_word};
 use crate::config::display_path;
+use crate::process::without_taskvoice_variables;
 use crate::state::resolve_link;
 
 pub(super) const AGY_NAME: &str = "Antigravity";
@@ -481,7 +482,10 @@ fn run_registration(
         ),
         Existing::Nothing => {}
     }
-    match Command::new(program).args(argv).status() {
+    match without_taskvoice_variables(&mut Command::new(program))
+        .args(argv)
+        .status()
+    {
         Ok(status) if status.success() => Ok(format!(
             "✓ Registered taskvoice's MCP server with {} by running:\n  {line}\n\n",
             agent.name
@@ -509,7 +513,8 @@ fn add_to_file(
             display_path(&other)
         ));
     }
-    let target = resolve_link(path);
+    let target =
+        resolve_link(path).with_context(|| format!("could not write {}", path.display()))?;
     let text = match fs::read_to_string(&target) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
