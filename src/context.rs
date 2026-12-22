@@ -10,7 +10,8 @@
 //! Invariants: paths taken from `.taskvoice.toml` are confined to the repository root (no absolute
 //! paths, `..`, `.git/` or symlinked components, see [`resolve_safe_repo_path`]); its
 //! `instructions` and `vocabulary` reach a model, and its `sync_markdown` and `meetings_dir` are
-//! written, only once the user approved exactly these settings (see `trust`), while the user's
+//! written, only once the user approved exactly these settings (for the brief also the project
+//! it is for and the file's `finding_tag`, see `trust`), while the user's
 //! remembered spellings (`crate::spellings`) join the vocabulary without approval; `git` calls run under `GIT_METADATA_TIMEOUT`; a `-p` override for another
 //! project never writes that project's tasks into this repository's `sync_markdown` file.
 
@@ -815,8 +816,12 @@ pub(crate) fn resolve_context_using(
                 Some(last) => {
                     let meta = git(&last.repo_root);
                     let common = meta.as_ref().and_then(|m| m.common_repo_name.clone());
+                    // While Git can read the repository, its project is chosen as inside it: a
+                    // name recorded before its settings changed must not pick whose tasks its
+                    // brief gets. The recorded name stands in only when Git cannot tell it.
+                    let recorded = if meta.is_some() { None } else { last.project };
                     let gref = meta.map(|m| m.git_ref).unwrap_or_default();
-                    (Some(last.repo_root), true, last.project, gref, common)
+                    (Some(last.repo_root), true, recorded, gref, common)
                 }
                 None => (None, false, None, GitRef::default(), None),
             }

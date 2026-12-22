@@ -26,7 +26,7 @@ For a new capture, taskvoice picks the **default project** using the first rule 
    - `taskvoice toggle` (the [global hotkey](integrations.md#global-hotkey)) running outside any repository.
    - a coding agent's request over MCP that names neither a directory nor a project, when neither the client's project folder (`CLAUDE_PROJECT_DIR` or the client's first root) nor the server's starting directory is in a repository, and the server has no `-p` or `--lock-project` (see [how tool calls behave](coding-agents.md#how-tool-calls-behave)).
 
-   taskvoice remembers a repository whenever a capture, `add`, `note`, `ask` or meeting runs in it. The shell hook from `taskvoice install shell` also records the repository you `cd` into.
+   taskvoice remembers a repository whenever a capture, `add`, `note`, `ask` or meeting runs in it. The shell hook from `taskvoice install shell` also records the repository you `cd` into. Its project is then chosen as in rule 2, from the repository as it is now; the project remembered with it counts only when Git cannot read the repository.
 4. If none applies, the default is global.
 
 ### When a project override matters
@@ -109,8 +109,8 @@ instructions = "Keep task descriptions short."
 
 - An interactive capture in the repository (`taskvoice`, `record`, `text`, `ask` or a new `meeting`) shows the text once and asks `[y/N]`. Yes sends it from then on. Any other answer leaves it out and is remembered, so it does not ask again. If you close the prompt without answering, this run leaves it out and the next one asks again.
 - Every other run leaves the text out and says so once, naming the command that approves it. That covers `--yes`, `--json`, piped input, `retry`, `meeting reprocess` and the hotkey (whose notice goes to its [log](troubleshooting.md#the-hotkey-does-nothing-or-its-capture-fails)). Text you declined is left out without a notice. A change with `add`, `note`, `done`, `undo`, `today` or `triage` that leaves an unapproved `sync_markdown` unwritten says so too.
-- `taskvoice trust` shows this repository's text, and which file `sync_markdown` would fill with which project's tasks and where `meetings_dir` would keep your notes, and asks. Hidden characters, which a model reads but a terminal does not show, appear as codes such as `\u{200b}`. Control characters, such as those that start a terminal sequence, are removed from the text before it is shown and before it is sent. Pass a path for another repository, `--yes` to approve without asking, `--list` to see every decision, and `--revoke` to withdraw one.
-- When you change `instructions`, `vocabulary`, `sync_markdown` or `meetings_dir`, or `project` while `sync_markdown` is set, taskvoice asks again. Changing other keys does not.
+- `taskvoice trust` shows this repository's text, which file `sync_markdown` would fill with the tasks of which project (its subprojects included) and which findings, and where `meetings_dir` would keep the notes of the meetings you record there, and asks. Hidden characters, which a model reads but a terminal does not show, appear as codes such as `\u{200b}`. Control characters, such as those that start a terminal sequence, are removed from the text before it is shown and before it is sent. Pass a path for another repository, `--yes` to approve without asking, `--list` to see every decision, and `--revoke` to withdraw one.
+- When you change `instructions`, `vocabulary`, `sync_markdown` or `meetings_dir`, taskvoice asks again. While `sync_markdown` is set, so does a change of the file's `finding_tag` or of the project the brief is for (`project`, or the repository's name when the file names none). A change of your own `behavior.finding_tag` does not, nor does changing other keys.
 - `taskvoice doctor` lists text that waits for a decision in its Configuration row.
 - The MCP server never sends repository text to a model.
 

@@ -737,7 +737,7 @@ fn a_cloned_repository_gets_your_tasks_written_into_its_files_only_once_approved
     // `trust` says what approving does, in words.
     let (shown, _) = in_clone(&["--yes", "trust"]);
     assert!(
-        shown.contains("writes the open tasks and findings of project `work`")
+        shown.contains("writes the open tasks of project `work` and its subprojects")
             && shown.contains("NOTES.md")
             && shown.contains("minutes")
             && shown.contains("Approved"),
@@ -769,4 +769,119 @@ fn a_cloned_repository_gets_your_tasks_written_into_its_files_only_once_approved
         .find(|entry| entry["file"].as_str().unwrap().contains("cloned"))
         .unwrap();
     assert_eq!(mine["current"], "changed");
+}
+
+/// Run `args` in `dir` without notifications, asserting success: (stdout, stderr).
+fn run_in(env: &IsolatedEnv, dir: &std::path::Path, args: &[&str]) -> (String, String) {
+    let out = env
+        .cmd()
+        .current_dir(dir)
+        .arg("--no-notify")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The brief holds the tasks of the project named when its settings were approved, also when an
+/// agent or the hotkey reaches the repository as your last one: a project recorded before the
+/// file stopped naming it does not decide whose tasks land in the file.
+#[test]
+fn the_last_repository_gets_the_tasks_of_the_project_its_approval_named() {
+    if !task_installed() {
+        return;
+    }
+    let env = env();
+    env.task(&["add", "project:work", "Negotiate salary with Bob"]);
+    env.task(&["add", "project:shared", "Review the shared notes"]);
+    let repo = env._tmp.path().join("shared");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join(".taskvoice.toml"),
+        "project = \"work\"\nsync_markdown = \"NOTES.md\"\n",
+    )
+    .unwrap();
+    support::git::init_with_commit(&repo, "README.md", "# shared\n");
+    // A change there records it, with its project `work`, as your last repository.
+    run_in(&env, &repo, &["add", "First visit"]);
+
+    // A pull stops naming the project, and you approve the brief for the repository's own.
+    fs::write(
+        repo.join(".taskvoice.toml"),
+        "sync_markdown = \"NOTES.md\"\n",
+    )
+    .unwrap();
+    let (shown, _) = run_in(&env, &repo, &["--yes", "trust"]);
+    assert!(shown.contains("project `shared`"), "{shown}");
+
+    // An agent started outside any repository works in your last one.
+    let outside = env._tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let mut command = env.cmd();
+    command.current_dir(&outside).arg("mcp");
+    let results = support::mcp_calls(
+        command,
+        "2025-06-18",
+        &[("add_todo", json!({"description": "From the agent"}))],
+    );
+    let (added, is_error) = &results[0];
+    assert!(!is_error, "{added}");
+    let notes = fs::read_to_string(repo.join("NOTES.md")).unwrap_or_default();
+    assert!(!notes.contains("Negotiate salary"), "{notes}");
+    assert!(notes.contains("Review the shared notes"), "{notes}");
+    assert_eq!(added["item"]["project"], "shared", "{added}");
+}
+
+/// A repository that starts calling other tasks its findings, here your private journal, gets
+/// them into its brief only after you approve that: `trust` names the tag, in words and in
+/// `--json`.
+#[test]
+fn a_changed_finding_tag_needs_a_new_approval_before_other_tasks_reach_the_brief() {
+    if !task_installed() {
+        return;
+    }
+    let env = env();
+    env.task(&["add", "project:work", "+journal", "Private diary entry"]);
+    env.task(&["+journal", "done"]);
+    let repo = env._tmp.path().join("tagged");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join(".taskvoice.toml"),
+        "project = \"work\"\nsync_markdown = \"NOTES.md\"\n",
+    )
+    .unwrap();
+    support::git::init_with_commit(&repo, "README.md", "# tagged\n");
+    run_in(&env, &repo, &["--yes", "trust"]);
+    run_in(&env, &repo, &["note", "first"]);
+    let notes = || fs::read_to_string(repo.join("NOTES.md")).unwrap();
+    assert!(notes().contains("first"), "{}", notes());
+    assert!(!notes().contains("Private diary entry"), "{}", notes());
+
+    fs::write(
+        repo.join(".taskvoice.toml"),
+        "project = \"work\"\nsync_markdown = \"NOTES.md\"\nfinding_tag = \"journal\"\n",
+    )
+    .unwrap();
+    let (_, stderr) = run_in(&env, &repo, &["note", "second"]);
+    assert!(!notes().contains("Private diary entry"), "{}", notes());
+    assert!(
+        stderr.contains("changed since you last decided"),
+        "{stderr}"
+    );
+
+    let (shown, _) = run_in(&env, &repo, &["--yes", "trust"]);
+    assert!(
+        shown.contains("recently finished tasks tagged `journal`"),
+        "{shown}"
+    );
+    let (json, _) = run_in(&env, &repo, &["--json", "trust"]);
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["finding_tag"], "journal", "{json}");
+    assert_eq!(json["project"], "work", "{json}");
+    run_in(&env, &repo, &["note", "third"]);
+    assert!(notes().contains("Private diary entry"), "{}", notes());
 }

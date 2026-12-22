@@ -8,9 +8,10 @@
 //! there. They are used only after the user approved exactly these settings: decisions live in
 //! `repo_trust.json` in the state directory (mode `0600`, written under `repo_trust.lock`), one
 //! per canonical file path, bound to a SHA-256 digest of [`RepoApproval`]. With `sync_markdown`
-//! set, the digest also covers the file's `project`, which decides whose tasks are written. When
-//! any of them changes, the old decision no longer applies. The rest of the file (`project`,
-//! `tags`, `finding_tag`, `language`) applies without approval.
+//! set, the digest also covers what decides which tasks are written: the project the brief is
+//! for, as the context resolves it (so a different one is a change, wherever it comes from), and
+//! the file's own `finding_tag`. When any of them changes, the old decision no longer applies.
+//! Otherwise `project`, `tags`, `finding_tag` and `language` apply without approval.
 //!
 //! [`super::resolve_context`] withholds unapproved settings and records them in a per-process
 //! list, so the command can say once what it left out ([`take_withheld`]).
@@ -26,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{REPO_SETTINGS_FILE, RepoConfig};
-use crate::domain::sanitize_project;
+use crate::domain::sanitize_tag;
 use crate::state::{acquire_blocking_lock, write_private_file_atomic};
 
 const TRUST_FILE: &str = "repo_trust.json";
@@ -45,21 +46,28 @@ pub struct RepoApproval {
     /// The Markdown file the project brief is written to, as the file names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_markdown: Option<String>,
-    /// The file's own `project` when `sync_markdown` is set: it decides whose tasks the brief
-    /// holds, so changing it needs a new approval.
+    /// With `sync_markdown`, the project whose open tasks and findings (with its subprojects')
+    /// the brief holds: the file's `project`, else the one named after the repository. `None`
+    /// when no name can be made, and then nothing is written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// With `sync_markdown`, the file's own `finding_tag`, which picks the completed tasks the
+    /// brief lists as findings. `None` leaves that to the user's `behavior.finding_tag`, whose
+    /// changes are the user's own and so need no new approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finding_tag: Option<String>,
     /// The folder for meeting notes, as the file names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meetings_dir: Option<String>,
 }
 
 impl RepoApproval {
-    /// What of `cfg` needs approval, or `None` when nothing does. Control characters are removed
+    /// What of `cfg` needs approval, or `None` when nothing does; `project` is the project the
+    /// context gives the repository (see [`Self::project`]). Control characters are removed
     /// from the text for models (a NUL, an escape sequence's ESC, a C1 control), except line
     /// breaks and tabs in `instructions`; in a vocabulary term those become spaces. A term,
     /// instructions or path left empty count as absent.
-    pub fn of(cfg: &RepoConfig) -> Option<Self> {
+    pub fn of(cfg: &RepoConfig, project: Option<&str>) -> Option<Self> {
         let instructions = cfg
             .instructions
             .as_deref()
@@ -80,14 +88,17 @@ impl RepoApproval {
                 .map(ToString::to_string)
         };
         let sync_markdown = path(&cfg.sync_markdown);
-        let project = sync_markdown
-            .as_ref()
-            .and(cfg.project.as_deref().and_then(sanitize_project));
+        let brief = sync_markdown.is_some();
         let approval = Self {
             instructions,
             vocabulary,
             sync_markdown,
-            project,
+            project: project.filter(|_| brief).map(ToOwned::to_owned),
+            finding_tag: cfg
+                .finding_tag
+                .as_deref()
+                .and_then(sanitize_tag)
+                .filter(|_| brief),
             meetings_dir: path(&cfg.meetings_dir),
         };
         (approval.has_model_text() || approval.writes_files()).then_some(approval)
@@ -200,9 +211,6 @@ pub struct RepoTrust {
     /// The repository root it was found in.
     pub repo_root: PathBuf,
     pub settings: RepoApproval,
-    /// The project whose tasks `sync_markdown` writes: the file's `project`, else the one named
-    /// after the repository. `None` without `sync_markdown` or when no name can be made.
-    pub sync_project: Option<String>,
     pub status: TrustStatus,
 }
 
@@ -239,18 +247,13 @@ pub(super) fn trust_of(
     state_dir: &Path,
     default_project: Option<&str>,
 ) -> Option<RepoTrust> {
-    let settings = RepoApproval::of(cfg)?;
+    let settings = RepoApproval::of(cfg, default_project)?;
     let file = settings_file(repo_root);
     let status = status_in(&load(state_dir), &file, &settings.digest());
-    let sync_project = settings
-        .sync_markdown
-        .as_ref()
-        .and(default_project.map(ToOwned::to_owned));
     Some(RepoTrust {
         file,
         repo_root: repo_root.to_path_buf(),
         settings,
-        sync_project,
         status,
     })
 }
@@ -260,7 +263,8 @@ pub(super) fn trust_of(
 pub fn repo_trust(repo_root: &Path, state_dir: &Path) -> Result<Option<RepoTrust>, String> {
     match RepoConfig::load_from_repo(repo_root) {
         (Some(cfg), _) => {
-            // The project is looked up (with `git`) only when the brief would name it.
+            // The project is looked up (with `git`) only when the brief would name it, as the
+            // context chooses it inside the repository.
             let project = cfg
                 .sync_markdown
                 .is_some()

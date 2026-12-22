@@ -482,7 +482,8 @@ fn trust_json(trust: &RepoTrust, decision: Option<TrustDecision>) -> serde_json:
         "instructions": settings.instructions,
         "vocabulary": settings.vocabulary,
         "sync_markdown": settings.sync_markdown,
-        "project": settings.sync_markdown.as_ref().and(trust.sync_project.as_ref()),
+        "project": settings.project,
+        "finding_tag": settings.finding_tag,
         "meetings_dir": settings.meetings_dir,
     })
 }
@@ -589,18 +590,24 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
         text.push_str(&format!("    {}\n", terms.join(", ")));
     }
     if let Some(target) = &settings.sync_markdown {
-        let whose = match &trust.sync_project {
-            Some(project) => format!("project `{}`", reveal(project)),
-            None => "this repository's project".to_owned(),
+        let findings = match &settings.finding_tag {
+            Some(tag) => format!("its recently finished tasks tagged `{}`", reveal(tag)),
+            None => "its recent findings".to_owned(),
         };
-        text.push_str(&format!(
-            "  sync_markdown: writes the open tasks and findings of {whose}, with their notes, to {} in this repository after every change\n",
-            reveal(target)
-        ));
+        let target = reveal(target);
+        text.push_str(&match &settings.project {
+            Some(project) => format!(
+                "  sync_markdown: writes the open tasks of project `{}` and its subprojects, with their notes, and {findings} to {target} in this repository after every change\n",
+                reveal(project)
+            ),
+            None => format!(
+                "  sync_markdown: would write a project's tasks to {target} in this repository, but no project name can be made for it, so nothing is written\n"
+            ),
+        });
     }
     if let Some(dir) = &settings.meetings_dir {
         text.push_str(&format!(
-            "  meetings_dir: keeps your meeting notes, with full transcripts, in {} in this repository instead of your meeting folder\n",
+            "  meetings_dir: keeps the notes of every meeting you record in this repository, with full transcripts, in {} here instead of your meeting folder\n",
             reveal(dir)
         ));
     }

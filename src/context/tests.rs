@@ -743,11 +743,14 @@ fn last_repo_is_rewritten_only_when_the_repository_or_project_changes() {
 #[test]
 fn the_approval_digest_keeps_settings_apart_and_ignores_control_characters() {
     let text = |instructions: Option<&str>, vocabulary: &[&str]| {
-        trust::RepoApproval::of(&RepoConfig {
-            instructions: instructions.map(ToOwned::to_owned),
-            vocabulary: vocabulary.iter().map(|t| (*t).to_owned()).collect(),
-            ..RepoConfig::default()
-        })
+        trust::RepoApproval::of(
+            &RepoConfig {
+                instructions: instructions.map(ToOwned::to_owned),
+                vocabulary: vocabulary.iter().map(|t| (*t).to_owned()).collect(),
+                ..RepoConfig::default()
+            },
+            None,
+        )
     };
     let split = text(Some("Only tasks"), &["MARKER"]).unwrap();
     let joined = text(Some("Only tasks\0MARKER"), &[]).unwrap();
