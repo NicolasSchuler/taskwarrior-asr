@@ -19,7 +19,7 @@ The receipt shows the task ID, project, date and priority. The task appears in [
 | To do this | Add to the command |
 | --- | --- |
 | Hide it until next week | `--wait +1w` |
-| Set a deadline | `--due tomorrow` or `--due +3d` |
+| Set a deadline | `--due tomorrow`, `--due friday` or `--due +3d` |
 | Set high, medium or low priority | `--priority H`, `M` or `L` |
 | Add one or more tags | `-t paper -t review` |
 | Save without a project | `--global` |

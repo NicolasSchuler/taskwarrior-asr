@@ -233,6 +233,44 @@ fn a_missing_task_and_an_undo_conflict_are_named_by_their_number() {
     assert!(stderr.contains("is already done"), "{stderr}");
 }
 
+/// On a Friday, `add --due friday` means the Friday a week later.
+#[test]
+fn a_weekday_is_the_next_such_day_and_never_today() {
+    if !task_installed() {
+        return;
+    }
+    use chrono::{Datelike, Days, Local};
+    let env = IsolatedEnv::new("unused", "unused");
+    let before = Local::now().date_naive();
+    let names = [
+        before.weekday().to_string(),
+        format!("{:?}", before.succ_opt().unwrap().weekday()),
+    ];
+    for name in &names {
+        let out = env
+            .cmd()
+            .args(["add", "--due", &name.to_lowercase(), name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    // The day may change while the test runs.
+    if Local::now().date_naive() != before {
+        return;
+    }
+    let tasks = env.export();
+    for (name, days) in names.iter().zip([7, 1]) {
+        let task = tasks.iter().find(|t| t["description"] == **name).unwrap();
+        let due =
+            chrono::NaiveDateTime::parse_from_str(task["due"].as_str().unwrap(), "%Y%m%dT%H%M%SZ")
+                .unwrap()
+                .and_utc()
+                .with_timezone(&Local)
+                .date_naive();
+        assert_eq!(due, before + Days::new(days), "{name}");
+    }
+}
+
 /// Without a terminal `try` refuses, after deleting the practice folder a killed `try`
 /// left behind; its hidden tour refuses to run outside a practice folder, so it can never add
 /// practice tasks to the user's own list.

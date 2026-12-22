@@ -76,7 +76,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>Enter</kbd> | Keep the field and save the item |
 | <kbd>Esc</kbd> | Close the fields and leave the item as it was |
 
-Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, `+3d`, `+2w`, or `2026-12-24` (add `T14:30` for a time). A value that does not fit keeps the field open with the reason. An empty field means none; for a change to an existing task it keeps the task's value, and `-` clears it. Changed fields show `old → new` on the item.
+Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, a weekday such as `fri` or `friday` (the next one, never today), `+3d`, `+2w`, or `2026-12-24` (add `T14:30` for a time). A value that does not fit keeps the field open with the reason. An empty field means none; for a change to an existing task it keeps the task's value, and `-` clears it. Changed fields show `old → new` on the item.
 
 ## Meeting recording
 

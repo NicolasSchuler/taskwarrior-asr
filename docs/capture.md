@@ -144,7 +144,7 @@ In this recording, <kbd>Tab</kbd> changes a title, <kbd>u</kbd> takes the change
 
 ### Change an item
 
-Press <kbd>Tab</kbd> to open the selected item's fields beneath its title, change them, and press <kbd>Enter</kbd> to save the item (<kbd>Esc</kbd> leaves it as it was). Only the fields the item's kind uses are offered: the title or note, due and wait dates, priority, project and tags. Dates take the forms `taskvoice add --due` takes, such as `tomorrow`, `+3d` or `2026-12-24`; a date that does not fit keeps the field open with the reason. See [Changing an item in place](keys.md#changing-an-item-in-place) for the keys.
+Press <kbd>Tab</kbd> to open the selected item's fields beneath its title, change them, and press <kbd>Enter</kbd> to save the item (<kbd>Esc</kbd> leaves it as it was). Only the fields the item's kind uses are offered: the title or note, due and wait dates, priority, project and tags. Dates take the forms `taskvoice add --due` takes, such as `tomorrow`, `friday`, `+3d` or `2026-12-24`; a date that does not fit keeps the field open with the reason. See [Changing an item in place](keys.md#changing-an-item-in-place) for the keys.
 
 | Key | Effect | Works on |
 | --- | --- | --- |

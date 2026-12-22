@@ -1878,10 +1878,10 @@ fn a_due_date_typed_into_a_card_is_checked_then_committed() {
     );
     term.master().write_all(b"\t").unwrap();
     term.wait_until("project");
-    // Tab to the due date, clear it (Ctrl+U), type a weekday and save.
-    term.master().write_all(b"\t\x15friday\r").unwrap();
+    // Tab to the due date, clear it (Ctrl+U), type something else and save.
+    term.master().write_all(b"\t\x15someday\r").unwrap();
     // The error names the forms that work, after the refused value.
-    term.wait_until_all(&["invalid date `friday`", "tomorrow"]);
+    term.wait_until_all(&["invalid date `someday`", "tomorrow"]);
     term.master().write_all(b"\x15tomorrow\r").unwrap();
     term.wait_until("· tomorrow");
     term.master().write_all(b"\r").unwrap();
@@ -2388,8 +2388,8 @@ fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
     term.wait_until("title [Send the plots]");
     term.master().write_all(b"\n").unwrap();
     term.wait_until("due [2026-12-28]");
-    term.master().write_all(b"friday\n").unwrap();
-    term.wait_until("invalid date `friday`");
+    term.master().write_all(b"someday\n").unwrap();
+    term.wait_until("invalid date `someday`");
     term.master().write_all(b"tomorrow\n").unwrap();
     for field in ["wait [none]", "priority [none]", "project [", "tags [none]"] {
         term.wait_until(field);

@@ -48,24 +48,63 @@ fn man_page(cmd: clap::Command) -> Man {
         .source(concat!("taskvoice ", env!("CARGO_PKG_VERSION")))
 }
 
-/// The command tree completions describe: the real [`Cli`] without hidden subcommands. clap's
-/// completion generators list hidden subcommands too, and the internal hotkey worker must not
-/// be offered on Tab. clap cannot remove a subcommand, so the root is rebuilt from
-/// the parts completions use: its arguments (global ones still propagate) and its visible
-/// subcommands. Unlike `--help`, a command completes every global option it accepts, also
-/// those [`cli::with_help_layout`] leaves out of its help.
+/// The command tree completions describe: what `--help` shows. clap's completion generators list
+/// hidden subcommands and options too, so the internal hotkey worker would be offered on Tab,
+/// and every global option after every command, also where it does nothing. clap cannot remove a
+/// subcommand, so the root is rebuilt from its visible ones; and instead of letting clap copy
+/// the global options into each, each gets the ones its help lists ([`cli::globals_shown`]). A
+/// command's own hidden option (`toggle --cwd`) cannot be left out this way.
 fn completion_command() -> clap::Command {
     let cli = Cli::command();
+    let globals: Vec<clap::Arg> = cli
+        .get_arguments()
+        .map(|arg| in_one_line(arg.clone().global(false)))
+        .collect();
     clap::Command::new(BIN_NAME)
         .version(env!("CARGO_PKG_VERSION"))
         .propagate_version(cli.is_propagate_version_set())
-        .args(cli.get_arguments().cloned())
+        .args(globals.iter().cloned())
         .subcommands(
             cli.get_subcommands()
                 .filter(|sub| !sub.is_hide_set())
-                .cloned(),
+                .map(|sub| with_shown_globals(sub.clone(), &globals, Vec::new())),
         )
         .disable_help_subcommand(true)
+}
+
+/// `cmd`, a command below `parents`, and its subcommands, each with the options among `globals`
+/// that its help lists.
+fn with_shown_globals(
+    cmd: clap::Command,
+    globals: &[clap::Arg],
+    parents: Vec<String>,
+) -> clap::Command {
+    let mut path = parents;
+    path.push(cmd.get_name().to_string());
+    let shown = cli::globals_shown(&path);
+    let listed = globals
+        .iter()
+        .filter(|arg| shown.contains(&arg.get_id().as_str()))
+        .cloned();
+    cmd.mut_args(in_one_line)
+        .args(listed)
+        .mut_subcommands(|sub| with_shown_globals(sub, globals, path.clone()))
+}
+
+/// `arg` for a completion menu, which has one line per entry: only the first sentence of its
+/// help, and no rules about other options, which this command may not list.
+fn in_one_line(arg: clap::Arg) -> clap::Arg {
+    let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+    arg.help(first_sentence(&help).to_string())
+        .conflicts_with(clap::builder::Resettable::<clap::Id>::Reset)
+        .requires(clap::builder::Resettable::<clap::Id>::Reset)
+}
+
+/// The first sentence of a help text, without its period: a completion menu has one line per
+/// entry.
+fn first_sentence(help: &str) -> &str {
+    let end = help.find(". ").unwrap_or(help.len());
+    help[..end].trim_end_matches('.')
 }
 
 /// Print the completion script for `shell` on stdout.
@@ -148,39 +187,50 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), names.len());
     }
 
+    /// Tab offers exactly the commands and options that `--help` lists, at any depth.
     #[test]
-    fn completions_describe_the_real_cli_minus_hidden_commands() {
-        let mut full = Cli::command();
-        full.build();
+    fn completions_offer_what_the_help_shows_and_nothing_else() {
+        fn compare(shown: &clap::Command, offered: &clap::Command, path: &str) {
+            let ids = |cmd: &clap::Command, all: bool| -> Vec<String> {
+                let mut ids: Vec<String> = cmd
+                    .get_arguments()
+                    .filter(|arg| all || !arg.is_hide_set())
+                    .map(|arg| arg.get_id().to_string())
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let mut offered_ids = ids(offered, true);
+            if path == "taskvoice toggle" {
+                offered_ids.retain(|id| id != "cwd");
+            }
+            assert_eq!(offered_ids, ids(shown, false), "{path}");
+            let names: Vec<&str> = shown
+                .get_subcommands()
+                .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+                .map(clap::Command::get_name)
+                .collect();
+            let offered_names: Vec<&str> = offered
+                .get_subcommands()
+                .map(clap::Command::get_name)
+                .collect();
+            assert_eq!(offered_names, names, "{path}");
+            for sub in offered.get_subcommands() {
+                let name = sub.get_name();
+                let original = shown.find_subcommand(name).unwrap();
+                compare(original, sub, &format!("{path} {name}"));
+            }
+        }
         let mut completion = completion_command();
         completion.build();
+        compare(&cli::command(), &completion, BIN_NAME);
+        assert_eq!(completion.get_name(), BIN_NAME);
 
-        let visible = |cmd: &clap::Command| -> Vec<String> {
-            cmd.get_subcommands()
-                .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
-                .map(|sub| sub.get_name().to_string())
-                .collect()
-        };
-        let all = |cmd: &clap::Command| -> Vec<String> {
-            cmd.get_subcommands()
-                .map(|sub| sub.get_name().to_string())
-                .filter(|name| name != "help")
-                .collect()
-        };
-        let args = |cmd: &clap::Command| -> Vec<String> {
-            let mut ids: Vec<String> = cmd
-                .get_arguments()
-                .map(|arg| arg.get_id().to_string())
-                .collect();
-            ids.sort();
-            ids
-        };
-        assert_eq!(all(&completion), visible(&full));
-        assert!(!all(&completion).iter().any(|name| name.starts_with('_')));
-        assert_eq!(args(&completion), args(&full));
-        for sub in completion.get_subcommands() {
-            let original = full.find_subcommand(sub.get_name()).unwrap();
-            assert_eq!(args(sub), args(original), "{}", sub.get_name());
+        let today = completion.find_subcommand("today").unwrap();
+        assert!(!today.get_arguments().any(|arg| arg.get_id() == "dry_run"));
+        for arg in completion.get_arguments() {
+            let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+            assert!(!help.contains(". "), "{help}");
         }
     }
 }
