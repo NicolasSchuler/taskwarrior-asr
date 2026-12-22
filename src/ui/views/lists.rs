@@ -723,7 +723,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
                 KeyHint::new("[n] keep", ESSENTIAL).or_short("n keep"),
                 KeyHint::new("[w] wait +7d", 2).or_short("[w] +7d"),
                 KeyHint::new("[W] wait +30d", 5).or_short("[W] +30d"),
-                KeyHint::new("[p] priority", 4).or_short("[p] P"),
+                KeyHint::new("[p] priority", 4).or_short("[p] prio"),
                 KeyHint::new("[x] delete", 3).or_short("[x] del"),
                 KeyHint::new("[?] help", 1),
                 KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
