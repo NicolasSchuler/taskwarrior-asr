@@ -608,6 +608,32 @@ fn omitted_update_fields_preserve_values_and_explicit_empty_strings_clear_them()
     assert_eq!(cleared.due, None);
     assert_eq!(cleared.wait, None);
     assert_eq!(cleared.project, None);
+
+    // A blank value clears too, and an update that only clears is still a change.
+    server
+        .invoke(
+            "update_todo",
+            json!({
+                "id_or_uuid": key,
+                "any_project": true,
+                "project": "alpha",
+                "due": "2099-01-02",
+                "wait": "2099-01-01",
+            }),
+        )
+        .unwrap();
+    let set = server.tw.fetch_task(key).unwrap().unwrap();
+    assert!(set.due.is_some() && set.wait.is_some() && set.project.is_some());
+    server
+        .invoke(
+            "update_todo",
+            json!({ "id_or_uuid": key, "wait": " ", "due": "  ", "project": " " }),
+        )
+        .unwrap();
+    let cleared = server.tw.fetch_task(key).unwrap().unwrap();
+    assert_eq!(cleared.due, None);
+    assert_eq!(cleared.wait, None);
+    assert_eq!(cleared.project, None);
 }
 
 #[test]

@@ -242,7 +242,7 @@ pub(crate) fn load_metadata(path: &Path) -> std::io::Result<Option<FailedCapture
     if meta
         .project
         .as_deref()
-        .is_some_and(|p| crate::taskwarrior::sanitize_project(p).is_none())
+        .is_some_and(|p| crate::domain::sanitize_project(p).is_none())
     {
         return Err(invalid());
     }

@@ -4,9 +4,8 @@
 //! code 4. A non-zero exit is handed to the caller as a [`FailedExit`], and the recorded mutation
 //! service re-reads the task to decide. Keep the distinction all the way to recovery.
 use super::error::describe_exit_status;
-use super::{
-    TaskwarriorClient, TaskwarriorError as Error, clean_task_text, parse_mutation_receipt,
-};
+use super::{TaskwarriorClient, TaskwarriorError as Error, parse_mutation_receipt};
+use crate::domain::{Field, InputError, Operation, clean_task_text, parse_tw_utc, sanitize_tag};
 use std::process::Output;
 
 /// A write whose `task` process launched and then exited with a non-zero code. Whether the
@@ -157,7 +156,6 @@ impl TaskwarriorClient {
 }
 
 use super::{BuiltItemCommand, operation_command};
-use crate::domain::Operation;
 
 pub(crate) struct WriteReceipt {
     pub command: BuiltItemCommand,
@@ -218,9 +216,6 @@ impl TaskwarriorClient {
     }
 }
 
-use super::{parse_tw_utc, sanitize_tag};
-use crate::domain::Field;
-
 /// A single modify invocation for all field and tag changes, plus a separate
 /// denotate command. Accept only valid persisted values as command arguments.
 #[derive(Default)]
@@ -279,10 +274,11 @@ impl Restoration {
         }
         for (name, add) in &self.tags {
             if sanitize_tag(name).as_deref() != Some(name.as_str()) {
-                return Err(Error::InvalidFilter {
+                return Err(InputError::InvalidFilter {
                     field: "tag",
                     raw: name.clone(),
-                });
+                }
+                .into());
             }
             args.push(format!("{}{name}", if *add { '+' } else { '-' }));
         }

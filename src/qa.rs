@@ -9,8 +9,9 @@ use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde::Serialize;
 use std::time::Instant;
 
+use crate::domain::{TwTask, parse_tw_utc};
 use crate::llm::{LlmClient, TokenUsage};
-use crate::taskwarrior::{TaskwarriorClient, TwTask, parse_tw_utc};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::text::tokenize_lower;
 
 /// Maximum number of pending tasks sent to the LLM, after keyword ranking.
