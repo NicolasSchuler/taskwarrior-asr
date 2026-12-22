@@ -250,9 +250,9 @@ impl Verdict {
 }
 
 /// Names (never values) of the `TASKVOICE_*` variables among `vars` that override a setting,
-/// sorted. A blank value counts only for the three variables whose blank value deliberately
-/// clears a setting. Variables that choose files or switch `doctor`'s own checks (such as
-/// `TASKVOICE_CONFIG` or `TASKVOICE_DOCTOR_SKIP_MIC`) are not overrides.
+/// sorted. A blank value counts only for the variables in [`CLEAR_ON_BLANK_ENV_VARS`], whose
+/// blank value deliberately clears a setting. Variables that choose files or switch `doctor`'s own
+/// checks (such as `TASKVOICE_CONFIG` or `TASKVOICE_DOCTOR_SKIP_MIC`) are not overrides.
 pub fn taskvoice_env_overrides(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<String> {

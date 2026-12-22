@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use super::asr_queue::{ChunkAsr, ChunkRunner};
+use super::asr_queue::{ChunkAsr, ChunkResult, ChunkRunner};
 use super::presentation::{
     MeetingRecordingStatus, render_meeting_recording_frame, system_silence_notice,
 };
@@ -412,13 +412,17 @@ fn spawn_live_asr(
                     let elapsed_ms = reply.elapsed.as_millis() as u64;
                     if let Ok(mut p) = prog_asr.lock() {
                         match &reply.result {
-                            Ok(reply) => {
+                            ChunkResult::Transcribed(reply) => {
                                 p.chunks_transcribed += 1;
                                 p.word_count += reply.text.split_whitespace().count();
                                 p.last_snippet = Some(last_chars(&reply.text, 72));
                                 p.last_error = None;
                             }
-                            Err(msg) => {
+                            ChunkResult::Silent => {
+                                p.chunks_transcribed += 1;
+                                p.last_error = None;
+                            }
+                            ChunkResult::Failed(msg) => {
                                 p.chunks_failed += 1;
                                 p.last_error = Some(msg.clone());
                             }

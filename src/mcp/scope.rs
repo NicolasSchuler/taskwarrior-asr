@@ -144,6 +144,19 @@ impl McpServer {
         if let Some(lock) = self.options.lock_project.as_deref() {
             return self.locked_scope(lock, cwd, project);
         }
+        if matches!(project, ProjectArg::Global) {
+            // An explicit `project: ""` creates a global item: take no project, finding_tag,
+            // default tags, or repo settings from any repository or `last_repo`.
+            let mut global_cfg = self.config.clone();
+            global_cfg.behavior.auto_detect_repo = false;
+            let (dir, _) = self.client_or_start_dir();
+            let ctx = self.context(&global_cfg, cwd.unwrap_or(&dir), None, false);
+            return Ok(Scope {
+                ctx,
+                source: ScopeSource::ProjectArgument,
+                directory: None,
+            });
+        }
         let named = match project {
             ProjectArg::Named(name) => Some(name),
             _ => None,

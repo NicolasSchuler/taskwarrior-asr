@@ -142,6 +142,14 @@ impl PracticeFolder {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
         let path = temp.join(format!("{FOLDER_PREFIX}{}-{nanos:08x}", std::process::id()));
+        let mut builder = fs::DirBuilder::new();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .with_context(|| format!("could not create the practice folder {}", path.display()))?;
         let folder = Self { path };
         folder
             .fill()
@@ -157,15 +165,9 @@ impl PracticeFolder {
         Ok(folder)
     }
 
-    /// Make the folder (failing if it exists) with its marker, an empty hook folder, the store,
+    /// Populate the already-created folder with its marker, an empty hook folder, the store,
     /// the state folder, the `taskrc` and the config.
     fn fill(&self) -> io::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&self.path)?;
         fs::write(self.path.join(MARKER), "")?;
         for dir in [self.hooks(), self.data(), self.state()] {
             fs::create_dir(dir)?;

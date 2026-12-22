@@ -108,7 +108,7 @@ pub fn run_spellings_flow(
             } else {
                 let elsewhere: Vec<String> = spellings::list(state_dir)?
                     .iter()
-                    .filter(|entry| entry.spelling.to_lowercase() == spelling.to_lowercase())
+                    .filter(|entry| entry.matches_spelling(spelling))
                     .map(|entry| scope(entry.project.as_deref()))
                     .collect();
                 writeln!(

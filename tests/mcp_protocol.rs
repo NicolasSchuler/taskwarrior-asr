@@ -1409,3 +1409,105 @@ fn no_reply_carries_terminal_control_characters() {
         client.finish_cleanly();
     }
 }
+
+#[test]
+fn explicit_global_project_validation_errors_titles_and_c1_id_escaping_work() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    // Give the repo a custom finding_tag so we verify explicit `project: ""` uses the global tag.
+    std::fs::write(
+        env.repo.join(".taskvoice.toml"),
+        "project = \"paper.ablation\"\nfinding_tag = \"repofind\"\n",
+    )
+    .unwrap();
+
+    let mut client = Client::mcp(&env, &[]);
+    initialize(&mut client, "2025-06-18");
+
+    // `resources/list` emits `title` on MCP 2025-06-18+.
+    let res_list = client.request(rpc(json!(1), "resources/list", json!({}), &Value::Null));
+    let resources = res_list["result"]["resources"].as_array().unwrap();
+    assert!(
+        resources
+            .iter()
+            .all(|r| r.get("title").and_then(Value::as_str).is_some()),
+        "{res_list}"
+    );
+
+    // Explicit `project: ""` with `cwd` inside the repo creates a global task and global finding.
+    let add = client.request(tool_call(
+        2,
+        "add_todo",
+        json!({"description": "Global from repo", "project": "", "cwd": env.repo}),
+        &Value::Null,
+    ));
+    assert_ne!(add["result"]["isError"], true, "{add}");
+    assert!(
+        add["result"]["structuredContent"]["item"]["project"].is_null(),
+        "{add}"
+    );
+
+    let finding = client.request(tool_call(
+        3,
+        "log_finding",
+        json!({"description": "Global finding from repo", "project": "", "cwd": env.repo}),
+        &Value::Null,
+    ));
+    assert_ne!(finding["result"]["isError"], true, "{finding}");
+    let exported = env.export();
+    let f = exported
+        .iter()
+        .find(|t| t["description"] == "Global finding from repo")
+        .unwrap();
+    assert!(f.get("project").is_none(), "{f}");
+    let tags: Vec<&str> = f["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        tags.contains(&"finding") && !tags.contains(&"repofind"),
+        "{f}"
+    );
+
+    // Whitespace meeting URI returns Not Found (-32002 on 2025-06-18) and blank search query returns -32602.
+    let blank_meeting = client.request(rpc(
+        json!(4),
+        "resources/read",
+        json!({"uri": "taskvoice://meeting/%20"}),
+        &Value::Null,
+    ));
+    assert_eq!(blank_meeting["error"]["code"], -32002, "{blank_meeting}");
+
+    let empty_query = client.request(rpc(
+        json!(5),
+        "resources/read",
+        json!({"uri": "taskvoice://findings?q=%22%22"}),
+        &Value::Null,
+    ));
+    assert_eq!(empty_query["error"]["code"], -32602, "{empty_query}");
+
+    // C1 control characters inside echoed JSON-RPC `id` must be escaped as `\u009b` on the wire.
+    let raw_id_req = json!({
+        "jsonrpc": "2.0",
+        "id": "req-\u{9b}31m",
+        "method": "ping",
+        "params": {}
+    });
+    client.send_raw(&raw_id_req.to_string());
+    let raw_reply = client
+        .lines
+        .recv_timeout(support::wait::PATIENCE)
+        .expect("a reply from taskvoice mcp");
+    assert!(
+        !raw_reply.contains('\u{9b}') && raw_reply.contains(r"\u009b"),
+        "raw wire reply must escape C1 control in id: {raw_reply:?}"
+    );
+    client.finish_cleanly();
+}

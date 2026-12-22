@@ -431,6 +431,12 @@ async fn import_file(
             digest,
             modified,
         }),
+        Err(crate::asr::AsrError::EmptyTranscript) => FileOutcome::Heard(Heard {
+            transcript: None,
+            len,
+            digest,
+            modified,
+        }),
         Err(err) => FileOutcome::Failed(format!("speech-to-text failed: {err}")),
     }
 }

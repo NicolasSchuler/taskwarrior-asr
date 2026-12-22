@@ -592,7 +592,7 @@ impl McpServer {
             }
             "tools/call" => JsonRpcResponse::from_result(id, self.tool_call(params, version)),
             "resources/list" => {
-                JsonRpcResponse::ok(id, json!({ "resources": resource_definitions() }))
+                JsonRpcResponse::ok(id, json!({ "resources": resource_definitions(version) }))
             }
             "resources/read" => {
                 JsonRpcResponse::from_result(id, self.resource_read(params, version))
@@ -636,7 +636,7 @@ impl McpServer {
             ),
             "tools/call" => (self.tool_call(params, version)?, Caching::None),
             "resources/list" => (
-                json!({ "resources": resource_definitions() }),
+                json!({ "resources": resource_definitions(version) }),
                 Caching::Static { public: true },
             ),
             "resources/read" => (self.resource_read(params, version)?, Caching::Fresh),
@@ -758,7 +758,7 @@ async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     payload: &T,
 ) -> anyhow::Result<()> {
-    let mut bytes = serde_json::to_vec(payload)?;
+    let mut bytes = crate::text::to_json(payload)?.into_bytes();
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
     writer.flush().await?;

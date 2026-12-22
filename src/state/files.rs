@@ -207,13 +207,24 @@ fn write_atomic(
 
     // Publication has succeeded. A filesystem that cannot sync directories must not cause
     // callers to replay a write that is already visible.
+    if durability == Durability::PowerLoss {
+        sync_parent_dir(target);
+    }
+    Ok(())
+}
+
+/// Sync the parent directory of `path` so a newly created or renamed directory entry survives a
+/// power cut. Filesystems that cannot sync directories are ignored so callers do not replay an
+/// already-visible write.
+pub(crate) fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
-    if durability == Durability::PowerLoss
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
         && let Ok(dir) = File::open(parent)
     {
         let _ = dir.sync_all();
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Create a private directory and enforce owner-only access to the final directory on Unix.

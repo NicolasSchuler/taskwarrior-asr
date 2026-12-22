@@ -311,6 +311,23 @@ pub(super) fn parse_and_validate_items_opt(
     default_due_time: &str,
     open_tasks: Option<&AllowedTargets<'_>>,
 ) -> Result<Vec<StructuredItem>, LlmError> {
+    parse_and_validate_items_with_empty(raw_output, default_due_time, open_tasks, false)
+}
+
+pub(super) fn parse_and_validate_items_allowing_empty(
+    raw_output: &str,
+    default_due_time: &str,
+    open_tasks: Option<&AllowedTargets<'_>>,
+) -> Result<Vec<StructuredItem>, LlmError> {
+    parse_and_validate_items_with_empty(raw_output, default_due_time, open_tasks, true)
+}
+
+fn parse_and_validate_items_with_empty(
+    raw_output: &str,
+    default_due_time: &str,
+    open_tasks: Option<&AllowedTargets<'_>>,
+    allow_empty: bool,
+) -> Result<Vec<StructuredItem>, LlmError> {
     let json_text = extract_json_object(raw_output)
         .ok_or_else(|| LlmError::InvalidSchema("no JSON object found in model response".into()))?;
 
@@ -328,6 +345,9 @@ pub(super) fn parse_and_validate_items_opt(
     };
 
     if raw_items.is_empty() {
+        if allow_empty {
+            return Ok(Vec::new());
+        }
         return Err(LlmError::InvalidSchema(
             "`items` array must contain at least one item".into(),
         ));

@@ -272,7 +272,9 @@ impl ChunkedAudioCapture {
         let feed = SystemFeed::new(system.sample_rate());
         let errors = Arc::new(StreamErrorState::default());
         let sink = SystemSink::new(Arc::clone(&feed), system.channels());
-        let system_stream = system.start(Arc::clone(&errors), sink)?;
+        let system_stream = system
+            .start(Arc::clone(&errors), sink)
+            .map_err(|err| AudioError::SystemAudio(err.to_string()))?;
         let mixing = MixingSink::new(
             callback,
             Arc::clone(&feed),

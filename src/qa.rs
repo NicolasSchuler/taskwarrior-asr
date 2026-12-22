@@ -190,7 +190,13 @@ pub(crate) async fn prepare_question(
         retrieval = Retrieval::Keywords;
         if let Some(semantic) = request.semantic {
             match gathered.rank_by_meaning(semantic, request.question).await {
-                Ok(()) => retrieval = Retrieval::Embeddings,
+                Ok(true) => retrieval = Retrieval::Embeddings,
+                Ok(false) => {
+                    retrieval_note = Some(
+                        "semantic search returned no comparable vectors, so tasks were chosen by keywords"
+                            .into(),
+                    );
+                }
                 Err(err) => {
                     retrieval_note = Some(format!(
                         "semantic search failed ({}), so tasks were chosen by keywords",
@@ -345,7 +351,7 @@ impl Gathered {
         &mut self,
         semantic: SemanticSearch<'_>,
         question: &str,
-    ) -> Result<(), LlmError> {
+    ) -> Result<bool, LlmError> {
         let order = fill_order(&self.candidates);
         let texts: Vec<String> = order
             .iter()
@@ -362,10 +368,14 @@ impl Gathered {
             &texts,
         )
         .await?;
+        let mut any_scored = false;
         for (index, score) in order.into_iter().zip(scores) {
+            if score.is_some() {
+                any_scored = true;
+            }
             self.candidates[index].similarity = score;
         }
-        Ok(())
+        Ok(texts.is_empty() || any_scored)
     }
 
     /// The payload with the `chosen` candidates, each list in its sending order, and what it

@@ -37,7 +37,7 @@ use tokio::task::JoinSet;
 use super::speakers::{label_segments, segment_lines};
 use super::store::is_safe_single_component;
 use super::{ChunkStatus, MeetingChunkRecord};
-use crate::asr::{AsrClient, ChunkOptions, ChunkTranscript};
+use crate::asr::{AsrClient, AsrError, ChunkOptions, ChunkTranscript};
 use crate::config::{Config, SpeakerLabels};
 
 /// The most requests `meeting.asr_concurrency` can put in flight at once.
@@ -126,20 +126,31 @@ impl Schedule {
     /// waiting or in flight.
     fn tail_source(&self, chunks: &[MeetingChunkRecord], pos: usize) -> Option<Option<usize>> {
         for j in (0..pos).rev() {
-            match (self.turns[j], chunks[j].status) {
-                (Turn::Settled, ChunkStatus::Transcribed) => return Some(Some(j)),
-                (Turn::Settled, _) => {}
-                (Turn::Waiting | Turn::Sent, _) => return None,
+            match (self.turns.get(j).copied(), chunks[j].status) {
+                (Some(Turn::Settled), ChunkStatus::Transcribed) => return Some(Some(j)),
+                (Some(Turn::Settled), _) => {}
+                (Some(Turn::Waiting | Turn::Sent) | None, _) => return None,
             }
         }
         Some(None)
     }
 
-    /// The tail chunk `pos` is sent with, per [`Self::tail_source`].
-    pub(super) fn tail<'c>(&self, chunks: &'c [MeetingChunkRecord], pos: usize) -> Option<&'c str> {
-        self.tail_source(chunks, pos)
-            .flatten()
-            .and_then(|j| chunks[j].transcript.as_deref())
+    /// The tail chunk `pos` is sent with, per [`Self::tail_source`]. For diarized chunks, joins
+    /// the plain spoken text of the segments so `[mm:ss] Speaker N:` markup is never fed back
+    /// into the ASR prompt.
+    pub(super) fn tail<'c>(
+        &self,
+        chunks: &'c [MeetingChunkRecord],
+        pos: usize,
+    ) -> Option<std::borrow::Cow<'c, str>> {
+        let j = self.tail_source(chunks, pos).flatten()?;
+        let chunk = &chunks[j];
+        if !chunk.segments.is_empty() {
+            let plain: Vec<&str> = chunk.segments.iter().map(|s| s.text.as_str()).collect();
+            let joined = plain.join(" ");
+            return (!joined.is_empty()).then_some(std::borrow::Cow::Owned(joined));
+        }
+        chunk.transcript.as_deref().map(std::borrow::Cow::Borrowed)
     }
 
     /// The next chunk to send, if a request is free: the lowest waiting chunk whose tail is
@@ -215,14 +226,23 @@ fn chunk_audio_secs(chunk: &MeetingChunkRecord, chunks_dir: &std::path::Path) ->
         .map_or(0.0, |meta| meta.len() as f64 / CHUNK_BYTES_PER_SEC)
 }
 
+/// What transcribing one chunk returned.
+pub(super) enum ChunkResult {
+    Transcribed(ChunkTranscript),
+    /// The ASR server reported no speech (`AsrError::EmptyTranscript`): mark the chunk silent
+    /// instead of failed so quiet stretches do not taint a meeting as `partial-asr`.
+    Silent,
+    Failed(String),
+}
+
 /// One chunk's answer.
 pub(super) struct Reply {
     /// Position in the meeting's chunk list.
     pos: usize,
     /// The chunk's index, to check `pos` against.
     index: usize,
-    /// The transcript, or why there is none (no transcript text).
-    pub(super) result: Result<ChunkTranscript, String>,
+    /// The transcript, silence, or why there is none (no transcript text).
+    pub(super) result: ChunkResult,
     /// How long the request took.
     pub(super) elapsed: Duration,
 }
@@ -260,11 +280,9 @@ impl ChunkRunner {
     ) {
         self.schedule.sync(chunks);
         while let Some(pos) = self.schedule.next(chunks, more_coming) {
-            let prompt = AsrClient::format_meeting_prompt(
-                &self.vocabulary,
-                attendees,
-                self.schedule.tail(chunks, pos),
-            );
+            let tail = self.schedule.tail(chunks, pos);
+            let prompt =
+                AsrClient::format_meeting_prompt(&self.vocabulary, attendees, tail.as_deref());
             // A server that takes requests one at a time gets to this one after those in flight.
             let audio_ahead_secs = self
                 .schedule
@@ -288,12 +306,13 @@ impl ChunkRunner {
                             speakers,
                             audio_ahead_secs,
                         };
-                        client
-                            .transcribe_chunk(bytes, &name, options)
-                            .await
-                            .map_err(|err| err.to_string())
+                        match client.transcribe_chunk(bytes, &name, options).await {
+                            Ok(transcript) => ChunkResult::Transcribed(transcript),
+                            Err(AsrError::EmptyTranscript) => ChunkResult::Silent,
+                            Err(err) => ChunkResult::Failed(err.to_string()),
+                        }
                     }
-                    Err(why) => Err(format!("{why} {name}")),
+                    Err(why) => ChunkResult::Failed(format!("{why} {name}")),
                 };
                 Reply {
                     pos,
@@ -330,7 +349,7 @@ impl ChunkRunner {
             return;
         };
         match reply.result {
-            Ok(reply) => {
+            ChunkResult::Transcribed(reply) => {
                 chunk.status = ChunkStatus::Transcribed;
                 chunk.segments = label_segments(chunk.start_secs, &reply.segments);
                 chunk.transcript = Some(if chunk.segments.is_empty() {
@@ -340,7 +359,13 @@ impl ChunkRunner {
                 });
                 chunk.error = None;
             }
-            Err(why) => {
+            ChunkResult::Silent => {
+                chunk.status = ChunkStatus::Silent;
+                chunk.segments.clear();
+                chunk.transcript = None;
+                chunk.error = None;
+            }
+            ChunkResult::Failed(why) => {
                 chunk.status = ChunkStatus::Failed;
                 chunk.error = Some(why);
             }
@@ -399,7 +424,10 @@ mod tests {
         let mut flying: Vec<usize> = Vec::new();
         loop {
             while let Some(pos) = schedule.next(chunks, false) {
-                sent.push((pos, schedule.tail(chunks, pos).map(str::to_string)));
+                sent.push((
+                    pos,
+                    schedule.tail(chunks, pos).map(std::borrow::Cow::into_owned),
+                ));
                 schedule.mark_sent(pos);
                 flying.push(pos);
             }
@@ -620,5 +648,35 @@ mod tests {
             ..chunks[1].clone()
         };
         assert_eq!(chunk_audio_secs(&rebuilt, dir.path()), 2.0);
+    }
+
+    #[test]
+    fn tail_strips_speaker_and_timestamp_markup_before_prompting_next_chunk() {
+        let mut chunks = pending(2);
+        chunks[0].status = ChunkStatus::Transcribed;
+        chunks[0].transcript = Some(
+            "[00:00] Speaker 1: Let us review the schedule.\n[00:04] Speaker 2: Sounds good."
+                .into(),
+        );
+        chunks[0].segments = vec![
+            crate::meeting::store::SpeakerSegment {
+                start_secs: 0.0,
+                end_secs: 4.0,
+                speaker: "Speaker 1".into(),
+                text: "Let us review the schedule.".into(),
+            },
+            crate::meeting::store::SpeakerSegment {
+                start_secs: 4.0,
+                end_secs: 6.0,
+                speaker: "Speaker 2".into(),
+                text: "Sounds good.".into(),
+            },
+        ];
+        let mut schedule = Schedule::new(2);
+        schedule.sync(&mut chunks);
+        let tail = schedule.tail(&chunks, 1).unwrap();
+        assert_eq!(tail.as_ref(), "Let us review the schedule. Sounds good.");
+        assert!(!tail.contains("Speaker"));
+        assert!(!tail.contains("[00:"));
     }
 }

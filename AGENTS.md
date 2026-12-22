@@ -15,6 +15,7 @@ cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo
 Use `just deps` for dependency/advisory hygiene (`cargo deny`, `cargo machete`, `cargo outdated`), `just msrv` for Rust `1.89.0` compatibility, and `just cov` for line coverage.
 
 - **Never touch real user data:** Tests must run inside [tests/support/mod.rs](tests/support/mod.rs) (`IsolatedEnv` with temporary Git/Taskwarrior/state dirs, cleared `TASKVOICE_*` vars, mocked ASR/LLM via `wiremock`, and no real microphone). Never run `taskvoice init` or `taskvoice install ... --apply` outside an isolated test; use `source demo/sandbox.sh` for manual checks.
+- **Build artifact cleanup:** Run `just clean` after finishing work when build artifacts are no longer needed (global `sccache` keeps rebuilds fast), or `just cache-sweep` to trim stale Cargo artifacts during multi-step iteration.
 
 ## Interface-First Design Gate
 

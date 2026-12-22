@@ -54,13 +54,21 @@ impl Entry {
 /// Key, last use and dimension count before each vector.
 const RECORD_HEADER: usize = 32 + 8 + 4;
 
-fn key(model: &str, text: &str) -> Key {
+fn key(origin: &str, model: &str, text: &str) -> Key {
     let mut hasher = Sha256::new();
-    hasher.update(b"taskvoice embedding v1\0");
+    hasher.update(b"taskvoice embedding v2\0");
+    hasher.update(origin.as_bytes());
+    hasher.update(b"\0");
     hasher.update(model.as_bytes());
     hasher.update(b"\0");
     hasher.update(text.as_bytes());
     hasher.finalize().into()
+}
+
+fn is_valid_vector(vector: &[f32]) -> bool {
+    !vector.is_empty()
+        && vector.len() <= MAX_DIMENSIONS
+        && vector.iter().all(|value| value.is_finite())
 }
 
 fn now_secs() -> u64 {
@@ -70,6 +78,7 @@ fn now_secs() -> u64 {
 }
 
 /// The records of a cache file, up to the first damaged one; nothing when it is not a cache.
+/// Records with non-finite floats are skipped.
 fn parse(bytes: &[u8]) -> HashMap<Key, Entry> {
     let mut entries = HashMap::new();
     let Some(mut rest) = bytes.strip_prefix(MAGIC.as_slice()) else {
@@ -85,26 +94,35 @@ fn parse(bytes: &[u8]) -> HashMap<Key, Entry> {
             break;
         }
         let (data, next) = body.split_at(4 * dimensions);
-        let vector = data
+        let vector: Vec<f32> = data
             .as_chunks::<4>()
             .0
             .iter()
             .map(|chunk| f32::from_le_bytes(*chunk))
             .collect();
-        entries.insert(key, Entry { used, vector });
+        if is_valid_vector(&vector) {
+            entries.insert(key, Entry { used, vector });
+        }
         rest = next;
     }
     entries
 }
 
 fn encode(entries: &HashMap<Key, Entry>) -> Vec<u8> {
-    let size = MAGIC.len() + entries.values().map(Entry::size).sum::<usize>();
-    let mut bytes = Vec::with_capacity(size);
+    let valid_size: usize = entries
+        .values()
+        .filter(|entry| is_valid_vector(&entry.vector))
+        .map(Entry::size)
+        .sum();
+    let mut bytes = Vec::with_capacity(MAGIC.len() + valid_size);
     bytes.extend_from_slice(MAGIC);
     let mut keys: Vec<&Key> = entries.keys().collect();
     keys.sort();
     for key in keys {
         let entry = &entries[key];
+        if !is_valid_vector(&entry.vector) {
+            continue;
+        }
         bytes.extend_from_slice(key);
         bytes.extend_from_slice(&entry.used.to_le_bytes());
         let dimensions = u32::try_from(entry.vector.len()).unwrap_or(u32::MAX);
@@ -142,30 +160,45 @@ fn load(state_dir: &Path) -> HashMap<Key, Entry> {
     }
 }
 
-/// Merge `fresh` (new vectors and ones used now) into the cache file under its lock, keeping it
-/// below `limit` bytes.
-fn save(state_dir: &Path, fresh: HashMap<Key, Entry>, limit: usize) -> io::Result<()> {
+/// Merge `fresh` (new vectors and ones used now) into the cache file under its lock, dropping
+/// `stale` keys (e.g. from a changed model dimension) and keeping the file below `limit` bytes.
+fn save(
+    state_dir: &Path,
+    fresh: HashMap<Key, Entry>,
+    stale: &HashSet<Key>,
+    limit: usize,
+) -> io::Result<()> {
     let _lock = acquire_blocking_lock(&state_dir.join(CACHE_LOCK))?;
     let mut entries = load(state_dir);
+    for key in stale {
+        entries.remove(key);
+    }
     entries.extend(fresh);
     evict(&mut entries, limit);
     write_private_file_atomic(&state_dir.join(CACHE_FILE), &encode(&entries), true)
 }
 
-/// Cosine similarity, or `None` for vectors of different length or without direction.
+/// Cosine similarity, or `None` for vectors of different length, non-finite values, or zero norm.
 fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
-    if a.len() != b.len() {
+    if a.is_empty() || a.len() != b.len() {
         return None;
     }
     let (mut dot, mut norm_a, mut norm_b) = (0.0f64, 0.0f64, 0.0f64);
     for (x, y) in a.iter().zip(b) {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
         let (x, y) = (f64::from(*x), f64::from(*y));
         dot += x * y;
         norm_a += x * x;
         norm_b += y * y;
     }
     let norms = norm_a.sqrt() * norm_b.sqrt();
-    (norms > 0.0).then(|| (dot / norms) as f32)
+    if !(norms > 0.0 && norms.is_finite()) {
+        return None;
+    }
+    let sim = (dot / norms) as f32;
+    sim.is_finite().then_some(sim)
 }
 
 /// What a question's semantic search used.
@@ -200,62 +233,99 @@ async fn similarities_within(
     texts: &[String],
     limit: usize,
 ) -> Result<(Vec<Option<f32>>, Usage), LlmError> {
+    let origin = llm.origin();
     let mut cached = load(state_dir);
-    let keys: Vec<Key> = texts.iter().map(|text| key(model, text)).collect();
+    let keys: Vec<Key> = texts.iter().map(|text| key(&origin, model, text)).collect();
     let mut wanted = HashSet::new();
-    let missing: Vec<usize> = (0..texts.len())
+    let mut pending: Vec<usize> = (0..texts.len())
         .filter(|&index| !cached.contains_key(&keys[index]) && wanted.insert(keys[index]))
         .take(MAX_NEW_PER_QUESTION)
         .collect();
 
     let mut usage = Usage::default();
-    let mut question_vector = Vec::new();
+    let question_vector;
     let started = Instant::now();
     let now = now_secs();
     let mut fresh: HashMap<Key, Entry> = HashMap::new();
-    // The question goes with the first batch, or alone when every text is cached.
-    let mut batches = missing.chunks(BATCH_SIZE);
-    let mut first = Some(batches.next().unwrap_or_default());
-    while let Some(batch) = first.take().or_else(|| batches.next()) {
-        if usage.requests > 0 && started.elapsed() >= EMBEDDING_TIME {
-            break;
+    let mut stale: HashSet<Key> = HashSet::new();
+
+    // First request carries the question and the first missing batch (if any).
+    let first_len = pending.len().min(BATCH_SIZE);
+    let first_batch: Vec<usize> = pending.drain(..first_len).collect();
+    {
+        let mut inputs: Vec<&str> = Vec::with_capacity(first_batch.len() + 1);
+        inputs.push(question);
+        inputs.extend(first_batch.iter().map(|&index| texts[index].as_str()));
+        let mut vectors = llm.embed(model, &inputs).await?.into_iter();
+        question_vector = vectors.next().unwrap_or_default();
+        if !is_valid_vector(&question_vector) {
+            return Err(LlmError::InvalidSchema(
+                "embedding server returned an empty, oversized, or non-finite vector".into(),
+            ));
         }
-        let mut inputs: Vec<&str> = Vec::with_capacity(batch.len() + 1);
-        if usage.requests == 0 {
-            inputs.push(question);
-        }
-        inputs.extend(batch.iter().map(|&index| texts[index].as_str()));
-        let mut vectors = match llm.embed(model, &inputs).await {
-            Ok(vectors) => vectors.into_iter(),
-            Err(err) if usage.requests == 0 => return Err(err),
-            Err(_) => break,
-        };
-        if usage.requests == 0 {
-            question_vector = vectors.next().unwrap_or_default();
-        }
+        let dim = question_vector.len();
         usage.requests += 1;
-        for (&index, vector) in batch.iter().zip(vectors) {
-            usage.embedded += 1;
-            fresh.insert(keys[index], Entry { used: now, vector });
+        for (&index, vector) in first_batch.iter().zip(vectors) {
+            if is_valid_vector(&vector) && vector.len() == dim {
+                usage.embedded += 1;
+                fresh.insert(keys[index], Entry { used: now, vector });
+            }
         }
     }
 
-    let scores = keys
+    // Drop cached entries whose dimension no longer matches the model's current vector dimension,
+    // and schedule them for re-embedding within the per-question budget.
+    let dim = question_vector.len();
+    for (index, key) in keys.iter().enumerate() {
+        if cached
+            .get(key)
+            .is_some_and(|entry| entry.vector.len() != dim)
+        {
+            cached.remove(key);
+            stale.insert(*key);
+            if usage.embedded + pending.len() < MAX_NEW_PER_QUESTION && wanted.insert(*key) {
+                pending.push(index);
+            }
+        }
+    }
+
+    for batch in pending.chunks(BATCH_SIZE) {
+        if started.elapsed() >= EMBEDDING_TIME {
+            break;
+        }
+        let inputs: Vec<&str> = batch.iter().map(|&index| texts[index].as_str()).collect();
+        let vectors = match llm.embed(model, &inputs).await {
+            Ok(vectors) => vectors,
+            Err(_) => break,
+        };
+        usage.requests += 1;
+        for (&index, vector) in batch.iter().zip(vectors) {
+            if is_valid_vector(&vector) && vector.len() == dim {
+                usage.embedded += 1;
+                stale.remove(&keys[index]);
+                fresh.insert(keys[index], Entry { used: now, vector });
+            }
+        }
+    }
+
+    let scores: Vec<Option<f32>> = keys
         .iter()
         .map(|key| {
             let entry = fresh.get(key).or_else(|| cached.get(key))?;
             cosine(&question_vector, &entry.vector)
         })
         .collect();
-    // Vectors used now count as recently used.
+    // Only matching-dimension vectors used now count as recently used.
     for key in &keys {
-        if let Some(mut entry) = cached.remove(key) {
+        if let Some(mut entry) = cached.remove(key)
+            && entry.vector.len() == dim
+        {
             entry.used = now;
             fresh.entry(*key).or_insert(entry);
         }
     }
     // A cache that cannot be written only costs time on the next question.
-    let _ = save(state_dir, fresh, limit);
+    let _ = save(state_dir, fresh, &stale, limit);
     Ok((scores, usage))
 }
 
@@ -479,5 +549,55 @@ mod tests {
             );
             assert!(!state.path().join(CACHE_FILE).exists());
         }
+    }
+
+    #[tokio::test]
+    async fn dimension_change_and_different_origins_self_heal_cache_and_reject_non_finite() {
+        // Non-finite vectors are rejected by is_valid_vector and never persisted.
+        assert!(!is_valid_vector(&[f32::NAN, 1.0]));
+        assert!(!is_valid_vector(&[f32::INFINITY, 1.0]));
+        assert!(!is_valid_vector(&[]));
+
+        // Two origins with the same model name and text get distinct cache keys.
+        assert_ne!(
+            key("http://host-a:8080/v1", "embed", "hello"),
+            key("http://host-b:8080/v1", "embed", "hello")
+        );
+
+        // Pre-populate cache with a 2-dim vector for the same server/model/text;
+        // when the server now returns 3-dim vectors, stale 2-dim entries are re-embedded.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(|req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let n = body["input"].as_array().unwrap().len();
+                let data: Vec<Value> = (0..n)
+                    .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({"data": data}))
+            })
+            .mount(&server)
+            .await;
+        let state = tempfile::tempdir().unwrap();
+        let llm = client(&server);
+        let k = key(&llm.origin(), "m", "task alpha");
+        let mut seed = HashMap::new();
+        seed.insert(
+            k,
+            Entry {
+                used: now_secs(),
+                vector: vec![1.0, 0.0],
+            },
+        );
+        save(state.path(), seed, &HashSet::new(), MAX_CACHE_BYTES).unwrap();
+
+        let (scores, usage) = similarities(&llm, "m", state.path(), "q", &texts(&["task alpha"]))
+            .await
+            .unwrap();
+        assert_eq!(usage.embedded, 1, "mismatched dimension was re-embedded");
+        assert!(scores[0].is_some());
+        let cached = load(state.path());
+        assert_eq!(cached[&k].vector.len(), 3);
     }
 }

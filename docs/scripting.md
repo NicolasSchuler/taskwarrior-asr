@@ -98,7 +98,7 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
 | `meeting share` | The meeting `id`, the shareable copy as `markdown`, and the `path` written, or `null` without `-o` |
 
-`--json` changes nothing for `init`, `install`, `mcp`, `try`, `completions` and `man`, so their `--help` does not list it. A command's `--help` lists only the global options it uses, but every global option is still accepted everywhere it was before.
+`--json` changes nothing for `init`, `install`, `mcp`, `harvest`, `try`, `completions` and `man`, so their `--help` does not list it. A command's `--help` lists only the global options it uses, but every global option is still accepted everywhere it was before.
 
 ### The committed batch
 

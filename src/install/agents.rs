@@ -279,7 +279,9 @@ fn servers(
                 servers
                     .iter()
                     .map(|(name, entry)| {
-                        let command = entry.get("command").and_then(Value::as_str);
+                        let command = entry
+                            .get("command")
+                            .and_then(|c| c.as_str().or_else(|| c.get("path")?.as_str()));
                         (name.clone(), command.map(str::to_string))
                     })
                     .collect()
@@ -590,7 +592,8 @@ const AGENTS_MD_SNIPPET: &str = "\
 - Prefer `taskvoice` project context over guessing open tasks from commit history.";
 
 /// The command a session-start hook runs: the repository's brief, or nothing outside one.
-const SESSION_BRIEF: &str = "taskvoice context --findings-limit 10 2>/dev/null || true";
+const SESSION_BRIEF: &str =
+    "taskvoice context --repo-only --limit 30 --findings-limit 10 2>/dev/null || true";
 
 /// What else an agent can use, after the registration.
 fn extras(agent: &Agent, read_tools: &[&str]) -> String {

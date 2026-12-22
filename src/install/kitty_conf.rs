@@ -135,19 +135,32 @@ fn included_files(dir: &Path, raw: &str, glob: bool) -> Vec<PathBuf> {
     files
 }
 
-/// `*` and `?` wildcard matching, as in a shell glob's last part.
+/// `*` and `?` wildcard matching, as in a shell glob's last part (iterative linear-space matcher
+/// avoiding exponential backtracking on repeated `*`).
 fn wildcard_match(pattern: &str, name: &str) -> bool {
-    fn matches(pattern: &[char], name: &[char]) -> bool {
-        match pattern.split_first() {
-            None => name.is_empty(),
-            Some(('*', rest)) => (0..=name.len()).any(|skip| matches(rest, &name[skip..])),
-            Some(('?', rest)) => !name.is_empty() && matches(rest, &name[1..]),
-            Some((c, rest)) => name.first() == Some(c) && matches(rest, &name[1..]),
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = name.chars().collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, t));
+        } else {
+            return false;
         }
     }
-    let pattern: Vec<char> = pattern.chars().collect();
-    let name: Vec<char> = name.chars().collect();
-    matches(&pattern, &name)
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 /// `raw` (such as `kitty_mod+V` or `shift+control+v`) with modifiers named one way, in a fixed
@@ -266,5 +279,12 @@ mod tests {
         assert!(wildcard_match("k?ys.conf", "keys.conf"));
         assert!(!wildcard_match("*.conf", "keys.txt"));
         assert!(wildcard_match("*", ""));
+
+        // Pathological backtracking pattern completes in linear time.
+        let started = std::time::Instant::now();
+        let pattern = "*a".repeat(20) + "b";
+        let text = "a".repeat(200);
+        assert!(!wildcard_match(&pattern, &text));
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 }

@@ -129,13 +129,15 @@ fn spawn_and_forget(cmd: &mut Command) {
 /// `doctor --notify`. `Err` says why none could be sent. Whether it was shown cannot be known:
 /// the system may still hide it.
 pub fn send_test_notification(title: &str, body: &str) -> Result<Notifier, String> {
-    if Notifier::try_kitty(title, body) {
+    let title = truncate_notification_text(title, 100);
+    let body = truncate_notification_text(body, 200);
+    if Notifier::try_kitty(&title, &body) {
         return Ok(Notifier::Kitty);
     }
     let Some(notifier) = Notifier::system() else {
         return Err("this system has no notifier taskvoice can use".into());
     };
-    let Some((program, args)) = notifier.command(title, body) else {
+    let Some((program, args)) = notifier.command(&title, &body) else {
         return Err("this system has no notifier taskvoice can use".into());
     };
     match without_taskvoice_variables(&mut Command::new(program))
@@ -188,8 +190,8 @@ pub struct Event<'a> {
     pub project: Option<&'a str>,
     /// How many changes were committed or queued (`TASKVOICE_COUNT`), when that is known.
     pub count: Option<usize>,
-    /// What made the capture (`TASKVOICE_SOURCE`): `hotkey`, `record`, `text`, `retry`, `inbox`
-    /// or `import`.
+    /// What made the capture (`TASKVOICE_SOURCE`): `hotkey`, `voice`, `text`, `retry`, `inbox`,
+    /// `import` or `agent`.
     pub source: &'a str,
 }
 
@@ -588,12 +590,19 @@ pub(crate) fn without_words(text: &str, words: &str) -> String {
 }
 
 fn truncate_notification_text(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
+    let stripped = crate::text::strip_ansi(raw);
+    let cleaned: String = stripped
         .chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\t' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
+        .filter_map(|c| {
+            if crate::text::is_bidi_control(c) {
+                None
+            } else if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
+                Some(' ')
+            } else if c.is_control() {
+                None
+            } else {
+                Some(c)
+            }
         })
         .collect::<String>()
         .split_whitespace()

@@ -117,7 +117,10 @@ pub(super) fn append_unlocked(state_dir: &Path, batch: &UndoBatch) -> Result<(),
     line.push_str(&to_json_line(batch, HISTORY_FORMAT)?);
     line.push('\n');
     file.write_all(line.as_bytes())?;
-    file.sync_data()?;
+    file.sync_all()?;
+    if existing.is_none() {
+        crate::state::sync_parent_dir(&path);
+    }
     Ok(())
 }
 

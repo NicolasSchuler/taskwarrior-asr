@@ -363,6 +363,7 @@ impl TaskwarriorClient {
         }
         cmd.arg("rc.bulk=0");
         cmd.arg("rc.context=none");
+        cmd.arg("rc.date.iso=yes");
         cmd.args(args);
         self.run_with_deadline(&mut cmd, mutating, input)
     }
@@ -487,8 +488,16 @@ pub(super) fn find_rc_file(
     home: Option<std::ffi::OsString>,
     xdg_config: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    if let Some(taskrc) = taskrc {
-        let expands = taskrc.to_string_lossy().starts_with('~');
+    if let Some(taskrc) = taskrc.filter(|v| !v.is_empty()) {
+        let lossy = taskrc.to_string_lossy();
+        if let Some(rest) = lossy.strip_prefix("~/") {
+            let home = PathBuf::from(home.filter(|h| !h.is_empty())?);
+            return Some(home.join(rest));
+        }
+        if lossy == "~" {
+            return Some(PathBuf::from(home.filter(|h| !h.is_empty())?));
+        }
+        let expands = lossy.starts_with('~');
         return (!expands).then(|| PathBuf::from(taskrc));
     }
     let home = PathBuf::from(home.filter(|home| !home.is_empty())?);

@@ -465,8 +465,9 @@ async fn worker_stops_after_quiet_following_speech() {
     let mut cfg = Config::default();
     cfg.behavior.auto_detect_repo = false;
     cfg.behavior.record_metrics = false;
-    cfg.asr.base_url = "http://127.0.0.1:1/v1".into();
-    cfg.llm.base_url = "http://127.0.0.1:1/v1".into();
+    let unreachable = crate::test_net::unreachable_url();
+    cfg.asr.base_url = unreachable.clone();
+    cfg.llm.base_url = unreachable;
     cfg.audio.stop_after_silence_secs = 2;
     let level = |rms: f32| crate::audio::AudioLevel {
         rms,
@@ -1718,10 +1719,17 @@ async fn worker_reports_a_taskwarrior_that_cannot_be_read_in_its_notification_an
         log.contains("ERROR could not read your Taskwarrior open tasks, projects, tags"),
         "{log}"
     );
-    // Taskwarrior's message reaches the notification, but the log keeps only the facts:
-    // Taskwarrior and its hooks can print task text.
+    // Neither the notification nor the log leaks raw Taskwarrior stderr (Taskwarrior and its
+    // hooks can quote task text); both keep only the concise summary.
     assert!(
-        notice.body.contains("simulated export failure"),
+        notice
+            .body
+            .contains("(taskwarrior command failed (exit code 1))"),
+        "{}",
+        notice.body
+    );
+    assert!(
+        !notice.body.contains("simulated export failure"),
         "{}",
         notice.body
     );

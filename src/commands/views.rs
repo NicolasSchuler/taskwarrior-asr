@@ -1122,7 +1122,11 @@ impl Screen<'_> {
             match tw.undo_batch(self.writes.state_dir, &entry.batch_id) {
                 Ok(Some(report)) => {
                     self.session.took_back(&entry);
-                    match report.history_warnings.first() {
+                    match report
+                        .history_warnings
+                        .first()
+                        .or_else(|| report.warnings.first())
+                    {
                         Some(warning) => {
                             StatusMessage::warning(format!("undone: {} ({warning})", entry.phrase))
                         }

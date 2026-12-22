@@ -104,6 +104,7 @@ impl CommitOptions {
             Self {
                 default_project: None,
                 default_tags: Vec::new(),
+                finding_tag: cfg.behavior.finding_tag.clone(),
                 ..Self::from_context(cfg, ctx, CaptureReview::Confirmed, None)
             }
         } else if kind == ItemKind::Finding {
@@ -730,13 +731,24 @@ impl fmt::Display for CaptureCommitFailure {
         } else {
             write!(f, "failed to commit items to Taskwarrior: {reason}")?;
             match &self.remainder {
-                SavedRemainder::Saved(path) => write!(
-                    f,
-                    "; transcript preserved at {} (recover with `taskvoice retry`)",
-                    path.display()
-                )?,
+                SavedRemainder::Saved(path) => {
+                    let kind = if path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".items.json"))
+                    {
+                        "reviewed items"
+                    } else {
+                        "transcript"
+                    };
+                    write!(
+                        f,
+                        "; {kind} preserved at {} (recover with `taskvoice retry`)",
+                        path.display()
+                    )?
+                }
                 SavedRemainder::SaveFailed(err) => {
-                    write!(f, "; the transcript could NOT be saved: {err}")?
+                    write!(f, "; the capture could NOT be saved: {err}")?
                 }
                 SavedRemainder::NotRequested => {}
             }

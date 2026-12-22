@@ -28,10 +28,25 @@ use sha2::{Digest, Sha256};
 
 use super::{REPO_SETTINGS_FILE, RepoConfig};
 use crate::domain::sanitize_tag;
+use crate::state::format::{self, NewerFormat, ReadError};
 use crate::state::{acquire_blocking_lock, write_private_file_atomic};
 
 const TRUST_FILE: &str = "repo_trust.json";
 const TRUST_LOCK: &str = "repo_trust.lock";
+/// See [`crate::state::format`].
+const FORMAT_VERSION: u32 = 1;
+
+/// Why `repo_trust.json` could not be updated.
+#[derive(Debug, thiserror::Error)]
+pub enum TrustError {
+    #[error("could not update {TRUST_FILE} in the state directory: {0}")]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Newer(#[from] NewerFormat),
+    /// Rewriting the file would wipe approvals for other repositories, so it is left untouched.
+    #[error("{} is damaged, so nothing was changed; repair it or move it away", .0.display())]
+    Damaged(PathBuf),
+}
 
 /// The settings of a `.taskvoice.toml` that apply only once approved, as they are shown for
 /// approval and then used. Text for models is kept without control characters (see
@@ -88,18 +103,20 @@ impl RepoApproval {
                 .map(ToString::to_string)
         };
         let sync_markdown = path(&cfg.sync_markdown);
+        let meetings_dir = path(&cfg.meetings_dir);
         let brief = sync_markdown.is_some();
+        let writes = brief || meetings_dir.is_some();
         let approval = Self {
             instructions,
             vocabulary,
             sync_markdown,
-            project: project.filter(|_| brief).map(ToOwned::to_owned),
+            project: project.filter(|_| writes).map(ToOwned::to_owned),
             finding_tag: cfg
                 .finding_tag
                 .as_deref()
                 .and_then(sanitize_tag)
                 .filter(|_| brief),
-            meetings_dir: path(&cfg.meetings_dir),
+            meetings_dir,
         };
         (approval.has_model_text() || approval.writes_files()).then_some(approval)
     }
@@ -220,12 +237,26 @@ fn settings_file(repo_root: &Path) -> PathBuf {
     fs::canonicalize(&path).unwrap_or(path)
 }
 
+/// Read `repo_trust.json`, refusing a newer format or damaged JSON instead of silently wiping
+/// recorded decisions on write.
+fn load_checked(state_dir: &Path) -> Result<TrustFile, TrustError> {
+    let path = state_dir.join(TRUST_FILE);
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(TrustFile::default()),
+        Err(err) => return Err(err.into()),
+    };
+    format::from_json(&raw, FORMAT_VERSION).map_err(|err| match err {
+        ReadError::Newer(found) => {
+            NewerFormat::version(path, "repository approvals", found, FORMAT_VERSION).into()
+        }
+        ReadError::Invalid => TrustError::Damaged(path),
+    })
+}
+
 fn load(state_dir: &Path) -> TrustFile {
-    // A missing or damaged file approves nothing; the next decision rewrites it.
-    fs::read(state_dir.join(TRUST_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default()
+    // A missing, newer, or damaged file approves nothing on read-only lookups.
+    load_checked(state_dir).unwrap_or_default()
 }
 
 fn status_in(file: &TrustFile, path: &Path, digest: &str) -> TrustStatus {
@@ -263,11 +294,9 @@ pub(super) fn trust_of(
 pub fn repo_trust(repo_root: &Path, state_dir: &Path) -> Result<Option<RepoTrust>, String> {
     match RepoConfig::load_from_repo(repo_root) {
         (Some(cfg), _) => {
-            // The project is looked up (with `git`) only when the brief would name it, as the
-            // context chooses it inside the repository.
-            let project = cfg
-                .sync_markdown
-                .is_some()
+            // The project is looked up (with `git`) whenever a file-writing setting (`sync_markdown`
+            // or `meetings_dir`) binds to it, as the context chooses it inside the repository.
+            let project = (cfg.sync_markdown.is_some() || cfg.meetings_dir.is_some())
                 .then(|| super::repository_project(repo_root, &cfg))
                 .flatten();
             Ok(trust_of(repo_root, &cfg, state_dir, project.as_deref()))
@@ -281,20 +310,28 @@ pub fn repo_trust(repo_root: &Path, state_dir: &Path) -> Result<Option<RepoTrust
 pub fn approved_meetings_dir(repo_root: &Path, state_dir: &Path) -> Option<PathBuf> {
     let trust = repo_trust(repo_root, state_dir).ok().flatten()?;
     let dir = trust.settings.meetings_dir?;
-    (trust.status == TrustStatus::Approved).then(|| repo_root.join(dir.trim()))
+    if trust.status != TrustStatus::Approved {
+        return None;
+    }
+    super::resolve_safe_repo_path(repo_root, &dir, "meetings_dir").ok()
 }
 
 /// Change `repo_trust.json` under its lock.
-fn update(state_dir: &Path, change: impl FnOnce(&mut Vec<TrustEntry>)) -> io::Result<()> {
+fn update(state_dir: &Path, change: impl FnOnce(&mut Vec<TrustEntry>)) -> Result<(), TrustError> {
     let _lock = acquire_blocking_lock(&state_dir.join(TRUST_LOCK))?;
-    let mut file = load(state_dir);
+    let mut file = load_checked(state_dir)?;
     change(&mut file.entries);
-    let body = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-    write_private_file_atomic(&state_dir.join(TRUST_FILE), &body, true)
+    let body = format::to_json_pretty(&file, FORMAT_VERSION).map_err(io::Error::other)?;
+    write_private_file_atomic(&state_dir.join(TRUST_FILE), &body, true)?;
+    Ok(())
 }
 
 /// Record `decision` for the text in `trust`, replacing any earlier decision for the file.
-pub fn decide(state_dir: &Path, trust: &RepoTrust, decision: TrustDecision) -> io::Result<()> {
+pub fn decide(
+    state_dir: &Path,
+    trust: &RepoTrust,
+    decision: TrustDecision,
+) -> Result<(), TrustError> {
     let entry = TrustEntry {
         path: trust.file.clone(),
         sha256: trust.settings.digest(),
@@ -309,7 +346,7 @@ pub fn decide(state_dir: &Path, trust: &RepoTrust, decision: TrustDecision) -> i
 
 /// Forget the decision about `file` (a canonical `.taskvoice.toml` path). Returns whether there
 /// was one.
-pub fn revoke(state_dir: &Path, file: &Path) -> io::Result<bool> {
+pub fn revoke(state_dir: &Path, file: &Path) -> Result<bool, TrustError> {
     let mut removed = false;
     update(state_dir, |entries| {
         let before = entries.len();

@@ -41,35 +41,51 @@ impl InputDevice {
     /// `microphone`, and how it is recorded, for the user (`the output \`Speakers\``).
     ///
     /// On macOS an output device: the one `preferred` names, else the default output, recorded
-    /// through a loopback. cpal 0.17 records a device's own input instead when it has one, so
+    /// through a loopback. cpal 0.18 records a device's own input instead when it has one, so
     /// the default output is refused then (a headset would record its microphone), while a named
     /// device with an input is recorded through that input (a virtual loopback device such as
-    /// BlackHole passes on what is played to it there). Elsewhere the input `preferred` names,
-    /// which must record what the computer plays (a monitor of the output); there is no default.
-    /// The microphone itself is always refused: it would be recorded twice.
+    /// BlackHole passes on what is played to it there; an input-only loopback such as Rogue
+    /// Amoeba Loopback is found by falling back to input devices). On Linux, the input `preferred`
+    /// names (such as a PulseAudio/PipeWire `Monitor of ...` source, or an ALSA loopback); there
+    /// is no default. The microphone itself is always refused: it would be recorded twice.
     pub(super) fn open_system_output(
         preferred: Option<&str>,
         microphone: &str,
     ) -> Result<(Self, String), AudioError> {
         let host = cpal::default_host();
         let wanted = preferred.map(str::trim).filter(|s| !s.is_empty());
-        let unusable = |e: cpal::DefaultStreamConfigError| AudioError::SystemAudio(e.to_string());
+        let unusable = |e: cpal::Error| AudioError::SystemAudio(e.to_string());
         #[cfg(target_os = "macos")]
         let (device, name, config, source) = {
-            let (device, name) = select_output_device(&host, wanted)?;
-            if device.supports_input() {
-                if wanted.is_none() {
-                    return Err(AudioError::SystemAudio(format!(
-                        "the default output `{name}` also has a microphone, which would be recorded instead of what it plays; set `meeting.system_audio_device` to an output without one, or to a loopback device the call plays to"
-                    )));
+            match select_output_device(&host, wanted) {
+                Ok((device, name)) => {
+                    if device.supports_input() {
+                        if wanted.is_none() {
+                            return Err(AudioError::SystemAudio(format!(
+                                "the default output `{name}` also has a microphone, which would be recorded instead of what it plays; set `meeting.system_audio_device` to an output without one, or to a loopback device the call plays to"
+                            )));
+                        }
+                        let config = device.default_input_config().map_err(unusable)?;
+                        let source = format!("the input of `{name}`");
+                        (device, name, config, source)
+                    } else {
+                        let config = device.default_output_config().map_err(unusable)?;
+                        let source = format!("the output `{name}`");
+                        (device, name, config, source)
+                    }
                 }
-                let config = device.default_input_config().map_err(unusable)?;
-                let source = format!("the input of `{name}`");
-                (device, name, config, source)
-            } else {
-                let config = device.default_output_config().map_err(unusable)?;
-                let source = format!("the output `{name}`");
-                (device, name, config, source)
+                Err(output_err) => {
+                    // Input-only virtual loopback devices (e.g. Rogue Amoeba Loopback without
+                    // pass-thru) appear only under input devices.
+                    let Some(wanted_name) = wanted else {
+                        return Err(output_err);
+                    };
+                    let (device, name) =
+                        select_input_device(&host, Some(wanted_name)).map_err(|_| output_err)?;
+                    let config = device.default_input_config().map_err(unusable)?;
+                    let source = format!("the input `{name}`");
+                    (device, name, config, source)
+                }
             }
         };
         #[cfg(not(target_os = "macos"))]
@@ -79,7 +95,8 @@ impl InputDevice {
                     "set `meeting.system_audio_device` to an input that records what the computer plays (a monitor of its output)".into(),
                 ));
             };
-            let (device, name) = select_input_device(&host, Some(wanted))?;
+            let (device, name) = select_input_device(&host, Some(wanted))
+                .map_err(|err| AudioError::SystemAudio(err.to_string()))?;
             let config = device.default_input_config().map_err(unusable)?;
             let source = format!("the input `{name}`");
             (device, name, config, source)
@@ -119,7 +136,7 @@ impl InputDevice {
     ) -> Result<InputStream, AudioError> {
         let sample_format = self.config.sample_format();
         let stream_config: cpal::StreamConfig = self.config.into();
-        start_input_stream(&self.device, &stream_config, sample_format, errors, sink)
+        start_input_stream(&self.device, stream_config, sample_format, errors, sink)
             .map(|stream| InputStream { _stream: stream })
     }
 }
@@ -128,15 +145,18 @@ impl InputDevice {
 /// nothing more will be recorded and the recording should end with what it has.
 ///
 /// `cpal` names the two fatal cases: the device disappeared (`DeviceNotAvailable`, e.g. a headset
-/// was unplugged) or the stream must be rebuilt (`StreamInvalidated`). An overrun is a glitch the
-/// stream recovers from. Backend-specific errors carry only a description, so for those the text
-/// decides (ALSA reports an unplugged USB microphone as `ENODEV: No such device`).
-pub fn is_fatal_stream_error(err: &cpal::StreamError) -> bool {
-    match err {
-        cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated => true,
-        cpal::StreamError::BufferUnderrun => false,
-        cpal::StreamError::BackendSpecific { err } => {
-            let lower = err.description.to_ascii_lowercase();
+/// was unplugged) or the stream must be rebuilt (`StreamInvalidated`). An overrun (`Xrun`) or
+/// automatic reroute (`DeviceChanged`) is recovered from. Backend-specific errors carry only a
+/// description, so for those the text decides (ALSA reports an unplugged USB microphone as
+/// `ENODEV: No such device`).
+pub fn is_fatal_stream_error(err: &cpal::Error) -> bool {
+    match err.kind() {
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => true,
+        cpal::ErrorKind::Xrun
+        | cpal::ErrorKind::DeviceChanged
+        | cpal::ErrorKind::RealtimeDenied => false,
+        _ => {
+            let lower = err.to_string().to_ascii_lowercase();
             [
                 "no such device",
                 "no longer available",
@@ -154,14 +174,13 @@ pub fn is_fatal_stream_error(err: &cpal::StreamError) -> bool {
 /// Both recording modes accept the same native formats and conversion scales.
 fn start_input_stream(
     device: &cpal::Device,
-    stream_config: &cpal::StreamConfig,
+    stream_config: cpal::StreamConfig,
     sample_format: SampleFormat,
     err_state: Arc<StreamErrorState>,
     mut callback: impl InputSink,
 ) -> Result<cpal::Stream, AudioError> {
-    let err_fn = move |err: cpal::StreamError| {
-        err_state.record(err.to_string(), is_fatal_stream_error(&err))
-    };
+    let err_fn =
+        move |err: cpal::Error| err_state.record(err.to_string(), is_fatal_stream_error(&err));
 
     macro_rules! for_sample {
         ($sample_ty:ty, $conv:expr) => {{
@@ -305,15 +324,21 @@ mod tests {
 
     #[test]
     fn only_device_loss_and_invalidated_streams_are_fatal() {
-        use cpal::{BackendSpecificError, StreamError};
-        assert!(is_fatal_stream_error(&StreamError::DeviceNotAvailable));
-        assert!(is_fatal_stream_error(&StreamError::StreamInvalidated));
-        assert!(!is_fatal_stream_error(&StreamError::BufferUnderrun));
-        let backend = |description: &str| StreamError::BackendSpecific {
-            err: BackendSpecificError {
-                description: description.to_string(),
-            },
-        };
+        use cpal::{Error, ErrorKind};
+        assert!(is_fatal_stream_error(&Error::with_message(
+            ErrorKind::DeviceNotAvailable,
+            "gone"
+        )));
+        assert!(is_fatal_stream_error(&Error::with_message(
+            ErrorKind::StreamInvalidated,
+            "invalidated"
+        )));
+        assert!(!is_fatal_stream_error(&Error::with_message(
+            ErrorKind::Xrun,
+            "xrun"
+        )));
+        let backend =
+            |description: &'static str| Error::with_message(ErrorKind::BackendError, description);
         assert!(is_fatal_stream_error(&backend(
             "ALSA function 'snd_pcm_poll_descriptors_revents' failed with error 'ENODEV: No such device'"
         )));

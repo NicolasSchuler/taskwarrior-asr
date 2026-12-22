@@ -120,7 +120,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
 
       - name: Check all targets
-        run: cargo check --locked --all-targets
+        run: |
+          cargo check --locked --all-targets
+          cargo check --locked --all-targets --no-default-features
 
   cargo-deny:
     name: Advisories, licences & sources (cargo deny)

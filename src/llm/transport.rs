@@ -194,6 +194,12 @@ impl LlmClient {
         self
     }
 
+    /// Normalized origin (`scheme://host[:port]`) of the configured LLM endpoint, for cache keys
+    /// and diagnostics without credentials or query strings.
+    pub(crate) fn origin(&self) -> String {
+        diagnostic_origin(&self.config.base_url)
+    }
+
     /// `GET {base_url}/models`, used only to open a connection early (see
     /// [`crate::providers::Providers::warm_up`]).
     pub(crate) fn models_url(&self) -> String {
@@ -474,6 +480,7 @@ impl LlmClient {
         let mut content = String::new();
         let mut finished = false;
         let mut done = false;
+        let mut stream_usage: Option<TokenUsage> = None;
         let interrupted = || LlmError::Interrupted {
             url: diagnostic_origin(&url),
         };
@@ -487,8 +494,10 @@ impl LlmClient {
             if chunk.error.is_some() {
                 return Err(interrupted());
             }
+            // OpenAI-compatible servers may emit running/cumulative usage on multiple chunks;
+            // keep the latest reported totals for this completion instead of summing duplicates.
             if let Some(reported) = chunk.usage {
-                usage.add(reported);
+                stream_usage = Some(reported);
             }
             if let Some(choice) = chunk.choices.into_iter().next() {
                 if let Some(text) = choice.delta.content.filter(|text| !text.is_empty()) {
@@ -512,6 +521,9 @@ impl LlmClient {
         }
         if !done && let Some(data) = events.finish() {
             done = handle(data, &mut finished)?;
+        }
+        if let Some(reported) = stream_usage {
+            usage.add(reported);
         }
         if !done && !finished {
             return Err(interrupted());

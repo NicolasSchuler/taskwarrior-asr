@@ -240,7 +240,7 @@ impl TaskwarriorClient {
         }
         let Inverse { edit, annotation } = inverse;
         // Checked in a preview too, so it promises nothing undo would refuse.
-        let edit = edit.restoring(&uuid, current.id)?;
+        let edit = edit.restoring(&uuid, current.number())?;
         if edit.is_empty() && annotation.is_none() {
             if effect.steps.contains(&UndoStep::Unavailable) {
                 return Ok(UndoOutcome::Skipped {

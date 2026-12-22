@@ -124,14 +124,17 @@ pub(crate) struct WriteRun {
 }
 
 impl TaskwarriorClient {
-    /// Run a write with `rc.verbose=nothing`, `input` on its standard input when given.
+    /// Run a write with `rc.verbose=nothing` and `rc.recurrence.confirmation=no`, `input` on its
+    /// standard input when given.
     pub(super) fn run_write(
         &self,
         args: &[String],
         input: Option<Vec<u8>>,
     ) -> Result<WriteRun, Error> {
-        let mut argv = Vec::with_capacity(args.len() + 1);
+        let mut argv = Vec::with_capacity(args.len() + 2);
         argv.push("rc.verbose=nothing".to_owned());
+        // Only this task, never the other instances or template of a recurring one.
+        argv.push("rc.recurrence.confirmation=no".to_owned());
         argv.extend_from_slice(args);
         let output = self.run_command_with_input(&argv, true, input)?;
         if output.status.success() {

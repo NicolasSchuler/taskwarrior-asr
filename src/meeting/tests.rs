@@ -178,6 +178,7 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
         committed_uuids: vec![],
         warning: None,
         keep_audio: Some(false),
+        speakers: None,
         source_cwd: None,
         source_meetings_dir: Some(md_dir.clone()),
         instructions: None,
@@ -254,6 +255,7 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
         committed_uuids: vec![],
         warning: None,
         keep_audio: Some(true),
+        speakers: None,
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
@@ -361,6 +363,7 @@ fn live_test_record(id: &str) -> MeetingRecord {
         committed_uuids: vec![],
         warning: None,
         keep_audio: Some(true),
+        speakers: None,
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
@@ -844,6 +847,7 @@ fn meeting_markdown_isolation_concurrent_titles_and_scoped_lookup() {
         committed_uuids: vec![],
         warning: None,
         keep_audio: Some(false),
+        speakers: None,
         source_cwd: None,
         source_meetings_dir: Some(md_dir.clone()),
         instructions: None,
@@ -958,6 +962,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         committed_uuids: vec![],
         warning: None,
         keep_audio: Some(false),
+        speakers: None,
         source_cwd: None,
         source_meetings_dir: None,
         instructions: None,
@@ -1870,8 +1875,9 @@ fn saving_tasks_updates_only_the_actions_of_the_note_and_keeps_the_users_edits()
     let edited = written.replace("We met.\n", "We met.\n\nMy remark.\n");
     fs::write(&path, &edited).unwrap();
 
+    let cfg = Config::default();
     rec.saved_tasks = vec![saved(CommittedKind::Todo, 7, "Send the draft")];
-    super::notes::update_saved_tasks(&session, &rec, &path).unwrap();
+    super::notes::update_saved_tasks(&session, &rec, &path, &cfg).unwrap();
     let updated = fs::read_to_string(&path).unwrap();
     let start = edited.find("## Action Items").unwrap();
     let end = edited.find("## Bookmarks").unwrap();
@@ -1885,7 +1891,7 @@ fn saving_tasks_updates_only_the_actions_of_the_note_and_keeps_the_users_edits()
     // A note whose actions heading was renamed is left alone and the error says why.
     let renamed = updated.replace("## Action Items & Findings", "## Our actions");
     fs::write(&path, &renamed).unwrap();
-    let err = super::notes::update_saved_tasks(&session, &rec, &path).unwrap_err();
+    let err = super::notes::update_saved_tasks(&session, &rec, &path, &cfg).unwrap_err();
     assert!(
         format!("{err:#}").contains("is gone although that section had content"),
         "{err:#}"

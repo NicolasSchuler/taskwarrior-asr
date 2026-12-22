@@ -125,7 +125,7 @@ pub fn clean_task_text(raw: &str) -> Cow<'_, str> {
 }
 
 /// After `ESC`: skip the rest of the sequence it starts, if it is one.
-fn skip_escape_sequence(chars: &mut Peekable<Chars<'_>>) {
+pub(crate) fn skip_escape_sequence(chars: &mut Peekable<Chars<'_>>) {
     match chars.peek() {
         Some('[') => {
             chars.next();
@@ -155,7 +155,7 @@ fn skip_escape_sequence(chars: &mut Peekable<Chars<'_>>) {
 
 /// After the CSI introducer: parameter and intermediate bytes, then one final byte. Stops early
 /// at anything else, so a malformed sequence cannot swallow the text after it.
-fn skip_csi(chars: &mut Peekable<Chars<'_>>) {
+pub(crate) fn skip_csi(chars: &mut Peekable<Chars<'_>>) {
     while chars
         .next_if(|c| ('\u{20}'..='\u{3f}').contains(c))
         .is_some()
@@ -165,7 +165,7 @@ fn skip_csi(chars: &mut Peekable<Chars<'_>>) {
 
 /// After an OSC, DCS, SOS, PM or APC introducer: everything up to BEL or the string terminator
 /// (`ESC \` or U+009C), or to the end of the text when it is unterminated.
-fn skip_string(chars: &mut Peekable<Chars<'_>>) {
+pub(crate) fn skip_string(chars: &mut Peekable<Chars<'_>>) {
     while let Some(c) = chars.next() {
         match c {
             '\u{07}' | '\u{9c}' => return,

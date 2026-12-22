@@ -58,7 +58,11 @@ while IFS= read -r line; do
   original_keychains+=("${line//\"/}")
 done < <(security list-keychains -d user)
 cleanup() {
-  security list-keychains -d user -s "${original_keychains[@]}" >/dev/null 2>&1 || true
+  if [[ ${#original_keychains[@]} -gt 0 ]]; then
+    security list-keychains -d user -s "${original_keychains[@]}" >/dev/null 2>&1 || true
+  else
+    security list-keychains -d user -s >/dev/null 2>&1 || true
+  fi
   security delete-keychain "${keychain}" >/dev/null 2>&1 || true
   rm -rf "${work}"
 }
@@ -74,7 +78,11 @@ security import "${work}/certificate.p12" -k "${keychain}" \
   -P "${APPLE_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple: -s -k "${keychain_password}" \
   "${keychain}" >/dev/null
-security list-keychains -d user -s "${keychain}" "${original_keychains[@]}"
+if [[ ${#original_keychains[@]} -gt 0 ]]; then
+  security list-keychains -d user -s "${keychain}" "${original_keychains[@]}"
+else
+  security list-keychains -d user -s "${keychain}"
+fi
 
 index=0
 for binary in "$@"; do

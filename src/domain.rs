@@ -11,13 +11,13 @@ mod values;
 pub use links::IssueLink;
 pub(crate) use task::tw_utc;
 pub use task::{TW_UTC_FORMAT, TwAnnotation, TwTask, parse_tw_utc, tw_timestamp_to_local_iso};
-pub(crate) use values::is_bidi_control;
 #[cfg(test)]
 pub(crate) use values::normalize_due_in_tz;
 pub use values::{
     DEFAULT_WAIT_TIME, InputError, clean_task_text, normalize_due, parse_time_of_day,
     sanitize_project, sanitize_tag, validate_task_identifier,
 };
+pub(crate) use values::{is_bidi_control, skip_csi, skip_escape_sequence, skip_string};
 
 /// What a structured item does. Parsed from LLM output, `$EDITOR` drafts, MCP input and
 /// `failed/*.items.json`, and serialized in lowercase (`"todo"`, `"finding"`, ...). `"done"` is

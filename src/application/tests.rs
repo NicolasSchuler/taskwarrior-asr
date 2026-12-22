@@ -1693,7 +1693,7 @@ fn editor_rejects_unusable_projects_and_distinguishes_cleared_dates() {
 fn a_first_recording_needs_a_speech_to_text_server_that_answers() {
     use super::capture::check_speech_to_text_is_set_up;
     let mut cfg = Config::default();
-    cfg.asr.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.asr.base_url = crate::test_net::unreachable_url();
     let err = check_speech_to_text_is_set_up(&cfg, false).unwrap_err();
     assert!(
         format!("{err:#}").contains("did not start recording"),
@@ -1753,6 +1753,7 @@ async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed(
         &harness.origin.failed_meta(CaptureStage::Processing),
         raw_tone(0.0),
         false,
+        true,
         &mut metrics,
     )
     .await
@@ -1767,6 +1768,7 @@ async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed(
         &harness.origin.failed_meta(CaptureStage::Processing),
         raw_tone(0.2),
         false,
+        true,
         &mut metrics,
     )
     .await
@@ -1786,6 +1788,7 @@ async fn a_recording_is_kept_before_transcription_and_a_stop_moves_it_to_failed(
         &harness.origin.failed_meta(CaptureStage::Processing),
         raw_tone(0.2),
         false,
+        true,
         &mut metrics,
     )
     .await

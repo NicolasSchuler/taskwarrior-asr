@@ -43,9 +43,12 @@ pub(crate) enum ClipboardError {
     Empty,
 }
 
+/// Prefix of the clipboard annotation on each new task.
+pub(crate) const PREFIX: &str = "clipboard: ";
+
 /// The annotation the clipboard `text` becomes on each new task.
 pub(crate) fn annotation(text: &str) -> String {
-    format!("clipboard: {text}")
+    format!("{PREFIX}{text}")
 }
 
 /// The clipboard's text, cleaned and cut to [`MAX_CHARS`].

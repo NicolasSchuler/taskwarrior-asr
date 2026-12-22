@@ -2,8 +2,8 @@
 //! as "Laura".
 //!
 //! They live in `spellings.json` in the state directory (mode `0600`, written under
-//! `spellings.lock`) and are added only by an explicit `taskvoice spellings add`; Review only
-//! suggests that command. [`crate::context::resolve_context`] adds the ones that apply to the
+//! `spellings.lock`), added via `taskvoice spellings add` or Review's `m` key.
+//! [`crate::context::resolve_context`] adds the ones that apply to the
 //! capture's project to its vocabulary, so they reach the speech-to-text prompt and the LLM like
 //! the `vocabulary` setting, unless `behavior.remember_spellings` is off. A spelling remembered
 //! for a project applies in that project and its subprojects (`paper` covers `paper.ablation`);
@@ -58,6 +58,12 @@ impl Spelling {
             }
             (Some(_), None) => false,
         }
+    }
+
+    /// Whether this entry matches `spelling`, ignoring case and extra whitespace.
+    pub fn matches_spelling(&self, spelling: &str) -> bool {
+        let normalized = spelling.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.spelling.to_lowercase() == normalized.to_lowercase()
     }
 
     fn same_entry(&self, spelling: &str, project: Option<&str>) -> bool {

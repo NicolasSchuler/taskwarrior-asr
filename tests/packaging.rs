@@ -14,16 +14,23 @@ use support::IsolatedEnv;
 /// Every visible top-level command, as `taskvoice --help` lists it.
 const COMMANDS: &[&str] = &[
     "init",
+    "try",
     "doctor",
+    "config",
+    "trust",
     "record",
     "text",
     "meeting",
     "add",
     "note",
     "toggle",
+    "inbox",
+    "import",
     "today",
     "triage",
     "done",
+    "pause",
+    "resume",
     "undo",
     "retry",
     "ask",
@@ -33,6 +40,8 @@ const COMMANDS: &[&str] = &[
     "standup",
     "perf",
     "context",
+    "spellings",
+    "harvest",
     "mcp",
     "install",
     "completions",
@@ -82,10 +91,19 @@ fn completions_for_every_shell_need_no_config_and_list_every_visible_command() {
         for flag in ["no-project", "instructions", "lock-project"] {
             assert!(script.contains(flag), "{shell}: `--{flag}` missing");
         }
-        assert!(
-            !script.contains("capture-worker"),
-            "{shell} offers the internal hotkey worker"
-        );
+        for hidden in [
+            "capture-worker",
+            "_try-tour",
+            "subcmd___harvest",
+            " _harvest",
+            "'_harvest'",
+            "\"_harvest\"",
+        ] {
+            assert!(
+                !script.contains(hidden),
+                "{shell} offers the internal command `{hidden}`"
+            );
+        }
     }
     assert!(!env.state_dir.exists(), "completions created the state dir");
 
@@ -186,7 +204,9 @@ fn man_prints_the_main_page_or_writes_one_page_per_command() {
             "`{command}` missing from SUBCOMMANDS"
         );
     }
-    assert!(!page.contains("capture\\-worker"), "{page}");
+    for hidden in ["capture\\-worker", "_harvest", "_try\\-tour"] {
+        assert!(!page.contains(hidden), "{page}");
+    }
     // The environment variable is named, never its value.
     assert!(page.contains("TASKVOICE_CONFIG"), "{page}");
     assert!(!page.contains(&env.config_path.display().to_string()));

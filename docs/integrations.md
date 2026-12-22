@@ -76,7 +76,7 @@ To react at once instead of polling, set `behavior.on_event` in [your config fil
 | `TASKVOICE_EVENT` | `recording_started`, `recording_stopped`, `committed`, `failed` or `queued` |
 | `TASKVOICE_PROJECT` | The capture's project, empty when it has none |
 | `TASKVOICE_COUNT` | How many changes were committed, or for `queued` how many proposals wait (0 when the words are not structured yet) or how many recordings an import queued; empty for the other events |
-| `TASKVOICE_SOURCE` | `hotkey`, `voice` (`taskvoice` or `record`), `text`, `retry`, `inbox` or `import` |
+| `TASKVOICE_SOURCE` | `hotkey`, `voice` (`taskvoice` or `record`), `text`, `retry`, `inbox`, `import` or `agent` |
 
 ```toml
 [behavior]

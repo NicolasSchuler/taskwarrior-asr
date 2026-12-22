@@ -116,6 +116,8 @@ pub(crate) fn run_saved_items_flow(
             audio_stages: false,
             extras: ReviewExtras {
                 proposed_from: source_annotation.and_then(|note| note.strip_prefix(SOURCE_NOTE)),
+                clipboard: source_annotation
+                    .and_then(|note| note.strip_prefix(super::clipboard::PREFIX)),
                 leaving: source.leaving(),
                 ..ReviewExtras::default()
             },

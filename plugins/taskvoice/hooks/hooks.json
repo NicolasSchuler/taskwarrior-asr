@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "taskvoice context --findings-limit 10 2>/dev/null || true",
+            "command": "taskvoice context --repo-only --limit 30 --findings-limit 10 2>/dev/null || true",
             "timeout": 15
           }
         ]

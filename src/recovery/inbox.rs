@@ -182,9 +182,12 @@ pub(crate) fn publish_staged(staged: &Path) -> io::Result<PathBuf> {
     let entry = published_path(staged)?;
     let staged_meta = meta_path_for(staged);
     if staged_meta.exists() {
-        fs::rename(&staged_meta, meta_path_for(&entry))?;
+        let entry_meta = meta_path_for(&entry);
+        fs::rename(&staged_meta, &entry_meta)?;
+        crate::state::sync_parent_dir(&entry_meta);
     }
     fs::rename(staged, &entry)?;
+    crate::state::sync_parent_dir(&entry);
     Ok(entry)
 }
 

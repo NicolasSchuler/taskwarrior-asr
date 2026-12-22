@@ -186,6 +186,10 @@ pub struct MeetingRecord {
     /// field existed) keeps the audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_audio: Option<bool>,
+    /// Speaker-diarization mode used when the meeting was captured (`--speakers` or
+    /// `meeting.speakers`), so `meeting reprocess` keeps the same mode on retried chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speakers: Option<crate::config::SpeakerLabels>,
     /// Repository root, or the working directory outside a repository, where the meeting was
     /// created. `reprocess` resolves context there when it still exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -272,6 +272,8 @@ fn move_capture_to_failed(
         let _ = fs::remove_file(meta_path_for(&target));
         return Err(err);
     }
+    // Persist the new directory entry in `failed/` before retiring the in-flight copy.
+    crate::state::sync_parent_dir(&target);
     // The artefact is safe in `failed/`; a later pass deletes whatever this leaves behind.
     let _ = retire(dir);
     Ok(Some(match extension {

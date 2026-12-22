@@ -122,17 +122,26 @@ pub(crate) async fn run_inbox_flow(
     args: &InboxArgs,
 ) -> anyhow::Result<()> {
     let CaptureOutput { mode, ui, .. } = output;
-    if args.list || (mode.json && !args.drop && args.name.is_none()) {
+    let named = args
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    if args.list || (mode.json && !args.drop && named.is_none()) {
         return list_inbox(request.state_dir, output);
     }
     if args.drop {
         return drop_entry(request.state_dir, args, output);
     }
     if (mode.yes || mode.json || !ui.can_prompt)
-        && select_entry(request.state_dir, args.name.as_deref())?.is_none()
+        && select_entry(request.state_dir, named)?.is_none()
     {
         // Nothing to review, so what Review needs does not matter.
-        writeln!(io::stdout().lock(), "The inbox is empty.")?;
+        if mode.json {
+            writeln!(io::stdout().lock(), "[]")?;
+        } else {
+            writeln!(io::stdout().lock(), "The inbox is empty.")?;
+        }
         return Ok(());
     }
     if mode.yes {
@@ -386,7 +395,16 @@ fn drop_entry(state_dir: &Path, args: &InboxArgs, output: CaptureOutput) -> anyh
         return Err(crate::shutdown::stopped_by_signal_error());
     }
     let Some(path) = select_entry(state_dir, args.name.as_deref())? else {
-        writeln!(io::stdout().lock(), "The inbox is empty.")?;
+        let mut out = io::stdout().lock();
+        if mode.json {
+            writeln!(
+                out,
+                "{}",
+                crate::text::to_json_pretty(&json!({ "dropped": null }))?
+            )?;
+        } else {
+            writeln!(out, "The inbox is empty.")?;
+        }
         return Ok(());
     };
     let name = sanitize_display_text(&entry_name(&path));

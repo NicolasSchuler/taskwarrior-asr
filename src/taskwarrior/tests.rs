@@ -1404,9 +1404,11 @@ fn the_configuration_file_is_found_where_taskwarrior_looks() {
     let elsewhere = home.join("xdg");
     assert_eq!(find(None, os(&elsewhere)), Some(default.clone()));
     fs::write(&default, "").unwrap();
-    assert_eq!(find(None, None), Some(default));
-    assert_eq!(find(os(&own), None), Some(own));
-    assert_eq!(find(Some("~/own-taskrc".into()), None), None);
+    assert_eq!(find(None, None), Some(default.clone()));
+    assert_eq!(find(os(&own), None), Some(own.clone()));
+    assert_eq!(find(Some("~/own-taskrc".into()), None), Some(own));
+    assert_eq!(find(Some("".into()), None), Some(default));
+    assert_eq!(find(Some("~other/own-taskrc".into()), None), None);
     assert_eq!(process::find_rc_file(None, None, None), None);
 }
 

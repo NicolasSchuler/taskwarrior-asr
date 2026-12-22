@@ -169,15 +169,18 @@ scene() {
   cat >"$dir/scene.sh" <<EOF
 set -e
 export TMPDIR="$dir"
-for v in \$(env | sed -n 's/^\(TASKVOICE_[A-Z_]*\)=.*/\1/p'); do unset "\$v"; done
+for v in \$(env | sed -n 's/^\(TASKVOICE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "\$v"; done
 unset OPENAI_API_KEY ANTHROPIC_API_KEY GROQ_API_KEY
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
+unset CODEX_HOME COPILOT_HOME CLAUDE_PROJECT_DIR
+export HOME="$dir/home" XDG_CONFIG_HOME="$dir/home/.config"
+export XDG_STATE_HOME="$dir/home/.local/state" XDG_DATA_HOME="$dir/home/.local/share"
+export XDG_CACHE_HOME="$dir/home/.cache"
+mkdir -p "\$XDG_CONFIG_HOME" "\$XDG_STATE_HOME" "\$XDG_DATA_HOME" "\$XDG_CACHE_HOME"
 export PATH="$(dirname "$TV_BIN"):\$PATH"
 source "$ROOT/demo/sandbox.sh" >/dev/null
 # Quiet Taskwarrior's own notices (overrides, the release-news reminder) in \`task list\`.
 printf 'verbose=blank,label,footnote,affected,new-id\nnews.version=%s\n' "\$(task --version)" >>"\$TASKRC"
-export HOME="\$TASKVOICE_SANDBOX/home" XDG_CONFIG_HOME="\$TASKVOICE_SANDBOX/home/.config"
-export XDG_STATE_HOME="\$TASKVOICE_SANDBOX/home/.local/state" XDG_DATA_HOME="\$TASKVOICE_SANDBOX/home/.local/share"
-mkdir -p "\$XDG_CONFIG_HOME"
 export TASKVOICE_CONFIG="\$TASKVOICE_SANDBOX/config.toml" TASKVOICE_DOCTOR_SKIP_MIC=1
 cat >"\$TASKVOICE_CONFIG" <<CFG
 [asr]

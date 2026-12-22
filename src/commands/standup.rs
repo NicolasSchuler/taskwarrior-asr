@@ -55,13 +55,22 @@ fn completed_day(task: &TwTask) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(iso.get(..10)?, "%Y-%m-%d").ok()
 }
 
-/// The start of `day` in local time, as a UTC instant.
+/// The earliest existing instant of `day` in local time, as a UTC instant. Steps past a midnight
+/// spring-forward DST gap (`00:00 -> 01:00`, as in America/Santiago or Africa/Cairo) instead of
+/// failing.
 fn local_midnight(day: NaiveDate) -> anyhow::Result<DateTime<Utc>> {
-    let midnight = day
-        .and_hms_opt(0, 0, 0)
-        .and_then(|t| Local.from_local_datetime(&t).earliest())
-        .ok_or_else(|| anyhow::anyhow!("the start of {day} does not exist in local time"))?;
-    Ok(midnight.with_timezone(&Utc))
+    start_of_day_in(day, &Local)
+}
+
+fn start_of_day_in<Tz: TimeZone>(day: NaiveDate, tz: &Tz) -> anyhow::Result<DateTime<Utc>> {
+    for minutes in 0..(4 * 60) {
+        if let Some(t) = day.and_hms_opt(minutes / 60, minutes % 60, 0)
+            && let Some(local) = tz.from_local_datetime(&t).earliest()
+        {
+            return Ok(local.with_timezone(&Utc));
+        }
+    }
+    anyhow::bail!("the start of {day} does not exist in local time")
 }
 
 /// The ready tasks waiting on another open task, with those tasks: `open` holds the scope's

@@ -60,10 +60,20 @@ impl SseEvents {
     }
 }
 
+/// Deserialize `null` or missing values as `T::default()`, since OpenAI-compatible gateways
+/// sometimes emit `"choices": null` or `"delta": null` on trailing usage/finish events.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// One event of a streamed chat completion. Only the first choice is read.
 #[derive(Debug, Deserialize)]
 pub(super) struct StreamChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub choices: Vec<StreamChoice>,
     #[serde(default)]
     pub usage: Option<TokenUsage>,
@@ -74,7 +84,7 @@ pub(super) struct StreamChunk {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct StreamChoice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub delta: StreamDelta,
     /// Set on the last piece of the answer (`stop`, `length`).
     #[serde(default)]

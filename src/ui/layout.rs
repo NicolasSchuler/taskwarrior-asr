@@ -73,7 +73,9 @@ pub fn sanitize_frame_line(line: &str) -> String {
                 }
                 _ => {}
             }
-        } else if matches!(c, '\r' | '\n' | '\t') {
+        } else if crate::text::is_bidi_control(c) {
+            continue;
+        } else if matches!(c, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
             out.push(' ');
         } else if !c.is_control() {
             out.push(c);

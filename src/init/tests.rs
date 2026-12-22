@@ -505,3 +505,31 @@ async fn a_blank_answer_keeps_saved_urls_and_keys_without_echoing_them() {
         assert!(!out.contains(sensitive), "{out}");
     }
 }
+
+#[tokio::test]
+async fn backing_out_of_voice_to_agents_only_does_not_save_abandoned_changes() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let mut original = Config::default();
+    original.llm.model = "keep-model".into();
+    original.save_to_file(&config).unwrap();
+
+    // Existing config -> keep updating (y), mode 1 (Voice), pick Custom LLM (LLM_OTHER + 1),
+    // enter a new URL, then Esc back twice to mode selection, choose mode 3 (Agents only), save.
+    let other = LLM_OTHER + 1;
+    let script = format!("y\n1\n{other}\nhttp://127.0.0.1:9999/v1\n{ESC}{ESC}{ESC}3\n\n\n");
+    let (result, _out) = run_scripted(&config, &environment(&tmp, false), &script).await;
+    result.unwrap();
+    let saved = Config::load_from_file(&config).unwrap();
+    assert_eq!(saved.llm.base_url, original.llm.base_url);
+    assert_eq!(saved.llm.model, "keep-model");
+}
+
+#[test]
+fn mistral_preset_disables_send_prompt() {
+    let mistral = crate::init::servers::PRESETS
+        .iter()
+        .find(|p| p.label == "Mistral")
+        .expect("Mistral preset");
+    assert!(!mistral.send_prompt);
+}

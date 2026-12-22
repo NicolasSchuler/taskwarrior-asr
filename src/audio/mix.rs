@@ -168,6 +168,8 @@ pub(crate) struct Mixer {
     /// Read position in the system buffer, in system samples.
     pos: f64,
     target: usize,
+    base_target: usize,
+    max_target: usize,
     /// The buffer reached the target since it last ran dry.
     mixing: bool,
 }
@@ -183,10 +185,13 @@ pub(crate) struct MixStats {
 
 impl Mixer {
     pub(crate) fn new(system_rate: u32, microphone_rate: u32) -> Self {
+        let base = target_samples(system_rate.max(1));
         Self {
             ratio: f64::from(system_rate.max(1)) / f64::from(microphone_rate.max(1)),
             pos: 0.0,
-            target: target_samples(system_rate.max(1)),
+            target: base,
+            base_target: base,
+            max_target: HIGH_WATER * base,
             mixing: false,
         }
     }
@@ -195,7 +200,18 @@ impl Mixer {
     /// the microphone rate) and remove what was used from `system`.
     pub(crate) fn mix(&mut self, mic: &mut [f32], system: &mut VecDeque<f32>) -> MixStats {
         let mut stats = MixStats::default();
-        if system.len() >= HIGH_WATER * self.target {
+        // Grow target dynamically when the audio backend delivers callback periods larger than
+        // half `TARGET_SECS` (e.g. 200 ms ALSA/PulseAudio periods), so steady-state buffer depth
+        // before mixing holds one full callback plus the jitter margin without pitch drift.
+        let block_sys = (mic.len() as f64 * self.ratio).ceil() as usize;
+        if block_sys > self.base_target / 2 {
+            let needed = block_sys + self.base_target;
+            if needed > self.target {
+                self.target = needed.min(self.max_target);
+            }
+        }
+        let high_water = (HIGH_WATER * self.base_target).max(self.target * 2);
+        if system.len() >= high_water {
             stats.dropped = system.len() - self.target;
             system.drain(..stats.dropped);
             self.pos = 0.0;
@@ -217,8 +233,17 @@ impl Mixer {
                 self.mixing = false;
                 break;
             }
-            let frac = (self.pos - at as f64) as f32;
-            let played = system[at] * (1.0 - frac) + system[at + 1] * frac;
+            let played = if step > 1.5 {
+                // Boxcar low-pass average over spanned samples to suppress aliasing when
+                // downsampling (e.g. 48 kHz system audio into an 8 or 16 kHz HFP mic).
+                let end = ((self.pos + step) as usize).min(system.len() - 1);
+                let count = (end - at + 1) as f32;
+                let sum: f32 = (at..=end).map(|i| system[i]).sum();
+                sum / count
+            } else {
+                let frac = (self.pos - at as f64) as f32;
+                system[at] * (1.0 - frac) + system[at + 1] * frac
+            };
             *sample = (*sample + played).clamp(-1.0, 1.0);
             self.pos += step;
         }
@@ -591,5 +616,29 @@ mod tests {
         let mut mic = vec![0.9_f32; 160];
         mixer.mix(&mut mic, &mut system);
         assert!(mic.iter().all(|&s| s == 1.0));
+    }
+
+    #[test]
+    fn large_200ms_callback_blocks_keep_mixing_without_running_dry() {
+        // 48 kHz system -> 16 kHz mic (3x downsampling with boxcar anti-aliasing) in 200 ms blocks.
+        let mut mixer = Mixer::new(48_000, 16_000);
+        let mut system: VecDeque<f32> = VecDeque::new();
+        let mut out = Vec::new();
+        // Run 40s (200 blocks) so the proportional clock loop settles cleanly to `target`.
+        for block in 0..200 {
+            let sys = sine(600.0, 48_000.0, block * 9_600, 9_600, 1, 0.4);
+            system.extend(sys.into_iter().map(i16_to_f32));
+            let mut mic = vec![0.0_f32; 3_200];
+            let stats = mixer.mix(&mut mic, &mut system);
+            if block >= 2 {
+                assert!(!stats.ran_dry, "block {block} ran dry");
+                assert_eq!(stats.dropped, 0, "block {block} dropped audio");
+            }
+            out.extend(mic);
+        }
+        assert!(out.iter().all(|s| s.is_finite()));
+        let tail = &out[out.len() - 16_000 * 5..];
+        let level = tone(tail, 16_000.0, 600.0);
+        assert!((level - 0.4).abs() < 0.04, "tone={level}");
     }
 }

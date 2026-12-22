@@ -28,8 +28,8 @@ use crate::http::{MIN_TIMEOUT_SECS, is_http_address};
 
 mod pass_through;
 
-use pass_through::{PassThrough, parse_field_value, pass_through_warnings};
-pub(crate) use pass_through::{extra_form_fields, merge_extra_body};
+pub(crate) use pass_through::{PassThrough, extra_form_fields, merge_extra_body};
+use pass_through::{parse_field_value, pass_through_warnings};
 
 pub use crate::state::write_private_file_atomic;
 
@@ -710,19 +710,47 @@ pub(crate) fn replace_provider_url(
 
 /// Minimum supported sample rate (Hz) to prevent degenerate DSP/chunking math.
 pub const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000;
+/// Minimum non-zero silence-stop window (seconds); 0 disables silence stop.
+pub const MIN_SILENCE_STOP_SECS: u64 = 2;
+/// Minimum meeting audio chunk length (seconds).
+pub const MIN_MEETING_CHUNK_SECS: u64 = 15;
+/// Maximum meeting chunks transcribed concurrently.
+pub const MAX_MEETING_ASR_CONCURRENCY: usize = 8;
 
-/// A setting whose value was below the least that works and was raised to it
+/// Whether a setting was raised to its minimum or lowered to its maximum by [`Config::normalize`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    AtLeast(u64),
+    AtMost(u64),
+}
+
+/// A setting whose value was outside the supported range and was clamped to it
 /// ([`Config::normalize`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Raised {
     pub setting: &'static str,
-    pub least: u64,
+    pub bound: Bound,
 }
 
 impl Raised {
     fn warning(self) -> String {
-        let Self { setting, least } = self;
-        format!("`{setting}` is below {least}, the least it can be, so {least} is used")
+        let Self { setting, bound } = self;
+        match bound {
+            Bound::AtLeast(least) => {
+                format!("`{setting}` is below {least}, the least it can be, so {least} is used")
+            }
+            Bound::AtMost(most) => {
+                format!("`{setting}` is above {most}, the most it can be, so {most} is used")
+            }
+        }
+    }
+
+    fn setting_error(self) -> String {
+        let Self { setting, bound } = self;
+        match bound {
+            Bound::AtLeast(least) => format!("`{setting}` must be {least} or more"),
+            Bound::AtMost(most) => format!("`{setting}` must be {most} or less"),
+        }
     }
 }
 
@@ -824,6 +852,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
 /// as unset).
 pub const CLEAR_ON_BLANK_ENV_VARS: &[&str] = &[
     "TASKVOICE_INBOX_TAG",
+    "TASKVOICE_LLM_EMBEDDING_MODEL",
     "TASKVOICE_LLM_INSTRUCTIONS",
     "TASKVOICE_MEETING_DIR",
 ];
@@ -1447,9 +1476,8 @@ impl Config {
         }
     }
 
-    /// Raise values below the least that works to it, so that the settings say what is in effect:
-    /// a server timeout below [`MIN_TIMEOUT_SECS`], and a sample rate below
-    /// [`MIN_AUDIO_SAMPLE_RATE`] (0 means the default rate and stays). Returns what was raised.
+    /// Clamp values outside the range that works to their effective bounds, so that `config get`
+    /// and loaded settings say what is in effect. Returns every adjustment made.
     pub fn normalize(&mut self) -> Vec<Raised> {
         let mut raised = Vec::new();
         for (setting, secs) in [
@@ -1460,7 +1488,7 @@ impl Config {
                 *secs = MIN_TIMEOUT_SECS;
                 raised.push(Raised {
                     setting,
-                    least: MIN_TIMEOUT_SECS,
+                    bound: Bound::AtLeast(MIN_TIMEOUT_SECS),
                 });
             }
         }
@@ -1468,26 +1496,68 @@ impl Config {
             self.audio.sample_rate = MIN_AUDIO_SAMPLE_RATE;
             raised.push(Raised {
                 setting: "audio.sample_rate",
-                least: u64::from(MIN_AUDIO_SAMPLE_RATE),
+                bound: Bound::AtLeast(u64::from(MIN_AUDIO_SAMPLE_RATE)),
+            });
+        }
+        if (1..MIN_SILENCE_STOP_SECS).contains(&self.audio.stop_after_silence_secs) {
+            self.audio.stop_after_silence_secs = MIN_SILENCE_STOP_SECS;
+            raised.push(Raised {
+                setting: "audio.stop_after_silence_secs",
+                bound: Bound::AtLeast(MIN_SILENCE_STOP_SECS),
+            });
+        }
+        if self.meeting.chunk_secs < MIN_MEETING_CHUNK_SECS {
+            self.meeting.chunk_secs = MIN_MEETING_CHUNK_SECS;
+            raised.push(Raised {
+                setting: "meeting.chunk_secs",
+                bound: Bound::AtLeast(MIN_MEETING_CHUNK_SECS),
+            });
+        }
+        if self.meeting.asr_concurrency < 1 {
+            self.meeting.asr_concurrency = 1;
+            raised.push(Raised {
+                setting: "meeting.asr_concurrency",
+                bound: Bound::AtLeast(1),
+            });
+        } else if self.meeting.asr_concurrency > MAX_MEETING_ASR_CONCURRENCY {
+            self.meeting.asr_concurrency = MAX_MEETING_ASR_CONCURRENCY;
+            raised.push(Raised {
+                setting: "meeting.asr_concurrency",
+                bound: Bound::AtMost(MAX_MEETING_ASR_CONCURRENCY as u64),
+            });
+        }
+        if self.ask.context_chars < MIN_ASK_CONTEXT_CHARS {
+            self.ask.context_chars = MIN_ASK_CONTEXT_CHARS;
+            raised.push(Raised {
+                setting: "ask.context_chars",
+                bound: Bound::AtLeast(MIN_ASK_CONTEXT_CHARS),
+            });
+        }
+        if self.agents.harvest_max_chars < MIN_HARVEST_CHARS {
+            self.agents.harvest_max_chars = MIN_HARVEST_CHARS;
+            raised.push(Raised {
+                setting: "agents.harvest_max_chars",
+                bound: Bound::AtLeast(MIN_HARVEST_CHARS),
+            });
+        } else if self.agents.harvest_max_chars > MAX_HARVEST_CHARS {
+            self.agents.harvest_max_chars = MAX_HARVEST_CHARS;
+            raised.push(Raised {
+                setting: "agents.harvest_max_chars",
+                bound: Bound::AtMost(MAX_HARVEST_CHARS),
             });
         }
         raised
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        }
         // Never fall back to an empty body: that would atomically replace the user's config.
         let body = toml::to_string_pretty(self).map_err(|e| ConfigError::WriteFailed {
             path: path.to_path_buf(),
             source: std::io::Error::other(format!("could not serialize config: {e}")),
         })?;
-        // Always write config.toml with owner-only `0600` permissions so credentials or
-        // private endpoints/vocabulary are never world-readable; through a link, as `save` does.
+        // Always write config.toml with owner-only `0600` permissions (and `0700` for newly
+        // created parent directories) so credentials or private endpoints/vocabulary are never
+        // world-readable; through a link, as `save` does.
         crate::state::resolve_link(path)
             .and_then(|target| write_private_file_atomic(&target, body.as_bytes(), true))
             .map_err(|source| ConfigError::WriteFailed {
@@ -1699,7 +1769,7 @@ impl EnvOverrides<'_> {
         set(&mut behavior.notify, self.flag("TASKVOICE_NOTIFY"));
         set(
             &mut behavior.finding_tag,
-            (self.lookup)("TASKVOICE_FINDING_TAG").filter(|tag| !tag.trim().is_empty()),
+            self.text("TASKVOICE_FINDING_TAG"),
         );
         set(
             &mut behavior.annotate_transcript,
@@ -1953,14 +2023,6 @@ impl ConfigDocument {
                 path: self.path.clone(),
                 source,
             })?;
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
-                path: self.path.clone(),
-                source,
-            })?;
-        }
         write_private_file_atomic(&target, body.as_bytes(), true).map_err(|source| {
             ConfigError::WriteFailed {
                 path: self.path.clone(),
@@ -2286,6 +2348,12 @@ impl Config {
             let argv = parse_command(raw).ok_or_else(|| {
                 "`asr.command` must be a list of text in quotes, like [\"whisper-cli\", \"-f\", \"{file}\"], or words separated by spaces".to_string()
             })?;
+            if argv.is_empty() {
+                return Err(
+                    "give a value for `asr.command`, or use `taskvoice config unset asr.command` to return to its default"
+                        .to_string(),
+                );
+            }
             if let Some(problem) = asr_command_problem(&argv) {
                 return Err(format!("`asr.command` {problem}"));
             }
@@ -2296,6 +2364,12 @@ impl Config {
             let argv = parse_command(raw).ok_or_else(|| {
                 "`behavior.on_event` must be a list of text in quotes, like [\"sketchybar\", \"--trigger\", \"taskvoice\"], or words separated by spaces".to_string()
             })?;
+            if argv.is_empty() {
+                return Err(
+                    "give a value for `behavior.on_event`, or use `taskvoice config unset behavior.on_event` to return to its default"
+                        .to_string(),
+                );
+            }
             if argv
                 .first()
                 .is_some_and(|program| program.trim().is_empty())
@@ -2401,7 +2475,7 @@ impl Config {
             .try_into()
             .map_err(|_| expected())?;
         if let Some(raised) = next.normalize().first() {
-            return Err(format!("`{setting}` must be {} or more", raised.least));
+            return Err(raised.setting_error());
         }
 
         let cleared = clear_keys_of_moved_servers(self, &mut next);
@@ -2425,14 +2499,15 @@ impl Config {
                 "`{name}` holds one value per field: use `taskvoice config set {name}.FIELD VALUE`"
             ));
         };
+        let shown = pass_through::shown_name(field);
         if raw.trim().is_empty() {
             return Err(format!(
-                "give a value for `{name}.{field}`, or use `taskvoice config unset {name}.{field}` to remove it"
+                "give a value for `{name}.{shown}`, or use `taskvoice config unset {name}.{shown}` to remove it"
             ));
         }
         let value = parse_field_value(raw);
         if let Some(problem) = table.problem(field, &value) {
-            return Err(format!("`{name}.{field}` cannot be set: {problem}"));
+            return Err(format!("`{name}.{shown}` cannot be set: {problem}"));
         }
         table.fields_mut(self).insert(field.to_string(), value);
         Ok(())
@@ -2539,11 +2614,18 @@ fn unknown_setting_message(setting: &str, schema: &TomlSchema) -> String {
 }
 
 /// `name` as messages show it: what follows a `=` (`llm.api_key=KEY`, a value typed into the
-/// name) is left out.
+/// name) is left out, and a name that looks like a pasted key is replaced so it never leaks.
 fn shown_setting_name(name: &str) -> std::borrow::Cow<'_, str> {
+    fn safe_part(part: &str) -> &str {
+        if crate::text::secrets::holds_secret(part) {
+            "(a name that looks like a key)"
+        } else {
+            part
+        }
+    }
     match name.split_once('=') {
-        Some((before, _)) => format!("{before}=…").into(),
-        None => name.into(),
+        Some((before, _)) => format!("{}=…", safe_part(before)).into(),
+        None => safe_part(name).into(),
     }
 }
 
@@ -2555,8 +2637,13 @@ fn name_with_value(setting: &str) -> Option<String> {
         .strip_suffix(".api_key")
         .map(|section| format!("; {}", store_key_hint(section)))
         .unwrap_or_default();
+    let shown = if crate::text::secrets::holds_secret(name) {
+        "(a name that looks like a key)"
+    } else {
+        name
+    };
     Some(format!(
-        "`{name}=…` is not a setting name: put the value after the name, separated by a space{key_hint}"
+        "`{shown}=…` is not a setting name: put the value after the name, separated by a space{key_hint}"
     ))
 }
 
@@ -3302,7 +3389,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bad-enum.toml");
         fs::write(&path, "[ui]\noverlay_exit = \"secret-bad-token\"\n").unwrap();
-        let err_msg = Config::load(Some(&path)).unwrap_err().to_string();
+        let err_msg = Config::load_with_env(Some(&path), |_| None)
+            .unwrap_err()
+            .to_string();
         assert!(
             !err_msg.contains("secret-bad-token"),
             "invalid enum value must not leak: {err_msg}"
@@ -3385,14 +3474,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let missing = dir.path().join("does-not-exist.toml");
         assert!(matches!(
-            Config::load(Some(&missing)).unwrap_err(),
+            Config::load_with_env(Some(&missing), |_| None).unwrap_err(),
             ConfigError::ReadFailed { .. }
         ));
 
         let broken = dir.path().join("broken.toml");
         fs::write(&broken, "[llm\nmodel = ").unwrap();
         assert!(matches!(
-            Config::load(Some(&broken)).unwrap_err(),
+            Config::load_with_env(Some(&broken), |_| None).unwrap_err(),
             ConfigError::ParseFailed { .. }
         ));
     }
@@ -3443,7 +3532,9 @@ mod tests {
             "[asr]\napi_key = \"sk-super-secret-leak-999\"\nbase_url = [\n",
         )
         .unwrap();
-        let err_msg = Config::load(Some(&path)).unwrap_err().to_string();
+        let err_msg = Config::load_with_env(Some(&path), |_| None)
+            .unwrap_err()
+            .to_string();
         assert!(
             !err_msg.contains("sk-super-secret-leak-999"),
             "parse error must never echo raw secret: {err_msg}"
@@ -3451,7 +3542,7 @@ mod tests {
 
         let low_sr = dir.path().join("low-sr.toml");
         fs::write(&low_sr, "[audio]\nsample_rate = 100\n").unwrap();
-        let loaded = Config::load(Some(&low_sr)).unwrap();
+        let loaded = Config::load_with_env(Some(&low_sr), |_| None).unwrap();
         assert_eq!(loaded.config.audio.sample_rate, MIN_AUDIO_SAMPLE_RATE);
     }
 
@@ -3469,7 +3560,9 @@ mod tests {
         for raw in cases {
             let path = dir.path().join("broken-secret-line.toml");
             fs::write(&path, raw).unwrap();
-            let err_msg = Config::load(Some(&path)).unwrap_err().to_string();
+            let err_msg = Config::load_with_env(Some(&path), |_| None)
+                .unwrap_err()
+                .to_string();
             assert!(
                 !err_msg.contains("sk-super-secret-leak-999"),
                 "parse error must never echo raw secret: {err_msg}"
@@ -3721,6 +3814,21 @@ mod tests {
         for var in CLEAR_ON_BLANK_ENV_VARS {
             assert!(listed.iter().any(|v| v == var), "{var}");
         }
+        // Exhaustively verify that `CLEAR_ON_BLANK_ENV_VARS` equals the exact set of variables
+        // whose blank value mutates a populated Config.
+        let mut clears_when_blank: Vec<&str> = SETTING_ENV_VARS
+            .iter()
+            .filter_map(|(_, var)| {
+                let mut cfg = Config::all_fields_exemplar();
+                let before = cfg.clone();
+                let _ = cfg.apply_env_with(|k| (k == *var).then(String::new));
+                (cfg != before).then_some(*var)
+            })
+            .collect();
+        clears_when_blank.sort();
+        let mut expected_clear: Vec<&str> = CLEAR_ON_BLANK_ENV_VARS.to_vec();
+        expected_clear.sort();
+        assert_eq!(clears_when_blank, expected_clear);
     }
 
     #[test]

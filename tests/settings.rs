@@ -1064,3 +1064,55 @@ fn a_changed_finding_tag_needs_a_new_approval_before_other_tasks_reach_the_brief
     run_in(&env, &repo, &["note", "third"]);
     assert!(notes().contains("Private diary entry"), "{}", notes());
 }
+
+#[test]
+fn trust_revoke_works_after_repo_deletion_and_config_set_guards_secrets_and_empty_commands() {
+    let env = env();
+
+    // Approve a temporary repo, delete the directory, and revoke by path.
+    let gone = env._tmp.path().join("ephemeral-repo");
+    fs::create_dir_all(&gone).unwrap();
+    fs::write(
+        gone.join(".taskvoice.toml"),
+        "instructions = \"Be brief\"\n",
+    )
+    .unwrap();
+    support::git::init_with_commit(&gone, "README.md", "# gone\n");
+    let (ok, _, stderr) = run(&env, &["--yes", "trust", gone.to_str().unwrap()]);
+    assert!(ok, "{stderr}");
+    fs::remove_dir_all(&gone).unwrap();
+
+    let (ok, stdout, stderr) = run(&env, &["trust", "--revoke", gone.to_str().unwrap()]);
+    assert!(ok, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Revoked"), "{stdout}");
+    let (ok, listed, _) = run(&env, &["--json", "trust", "--list"]);
+    assert!(ok);
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert!(
+        !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["file"].as_str().unwrap_or("").contains("ephemeral-repo")),
+        "{listed}"
+    );
+
+    // A key pasted in place of a setting name must never be echoed back.
+    let key = concat!("sk", "-proj-SECRETKEY0123456789abcdefghij");
+    let (ok, stdout, stderr) = run(&env, &["config", "set", key, "value"]);
+    assert!(!ok);
+    assert!(!stdout.contains(key) && !stderr.contains(key), "{stderr}");
+    assert!(stderr.contains("looks like a key"), "{stderr}");
+
+    // Empty asr.command / behavior.on_event are rejected, and pass-through tables reject `-`.
+    for args in [
+        &["config", "set", "asr.command", ""][..],
+        &["config", "set", "behavior.on_event", ""],
+        &["config", "set", "asr.extra_fields", "-"],
+        &["config", "set", "llm.extra_body", "-"],
+    ] {
+        let (ok, _, stderr) = run(&env, args);
+        assert!(!ok, "{args:?} unexpectedly succeeded");
+        assert!(!stderr.is_empty(), "{args:?}");
+    }
+}

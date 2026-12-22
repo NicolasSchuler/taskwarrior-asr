@@ -119,7 +119,7 @@ impl Prompter<'_> {
         default: usize,
     ) -> io::Result<Option<usize>> {
         let width = if self.terminal {
-            crossterm::terminal::size()
+            crate::tty::size()
                 .map(|(cols, _)| usize::from(cols))
                 .unwrap_or(80)
         } else {
@@ -157,7 +157,7 @@ impl Prompter<'_> {
     /// terminal's width (on a terminal; piped output keeps one line per message).
     pub fn say(&mut self, text: &str, paint: fn(bool, &str) -> String) -> io::Result<()> {
         let lines = if self.terminal {
-            let width = crossterm::terminal::size()
+            let width = crate::tty::size()
                 .map(|(cols, _)| usize::from(cols))
                 .unwrap_or(80);
             crate::ui::views::wrap_words(text, width.saturating_sub(4).max(20))
@@ -175,7 +175,7 @@ impl Prompter<'_> {
     pub fn say_row(&mut self, name: &str, value: &str) -> io::Result<()> {
         const INDENT: usize = 3 + 16;
         let lines = if self.terminal {
-            let width = crossterm::terminal::size()
+            let width = crate::tty::size()
                 .map(|(cols, _)| usize::from(cols))
                 .unwrap_or(80);
             crate::ui::views::wrap_words(value, width.saturating_sub(INDENT + 1).max(20))
@@ -224,7 +224,7 @@ fn read_terminal_line(out: &mut dyn Write, prompt: &str, hidden: bool) -> io::Re
     }
 
     let redraw = |out: &mut dyn Write, before: &str, after: &str| -> io::Result<()> {
-        let width = terminal::size()
+        let width = tty::size()
             .map(|(cols, _)| usize::from(cols))
             .unwrap_or(80)
             .max(1);

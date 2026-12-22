@@ -32,14 +32,51 @@ pub(crate) struct Turn {
     pub(crate) text: String,
 }
 
+/// Extract the newest messages from `jsonl` directly from the end of the file, stopping once
+/// `budget` characters are filled so older lines in a multi-megabyte transcript are neither
+/// parsed nor scanned for secrets.
+pub(crate) fn conversation_tail_from_jsonl(jsonl: &str, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0;
+    for line in jsonl.lines().rev() {
+        let Some(turn) = turn(line) else {
+            continue;
+        };
+        let label = match turn.speaker {
+            Speaker::User => "User: ",
+            Speaker::Agent => "Agent: ",
+        };
+        let paragraph = format!("{label}{}", turn.text);
+        let separator = if kept.is_empty() { 0 } else { 2 };
+        let length = paragraph.chars().count();
+        if used + separator + length <= budget {
+            used += separator + length;
+            kept.push(paragraph);
+            continue;
+        }
+        if kept.is_empty() {
+            let skip = length - budget;
+            kept.push(paragraph.chars().skip(skip).collect());
+        }
+        break;
+    }
+    kept.reverse();
+    kept.join("\n\n")
+}
+
 /// The messages in `jsonl`, oldest first. Lines that are not a message of the user or the agent,
 /// or hold nothing but tool traffic or inserted context, are skipped.
+#[cfg(test)]
 pub(crate) fn turns(jsonl: &str) -> Vec<Turn> {
     jsonl.lines().filter_map(turn).collect()
 }
 
 /// The newest `turns` as `User: …` and `Agent: …` paragraphs, oldest first, in at most `budget`
 /// characters. A newest message longer than the budget keeps its end.
+#[cfg(test)]
 pub(crate) fn conversation_tail(turns: &[Turn], budget: usize) -> String {
     let mut kept: Vec<String> = Vec::new();
     let mut used = 0;
@@ -83,8 +120,8 @@ fn turn(line: &str) -> Option<Turn> {
         "assistant" => Speaker::Agent,
         _ => return None,
     };
-    let text = match message.get("content")? {
-        Value::String(text) => clean(text),
+    let raw_text = match message.get("content")? {
+        Value::String(text) => strip_tagged_blocks(text).trim().to_string(),
         Value::Array(blocks) => blocks
             .iter()
             .filter(|block| {
@@ -94,40 +131,56 @@ fn turn(line: &str) -> Option<Turn> {
                 )
             })
             .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .map(clean)
+            .map(|text| strip_tagged_blocks(text).trim().to_string())
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
         _ => return None,
     };
+    let text = secrets::redact(&raw_text);
     (!text.is_empty()).then_some(Turn { speaker, text })
 }
 
-/// `text` without the blocks an agent inserts (`<system-reminder>…</system-reminder>`,
-/// `<environment_context>…`, a slash command's `<command-name>…`), and with the secrets
-/// [`secrets::redact`] knows replaced.
-fn clean(text: &str) -> String {
-    secrets::redact(strip_tagged_blocks(text).trim())
-}
+/// Known wrapper tags injected by Claude Code and Codex transcripts. Limiting removal to these
+/// tags keeps ordinary HTML/JSX/XML discussed in coding sessions (`<div>`, `<details>`, etc.)
+/// intact while also stripping Codex's uppercase/spaced wrapper blocks in linear time.
+const AGENT_WRAPPER_TAGS: &[&str] = &[
+    "system-reminder",
+    "local-command-caveat",
+    "local-command-stdout",
+    "command-name",
+    "command-message",
+    "command-args",
+    "user-prompt-submit-hook",
+    "environment_context",
+    "user_instructions",
+    "turn_aborted",
+    "INSTRUCTIONS",
+    "permissions instructions",
+    "collaboration_mode",
+    "AGENTS.md",
+];
 
-/// `text` without each `<name>…</name>` block whose tag name is lowercase letters, digits, `-`
-/// and `_` (what agents insert; a block left open is kept).
+/// `text` without the known wrapper blocks an agent inserts (a block left open is kept).
 fn strip_tagged_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find('<') {
         let after = &rest[open + 1..];
-        let name_len = after
-            .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'))
-            .unwrap_or(after.len());
-        let close_tag = format!("</{}>", &after[..name_len]);
-        let block_end = (name_len > 0 && after[name_len..].starts_with('>'))
-            .then(|| after.find(&close_tag))
-            .flatten();
+        let matched = AGENT_WRAPPER_TAGS
+            .iter()
+            .find(|&&tag| after.starts_with(tag) && after[tag.len()..].starts_with('>'));
+        let block_end = matched.and_then(|&tag| {
+            let body_start = tag.len() + 1;
+            let close_tag = format!("</{tag}>");
+            after[body_start..]
+                .find(&close_tag)
+                .map(|pos| body_start + pos + close_tag.len())
+        });
         match block_end {
             Some(end) => {
                 out.push_str(&rest[..open]);
-                rest = &after[end + close_tag.len()..];
+                rest = &after[end..];
             }
             None => {
                 out.push_str(&rest[..=open]);
@@ -220,7 +273,7 @@ mod tests {
     fn values_that_look_like_keys_are_replaced_and_ordinary_words_kept() {
         // Key-like fixtures are assembled with `concat!` so that secret scanners run on this
         // public repository don't take them for real keys.
-        let text = clean(concat!(
+        let text = secrets::redact(&strip_tagged_blocks(concat!(
             "Use OPENAI_API_KEY=sk",
             "-proj-abcdefghijklmnopqrstuvwx1234 and \"api_key\": \"hunter2hunter2\" then\n",
             "password: correct-horse with token ghp",
@@ -233,7 +286,7 @@ mod tests {
             "a2V5LXdpdGgtbWFueS1jaGFy",
             "YWN0ZXJzLTEyMzQ1Njc4OTA and commit 3f2c1a9 of 0123456789abcdef0123456789abcdef01234567, ",
             "task 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d, https://example.com/a/very/long/path/that/is/not/a/key123456",
-        ));
+        )));
         for secret in [
             "sk-proj",
             "hunter2",

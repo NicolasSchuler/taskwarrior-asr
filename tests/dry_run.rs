@@ -497,3 +497,48 @@ async fn the_clipboard_note_is_previewed_and_refused_where_review_cannot_show_it
     assert_eq!(llm.received_requests().await.unwrap().len(), 1);
     assert_eq!(written(&env), before);
 }
+
+#[tokio::test]
+async fn dry_run_provider_failures_exit_nonzero_without_writing_any_state_files() {
+    if !task_installed() {
+        return;
+    }
+    let asr = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("asr broken"))
+        .mount(&asr)
+        .await;
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("llm broken"))
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(&format!("{}/v1", asr.uri()), &format!("{}/v1", llm.uri()));
+    let clip = env._tmp.path().join("clip.wav");
+    fs::write(&clip, encode_mono_wav_i16(&[0.0; 1600], 16_000).unwrap()).unwrap();
+    let before = written(&env);
+
+    for args in [
+        &["text", "--dry-run", "send the draft"][..],
+        &["text", "--dry-run", "--json", "send the draft"],
+        &["record", "--file", clip.to_str().unwrap(), "--dry-run"],
+        &[
+            "record",
+            "--file",
+            clip.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ],
+    ] {
+        let out = env.cmd().args(args).output().unwrap();
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}\n{stdout}\n{stderr}");
+        assert!(
+            !stderr.contains("asr broken") && !stderr.contains("llm broken"),
+            "{stderr}"
+        );
+    }
+    assert_eq!(written(&env), before);
+    assert!(env.failed_captures().is_empty());
+    assert!(!env.state_dir.join("perf.jsonl").exists());
+}

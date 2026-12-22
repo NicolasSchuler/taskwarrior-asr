@@ -59,7 +59,17 @@ impl LineEdit {
     pub fn with_limit(text: &str, limit: usize) -> Self {
         let text: String = text
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .filter_map(|c| {
+                if crate::text::is_bidi_control(c) {
+                    None
+                } else if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
+                    Some(' ')
+                } else if c.is_control() {
+                    None
+                } else {
+                    Some(c)
+                }
+            })
             .collect();
         Self {
             cursor: text.len(),
@@ -99,7 +109,12 @@ impl LineEdit {
             KeyCode::Backspace if alt => self.cut(self.word_start()..self.cursor),
             KeyCode::Backspace => self.cut(self.previous_boundary()..self.cursor),
             KeyCode::Delete => self.cut(self.cursor..self.next_boundary()),
-            KeyCode::Char(c) if !key.modifiers.intersects(SHORTCUT) && !c.is_control() => {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(SHORTCUT)
+                    && !c.is_control()
+                    && !crate::text::is_bidi_control(c)
+                    && !matches!(c, '\u{2028}' | '\u{2029}') =>
+            {
                 self.insert(c)
             }
             _ => LineEditKey::Ignored,
@@ -120,7 +135,27 @@ impl LineEdit {
         }
         self.cursor = range.start;
         self.text.replace_range(range, "");
+        // Deleting a character between two clusters can merge them (e.g. `🇺|x🇸` -> `🇺🇸` or
+        // `e|x\u{301}` -> `e\u{301}`), leaving `cursor` inside the merged grapheme; snap forward
+        // to the end of that merged cluster so `cursor` stays on a valid grapheme boundary.
+        self.cursor = self.snap_to_boundary(self.cursor);
         LineEditKey::Edited
+    }
+
+    fn snap_to_boundary(&self, at: usize) -> usize {
+        if at == 0 || at >= self.text.len() {
+            return at.min(self.text.len());
+        }
+        for (start, cluster) in self.text.grapheme_indices(true) {
+            let end = start + cluster.len();
+            if start == at {
+                return at;
+            }
+            if at < end {
+                return end;
+            }
+        }
+        self.text.len()
     }
 
     fn insert(&mut self, c: char) -> LineEditKey {
@@ -192,13 +227,13 @@ impl LineEdit {
         }
         for (index, cluster) in clusters.iter().enumerate().take(end).skip(start) {
             if index == at {
-                out.push_str(&cursor_on(cluster, color));
+                out.push_str(&cursor_on(cluster, color, false));
             } else {
                 out.push_str(cluster);
             }
         }
         if at == end {
-            out.push_str(&cursor_on(" ", color));
+            out.push_str(&cursor_on(" ", color, true));
         }
         if end < clusters.len() {
             out.push_str(&style::dim(color, "…"));
@@ -207,10 +242,10 @@ impl LineEdit {
     }
 }
 
-fn cursor_on(cluster: &str, color: bool) -> String {
+fn cursor_on(cluster: &str, color: bool, at_end: bool) -> String {
     if color {
         style::paint(true, "7", cluster)
-    } else if cluster == " " {
+    } else if at_end {
         "▏".to_string()
     } else {
         format!("▏{cluster}")
@@ -288,6 +323,16 @@ mod tests {
         let mut accent = LineEdit::new("e");
         typed(&mut accent, "\u{301}x");
         assert_eq!(accent.text(), "e\u{301}x");
+        // Deleting a character that merges two clusters keeps `cursor` on a grapheme boundary.
+        let mut flag = LineEdit::new("🇺x🇸");
+        flag.handle(&key(KeyCode::Left));
+        flag.handle(&key(KeyCode::Backspace));
+        assert_eq!(flag.text(), "🇺🇸");
+        typed(&mut flag, "!");
+        assert_eq!(flag.text(), "🇺🇸!");
+        // Bidi overrides and line separators never enter LineEdit.
+        let bidi = LineEdit::new("a\u{202e}b\u{2028}c");
+        assert_eq!(bidi.text(), "ab c");
     }
 
     #[test]

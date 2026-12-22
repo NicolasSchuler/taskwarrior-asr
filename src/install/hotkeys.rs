@@ -56,7 +56,7 @@ fn macos(exe: &str, sh: &str) -> String {
          # @raycast.title taskvoice\n\
          # @raycast.mode silent\n\
          # @raycast.argument1 {{ \"type\": \"text\", \"placeholder\": \"task (empty: record)\", \"optional\": true }}\n\
-         if [ -n \"$1\" ]; then exec {sh} add \"$1\"; else exec {sh} toggle; fi\n\
+         if [ -n \"$1\" ]; then exec {sh} add -- \"$1\"; else exec {sh} toggle; fi\n\
          \n# skhd or skhd.zig (same syntax) — ~/.skhdrc:\n\
          ctrl + alt + cmd - v : {sh} toggle\n\
          \n# Hammerspoon — ~/.hammerspoon/init.lua:\n\
@@ -76,12 +76,15 @@ fn macos(exe: &str, sh: &str) -> String {
 fn linux(sh: &str) -> String {
     let gnome = "org.gnome.settings-daemon.plugins.media-keys";
     let path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/taskvoice/";
+    // gsettings parses values as GVariant literals; wrap a valid double-quoted GVariant string
+    // literal inside POSIX single-quoted shell quoting so paths with spaces or `'` stay valid.
+    let gsettings_cmd = shell_word(&json_string(&format!("{sh} toggle")));
     format!(
         "\n## Linux — the suggested key is Super+Shift+V\n\
          \n# GNOME: Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → +,\n\
          # command `{sh} toggle`. Or with gsettings:\n\
          gsettings set {gnome}.custom-keybinding:{path} name 'taskvoice'\n\
-         gsettings set {gnome}.custom-keybinding:{path} command \"{sh} toggle\"\n\
+         gsettings set {gnome}.custom-keybinding:{path} command {gsettings_cmd}\n\
          gsettings set {gnome}.custom-keybinding:{path} binding '<Super><Shift>v'\n\
          # then add '{path}' to the list that\n\
          #   gsettings get {gnome} custom-keybindings\n\
@@ -158,7 +161,7 @@ mod tests {
             "{mac}"
         );
         assert!(
-            mac.contains(r#"exec /Users/me/.cargo/bin/taskvoice add "$1"; else"#),
+            mac.contains(r#"exec /Users/me/.cargo/bin/taskvoice add -- "$1"; else"#),
             "{mac}"
         );
         assert!(!mac.contains("cmd + shift - v"), "{mac}");
@@ -195,7 +198,7 @@ mod tests {
             "{linux}"
         );
         assert!(
-            linux.contains(r#"command "/home/me/bin/taskvoice toggle""#),
+            linux.contains(r#"command '"/home/me/bin/taskvoice toggle"'"#),
             "{linux}"
         );
         assert!(
@@ -227,6 +230,12 @@ mod tests {
         );
         assert!(
             odd.contains(r#"{"shell_command": "'/Users/Jo O'\\''Neil/bin/taskvoice' toggle"}"#),
+            "{odd}"
+        );
+        assert!(
+            odd.contains(
+                r#"command '"'\''/Users/Jo O'\''\\'\'''\''Neil/bin/taskvoice'\'' toggle"'"#
+            ),
             "{odd}"
         );
     }

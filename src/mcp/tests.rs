@@ -391,6 +391,7 @@ async fn mcp_strict_jsonrpc_premutation_validation_and_meeting_scoping() {
             committed_uuids: vec![],
             warning: None,
             keep_audio: Some(false),
+            speakers: None,
             source_cwd: None,
             source_meetings_dir: None,
             instructions: None,

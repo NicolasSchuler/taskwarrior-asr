@@ -13,10 +13,9 @@ use std::io::{self, Write};
 
 use crossterm::cursor::{MoveDown, MoveTo, MoveToColumn, MoveUp};
 use crossterm::queue;
-use crossterm::terminal::{
-    BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, size as terminal_size,
-};
+use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 
+use crate::tty;
 use crate::ui::UiContext;
 
 use super::layout::{Layout, layout};
@@ -86,7 +85,7 @@ impl InlineRenderer {
             return Ok(());
         }
 
-        let size = terminal_size().unwrap_or((self.ui.width as u16, 24));
+        let size = tty::size().unwrap_or((self.ui.width as u16, 24));
         self.draw(&mut io::stderr().lock(), lines, size)
     }
 
@@ -97,22 +96,21 @@ impl InlineRenderer {
         if !self.ui.is_tty || self.ui.quiet {
             return self.render(&frame.lines);
         }
-        let size = terminal_size().unwrap_or((self.ui.width as u16, 24));
+        let size = tty::size().unwrap_or((self.ui.width as u16, 24));
         self.draw_layout(&mut io::stderr().lock(), frame.layout(size), size)
     }
 
     /// Check this again after reading input. A resize may have invalidated the displayed
     /// selection before its resize event reached the application.
     pub fn can_act(&self) -> bool {
-        self.can_act
-            && self.last_size == Some(terminal_size().unwrap_or((self.ui.width as u16, 24)))
+        self.can_act && self.last_size == Some(tty::size().unwrap_or((self.ui.width as u16, 24)))
     }
 
     /// Whether the selected card is currently visible on screen (even if the batch cannot
     /// commit yet due to an invalid item that must be skipped or edited).
     pub fn selection_visible(&self) -> bool {
         self.selection_visible
-            && self.last_size == Some(terminal_size().unwrap_or((self.ui.width as u16, 24)))
+            && self.last_size == Some(tty::size().unwrap_or((self.ui.width as u16, 24)))
     }
 
     /// Draw `lines` to `out` for a terminal of `size` (columns, rows), replacing the previous frame.
@@ -262,7 +260,7 @@ impl InlineRenderer {
             self.last_size = None;
             return Ok(());
         }
-        let size = terminal_size().unwrap_or((self.ui.width as u16, 24));
+        let size = tty::size().unwrap_or((self.ui.width as u16, 24));
         self.erase(&mut io::stderr().lock(), size)
     }
 

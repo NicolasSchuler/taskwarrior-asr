@@ -1078,9 +1078,11 @@ fn someone_elses_change_during_a_failed_write_is_not_taken_for_it() {
     // Our annotation is refused, while another program completes the task.
     let completes = substitute(
         &env,
-        r#"for arg in "$@"; do
-    if [ "$arg" = annotate ]; then task "$1" "$2" rc.confirmation=no rc.verbose=nothing "$7" done; echo refused >&2; exit 4; fi
-done"#,
+        &format!(
+            r#"for arg in "$@"; do
+    if [ "$arg" = annotate ]; then task "$1" "$2" rc.confirmation=no rc.verbose=nothing "{uuid}" done; echo refused >&2; exit 4; fi
+done"#
+        ),
     );
     let err = completes
         .commit_batch(&[annotate(&uuid, "Ours")], &CommitOptions::default(), state)
@@ -1096,9 +1098,11 @@ done"#,
     // recorded as ours (undo would remove the other program's note).
     let annotates = substitute(
         &env,
-        r#"for arg in "$@"; do
-    if [ "$arg" = annotate ]; then task "$1" "$2" rc.confirmation=no rc.verbose=nothing "$7" annotate -- Theirs; echo refused >&2; exit 4; fi
-done"#,
+        &format!(
+            r#"for arg in "$@"; do
+    if [ "$arg" = annotate ]; then task "$1" "$2" rc.confirmation=no rc.verbose=nothing "{uuid}" annotate -- Theirs; echo refused >&2; exit 4; fi
+done"#
+        ),
     );
     let err = annotates
         .commit_batch(&[annotate(&uuid, "Ours")], &CommitOptions::default(), state)
@@ -1814,4 +1818,71 @@ fn receipt_ids_match_the_task_list_after_a_batch_that_also_closes_a_task() {
         .collect();
     assert_eq!(open.len(), 4, "{open:?}");
     assert!(!open.iter().any(|d| d == "Write the summary"), "{open:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_exit_hook_dropping_annotation_warns_and_non_iso_or_recurring_config_still_works() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+
+    // A clean-exit on-add hook that drops annotations must surface a warning during read-back.
+    env.install_hook(
+        "on-add.strip-notes",
+        "#!/usr/bin/env python3\nimport json, sys\nt = json.loads(sys.stdin.readline())\nt.pop('annotations', None)\nprint(json.dumps(t))\n",
+    );
+    let opts = CommitOptions {
+        raw_transcript: Some("extra context that the hook strips".into()),
+        ..CommitOptions::default()
+    };
+    let batch = tw
+        .commit_batch(&[todo("Hooked task")], &opts, &env.state_dir)
+        .unwrap();
+    let item = &batch.items[0];
+    assert!(
+        item.warning
+            .as_deref()
+            .is_some_and(|w| w.contains("did not keep") || w.contains("annotation")),
+        "expected warning when on-add hook dropped annotation: {item:?}"
+    );
+    env.remove_hook("on-add.strip-notes");
+
+    // `date.iso=no` and `recurrence.confirmation=yes` in taskrc must not break writes or cascade.
+    let rc = fs::read_to_string(&env.taskrc).unwrap();
+    fs::write(
+        &env.taskrc,
+        format!("{rc}date.iso=no\nrecurrence.confirmation=yes\n"),
+    )
+    .unwrap();
+
+    let mut dated = todo("Non-ISO date task");
+    dated.due = Some("2027-01-15T09:30:00".into());
+    let batch = tw
+        .commit_batch(&[dated], &CommitOptions::default(), &env.state_dir)
+        .unwrap();
+    assert!(batch.items[0].uuid.is_some());
+
+    // Create a recurring task and materialize its child instance, then update the child.
+    env.task(&["add", "due:tomorrow", "recur:weekly", "Weekly check"]);
+    // Running a report generates the first recurring child instance.
+    env.task(&["list"]);
+    let child_uuid = env
+        .export()
+        .into_iter()
+        .find(|t| t["status"] == "pending" && t.get("parent").is_some())
+        .expect("recurring child instance")["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let batch = tw
+        .commit_batch(
+            &[update(&child_uuid, Priority::H)],
+            &CommitOptions::default(),
+            &env.state_dir,
+        )
+        .unwrap();
+    assert!(batch.undo_available());
+    tw.undo_last_batch(&env.state_dir).unwrap().unwrap();
 }

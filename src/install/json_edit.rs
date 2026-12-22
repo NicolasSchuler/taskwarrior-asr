@@ -59,6 +59,7 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
                 i += 2 + close + 2;
                 continue;
             }
+            b'/' => return Err("unexpected `/`".into()),
             b'{' => Kind::Open,
             b'}' => Kind::Close,
             b'[' => Kind::OpenArray,
@@ -80,6 +81,9 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
             _ => {
                 while i < bytes.len() && !b" \t\r\n,:{}[]/\"".contains(&bytes[i]) {
                     i += 1;
+                }
+                if i == start {
+                    return Err("unexpected character".into());
                 }
                 tokens.push(Token {
                     kind: Kind::Scalar,
@@ -213,16 +217,25 @@ fn insert_member(
         } else {
             indent
         };
-        let (at, prefix) = if last.kind == Kind::Comma {
+        let (comma_at, prefix) = if last.kind == Kind::Comma {
             (last.end, "")
         } else {
             (last.end, ",")
         };
+        // Keep any trailing `//` comment on the last member's line attached to that member.
+        let after = &text[comma_at..];
+        let trimmed = after.trim_start_matches([' ', '\t']);
+        let insert_at = if trimmed.starts_with("//") {
+            comma_at + after.find(['\n', '\r']).unwrap_or(after.len())
+        } else {
+            comma_at
+        };
         format!(
-            "{}{prefix}\n{indent}{}{}",
-            &text[..at],
+            "{}{prefix}{}\n{indent}{}{}",
+            &text[..comma_at],
+            &text[comma_at..insert_at],
             render(&indent),
-            &text[at..]
+            &text[insert_at..]
         )
     } else {
         let open_end = tokens[open].end;
@@ -630,11 +643,50 @@ mod tests {
             "{\"hooks\": {\"SessionEnd\": {}}}",
             "[]",
             "{ not json",
+            "/",
+            "{ / bad }",
+            "{\"a\": 1 / 2}",
         ] {
             assert!(
                 insert_hook(text, "SessionEnd", &hook_group(), harvest_hook).is_err(),
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn lone_slash_returns_error_instead_of_looping_and_inline_comment_stays_on_last_member() {
+        for bad in ["/", "{ / }", "{\"a\": 1 / 2}"] {
+            assert!(parse_jsonc(bad).is_err(), "{bad}");
+            assert!(
+                insert_server(
+                    bad,
+                    "mcpServers",
+                    "taskvoice",
+                    &json!({"command": "x"}),
+                    |_, _| false
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+        let text = "{\n  \"mcpServers\": {\n    \"other\": {\"command\": \"x\"} // mine\n  }\n}\n";
+        let JsonInsert::Inserted(out) = insert_server(
+            text,
+            "mcpServers",
+            "taskvoice",
+            &json!({"command": "taskvoice"}),
+            |_, _| false,
+        )
+        .unwrap() else {
+            panic!("expected insert");
+        };
+        assert!(
+            out.contains("\"other\": {\"command\": \"x\"}, // mine\n    \"taskvoice\":"),
+            "{out}"
+        );
+        let parsed = parse_jsonc(&out).unwrap();
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "x");
+        assert_eq!(parsed["mcpServers"]["taskvoice"]["command"], "taskvoice");
     }
 }

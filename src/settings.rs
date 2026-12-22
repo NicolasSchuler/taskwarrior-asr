@@ -25,7 +25,7 @@ use crate::application::OutputMode;
 use crate::application::editor::split_editor_command;
 use crate::cli::{ConfigCommand, TrustArgs};
 use crate::config::{
-    CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
+    CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, PassThrough, SettingDisplay,
     check_setting_name, clear_keys_of_moved_servers, default_config_path, display_path,
     looks_like_literal_secret, setting_env_var, shell_arg, state_dir, store_key_hint,
 };
@@ -61,8 +61,14 @@ pub fn run_config_command(
         // The default file need not exist: then the built-in defaults are in effect.
         ConfigCommand::Get { setting } => show_settings(config_path, setting.as_deref(), mode, ui),
         ConfigCommand::Set { setting, value } if value == "-" => {
-            // An unknown name, or one with a value typed into it, fails before anything is read.
+            // An unknown name, a bare pass-through table without `.FIELD`, or a name with a value
+            // typed into it fails before anything is read from stdin.
             check_setting_name(setting).map_err(anyhow::Error::msg)?;
+            if matches!(PassThrough::parse(setting), Some((_, None))) {
+                return Err(anyhow::anyhow!(
+                    "`{setting}` holds one value per field: use `taskvoice config set {setting}.FIELD VALUE`"
+                ));
+            }
             let value = value_from_stdin(setting, ui)?;
             set_setting(&path, setting, &value, mode, ui)
         }
@@ -426,11 +432,9 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         Some(path) => path.clone(),
         None => std::env::current_dir().context("could not read the current folder")?,
     };
-    let root = repository_root(&start)?;
     let mut out = io::stdout().lock();
     if args.revoke {
-        let file = root.join(REPO_SETTINGS_FILE);
-        let file = file.canonicalize().unwrap_or(file);
+        let file = revoke_target(&start, &state)?;
         let removed = revoke(&state, &file)?;
         if mode.json {
             writeln!(
@@ -454,6 +458,7 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         }
         return Ok(());
     }
+    let root = repository_root(&start)?;
     let Some(trust) = repo_trust(&root, &state).map_err(anyhow::Error::msg)? else {
         let file = root.join(REPO_SETTINGS_FILE);
         if mode.json {
@@ -513,6 +518,71 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         writeln!(out, "{}", decision_receipt(&trust, decision, ui, width))?;
     }
     Ok(())
+}
+
+/// Resolve the `.taskvoice.toml` path to revoke: uses `repository_root` when the repository still
+/// exists, and otherwise matches `start` (or its canonicalized existing ancestor prefix) against
+/// recorded decisions so stale approvals for deleted repositories can still be revoked.
+fn revoke_target(start: &Path, state_dir: &Path) -> anyhow::Result<PathBuf> {
+    if let Ok(root) = repository_root(start) {
+        let file = root.join(REPO_SETTINGS_FILE);
+        if let Ok(canonical) = file.canonicalize() {
+            return Ok(canonical);
+        }
+        // `.taskvoice.toml` may have been deleted while the folder remains behind a symlink.
+        let canonical_root = root.canonicalize().unwrap_or(root);
+        return Ok(canonical_root.join(REPO_SETTINGS_FILE));
+    }
+    let mut candidates = Vec::new();
+    let normalized = canonicalize_existing_prefix(start);
+    for base in [start.to_path_buf(), normalized] {
+        if base.file_name().and_then(|n| n.to_str()) == Some(REPO_SETTINGS_FILE) {
+            candidates.push(base);
+        } else {
+            candidates.push(base.join(REPO_SETTINGS_FILE));
+            candidates.push(base);
+        }
+    }
+    let recorded = decisions(state_dir);
+    for candidate in &candidates {
+        if let Some(entry) = recorded.iter().find(|entry| entry.path == *candidate) {
+            return Ok(entry.path.clone());
+        }
+    }
+    // Fall back to the original error when no recorded entry matches a missing path.
+    let root = repository_root(start)?;
+    let canonical_root = root.canonicalize().unwrap_or(root);
+    Ok(canonical_root.join(REPO_SETTINGS_FILE))
+}
+
+/// Canonicalize the deepest existing ancestor of `path` and re-attach the missing suffix, so a
+/// deleted repository under a symlinked parent (such as `/var` -> `/private/var` on macOS) still
+/// matches its recorded canonical path.
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return abs;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return abs;
+        };
+        cur = parent;
+    }
+    let mut resolved = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
 }
 
 /// The repository `start` is in (or the folder holding `start` when it names a file): its Git
@@ -678,10 +748,16 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext, width: usize) -> S
         }));
     }
     if let Some(dir) = &settings.meetings_dir {
-        text.push_str(&setting(&format!(
-            "meetings_dir: keeps the notes of every meeting you record in this repository, with full transcripts, in {} here instead of your meeting folder",
-            reveal(dir)
-        )));
+        let dir = reveal(dir);
+        text.push_str(&setting(&match &settings.project {
+            Some(project) => format!(
+                "meetings_dir: keeps the notes of every meeting you record in this repository (for project `{}`), with full transcripts, in {dir} here instead of your meeting folder",
+                reveal(project)
+            ),
+            None => format!(
+                "meetings_dir: keeps the notes of every meeting you record in this repository, with full transcripts, in {dir} here instead of your meeting folder"
+            ),
+        }));
     }
     if any_hidden {
         text.push_str(&format!(

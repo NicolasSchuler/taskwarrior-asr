@@ -38,3 +38,19 @@ cov:
     else \
         CI=1 cargo llvm-cov --locked --summary-only; \
     fi
+
+# Trim stale Cargo build artifacts without a full `cargo clean`.
+cache-sweep days="3" max_size="2GB":
+    @if [ -d target ]; then \
+        find target -mindepth 4 -maxdepth 4 -path 'target/*/build/*/*' -type d -mtime +{{days}} -exec rm -rf {} + 2>/dev/null || true; \
+        find target -mindepth 3 -maxdepth 3 -path 'target/*/incremental/*' -type d -mtime +{{days}} -exec rm -rf {} + 2>/dev/null || true; \
+    fi
+    @if command -v cargo-sweep >/dev/null 2>&1; then \
+        cargo sweep --time {{days}}; \
+        cargo sweep --maxsize {{max_size}}; \
+    fi
+
+# Remove all local build, coverage, docs, and linter cache artifacts.
+clean:
+    cargo clean
+    rm -rf book .ruff_cache *.profraw *.profdata

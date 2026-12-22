@@ -153,10 +153,11 @@ async fn run_meeting_capture_flow(
     let chunk_secs = args.chunk_secs.unwrap_or(cfg.meeting.chunk_secs).max(15);
     let live_transcribe = cfg.meeting.live_transcribe && !args.no_live_transcribe;
     let keep_audio = cfg.meeting.keep_audio || args.keep_audio;
+    let speakers = args.speakers.unwrap_or(cfg.meeting.speakers);
 
     let (asr, llm) = meeting_clients(cfg)?;
 
-    let mut record = new_meeting_record(request, args, &ctx, keep_audio);
+    let mut record = new_meeting_record(request, args, &ctx, keep_audio, speakers);
     let session = SessionLock::start(state_dir, &record.id)?;
 
     if args.system_audio {
@@ -179,7 +180,7 @@ async fn run_meeting_capture_flow(
         chunk_secs,
         live_transcribe,
         keep_audio,
-        speakers: args.speakers.unwrap_or(cfg.meeting.speakers),
+        speakers,
     };
     let obtained = if let Some(ref transcript_path) = args.transcript {
         transcribing.read_transcript(transcript_path, &mut renderer, &mut guard, &mut record)?
@@ -229,6 +230,7 @@ fn new_meeting_record(
     args: &MeetingArgs,
     ctx: &ResolvedContext,
     keep_audio: bool,
+    speakers: SpeakerLabels,
 ) -> MeetingRecord {
     let CaptureRequest {
         cfg,
@@ -281,6 +283,7 @@ fn new_meeting_record(
         committed_uuids: Vec::new(),
         warning: None,
         keep_audio: Some(keep_audio),
+        speakers: Some(speakers),
         source_cwd: Some(ctx.repo_root.clone().unwrap_or_else(|| cwd.to_path_buf())),
         source_meetings_dir: Some(note.dir),
         instructions: explicit_instructions
@@ -730,9 +733,16 @@ async fn run_meeting_reprocess(
         .any(|c| matches!(c.status, ChunkStatus::Pending | ChunkStatus::Failed));
     if has_pending_chunks {
         let asr_t0 = Instant::now();
+        let speakers = args
+            .speakers
+            .or(record.speakers)
+            .unwrap_or(cfg.meeting.speakers);
+        record.speakers = Some(speakers);
+        let mut chunk_asr = ChunkAsr::new(cfg, &asr);
+        chunk_asr.speakers = speakers;
         let cancelled = transcribe_pending_or_failed_chunks(
             &mut renderer,
-            ChunkAsr::new(cfg, &asr),
+            chunk_asr,
             &session,
             &mut record,
             &ctx,

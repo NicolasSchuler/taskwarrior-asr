@@ -279,9 +279,13 @@ mod imp {
                     libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                 }
                 let flags = libc::fcntl(read_end, libc::F_GETFL);
-                libc::fcntl(read_end, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                if flags >= 0 {
+                    libc::fcntl(read_end, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
                 libc::dup2(read_end, libc::STDIN_FILENO);
-                libc::close(read_end);
+                if read_end != libc::STDIN_FILENO {
+                    libc::close(read_end);
+                }
             }
         }
         HUNG_UP.store(true, Ordering::SeqCst);

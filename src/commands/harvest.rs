@@ -18,15 +18,16 @@
 pub(crate) mod transcript;
 
 use std::env;
-use std::fs::File;
+use std::fs;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use chrono::Local;
-use serde::Deserialize;
+use chrono::{DateTime, Local, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::application::inbox::{QueueRequest, queue};
 use crate::application::workspace::spawn_workspace_prefetch_at;
@@ -35,10 +36,18 @@ use crate::cli::{Cli, HarvestAgent, HarvestWorkerArgs};
 use crate::config::{Config, state_dir};
 use crate::context::resolve_context;
 use crate::llm::StructureOutcome;
+use crate::notify::{Event, EventKind, emit_event};
 use crate::providers::Providers;
 use crate::recovery::inbox::InboxSource;
+use crate::state::format::{self, NewerFormat, ReadError};
+use crate::state::{Links, acquire_blocking_lock, open_regular, write_private_file_atomic};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::worker_log::WorkerLog;
+
+const HARVESTED_FILE: &str = "harvested.json";
+const HARVESTED_LOCK: &str = "harvested.lock";
+const HARVESTED_FORMAT: u32 = 1;
+const MAX_HARVESTED_ENTRIES: usize = 200;
 
 /// How long `harvest` waits for the hook's JSON before it gives up, well inside the second or
 /// so an agent allows.
@@ -230,8 +239,7 @@ async fn harvest(
         return Ok(());
     }
     let tail = read_tail(&args.transcript, MAX_TRANSCRIPT_READ)?;
-    let turns = transcript::turns(&tail);
-    let text = transcript::conversation_tail(&turns, cfg.agents.harvest_budget());
+    let text = transcript::conversation_tail_from_jsonl(&tail, cfg.agents.harvest_budget());
     if text.is_empty() {
         log.info(&format!(
             "harvest: the {agent} session has no messages to read"
@@ -241,6 +249,16 @@ async fn harvest(
     log.redact(&text);
 
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
+    let transcript_key =
+        fs::canonicalize(&args.transcript).unwrap_or_else(|_| args.transcript.clone());
+    let tail_digest = harvest_digest(&text, ctx.project.as_deref(), ctx.instructions.as_deref());
+    if already_harvested(state_dir, &transcript_key, &tail_digest) {
+        log.info(&format!(
+            "harvest: this {agent} session was already harvested with no new messages; nothing was sent"
+        ));
+        return Ok(());
+    }
+
     let mut workspace = spawn_workspace_prefetch_at(
         TaskwarriorClient::default(),
         ctx.clone(),
@@ -259,7 +277,7 @@ async fn harvest(
     });
 
     let llm = Providers::new(cfg)?.llm;
-    let items = match llm.structure_with_fallback(&text, snapshot).await {
+    let items = match llm.structure_optional_with_fallback(&text, snapshot).await {
         StructureOutcome::Structured { items, .. } => items,
         // `LlmError` never quotes the provider's reply or the text sent.
         StructureOutcome::Fallback { error, .. } => {
@@ -275,9 +293,16 @@ async fn harvest(
         log.redact(&item.description);
     }
     if items.is_empty() {
-        log.info(&format!(
-            "harvest: nothing worth keeping in the {agent} session ({proposed} change(s) to existing tasks left out)"
-        ));
+        let _ = record_harvested(state_dir, &transcript_key, &tail_digest);
+        if proposed == 0 {
+            log.info(&format!(
+                "harvest: nothing worth keeping in the {agent} session"
+            ));
+        } else {
+            log.info(&format!(
+                "harvest: nothing worth keeping in the {agent} session ({proposed} change(s) to existing tasks left out)"
+            ));
+        }
         return Ok(());
     }
     let queued = items.len();
@@ -292,6 +317,11 @@ async fn harvest(
         open_tasks: &workspace.snapshot.open_tasks,
         source_file: None,
     })?;
+    let _ = record_harvested(state_dir, &transcript_key, &tail_digest);
+    emit_event(
+        &cfg.behavior.on_event,
+        &Event::new(EventKind::Queued, "agent", ctx.project.as_deref()).with_count(queued),
+    );
     log.info(&format!(
         "harvest: queued {queued} item(s) from the {agent} session in the inbox at {} ({} change(s) to existing tasks left out)",
         path.display(),
@@ -300,10 +330,83 @@ async fn harvest(
     Ok(())
 }
 
-/// The end of the file at `path`: at most `limit` bytes, starting at a line.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HarvestedFile {
+    #[serde(default)]
+    entries: Vec<HarvestedEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HarvestedEntry {
+    path: PathBuf,
+    sha256: String,
+    harvested_at: DateTime<Utc>,
+}
+
+fn harvest_digest(text: &str, project: Option<&str>, instructions: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"taskvoice harvest tail v1\0");
+    hasher.update(project.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(instructions.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(text.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn load_harvested(state_dir: &Path) -> Result<HarvestedFile, anyhow::Error> {
+    let path = state_dir.join(HARVESTED_FILE);
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HarvestedFile::default()),
+        Err(err) => return Err(err.into()),
+    };
+    format::from_json(&raw, HARVESTED_FORMAT).map_err(|err| match err {
+        ReadError::Newer(found) => {
+            NewerFormat::version(path, "harvested sessions", found, HARVESTED_FORMAT).into()
+        }
+        ReadError::Invalid => anyhow::anyhow!("{} is damaged", path.display()),
+    })
+}
+
+fn already_harvested(state_dir: &Path, transcript: &Path, digest: &str) -> bool {
+    load_harvested(state_dir).ok().is_some_and(|file| {
+        file.entries
+            .iter()
+            .any(|entry| entry.path == transcript && entry.sha256 == digest)
+    })
+}
+
+fn record_harvested(state_dir: &Path, transcript: &Path, digest: &str) -> anyhow::Result<()> {
+    let _lock = acquire_blocking_lock(&state_dir.join(HARVESTED_LOCK))?;
+    let mut file = load_harvested(state_dir)?;
+    file.entries.retain(|entry| entry.path != transcript);
+    file.entries.push(HarvestedEntry {
+        path: transcript.to_path_buf(),
+        sha256: digest.to_string(),
+        harvested_at: Utc::now(),
+    });
+    if file.entries.len() > MAX_HARVESTED_ENTRIES {
+        let drop = file.entries.len() - MAX_HARVESTED_ENTRIES;
+        file.entries.drain(..drop);
+    }
+    let body = format::to_json_pretty(&file, HARVESTED_FORMAT)?;
+    write_private_file_atomic(&state_dir.join(HARVESTED_FILE), &body, true)?;
+    Ok(())
+}
+
+/// The end of the regular file at `path`: at most `limit` bytes, starting at a line. Uses
+/// [`open_regular`] so a FIFO or device can never block the worker.
 fn read_tail(path: &Path, limit: u64) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let length = file.metadata()?.len();
+    let (mut file, meta) = open_regular(path, Links::Follow).map_err(|err| match err {
+        crate::state::RegularFileError::Io(io_err) => io_err,
+        other => io::Error::new(io::ErrorKind::InvalidInput, other.to_string()),
+    })?;
+    let length = meta.len();
     let start = length.saturating_sub(limit);
     file.seek(SeekFrom::Start(start))?;
     let mut raw = Vec::new();

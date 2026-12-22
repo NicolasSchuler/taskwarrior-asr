@@ -30,6 +30,9 @@ pub(crate) struct Preset {
     /// False when the suggested speech-to-text model takes no `language` field (taskvoice sends
     /// `language` when `asr.language` is set).
     pub language_field: bool,
+    /// False when the suggested speech-to-text endpoint rejects OpenAI's `prompt` field
+    /// (such as Mistral Voxtral).
+    pub send_prompt: bool,
 }
 
 impl Preset {
@@ -50,6 +53,7 @@ const LOCAL: Preset = Preset {
     cloud: false,
     reasoning_effort: None,
     language_field: true,
+    send_prompt: true,
 };
 
 /// Presets, local first. Model IDs and fields were checked against each provider's
@@ -99,6 +103,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         cloud: true,
         reasoning_effort: Some("none"),
         language_field: false,
+        send_prompt: true,
     },
     // console.groq.com/docs: `whisper-large-v3-turbo` takes `language`.
     Preset {
@@ -110,7 +115,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         cloud: true,
         ..LOCAL
     },
-    // docs.mistral.ai/capabilities/audio: `voxtral-mini-transcribe-3`.
+    // docs.mistral.ai/capabilities/audio: `voxtral-mini-transcribe-3` (rejects OpenAI `prompt`).
     Preset {
         label: "Mistral",
         base_url: "https://api.mistral.ai/v1",
@@ -118,6 +123,7 @@ pub(crate) const PRESETS: &[Preset] = &[
         asr_model: Some("voxtral-mini-transcribe-3"),
         key_env: Some("MISTRAL_API_KEY"),
         cloud: true,
+        send_prompt: false,
         ..LOCAL
     },
 ];

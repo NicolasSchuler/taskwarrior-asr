@@ -96,6 +96,15 @@ impl Providers {
     }
 
     fn warm_up_targets(&self, which: WarmUp, include_loopback: bool) -> Warming {
+        self.warm_up_targets_inner(which, include_loopback, None)
+    }
+
+    fn warm_up_targets_inner(
+        &self,
+        which: WarmUp,
+        include_loopback: bool,
+        on_round_done: Option<std::sync::Arc<tokio::sync::Notify>>,
+    ) -> Warming {
         let mut urls: Vec<Url> = Vec::new();
         let asr =
             (which == WarmUp::Both && !self.asr.uses_command()).then(|| self.asr.models_url());
@@ -119,9 +128,13 @@ impl Providers {
             .into_iter()
             .map(|url| {
                 let http = self.http.clone();
+                let on_round_done = on_round_done.clone();
                 tokio::spawn(async move {
                     loop {
                         open_connection(&http, url.clone()).await;
+                        if let Some(notify) = &on_round_done {
+                            notify.notify_waiters();
+                        }
                         tokio::time::sleep(WARM_UP_INTERVAL).await;
                     }
                 })
@@ -328,13 +341,19 @@ mod tests {
             }
         });
         let providers = Providers::new(&config(&address, &address)).unwrap();
-        let warming = providers.warm_up_targets(WarmUp::LanguageModel, true);
-        crate::test_wait::wait_for_async("the warm-up's reply", || async {
-            (replies.load(Ordering::SeqCst) > 0).then_some(())
-        })
-        .await;
-        // Time for the warm-up to read the reply and hand the connection back to the pool.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let round_done = Arc::new(tokio::sync::Notify::new());
+        let notified = round_done.notified();
+        let warming = providers.warm_up_targets_inner(
+            WarmUp::LanguageModel,
+            true,
+            Some(Arc::clone(&round_done)),
+        );
+        // Wait until the warm-up task has finished reading the reply and returned the connection
+        // to the pool, without a fixed sleep.
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("warm-up round completes");
+        assert!(replies.load(Ordering::SeqCst) > 0);
         drop(warming);
         let reply = providers
             .http

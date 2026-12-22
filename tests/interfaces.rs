@@ -1602,7 +1602,7 @@ fn reordering_characters_are_not_stored_and_old_tasks_with_them_still_work() {
         "entry": "20261201T100000Z", "project": "paper.ablation",
     })]);
     let (brief, _) = run(&["context"]);
-    assert!(brief.contains("Renew tropssap 31m soon"), "{brief}");
+    assert!(brief.contains("Renew tropssap soon"), "{brief}");
     assert!(!brief.contains('\u{202e}'), "{brief}");
     let (json, _) = run(&["context", "--format", "json"]);
     assert!(
@@ -1629,4 +1629,82 @@ fn reordering_characters_are_not_stored_and_old_tasks_with_them_still_work() {
     let restored = row(&env);
     assert_eq!(restored["status"], "pending", "{restored}");
     assert_eq!(restored["description"], old);
+}
+
+#[test]
+fn context_repo_only_and_limit_cli_guards_and_empty_inbox_json_behave_cleanly() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    for i in 1..=5 {
+        env.task(&["add", "project:paper.ablation", &format!("Task {i}")]);
+    }
+
+    // Outside a Git repo, `context --repo-only` prints nothing and exits 0.
+    let outside = env._tmp.path().join("plain-dir");
+    fs::create_dir_all(&outside).unwrap();
+    let out = env
+        .cmd()
+        .current_dir(&outside)
+        .args(["context", "--repo-only"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+
+    // Inside a repo, `--limit 2` caps open tasks in both Markdown and JSON.
+    let out = env
+        .cmd()
+        .args(["context", "--repo-only", "--limit", "2", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["todos"].as_array().unwrap().len(), 2, "{doc}");
+    assert_eq!(doc["todo_count"], 5, "{doc}");
+
+    // Flag conflict checks: `spellings add --global -p`, `mcp --no-project --lock-project`,
+    // and free-text suggestion skips `-p` value instead of misreading it as a command.
+    for args in [
+        &["spellings", "add", "LoRA", "--global", "-p", "paper"][..],
+        &["mcp", "--no-project", "--lock-project", "paper"],
+    ] {
+        let out = env.cmd().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+    }
+    let out = env
+        .cmd()
+        .args(["-p", "send", "send", "the", "draft"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("send the draft"), "{stderr}");
+
+    // Empty inbox drop in `--json` mode emits valid JSON instead of an empty stdout.
+    let out = env
+        .cmd()
+        .args(["inbox", "--drop", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let dropped: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dropped, json!({"dropped": null}));
+
+    // `meeting share --help` surfaces `--yes` and `--project`.
+    let help = env
+        .cmd()
+        .args(["meeting", "share", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        help_text.contains("--yes") && help_text.contains("--project"),
+        "{help_text}"
+    );
 }

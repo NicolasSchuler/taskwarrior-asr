@@ -165,8 +165,19 @@ record_metrics = true
         }
         // The binary's own `git` children inherit this hermetic Git configuration.
         git::isolate(&mut c);
-        // An MCP client's project folder would otherwise point `taskvoice mcp` at a real repository.
-        c.env_remove("CLAUDE_PROJECT_DIR");
+        // An MCP client's project folder or terminal/agent env would otherwise leak host state.
+        for var in [
+            "CLAUDE_PROJECT_DIR",
+            "CODEX_HOME",
+            "COPILOT_HOME",
+            "KITTY_WINDOW_ID",
+            "TMUX",
+            "XDG_STATE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+        ] {
+            c.env_remove(var);
+        }
         c.current_dir(&self.repo)
             .env("HOME", self._tmp.path())
             .env("XDG_CONFIG_HOME", self._tmp.path().join("config"))
@@ -175,6 +186,8 @@ record_metrics = true
             .env("TASKRC", &self.taskrc)
             .env("TASKDATA", &self.taskdata)
             .env("NO_COLOR", "1")
+            // Never open the developer's microphone in tests (even if a test invokes `doctor`).
+            .env("TASKVOICE_DOCTOR_SKIP_MIC", "1")
             // `--clipboard` never reads the developer's clipboard: this command fails, and a test
             // that needs clipboard text names its own program (`clipboard_command`).
             .env("TASKVOICE_CLIPBOARD_COMMAND", "false");

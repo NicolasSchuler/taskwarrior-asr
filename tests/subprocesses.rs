@@ -253,7 +253,7 @@ fn new_tasks_and_findings_are_written_with_their_notes_by_one_task_run() {
         assert_eq!(
             writes,
             [
-                "rc.confirmation=no rc.bulk=0 rc.context=none rc.verbose=nothing rc.default.project= import"
+                "rc.confirmation=no rc.bulk=0 rc.context=none rc.date.iso=yes rc.verbose=nothing rc.recurrence.confirmation=no rc.default.project= import"
             ],
             "{args:?}"
         );

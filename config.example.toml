@@ -141,13 +141,15 @@ llm_timeout_secs = 180
 # when a recording stops (1 = one after the other; at most 8; asr.command runs one at a time).
 asr_concurrency = 2
 # Ask the speech-to-text server to tell speakers apart: "off", "diarized_json" (OpenAI style, sent
-# without the vocabulary hint) or "diarize" (Mistral style). Speaker labels a server returns
-# unasked are kept either way. `meeting --speakers` overrides it for one meeting.
+# without the vocabulary hint) or "diarize" (Mistral style, sent without language or prompt hints).
+# Speaker labels a server returns unasked are kept either way. `meeting --speakers` and
+# `meeting reprocess --speakers` override it for one meeting.
 speakers = "off"
 # Where `meeting --system-audio` records what the computer plays from (only with that flag). macOS:
 # an output device; unset means the default output, refused if it has a microphone of its own. A
 # named device with an input (a loopback device such as BlackHole) is recorded through that input.
-# Linux: an input that records the output (a monitor source); required there.
+# Linux: a PulseAudio/PipeWire monitor source (such as "Monitor of ...") or ALSA capture input;
+# required there.
 # system_audio_device = "BlackHole 2ch"
 
 [ask]

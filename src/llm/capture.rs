@@ -6,7 +6,7 @@ use crate::http::ConnectFailure;
 use super::prompt::{STATIC_STRUCTURING_SYSTEM_PROMPT, capture_prompt};
 use super::schema::ReplyShape;
 use super::transport::{ChatPrompt, RequestStats};
-use super::validation::parse_and_validate_items_opt;
+use super::validation::{parse_and_validate_items_allowing_empty, parse_and_validate_items_opt};
 use super::{LlmClient, LlmError, StructureOutcome, WorkspaceSnapshot};
 
 /// Sampling temperature of the first structuring request.
@@ -20,6 +20,25 @@ impl LlmClient {
         transcript: &str,
         ctx: &WorkspaceSnapshot,
     ) -> StructureOutcome {
+        self.structure_capture(transcript, ctx, false).await
+    }
+
+    /// Like [`Self::structure_with_fallback`], but accepts an empty `{"items": []}` reply when
+    /// the model decides nothing is worth keeping (used by `taskvoice harvest`).
+    pub async fn structure_optional_with_fallback(
+        &self,
+        transcript: &str,
+        ctx: &WorkspaceSnapshot,
+    ) -> StructureOutcome {
+        self.structure_capture(transcript, ctx, true).await
+    }
+
+    async fn structure_capture(
+        &self,
+        transcript: &str,
+        ctx: &WorkspaceSnapshot,
+        allow_empty: bool,
+    ) -> StructureOutcome {
         let prompt = capture_prompt(transcript, ctx);
         let mut stats = RequestStats::default();
         let reply = self.complete_validated(
@@ -29,7 +48,21 @@ impl LlmClient {
                 temperature: STRUCTURING_TEMPERATURE,
                 shape: Some(ReplyShape::Capture),
             },
-            |reply| parse_and_validate_items_opt(reply, &ctx.default_due_time, Some(&prompt.targets)),
+            |reply| {
+                if allow_empty {
+                    parse_and_validate_items_allowing_empty(
+                        reply,
+                        &ctx.default_due_time,
+                        Some(&prompt.targets),
+                    )
+                } else {
+                    parse_and_validate_items_opt(
+                        reply,
+                        &ctx.default_due_time,
+                        Some(&prompt.targets),
+                    )
+                }
+            },
             |err| format!(
                 "Your previous JSON output failed validation: {err}\n\
                  Return ONLY a valid JSON object `{{\"items\": [...]}}` matching the schema with valid ISO dates (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS or null) and targets ONLY from workspace.open_tasks."

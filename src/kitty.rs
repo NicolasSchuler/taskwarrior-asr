@@ -36,14 +36,23 @@ pub fn is_tmux_with(env_lookup: impl Fn(&str) -> Option<String>) -> bool {
         .unwrap_or(false)
 }
 
-/// Sanitize OSC 99 payload text by stripping ESC, BEL, and control characters
-/// so untrusted speech or task text can never inject terminal escape sequences.
+/// Sanitize OSC 99 payload text by stripping ANSI escape sequences, control characters, and
+/// Unicode bidi overrides so untrusted speech or task text can never inject terminal sequences
+/// or reorder notification text.
 pub fn sanitize_osc99_payload(raw: &str) -> String {
-    raw.chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\t' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
+    let stripped = crate::text::strip_ansi(raw);
+    stripped
+        .chars()
+        .filter_map(|c| {
+            if crate::text::is_bidi_control(c) {
+                None
+            } else if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
+                Some(' ')
+            } else if c.is_control() {
+                None
+            } else {
+                Some(c)
+            }
         })
         .collect::<String>()
         .split_whitespace()
@@ -129,12 +138,12 @@ mod tests {
     fn formats_osc99_with_title_and_body_and_strips_escapes() {
         let seq = format_osc99_notification(
             "tv-42",
-            "taskvoice · saved\x1b[31m!",
-            "#42 Run ablation\n+finding Logged result",
+            "taskvoice · saved\x1b[31m!\u{202e}",
+            "#42 Run ablation\n+finding Logged\u{9b}2J result",
         );
         assert_eq!(
             seq,
-            "\x1b]99;i=tv-42:p=title:d=0;taskvoice · saved [31m!\x1b\\\x1b]99;i=tv-42:p=body;#42 Run ablation +finding Logged result\x1b\\"
+            "\x1b]99;i=tv-42:p=title:d=0;taskvoice · saved!\x1b\\\x1b]99;i=tv-42:p=body;#42 Run ablation +finding Logged result\x1b\\"
         );
     }
 

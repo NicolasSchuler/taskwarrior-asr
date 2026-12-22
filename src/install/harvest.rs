@@ -70,23 +70,73 @@ fn hook_group(agent: HookAgent, exe: &str) -> Value {
     }]})
 }
 
+/// Parse the first shell word of `command` (supporting POSIX `'...'` with `'\''` continuations,
+/// `"..."` double-quoted paths, and unquoted tokens), returning `(word, remainder)`.
+fn first_shell_word(command: &str) -> Option<(String, &str)> {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return None;
+    }
+    let mut word = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b.is_ascii_whitespace() => break,
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                word.push_str(&command[start..i]);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                    }
+                    let ch = command[i..].chars().next()?;
+                    word.push(ch);
+                    i += ch.len_utf8();
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                i += 1;
+                let ch = command[i..].chars().next()?;
+                word.push(ch);
+                i += ch.len_utf8();
+            }
+            _ => {
+                let ch = command[i..].chars().next()?;
+                word.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Some((word, &command[i..]))
+}
+
 /// Whether a hook handler already runs `taskvoice harvest`.
 fn runs_harvest(handler: &Value) -> bool {
     let Some(command) = handler.get("command").and_then(Value::as_str) else {
         return false;
     };
-    let command = command.trim_start();
-    // The program, single-quoted when its path needs it (see `shell_word`), then the rest.
-    let (program, rest) = match command.strip_prefix('\'') {
-        Some(quoted) => match quoted.split_once('\'') {
-            Some(split) => split,
-            None => return false,
-        },
-        None => command
-            .split_once(char::is_whitespace)
-            .unwrap_or((command, "")),
+    let Some((program, rest)) = first_shell_word(command) else {
+        return false;
     };
-    Path::new(program)
+    Path::new(&program)
         .file_stem()
         .is_some_and(|stem| stem == "taskvoice")
         && rest.split_whitespace().next() == Some("harvest")
@@ -269,5 +319,23 @@ mod tests {
         let err = install(HookAgent::Codex, true, &other, Path::new("taskvoice")).unwrap_err();
         assert!(err.to_string().contains("nothing changed"), "{err}");
         assert_eq!(fs::read_to_string(&broken).unwrap(), "{\"hooks\": []}");
+    }
+
+    #[test]
+    fn runs_harvest_matches_apostrophe_quoted_binary_paths_idempotently() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let p = paths(tmp.path());
+        let exe = Path::new("/Users/Jo O'Neil/bin/taskvoice");
+        let settings = tmp.path().join("home/.claude/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, "{}\n").unwrap();
+
+        let first = install(HookAgent::Claude, true, &p, exe).unwrap();
+        assert!(first.contains("✓ Added"), "{first}");
+        let second = install(HookAgent::Claude, true, &p, exe).unwrap();
+        assert!(
+            second.contains("already runs `taskvoice harvest`"),
+            "{second}"
+        );
     }
 }

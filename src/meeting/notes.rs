@@ -761,13 +761,14 @@ pub(super) fn update_saved_tasks(
     session: &SessionLock,
     record: &MeetingRecord,
     path: &Path,
+    cfg: &Config,
 ) -> anyhow::Result<()> {
     // Tasks are saved only from proposals, so the note was written with this section.
     let edit = SectionEdit {
         section: NoteSection::Actions,
         had_content: true,
     };
-    rewrite_section(session, record, path, edit)
+    rewrite_section(session, record, path, edit, cfg)
 }
 
 /// Fail as [`rewrite_section`] would, without writing anything. Fails too when the note lies in a
@@ -780,29 +781,42 @@ pub(super) fn check_section(
     cfg: &Config,
 ) -> anyhow::Result<()> {
     let _notes = session.lock_notes()?;
+    check_section_approval(session, record, path, cfg)?;
+    splice_note(record, path, edit).map(drop)
+}
+
+/// Replace one section of the meeting's own note at `path` with how `record` shows it now. Every
+/// other byte of the note stays as it is; a note that no longer clearly has that section (see
+/// [`splice_section`]) is left alone and the error says why. Re-checks repository `meetings_dir`
+/// approval under the notes lock so a revocation while summarizing or reviewing cannot be bypassed.
+pub(super) fn rewrite_section(
+    session: &SessionLock,
+    record: &MeetingRecord,
+    path: &Path,
+    edit: SectionEdit,
+    cfg: &Config,
+) -> anyhow::Result<()> {
+    let _notes = session.lock_notes()?;
+    check_section_approval(session, record, path, cfg)?;
+    let (note, updated) = splice_note(record, path, edit)?;
+    if updated != note {
+        write_file_atomic_preserving_mode(path, updated.as_bytes(), false)?;
+    }
+    Ok(())
+}
+
+fn check_section_approval(
+    session: &SessionLock,
+    record: &MeetingRecord,
+    path: &Path,
+    cfg: &Config,
+) -> anyhow::Result<()> {
     let dir = path.parent().unwrap_or(path);
     if lost_approval(record, dir, cfg, &session.state_dir) {
         let id = &record.id;
         bail!(
             "the note of meeting `{id}` is in a repository whose `meetings_dir` is not approved for it any more. Approve it with `taskvoice trust`, or run `taskvoice meeting reprocess {id}` without `--section` to write the whole note to another place"
         );
-    }
-    splice_note(record, path, edit).map(drop)
-}
-
-/// Replace one section of the meeting's own note at `path` with how `record` shows it now. Every
-/// other byte of the note stays as it is; a note that no longer clearly has that section (see
-/// [`splice_section`]) is left alone and the error says why.
-pub(super) fn rewrite_section(
-    session: &SessionLock,
-    record: &MeetingRecord,
-    path: &Path,
-    edit: SectionEdit,
-) -> anyhow::Result<()> {
-    let _notes = session.lock_notes()?;
-    let (note, updated) = splice_note(record, path, edit)?;
-    if updated != note {
-        write_file_atomic_preserving_mode(path, updated.as_bytes(), false)?;
     }
     Ok(())
 }

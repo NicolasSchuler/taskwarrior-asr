@@ -318,3 +318,77 @@ async fn a_session_in_a_cloned_repository_sends_its_instructions_only_once_appro
     assert!(body.contains("CLONED INSTRUCTIONS"), "{body}");
     assert_eq!(fs::read_to_string(clone.join("NOTES.md")).unwrap(), header);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_items_succeeds_in_one_call_and_duplicate_harvest_skips_second_llm_request() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_reply(r#"{"items":[]}"#)))
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
+    allow_harvest(&env);
+    let transcript = env._tmp.path().join("chat.jsonl");
+    let lines = [
+        json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": "<INSTRUCTIONS>CODEX HIDDEN</INSTRUCTIONS>Keep <div>layout</div> and token:"},
+            {"type": "text", "text": concat!("sk", "-proj-SPLITSECRET0123456789abcdef")}
+        ]}}),
+    ];
+    fs::write(
+        &transcript,
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // First harvest: LLM returns `{"items": []}` -> accepted in a single call (no repair retry).
+    let out = run_hook(&env, &hook_input(&transcript, &env.repo));
+    assert!(out.status.success(), "{out:?}");
+    let log = support::wait::wait_for("the empty harvest log line", || {
+        let log = worker_log(&env);
+        log.contains("nothing worth keeping").then_some(log)
+    });
+    assert!(!log.contains("could not propose"), "{log}");
+    let requests = llm.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "empty items should not trigger a repair call"
+    );
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains("<div>layout</div>"),
+        "HTML tag preserved: {body}"
+    );
+    assert!(
+        !body.contains("CODEX HIDDEN"),
+        "Codex wrapper stripped: {body}"
+    );
+    assert!(
+        !body.contains("SPLITSECRET"),
+        "split secret redacted: {body}"
+    );
+    assert!(inbox_entries(&env).is_empty());
+
+    // Second harvest with the exact same transcript and context skips the LLM completely.
+    let out = run_hook(&env, &hook_input(&transcript, &env.repo));
+    assert!(out.status.success(), "{out:?}");
+    support::wait::wait_for("the duplicate harvest skip log line", || {
+        let log = worker_log(&env);
+        log.contains("already harvested with no new messages")
+            .then_some(log)
+    });
+    assert_eq!(llm.received_requests().await.unwrap().len(), 1);
+}

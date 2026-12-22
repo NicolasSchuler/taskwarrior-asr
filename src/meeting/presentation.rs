@@ -866,6 +866,7 @@ mod tests {
             }),
             markdown_path: Some(std::path::PathBuf::from("/tmp/meeting.md")),
             keep_audio: None,
+            speakers: None,
             source_cwd: None,
             source_meetings_dir: None,
             instructions: None,

@@ -258,6 +258,7 @@ pub(crate) async fn run_voice_flow(
                     &origin.failed_meta_with_clipboard(CaptureStage::Processing, clipboard),
                     raw,
                     stopped_by_signal,
+                    !mode.dry_run,
                     &mut metrics,
                 )
                 .await;
@@ -265,11 +266,13 @@ pub(crate) async fn run_voice_flow(
                     Ok(Secured::Ready(recording)) => recording,
                     Ok(Secured::NothingHeard) => {
                         end_before_transcription(&mut renderer, &mut guard, &prefetch);
-                        record_perf(
-                            state_dir,
-                            cfg.behavior.record_metrics,
-                            &metrics.into_record("silent"),
-                        );
+                        if !mode.dry_run {
+                            record_perf(
+                                state_dir,
+                                cfg.behavior.record_metrics,
+                                &metrics.into_record("silent"),
+                            );
+                        }
                         report_nothing_heard(
                             device_name.as_deref().unwrap_or("the microphone"),
                             mode,
@@ -431,6 +434,7 @@ pub(super) async fn secure_recording(
     meta: &FailedCaptureMeta,
     raw: RawCapturedAudio,
     stopped_by_signal: bool,
+    save_safety_copy: bool,
     metrics: &mut RunMetrics,
 ) -> anyhow::Result<Secured> {
     let microphone_lost = raw.microphone_lost;
@@ -444,21 +448,28 @@ pub(super) async fn secure_recording(
         return Ok(Secured::NothingHeard);
     }
 
-    let (in_flight, no_safety_copy) =
+    let (in_flight, no_safety_copy) = if save_safety_copy {
         match InFlightCapture::begin_with_audio(state_dir, &encoded.wav_bytes, meta) {
             Ok(capture) => (Some(capture), None),
             Err(err) => (
                 None,
                 Some(format!("the recording has no safety copy ({err})")),
             ),
-        };
+        }
+    } else {
+        (None, None)
+    };
     if stopped_by_signal || termination_requested() {
-        return Ok(Secured::Interrupted(preserve_in_flight(
-            in_flight,
-            CaptureStage::Interrupted,
-            no_safety_copy,
-            stopped_by_signal_error(),
-        )));
+        return Ok(Secured::Interrupted(if save_safety_copy {
+            preserve_in_flight(
+                in_flight,
+                CaptureStage::Interrupted,
+                no_safety_copy,
+                stopped_by_signal_error(),
+            )
+        } else {
+            stopped_by_signal_error()
+        }));
     }
 
     let mut warns = Vec::new();
@@ -628,16 +639,24 @@ pub(super) async fn process_recording(
         }
         Err(err) => {
             prefetch_handle.abort();
-            emit_capture_event(&execution, EventKind::Failed, None);
-            let failure = preserve_in_flight(in_flight, CaptureStage::Asr, no_safety_copy, err);
+            if !mode.dry_run {
+                emit_capture_event(&execution, EventKind::Failed, None);
+            }
+            let failure = if mode.dry_run {
+                err
+            } else {
+                preserve_in_flight(in_flight, CaptureStage::Asr, no_safety_copy, err)
+            };
             let _ = renderer.clear();
             guard.restore();
             metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
-            record_perf(
-                state_dir,
-                cfg.behavior.record_metrics,
-                &metrics.into_record("asr_error"),
-            );
+            if !mode.dry_run {
+                record_perf(
+                    state_dir,
+                    cfg.behavior.record_metrics,
+                    &metrics.into_record("asr_error"),
+                );
+            }
             return Err(failure);
         }
     };
@@ -1370,10 +1389,13 @@ async fn run_structure_and_review(
             metrics.llm_fallback = true;
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;
+            if mode.dry_run && !allow_fallback {
+                return Err(error.into());
+            }
             if mode.yes && !allow_fallback {
                 return Ok(StructureStep::ModelUnavailable(error));
             }
-            if !allow_fallback {
+            if !allow_fallback && !mode.dry_run {
                 let choice = ask_about_unstructured_words(
                     renderer,
                     &error,
@@ -1458,7 +1480,7 @@ async fn run_structure_and_review(
     Ok(StructureStep::Reviewed(decision, capture_warnings))
 }
 
-/// What to do with words the language model could not structure (P4b).
+/// What to do with words the language model could not structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnstructuredChoice {
     /// Go on to Review with the words as one task (Enter).
@@ -1492,7 +1514,7 @@ fn ask_about_unstructured_words(
             return Ok(UnstructuredChoice::SaveForLater);
         };
         eprintln!();
-        if termination_requested() {
+        if line.is_empty() || termination_requested() {
             return Ok(UnstructuredChoice::SaveForLater);
         }
         return Ok(match line.trim().to_ascii_lowercase().as_str() {

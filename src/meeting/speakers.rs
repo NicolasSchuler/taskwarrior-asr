@@ -15,19 +15,25 @@ const SLACK_SECS: f64 = 1.0;
 
 /// The segments a server returned for a chunk starting `chunk_start` seconds into the recording,
 /// with taskvoice's labels and times from the start of the recording. A segment by the same
-/// speaker as the one before it joins that one.
+/// speaker as the one before it joins that one. Unattributed segments (`speaker: None`) stay with
+/// an empty speaker label so spoken words are never dropped.
 pub(super) fn label_segments(chunk_start: f64, spoken: &[SpokenSegment]) -> Vec<SpeakerSegment> {
     let mut seen: Vec<&str> = Vec::new();
     let mut out: Vec<SpeakerSegment> = Vec::new();
     for segment in spoken {
-        let number = match seen.iter().position(|s| *s == segment.speaker) {
-            Some(i) => i + 1,
-            None => {
-                seen.push(&segment.speaker);
-                seen.len()
+        let speaker = match segment.speaker.as_deref() {
+            Some(raw) => {
+                let number = match seen.iter().position(|s| *s == raw) {
+                    Some(i) => i + 1,
+                    None => {
+                        seen.push(raw);
+                        seen.len()
+                    }
+                };
+                format!("Speaker {number}")
             }
+            None => String::new(),
         };
-        let speaker = format!("Speaker {number}");
         let text = segment
             .text
             .split_whitespace()
@@ -50,25 +56,31 @@ pub(super) fn label_segments(chunk_start: f64, spoken: &[SpokenSegment]) -> Vec<
     out
 }
 
-/// A chunk's transcript from its segments: one `[mm:ss] Speaker N: text` line each.
+/// A chunk's transcript from its segments: `[mm:ss] Speaker N: text` (or `[mm:ss] text` for an
+/// unattributed segment) on one line each.
 pub(super) fn segment_lines(segments: &[SpeakerSegment]) -> String {
     segments
         .iter()
         .map(|s| {
-            format!(
-                "[{}] {}: {}",
-                format_offset_ts(s.start_secs),
-                s.speaker,
-                s.text
-            )
+            if s.speaker.is_empty() {
+                format!("[{}] {}", format_offset_ts(s.start_secs), s.text)
+            } else {
+                format!(
+                    "[{}] {}: {}",
+                    format_offset_ts(s.start_secs),
+                    s.speaker,
+                    s.text
+                )
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 /// Keep the names the model gave speaker labels only where the meeting supports them: the name
-/// is one of `attendees` (and is then written as there), and the chunk starting at that time has
-/// that label. Each label of a chunk keeps its first name.
+/// is one of `attendees` (and is then written as there), and either the chunk starting at that
+/// time—or the unique chunk whose interval contains that spoken-line timestamp—has that label.
+/// Each label of a chunk keeps its first name.
 pub(super) fn keep_supported_names(
     analysis: &mut MeetingAnalysis,
     chunks: &[MeetingChunkRecord],
@@ -82,10 +94,34 @@ pub(super) fn keep_supported_names(
         else {
             continue;
         };
-        let Some(chunk) = chunks.iter().find(|c| {
-            (c.start_secs - f64::from(named.at_secs)).abs() <= SLACK_SECS
-                && c.segments.iter().any(|s| s.speaker == named.label)
-        }) else {
+        let at = f64::from(named.at_secs);
+        let has_label = |c: &MeetingChunkRecord| {
+            c.segments
+                .iter()
+                .any(|s| !s.speaker.is_empty() && s.speaker == named.label)
+        };
+        let chunk = match chunks
+            .iter()
+            .find(|c| (c.start_secs - at).abs() <= SLACK_SECS)
+        {
+            Some(exact) => has_label(exact).then_some(exact),
+            None => {
+                let last_idx = chunks.len().saturating_sub(1);
+                let mut containing = chunks.iter().enumerate().filter_map(|(i, c)| {
+                    let covers = if chunks.len() == 1 && c.end_secs == 0.0 {
+                        true
+                    } else if i == last_idx {
+                        c.start_secs <= at && at <= c.end_secs + SLACK_SECS
+                    } else {
+                        c.start_secs <= at && at < c.end_secs
+                    };
+                    (covers && has_label(c)).then_some(c)
+                });
+                let first = containing.next();
+                first.filter(|_| containing.next().is_none())
+            }
+        };
+        let Some(chunk) = chunk else {
             continue;
         };
         named.at_secs = chunk.start_secs.round() as u32;
@@ -131,7 +167,7 @@ mod tests {
         SpokenSegment {
             start_secs: start,
             end_secs: start + 1.0,
-            speaker: speaker.into(),
+            speaker: Some(speaker.into()),
             text: text.into(),
         }
     }
@@ -223,5 +259,42 @@ mod tests {
         };
         keep_supported_names(&mut analysis, &chunks, &[]);
         assert!(analysis.speakers.is_empty());
+    }
+
+    #[test]
+    fn unattributed_segments_stay_in_transcript_and_interior_timestamps_map_to_enclosing_chunk() {
+        let segments = label_segments(
+            60.0,
+            &[
+                SpokenSegment {
+                    start_secs: 0.0,
+                    end_secs: 2.0,
+                    speaker: None,
+                    text: "Opening remark.".into(),
+                },
+                spoken("s0", 2.0, "Hello everyone."),
+            ],
+        );
+        assert_eq!(
+            segment_lines(&segments),
+            "[01:00] Opening remark.\n[01:02] Speaker 1: Hello everyone."
+        );
+
+        let chunks = [
+            chunk(0.0, &["Speaker 1", "Speaker 2"]),
+            chunk(120.0, &["Speaker 1"]),
+        ];
+        let attendees = ["Ana".to_string(), "Ben".to_string()];
+        let mut analysis = MeetingAnalysis {
+            speakers: vec![
+                // Spoken-line timestamp 45s inside chunk 0 [0, 120) maps to chunk 0.
+                named(45, "Speaker 2", "Ana"),
+                // Timestamp 120s is chunk 1's start; chunk 1 lacks Speaker 2 and must not bleed into chunk 0.
+                named(120, "Speaker 2", "Ben"),
+            ],
+            ..MeetingAnalysis::default()
+        };
+        keep_supported_names(&mut analysis, &chunks, &attendees);
+        assert_eq!(analysis.speakers, [named(0, "Speaker 2", "Ana")]);
     }
 }

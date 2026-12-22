@@ -771,3 +771,46 @@ fn the_approval_digest_keeps_settings_apart_and_ignores_control_characters() {
     );
     assert!(text(Some("\0\u{1b}"), &["\u{7}"]).is_none());
 }
+
+#[test]
+fn meetings_dir_binds_project_and_trust_store_refuses_newer_or_damaged_files() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let repo = tmp.path().join("paper");
+    fs::create_dir_all(&repo).unwrap();
+    let toml = repo.join(".taskvoice.toml");
+
+    fs::write(&toml, "project = \"paper\"\nmeetings_dir = \"notes\"\n").unwrap();
+    let trust = repo_trust(&repo, &state).unwrap().unwrap();
+    decide(&state, &trust, TrustDecision::Approved).unwrap();
+    assert!(approved_meetings_dir(&repo, &state).is_some());
+
+    // Changing `project` invalidates the `meetings_dir` approval.
+    fs::write(&toml, "project = \"other\"\nmeetings_dir = \"notes\"\n").unwrap();
+    let changed = repo_trust(&repo, &state).unwrap().unwrap();
+    assert_eq!(changed.status, TrustStatus::Changed);
+    assert!(approved_meetings_dir(&repo, &state).is_none());
+
+    // Path traversal in `meetings_dir` is refused even if approved.
+    fs::write(
+        &toml,
+        "project = \"paper\"\nmeetings_dir = \"../outside\"\n",
+    )
+    .unwrap();
+    let traversal = repo_trust(&repo, &state).unwrap().unwrap();
+    decide(&state, &traversal, TrustDecision::Approved).unwrap();
+    assert!(approved_meetings_dir(&repo, &state).is_none());
+
+    // A newer format version or damaged trust file is refused on write without wiping it.
+    let trust_path = state.join("repo_trust.json");
+    let newer = r#"{"v": 99, "decisions": []}"#;
+    fs::write(&trust_path, newer).unwrap();
+    assert!(decide(&state, &changed, TrustDecision::Approved).is_err());
+    assert!(revoke(&state, &repo).is_err());
+    assert_eq!(fs::read_to_string(&trust_path).unwrap(), newer);
+
+    let damaged = "{ not json";
+    fs::write(&trust_path, damaged).unwrap();
+    assert!(decide(&state, &changed, TrustDecision::Approved).is_err());
+    assert_eq!(fs::read_to_string(&trust_path).unwrap(), damaged);
+}

@@ -150,11 +150,11 @@ taskvoice text -i "only deadlines" "email the reviewers by Friday and maybe tidy
 ```
 
 - `TASKVOICE_LLM_INSTRUCTIONS` replaces `llm.instructions`. Set it to an empty string to clear the configured instructions.
-- `-i` works with bare `taskvoice`, `record`, `text`, `toggle`, `meeting`, `meeting reprocess` and `retry` (but not `retry --list` or `retry --drop`). With `toggle` it applies to the press that starts a recording. Every other command rejects it with an error, because nothing would use it.
+- `-i` works with bare `taskvoice`, `record`, `text`, `toggle`, `meeting`, `meeting reprocess`, `retry` (but not `retry --list` or `retry --drop`) and `inbox` (but not `inbox --list` or `inbox --drop`). With `toggle` it applies to the press that starts a recording. Every other command rejects it with an error, because nothing would use it.
 
 ## Environment variables
 
-Every setting in the config file has a matching environment variable, and most of them simply override the file. Use these naming rules.
+Most settings in the config file have a matching environment variable that overrides the file. The four file-only settings (`asr.command`, `asr.extra_fields`, `llm.extra_body` and `behavior.on_event`) have no environment variable and are read only from `config.toml`. Use these naming rules for the rest.
 
 - **`TASKVOICE_<SECTION>_<KEY>`** in upper case. For example, `asr.base_url` is `TASKVOICE_ASR_BASE_URL` and `meeting.keep_audio` is `TASKVOICE_MEETING_KEEP_AUDIO`.
 - **`[behavior]` keys drop the section.** For example, `behavior.notify` is `TASKVOICE_NOTIFY` and `behavior.default_due_time` is `TASKVOICE_DEFAULT_DUE_TIME`.
@@ -165,7 +165,7 @@ Some variables have special behavior or control paths.
 | --- | --- |
 | `TASKVOICE_VOCABULARY` | Comma-separated terms added to `vocabulary`. It does not replace the list, and terms already there (in any letter case) are skipped |
 | `TASKVOICE_ASR_API_KEY`, `TASKVOICE_LLM_API_KEY` | The key itself. It wins over `api_key_env` and `api_key`. See [API keys](#api-keys) |
-| `TASKVOICE_LLM_INSTRUCTIONS`, `TASKVOICE_INBOX_TAG`, `TASKVOICE_MEETING_DIR` | An empty value clears the setting. For every other config-setting variable, plus `TASKVOICE_STATE_DIR` and `TASKVOICE_TASK_BIN`, an empty value counts as not set |
+| `TASKVOICE_LLM_INSTRUCTIONS`, `TASKVOICE_LLM_EMBEDDING_MODEL`, `TASKVOICE_INBOX_TAG`, `TASKVOICE_MEETING_DIR` | An empty value clears the setting. For every other config-setting variable, plus `TASKVOICE_STATE_DIR` and `TASKVOICE_TASK_BIN`, an empty value counts as not set |
 | `TASKVOICE_PLAIN` | The same as `ui.plain`, named like the `--plain` flag it makes permanent |
 | `TASKVOICE_CONFIG` | Path of the config file, the same as `--config`. An empty value is an error that names the variable (exit code 2): unset it to use the default file. Whitespace is treated as part of the path |
 | `TASKVOICE_STATE_DIR` | The state directory, where taskvoice keeps undo history, saved captures, meetings and logs. Default: `$XDG_STATE_HOME/taskvoice`, else `~/.local/state/taskvoice`. [Privacy and your data](privacy.md) lists what is inside |

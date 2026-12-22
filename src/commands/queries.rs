@@ -761,6 +761,9 @@ pub fn run_context_flow(
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
+    if args.repo_only && ctx.repo_root.is_none() {
+        return Ok(());
+    }
     let scope_project = ctx.query_scope(args.all)?.project();
     emit_context_warning(&ctx, mode, ui);
     let tw = TaskwarriorClient::default();
@@ -770,7 +773,7 @@ pub fn run_context_flow(
         &ctx.finding_tag,
         !args.no_findings,
         args.findings_limit,
-        None,
+        args.limit,
     )?;
 
     if mode.json || args.format == ContextFormat::Json {

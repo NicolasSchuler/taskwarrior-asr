@@ -169,37 +169,20 @@ fn escape_c1_controls(json: String) -> String {
     out
 }
 
-/// Strip ANSI CSI and OSC escape sequences so display width calculations are exact.
+/// Strip 7-bit and 8-bit ANSI escape sequences (CSI, OSC, DCS, SOS, PM, APC, SS2/SS3, nF) so
+/// display width calculations and sanitized text never carry control payloads or lose text after
+/// C1 string terminators (`U+009C`) or malformed CSI prefixes.
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    for ch in chars.by_ref() {
-                        if ('@'..='~').contains(&ch) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(ch) = chars.next() {
-                        if ch == '\x07' {
-                            break;
-                        }
-                        if ch == '\x1b' && matches!(chars.peek(), Some('\\')) {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
+        match c {
+            '\u{1b}' => crate::domain::skip_escape_sequence(&mut chars),
+            '\u{9b}' => crate::domain::skip_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                crate::domain::skip_string(&mut chars)
             }
-        } else {
-            out.push(c);
+            _ => out.push(c),
         }
     }
     out
@@ -237,6 +220,10 @@ mod tests {
             Some("ab\n\tcd \u{1f469}\u{200d}\u{1f4bb}\u{fe0f}")
         );
         assert_eq!(without_terminal_controls("line one\n\tline two"), None);
+        assert_eq!(strip_ansi("\x1b]0;title\u{9c}keep"), "keep");
+        assert_eq!(strip_ansi("\x1b[123\nBuy milk"), "\nBuy milk");
+        assert_eq!(strip_ansi("\x1b[123éBuy milk"), "éBuy milk");
+        assert_eq!(strip_ansi("\u{9b}31mred\u{9b}0m"), "red");
     }
 
     #[test]

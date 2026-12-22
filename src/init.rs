@@ -167,6 +167,9 @@ impl<T> PerServer<T> {
 
 /// The answers so far.
 struct Draft {
+    /// Snapshot of the config as loaded before the wizard ran, so backing up with Esc and
+    /// switching modes or leaving a preset never saves abandoned edits.
+    initial_cfg: Config,
     cfg: Config,
     mode: Mode,
     found: Option<Vec<Found>>,
@@ -260,10 +263,12 @@ pub async fn run_init_with(
     } else {
         Mode::Voice
     };
+    let initial_cfg = cfg.clone();
     let mut wizard = Wizard {
         p,
         env,
         d: Draft {
+            initial_cfg,
             cfg,
             mode,
             found: None,
@@ -287,6 +292,7 @@ pub async fn run_init_with(
     if crate::shutdown::termination_requested() {
         return Err(aborted().into());
     }
+    wizard.restore_excluded_sections();
     let Wizard { p, d, .. } = wizard;
 
     document.update(&d.cfg);
@@ -578,21 +584,40 @@ impl Wizard<'_, '_> {
             if let Some(model) = preset.and_then(|preset| preset.model(s)) {
                 *f.model = model.to_string();
             }
-            if choice == Choice::SameAsLlm && f.key.is_none() && f.env.is_none() {
-                // The same server as the language model, so its key may follow.
+            if choice == Choice::SameAsLlm {
+                // Step::Key(Asr) is skipped for SameAsLlm, so always mirror the current LLM key.
                 *f.key = llm_key;
                 *f.env = llm_env;
             } else if changed && had_key {
                 self.note("The server changed, so the key saved for the old one is not used.")?;
             }
         }
-        if let (Choice::Preset(k), ProviderSection::Llm) = (choice, s) {
-            // Only what the provider documents: its way to turn thinking off, and no
-            // `chat_template_kwargs`, which some cloud servers refuse.
-            let preset = PRESETS[k];
-            self.d.cfg.llm.reasoning_effort = preset.reasoning_effort.map(str::to_string);
-            if preset.cloud {
-                self.d.cfg.llm.disable_thinking = false;
+        match (choice, s) {
+            (Choice::Preset(k), ProviderSection::Llm) => {
+                // Only what the provider documents: its way to turn thinking off, and no
+                // `chat_template_kwargs`, which some cloud servers refuse.
+                let preset = PRESETS[k];
+                self.d.cfg.llm.reasoning_effort = preset.reasoning_effort.map(str::to_string);
+                if preset.cloud {
+                    self.d.cfg.llm.disable_thinking = false;
+                } else {
+                    self.d.cfg.llm.disable_thinking = self.d.initial_cfg.llm.disable_thinking;
+                }
+            }
+            (_, ProviderSection::Llm) => {
+                // Leaving a cloud/local preset via Esc restores the baseline thinking fields.
+                self.d.cfg.llm.reasoning_effort = self.d.initial_cfg.llm.reasoning_effort.clone();
+                self.d.cfg.llm.disable_thinking = self.d.initial_cfg.llm.disable_thinking;
+            }
+            (Choice::Preset(k), ProviderSection::Asr) => {
+                self.d.cfg.asr.send_prompt = PRESETS[k].send_prompt;
+            }
+            (Choice::SameAsLlm, ProviderSection::Asr) => {
+                self.d.cfg.asr.send_prompt = servers::preset_at(&self.d.cfg.asr.base_url)
+                    .map_or(self.d.initial_cfg.asr.send_prompt, |p| p.send_prompt);
+            }
+            (_, ProviderSection::Asr) => {
+                self.d.cfg.asr.send_prompt = self.d.initial_cfg.asr.send_prompt;
             }
         }
         *self.d.choice.get_mut(s) = Some(choice);
@@ -840,6 +865,12 @@ impl Wizard<'_, '_> {
 
     fn microphone(&mut self) -> io::Result<Nav> {
         self.heading("Microphone")?;
+        if cfg!(not(feature = "microphone")) {
+            self.note(
+                "This taskvoice binary was built without microphone support (`--file`, `taskvoice text`, and MCP still work; reinstall with default features to record from a microphone).",
+            )?;
+            return Ok(Nav::Next(Step::FindingTag));
+        }
         let devices = (self.env.input_devices)();
         if devices.is_empty() {
             writeln!(
@@ -939,7 +970,25 @@ impl Wizard<'_, '_> {
         Ok(Nav::Next(Step::Summary))
     }
 
+    /// Restore any sections excluded by the selected mode from `initial_cfg`, so edits made
+    /// before pressing Esc back to `Mode` (including pasted API keys) are never silently saved.
+    fn restore_excluded_sections(&mut self) {
+        match self.d.mode {
+            Mode::Voice => {}
+            Mode::Typed => {
+                self.d.cfg.asr = self.d.initial_cfg.asr.clone();
+                self.d.cfg.audio = self.d.initial_cfg.audio.clone();
+            }
+            Mode::Agents => {
+                self.d.cfg.llm = self.d.initial_cfg.llm.clone();
+                self.d.cfg.asr = self.d.initial_cfg.asr.clone();
+                self.d.cfg.audio = self.d.initial_cfg.audio.clone();
+            }
+        }
+    }
+
     fn summary(&mut self) -> io::Result<Nav> {
+        self.restore_excluded_sections();
         self.heading("Summary")?;
         let mut rows: Vec<(&str, String)> = vec![(
             "Capture",

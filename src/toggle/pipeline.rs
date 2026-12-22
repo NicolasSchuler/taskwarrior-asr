@@ -339,10 +339,12 @@ impl Pipeline<'_, '_> {
                 .min(wait_started.elapsed().as_millis() as u64),
         );
         self.metrics.task_calls += workspace.task_calls;
-        if let Some(warning) = &workspace.warning {
-            self.log
-                .error(workspace.log_warning.as_deref().unwrap_or_default());
-            self.warnings.push(warning.clone());
+        if workspace.warning.is_some() {
+            let safe = workspace.log_warning.as_deref().unwrap_or_default();
+            self.log.error(safe);
+            if !safe.is_empty() {
+                self.warnings.push(safe.to_string());
+            }
         }
         Ok((transcript, llm, workspace))
     }

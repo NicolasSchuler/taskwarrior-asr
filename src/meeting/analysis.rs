@@ -453,7 +453,7 @@ impl SummaryRun<'_> {
             section.replace_part(stored, fresh);
         }
         updated.updated_at = Utc::now();
-        notes::rewrite_section(self.session, &updated, &path, edit)?;
+        notes::rewrite_section(self.session, &updated, &path, edit, cfg)?;
         *record = updated;
         self.session.save(record).with_context(|| {
             format!("the note was updated but meeting `{id}` could not be saved; run the same command again")
@@ -716,7 +716,8 @@ impl SummaryRun<'_> {
     /// Mark in the note which proposals were saved as which tasks; say so on stderr when the note
     /// cannot be updated (the tasks and the session are saved either way).
     fn note_saved_tasks(&self, record: &MeetingRecord, md_path: &Path) {
-        if let Err(err) = notes::update_saved_tasks(self.session, record, md_path) {
+        if let Err(err) = notes::update_saved_tasks(self.session, record, md_path, self.request.cfg)
+        {
             eprintln!(
                 "{} The meeting note does not show which tasks were saved: {err:#}",
                 style::amber(self.output.ui.color, "⚠")

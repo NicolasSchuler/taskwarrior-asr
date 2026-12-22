@@ -36,7 +36,7 @@ Each method starts `taskvoice mcp` as a local process communicating over standar
 - `--apply` changes nothing when the agent already runs taskvoice's server, and refuses to replace a different server named `taskvoice`: remove or rename it first. Running it again is safe.
 - A JSON file keeps its comments, order and other entries; the previous version is saved next to it as `FILE.taskvoice.bak`.
 - If the agent's command is not installed, `--apply` stops and prints the command to run yourself.
-- `install claude` also prints an optional allowlist for the read-only task tools and a `SessionStart` hook that adds `taskvoice context` to each session; `install agy` prints the Antigravity allowlist. The allowlists leave out `list_meetings` and `get_meeting`, so the agent asks before it reads your meetings. Both print lines for your `AGENTS.md`.
+- `install claude` also prints an optional allowlist for the read-only task tools and a `SessionStart` hook that adds `taskvoice context --repo-only --limit 30 --findings-limit 10` to each session; `install agy` prints the Antigravity allowlist. The allowlists leave out `list_meetings` and `get_meeting`, so the agent asks before it reads your meetings. Both print lines for your `AGENTS.md`.
 
 Formats and commands were checked against each agent's documentation in December 2026 ([Claude Code](https://code.claude.com/docs/en/mcp), [Codex](https://learn.chatgpt.com/docs/extend/mcp), [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/), [Antigravity](https://antigravity.google/docs/mcp), [Cursor](https://cursor.com/docs/mcp), [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration), [Zed](https://zed.dev/docs/ai/mcp), [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)). **The project's tests use fake agent commands and temporary files; none of these setups has been tried with the real agent.**
 
@@ -258,9 +258,9 @@ _Generated: 2026-12-10 22:04 +01:00_
 </details>
 
 - `--format json` (or `--json`) prints the brief as JSON.
-- `--all` covers every project.
-- `--no-findings` leaves findings out, and `--findings-limit N` sets how many recent findings to include.
-- It uses the project from `-p` or the Git repository you run it in, never the last repository you used. Outside a repository it covers every project.
+- `--all` covers every project; `--repo-only` exits silently with no output when run outside a Git repository with no explicit `-p` project (handy for session-start hooks).
+- `--limit N` caps the number of open tasks shown; `--no-findings` leaves findings out, and `--findings-limit N` sets how many recent findings to include.
+- It uses the project from `-p` or the Git repository you run it in, never the last repository you used. Outside a repository (without `--repo-only`) it covers every project.
 
 An agent with a shell can also run `taskvoice add`, `taskvoice note` and `taskvoice done` directly. See [Daily commands](daily-use.md).
 

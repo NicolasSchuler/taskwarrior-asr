@@ -5,7 +5,7 @@
 
 use super::cards::{ReviewCard, canonical};
 use super::fallback::fallback_fix;
-use super::fields::{apply_field, field_hint, field_input};
+use super::fields::{field_hint, field_input};
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
 use crate::capture_commit::CaptureReview;
@@ -193,32 +193,41 @@ fn change_fields(
 ) -> anyhow::Result<bool> {
     let default_due_time = &request.cfg.behavior.default_due_time;
     eprintln!("  Enter keeps a value as shown; - clears it.");
-    for field in CardField::offered(item.kind) {
-        let label = field.label(item.kind);
-        // What may be typed; what an empty field means is said above.
-        let hint = field_hint(field, item.kind, opts);
-        if let Some(forms) = hint.split(" · ").next().filter(|forms| !forms.is_empty()) {
-            eprintln!("  {label}: {forms}");
-        }
-        loop {
-            let current = match field_input(field, item, default_due_time) {
-                typed if typed.is_empty() => unset_label(field, item, opts),
-                typed => sanitize_display_text(&typed),
-            };
-            let typed = match ask(&format!("  {label} [{current}]: "))? {
-                Answer::Closed => return Ok(false),
-                Answer::Default => break,
-                // `-` clears a note or a new title, as it clears the other fields.
-                Answer::Text(text) if field == CardField::Text && text == "-" => String::new(),
-                Answer::Text(text) => text,
-            };
-            match apply_field(field, item, &typed, opts) {
-                Ok(()) => break,
-                Err(error) => eprintln!("  {}", sanitize_display_text(&error)),
+    let mut draft = item.clone();
+    loop {
+        for field in CardField::offered(draft.kind) {
+            let label = field.label(draft.kind);
+            // What may be typed; what an empty field means is said above.
+            let hint = field_hint(field, draft.kind, opts);
+            if let Some(forms) = hint.split(" · ").next().filter(|forms| !forms.is_empty()) {
+                eprintln!("  {label}: {forms}");
+            }
+            loop {
+                let current = match field_input(field, &draft, default_due_time) {
+                    typed if typed.is_empty() => unset_label(field, &draft, opts),
+                    typed => sanitize_display_text(&typed),
+                };
+                let typed = match ask(&format!("  {label} [{current}]: "))? {
+                    Answer::Closed => return Ok(false),
+                    Answer::Default => break,
+                    // `-` clears a note or a new title, as it clears the other fields.
+                    Answer::Text(text) if field == CardField::Text && text == "-" => String::new(),
+                    Answer::Text(text) => text,
+                };
+                match super::fields::set_field_only(field, &mut draft, &typed, default_due_time) {
+                    Ok(()) => break,
+                    Err(error) => eprintln!("  {}", sanitize_display_text(&error)),
+                }
             }
         }
+        match super::fields::validate_item(&draft, opts) {
+            Ok(()) => {
+                *item = draft;
+                return Ok(true);
+            }
+            Err(error) => eprintln!("  {}", sanitize_display_text(&error)),
+        }
     }
-    Ok(true)
 }
 
 /// What an empty field stands for, in the prompt: the repository's project, `unchanged` for a

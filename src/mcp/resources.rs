@@ -83,15 +83,17 @@ impl TemplateSpec {
     }
 }
 
-pub(super) fn resource_definitions() -> Value {
-    json!([
-        {
-            "uri": CONTEXT_URI,
-            "name": "Current project context",
-            "description": "Markdown brief of the most urgent open tasks and recent findings of the current project.",
-            "mimeType": "text/markdown"
-        }
-    ])
+pub(super) fn resource_definitions(version: ProtocolVersion) -> Value {
+    let mut resource = json!({
+        "uri": CONTEXT_URI,
+        "name": "Current project context",
+        "description": "Markdown brief of the most urgent open tasks and recent findings of the current project.",
+        "mimeType": "text/markdown"
+    });
+    if version.has_titles() {
+        resource["title"] = json!("Current project context");
+    }
+    json!([resource])
 }
 
 pub(super) fn template_definitions(version: ProtocolVersion) -> Vec<Value> {
@@ -169,6 +171,15 @@ impl McpServer {
 
     /// `taskvoice://findings{?q}`: what `search_findings` returns without arguments but `query`.
     fn findings_markdown(&self, query: Option<String>) -> Result<String, RpcError> {
+        if let Some(raw) = query.as_deref()
+            && !raw.trim().is_empty()
+            && let Err(err) = crate::text::search::SearchQuery::parse(raw)
+        {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                format!("Invalid findings query: {err}"),
+            ));
+        }
         let args = SearchFindings {
             query,
             ..SearchFindings::default()
@@ -186,6 +197,9 @@ impl McpServer {
     /// `taskvoice://meeting/{id}`: what `get_meeting` returns as `markdown`. A meeting outside
     /// the scope, or one that cannot be loaded, reads like a missing one.
     fn meeting_markdown(&self, id: &str) -> Option<String> {
+        if id.trim().is_empty() {
+            return None;
+        }
         let args = GetMeeting {
             id: Some(id.to_string()),
             ..GetMeeting::default()
@@ -201,7 +215,7 @@ fn path_variable(uri: &str, prefix: &str) -> Option<String> {
     if rest.is_empty() || rest.contains(['/', '?', '#']) {
         return None;
     }
-    percent_decode(rest).filter(|v| !v.contains('/'))
+    percent_decode(rest).filter(|v| !v.contains('/') && !v.trim().is_empty())
 }
 
 /// `taskvoice://findings`, or with `?q=TEXT`. A blank `q` counts as omitted.

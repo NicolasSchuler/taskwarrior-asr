@@ -354,8 +354,6 @@ impl TaskwarriorClient {
             task.remove(computed);
         }
         let mut args = self.without_defaults()?;
-        // Only this task, never the other instances of a recurring one.
-        args.push("rc.recurrence.confirmation=no".into());
         args.push("import".into());
         let input = Value::Array(vec![Value::Object(task)]).to_string();
         self.run_write(&args, Some(input.into_bytes()))

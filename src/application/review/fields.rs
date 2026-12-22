@@ -94,6 +94,30 @@ pub(crate) fn field_hint(field: CardField, kind: ItemKind, opts: &CommitOptions)
     }
 }
 
+/// Set `field` of `item` from the typed `input`, checking only this field's syntax (so clearing
+/// the sole modified field of an `Update` while stepping to another field is allowed).
+pub(crate) fn set_field_only(
+    field: CardField,
+    item: &mut StructuredItem,
+    input: &str,
+    default_due_time: &str,
+) -> Result<(), String> {
+    let mut changed = item.clone();
+    set_field(field, &mut changed, input.trim(), default_due_time)?;
+    *item = changed;
+    Ok(())
+}
+
+/// Check the whole `item` as a commit would check it (catching e.g. a no-op update or missing
+/// description).
+pub(crate) fn validate_item(item: &StructuredItem, opts: &CommitOptions) -> Result<(), String> {
+    let mut alone = opts.clone();
+    alone.raw_transcript = None;
+    plan_batch(std::slice::from_ref(item), &alone)
+        .map(|_| ())
+        .map_err(|err| refusal(&err, item))
+}
+
 /// Set `field` of `item` from the typed `input`, or say why it cannot be; `item` is unchanged
 /// then. The whole item is checked as a commit would check it.
 pub(crate) fn apply_field(
@@ -104,9 +128,7 @@ pub(crate) fn apply_field(
 ) -> Result<(), String> {
     let mut changed = item.clone();
     set_field(field, &mut changed, input.trim(), &opts.default_due_time)?;
-    let mut alone = opts.clone();
-    alone.raw_transcript = None;
-    plan_batch(std::slice::from_ref(&changed), &alone).map_err(|err| refusal(&err, &changed))?;
+    validate_item(&changed, opts)?;
     *item = changed;
     Ok(())
 }
@@ -338,5 +360,19 @@ mod tests {
         assert!(field_hint(CardField::Project, ItemKind::Todo, &opts).contains("paper"));
         assert!(field_hint(CardField::Due, ItemKind::Update, &opts).contains("- clears"));
         assert!(field_hint(CardField::Due, ItemKind::Todo, &opts).contains("tomorrow"));
+    }
+
+    #[test]
+    fn set_field_only_allows_clearing_sole_update_field_before_setting_another() {
+        let mut item = update();
+        item.priority = None;
+        item.tags.clear();
+        // Clearing the only populated field succeeds during in-place stepping;
+        // final validation happens on Enter once the replacement field is set.
+        set_field_only(CardField::Due, &mut item, "", "23:59:59").unwrap();
+        assert_eq!(item.due, None);
+        assert!(validate_item(&item, &opts()).is_err());
+        set_field_only(CardField::Wait, &mut item, "+3d", "23:59:59").unwrap();
+        assert!(validate_item(&item, &opts()).is_ok());
     }
 }

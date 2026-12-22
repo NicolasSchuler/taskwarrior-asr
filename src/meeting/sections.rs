@@ -102,19 +102,43 @@ pub(super) fn names_meeting(note: &str, id: &str) -> bool {
 }
 
 /// Byte offsets of the lines that start a `## ` section, outside fenced code, with their text.
+/// Follows CommonMark §4.5 fenced code rules: opening fence length (`>= 3`), matching fence char,
+/// no backtick in a backtick fence's info string (so an inline ```` ```code``` ```` span does not
+/// open a fence), and closing fence at least as long as the opener with only trailing whitespace.
 fn headings(note: &str) -> Vec<(usize, &str)> {
     let mut found = Vec::new();
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<(u8, usize)> = None;
     let mut start = 0;
     for line in note.split_inclusive('\n') {
         let text = line.trim_end_matches(['\n', '\r']);
         let indented = text.trim_start_matches(' ');
-        let marker = ["```", "~~~"]
-            .into_iter()
-            .find(|m| text.len() - indented.len() <= 3 && indented.starts_with(m));
+        let leading_spaces = text.len() - indented.len();
+        let marker = if leading_spaces <= 3 {
+            let bytes = indented.as_bytes();
+            bytes
+                .first()
+                .copied()
+                .filter(|&b| b == b'`' || b == b'~')
+                .and_then(|ch| {
+                    let run_len = bytes.iter().take_while(|&&b| b == ch).count();
+                    (run_len >= 3).then_some((ch, run_len, &indented[run_len..]))
+                })
+        } else {
+            None
+        };
         match (fence, marker) {
-            (None, Some(m)) => fence = Some(m),
-            (Some(open), Some(m)) if open == m => fence = None,
+            (None, Some((ch, run_len, rest))) => {
+                if ch == b'~' || !rest.contains('`') {
+                    fence = Some((ch, run_len));
+                }
+            }
+            (Some((open_ch, open_len)), Some((ch, run_len, rest)))
+                if ch == open_ch
+                    && run_len >= open_len
+                    && rest.trim_matches([' ', '\t']).is_empty() =>
+            {
+                fence = None;
+            }
             (None, None) if text.starts_with("## ") => found.push((start, text.trim_end())),
             _ => {}
         }
@@ -326,5 +350,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, format!("{short}\n\n## Open Questions\n\n- ?\n\n"));
+    }
+
+    #[test]
+    fn inline_code_spans_and_nested_four_backtick_fences_follow_commonmark() {
+        let note = concat!(
+            "# Sync\n\n",
+            "_Date: 2026-12-22 10:00 CET · ID: 20261222-100000-abcdef_\n\n",
+            "## Executive Summary\n\n",
+            "Inline ```code``` span does not open a fence.\n\n",
+            "````markdown\n",
+            "```text\n",
+            "## Key Decisions\n",
+            "```\n",
+            "````\n\n",
+            "## Key Decisions\n\n",
+            "- Real decision\n\n",
+            "## Transcript\n\n",
+            "Hello\n"
+        );
+        let fresh = "## Key Decisions\n\n- Updated decision\n\n";
+        let out = splice_section(note, ID, NoteSection::Decisions, fresh, true).unwrap();
+        assert!(out.contains("````markdown\n```text\n## Key Decisions\n```\n````"));
+        assert!(out.contains("- Updated decision"));
+        assert!(!out.contains("- Real decision"));
     }
 }

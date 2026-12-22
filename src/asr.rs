@@ -190,22 +190,25 @@ pub enum AsrError {
 }
 
 /// JSON body of a successful transcription response (`response_format=json`, the API default).
-/// Extra fields are ignored; `segments` is read leniently (see [`speaker_segments`]).
+/// Extra fields are ignored; `text` is optional when `segments` carries the spoken words (as on
+/// some WhisperX diarization servers); `segments` is read leniently (see [`speaker_segments`]).
 #[derive(Debug, Deserialize)]
 struct TranscriptionResponse {
-    text: String,
+    #[serde(default)]
+    text: Option<String>,
     #[serde(default)]
     segments: Option<serde_json::Value>,
 }
 
-/// A stretch of speech the server attributed to one speaker, as it returned it. `speaker` is the
-/// server's own label (`A`, `speaker_0`, or a name): data, never an instruction.
+/// A stretch of speech returned by a diarized transcription server. `speaker` is the server's own
+/// label (`A`, `speaker_0`, or a name) — data, never an instruction — or `None` for an
+/// unattributed segment in a diarized reply whose spoken words must still be preserved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpokenSegment {
     /// Seconds from the start of the audio sent.
     pub start_secs: f64,
     pub end_secs: f64,
-    pub speaker: String,
+    pub speaker: Option<String>,
     pub text: String,
 }
 
@@ -414,15 +417,17 @@ impl AsrClient {
         }
         let url = self.transcriptions_url();
         let mime = mime_for_filename(filename);
+        // Mistral Voxtral (`diarize`) rejects `language` alongside `timestamp_granularities`, and
+        // rejects OpenAI's `prompt`; OpenAI `diarized_json` also refuses `prompt`.
         let language = self
             .config
             .language
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let prompt = prompt.map(str::trim).filter(|s| {
-            self.config.send_prompt && !s.is_empty() && speakers != SpeakerLabels::DiarizedJson
-        });
+            .filter(|s| !s.is_empty() && speakers != SpeakerLabels::Diarize);
+        let prompt = prompt
+            .map(str::trim)
+            .filter(|s| self.config.send_prompt && !s.is_empty() && speakers == SpeakerLabels::Off);
         let speaker_fields: &[(&str, &str)] = match speakers {
             SpeakerLabels::Off => &[],
             SpeakerLabels::DiarizedJson => &[
@@ -552,13 +557,19 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<ChunkTranscript, Asr
             .as_ref()
             .map(speaker_segments)
             .unwrap_or_default();
-        let text = if parsed.text.trim().is_empty() {
-            let parts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
-            parts.join(" ")
-        } else {
-            parsed.text
-        };
-        return Ok(ChunkTranscript { text, segments });
+        if parsed.text.is_some() || !segments.is_empty() {
+            let text = match parsed.text {
+                Some(text) if !text.trim().is_empty() => text,
+                _ => {
+                    let parts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
+                    parts.join(" ")
+                }
+            };
+            if text.trim().is_empty() {
+                return Err(AsrError::EmptyTranscript);
+            }
+            return Ok(ChunkTranscript { text, segments });
+        }
     }
 
     // Reject HTML proxy / captive-portal pages returned with HTTP 200.
@@ -601,21 +612,24 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<ChunkTranscript, Asr
     ))
 }
 
-/// The segments of a reply that name a speaker: `speaker` (OpenAI `diarized_json`) or
-/// `speaker_id` (Mistral `diarize`), as text or a number, with `start`, `end` and `text`. Anything
-/// else (Whisper's segments without speakers, odd entries) is left out.
+/// The segments of a diarized reply: `speaker` (OpenAI `diarized_json`) or `speaker_id` (Mistral
+/// `diarize`), as text or a number, with `start`, `end` and `text`. When none of the segments
+/// carry a speaker (plain Whisper `verbose_json`), returns an empty list. Once at least one
+/// segment carries a speaker, text-bearing unattributed segments (`speaker: null` or missing) are
+/// kept with `speaker: None` so spoken words are never silently dropped.
 fn speaker_segments(raw: &serde_json::Value) -> Vec<SpokenSegment> {
     let label = |value: Option<&serde_json::Value>| match value? {
         serde_json::Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
         serde_json::Value::Number(n) => Some(n.to_string()),
         _ => None,
     };
-    raw.as_array()
+    let parsed: Vec<SpokenSegment> = raw
+        .as_array()
         .into_iter()
         .flatten()
         .filter_map(|segment| {
             let speaker =
-                label(segment.get("speaker")).or_else(|| label(segment.get("speaker_id")))?;
+                label(segment.get("speaker")).or_else(|| label(segment.get("speaker_id")));
             let text = segment.get("text")?.as_str()?.trim();
             let start = segment.get("start")?.as_f64()?;
             let end = segment
@@ -629,7 +643,12 @@ fn speaker_segments(raw: &serde_json::Value) -> Vec<SpokenSegment> {
                 text: text.to_string(),
             })
         })
-        .collect()
+        .collect();
+    if parsed.iter().any(|segment| segment.speaker.is_some()) {
+        parsed
+    } else {
+        Vec::new()
+    }
 }
 
 fn mime_for_filename(filename: &str) -> &'static str {
@@ -732,6 +751,7 @@ mod tests {
             .await;
         let client = AsrClient::new(AsrConfig {
             base_url: format!("{}/v1", server.uri()),
+            language: Some("en".into()),
             ..AsrConfig::default()
         })
         .unwrap();
@@ -754,14 +774,20 @@ mod tests {
                 SpokenSegment {
                     start_secs: 0.0,
                     end_secs: 1.5,
-                    speaker: "A".into(),
+                    speaker: Some("A".into()),
                     text: "Hello Ana.".into()
                 },
                 SpokenSegment {
                     start_secs: 1.5,
                     end_secs: 2.0,
-                    speaker: "1".into(),
+                    speaker: Some("1".into()),
                     text: "Hi Ben.".into()
+                },
+                SpokenSegment {
+                    start_secs: 2.0,
+                    end_secs: 3.0,
+                    speaker: None,
+                    text: "No speaker".into()
                 },
             ]
         );
@@ -775,10 +801,11 @@ mod tests {
                 .map(|(name, _)| name)
                 .collect()
         };
-        assert_eq!(names(0), ["file", "model", "prompt"]);
+        assert_eq!(names(0), ["file", "model", "language", "prompt"]);
         assert_eq!(
             form_fields(&requests[1])[2..],
             [
+                ("language".to_string(), "en".to_string()),
                 ("response_format".to_string(), "diarized_json".to_string()),
                 ("chunking_strategy".to_string(), "auto".to_string()),
             ],
@@ -787,11 +814,21 @@ mod tests {
         assert_eq!(
             form_fields(&requests[2])[2..],
             [
-                ("prompt".to_string(), "Domain vocabulary: RoPE".to_string()),
                 ("diarize".to_string(), "true".to_string()),
                 ("timestamp_granularities".to_string(), "segment".to_string()),
-            ]
+            ],
+            "diarize omits language and prompt (Mistral rejects both)"
         );
+
+        // Segment-only JSON without top-level `text` still succeeds, while error JSON fails.
+        let seg_only = parse_asr_body(
+            r#"{"segments":[{"speaker":"A","start":0.0,"end":1.0,"text":"Ship Friday"}]}"#,
+            "application/json",
+        )
+        .unwrap();
+        assert_eq!(seg_only.text, "Ship Friday");
+        assert_eq!(seg_only.segments.len(), 1);
+        assert!(parse_asr_body(r#"{"error":"bad"}"#, "application/json").is_err());
     }
 
     #[test]
@@ -803,7 +840,7 @@ mod tests {
         .unwrap();
         assert_eq!(reply.text, "One. Two.");
         assert_eq!(reply.segments.len(), 2);
-        assert_eq!(reply.segments[1].speaker, "speaker_1");
+        assert_eq!(reply.segments[1].speaker.as_deref(), Some("speaker_1"));
     }
 
     #[tokio::test]

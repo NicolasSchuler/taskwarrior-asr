@@ -638,7 +638,19 @@ impl<'a> Session<'a> {
             self.transcript_edited,
         );
         let field = form.fields[form.focused];
-        if let Err(error) = apply_field(field, draft, form.editor.text(), &opts) {
+        let result = if step.is_some() {
+            // While stepping between fields (Tab/Shift-Tab), validate only this field's syntax
+            // so clearing the sole modified field of an Update to fill another field works.
+            super::fields::set_field_only(
+                field,
+                draft,
+                form.editor.text(),
+                &self.request.cfg.behavior.default_due_time,
+            )
+        } else {
+            apply_field(field, draft, form.editor.text(), &opts)
+        };
+        if let Err(error) = result {
             form.error = Some(error);
             return;
         }

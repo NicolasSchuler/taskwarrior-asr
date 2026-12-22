@@ -173,10 +173,15 @@ fn form_text(value: &Value) -> String {
     }
 }
 
-/// A field name as shown: a long or digit-heavy one may be a key pasted in the wrong place.
-fn shown_name(field: &str) -> &str {
+/// A field name as shown: a long, digit-heavy or key-like one may be a key pasted in the wrong
+/// place.
+pub(super) fn shown_name(field: &str) -> &str {
     let digits = field.chars().filter(char::is_ascii_digit).count();
-    if field.chars().count() > 40 || digits >= 6 || !is_valid_field_name(field) {
+    if field.chars().count() > 40
+        || digits >= 6
+        || !is_valid_field_name(field)
+        || crate::text::secrets::holds_secret(field)
+    {
         "(a name that looks like a key)"
     } else {
         field

@@ -86,6 +86,7 @@ impl TaskwarriorClient {
         // Once the first write starts, finish recording its actual outcome.
         check_before_write()?;
         let mut committed = Vec::new();
+        let mut expected_notes: Vec<Option<Vec<String>>> = Vec::new();
         // Track tasks intentionally moved to a new project earlier in this same batch so
         // follow-up items on the same UUID verify the updated project instead of failing scope.
         let mut moved_projects: HashMap<String, Option<String>> = HashMap::new();
@@ -99,7 +100,7 @@ impl TaskwarriorClient {
                     .and_then(|task| self.write_item(operation, task, read_back))
             };
             match result {
-                Ok(item) => {
+                Ok((item, pending_notes)) => {
                     if let Operation::Update { target, patch, .. } = operation
                         && patch.project.changed()
                     {
@@ -111,10 +112,11 @@ impl TaskwarriorClient {
                         moved_projects.insert(target.to_ascii_lowercase(), next_project);
                     }
                     committed.push(item);
+                    expected_notes.push(pending_notes);
                 }
                 Err(error) => {
                     let (batch, history_warning) =
-                        self.record(committed, &plan.options, state_dir, source);
+                        self.record(committed, &expected_notes, &plan.options, state_dir, source);
                     let committed_batch = (!batch.items.is_empty()).then(|| Box::new(batch));
                     return Err(match error {
                         Error::UnknownWrite { reason } => Error::MutationUnknown {
@@ -137,7 +139,9 @@ impl TaskwarriorClient {
                 }
             }
         }
-        Ok(self.record(committed, &plan.options, state_dir, source).0)
+        Ok(self
+            .record(committed, &expected_notes, &plan.options, state_dir, source)
+            .0)
     }
 
     pub fn apply_recorded_change(
@@ -192,8 +196,10 @@ impl TaskwarriorClient {
         let _lock = journal::acquire_history_lock(state_dir)?;
         let prior = self.pin_targets(std::slice::from_mut(&mut op), scope)?;
         check_before_write()?;
-        let item = self.write_item(&op, prior, read_back)?;
-        Ok(self.record(vec![item], opts, state_dir, Some(source)).0)
+        let (item, pending_notes) = self.write_item(&op, prior, read_back)?;
+        Ok(self
+            .record(vec![item], &[pending_notes], opts, state_dir, Some(source))
+            .0)
     }
 
     fn prior(&self, op: &Operation, scope: Option<&str>) -> Result<Option<TwTask>, Error> {
@@ -359,7 +365,7 @@ impl TaskwarriorClient {
         op: &Operation,
         prior: Option<TwTask>,
         read_back: &mut ReadBack<'_>,
-    ) -> Result<CommittedItem, Error> {
+    ) -> Result<(CommittedItem, Option<Vec<String>>), Error> {
         let receipt = self.apply_operation(op)?;
         // A non-zero exit is not a rejection until the task says so: Taskwarrior also exits
         // non-zero when a hook fails after the change was saved.
@@ -414,12 +420,18 @@ impl TaskwarriorClient {
             item.unavailable(
                 "Taskwarrior did not report a UUID. Undo and follow-up annotations are unavailable",
             );
-            return Ok(item);
+            return Ok((item, None));
         };
         if prior.is_none() {
-            // A creation: its notes were imported with it.
-            self.record_imported_notes(op, &mut item, checked_after.as_ref());
-            return Ok(item);
+            // A creation: its notes were imported with it. If the task was already read back on a
+            // non-zero exit, verify the notes now; on a clean exit, defer until `finalize_creations`
+            // reads the stored task back so `on-add` hook drops/rewrites are also caught.
+            if let Some(after) = checked_after.as_ref() {
+                self.record_imported_notes(op.follow_up_notes(), &mut item, Some(after));
+                return Ok((item, None));
+            }
+            let notes = op.follow_up_notes().to_vec();
+            return Ok((item, (!notes.is_empty()).then_some(notes)));
         }
         let mut unknown_follow_up_notes = Vec::new();
         // Notes whose `task` exited non-zero: decided below from the task read back.
@@ -522,30 +534,35 @@ impl TaskwarriorClient {
                 item.unavailable("Could not verify the resulting task. Undo is unavailable");
             }
         }
-        Ok(item)
+        Ok((item, None))
     }
 
-    /// The outcome of the notes imported with a new task: all saved after a clean exit, else
-    /// each as found on the task read back (`after`), since a hook may have changed them.
+    /// The outcome of the notes imported with a new task, checked against the task read back
+    /// (`after`), since an `on-add` hook may have dropped or rewritten them.
     fn record_imported_notes(
         &self,
-        op: &Operation,
+        notes: &[String],
         item: &mut CommittedItem,
         after: Option<&TwTask>,
     ) {
-        for note in op.follow_up_notes() {
-            let saved = after.is_none_or(|after| {
-                after
-                    .annotations
-                    .iter()
-                    .any(|annotation| annotation.description == *note)
-            });
-            let outcome = if saved {
-                item.annotation.get_or_insert_with(|| note.clone());
-                AnnotationOutcome::Applied
-            } else {
-                item.warn("Change applied but Taskwarrior did not keep an additional annotation");
-                AnnotationOutcome::Rejected
+        for note in notes {
+            let outcome = match after {
+                Some(after) => {
+                    if after
+                        .annotations
+                        .iter()
+                        .any(|annotation| annotation.description == *note)
+                    {
+                        item.annotation.get_or_insert_with(|| note.clone());
+                        AnnotationOutcome::Applied
+                    } else {
+                        item.warn(
+                            "Change applied but Taskwarrior did not keep an additional annotation",
+                        );
+                        AnnotationOutcome::Rejected
+                    }
+                }
+                None => AnnotationOutcome::Unknown,
             };
             item.undo.as_mut().unwrap().follow_up_notes.push(outcome);
         }
@@ -557,8 +574,12 @@ impl TaskwarriorClient {
     /// the IDs shown in the receipt for new tasks and for changed tasks that stay open are read
     /// after letting it collect garbage once ([`TaskwarriorClient::fetch_by_uuids_settled`]).
     /// A closed task keeps the number it had when it was named.
-    fn finalize_creations(&self, items: &mut [CommittedItem]) {
-        let is_create = |item: &&mut CommittedItem| {
+    fn finalize_creations(
+        &self,
+        items: &mut [CommittedItem],
+        expected_notes: &[Option<Vec<String>>],
+    ) {
+        let is_create = |item: &CommittedItem| {
             matches!(item.kind, CommittedKind::Todo | CommittedKind::Finding)
         };
         let closes =
@@ -577,8 +598,8 @@ impl TaskwarriorClient {
             Vec::new()
         };
         let mut uuids: Vec<_> = items
-            .iter_mut()
-            .filter(is_create)
+            .iter()
+            .filter(|i| is_create(i))
             .filter_map(|i| i.uuid.clone())
             .collect();
         uuids.extend(renumbered.iter().cloned());
@@ -606,7 +627,7 @@ impl TaskwarriorClient {
                     "Could not verify the created task: reading it back from Taskwarrior failed twice ({}). Undo is unavailable",
                     crate::domain::clean_task_text(&err.to_string())
                 );
-                for item in items.iter_mut().filter(is_create) {
+                for item in items.iter_mut().filter(|i| is_create(i)) {
                     if item.uuid.is_some() {
                         item.unavailable(&message);
                     }
@@ -632,12 +653,19 @@ impl TaskwarriorClient {
                 item.id = Some(id);
             }
         }
-        for item in items.iter_mut().filter(is_create) {
+        for (index, item) in items.iter_mut().enumerate() {
+            if !is_create(item) {
+                continue;
+            }
+            let pending = expected_notes.get(index).and_then(|notes| notes.as_deref());
             let Some(uuid) = &item.uuid else { continue };
             if let Some(row) = rows.get(&uuid.to_ascii_lowercase()) {
                 let task = &row.task;
                 item.id = task.id.filter(|id| *id > 0).or(item.id);
                 item.show_stored(task);
+                if let Some(notes) = pending {
+                    self.record_imported_notes(notes, item, Some(task));
+                }
                 if row.has_extra_fields() {
                     item.unavailable("Created task has additional native attributes. Automatic deletion is unavailable");
                     continue;
@@ -646,6 +674,9 @@ impl TaskwarriorClient {
                     task: Box::new(CreationSnapshot::from(task)),
                 });
             } else {
+                if let Some(notes) = pending {
+                    self.record_imported_notes(notes, item, None);
+                }
                 item.unavailable(
                     "Could not verify the created task: Taskwarrior did not list it afterwards. Undo is unavailable",
                 );
@@ -656,11 +687,12 @@ impl TaskwarriorClient {
     fn record(
         &self,
         mut items: Vec<CommittedItem>,
+        expected_notes: &[Option<Vec<String>>],
         opts: &CommitOptions,
         state_dir: &Path,
         source: Option<&str>,
     ) -> (UndoBatch, Option<String>) {
-        self.finalize_creations(&mut items);
+        self.finalize_creations(&mut items, expected_notes);
         let mut batch = UndoBatch {
             batch_id: Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
@@ -753,8 +785,9 @@ impl TaskwarriorClient {
     #[cfg(test)]
     pub(super) fn unrecorded(&self, mut operation: Operation) -> Result<CommittedItem, Error> {
         let prior = self.pin_targets(std::slice::from_mut(&mut operation), None)?;
-        let mut result = self.write_item(&operation, prior, &mut |uuid| self.read_back(uuid))?;
-        self.finalize_creations(std::slice::from_mut(&mut result));
+        let (mut result, pending) =
+            self.write_item(&operation, prior, &mut |uuid| self.read_back(uuid))?;
+        self.finalize_creations(std::slice::from_mut(&mut result), &[pending]);
         result.undo.as_mut().unwrap().recorded = false;
         Ok(result)
     }

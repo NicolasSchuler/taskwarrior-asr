@@ -50,7 +50,7 @@ const REDACTED: &str = "[redacted]";
 
 /// How keys of well-known services start; at least 16 characters with digits or both cases
 /// count as a key.
-const KEY_PREFIXES: [&str; 24] = [
+const KEY_PREFIXES: [&str; 27] = [
     "sk-",
     "sk_",
     "pk_live_",
@@ -69,12 +69,15 @@ const KEY_PREFIXES: [&str; 24] = [
     "xoxs-",
     "xapp-",
     "AKIA",
+    "ASIA",
     "AIza",
     "hf_",
     "npm_",
     "pypi-",
     "dop_v1_",
     "shpat_",
+    "pplx-",
+    "AGE-SECRET-KEY-",
 ];
 
 /// Words that make a name secret at the end of any of its parts (`pgpassword`, `clientsecret`).
@@ -196,13 +199,14 @@ fn on_char_boundaries(text: &str, range: Range<usize>) -> Range<usize> {
     start..end
 }
 
-/// Each PEM private key block.
+/// Each PEM private or secret key block.
 fn private_keys(text: &str, found: &mut Vec<Range<usize>>) {
     let mut from = 0;
     while let Some(offset) = text[from..].find("-----BEGIN") {
         let begin = from + offset;
         let header_end = line_end(text, begin);
-        from = if text[begin..header_end].contains("PRIVATE KEY") {
+        let header = &text[begin..header_end];
+        from = if header.contains("PRIVATE KEY") || header.contains("SECRET KEY") {
             let end = text[header_end..]
                 .find("-----END")
                 .map_or(text.len(), |n| line_end(text, header_end + n));
@@ -245,14 +249,25 @@ fn url_user_info(text: &str, found: &mut Vec<Range<usize>>) {
 fn named_values(text: &str, found: &mut Vec<Range<usize>>) {
     let bytes = text.as_bytes();
     let mut at = 0;
+    let mut cur_line_start = 0;
+    let mut cur_line_end = line_end(text, 0);
     while at < bytes.len() {
         if !is_name_byte(bytes[at]) {
+            if bytes[at] == b'\n' {
+                cur_line_start = at + 1;
+                cur_line_end = line_end(text, cur_line_start);
+            }
             at += 1;
             continue;
         }
         let start = at;
+        if start > cur_line_end {
+            cur_line_start = line_start(text, start);
+            cur_line_end = line_end(text, start);
+        }
         at = run_end(bytes, at, is_name_byte);
-        if let Some(value) = named_value(text, start..at) {
+        if let Some(value) = named_value(text, start..at, cur_line_start, cur_line_end) {
+            at = at.max(value.end);
             found.push(value);
         }
     }
@@ -268,7 +283,12 @@ enum Named {
 }
 
 /// The secret after the name at `name`, when the name names one and a value follows it.
-fn named_value(text: &str, name: Range<usize>) -> Option<Range<usize>> {
+fn named_value(
+    text: &str,
+    name: Range<usize>,
+    cur_line_start: usize,
+    cur_line_end: usize,
+) -> Option<Range<usize>> {
     let bytes = text.as_bytes();
     let raw = &text[name.clone()];
     let word = raw.trim_matches(['-', '.']);
@@ -313,22 +333,26 @@ fn named_value(text: &str, name: Range<usize>) -> Option<Range<usize>> {
     let kind = classify(word, in_query)?;
     let after_emphasis = skip_emphasis(bytes, after_separator);
     let value_start = skip_blanks(bytes, after_emphasis);
-    let line_end = line_end(text, value_start);
-    let rest = text[value_start..line_end].trim_end();
+    let this_line_end = if value_start <= cur_line_end {
+        cur_line_end
+    } else {
+        line_end(text, value_start)
+    };
+    let rest = text[value_start..this_line_end].trim_end();
     if rest.is_empty() || is_block_indicator(rest) {
-        return value_below(text, line_start(text, name.start), line_end);
+        return value_below(text, cur_line_start, this_line_end);
     }
     if let Some(quoted) = quoted_value(text, value_start) {
         return Some(quoted);
     }
     let end = if kind == Named::Header || value_start > after_emphasis {
         enclosing
-            .and_then(|quote| text[value_start..line_end].find(char::from(quote)))
-            .map_or(line_end, |n| value_start + n)
+            .and_then(|quote| text[value_start..this_line_end].find(char::from(quote)))
+            .map_or(this_line_end, |n| value_start + n)
     } else {
         word_end(bytes, value_start, in_query, enclosing)
     };
-    let end = if end == line_end {
+    let end = if end == this_line_end {
         continued(text, end)
     } else {
         end
@@ -537,42 +561,96 @@ fn bearer_tokens(text: &str, found: &mut Vec<Range<usize>>) {
 
 /// Each key that starts with one of [`KEY_PREFIXES`].
 fn prefixed_keys(text: &str, found: &mut Vec<Range<usize>>) {
+    let is_key_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
     let bytes = text.as_bytes();
-    for start in 0..bytes.len() {
-        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+    let mut at = 0;
+    while at < bytes.len() {
+        if !is_key_char(bytes[at]) {
+            at += 1;
             continue;
         }
-        let Some(prefix) = KEY_PREFIXES
-            .iter()
-            .find(|prefix| bytes[start..].starts_with(prefix.as_bytes()))
-        else {
+        let run_start = at;
+        let end = run_end(bytes, run_start, is_key_char);
+        at = end;
+        if end - run_start < 16 {
             continue;
-        };
-        let end = run_end(bytes, start, |b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
-        });
-        let body = &bytes[start + prefix.len()..end];
-        let random = body.iter().any(u8::is_ascii_digit)
-            || (body.iter().any(u8::is_ascii_uppercase) && body.iter().any(u8::is_ascii_lowercase));
-        if end - start >= 16 && random {
-            found.push(start..end);
+        }
+        // Precompute the last occurrence of digit/upper/lower in this run so every candidate
+        // prefix inside a long run (such as `sk-sk-sk-...`) is checked in O(1).
+        let (mut last_digit, mut last_upper, mut last_lower) = (None, None, None);
+        for (i, &b) in bytes[run_start..end].iter().enumerate() {
+            let pos = run_start + i;
+            if b.is_ascii_digit() {
+                last_digit = Some(pos);
+            } else if b.is_ascii_uppercase() {
+                last_upper = Some(pos);
+            } else if b.is_ascii_lowercase() {
+                last_lower = Some(pos);
+            }
+        }
+        for start in run_start..end {
+            if end - start < 16 {
+                break;
+            }
+            if start > run_start && bytes[start - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let Some(prefix) = KEY_PREFIXES
+                .iter()
+                .find(|prefix| bytes[start..end].starts_with(prefix.as_bytes()))
+            else {
+                continue;
+            };
+            let body_start = start + prefix.len();
+            let has_digit = last_digit.is_some_and(|i| i >= body_start);
+            let has_both = last_upper.is_some_and(|i| i >= body_start)
+                && last_lower.is_some_and(|i| i >= body_start);
+            if has_digit || has_both {
+                // Any later match in this run would be a subrange of `start..end`.
+                found.push(start..end);
+                break;
+            }
         }
     }
 }
 
 /// Each JSON Web Token: three base64 parts, the first an encoded `{"`.
 fn json_web_tokens(text: &str, found: &mut Vec<Range<usize>>) {
+    let is_jwt_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
     let bytes = text.as_bytes();
-    for (start, _) in text.match_indices("eyJ") {
-        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+    let mut at = 0;
+    while at < bytes.len() {
+        if !is_jwt_char(bytes[at]) {
+            at += 1;
             continue;
         }
-        let end = run_end(bytes, start, |b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-        });
-        let token = text[start..end].trim_end_matches('.');
-        if token.len() >= 32 && token.matches('.').count() >= 2 {
-            found.push(start..start + token.len());
+        let run_start = at;
+        let run_end = run_end(bytes, run_start, is_jwt_char);
+        at = run_end;
+        let trimmed_end = run_start + text[run_start..run_end].trim_end_matches('.').len();
+        if trimmed_end - run_start < 32 {
+            continue;
+        }
+        let mut dots_remaining = bytes[run_start..trimmed_end]
+            .iter()
+            .filter(|&&b| b == b'.')
+            .count();
+        if dots_remaining < 2 {
+            continue;
+        }
+        for start in run_start..trimmed_end {
+            if trimmed_end - start < 32 || dots_remaining < 2 {
+                break;
+            }
+            let matched = (start == run_start || !bytes[start - 1].is_ascii_alphanumeric())
+                && bytes[start..trimmed_end].starts_with(b"eyJ");
+            if matched {
+                found.push(start..trimmed_end);
+                break;
+            }
+            if bytes[start] == b'.' {
+                dots_remaining -= 1;
+            }
         }
     }
 }
@@ -1014,5 +1092,39 @@ mod tests {
         for text in ["the password is hunter2", "log in with hunter2", "pin=1234"] {
             assert_eq!(redact(text), text);
         }
+    }
+
+    #[test]
+    fn aws_sts_perplexity_age_and_secret_pem_keys_are_redacted() {
+        let sts = concat!("ASIA", "IOSFODNN7EXAMPLE");
+        assert_eq!(redact(&format!("key {sts} ok")), "key [redacted] ok");
+
+        let pplx = format!("pplx-{}", "0123456789abcdef".repeat(3));
+        assert_eq!(redact(&format!("key {pplx} ok")), "key [redacted] ok");
+
+        let age = format!("AGE-SECRET-KEY-1{}", "Q".repeat(58));
+        assert_eq!(redact(&format!("key {age} ok")), "key [redacted] ok");
+
+        let pem = "-----BEGIN AGE SECRET KEY-----\nabc123\n-----END AGE SECRET KEY-----";
+        assert_eq!(redact(pem), "[redacted]");
+    }
+
+    #[test]
+    fn pathological_repetitive_inputs_scan_in_linear_time() {
+        let started = std::time::Instant::now();
+        let sk_run = "sk-".repeat(25_000);
+        assert_eq!(redact(&sk_run), sk_run);
+        let jwt_no_dots = "eyJ".repeat(20_000);
+        assert_eq!(redact(&jwt_no_dots), jwt_no_dots);
+        let jwt_dotted = ".eyJ".repeat(20_000);
+        assert_eq!(redact(&jwt_dotted), ".[redacted]");
+        let json_line = r#"{"token":"x","#.repeat(10_000);
+        let out = redact(&json_line);
+        assert!(out.contains("[redacted]"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "secret scanning took {:?}",
+            started.elapsed()
+        );
     }
 }

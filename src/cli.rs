@@ -705,7 +705,14 @@ impl Command {
                 signals: Signals::HandledByCommand,
                 ..before_config
             },
-            Self::Config(_) | Self::Completions(_) | Self::Man(_) => before_config,
+            Self::Config(args) => CommandPolicy {
+                signals: match &args.action {
+                    ConfigCommand::Set { value, .. } if value == "-" => Signals::Stop,
+                    _ => Signals::Default,
+                },
+                ..before_config
+            },
+            Self::Completions(_) | Self::Man(_) => before_config,
             Self::Trust(_) => CommandPolicy {
                 signals: Signals::Stop,
                 ..before_config
@@ -962,6 +969,12 @@ pub struct MeetingReprocessArgs {
     #[arg(long)]
     pub log_summary: bool,
 
+    /// Ask the speech-to-text server to tell speakers apart on any chunks still to transcribe:
+    /// `off`, `diarized_json` (OpenAI style), or `diarize` (Mistral style). Defaults to the
+    /// meeting's original mode, else `meeting.speakers`.
+    #[arg(long, value_name = "MODE", value_parser = parse_speaker_labels)]
+    pub speakers: Option<SpeakerLabels>,
+
     /// Ask the model again for this one section of the note and replace only it: the rest of the
     /// note, including your own edits, stays byte for byte. Refused when the note no longer
     /// clearly has that section. Writes no tasks.
@@ -969,7 +982,7 @@ pub struct MeetingReprocessArgs {
         long,
         value_enum,
         value_name = "SECTION",
-        conflicts_with_all = ["title", "attendees", "output", "recommit", "log_summary"]
+        conflicts_with_all = ["title", "attendees", "output", "recommit", "log_summary", "speakers"]
     )]
     pub section: Option<MeetingSection>,
 }
@@ -1586,6 +1599,10 @@ pub struct ContextArgs {
     #[arg(long)]
     pub all: bool,
 
+    /// Print nothing and exit 0 outside a Git repository (for coding-agent session hooks).
+    #[arg(long, conflicts_with = "all")]
+    pub repo_only: bool,
+
     /// Output format for the context brief.
     #[arg(long, value_enum, default_value_t = ContextFormat::Md)]
     pub format: ContextFormat,
@@ -1593,6 +1610,10 @@ pub struct ContextArgs {
     /// Leave findings out of the context brief.
     #[arg(long)]
     pub no_findings: bool,
+
+    /// Maximum number of open tasks to include (unlimited when omitted).
+    #[arg(long, value_parser = parse_count, allow_negative_numbers = true)]
+    pub limit: Option<usize>,
 
     /// Maximum number of recent findings to include.
     #[arg(long, default_value_t = 15, value_parser = parse_count, allow_negative_numbers = true)]
@@ -1917,9 +1938,15 @@ const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
     ("text", CAPTURE_GLOBALS),
     ("meeting", REPROCESS_GLOBALS),
     ("meeting list", PROJECT_GLOBALS),
-    ("meeting show", &["plain", "json", "config"]),
-    ("meeting share", &["plain", "json", "config"]),
-    ("meeting delete", &["yes", "plain", "json", "config"]),
+    ("meeting show", PROJECT_GLOBALS),
+    (
+        "meeting share",
+        &["yes", "plain", "json", "project", "no_project", "config"],
+    ),
+    (
+        "meeting delete",
+        &["yes", "plain", "json", "project", "no_project", "config"],
+    ),
     (
         "toggle",
         &[
@@ -1933,7 +1960,20 @@ const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
         ],
     ),
     ("retry", REPROCESS_GLOBALS),
-    ("inbox", REPROCESS_GLOBALS),
+    (
+        "inbox",
+        &[
+            "plain",
+            "json",
+            "overlay",
+            "project",
+            "no_project",
+            "no_notify",
+            "timings",
+            "config",
+            "instructions",
+        ],
+    ),
     ("import", PROJECT_GLOBALS),
     (
         "today",
@@ -1957,11 +1997,39 @@ const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
             "config",
         ],
     ),
-    ("add", PROJECT_GLOBALS),
-    ("note", PROJECT_GLOBALS),
+    (
+        "add",
+        &[
+            "plain",
+            "json",
+            "project",
+            "no_project",
+            "no_notify",
+            "config",
+        ],
+    ),
+    (
+        "note",
+        &[
+            "plain",
+            "json",
+            "project",
+            "no_project",
+            "no_notify",
+            "config",
+        ],
+    ),
     (
         "done",
-        &["yes", "plain", "json", "project", "no_project", "config"],
+        &[
+            "yes",
+            "plain",
+            "json",
+            "project",
+            "no_project",
+            "no_notify",
+            "config",
+        ],
     ),
     ("undo", &["plain", "json", "config"]),
     (
@@ -1972,6 +2040,7 @@ const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
             "overlay",
             "project",
             "no_project",
+            "no_notify",
             "timings",
             "config",
         ],
@@ -1988,6 +2057,8 @@ const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
     ("doctor", PROJECT_GLOBALS),
     ("init", &["plain", "config"]),
     ("config", &["plain", "json", "config"]),
+    ("config edit", &["plain", "config"]),
+    ("config example", &[]),
     ("trust", &["yes", "plain", "json"]),
     ("install", &[]),
     ("mcp", &["project", "no_project", "config"]),
@@ -2229,16 +2300,22 @@ impl Cli {
                 Some(Command::Inbox(_)) => "inbox --drop".to_string(),
                 _ => command.clone(),
             };
-            for (given, flag) in [
-                (self.instructions.is_some(), "`-i/--instructions`"),
-                (self.allow_fallback, "`--allow-fallback`"),
-            ] {
-                if given {
-                    return Some(format!(
-                        "{flag} has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `toggle`)"
-                    ));
-                }
+            if self.instructions.is_some() {
+                return Some(format!(
+                    "`-i/--instructions` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `inbox`, `toggle`)"
+                ));
             }
+            if self.allow_fallback {
+                return Some(format!(
+                    "`--allow-fallback` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `toggle`)"
+                ));
+            }
+        }
+        if self.allow_fallback && matches!(&self.command, Some(Command::Inbox(_))) {
+            return Some(
+                "`--allow-fallback` has no effect on `inbox`: opening an inbox capture always goes through Review"
+                    .to_string(),
+            );
         }
 
         if self.clipboard {
@@ -2270,12 +2347,29 @@ impl Cli {
         let global = match &self.command {
             Some(Command::Add(args)) => args.global,
             Some(Command::Note(args)) => args.global,
+            Some(Command::Spellings(args)) => matches!(
+                args.action,
+                Some(
+                    SpellingsCommand::Add { global: true, .. }
+                        | SpellingsCommand::Remove { global: true, .. }
+                )
+            ),
             _ => false,
         };
         if global && self.project.is_some() {
             return Some(format!(
                 "`{command} --global` records without a project, so it cannot be combined with `-p/--project`; give one of them"
             ));
+        }
+
+        if let Some(Command::Mcp(args)) = &self.command
+            && self.no_project
+            && args.lock_project.is_some()
+        {
+            return Some(
+                "`--no-project` and `--lock-project` contradict each other; give one of them"
+                    .to_string(),
+            );
         }
 
         if let Some(Command::Meeting(args)) = &self.command
@@ -2492,11 +2586,34 @@ pub(crate) fn free_text(err: &clap::Error, args: &[OsString]) -> Option<FreeText
     let Some(ContextValue::String(first)) = err.get(ContextKind::InvalidSubcommand) else {
         return None;
     };
-    let at = args
-        .iter()
-        .skip(1)
-        .position(|arg| arg.to_str() == Some(first.as_str()))?
-        + 1;
+    let at = {
+        let mut i = 1;
+        let mut found = None;
+        while i < args.len() {
+            let Some(arg) = args[i].to_str() else {
+                break;
+            };
+            if arg == "--" {
+                break;
+            }
+            if matches!(
+                arg,
+                "-p" | "--project" | "-i" | "--instructions" | "--focus" | "--config" | "--file"
+            ) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if arg == first.as_str() {
+                found = Some(i);
+            }
+            break;
+        }
+        found?
+    };
     let words: Vec<&str> = args[at..].iter().map_while(|arg| arg.to_str()).collect();
     let plain_words = words
         .iter()

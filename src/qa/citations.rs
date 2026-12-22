@@ -85,7 +85,10 @@ pub(crate) fn check(answer: &str, sent: &SentSources) -> Checked {
     let mut text = String::with_capacity(answer.len());
     let mut copied = 0;
     for found in find_references(answer) {
-        if let Some(source) = sent.by_ref.get(&found.key) {
+        let written = &answer[found.range.clone()];
+        if let Some(source) = sent.by_ref.get(&found.key)
+            && (!found.full_uuid || source.uuid.eq_ignore_ascii_case(written))
+        {
             if !checked
                 .sources
                 .iter()
@@ -98,7 +101,6 @@ pub(crate) fn check(answer: &str, sent: &SentSources) -> Checked {
         if !found.explicit && sent.quoted.contains(&found.key) {
             continue;
         }
-        let written = &answer[found.range.clone()];
         if !checked.unverified.iter().any(|known| known == written) {
             checked.unverified.push(written.to_string());
         }
@@ -126,20 +128,42 @@ struct Found {
     mark_at: usize,
     /// `#12`, or eight lowercase hexadecimal characters.
     key: String,
+    /// Whether the reference was written as a full 36-character UUID (requires full match).
+    full_uuid: bool,
     /// Written in square brackets or backticks, as the model is asked to cite.
     explicit: bool,
 }
 
-/// `#` and digits, or eight hexadecimal characters (the start of a UUID; the rest of a full UUID
-/// may follow), standing alone. Eight hexadecimal characters that are all letters or all digits
-/// count only in brackets or backticks, so words like `deadbeef` and dates like `20261206` are
-/// left alone.
+/// `#` and digits, or eight hexadecimal characters (the start of a UUID, or a full 36-character
+/// hyphenated UUID), standing alone. Eight hexadecimal characters that are all letters or all
+/// digits count only in brackets or backticks, so words like `deadbeef` and dates like `20261206`
+/// are left alone. URLs (`http://`/`https://`) and hyphenated identifiers such as `a1b2c3d4-fix`
+/// or meeting IDs are skipped untouched.
 fn find_references(text: &str) -> Vec<Found> {
     let bytes = text.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        // Skip Markdown links `[label](url)` so neither the label (`[issue #99](...)`) nor URL is rewritten.
+        if bytes[i] == b'['
+            && let Some(link_end) = markdown_link_end(&text[i..])
+        {
+            i += link_end;
+            continue;
+        }
+        // Skip URLs so 8-hex commit SHAs or fragments inside links are never modified.
+        if (bytes[i..].starts_with(b"http://") || bytes[i..].starts_with(b"https://"))
+            && (i == 0 || !is_word(bytes[i - 1]))
+        {
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b')' | b']' | b'>' | b'"' | b'\'' | b'`')
+            {
+                i += 1;
+            }
+            continue;
+        }
         let starts_word = i == 0 || !is_word(bytes[i - 1]);
         if !starts_word {
             i += 1;
@@ -170,23 +194,33 @@ fn find_references(text: &str) -> Vec<Found> {
             continue;
         };
         let after = bytes.get(end).copied();
-        let full_uuid = !key.starts_with('#')
-            && after == Some(b'-')
-            && bytes.get(end + 1).is_some_and(u8::is_ascii_hexdigit);
-        if after.is_some_and(is_word) || (after == Some(b'-') && !full_uuid) {
+        let (full_uuid, token_end) = if !key.starts_with('#') && after == Some(b'-') {
+            let valid_uuid = text
+                .get(i..i + 36)
+                .is_some_and(|candidate| uuid::Uuid::parse_str(candidate).is_ok());
+            let uuid_boundary = valid_uuid
+                && bytes
+                    .get(i + 36)
+                    .copied()
+                    .is_none_or(|b| !is_word(b) && b != b'-');
+            if uuid_boundary {
+                (true, i + 36)
+            } else {
+                // Hyphenated identifier (e.g. `a1b2c3d4-fix`, meeting ID): skip the whole token.
+                i = end;
+                while i < bytes.len() && (is_word(bytes[i]) || bytes[i] == b'-') {
+                    i += 1;
+                }
+                continue;
+            }
+        } else if after.is_some_and(is_word) {
             i = end;
             continue;
-        }
-        let token_end = if full_uuid {
-            end + bytes[end..]
-                .iter()
-                .take_while(|b| b.is_ascii_hexdigit() || **b == b'-')
-                .count()
         } else {
-            end
+            (false, end)
         };
         let backticked = i > 0 && bytes[i - 1] == b'`' && bytes.get(token_end) == Some(&b'`');
-        let explicit = backticked || in_brackets(&text[..i]);
+        let explicit = backticked || in_citation_brackets(text, i, token_end);
         let mixed =
             key.bytes().any(|b| b.is_ascii_digit()) && key.bytes().any(|b| b.is_ascii_alphabetic());
         if key.starts_with('#') || mixed || explicit {
@@ -194,6 +228,7 @@ fn find_references(text: &str) -> Vec<Found> {
                 range: i..token_end,
                 mark_at: if backticked { token_end + 1 } else { token_end },
                 key,
+                full_uuid,
                 explicit,
             });
         }
@@ -202,14 +237,42 @@ fn find_references(text: &str) -> Vec<Found> {
     out
 }
 
-/// Whether the text before a word leaves a `[` open on its line.
-fn in_brackets(before: &str) -> bool {
-    let line = before.rsplit('\n').next().unwrap_or(before);
-    match (line.rfind('['), line.rfind(']')) {
+/// Byte length of an inline Markdown link `[label](url)` starting at `s` (on one line), if any.
+fn markdown_link_end(s: &str) -> Option<usize> {
+    let line = s.split('\n').next().unwrap_or(s);
+    let close_bracket = line[1..].find(']')? + 1;
+    if line[1..close_bracket].contains('[') {
+        return None;
+    }
+    let after = &line[close_bracket + 1..];
+    if !after.starts_with('(') {
+        return None;
+    }
+    let close_paren = after[1..].find(')')? + 1;
+    Some(close_bracket + 1 + close_paren + 1)
+}
+
+/// Whether the token at `start..end` sits inside `[...]` citation brackets (not a Markdown link
+/// `[label](url)`).
+fn in_citation_brackets(text: &str, start: usize, end: usize) -> bool {
+    let before = &text[..start];
+    let line_before = before.rsplit('\n').next().unwrap_or(before);
+    let open = match (line_before.rfind('['), line_before.rfind(']')) {
         (Some(open), Some(close)) => open > close,
         (Some(_), None) => true,
         _ => false,
+    };
+    if !open {
+        return false;
     }
+    let after = &text[end..];
+    let line_after = after.split('\n').next().unwrap_or(after);
+    if let Some(close_pos) = line_after.find(']')
+        && line_after.as_bytes().get(close_pos + 1) == Some(&b'(')
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -304,5 +367,20 @@ mod tests {
             mark_line("- Ship it [#4]", &sent()),
             "- Ship it [#4 (unverified)]"
         );
+    }
+
+    #[test]
+    fn urls_markdown_links_hyphenated_hex_and_fabricated_full_uuids_are_handled_precisely() {
+        let urls = "See https://example.com/a1b2c3d4#12 and [issue #99](https://example.com/99) and branch a1b2c3d4-fix.";
+        let checked = check(urls, &sent());
+        assert_eq!(checked.text, urls);
+        assert!(checked.unverified.is_empty() && checked.sources.is_empty());
+
+        // Fabricated full UUID sharing the 8-char prefix of a real task must be marked unverified.
+        let fake = "See 1a2b3c4d-9999-4999-8999-999999999999.";
+        let checked = check(fake, &sent());
+        assert!(checked.sources.is_empty());
+        assert_eq!(checked.unverified, ["1a2b3c4d-9999-4999-8999-999999999999"]);
+        assert!(checked.text.contains("(unverified)"), "{}", checked.text);
     }
 }
