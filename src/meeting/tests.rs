@@ -575,21 +575,24 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    // Each transcription takes 20 times longer than recording a chunk does here, and there
-    // are more chunks than the chunk queue and the former 8-slot ASR queue held together.
-    const ASR_DELAY: Duration = Duration::from_millis(400);
-    const CHUNK_PERIOD: Duration = Duration::from_millis(20);
+    // More chunks than the chunk queue and the former 8-slot ASR queue held together.
     const CHUNKS: usize = 30;
     const RATE: u32 = 8_000;
+    // Only bounds a hang; nothing here depends on how fast this machine is.
+    const DEADLINE: Duration = Duration::from_secs(60);
 
+    // The ASR server answers nothing until every chunk is on disk, so a writer that waited for
+    // it would never finish.
+    let (answer_asr, asr_may_answer) = std::sync::mpsc::channel::<()>();
+    let asr_may_answer = Mutex::new(asr_may_answer);
     let asr_server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/audio/transcriptions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(ASR_DELAY)
-                .set_body_json(serde_json::json!({"text": "words"})),
-        )
+        .respond_with(move |_: &wiremock::Request| {
+            // Returns once `answer_asr` is dropped, also when an assertion fails.
+            let _ = asr_may_answer.lock().unwrap().recv();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "words"}))
+        })
         .mount(&asr_server)
         .await;
     let asr = AsrClient::new(crate::config::AsrConfig {
@@ -597,7 +600,7 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         ..Default::default()
     })
     .unwrap()
-    .with_test_timing(crate::http::tests::FAST_RETRIES, Duration::from_secs(10));
+    .with_test_timing(crate::http::tests::FAST_RETRIES, 2 * DEADLINE);
 
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");
@@ -615,13 +618,22 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         true,
     );
 
-    // Continuous sound: a chunk is handed over every 30 s of audio, i.e. every period here.
+    // Continuous sound: a chunk is handed over every 30 s of audio. It arrives far faster than
+    // real time, so wait for each chunk to reach the disk: a writer that gets no CPU for a
+    // moment would otherwise fall minutes of audio behind, where the capture stops itself.
     let second = vec![0.3_f32; RATE as usize];
-    for _ in 0..CHUNKS {
+    let record_t0 = Instant::now();
+    for written in 1..=CHUNKS {
         for _ in 0..30 {
             callback.ingest(&second, |s| s);
         }
-        tokio::time::sleep(CHUNK_PERIOD).await;
+        while pipeline.shared_record.lock().unwrap().chunks.len() < written {
+            assert!(
+                record_t0.elapsed() < DEADLINE,
+                "chunk {written} of {CHUNKS} never reached the disk"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
     callback.ingest(&second[..RATE as usize / 2], |s| s);
     drop(callback);
@@ -632,18 +644,17 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         .await
         .unwrap();
     let stop_took = stop_t0.elapsed();
-    pipeline.spool_handle.await.unwrap().unwrap();
-    let spooled_after = stop_t0.elapsed();
+    tokio::time::timeout(DEADLINE, pipeline.spool_handle)
+        .await
+        .expect("the writer waits for ASR")
+        .unwrap()
+        .unwrap();
 
-    // Transcribing everything would take CHUNKS × ASR_DELAY = 12 s.
     assert!(
         stop_took < Duration::from_secs(2),
         "stop waited {stop_took:?}"
     );
-    assert!(
-        spooled_after < Duration::from_secs(6),
-        "spooler finished after {spooled_after:?}"
-    );
+    assert!(!summary.buffer_limit_hit, "the writer fell behind");
     assert_eq!(summary.lost_secs, 0.0);
     assert_eq!(summary.active_secs, fed as f64 / RATE as f64);
 
@@ -669,6 +680,7 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
     // Live ASR is far behind; the chunks it has not reached wait on disk as `Pending`, which
     // the post-recording pass and `meeting reprocess` transcribe.
     pipeline.skip_asr.store(true, Ordering::Relaxed);
+    drop(answer_asr);
     pipeline.asr_handle.await.unwrap().unwrap();
     let reloaded = load_meeting_session(&state, &record.id).unwrap();
     assert_eq!(reloaded.chunks.len(), record.chunks.len());
