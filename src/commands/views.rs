@@ -296,6 +296,11 @@ fn prompt_note(
     Ok((!note.is_empty()).then(|| ViewAction::Annotate(note.to_owned())))
 }
 
+/// The longest the screens wait for a key before checking for a termination signal, a resize
+/// that sent no event, and the next minute. Nothing is drawn on these wake-ups unless something
+/// visible changed.
+const IDLE_WAKE: Duration = Duration::from_millis(250);
+
 /// Follow a task that moved after starting, stopping or changing urgency. For a
 /// removed task keep the same row, clamped to the last remaining row.
 fn refreshed_index(tasks: &[TwTask], uuid: &str, previous: usize) -> usize {
@@ -321,8 +326,8 @@ pub(super) fn interact(
     writes: ViewWrites<'_>,
     ui: UiContext,
 ) -> anyhow::Result<Session> {
-    let mut renderer = InlineRenderer::new(ui);
-    let mut guard = TerminalGuard::enter(ui)?;
+    let mut renderer = InlineRenderer::full_screen(ui);
+    let mut guard = TerminalGuard::enter_full_screen(ui)?;
     let result = interact_loop(&mut renderer, &mut guard, tasks, view, writes, ui);
     let clear = renderer.clear();
     guard.restore();
@@ -351,35 +356,45 @@ fn interact_loop(
     let mut pending_delete = false;
     let label = scope.unwrap_or("all projects");
 
+    // Draw only when something on screen changed: a key, a resize, or the minute turning over
+    // (due dates say "in 3h"). While idle the loop only wakes to notice a termination signal.
+    let mut dirty = true;
+    let mut drawn = None;
     while !termination_requested() {
         let (cols, rows) = ui.current_size();
-        let frame = match view {
-            View::Today { waiting, all } => render_today_selection(
-                &TodayView {
-                    tasks: &tasks,
-                    waiting_count: waiting,
-                    scope: label,
-                    selected: Some(selected),
-                    show_project: all,
-                    status: status.as_ref(),
-                    viewport_rows: today_viewport_rows(rows),
-                },
-                RenderEnv::new(ui, cols),
-            ),
-            View::Triage if selected == tasks.len() => break,
-            View::Triage => render_triage_selection(
-                &tasks[selected],
-                selected,
-                tasks.len(),
-                label,
-                status.as_ref(),
-                RenderEnv::new(ui, cols),
-            ),
-        };
-        renderer.render_selection(&frame)?;
-        if !tty::poll_event(Duration::from_millis(50))? {
+        let minute = Local::now().timestamp().div_euclid(60);
+        if dirty || drawn != Some((cols, rows, minute)) {
+            let frame = match view {
+                View::Today { waiting, all } => render_today_selection(
+                    &TodayView {
+                        tasks: &tasks,
+                        waiting_count: waiting,
+                        scope: label,
+                        selected: Some(selected),
+                        show_project: all,
+                        status: status.as_ref(),
+                        viewport_rows: today_viewport_rows(rows),
+                    },
+                    RenderEnv::new(ui, cols),
+                ),
+                View::Triage if selected == tasks.len() => break,
+                View::Triage => render_triage_selection(
+                    &tasks[selected],
+                    selected,
+                    tasks.len(),
+                    label,
+                    status.as_ref(),
+                    RenderEnv::new(ui, cols),
+                ),
+            };
+            renderer.render_selection(&frame)?;
+            dirty = false;
+            drawn = Some((cols, rows, minute));
+        }
+        if !tty::poll_event(IDLE_WAKE)? {
             continue;
         }
+        dirty = true;
         let Event::Key(key) = tty::read_event()? else {
             continue;
         };
