@@ -16,7 +16,7 @@ use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShareArgs, MeetingSh
 use crate::config::{display_path, home_dir};
 use crate::context::resolve_context;
 use crate::state::{Links, open_regular, write_file_atomic_preserving_mode};
-use crate::ui::views::render_markdown_answer;
+use crate::ui::views::{RenderEnv, render_markdown_answer};
 use crate::ui::{count_noun, sanitize_display_text, style};
 
 pub(super) fn run_meeting_list(
@@ -79,7 +79,7 @@ pub(super) fn run_meeting_list(
             &entries,
             scope_label,
             scope_project.is_none(),
-            ui.stdout_color
+            RenderEnv::stdout(ui)
         )
     )?;
     Ok(())

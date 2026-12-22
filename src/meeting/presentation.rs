@@ -445,13 +445,15 @@ pub fn render_meeting_summary_card(
     lines.join("\n")
 }
 
-/// Table view for `taskvoice meeting list`.
+/// Table view for `taskvoice meeting list`. A row that is longer than `env.width` continues under
+/// an indent (see [`RenderEnv::stdout`]).
 pub fn render_meetings_table(
     entries: &[MeetingListEntry],
     scope: &str,
     show_project: bool,
-    color: bool,
+    env: RenderEnv,
 ) -> String {
+    let color = env.color;
     let safe_scope = sanitize_display_text(scope);
     if entries.is_empty() {
         return format!(
@@ -481,18 +483,16 @@ pub fn render_meetings_table(
             .duration_secs
             .map(format_human_duration)
             .unwrap_or_else(|| "-".to_string());
-        let proj_col = if show_project {
-            let p = sanitize_display_text(entry.project.as_deref().unwrap_or("-"));
-            format!("  {}", style::purple(color, &format!("{p:<14}")))
+        let project = sanitize_display_text(entry.project.as_deref().unwrap_or("-"));
+        let project = if show_project {
+            format!("{project:<14}")
         } else {
             String::new()
         };
-        let status_pill = match entry.status {
-            MeetingStatus::Summarized => style::green(color, entry.status.label()),
-            MeetingStatus::PartialAsrError | MeetingStatus::LlmFallback => {
-                style::amber(color, entry.status.label())
-            }
-            _ => style::dim(color, entry.status.label()),
+        let status_paint: Paint = match entry.status {
+            MeetingStatus::Summarized => style::green,
+            MeetingStatus::PartialAsrError | MeetingStatus::LlmFallback => style::amber,
+            _ => style::dim,
         };
         // Findings and changes to tasks are among the items, so they are not all tasks.
         let saved = match (entry.extracted_item_count, entry.committed_task_count) {
@@ -505,28 +505,30 @@ pub fn render_meetings_table(
             count_noun(entry.extracted_item_count, "item", "items"),
             count_noun(entry.word_count, "word", "words")
         );
-        lines.push(format!(
-            "  {}  {}  {:>7}{proj_col}  {}  {}  {}",
-            style::dim(color, &sanitize_display_text(&entry.id)),
-            style::dim(color, &date),
-            style::muted(color, &dur),
-            style::white_bold(
-                color,
-                &truncate_chars(&sanitize_display_text(&entry.title), 46)
-            ),
-            status_pill,
-            style::dim(color, &item_info),
-        ));
+        let id = sanitize_display_text(&entry.id);
+        let duration = format!("{dur:>7}");
+        let title = truncate_chars(&sanitize_display_text(&entry.title), 46);
+        let runs = [
+            Run::pill(&id, style::dim),
+            Run::pill(&date, style::dim),
+            Run::pill(&duration, style::muted),
+            Run::pill(&project, style::purple),
+            Run::words(&title, style::white_bold).gap(2),
+            Run::pill(entry.status.label(), status_paint),
+            Run::pill(&item_info, style::dim),
+        ];
+        lines.extend(flow("  ", &runs, 6, env.width, color));
     }
 
     lines.push(String::new());
-    lines.push(format!(
-        "  {}",
-        style::dim(
-            color,
-            "inspect: taskvoice meeting show <id|latest> [--transcript] · reprocess: taskvoice meeting reprocess <id>"
-        )
-    ));
+    let hints = [
+        Run::words(
+            "inspect: taskvoice meeting show <id|latest> [--transcript] ·",
+            style::dim,
+        ),
+        Run::words("reprocess: taskvoice meeting reprocess <id>", style::dim),
+    ];
+    lines.extend(flow("  ", &hints, 2, env.width, color));
     lines.join("\n")
 }
 
@@ -913,7 +915,7 @@ mod tests {
         }
 
         let entries = vec![MeetingListEntry::from(&rec)];
-        let table = render_meetings_table(&entries, "paper", false, false);
+        let table = render_meetings_table(&entries, "paper", false, RenderEnv::plain(80));
         assert!(table.contains("◆ Meetings [paper] · 1 session"));
         assert!(!table.contains("1 sessions"), "{table}");
         assert!(table.contains("20261206-120000-abc123"));
@@ -927,8 +929,22 @@ mod tests {
             let mut entry = entries[0].clone();
             entry.extracted_item_count = proposed;
             entry.committed_task_count = saved;
-            let table = render_meetings_table(&[entry], "paper", false, false);
+            let table = render_meetings_table(&[entry], "paper", false, RenderEnv::plain(80));
             assert!(table.contains(shown), "{table}");
         }
+        // Beside the terminal's edge a row continues under an indent; a script gets one line.
+        let mut long = entries[0].clone();
+        long.title = "Weekly sync about the new data split and figures".into();
+        (long.extracted_item_count, long.committed_task_count) = (12, 11);
+        for width in [40, 80] {
+            let env = RenderEnv::plain(width);
+            let table = render_meetings_table(&[long.clone()], "paper", true, env);
+            for row in table.lines() {
+                assert!(display_width(row) <= width, "{row:?} at {width}\n{table}");
+            }
+            assert!(table.contains("12 items, 11 saved · 2 words"), "{table}");
+        }
+        let table = render_meetings_table(&[long], "paper", true, RenderEnv::plain(usize::MAX));
+        assert_eq!(table.lines().count(), 5, "{table}");
     }
 }
