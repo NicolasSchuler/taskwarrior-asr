@@ -38,9 +38,9 @@ pub use chunks::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary, RawA
 pub use device::is_fatal_stream_error;
 pub use device::list_input_devices;
 pub use wav::{
-    EncodedAudioChunk, downmix_to_mono, encode_mono_wav_i16, is_wav_bytes, is_wav_file,
-    load_audio_file, resample_linear, split_wav_bytes_into_chunks, split_wav_file_into_chunks,
-    stream_wav_into_chunks,
+    EncodedAudioChunk, SPEECH_SAMPLE_RATE, downmix_to_mono, encode_mono_wav_i16, is_wav_bytes,
+    is_wav_file, load_audio_file, load_speech_file, prepare_for_speech, resample_linear,
+    split_wav_bytes_into_chunks, split_wav_file_into_chunks, stream_wav_into_chunks,
 };
 
 /// Why recording, reading or converting audio failed.

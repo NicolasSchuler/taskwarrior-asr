@@ -16,7 +16,7 @@ use super::{
 };
 use crate::application::workspace::emit_context_warning;
 use crate::asr::AsrClient;
-use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_audio_file};
+use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_speech_file};
 use crate::capture_commit::CaptureReview;
 use crate::cli::{Cli, TextArgs};
 use crate::config::Config;
@@ -167,7 +167,7 @@ pub(crate) async fn run_voice_flow(
                 capture_clock(captured_at),
                 ui.is_tty && !cli.yes,
             );
-            let (bytes, filename) = load_audio_file(path)?;
+            let (bytes, filename) = load_speech_file(path)?;
             (
                 ctx,
                 CaptureStageOutput::File { bytes, filename },

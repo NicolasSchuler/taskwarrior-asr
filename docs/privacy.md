@@ -14,7 +14,7 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 
 | When | Sent to | What is sent |
 | --- | --- | --- |
-| Voice capture (`taskvoice`, `record`, the hotkey, retrying a saved recording) and a spoken `ask` question | Speech-to-text | The recording and its file name (such as `audio.wav` or the `--file` name), the model name, the language hint if you set one, and your vocabulary as a spelling hint |
+| Voice capture (`taskvoice`, `record`, the hotkey, retrying a saved recording) and a spoken `ask` question | Speech-to-text | The recording (a WAV `--file` converted to 16 kHz mono) and its file name (such as `audio.wav` or the `--file` name), the model name, the language hint if you set one, and your vocabulary as a spelling hint |
 | A meeting recording or meeting audio file | Speech-to-text | The audio (live recordings and WAV files in chunks) and chunk/file name, with your vocabulary, the attendee names and the end of the previous chunk's transcript as hints |
 | Voice or text capture, including the hotkey and retries from audio or a transcript | LLM | Text, date, time, a short calendar, project, finding and repository tags, vocabulary, instructions, project and tag names, and relevant open tasks (ID, description, due date) |
 | `ask` | LLM | The question, plus a capped selection of open tasks, recently completed tasks and findings, ranked by keyword and sent with their annotations |

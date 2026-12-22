@@ -7,7 +7,7 @@ use super::capture::{
 use super::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, safety_copy_note};
 use crate::application::workspace::emit_context_warning;
-use crate::audio::{AudioCapture, load_audio_file};
+use crate::audio::{AudioCapture, load_speech_file};
 use crate::cli::AskArgs;
 use crate::config::OverlayExit;
 use crate::context::resolve_context;
@@ -65,7 +65,7 @@ pub(crate) async fn run_ask_flow(
             let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
             emit_context_warning(&ctx, cli, ui);
-            let (bytes, filename) = load_audio_file(path)?;
+            let (bytes, filename) = load_speech_file(path)?;
             (ctx, CaptureStageOutput::File { bytes, filename }, None)
         } else {
             let max_dur = (cfg.audio.max_duration_secs > 0)

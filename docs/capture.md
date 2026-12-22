@@ -69,6 +69,7 @@ taskvoice record --file AUDIO_FILE
 ```
 
 - The whole file is sent in one request, so very long compressed files depend on the server's limits ([Known limitations](troubleshooting.md#known-limitations)).
+- A WAV file in another format, such as 48 kHz stereo, is sent as 16 kHz mono, the format speech-to-text works in, which makes the upload several times smaller. Other formats, and WAV files taskvoice cannot read, are sent as they are.
 - The file is not copied. If transcription fails, run the command again with the same file.
 - Re-recording (<kbd>r</kbd>) is not available in Review.
 

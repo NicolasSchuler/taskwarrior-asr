@@ -294,6 +294,76 @@ pub fn load_audio_file(path: &Path) -> Result<(Vec<u8>, String), AudioError> {
     Ok((bytes, filename))
 }
 
+/// The sample rate speech-to-text works at: Whisper, Parakeet and most hosted models resample
+/// their input to it, and microphone captures are recorded at it unless configured otherwise.
+pub const SPEECH_SAMPLE_RATE: u32 = 16_000;
+
+/// Length of the pieces a long WAV is converted in; it bounds the memory the conversion needs
+/// (see [`stream_wav_into_chunks`]). Pieces are joined at their quietest point.
+const SPEECH_CONVERSION_CHUNK_SECS: u64 = 120;
+
+/// An audio file given on the command line, read for transcription: see [`load_audio_file`]
+/// and [`prepare_for_speech`].
+pub fn load_speech_file(path: &Path) -> Result<(Vec<u8>, String), AudioError> {
+    let (bytes, filename) = load_audio_file(path)?;
+    Ok((prepare_for_speech(bytes), filename))
+}
+
+/// `bytes` as 16 kHz mono 16-bit PCM WAV, the format speech servers work in, when they are a WAV
+/// in another format: a 48 kHz stereo file shrinks to a sixth before upload. Anything else is
+/// returned unchanged, as it was always sent: a WAV already in that format, other formats (MP3,
+/// FLAC, ...), and WAV files the decoder cannot read.
+pub fn prepare_for_speech(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(reader) = WavReader::new(Cursor::new(&bytes)) else {
+        return bytes;
+    };
+    let spec = reader.spec();
+    let speech_format = spec.channels == 1
+        && spec.sample_rate == SPEECH_SAMPLE_RATE
+        && spec.bits_per_sample == 16
+        && spec.sample_format == HoundSampleFormat::Int;
+    if speech_format {
+        return bytes;
+    }
+    convert_to_speech_wav(reader).unwrap_or(bytes)
+}
+
+/// Decode, downmix and resample in bounded pieces, then encode one 16 kHz mono WAV.
+fn convert_to_speech_wav<R: Read>(reader: WavReader<R>) -> Option<Vec<u8>> {
+    let mut samples: Vec<i16> = Vec::new();
+    stream_wav_into_chunks(
+        reader,
+        SPEECH_CONVERSION_CHUNK_SECS,
+        SPEECH_SAMPLE_RATE,
+        None,
+        |chunk| {
+            let piece = WavReader::new(Cursor::new(chunk.wav_bytes))
+                .map_err(|e| AudioError::EncodeError(e.to_string()))?;
+            for sample in piece.into_samples::<i16>() {
+                samples.push(sample.map_err(|e| AudioError::EncodeError(e.to_string()))?);
+            }
+            Ok(())
+        },
+    )
+    .ok()?;
+    validate_wav_size(SPEECH_SAMPLE_RATE, samples.len() as u64).ok()?;
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: SPEECH_SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: HoundSampleFormat::Int,
+    };
+    let mut cursor = Cursor::new(Vec::with_capacity(samples.len() * 2 + 64));
+    let mut writer = WavWriter::new(&mut cursor, spec).ok()?;
+    let mut ints = writer.get_i16_writer(u32::try_from(samples.len()).ok()?);
+    for sample in samples {
+        ints.write_sample(sample);
+    }
+    ints.flush().ok()?;
+    writer.finalize().ok()?;
+    Some(cursor.into_inner())
+}
+
 /// Downmix interleaved multi-channel f32 samples to mono f32.
 pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
     let ch = channels.max(1);
@@ -508,6 +578,66 @@ mod tests {
     use super::*;
     use crate::audio::RawAudioChunk;
     use std::f32::consts::TAU;
+
+    fn spec_of(wav: &[u8]) -> (WavSpec, u32) {
+        let reader = WavReader::new(Cursor::new(wav)).unwrap();
+        (reader.spec(), reader.duration())
+    }
+
+    #[test]
+    fn speech_preparation_downmixes_and_resamples_other_wavs_only() {
+        // 2.5 minutes of 48 kHz stereo crosses a conversion piece boundary.
+        let frames = 48_000 * 150;
+        let stereo: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = (TAU * 300.0 * i as f32 / 48_000.0).sin() * 0.4;
+                [s, -s * 0.5]
+            })
+            .collect();
+        let spec = WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: HoundSampleFormat::Float,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = WavWriter::new(&mut cursor, spec).unwrap();
+        for s in &stereo {
+            writer.write_sample(*s).unwrap();
+        }
+        writer.finalize().unwrap();
+        let original = cursor.into_inner();
+
+        let prepared = prepare_for_speech(original.clone());
+        let (spec, duration) = spec_of(&prepared);
+        assert_eq!(
+            (spec.channels, spec.sample_rate, spec.bits_per_sample),
+            (1, 16_000, 16)
+        );
+        assert!(
+            (i64::from(duration) - 16_000 * 150).abs() <= 4,
+            "{duration}"
+        );
+        assert!(prepared.len() * 11 < original.len());
+        // The tone survives at the level of the mono mix: (0.4 - 0.2) / 2 = 0.1 peak.
+        let reader = WavReader::new(Cursor::new(&prepared)).unwrap();
+        let samples: Vec<f32> = reader
+            .into_samples::<i16>()
+            .map(|s| f32::from(s.unwrap()) / 32_767.0)
+            .collect();
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+        assert!((rms - 0.1 / 2f32.sqrt()).abs() < 0.005, "{rms}");
+
+        let speech = encode_mono_wav_i16(&[0.1; 1_600], 16_000).unwrap();
+        assert_eq!(prepare_for_speech(speech.clone()), speech);
+        for other in [
+            b"ID3 compressed".to_vec(),
+            b"RIFF\0\0\0\0WAVEjunk".to_vec(),
+            Vec::new(),
+        ] {
+            assert_eq!(prepare_for_speech(other.clone()), other);
+        }
+    }
 
     #[test]
     fn downmix_and_resample_48k_stereo_to_16k_mono_wav() {
