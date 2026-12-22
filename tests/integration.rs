@@ -578,139 +578,211 @@ fn mcp_stdio_subprocess_emits_pure_jsonrpc_batch_and_full_tool_list() {
     assert_eq!(arr[1]["result"]["structuredContent"]["stopped"], true);
 }
 
-#[tokio::test]
-async fn meeting_end_to_end_chunked_wav_transcript_list_show_reprocess_delete_and_mcp() {
-    if !task_installed() {
-        return;
-    }
+/// Mock servers and an isolated repository for the meeting command tests: two transcription
+/// chunks (the first asked with the vocabulary and attendees, the second with the first's
+/// words) and two meeting analyses, one with tasks and one, for the design review, without.
+struct MeetingWorld {
+    env: IsolatedEnv,
+    _asr_server: MockServer,
+    _llm_server: MockServer,
+}
 
-    let asr_server = MockServer::start().await;
-    let llm_server = MockServer::start().await;
+impl MeetingWorld {
+    async fn new() -> Self {
+        let asr_server = MockServer::start().await;
+        let llm_server = MockServer::start().await;
 
-    // 1. Multi-chunk ASR mocks: chunk 0 and chunk 1 (verifying attendee + vocab + continuity prompt).
-    Mock::given(method("POST"))
-        .and(path("/v1/audio/transcriptions"))
-        .and(BodyBytesContains(
-            b"Domain vocabulary: Taskwarrior, RoPE, FlashAttention-3, Alice, Bob".to_vec(),
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "text": "Alice will benchmark FlashAttention-3 with RoPE by Friday."
-        })))
-        .up_to_n_times(1)
-        .mount(&asr_server)
-        .await;
+        // 1. Multi-chunk ASR mocks: chunk 0 and chunk 1 (verifying attendee + vocab + continuity prompt).
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(BodyBytesContains(
+                b"Domain vocabulary: Taskwarrior, RoPE, FlashAttention-3, Alice, Bob".to_vec(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": "Alice will benchmark FlashAttention-3 with RoPE by Friday."
+            })))
+            .up_to_n_times(1)
+            .mount(&asr_server)
+            .await;
 
-    Mock::given(method("POST"))
-        .and(path("/v1/audio/transcriptions"))
-        .and(BodyBytesContains(b"benchmark FlashAttention-3".to_vec()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "text": "Bob confirmed cosine warmup converged cleanly at lr 1e-3 and we decided to ship v2."
-        })))
-        .up_to_n_times(1)
-        .mount(&asr_server)
-        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(BodyBytesContains(b"benchmark FlashAttention-3".to_vec()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": "Bob confirmed cosine warmup converged cleanly at lr 1e-3 and we decided to ship v2."
+            })))
+            .up_to_n_times(1)
+            .mount(&asr_server)
+            .await;
 
-    // 2. LLM meeting analysis mock for the chunked WAV meeting.
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(body_string_contains("Bob confirmed cosine warmup"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{
-                "message": {
-                    "content": r#"{
-                        "title": "FlashAttention-3 Sync",
-                        "summary": "Aligned on shipping v2 after confirming cosine warmup stability and assigned FlashAttention-3 RoPE benchmarks to Alice.",
-                        "key_decisions": ["Ship v2 architecture with cosine warmup"],
-                        "discussion_topics": [{"topic": "Benchmarks", "bullets": ["Run FlashAttention-3 + RoPE eval by Friday"]}],
-                        "open_questions": ["Confirm cluster reservation for weekend runs"],
-                        "items": [
-                            {"kind": "todo", "description": "[Alice] Benchmark FlashAttention-3 with RoPE", "project": null, "due": "2026-12-11", "priority": "H", "tags": ["perf"]},
-                            {"kind": "finding", "description": "Cosine warmup converged cleanly at lr=1e-3", "project": null, "due": null, "priority": null, "tags": ["opt"]}
-                        ]
-                    }"#
-                }
-            }],
-            "usage": {"prompt_tokens": 420, "completion_tokens": 115}
-        })))
-        .mount(&llm_server)
-        .await;
+        // 2. LLM meeting analysis mock for the chunked WAV meeting.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("Bob confirmed cosine warmup"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{
+                            "title": "FlashAttention-3 Sync",
+                            "summary": "Aligned on shipping v2 after confirming cosine warmup stability and assigned FlashAttention-3 RoPE benchmarks to Alice.",
+                            "key_decisions": ["Ship v2 architecture with cosine warmup"],
+                            "discussion_topics": [{"topic": "Benchmarks", "bullets": ["Run FlashAttention-3 + RoPE eval by Friday"]}],
+                            "open_questions": ["Confirm cluster reservation for weekend runs"],
+                            "items": [
+                                {"kind": "todo", "description": "[Alice] Benchmark FlashAttention-3 with RoPE", "project": null, "due": "2026-12-11", "priority": "H", "tags": ["perf"]},
+                                {"kind": "finding", "description": "Cosine warmup converged cleanly at lr=1e-3", "project": null, "due": null, "priority": null, "tags": ["opt"]}
+                            ]
+                        }"#
+                    }
+                }],
+                "usage": {"prompt_tokens": 420, "completion_tokens": 115}
+            })))
+            .mount(&llm_server)
+            .await;
 
-    // 3. LLM meeting analysis mock for the `--transcript` meeting (no tasks).
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(body_string_contains("Design review transcript"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{
-                "message": {
-                    "content": r#"{
-                        "title": "Design Review",
-                        "summary": "Reviewed module boundaries and confirmed no immediate follow-up tasks.",
-                        "key_decisions": ["Keep storage format backwards-compatible"],
-                        "discussion_topics": [],
-                        "open_questions": [],
-                        "items": []
-                    }"#
-                }
-            }],
-            "usage": {"prompt_tokens": 190, "completion_tokens": 55}
-        })))
-        .mount(&llm_server)
-        .await;
+        // 3. LLM meeting analysis mock for the `--transcript` meeting (no tasks).
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("Design review transcript"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{
+                            "title": "Design Review",
+                            "summary": "Reviewed module boundaries and confirmed no immediate follow-up tasks.",
+                            "key_decisions": ["Keep storage format backwards-compatible"],
+                            "discussion_topics": [],
+                            "open_questions": [],
+                            "items": []
+                        }"#
+                    }
+                }],
+                "usage": {"prompt_tokens": 190, "completion_tokens": 55}
+            })))
+            .mount(&llm_server)
+            .await;
 
-    let env = IsolatedEnv::new(
-        &format!("{}/v1", asr_server.uri()),
-        &format!("{}/v1", llm_server.uri()),
-    );
-    // Add repo-local `meetings_dir` to `.taskvoice.toml` so notes write inside the repo cleanly.
-    fs::write(
-        env.repo.join(".taskvoice.toml"),
-        r#"
+        let env = IsolatedEnv::new(
+            &format!("{}/v1", asr_server.uri()),
+            &format!("{}/v1", llm_server.uri()),
+        );
+        // Add repo-local `meetings_dir` to `.taskvoice.toml` so notes write inside the repo cleanly.
+        fs::write(
+            env.repo.join(".taskvoice.toml"),
+            r#"
 project = "paper.ablation"
 tags = ["research"]
 vocabulary = ["RoPE", "FlashAttention-3"]
 sync_markdown = ".taskvoice/TASKS.md"
 meetings_dir = ".taskvoice/meetings"
 "#,
-    )
-    .unwrap();
-
-    // Generate a 34-second WAV (two 16s tones separated by 2s silence) to verify multi-chunk splitting.
-    let sr = 16_000_u32;
-    let mut samples = vec![0.0_f32; (sr as usize) * 34];
-    for (i, slot) in samples.iter_mut().enumerate() {
-        let t = (i as f32) / (sr as f32);
-        if !(16.0..18.0).contains(&t) {
-            *slot = (std::f32::consts::TAU * 440.0 * t).sin() * 0.4;
+        )
+        .unwrap();
+        Self {
+            env,
+            _asr_server: asr_server,
+            _llm_server: llm_server,
         }
     }
-    let long_wav = encode_mono_wav_i16(&samples, sr).unwrap();
-    let wav_path = env.repo.join("long_meeting.wav");
-    fs::write(&wav_path, long_wav).unwrap();
 
-    // Run `taskvoice meeting --file long_meeting.wav --chunk-secs 15 --attendees "Alice, Bob" --yes --json`
-    let out = env
-        .cmd()
-        .args([
-            "meeting",
-            "--file",
-            wav_path.to_str().unwrap(),
-            "--chunk-secs",
-            "15",
-            "--attendees",
-            "Alice, Bob",
-            "--yes",
-            "--json",
-        ])
-        .output()
+    /// `taskvoice meeting --file long_meeting.wav --chunk-secs 15 --attendees "Alice, Bob" --yes
+    /// --json` on a 34-second recording: its JSON result.
+    fn record_chunked_meeting(&self) -> Value {
+        let env = &self.env;
+        // Generate a 34-second WAV (two 16s tones separated by 2s silence) to verify multi-chunk splitting.
+        let sr = 16_000_u32;
+        let mut samples = vec![0.0_f32; (sr as usize) * 34];
+        for (i, slot) in samples.iter_mut().enumerate() {
+            let t = (i as f32) / (sr as f32);
+            if !(16.0..18.0).contains(&t) {
+                *slot = (std::f32::consts::TAU * 440.0 * t).sin() * 0.4;
+            }
+        }
+        let long_wav = encode_mono_wav_i16(&samples, sr).unwrap();
+        let wav_path = env.repo.join("long_meeting.wav");
+        fs::write(&wav_path, long_wav).unwrap();
+
+        let out = env
+            .cmd()
+            .args([
+                "meeting",
+                "--file",
+                wav_path.to_str().unwrap(),
+                "--chunk-secs",
+                "15",
+                "--attendees",
+                "Alice, Bob",
+                "--yes",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// `taskvoice meeting --transcript design_review.txt --title "Design Review" --no-tasks
+    /// --json`: its JSON result.
+    fn record_design_review(&self) -> Value {
+        let env = &self.env;
+        let tx_path = env.repo.join("design_review.txt");
+        fs::write(
+            &tx_path,
+            "Design review transcript: keep storage format backwards-compatible.",
+        )
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+        let tx_out = env
+            .cmd()
+            .args([
+                "meeting",
+                "--transcript",
+                tx_path.to_str().unwrap(),
+                "--title",
+                "Design Review",
+                "--no-tasks",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            tx_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&tx_out.stderr)
+        );
+        serde_json::from_slice(&tx_out.stdout).unwrap()
+    }
 
-    let res: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let meeting_id = res["meeting"]["id"].as_str().unwrap().to_string();
+    /// `taskvoice meeting list --json`.
+    fn list(&self) -> Vec<Value> {
+        let list_out = self
+            .env
+            .cmd()
+            .args(["meeting", "list", "--json"])
+            .output()
+            .unwrap();
+        assert!(list_out.status.success());
+        let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+        list_json.as_array().unwrap().clone()
+    }
+}
+
+fn meeting_id(result: &Value) -> String {
+    result["meeting"]["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_chunked_meeting_recording_is_transcribed_summarised_committed_and_written_down() {
+    if !task_installed() {
+        return;
+    }
+    let world = MeetingWorld::new().await;
+    let env = &world.env;
+    let res = world.record_chunked_meeting();
+
     assert_eq!(res["meeting"]["title"], "FlashAttention-3 Sync");
     assert_eq!(res["meeting"]["chunks"].as_array().unwrap().len(), 2);
     assert_eq!(res["committed_batch"]["source"], "meeting");
@@ -736,54 +808,44 @@ meetings_dir = ".taskvoice/meetings"
     assert!(md_body.contains("Ship v2 architecture with cosine warmup"));
     assert!(md_body.contains("[Alice] Benchmark FlashAttention-3 with RoPE"));
     assert!(md_body.contains("## Transcript"));
+}
 
-    // Run `taskvoice meeting --transcript` with `--no-tasks --json`
-    let tx_path = env.repo.join("design_review.txt");
-    fs::write(
-        &tx_path,
-        "Design review transcript: keep storage format backwards-compatible.",
-    )
-    .unwrap();
-    let tx_out = env
-        .cmd()
-        .args([
-            "meeting",
-            "--transcript",
-            tx_path.to_str().unwrap(),
-            "--title",
-            "Design Review",
-            "--no-tasks",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        tx_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&tx_out.stderr)
-    );
-    let tx_res: Value = serde_json::from_slice(&tx_out.stdout).unwrap();
-    let design_id = tx_res["meeting"]["id"].as_str().unwrap().to_string();
+#[tokio::test]
+async fn a_meeting_transcript_without_tasks_commits_nothing_and_reads_taskwarrior_three_times() {
+    if !task_installed() {
+        return;
+    }
+    let world = MeetingWorld::new().await;
+    let tx_res = world.record_design_review();
     assert!(tx_res["committed_batch"].is_null());
-    let runs = taskvoice::testing::load_perf_records(&env.state_dir);
+    let runs = taskvoice::testing::load_perf_records(&world.env.state_dir);
     assert_eq!(
         runs.last().unwrap().task_calls,
         3,
         "pending, projects and tags"
     );
+}
 
-    // `taskvoice meeting list --json` lists both meetings newest-first.
-    let list_out = env
-        .cmd()
-        .args(["meeting", "list", "--json"])
-        .output()
-        .unwrap();
-    assert!(list_out.status.success());
-    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
-    assert_eq!(list_json.as_array().unwrap().len(), 2);
+#[tokio::test]
+async fn meeting_list_lists_every_meeting() {
+    if !task_installed() {
+        return;
+    }
+    let world = MeetingWorld::new().await;
+    world.record_chunked_meeting();
+    world.record_design_review();
+    assert_eq!(world.list().len(), 2);
+}
 
-    // `taskvoice meeting show <id> --transcript --raw` prints clean Markdown.
-    let show_out = env
+#[tokio::test]
+async fn meeting_show_raw_prints_the_whole_transcript_as_clean_markdown() {
+    if !task_installed() {
+        return;
+    }
+    let world = MeetingWorld::new().await;
+    let meeting_id = meeting_id(&world.record_chunked_meeting());
+    let show_out = world
+        .env
         .cmd()
         .args(["meeting", "show", &meeting_id, "--transcript", "--raw"])
         .output()
@@ -793,6 +855,19 @@ meetings_dir = ".taskvoice/meetings"
     assert!(!show_text.contains('\x1b'));
     assert!(show_text.contains("FlashAttention-3 Sync"));
     assert!(show_text.contains("Bob confirmed cosine warmup"));
+}
+
+/// `reprocess` saves its new title, and the MCP server's `list_meetings` and `get_meeting`
+/// serve the meeting with it and its whole transcript.
+#[tokio::test]
+async fn a_reprocessed_meeting_is_served_over_mcp_with_its_new_title() {
+    if !task_installed() {
+        return;
+    }
+    let world = MeetingWorld::new().await;
+    let env = &world.env;
+    let meeting_id = meeting_id(&world.record_chunked_meeting());
+    world.record_design_review();
 
     // `taskvoice meeting reprocess <id> --no-tasks --json` re-runs summarization cleanly.
     let repro_out = env
@@ -857,9 +932,17 @@ meetings_dir = ".taskvoice/meetings"
             .unwrap()
             .contains("Bob confirmed cosine warmup")
     );
+}
 
-    // `taskvoice meeting delete` without a terminal and without `--yes` must refuse deletion.
-    let del_refused = env
+#[tokio::test]
+async fn meeting_delete_without_a_terminal_or_yes_is_refused() {
+    if !task_installed() {
+        return;
+    }
+    let world = MeetingWorld::new().await;
+    let design_id = meeting_id(&world.record_design_review());
+    let del_refused = world
+        .env
         .cmd()
         .args([
             "meeting",
@@ -875,9 +958,21 @@ meetings_dir = ".taskvoice/meetings"
         !del_refused.status.success(),
         "non-interactive meeting delete without --yes must fail"
     );
+    assert_eq!(world.list().len(), 1);
+}
+
+#[tokio::test]
+async fn meeting_delete_with_yes_removes_only_that_meeting() {
+    if !task_installed() {
+        return;
+    }
+    let world = MeetingWorld::new().await;
+    world.record_chunked_meeting();
+    let design_id = meeting_id(&world.record_design_review());
 
     // `taskvoice meeting delete <id> --delete-markdown --yes --json` removes the session and Markdown file.
-    let del_out = env
+    let del_out = world
+        .env
         .cmd()
         .args([
             "meeting",
@@ -894,144 +989,191 @@ meetings_dir = ".taskvoice/meetings"
         "stderr: {}",
         String::from_utf8_lossy(&del_out.stderr)
     );
-    let list_after = env
-        .cmd()
-        .args(["meeting", "list", "--json"])
-        .output()
+    assert_eq!(world.list().len(), 1);
+}
+
+/// A meeting saved with `--keep-audio` while transcription failed, in repository A, with a
+/// second repository B beside it and servers to reprocess it: working ones and, for the LLM,
+/// a failing one.
+struct KeptMeeting {
+    env: IsolatedEnv,
+    repo_b: PathBuf,
+    asr_ok: MockServer,
+    llm_fail: MockServer,
+    _asr_fail: MockServer,
+    _llm_ok: MockServer,
+    /// The failed `meeting --file` run.
+    first: std::process::Output,
+}
+
+impl KeptMeeting {
+    async fn new() -> Self {
+        let asr_fail = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&asr_fail)
+            .await;
+
+        let asr_ok = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": "Alice will benchmark FlashAttention-3 by Friday."
+            })))
+            .mount(&asr_ok)
+            .await;
+
+        let llm_ok = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{
+                            "title": "Preserved Sync",
+                            "summary": "Confirmed FlashAttention-3 benchmark plan.",
+                            "key_decisions": ["Run FA3 benchmark"],
+                            "discussion_topics": [],
+                            "open_questions": [],
+                            "items": [
+                                {"kind": "todo", "description": "[Alice] Benchmark FlashAttention-3", "project": null, "due": "2026-12-11", "priority": "H", "tags": ["perf"]}
+                            ]
+                        }"#
+                    }
+                }]
+            })))
+            .mount(&llm_ok)
+            .await;
+
+        let llm_fail = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&llm_fail)
+            .await;
+
+        let env = IsolatedEnv::new(
+            &format!("{}/v1", asr_fail.uri()),
+            &format!("{}/v1", llm_ok.uri()),
+        );
+        fs::write(
+            env.repo.join(".taskvoice.toml"),
+            "project = \"paper.ablation\"\nmeetings_dir = \".taskvoice/meetings\"\n",
+        )
         .unwrap();
-    let list_after_json: Value = serde_json::from_slice(&list_after.stdout).unwrap();
-    assert_eq!(list_after_json.as_array().unwrap().len(), 1);
+
+        // Create a second unrelated repo B to verify `reprocess` stays anchored to repo A.
+        let repo_b = env._tmp.path().join("other-repo-b");
+        fs::create_dir_all(&repo_b).unwrap();
+        support::git::init(&repo_b);
+        fs::write(
+            repo_b.join(".taskvoice.toml"),
+            "project = \"other.proj\"\nmeetings_dir = \".taskvoice/meetings\"\n",
+        )
+        .unwrap();
+
+        // Generate a 1-second audible 440Hz tone WAV so silence filtering does not skip ASR.
+        let sr = 16_000_u32;
+        let tone: Vec<f32> = (0..sr as usize)
+            .map(|i| (std::f32::consts::TAU * 440.0 * (i as f32) / (sr as f32)).sin() * 0.4)
+            .collect();
+        let wav_path = env.repo.join("tone_meeting.wav");
+        fs::write(&wav_path, encode_mono_wav_i16(&tone, sr).unwrap()).unwrap();
+
+        // Ingest with `--keep-audio` while ASR fails.
+        let first = env
+            .cmd()
+            .args([
+                "meeting",
+                "--file",
+                wav_path.to_str().unwrap(),
+                "--keep-audio",
+                "--yes",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        Self {
+            env,
+            repo_b,
+            asr_ok,
+            llm_fail,
+            _asr_fail: asr_fail,
+            _llm_ok: llm_ok,
+            first,
+        }
+    }
+
+    fn meeting_id(&self) -> String {
+        let list_failed = self
+            .env
+            .cmd()
+            .args(["meeting", "list", "--json"])
+            .output()
+            .unwrap();
+        assert!(list_failed.status.success());
+        let list_failed_json: Value = serde_json::from_slice(&list_failed.stdout).unwrap();
+        list_failed_json[0]["id"].as_str().unwrap().to_string()
+    }
+
+    fn chunk_wav(&self, meeting_id: &str) -> PathBuf {
+        taskvoice::testing::session_chunks_dir(&self.env.state_dir, meeting_id)
+            .join("chunk_0000.wav")
+    }
+
+    /// Reprocess from repo B with working ASR & LLM (using --all to target repo A's meeting
+    /// from repo B): its JSON result.
+    fn reprocess_from_repo_b(&self, meeting_id: &str) -> Value {
+        let repro1 = self
+            .env
+            .cmd()
+            .current_dir(&self.repo_b)
+            .env(
+                "TASKVOICE_ASR_BASE_URL",
+                format!("{}/v1", self.asr_ok.uri()),
+            )
+            .args([
+                "meeting",
+                "reprocess",
+                meeting_id,
+                "--all",
+                "--yes",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            repro1.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&repro1.stderr)
+        );
+        serde_json::from_slice(&repro1.stdout).unwrap()
+    }
 }
 
 #[tokio::test]
-async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete() {
+async fn a_meeting_whose_transcription_fails_keeps_its_session_and_audio() {
     if !task_installed() {
         return;
     }
-
-    let asr_fail = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/audio/transcriptions"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&asr_fail)
-        .await;
-
-    let asr_ok = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/audio/transcriptions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "text": "Alice will benchmark FlashAttention-3 by Friday."
-        })))
-        .mount(&asr_ok)
-        .await;
-
-    let llm_ok = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{
-                "message": {
-                    "content": r#"{
-                        "title": "Preserved Sync",
-                        "summary": "Confirmed FlashAttention-3 benchmark plan.",
-                        "key_decisions": ["Run FA3 benchmark"],
-                        "discussion_topics": [],
-                        "open_questions": [],
-                        "items": [
-                            {"kind": "todo", "description": "[Alice] Benchmark FlashAttention-3", "project": null, "due": "2026-12-11", "priority": "H", "tags": ["perf"]}
-                        ]
-                    }"#
-                }
-            }]
-        })))
-        .mount(&llm_ok)
-        .await;
-
-    let llm_fail = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&llm_fail)
-        .await;
-
-    let env = IsolatedEnv::new(
-        &format!("{}/v1", asr_fail.uri()),
-        &format!("{}/v1", llm_ok.uri()),
-    );
-    fs::write(
-        env.repo.join(".taskvoice.toml"),
-        "project = \"paper.ablation\"\nmeetings_dir = \".taskvoice/meetings\"\n",
-    )
-    .unwrap();
-
-    // Create a second unrelated repo B to verify `reprocess` stays anchored to repo A.
-    let repo_b = env._tmp.path().join("other-repo-b");
-    fs::create_dir_all(&repo_b).unwrap();
-    support::git::init(&repo_b);
-    fs::write(
-        repo_b.join(".taskvoice.toml"),
-        "project = \"other.proj\"\nmeetings_dir = \".taskvoice/meetings\"\n",
-    )
-    .unwrap();
-
-    // Generate a 1-second audible 440Hz tone WAV so silence filtering does not skip ASR.
-    let sr = 16_000_u32;
-    let tone: Vec<f32> = (0..sr as usize)
-        .map(|i| (std::f32::consts::TAU * 440.0 * (i as f32) / (sr as f32)).sin() * 0.4)
-        .collect();
-    let wav_path = env.repo.join("tone_meeting.wav");
-    fs::write(&wav_path, encode_mono_wav_i16(&tone, sr).unwrap()).unwrap();
-
-    // 1. Ingest with `--keep-audio` while ASR fails: exits non-zero but keeps the session and WAV.
-    let first = env
-        .cmd()
-        .args([
-            "meeting",
-            "--file",
-            wav_path.to_str().unwrap(),
-            "--keep-audio",
-            "--yes",
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let kept = KeptMeeting::new().await;
     assert!(
-        !first.status.success(),
+        !kept.first.status.success(),
         "initial ingest with 503 ASR should fail after preserving audio"
     );
-    let list_failed = env
-        .cmd()
-        .args(["meeting", "list", "--json"])
-        .output()
-        .unwrap();
-    assert!(list_failed.status.success());
-    let list_failed_json: Value = serde_json::from_slice(&list_failed.stdout).unwrap();
-    let meeting_id = list_failed_json[0]["id"].as_str().unwrap().to_string();
-    let chunk_wav =
-        taskvoice::testing::session_chunks_dir(&env.state_dir, &meeting_id).join("chunk_0000.wav");
+    let chunk_wav = kept.chunk_wav(&kept.meeting_id());
     assert!(chunk_wav.exists(), "failed chunk WAV should be retained");
+}
 
-    // 2. Reprocess from repo B with working ASR & LLM (using --all to target repo A's meeting from repo B).
-    let repro1 = env
-        .cmd()
-        .current_dir(&repo_b)
-        .env("TASKVOICE_ASR_BASE_URL", format!("{}/v1", asr_ok.uri()))
-        .args([
-            "meeting",
-            "reprocess",
-            &meeting_id,
-            "--all",
-            "--yes",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        repro1.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&repro1.stderr)
-    );
-    let repro1_json: Value = serde_json::from_slice(&repro1.stdout).unwrap();
+#[tokio::test]
+async fn reprocessing_from_another_repository_keeps_the_meetings_project_audio_and_notes() {
+    if !task_installed() {
+        return;
+    }
+    let kept = KeptMeeting::new().await;
+    let meeting_id = kept.meeting_id();
+    let repro1_json = kept.reprocess_from_repo_b(&meeting_id);
     assert_eq!(repro1_json["meeting"]["project"], "paper.ablation");
     assert_eq!(
         repro1_json["committed_batch"]["items"]
@@ -1041,20 +1183,39 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
         1
     );
     assert!(
-        chunk_wav.exists(),
+        kept.chunk_wav(&meeting_id).exists(),
         "persisted --keep-audio flag must retain WAV after successful reprocess"
     );
     let md_path = PathBuf::from(repro1_json["markdown_path"].as_str().unwrap());
     assert!(
-        md_path.starts_with(env.repo.canonicalize().unwrap().join(".taskvoice/meetings")),
+        md_path.starts_with(
+            kept.env
+                .repo
+                .canonicalize()
+                .unwrap()
+                .join(".taskvoice/meetings")
+        ),
         "markdown should stay in repo A meetings_dir, got {}",
         md_path.display()
     );
+}
 
-    // 3. Reprocessing again with `--yes` (without `--recommit`) does not duplicate committed tasks.
+#[tokio::test]
+async fn reprocessing_again_without_recommit_does_not_duplicate_committed_tasks() {
+    if !task_installed() {
+        return;
+    }
+    let kept = KeptMeeting::new().await;
+    let env = &kept.env;
+    let meeting_id = kept.meeting_id();
+    kept.reprocess_from_repo_b(&meeting_id);
+
     let repro2 = env
         .cmd()
-        .env("TASKVOICE_ASR_BASE_URL", format!("{}/v1", asr_ok.uri()))
+        .env(
+            "TASKVOICE_ASR_BASE_URL",
+            format!("{}/v1", kept.asr_ok.uri()),
+        )
         .args(["meeting", "reprocess", &meeting_id, "--yes", "--json"])
         .output()
         .unwrap();
@@ -1067,12 +1228,32 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
     let today_out = env.cmd().args(["today", "--json"]).output().unwrap();
     let today_json: Value = serde_json::from_slice(&today_out.stdout).unwrap();
     assert_eq!(today_json["ready"].as_array().unwrap().len(), 1);
+}
 
-    // 4. Reprocessing while the LLM returns 503 fails and keeps the previous summary.
+#[tokio::test]
+async fn a_reprocess_whose_llm_fails_keeps_the_previous_summary() {
+    if !task_installed() {
+        return;
+    }
+    let kept = KeptMeeting::new().await;
+    let env = &kept.env;
+    let meeting_id = kept.meeting_id();
+    let md_path = PathBuf::from(
+        kept.reprocess_from_repo_b(&meeting_id)["markdown_path"]
+            .as_str()
+            .unwrap(),
+    );
+
     let repro_fail = env
         .cmd()
-        .env("TASKVOICE_ASR_BASE_URL", format!("{}/v1", asr_ok.uri()))
-        .env("TASKVOICE_LLM_BASE_URL", format!("{}/v1", llm_fail.uri()))
+        .env(
+            "TASKVOICE_ASR_BASE_URL",
+            format!("{}/v1", kept.asr_ok.uri()),
+        )
+        .env(
+            "TASKVOICE_LLM_BASE_URL",
+            format!("{}/v1", kept.llm_fail.uri()),
+        )
         .args(["meeting", "reprocess", &meeting_id, "--no-tasks", "--json"])
         .output()
         .unwrap();
@@ -1097,9 +1278,18 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
             .contains("Confirmed FlashAttention-3 benchmark plan."),
         "existing Markdown summary must remain intact after failed reprocess"
     );
+}
 
-    // 5. A relative `--output notes.md` is stored as an absolute path; deleting from repo B leaves
-    // repo B's `notes.md` untouched.
+/// A relative `--output notes.md` is stored as an absolute path; deleting from repo B leaves
+/// repo B's `notes.md` untouched.
+#[tokio::test]
+async fn deleting_a_meeting_from_another_repository_removes_only_its_own_notes() {
+    if !task_installed() {
+        return;
+    }
+    let kept = KeptMeeting::new().await;
+    let env = &kept.env;
+    let repo_b = &kept.repo_b;
     let tx_file = env.repo.join("quick.txt");
     fs::write(&tx_file, "Quick note transcript.").unwrap();
     let rel_out = env
@@ -1126,7 +1316,7 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
 
     let del_from_b = env
         .cmd()
-        .current_dir(&repo_b)
+        .current_dir(repo_b)
         .args([
             "meeting",
             "delete",
@@ -1495,111 +1685,43 @@ async fn voice_file_with_no_project_ignores_git_repo_project() {
     assert!(!env.repo.join(".taskvoice/TASKS.md").exists());
 }
 
-#[tokio::test]
-async fn custom_instructions_flag_is_forwarded_to_text_and_meeting_reprocess_llm_passes() {
-    if !task_installed() {
-        return;
-    }
-
-    let asr_server = MockServer::start().await;
-    let llm_server = MockServer::start().await;
-
-    // 1. Expect `text --focus` to forward the custom instructions block to the LLM.
+/// Answer, once, a chat request that carries `focus` as custom instructions for `input` (the
+/// prompt's section header), with `content` as the model's reply.
+async fn answer_focused(llm_server: &MockServer, focus: &str, input: &str, content: Value) {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_string_contains("Custom instructions:"))
-        .and(body_string_contains("Focus on GPU memory regressions"))
-        .and(body_string_contains("Utterance to structure:"))
+        .and(body_string_contains(focus))
+        .and(body_string_contains(input))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "choices": [{
                 "message": {
-                    "content": serde_json::to_string(&json!({
-                        "items": [{
-                            "kind": "finding",
-                            "description": "Peak VRAM jumped by 4GB after RoPE change",
-                            "tags": ["gpu"]
-                        }]
-                    })).unwrap()
+                    "content": serde_json::to_string(&content).unwrap()
                 }
             }]
         })))
         .up_to_n_times(1)
-        .mount(&llm_server)
+        .mount(llm_server)
         .await;
+}
 
-    // 2. Expect `meeting --transcript --focus` to forward initial focus and persist it.
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(body_string_contains("Custom instructions:"))
-        .and(body_string_contains("Emphasize API design decisions"))
-        .and(body_string_contains("Meeting transcript:"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{
-                "message": {
-                    "content": serde_json::to_string(&json!({
-                        "title": "API Review",
-                        "summary": "Focused on API design decisions.",
-                        "key_decisions": ["Freeze v2 schema"],
-                        "discussion_topics": [],
-                        "open_questions": [],
-                        "items": []
-                    })).unwrap()
-                }
-            }]
-        })))
-        .up_to_n_times(1)
-        .mount(&llm_server)
-        .await;
-
-    // 3. Expect `meeting reprocess latest --focus` to override the saved focus.
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(body_string_contains("Custom instructions:"))
-        .and(body_string_contains("Extract only blockers for Alice"))
-        .and(body_string_contains("Meeting transcript:"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{
-                "message": {
-                    "content": serde_json::to_string(&json!({
-                        "title": "API Review (Alice Blockers)",
-                        "summary": "Focused on Alice's blockers.",
-                        "key_decisions": [],
-                        "discussion_topics": [],
-                        "open_questions": ["Alice blocked on staging credentials"],
-                        "items": []
-                    })).unwrap()
-                }
-            }]
-        })))
-        .up_to_n_times(1)
-        .mount(&llm_server)
-        .await;
-
-    let env = IsolatedEnv::new(
-        &format!("{}/v1", asr_server.uri()),
-        &format!("{}/v1", llm_server.uri()),
-    );
-
-    let text_out = env
-        .cmd()
-        .args([
-            "text",
-            "--focus",
-            "Focus on GPU memory regressions",
-            "--yes",
-            "--plain",
-            "--json",
-            "Peak VRAM jumped by 4GB after RoPE change",
-        ])
-        .output()
-        .expect("run taskvoice text --focus");
-    assert!(
-        text_out.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&text_out.stdout),
-        String::from_utf8_lossy(&text_out.stderr)
-    );
-
+/// `meeting --transcript sync.txt --focus "Emphasize API design decisions" --no-tasks`, which
+/// must reach the LLM with its focus.
+async fn meeting_with_focus(llm_server: &MockServer, env: &IsolatedEnv) {
+    answer_focused(
+        llm_server,
+        "Emphasize API design decisions",
+        "Meeting transcript:",
+        json!({
+            "title": "API Review",
+            "summary": "Focused on API design decisions.",
+            "key_decisions": ["Freeze v2 schema"],
+            "discussion_topics": [],
+            "open_questions": [],
+            "items": []
+        }),
+    )
+    .await;
     let transcript_path = env.repo.join("sync.txt");
     fs::write(
         &transcript_path,
@@ -1627,6 +1749,94 @@ async fn custom_instructions_flag_is_forwarded_to_text_and_meeting_reprocess_llm
         String::from_utf8_lossy(&meet_out.stdout),
         String::from_utf8_lossy(&meet_out.stderr)
     );
+}
+
+#[tokio::test]
+async fn text_focus_is_forwarded_to_the_llm_as_custom_instructions() {
+    if !task_installed() {
+        return;
+    }
+    let asr_server = MockServer::start().await;
+    let llm_server = MockServer::start().await;
+    answer_focused(
+        &llm_server,
+        "Focus on GPU memory regressions",
+        "Utterance to structure:",
+        json!({
+            "items": [{
+                "kind": "finding",
+                "description": "Peak VRAM jumped by 4GB after RoPE change",
+                "tags": ["gpu"]
+            }]
+        }),
+    )
+    .await;
+    let env = IsolatedEnv::new(
+        &format!("{}/v1", asr_server.uri()),
+        &format!("{}/v1", llm_server.uri()),
+    );
+
+    let text_out = env
+        .cmd()
+        .args([
+            "text",
+            "--focus",
+            "Focus on GPU memory regressions",
+            "--yes",
+            "--plain",
+            "--json",
+            "Peak VRAM jumped by 4GB after RoPE change",
+        ])
+        .output()
+        .expect("run taskvoice text --focus");
+    assert!(
+        text_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&text_out.stdout),
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn meeting_focus_is_forwarded_to_the_llm_as_custom_instructions() {
+    if !task_installed() {
+        return;
+    }
+    let asr_server = MockServer::start().await;
+    let llm_server = MockServer::start().await;
+    let env = IsolatedEnv::new(
+        &format!("{}/v1", asr_server.uri()),
+        &format!("{}/v1", llm_server.uri()),
+    );
+    meeting_with_focus(&llm_server, &env).await;
+}
+
+#[tokio::test]
+async fn meeting_reprocess_focus_replaces_the_saved_one() {
+    if !task_installed() {
+        return;
+    }
+    let asr_server = MockServer::start().await;
+    let llm_server = MockServer::start().await;
+    let env = IsolatedEnv::new(
+        &format!("{}/v1", asr_server.uri()),
+        &format!("{}/v1", llm_server.uri()),
+    );
+    meeting_with_focus(&llm_server, &env).await;
+    answer_focused(
+        &llm_server,
+        "Extract only blockers for Alice",
+        "Meeting transcript:",
+        json!({
+            "title": "API Review (Alice Blockers)",
+            "summary": "Focused on Alice's blockers.",
+            "key_decisions": [],
+            "discussion_topics": [],
+            "open_questions": ["Alice blocked on staging credentials"],
+            "items": []
+        }),
+    )
+    .await;
 
     let reprocess_out = env
         .cmd()
@@ -1856,13 +2066,10 @@ fn ready_descriptions(env: &IsolatedEnv) -> Vec<String> {
     descriptions
 }
 
+/// A meeting from a transcript with three tasks whose second one Taskwarrior refuses: the LLM
+/// server, the environment and the failed `meeting --transcript --yes --json` run.
 #[cfg(unix)]
-#[tokio::test]
-async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_retry() {
-    if !task_installed() {
-        return;
-    }
-
+async fn partially_committed_meeting() -> (MockServer, IsolatedEnv, std::process::Output) {
     let llm_server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -1898,7 +2105,6 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
     )
     .unwrap();
 
-    // 1. The second task fails: the first one is committed, the other two are not.
     let partial = env
         .cmd()
         .env(
@@ -1914,6 +2120,53 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
         ])
         .output()
         .unwrap();
+    (llm_server, env, partial)
+}
+
+/// The only meeting's ID, from `meeting list --json`.
+fn only_meeting_id(env: &IsolatedEnv) -> String {
+    let list = env
+        .cmd()
+        .args(["meeting", "list", "--json"])
+        .output()
+        .unwrap();
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    list_json[0]["id"].as_str().unwrap().to_string()
+}
+
+/// `meeting show <id> --json`.
+fn show_meeting(env: &IsolatedEnv, meeting_id: &str) -> Value {
+    let show = env
+        .cmd()
+        .args(["meeting", "show", meeting_id, "--json"])
+        .output()
+        .unwrap();
+    serde_json::from_slice(&show.stdout).unwrap()
+}
+
+/// `meeting reprocess <id> --yes --json`: its JSON result.
+fn reprocess_meeting(env: &IsolatedEnv, meeting_id: &str) -> Value {
+    let reprocess = env
+        .cmd()
+        .args(["meeting", "reprocess", meeting_id, "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        reprocess.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reprocess.stderr)
+    );
+    serde_json::from_slice(&reprocess.stdout).unwrap()
+}
+
+/// The second task fails: the first one is committed, the other two are not.
+#[cfg(unix)]
+#[tokio::test]
+async fn meeting_partial_commit_keeps_the_tasks_before_the_failure_and_points_at_retry() {
+    if !task_installed() {
+        return;
+    }
+    let (_llm_server, env, partial) = partially_committed_meeting().await;
     let stderr = String::from_utf8_lossy(&partial.stderr);
     assert!(!partial.status.success(), "partial commit must fail");
     assert!(
@@ -1922,25 +2175,30 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
     );
     assert!(stderr.contains("taskvoice retry"), "{stderr}");
     assert_eq!(ready_descriptions(&env), ["Benchmark the fused kernel"]);
+}
 
-    // 2. The session record holds the committed task.
-    let list = env
-        .cmd()
-        .args(["meeting", "list", "--json"])
-        .output()
-        .unwrap();
-    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
-    let meeting_id = list_json[0]["id"].as_str().unwrap().to_string();
-    let show = env
-        .cmd()
-        .args(["meeting", "show", &meeting_id, "--json"])
-        .output()
-        .unwrap();
-    let record: Value = serde_json::from_slice(&show.stdout).unwrap();
+/// The session record holds the committed task.
+#[cfg(unix)]
+#[tokio::test]
+async fn meeting_partial_commit_records_the_committed_task_in_the_session() {
+    if !task_installed() {
+        return;
+    }
+    let (_llm_server, env, _) = partially_committed_meeting().await;
+    let record = show_meeting(&env, &only_meeting_id(&env));
     assert_eq!(record["committed_task_count"], 1);
     assert_eq!(record["committed_uuids"].as_array().unwrap().len(), 1);
+}
 
-    // 3. Exactly the two uncommitted tasks are saved for `retry`, with the meeting's project.
+/// Exactly the two uncommitted tasks are saved for `retry`, with the meeting's project.
+#[cfg(unix)]
+#[tokio::test]
+async fn meeting_partial_commit_saves_exactly_the_uncommitted_tasks_for_retry() {
+    if !task_installed() {
+        return;
+    }
+    let (_llm_server, env, _) = partially_committed_meeting().await;
+    let meeting_id = only_meeting_id(&env);
     let retry_list = env
         .cmd()
         .args(["retry", "--list", "--json"])
@@ -1962,23 +2220,33 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
         saved_descriptions,
         ["Profile memory traffic", "Write up kernel results"]
     );
+}
 
-    // 4. `meeting reprocess` without `--recommit` does not create the committed task again.
-    let reprocess = env
-        .cmd()
-        .args(["meeting", "reprocess", &meeting_id, "--yes", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        reprocess.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&reprocess.stderr)
-    );
-    let reprocess_json: Value = serde_json::from_slice(&reprocess.stdout).unwrap();
+/// `meeting reprocess` without `--recommit` does not create the committed task again.
+#[cfg(unix)]
+#[tokio::test]
+async fn reprocessing_a_partly_committed_meeting_does_not_commit_its_task_again() {
+    if !task_installed() {
+        return;
+    }
+    let (_llm_server, env, _) = partially_committed_meeting().await;
+    let reprocess_json = reprocess_meeting(&env, &only_meeting_id(&env));
     assert!(reprocess_json["committed_batch"].is_null());
     assert_eq!(ready_descriptions(&env), ["Benchmark the fused kernel"]);
+}
 
-    // 5. `retry` commits only the remainder.
+/// After a reprocess, `retry` commits only the remainder, with the meeting's link like the
+/// first task, and records it in the meeting session, so `reprocess` will not propose it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn retrying_a_partly_committed_meeting_commits_the_rest_linked_to_the_meeting() {
+    if !task_installed() {
+        return;
+    }
+    let (_llm_server, env, _) = partially_committed_meeting().await;
+    let meeting_id = only_meeting_id(&env);
+    reprocess_meeting(&env, &meeting_id);
+
     let retry = env
         .cmd()
         .args(["retry", "--yes", "--json"])
@@ -1998,7 +2266,7 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
         ]
     );
 
-    // 6. The retried tasks carry the meeting's link like the first one did.
+    // The retried tasks carry the meeting's link like the first one did.
     let export = Command::new("task")
         .env("TASKRC", &env.taskrc)
         .env("TASKDATA", &env.taskdata)
@@ -2032,12 +2300,7 @@ async fn meeting_partial_commit_records_committed_tasks_and_saves_the_rest_for_r
     }
 
     // ...and are recorded in the meeting session, so `reprocess` will not propose them again.
-    let show = env
-        .cmd()
-        .args(["meeting", "show", &meeting_id, "--json"])
-        .output()
-        .unwrap();
-    let record: Value = serde_json::from_slice(&show.stdout).unwrap();
+    let record = show_meeting(&env, &meeting_id);
     assert_eq!(record["committed_task_count"], 3);
     let mut recorded: Vec<String> = record["committed_uuids"]
         .as_array()
