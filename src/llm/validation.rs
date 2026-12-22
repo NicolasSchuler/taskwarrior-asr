@@ -520,6 +520,7 @@ pub(super) fn parse_and_validate_meeting_analysis_opt(
         discussion_topics,
         open_questions: clean_list(raw.open_questions),
         items,
+        decision_times: Vec::new(),
     })
 }
 

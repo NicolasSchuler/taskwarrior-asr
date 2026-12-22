@@ -35,6 +35,7 @@ mod sections;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
+mod timestamps;
 mod transcription;
 
 use analysis::{SummaryOptions, SummaryRun};

@@ -2,6 +2,7 @@
 
 use super::presentation::{render_meeting_summarizing_frame, render_meeting_summary_card};
 use super::sections::NoteSection;
+use super::timestamps::{KnownTimes, attach_decision_times};
 use super::{AnalysisStatus, MeetingRecord, MeetingStatus, SessionLock, notes};
 use crate::application::review::{ReviewDecision, review_items_interactive};
 use crate::application::workspace::PrefetchedWorkspace;
@@ -412,7 +413,7 @@ impl SummaryRun<'_> {
         guard.restore();
         let fresh = match outcome {
             MeetingAnalysisOutcome::Analyzed {
-                analysis,
+                mut analysis,
                 repaired,
                 usage,
                 ..
@@ -420,6 +421,10 @@ impl SummaryRun<'_> {
                 metrics.llm_repaired = repaired;
                 metrics.prompt_tokens = usage.prompt_tokens;
                 metrics.completion_tokens = usage.completion_tokens;
+                attach_decision_times(
+                    &mut analysis,
+                    &KnownTimes::of(&record.transcript, &record.bookmarks),
+                );
                 analysis
             }
             MeetingAnalysisOutcome::Fallback { error, usage, .. } => {
@@ -882,11 +887,15 @@ fn apply_outcome(
 
     let (analysis, llm_warning) = match outcome {
         MeetingAnalysisOutcome::Analyzed {
-            analysis,
+            mut analysis,
             repaired,
             map_reduced: _,
             usage,
         } => {
+            attach_decision_times(
+                &mut analysis,
+                &KnownTimes::of(&record.transcript, &record.bookmarks),
+            );
             metrics.llm_repaired = repaired;
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;

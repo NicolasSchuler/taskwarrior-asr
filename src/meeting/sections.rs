@@ -45,7 +45,10 @@ impl NoteSection {
     pub(super) fn replace_part(self, stored: &mut MeetingAnalysis, fresh: MeetingAnalysis) {
         match self {
             Self::Summary => stored.summary = fresh.summary,
-            Self::Decisions => stored.key_decisions = fresh.key_decisions,
+            Self::Decisions => {
+                stored.key_decisions = fresh.key_decisions;
+                stored.decision_times = fresh.decision_times;
+            }
             Self::Topics => stored.discussion_topics = fresh.discussion_topics,
             Self::Actions => stored.items = fresh.items,
             Self::Questions => stored.open_questions = fresh.open_questions,

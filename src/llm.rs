@@ -162,6 +162,17 @@ pub struct MeetingAnalysis {
     pub open_questions: Vec<String>,
     #[serde(default)]
     pub items: Vec<StructuredItem>,
+    /// Seconds into the recording at which each of `key_decisions` was made, in the same order;
+    /// `None` where the transcript and bookmarks show no such time. Empty when no decision has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_times: Vec<Option<u32>>,
+}
+
+impl MeetingAnalysis {
+    /// Seconds into the recording at which decision `index` was made, when known.
+    pub fn decision_time(&self, index: usize) -> Option<u32> {
+        self.decision_times.get(index).copied().flatten()
+    }
 }
 
 #[derive(Debug, Clone, Default)]

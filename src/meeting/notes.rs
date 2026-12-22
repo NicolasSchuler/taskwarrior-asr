@@ -251,8 +251,12 @@ pub(super) fn render_section(
         }
         NoteSection::Decisions if !analysis.key_decisions.is_empty() => {
             out.push_str(&format!("{heading}\n\n"));
-            for d in &analysis.key_decisions {
-                out.push_str(&format!("- {}\n", sanitize_display_text(d)));
+            for (i, d) in analysis.key_decisions.iter().enumerate() {
+                let time = analysis
+                    .decision_time(i)
+                    .map(|secs| format!("`[{}]` ", format_offset_ts(f64::from(secs))))
+                    .unwrap_or_default();
+                out.push_str(&format!("- {time}{}\n", sanitize_display_text(d)));
             }
             out.push('\n');
         }

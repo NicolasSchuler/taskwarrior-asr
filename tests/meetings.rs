@@ -1057,3 +1057,56 @@ async fn a_shareable_copy_is_printed_or_written_locally_and_never_replaces_a_not
         assert_eq!(fs::read_to_string(target).unwrap(), own);
     }
 }
+
+#[tokio::test]
+async fn a_decision_keeps_its_recording_time_only_where_the_transcript_marks_it() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    answer_meeting(
+        &llm,
+        json!({
+            "title": "Release",
+            "summary": "We planned the release.",
+            "key_decisions": ["[12:30] Ship on Friday", "[45:00] An invented time", "Hire a tester"]
+        }),
+    )
+    .await;
+    let env = meeting_environment(&llm);
+    fs::write(
+        env.repo.join("timed.txt"),
+        "[00:05] Ana: shall we ship?\n[12:30] Ben: yes, on Friday.\n",
+    )
+    .unwrap();
+    let result = json_result(
+        env.cmd()
+            .args([
+                "meeting",
+                "--transcript",
+                "timed.txt",
+                "--no-tasks",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let analysis = &result["meeting"]["analysis"];
+    assert_eq!(
+        analysis["key_decisions"],
+        json!(["Ship on Friday", "An invented time", "Hire a tester"]),
+        "{analysis}"
+    );
+    assert_eq!(
+        analysis["decision_times"],
+        json!([750, null, null]),
+        "{analysis}"
+    );
+    let note = fs::read_to_string(result["markdown_path"].as_str().unwrap()).unwrap();
+    assert!(
+        note.contains(
+            "## Key Decisions\n\n- `[12:30]` Ship on Friday\n- An invented time\n- Hire a tester\n"
+        ),
+        "{note}"
+    );
+}

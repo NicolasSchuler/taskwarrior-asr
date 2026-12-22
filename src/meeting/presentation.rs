@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use chrono::Local;
 
-use super::store::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
+use super::store::{
+    MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration, format_offset_ts,
+};
 use crate::ui::views::{
     ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, Run, SHORTEST_DISCARD_NOTICE, Step, StepBadge,
     StepState, display_width, fit_notice, fit_stepper, fit_width, flow, plain, render_key_hints,
@@ -331,9 +333,17 @@ pub fn render_meeting_summary_card(
         if !analysis.key_decisions.is_empty() {
             lines.push(String::new());
             lines.push(format!("  {}", style::white_bold(color, "Key Decisions")));
-            for d in &analysis.key_decisions {
+            for (i, d) in analysis.key_decisions.iter().enumerate() {
                 let lead = format!("    {} ", style::green(color, "•"));
-                lines.extend(marked(lead, 6, &sanitize_display_text(d), plain));
+                let text = match analysis.decision_time(i) {
+                    Some(secs) => format!(
+                        "[{}] {}",
+                        format_offset_ts(f64::from(secs)),
+                        sanitize_display_text(d)
+                    ),
+                    None => sanitize_display_text(d),
+                };
+                lines.extend(marked(lead, 6, &text, plain));
             }
         }
 
@@ -649,6 +659,7 @@ mod tests {
                 discussion_topics: vec![],
                 open_questions: vec!["Who owns appendix tables?".into()],
                 items: vec![],
+                decision_times: Vec::new(),
             }),
             markdown_path: Some(std::path::PathBuf::from("/tmp/meeting.md")),
             keep_audio: None,

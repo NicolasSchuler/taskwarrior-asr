@@ -168,6 +168,7 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
                 priority: Some(Priority::H),
                 tags: vec!["ablation".into()],
             }],
+            decision_times: Vec::new(),
         }),
         markdown_path: None,
         committed_task_count: 1,
@@ -969,6 +970,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         discussion_topics: vec![],
         open_questions: vec![],
         items: vec![],
+        decision_times: Vec::new(),
     });
     for status in [
         MeetingStatus::Summarized,
@@ -994,6 +996,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         discussion_topics: vec![],
         open_questions: vec![],
         items: vec![],
+        decision_times: Vec::new(),
     });
     assert!(!has_prior_good_summary(&rec));
 }
@@ -1074,6 +1077,7 @@ fn old_sessions_without_progress_and_new_analysis_outcomes_remain_distinct() {
         discussion_topics: vec![],
         open_questions: vec![],
         items: vec![],
+        decision_times: Vec::new(),
     });
     old.progress.analysis = Some(AnalysisStatus::Summarized);
     assert!(has_prior_good_summary(&old));
@@ -1264,6 +1268,7 @@ fn listing_reads_only_meta_names_damaged_and_newer_sessions_and_stops_at_the_lim
             discussion_topics: vec![],
             open_questions: vec![],
             items: vec![],
+            decision_times: Vec::new(),
         });
         save_meeting_session(state, &rec).unwrap();
         ids.push(rec.id);
@@ -1731,6 +1736,7 @@ fn record_with_actions() -> MeetingRecord {
             tags: vec![],
         })
         .collect(),
+        decision_times: Vec::new(),
     });
     rec
 }

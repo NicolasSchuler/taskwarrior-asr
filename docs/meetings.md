@@ -76,6 +76,8 @@ The header includes the title, date, meeting ID and available details such as pr
 
 The actions tell what was discussed from what you saved. Until you save tasks, a line says none were saved. Once you do, taskvoice rewrites only that section: each action says which task it became (`saved as task 12`) or `not saved`, and tasks you changed in Review are listed below them. If you renamed or removed that section, taskvoice leaves the file alone and says why. Task numbers are Taskwarrior’s IDs at the time; they change as tasks are completed.
 
+A decision starts with the time in the recording it was made, such as `` `[12:30]` ``, when the transcript marks that time: a recording marks the start and end of each chunk, a transcript file can carry its own `[mm:ss]` or `[h:mm:ss]` marks, and bookmarks count too. Taskvoice keeps a time from the LLM only if the transcript or a bookmark shows it, so a decision never points to a time that was guessed. With `--json` the times are in `analysis.decision_times`, in seconds, `null` for a decision without one.
+
 <details>
 <summary>Read the sample Markdown, including the transcript</summary>
 
