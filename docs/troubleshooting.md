@@ -107,10 +107,10 @@ In the messages below, `URL` is the server origin (`scheme://host[:port]`, witho
 ### Cannot connect
 
 ```text
-could not connect to ASR server at `URL` (after N attempts): connection refused by HOST:PORT …
+could not connect to ASR server at `URL`: connection refused by HOST:PORT …
 ```
 
-The LLM version says `LLM server`. Other variants report a host name that cannot be resolved, or no connection in time.
+The LLM version says `LLM server`. Other variants report a host name that cannot be resolved, or no connection in time. A refused connection and a host name that cannot be resolved are reported at once. A connection that times out or breaks off is tried up to three times, and the message then ends in `(after N attempts)`.
 
 1. Check the host and port in `asr.base_url` or `llm.base_url`.
 2. For a local server, make sure it is running.
