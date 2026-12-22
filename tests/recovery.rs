@@ -292,11 +292,7 @@ fn an_orphaned_meeting_retry_can_be_dropped_but_cannot_write() {
 
 #[test]
 fn killing_retry_after_a_native_add_cannot_duplicate_it() {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        process::Stdio,
-        time::{Duration, Instant},
-    };
+    use std::{os::unix::fs::PermissionsExt, process::Stdio};
     if !task_installed() {
         return;
     }
@@ -321,7 +317,7 @@ for arg in "$@"; do
         task "$@" || exit 1
         touch "$TASKVOICE_STATE_DIR/added"
         n=0
-        while [ ! -f "$TASKVOICE_STATE_DIR/release" ] && [ "$n" -lt 100 ]; do
+        while [ ! -f "$TASKVOICE_STATE_DIR/release" ] && [ "$n" -lt 1200 ]; do
             n=$((n+1))
             sleep 0.05
         done
@@ -341,14 +337,13 @@ exec task "$@"
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !dir.join("added").exists() && Instant::now() < deadline {
+    support::wait::wait_until("the native add", || {
         assert!(
             child.try_wait().unwrap().is_none(),
             "no write acknowledgement"
         );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        dir.join("added").exists()
+    });
     child.kill().unwrap();
     child.wait().unwrap();
     fs::write(dir.join("release"), b"").unwrap();

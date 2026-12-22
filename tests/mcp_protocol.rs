@@ -9,12 +9,9 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::{IsolatedEnv, git, task_installed};
-
-const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A `taskvoice mcp` child with line-based access to its stdout.
 struct Client {
@@ -79,7 +76,7 @@ impl Client {
     fn recv(&self) -> Value {
         let line = self
             .lines
-            .recv_timeout(REPLY_TIMEOUT)
+            .recv_timeout(support::wait::PATIENCE)
             .expect("a reply from taskvoice mcp");
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"))
     }
@@ -102,7 +99,8 @@ impl Client {
     /// lines and its stderr.
     fn finish(mut self) -> (ExitStatus, Vec<String>, String) {
         drop(self.stdin.take());
-        let status = wait_with_timeout(&mut self.child);
+        let status =
+            support::wait::wait_for_exit("taskvoice mcp to exit at end of input", &mut self.child);
         let rest: Vec<String> = self.lines.try_iter().collect();
         let stderr = self.stderr.take().unwrap().join().unwrap();
         (status, rest, stderr)
@@ -121,20 +119,6 @@ impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-}
-
-fn wait_with_timeout(child: &mut Child) -> ExitStatus {
-    let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "taskvoice mcp did not exit at end of input"
-        );
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

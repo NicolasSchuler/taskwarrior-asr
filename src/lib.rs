@@ -107,6 +107,10 @@ pub(crate) mod test_git;
 #[cfg(test)]
 #[path = "../tests/support/net.rs"]
 pub(crate) mod test_net;
+/// Waiting for a condition, for unit tests; the same file serves the integration-test harness.
+#[cfg(test)]
+#[path = "../tests/support/wait.rs"]
+pub(crate) mod test_wait;
 
 // ---- Public surface -------------------------------------------------------------------------
 // The library target exists for the `taskvoice` binary (src/main.rs) and the integration tests

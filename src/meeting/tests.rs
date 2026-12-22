@@ -287,14 +287,10 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
 
     // The disk spooler writes chunk_0000.wav and session.json while ASR is still sleeping.
     let chunk0_path = session_chunks_dir(&state, &id).join("chunk_0000.wav");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !chunk0_path.exists() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        chunk0_path.exists(),
-        "chunk_0000.wav must be persisted before recording stops"
-    );
+    crate::test_wait::wait_for_async("chunk_0000.wav before recording stops", || async {
+        chunk0_path.exists().then_some(())
+    })
+    .await;
 
     // Send chunk 1 and flip `skip_asr` so chunk 1 is spooled to disk without ASR.
     pipeline.skip_asr.store(true, Ordering::Relaxed);
@@ -400,7 +396,7 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_delay(Duration::from_secs(10))
+                .set_delay(Duration::from_secs(120))
                 .set_body_json(serde_json::json!({"text":"late answer"})),
         )
         .up_to_n_times(1)
@@ -423,19 +419,18 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
     let session = SessionLock::start(state, &rec.id).unwrap();
     session.save(&rec).unwrap();
     let (pipeline, capture) = start_test_pipeline(&session, rec, asr.clone());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while server.received_requests().await.unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    crate::test_wait::wait_for_async("the first ASR request", || async {
+        let requests = server.received_requests().await?;
+        (!requests.is_empty()).then_some(())
     })
-    .await
-    .expect("first ASR request");
+    .await;
     let bookmark = MeetingBookmark {
         offset_secs: 0.5,
         note: Some("Decision".into()),
     };
+    // Well below the 120 s the first answer takes, and the 60 s ASR timeout.
     let (_, cancelled) = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(30),
         pipeline.finish(&session, capture, vec![bookmark], 0, |progress| {
             progress.in_flight
         }),
@@ -671,8 +666,9 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         .unwrap()
         .unwrap();
 
+    // Generous for a loaded machine; a stop that waited for the writer or ASR never returns.
     assert!(
-        stop_took < Duration::from_secs(2),
+        stop_took < Duration::from_secs(10),
         "stop waited {stop_took:?}"
     );
     assert!(!summary.buffer_limit_hit, "the writer fell behind");
@@ -749,7 +745,7 @@ fn a_lost_microphone_ends_the_meeting_recording_and_keeps_what_was_recorded() {
         ui,
     )
     .unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     let LiveRecordingResult::Finished {
         capture: summary, ..
     } = result

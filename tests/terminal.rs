@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
+use support::wait::PATIENCE;
 use support::{IsolatedEnv, task_installed};
 
 struct Terminal {
@@ -127,7 +128,7 @@ impl Terminal {
     fn wait_until(&mut self, needle: &str) -> String {
         let mut output = Vec::new();
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(8) {
+        while start.elapsed() < PATIENCE {
             let mut fd = libc::pollfd {
                 fd: self.master().as_raw_fd(),
                 events: libc::POLLIN,
@@ -226,7 +227,7 @@ impl Terminal {
                 return (status, String::from_utf8_lossy(&output).into_owned());
             }
             assert!(
-                start.elapsed() < Duration::from_secs(8),
+                start.elapsed() < PATIENCE,
                 "child did not exit: {:?}",
                 String::from_utf8_lossy(&output)
             );
@@ -240,10 +241,7 @@ impl Terminal {
                 return status;
             }
             self.drain(Duration::from_millis(10));
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "child ignored termination"
-            );
+            assert!(start.elapsed() < PATIENCE, "child did not exit");
         }
     }
 }
@@ -478,8 +476,8 @@ fn termination_at_plain_review_preserves_the_saved_capture() {
     // SAFETY: signal only our unreaped child.
     let result = unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) };
     support::assert_os_ok(result, "kill");
-    std::thread::sleep(Duration::from_millis(150));
-    let _ = term.master().write_all(b"\n");
+    // The prompt notices the signal by itself; no key is sent, since a key that arrived before
+    // the signal was handled would answer the prompt.
     assert_eq!(term.wait_exit().code(), Some(1));
     assert!(path.exists());
     assert!(env.export().is_empty());
@@ -538,17 +536,15 @@ fn cancel_after_review_while_waiting_for_the_history_lock() {
     let guard = File::create(env.state_dir.join("history.lock")).unwrap();
     guard.lock().unwrap();
     let mut term = Terminal::launch(env.cmd().args(["retry", "--yes", "--json"]));
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !queue.join("locked.items.json.committing").exists() {
-        assert!(Instant::now() < deadline, "retry did not claim input");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let claimed = queue.join("locked.items.json.committing");
+    support::wait::wait_until("retry to claim the saved capture", || claimed.exists());
     // SAFETY: this PID belongs to our unreaped child.
     let result = unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) };
     support::assert_os_ok(result, "kill");
-    std::thread::sleep(Duration::from_millis(200));
-    drop(guard);
+    // The wait for the lock notices the signal by itself. The lock stays held until the command
+    // has ended, so nothing can have been committed after the signal.
     assert_eq!(term.wait_exit().code(), Some(1));
+    drop(guard);
     assert!(env.export().is_empty());
     assert!(path.exists());
 }
@@ -661,8 +657,10 @@ fn interactive_capture_asks_once_about_the_repository_text() {
     assert!(!last_body().contains("urgent"));
 }
 
-/// How long an interactive screen may take to end after its terminal closes.
-const HANG_UP_EXIT: Duration = Duration::from_secs(2);
+/// How long an interactive screen may take to end after its terminal closes. Generous for a loaded
+/// machine, yet below the 15 s an [`IsolatedEnv`] gives a server to answer: a progress screen that
+/// waited for its slow server instead of ending still fails.
+const HANG_UP_EXIT: Duration = Duration::from_secs(10);
 
 /// Run `args`, close the terminal once `shown` is on screen, and check the process ends promptly
 /// as stopped by a hang-up, with and without the PTY as its controlling terminal (only the former
@@ -915,17 +913,18 @@ fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
         std::thread::sleep(Duration::from_millis(60));
     }
     term.wait_until("Discard this capture? [y]");
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        !env.repo.join("editor-opened").exists(),
-        "a key reached Review"
-    );
     assert!(
         term.child.try_wait().unwrap().is_none(),
         "Review ended early"
     );
+    // Keys are handled in order: once `y` has discarded the capture, every key before it has
+    // been handled too.
     term.master().write_all(b"y").unwrap();
     assert!(term.wait_exit().success());
+    assert!(
+        !env.repo.join("editor-opened").exists(),
+        "a key reached Review"
+    );
     assert!(env.export().is_empty());
     assert!(path.exists(), "a discarded retry keeps its saved capture");
 }

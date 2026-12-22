@@ -1416,18 +1416,10 @@ fn mcp_sigterm_exits_cleanly_with_stdin_open_and_honors_project_flag() {
     // SAFETY: signal only our unreaped child.
     support::assert_os_ok(unsafe { libc::kill(pid, libc::SIGTERM) }, "kill");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let exited = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            break None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    let status = exited.expect("taskvoice mcp must exit promptly on SIGTERM even with stdin open");
+    let status = support::wait::wait_for_exit(
+        "taskvoice mcp to exit on SIGTERM while its stdin is open",
+        &mut child,
+    );
     assert!(
         status.success(),
         "expected clean exit on SIGTERM, got {status}"
@@ -2135,7 +2127,8 @@ async fn inbox_tag_marks_yes_captures_but_not_direct_commands() {
     assert!(!tags_of("Typed by hand").contains(&"inbox".to_string()));
 }
 
-/// Wait up to `limit` for `child` to exit.
+/// Wait up to `limit` for `child` to exit. Tests that check a command ends instead of waiting
+/// for a slow server keep `limit` below the 15 s an [`IsolatedEnv`] gives the server to answer.
 #[cfg(unix)]
 fn wait_with_deadline(
     child: &mut std::process::Child,
@@ -2158,18 +2151,11 @@ fn wait_with_deadline(
 /// Wait until `server` has received a request, i.e. the child is in the middle of that call.
 #[cfg(unix)]
 async fn wait_for_request(server: &MockServer) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while server
-        .received_requests()
-        .await
-        .is_none_or(|requests| requests.is_empty())
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the request never arrived"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    support::wait::wait_for_async("the request", || async {
+        let requests = server.received_requests().await?;
+        (!requests.is_empty()).then_some(())
+    })
+    .await;
 }
 
 #[cfg(unix)]

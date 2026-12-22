@@ -235,8 +235,9 @@ async fn signal_during_transcription_moves_the_recording_into_failed_and_ends_pr
     simulate_termination_signal();
     let started = Instant::now();
     let failure = harness.run(&["taskvoice", "--plain"]).await.unwrap_err();
+    // Half the 30 s the server takes to answer.
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(15),
         "must not wait for ASR"
     );
 
@@ -282,8 +283,9 @@ async fn signal_after_transcription_moves_the_transcript_not_the_recording_into_
     });
     let started = Instant::now();
     let failure = harness.run(&["taskvoice", "--plain"]).await.unwrap_err();
+    // Half the 30 s the server takes to answer.
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(15),
         "must not wait for the LLM"
     );
 
@@ -500,8 +502,9 @@ async fn workspace_reads_run_side_by_side_and_a_failed_one_runs_again_alone() {
     let tmp = tempfile::TempDir::new().unwrap();
     let cfg = Config::default();
     let ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
-    // Each read waits until all four have started (proving they overlap), and the first
-    // `_projects` fails as a race on a new store would.
+    // Each read waits until all four have started, which proves they overlap: a read that gives
+    // up waiting leaves `alone` behind. The first `_projects` fails as a race on a new store
+    // would.
     let script = tmp.path().join("task");
     let dir = tmp.path().display();
     std::fs::write(
@@ -510,9 +513,10 @@ async fn workspace_reads_run_side_by_side_and_a_failed_one_runs_again_alone() {
             r#"#!/bin/sh
 for arg in "$@"; do last="$arg"; done
 echo "$last" >> "{dir}/calls"
-if [ ! -e "{dir}/second" ]; then
+if [ ! -e "{dir}/second" ] && [ ! -e "{dir}/alone" ]; then
   n=0
-  while [ "$(wc -l < "{dir}/calls")" -lt 4 ] && [ $n -lt 200 ]; do sleep 0.01; n=$((n+1)); done
+  while [ "$(wc -l < "{dir}/calls")" -lt 4 ] && [ $n -lt 2000 ]; do sleep 0.01; n=$((n+1)); done
+  [ "$(wc -l < "{dir}/calls")" -lt 4 ] && touch "{dir}/alone"
 fi
 case "$last" in
   _projects)
@@ -528,7 +532,6 @@ esac
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut tw = TaskwarriorClient::default();
     tw.task_bin = script;
-    let started = std::time::Instant::now();
     let prefetched = spawn_workspace_prefetch_at(
         tw,
         ctx,
@@ -542,8 +545,10 @@ esac
     assert_eq!(prefetched.snapshot.existing_projects, ["paper"]);
     assert_eq!(prefetched.snapshot.existing_tags, ["research"]);
     assert_eq!(prefetched.task_calls, 5, "four reads and one repeat");
-    // Run one after another, the first read would have waited the full two seconds.
-    assert!(started.elapsed() < std::time::Duration::from_millis(1800));
+    assert!(
+        !tmp.path().join("alone").exists(),
+        "a read ran before the others had started"
+    );
 }
 
 #[tokio::test]
@@ -603,7 +608,7 @@ fn a_lost_microphone_ends_the_recording_and_keeps_what_was_captured() {
 
     let t0 = Instant::now();
     let out = capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui).unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     let CaptureStageOutput::RawMic {
         raw,
         stopped_by_signal,

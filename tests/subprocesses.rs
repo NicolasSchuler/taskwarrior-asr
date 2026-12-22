@@ -138,7 +138,6 @@ fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
-    use std::time::Duration;
     if !task_installed() {
         return;
     }
@@ -161,7 +160,7 @@ fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = status:pending ]; then\n    n=0; while [ ! -e '{gate}' ] && [ $n -lt 500 ]; do sleep 0.02; n=$((n+1)); done\n  fi\ndone\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = status:pending ]; then\n    n=0; while [ ! -e '{gate}' ] && [ $n -lt 6000 ]; do sleep 0.02; n=$((n+1)); done\n  fi\ndone\nexec '{real}' \"$@\"\n",
             gate = gate.display(),
             real = real.trim()
         ),
@@ -183,7 +182,9 @@ fn add_prints_its_receipt_before_refreshing_the_markdown_mirror() {
             let _ = tx.send(line.unwrap());
         }
     });
-    let receipt = rx.recv_timeout(Duration::from_secs(5));
+    // The stand-in holds the mirror far longer than this wait, so a receipt printed after the
+    // mirror cannot arrive in time.
+    let receipt = rx.recv_timeout(support::wait::PATIENCE);
     std::fs::write(&gate, "").unwrap();
     let receipt = receipt.expect("the receipt arrives while the mirror is still waiting");
     assert!(receipt.contains("Check the receipt order"), "{receipt}");

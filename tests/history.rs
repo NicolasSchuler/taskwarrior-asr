@@ -591,7 +591,6 @@ fn competing_writers_serialize_the_prior_read_and_journal_append() {
     if !task_installed() {
         return;
     }
-    use std::time::{Duration, Instant};
     let (env, tw) = isolated();
     let uuid = seed(&env);
     let state = &env.state_dir;
@@ -604,7 +603,7 @@ dir=$(dirname "$0")
 if [ ! -e "$dir/first-read" ]; then
     touch "$dir/first-read"
     n=0
-    while [ ! -f "$dir/continue" ] && [ "$n" -lt 500 ]; do
+    while [ ! -f "$dir/continue" ] && [ "$n" -lt 6000 ]; do
         sleep 0.01
         n=$((n+1))
     done
@@ -618,10 +617,7 @@ fi"#,
                 state,
             )
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        support::wait::wait_until("the first writer's read", || ready.exists());
         let lock = fs::File::open(state.join("history.lock")).unwrap();
         let held = matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock));
         drop(lock);

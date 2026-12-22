@@ -362,7 +362,7 @@ async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
                 16_000,
             ))
         });
-        let result = tokio::time::timeout(Duration::from_secs(5), run)
+        let result = tokio::time::timeout(crate::test_wait::PATIENCE, run)
             .await
             .unwrap();
         assert_eq!(result.is_err(), fail_open, "{result:?}");
@@ -417,7 +417,7 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
         capture.report_microphone_lost_for_tests();
         Ok(capture)
     });
-    let result = tokio::time::timeout(Duration::from_secs(5), worker)
+    let result = tokio::time::timeout(crate::test_wait::PATIENCE, worker)
         .await
         .unwrap();
 

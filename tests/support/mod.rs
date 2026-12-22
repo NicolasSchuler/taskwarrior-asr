@@ -3,6 +3,7 @@
 
 pub mod git;
 pub mod net;
+pub mod wait;
 
 use serde_json::Value;
 use std::fs;
@@ -15,7 +16,6 @@ fn taskvoice_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_taskvoice"))
 }
 
-pub fn task_installed() -> bool {
 /// Panic with the operating system's error unless a C library call (`openpty`, `kill`, ...)
 /// returned 0. Call it straight after the call, before anything else can change `errno`.
 #[cfg(unix)]
@@ -26,6 +26,7 @@ pub fn assert_os_ok(result: i32, call: &str) {
     }
 }
 
+pub fn task_installed() -> bool {
     let ok = Command::new("task")
         .arg("--version")
         .output()
