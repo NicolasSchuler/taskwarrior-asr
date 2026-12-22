@@ -117,6 +117,44 @@ pub(super) enum StageResult<T> {
     Cancelled,
 }
 
+/// How long the check before a first recording waits for the built-in speech-to-text address.
+const SETUP_PROBE_WAIT: Duration = Duration::from_millis(500);
+
+/// DX-8: before the microphone opens for a new recording, refuse when neither the config file
+/// nor a `TASKVOICE_ASR_*` variable set up a speech-to-text server (`asr_configured`), no
+/// `asr.command` is set, and nothing accepts a connection at the built-in local address: such a
+/// recording could only fail. A server someone set up is not checked here, since a recording it
+/// cannot take waits for `taskvoice retry`. The error is the usual [`AsrError`], so the hint
+/// names `taskvoice init` when there is no config file.
+pub(crate) fn check_speech_to_text_is_set_up(
+    cfg: &Config,
+    asr_configured: bool,
+) -> anyhow::Result<()> {
+    if asr_configured || !cfg.asr.command.is_empty() {
+        return Ok(());
+    }
+    let Ok(url) = reqwest::Url::parse(&cfg.asr.base_url) else {
+        return Ok(());
+    };
+    let addrs = url.socket_addrs(|| None).unwrap_or_default();
+    if addrs
+        .iter()
+        .any(|addr| std::net::TcpStream::connect_timeout(addr, SETUP_PROBE_WAIT).is_ok())
+    {
+        return Ok(());
+    }
+    let refused = crate::asr::AsrError::ConnectionFailed {
+        url: crate::http::diagnostic_origin(&cfg.asr.base_url),
+        failure: crate::http::ConnectFailure::Refused {
+            local: crate::http::is_local_url(&cfg.asr.base_url),
+        },
+        details: "nothing accepted a connection".to_string(),
+        attempts: 1,
+    };
+    Err(anyhow::Error::new(refused)
+        .context("no speech-to-text server is set up, so taskvoice did not start recording"))
+}
+
 pub(crate) async fn run_voice_flow(
     request: CaptureRequest<'_>,
     output: CaptureOutput,

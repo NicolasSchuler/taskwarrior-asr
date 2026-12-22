@@ -1545,3 +1545,30 @@ fn editor_rejects_unusable_projects_and_distinguishes_cleared_dates() {
     assert_eq!(items[0].due.as_deref(), Some(""));
     assert_eq!(items[0].wait, None);
 }
+
+/// DX-8: with no speech-to-text server set up, a recording is refused before the microphone
+/// opens when nothing answers at the built-in address, and allowed when something does, when a
+/// server was set up, or with `asr.command`.
+#[test]
+fn a_first_recording_needs_a_speech_to_text_server_that_answers() {
+    use super::capture::check_speech_to_text_is_set_up;
+    let mut cfg = Config::default();
+    cfg.asr.base_url = "http://127.0.0.1:1/v1".into();
+    let err = check_speech_to_text_is_set_up(&cfg, false).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("did not start recording"),
+        "{err:#}"
+    );
+    assert!(matches!(
+        err.downcast_ref::<crate::asr::AsrError>(),
+        Some(crate::asr::AsrError::ConnectionFailed { .. })
+    ));
+    check_speech_to_text_is_set_up(&cfg, true).unwrap();
+    cfg.asr.command = vec!["whisper-cli".into(), "{file}".into()];
+    check_speech_to_text_is_set_up(&cfg, false).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut answering = Config::default();
+    answering.asr.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    check_speech_to_text_is_set_up(&answering, false).unwrap();
+}

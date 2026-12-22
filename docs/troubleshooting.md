@@ -58,6 +58,8 @@ hint: no config file was found at PATH, so taskvoice used its built-in endpoints
 
 `PATH` is where taskvoice looked for the config file. No file exists there, so taskvoice is using its built-in local endpoints. The Configuration row warns about this too.
 
+When you set up no speech-to-text server and nothing answers at `127.0.0.1:8081`, `taskvoice` and `record` say `no speech-to-text server is set up, so taskvoice did not start recording` before the microphone opens, so you don't speak for nothing. A server you did set up is not checked first: if it is down, your recording waits for `taskvoice retry`.
+
 - If you intended to use local servers on those ports, start them.
 - Otherwise, [set the addresses of your own servers](connect-servers.md). For typed captures, only the language model is required.
 

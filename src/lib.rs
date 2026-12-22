@@ -228,6 +228,9 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                 Some(Command::Record(args)) => args.file.as_deref().or(cli.file.as_deref()),
                 _ => cli.file.as_deref(),
             };
+            if file.is_none() {
+                application::capture::check_speech_to_text_is_set_up(&cfg, loaded.configured.asr)?;
+            }
             run_voice_flow(request, output, file, CaptureSource::Voice)
                 .await
                 .map(|_| ())
