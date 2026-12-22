@@ -504,6 +504,23 @@ fn content_type(response: &reqwest::Response) -> String {
         .to_ascii_lowercase()
 }
 
+/// `req` with `key` as its one `Authorization`. reqwest turns a user name and password in the
+/// URL into Basic authentication when the request is built, and `bearer_auth` would add the key
+/// as a second header, which a server may ignore for the first: the configured key wins. A key
+/// that is not a valid header value goes through `bearer_auth`, which fails the request as
+/// before.
+fn with_bearer_key(req: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
+    match reqwest::header::HeaderValue::try_from(format!("Bearer {key}")) {
+        Ok(mut value) => {
+            value.set_sensitive(true);
+            let mut headers = HeaderMap::new();
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+            req.headers(headers)
+        }
+        Err(_) => req.bearer_auth(key),
+    }
+}
+
 /// Send one attempt of a request and classify the outcome: a successful status finishes with the
 /// response (its body unread); failures are final or transient as described on [`request`].
 async fn send_checked(
@@ -518,7 +535,7 @@ async fn send_checked(
         return Attempt::Finished(Err(RequestError::Invalid("could not construct request")));
     };
     if let Some(key) = api_key {
-        req = req.bearer_auth(key);
+        req = with_bearer_key(req, key);
     }
     let response = match req.timeout(remaining).send().await {
         Ok(response) => response,

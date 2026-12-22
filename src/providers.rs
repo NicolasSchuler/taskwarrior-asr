@@ -100,7 +100,15 @@ impl Providers {
         let asr =
             (which == WarmUp::Both && !self.asr.uses_command()).then(|| self.asr.models_url());
         for url in asr.into_iter().chain([self.llm.models_url()]) {
-            let Ok(url) = Url::parse(&url) else { continue };
+            let Ok(mut url) = Url::parse(&url) else {
+                continue;
+            };
+            // A bare request: nothing that could be a credential (user info, which reqwest
+            // would send as Basic authentication, or a query).
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
             let remote = include_loopback || !is_this_machine(&url);
             let fresh = !urls.iter().any(|seen| same_origin(seen, &url));
             if remote && fresh && matches!(url.scheme(), "http" | "https") {
@@ -205,6 +213,31 @@ mod tests {
         assert!(request.headers.get("authorization").is_none());
         assert!(request.body.is_empty());
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Credentials or a query written into a `base_url` stay out of the warm-up request.
+    #[tokio::test]
+    async fn a_warm_up_carries_no_user_info_or_query_from_the_base_url() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let secret = server.uri().replacen("http://", "http://user:SECRETPW@", 1);
+        let mut cfg = config(&secret, &secret);
+        cfg.llm.base_url = format!("{secret}/v1?api-version=1&key=SECRETQ#part");
+        let providers = Providers::new(&cfg).unwrap();
+        let warming = providers.warm_up_targets(WarmUp::LanguageModel, true);
+        crate::test_wait::wait_for_async("a warm-up request", || async {
+            let requests = server.received_requests().await?;
+            (!requests.is_empty()).then_some(())
+        })
+        .await;
+        drop(warming);
+        let request = &server.received_requests().await.unwrap()[0];
+        assert_eq!(request.url.path(), "/v1/models");
+        assert_eq!(request.url.query(), None);
+        assert!(request.headers.get("authorization").is_none());
     }
 
     #[test]

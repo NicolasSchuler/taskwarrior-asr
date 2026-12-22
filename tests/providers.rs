@@ -772,3 +772,46 @@ async fn a_query_in_the_base_url_stays_after_the_endpoint_path() {
     assert_eq!(paths, ["/v1/chat/completions?api-version=2026-01"], "{doc}");
     assert_eq!(doc["items"][0]["description"], "Benchmark RoPE", "{doc}");
 }
+
+/// The configured key is the one key a request carries, also when the `base_url` holds a user
+/// name and password; without a configured key, those still reach the server as Basic
+/// authentication.
+#[tokio::test]
+async fn a_configured_key_wins_over_credentials_in_the_base_url() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    mock_structuring(&llm, ONE_TODO).await;
+    let with_user = llm.uri().replacen("http://", "http://user:SECRETPW@", 1);
+    let env = IsolatedEnv::new(&support::net::unreachable_url(), &format!("{with_user}/v1"));
+    let authorization = |request: &Request| -> Vec<String> {
+        request
+            .headers
+            .get_all("authorization")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    };
+
+    text_capture(&env);
+    let basic = received(&llm, "/v1/chat/completions").await;
+    assert_eq!(authorization(&basic[0]), ["Basic dXNlcjpTRUNSRVRQVw=="]);
+
+    let file = fs::read_to_string(&env.config_path).unwrap();
+    fs::write(
+        &env.config_path,
+        file.replacen(
+            "model = \"qwen3\"",
+            "model = \"qwen3\"\napi_key = \"sk-configured\"",
+            1,
+        ),
+    )
+    .unwrap();
+    text_capture(&env);
+    let requests = received(&llm, "/v1/chat/completions").await;
+    assert_eq!(
+        authorization(requests.last().unwrap()),
+        ["Bearer sk-configured"]
+    );
+}
