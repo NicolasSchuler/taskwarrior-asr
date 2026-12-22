@@ -316,7 +316,7 @@ If you discarded the capture or the receipt says undo is unavailable, the previe
 
 ## Update
 
-Your settings, tasks and saved captures carry over between versions.
+Your settings, tasks and saved captures carry over between versions. Read [what changed](../CHANGELOG.md) first: some keys and defaults are different from 0.1.1.
 
 - **Homebrew:** `brew upgrade NicolasSchuler/tap/taskvoice`
 - **Cargo:** `cargo install --locked taskvoice` (or `cargo binstall taskvoice`)

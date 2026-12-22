@@ -1,0 +1,63 @@
+# Changelog
+
+This file lists the changes people notice when they upgrade taskvoice. The guides describe how everything works now; the links lead to them.
+
+## Unreleased: changes since 0.1.1
+
+Not released yet. Files written by 0.1.1 (task history, saved captures, meeting sessions and the config file) keep working.
+
+### Check these when you upgrade
+
+- **Keys.** In Review, <kbd>c</kbd> shows the `task` commands that will run; <kbd>d</kbd> now only says that they moved. <kbd>Esc</kbd> asks whether to discard and <kbd>y</kbd> confirms. In Today, <kbd>W</kbd> waits 30 days instead of 7, and <kbd>Enter</kbd> shows the task's notes, tags and dates. In Triage, <kbd>k</kbd> goes back one card (keep is <kbd>n</kbd> or <kbd>Enter</kbd>) and <kbd>p</kbd> cycles through H, M, L and no priority. Upper-case letters such as <kbd>D</kbd> and <kbd>X</kbd> do nothing in Today and Triage; <kbd>W</kbd> is the only upper-case key there. The full table is in [Keyboard reference](docs/keys.md#changed-since-011).
+- **A model that cannot be reached no longer turns your words into one raw task** when nobody reviews the capture (`--yes`, the hotkey). The capture is kept for `taskvoice retry` and the command exits with code 1; the hotkey sends a notification. `--allow-fallback` restores the old behavior. In Review you choose what happens ([details](docs/capture.md#when-the-llm-cannot-structure-a-capture)).
+- **Repository text needs your approval.** The `instructions` and `vocabulary` of a repository's `.taskvoice.toml` reach your models only after you approve them with `taskvoice trust`. Interactive commands ask once; the others leave the text out and say so. `project` and `tags` apply as before ([Per-repository settings](docs/projects.md#per-repository-settings)).
+- **Notifications leave out task text.** They name the project, the kind of change and the task number. Set `behavior.notify_task_text = true` to see descriptions again ([why](docs/privacy.md#notifications)).
+- **Exit codes.** A `--yes` capture or meeting the model could not structure exits with 1 (see above). An interactive command whose terminal closes now stops with code 1; 0.1.1 could keep running and use a whole processor core. `done` with words that do not all match a task completes nothing without asking and, in scripts, exits with 1. New flag combinations that make no sense exit with 2, such as `--clipboard` with `--yes`. An unknown `TASKVOICE_DOCTOR_SKIP_MIC` value no longer exits with 2: it skips the microphone check with a warning. See [Exit codes](docs/scripting.md#exit-codes).
+- **MCP results are smaller.** `get_project_context` returns at most 30 ready tasks and 10 findings unless `limit` and `findings_limit` say otherwise, with total counts and `has_more` markers, and no longer includes a Markdown copy of the brief. `list_todos`, `search_findings` and `list_meetings` are capped too ([Tools](docs/coding-agents.md#tools)).
+- **Today and Triage use the whole terminal window** and give it back when you leave.
+- **Colors** come from your terminal's own palette, so they follow light and dark themes.
+- **New tasks are written with `task import`**, one per task, together with their notes. An `on-add` hook now sees the notes of a new task ([details](docs/undo-and-retry.md#if-a-write-might-have-succeeded)).
+
+### New commands
+
+- `taskvoice config` shows and changes settings and keeps your comments. `taskvoice trust` approves, lists and revokes repository text.
+- `taskvoice inbox` reviews captures queued for later: hotkey captures with `behavior.hotkey_inbox` or `toggle --inbox`, and phone recordings from `taskvoice import FOLDER` ([the inbox](docs/capture.md#review-captures-later-the-inbox)).
+- `taskvoice pause` and `resume` keep a note on where you left off in a project ([Pause and resume](docs/daily-use.md#pause-and-resume-a-project)).
+- `taskvoice standup` prints a stand-up report without a model.
+- `taskvoice spellings` lists and changes the spellings sent with your vocabulary; Review offers <kbd>m</kbd> to remember a corrected name ([Remember corrected spellings](docs/capture.md#remember-corrected-spellings)).
+- `taskvoice completions SHELL` and `taskvoice man` print tab completion and man pages; the packages install them.
+
+### New in existing commands
+
+- **Review:** <kbd>Tab</kbd> changes a card's fields in place, <kbd>u</kbd> undoes the last change, <kbd>a</kbd> adds a new item to an open task it looks like, and <kbd>?</kbd> lists every key ([The Review screen](docs/capture.md#the-review-screen)).
+- **Captures:** `--dry-run` previews proposals and writes nothing; `--clipboard` attaches the clipboard to the new tasks. Relative dates in a retried capture count from when you spoke. `retry --list` shows the step that failed and a preview.
+- **Today and Triage:** the same keys on both screens, notes and titles typed on the screen, <kbd>u</kbd> to undo the screen's own changes, and <kbd>?</kbd> for help ([Today](docs/keys.md#today)).
+- **Hotkey:** `toggle --start` and `--stop` for push-to-talk, the recording state in `status`, and `behavior.on_event` to run your own command when a recording starts or stops ([Show the recording in a status bar](docs/integrations.md#show-the-recording-in-a-status-bar)).
+- **`ask`** streams the answer in a terminal, and `--sources` lists the tasks and findings it cites ([Check the sources of an answer](docs/daily-use.md#check-the-sources-of-an-answer)).
+- **`findings`** keeps short words such as `LR` in a search and filters by `--tag`, `--since`, `--until` and `--branch`. `note --ref` points a finding to code.
+- **`undo`** reports partial undos and takes `--skip-conflicts` ([Undo and retry](docs/undo-and-retry.md#preview-and-undo)).
+- **`init`** finds servers running on this computer, offers common providers and tests the connection before saving; <kbd>Esc</kbd> goes back a step. `doctor` marks parts you have not set up as optional instead of warning, ends with next steps, and has `--notify` to send a test notification.
+- **`install`** prints or applies setups for tmux, Zellij, WezTerm, Claude Code, Codex, Gemini CLI, Cursor, VS Code, Zed and Claude Desktop, besides Kitty, the shell, the hotkey and Antigravity. The shell setup also comes ready for fish and nushell.
+- **MCP:** `taskvoice mcp --read-only` and `--lock-project NAME` limit what an agent can do ([details](docs/coding-agents.md#limit-what-an-agent-can-do)). The server speaks protocol 2026-07-28 next to the earlier versions and offers prompts, resource templates and argument completion.
+- **Issue links** that bugwarrior stores on tasks appear in Today, Triage, `context` and MCP.
+- **Packages:** Linux binaries run on glibc 2.28 and newer.
+
+### New settings
+
+All are optional; [config.example.toml](config.example.toml) lists each with its default.
+
+| Setting | What it does |
+| --- | --- |
+| `asr.command` | Transcribe with a program on this computer instead of a server |
+| `asr.send_prompt`, `[asr.extra_fields]`, `[llm.extra_body]` | Change what is sent to the servers |
+| `llm.response_format` | Ask the server for JSON replies with `response_format` (off by default) |
+| `llm.embedding_model` | Let `ask` choose tasks by meaning |
+| `ask.context_chars` | How much text `ask` sends |
+| `audio.stop_after_silence_secs` | End a recording after you stop speaking (off by default) |
+| `behavior.hotkey_inbox` | Queue hotkey captures in the inbox instead of saving them |
+| `behavior.notify_task_text` | Show task descriptions in notifications |
+| `behavior.on_event` | Run a command when a recording starts or stops, or a capture is saved, fails or is queued |
+| `behavior.remember_spellings` | Send the spellings you remembered with the vocabulary of their project (on by default) |
+| `behavior.single_active` | Starting a task in Today or Triage stops the others |
+| `ui.plain` | Always use plain output |
+| `language` in `.taskvoice.toml` | The language of the descriptions, findings and meeting notes captured in that repository |

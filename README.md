@@ -88,7 +88,7 @@ To check what undo would change, run `taskvoice undo --dry-run`. It previews the
 <a name="documentation"></a>
 <a name="contributing-and-license"></a>
 
-[Guides on the web](https://nicolasschuler.github.io/taskwarrior-asr/) (searchable) · [Guides in this repository](docs/README.md) · [Troubleshooting](docs/troubleshooting.md) · [LLM guide](llms.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Guides on the web](https://nicolasschuler.github.io/taskwarrior-asr/) (searchable) · [Guides in this repository](docs/README.md) · [Troubleshooting](docs/troubleshooting.md) · [What changed](CHANGELOG.md) · [LLM guide](llms.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 MCP Registry name: `mcp-name: io.github.NicolasSchuler/taskvoice`
 

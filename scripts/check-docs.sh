@@ -12,7 +12,7 @@ check_guide() {
     check_links --base-url "file://$PWD/" --default-extension md - < "$1"
 }
 
-check_links README.md CONTRIBUTING.md AGENTS.md .agents/reviews docs "$@"
+check_links README.md CONTRIBUTING.md CHANGELOG.md AGENTS.md .agents/reviews docs "$@"
 check_guide llms.txt
 check_guide llm.txt
 
