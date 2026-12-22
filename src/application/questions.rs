@@ -247,7 +247,7 @@ pub(crate) async fn run_ask_flow(
 
     let mut fut = Box::pin(qa::run_qa_timed(
         &tw,
-        &llm,
+        llm,
         &question,
         scope_project,
         &ctx.finding_tag,
