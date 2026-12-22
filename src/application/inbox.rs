@@ -123,6 +123,13 @@ pub(crate) async fn run_inbox_flow(
     if args.drop {
         return drop_entry(request.state_dir, args, output);
     }
+    if (mode.yes || mode.json || !ui.can_prompt)
+        && select_entry(request.state_dir, args.name.as_deref())?.is_none()
+    {
+        // Nothing to review, so what Review needs does not matter.
+        writeln!(io::stdout().lock(), "The inbox is empty.")?;
+        return Ok(());
+    }
     if mode.yes {
         return Err(InboxNeedsReview(
             "the inbox holds captures for Review, and `--yes` would write one without it: open it without `--yes`, or drop it with `--drop`".into(),

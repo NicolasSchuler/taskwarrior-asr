@@ -21,14 +21,12 @@ mod command;
 
 use crate::config::{AsrConfig, SpeakerLabels, extra_form_fields};
 use crate::http::{
-    ConnectFailure, RequestError, RetryPolicy, attempts_note, diagnostic_origin, request,
+    ConnectFailure, MIN_TIMEOUT_SECS, RequestError, RetryPolicy, attempts_note, diagnostic_origin,
+    request,
 };
 
 /// The local servers suggested when a local ASR address refuses the connection.
 const LOCAL_ASR_SERVERS: &str = "Whisper/Parakeet";
-
-/// The shortest deadline any ASR request gets, whatever `asr.timeout_secs` says.
-pub const ASR_MIN_TIMEOUT_SECS: u64 = 5;
 
 /// Seconds of deadline added per second of audio. It covers uploading 16 kHz mono 16-bit WAV
 /// (32 kB per second of audio: a quarter of the audio's length over a 1 Mbit/s uplink) plus
@@ -109,7 +107,7 @@ impl AudioLength {
 }
 
 /// Overall deadline of one transcription request, retries included. `minimum` (the configured
-/// `asr.timeout_secs`, at least [`ASR_MIN_TIMEOUT_SECS`]) covers connecting, queueing and model
+/// `asr.timeout_secs`, at least [`MIN_TIMEOUT_SECS`]) covers connecting, queueing and model
 /// loading; each second of audio adds [`ASR_SECS_PER_AUDIO_SEC`] seconds, at most
 /// [`ASR_MAX_AUDIO_ALLOWANCE`] in total. Audio of unknown length gets just the minimum.
 pub fn asr_request_deadline(minimum: Duration, audio: AudioLength) -> Duration {
@@ -225,7 +223,7 @@ pub struct AsrClient {
     config: AsrConfig,
     retry: RetryPolicy,
     /// Deadline of a request for audio of no length: `asr.timeout_secs`, at least
-    /// [`ASR_MIN_TIMEOUT_SECS`]. See [`asr_request_deadline`].
+    /// [`MIN_TIMEOUT_SECS`]. See [`asr_request_deadline`].
     min_deadline: Duration,
 }
 
@@ -244,7 +242,7 @@ impl AsrClient {
     }
 
     pub fn with_http_client(config: AsrConfig, http: reqwest::Client) -> Self {
-        let min_deadline = Duration::from_secs(config.timeout_secs.max(ASR_MIN_TIMEOUT_SECS));
+        let min_deadline = Duration::from_secs(config.timeout_secs.max(MIN_TIMEOUT_SECS));
         Self {
             http,
             config,

@@ -61,6 +61,7 @@ hint: no config file was found at PATH, so taskvoice used its built-in endpoints
 
 When you set up no speech-to-text server and nothing answers at `127.0.0.1:8081`, `taskvoice` and `record` say `no speech-to-text server is set up, so taskvoice did not start recording` before the microphone opens, so you don't speak for nothing. A hotkey press (`taskvoice toggle`) starts no recording either and shows a `taskvoice · not recording` notification instead; a press that stops a recording is never held up. A server you did set up is not checked first: if it is down, your recording waits for `taskvoice retry`.
 
+- If you want to look around first, take the tour with `taskvoice try`, or save tasks as you type them with `taskvoice add`. Neither needs a server.
 - If you intended to use local servers on those ports, start them.
 - Otherwise, [set the addresses of your own servers](connect-servers.md). For typed captures, only the language model is required.
 
@@ -82,7 +83,7 @@ Match the beginning of the message to the cause.
 - ``invalid `KEY` in PATH: expected …`` means a value has the wrong form (the raw value is omitted so secrets are not printed).
 - `failed to read config file PATH` means the file named by `--config` or `TASKVOICE_CONFIG` does not exist or cannot be read.
 
-1. Fix the syntax or value at the place the message names, or remove the key to use its default.
+1. Open the file with `taskvoice config edit` and fix the syntax or value at the place the message names, or remove the key to use its default.
 2. For a missing file, check the path you gave, or create the file with `taskvoice init --config PATH`, where `PATH` is the file you named.
 
 ### "refusing to … (pass --yes …)"

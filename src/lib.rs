@@ -119,11 +119,11 @@ pub(crate) mod test_wait;
 
 /// What the binary needs: the entry point and argument parser, the error types it picks hints for,
 /// and how it prints and notifies an error.
-pub use crate::application::ConfirmationRequired;
+pub use crate::application::{ConfirmationRequired, capture::VoiceNotSetUp};
 pub use crate::asr::AsrError;
 pub use crate::audio::AudioError;
 pub use crate::cli::Cli;
-pub use crate::config::{ConfigError, default_config_path};
+pub use crate::config::{ConfigError, config_edit_command, default_config_path};
 pub use crate::http::ConnectFailure;
 pub use crate::llm::LlmError;
 pub use crate::notify::{error_notification_body, send_notification};
@@ -248,7 +248,13 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         return run_before_config(&cli, policy.signals).await;
     }
 
-    let session = Session::start(&cli, Config::load(cli.config.as_deref())?, pressed_at)?;
+    let loaded = match Config::load(cli.config.as_deref()) {
+        Ok(loaded) => loaded,
+        // The command to run when something is wrong says so itself, and checks the rest.
+        Err(err) if matches!(cli.command, Some(Command::Doctor(_))) => LoadedConfig::unusable(err)?,
+        Err(err) => return Err(err.into()),
+    };
+    let session = Session::start(&cli, loaded, pressed_at)?;
     *notify_out = session.output.notify_enabled;
     let sigterm_rx =
         installs_termination_watcher(cli.command.as_ref()).then(install_termination_watcher);
@@ -365,10 +371,7 @@ impl<'a> Session<'a> {
             Some(Command::Meeting(args)) => {
                 meeting::run_meeting_command(request, output, args).await
             }
-            Some(Command::Text(args)) => {
-                require_confirmation_possible(output.mode, output.ui, "structure the text")?;
-                run_text_flow(request, output, args).await.map(|_| ())
-            }
+            Some(Command::Text(args)) => run_text_flow(request, output, args).await.map(|_| ()),
             Some(Command::Add(args)) => commands::run_quick_add_flow(request, output, args),
             Some(Command::Note(args)) => commands::run_quick_note_flow(request, output, args),
             Some(Command::Today(args)) => commands::run_today_flow(request, output, args),

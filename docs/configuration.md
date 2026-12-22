@@ -101,7 +101,8 @@ A key taskvoice does not know is ignored, with a warning that names it. When the
 - A model setting (`asr.model`, `llm.model`, `llm.embedding_model`) that looks like a key is reported, and `config get`, `doctor`, errors, notifications and `perf.jsonl` show `(hidden: looks like a key)` in its place. The request still sends it as the model's name.
 - Warnings never show the values from your file or environment, and TOML parse errors (for both `config.toml` and `.taskvoice.toml`) never quote the file or echo invalid option values, so neither can leak a key.
 - Commands print warnings on stderr, except with `--json` and `status --oneline` (the hotkey worker writes them to its log). `taskvoice doctor` shows them all in its Configuration row, together with the file in use and the names of the `TASKVOICE_*` variables that override a setting (not `TASKVOICE_CONFIG`, `TASKVOICE_STATE_DIR` or `TASKVOICE_DOCTOR_SKIP_MIC`, which choose files or checks).
-- Invalid TOML stops the command. The error gives the location and a diagnosis. A value of the wrong type names the setting and what it must be, for example ``line 2, col 16: `asr.timeout_secs` must be a whole number``. An invalid `behavior.default_due_time` names the field and the accepted time formats.
+- A request timeout or sample rate too small to work is raised to the least that does, with a warning; `config set` refuses one.
+- Invalid TOML stops the command, except `taskvoice doctor`, which reports it and checks what does not depend on the file. The error gives the location and a diagnosis. A value of the wrong type names the setting and what it must be, for example ``line 2, col 16: `asr.timeout_secs` must be a whole number``. An invalid `behavior.default_due_time` names the field and the accepted time formats.
 
 ## API keys
 

@@ -58,7 +58,8 @@ pub fn run_config_command(
             io::stdout().lock().write_all(EXAMPLE_CONFIG.as_bytes())?;
             Ok(())
         }
-        ConfigCommand::Get { setting } => show_settings(&path, setting.as_deref(), mode, ui),
+        // The default file need not exist: then the built-in defaults are in effect.
+        ConfigCommand::Get { setting } => show_settings(config_path, setting.as_deref(), mode, ui),
         ConfigCommand::Set { setting, value } if value == "-" => {
             // An unknown name, or one with a value typed into it, fails before anything is read.
             check_setting_name(setting).map_err(anyhow::Error::msg)?;
@@ -169,7 +170,7 @@ fn setting_json(setting: &str, shown: &SettingDisplay) -> serde_json::Value {
 }
 
 fn show_settings(
-    path: &Path,
+    config_path: Option<&Path>,
     setting: Option<&str>,
     mode: OutputMode,
     ui: UiContext,
@@ -177,7 +178,7 @@ fn show_settings(
     if let Some(setting) = setting {
         check_setting_name(setting).map_err(anyhow::Error::msg)?;
     }
-    let loaded = Config::load(Some(path))?;
+    let loaded = Config::load(config_path)?;
     if !mode.json {
         for warning in &loaded.warnings {
             warn(ui, warning);
@@ -238,7 +239,7 @@ fn set_setting(
     let cleared = next
         .set_setting(setting, value)
         .map_err(anyhow::Error::msg)?;
-    document.update(&next);
+    document.update_setting(setting, &next);
     document.save()?;
     if mode.json {
         return report_json(setting, path, "set", &cleared);

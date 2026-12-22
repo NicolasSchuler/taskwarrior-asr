@@ -1,6 +1,7 @@
 //! Capture-specific validation, repair instructions and preservation of the original note.
 
 use crate::domain::{ItemKind, StructuredItem};
+use crate::http::ConnectFailure;
 
 use super::prompt::{STATIC_STRUCTURING_SYSTEM_PROMPT, capture_prompt};
 use super::schema::ReplyShape;
@@ -62,6 +63,10 @@ impl LlmError {
             Self::Timeout { timeout_secs, .. } => {
                 format!("LLM did not answer within {timeout_secs}s")
             }
+            Self::ConnectionFailed {
+                failure: ConnectFailure::InvalidAddress,
+                ..
+            } => "`llm.base_url` is not an http:// or https:// address".into(),
             Self::ConnectionFailed { url, .. } => {
                 let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
                 format!("LLM unreachable ({host})")

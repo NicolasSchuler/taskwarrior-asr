@@ -1627,8 +1627,9 @@ pub struct InstallArgs {
 
     /// Make the change instead of printing it: append free keys to kitty.conf (`kitty`), run the
     /// agent's own `mcp add` command (`claude`, `codex`, `gemini`, `agy`) or add one entry to its
-    /// JSON settings, keeping the rest and a backup (`cursor`, `vscode`, `claude-desktop`). The
-    /// other targets only print text.
+    /// JSON settings, keeping the rest and a backup (`cursor`, `vscode`, `claude-desktop`), or
+    /// add the session-end hook the same way (`claude-harvest`, `codex-harvest`). The other
+    /// targets only print text.
     #[arg(long)]
     pub apply: bool,
 

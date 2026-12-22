@@ -729,10 +729,6 @@ fn a_press_without_a_speech_to_text_server_starts_nothing_but_still_stops() {
             format!("{err:#}").contains("no speech-to-text server is set up"),
             "{err:#}"
         );
-        assert!(matches!(
-            err.downcast_ref::<crate::asr::AsrError>(),
-            Some(crate::asr::AsrError::ConnectionFailed { .. })
-        ));
         assert!(!default_pid_file(state).exists());
         assert!(!is_capture_lock_held(&default_lock_file(state)));
     }

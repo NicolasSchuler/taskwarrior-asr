@@ -9,7 +9,7 @@ use super::review::{ReviewDecision, ReviewExtras, ReviewRequest, review_items_in
 use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
     CaptureOutput, CaptureRequest, FlowOutcome, capture_clock, capture_origin, preserve_in_flight,
-    remove_in_flight,
+    remove_in_flight, require_confirmation_possible,
 };
 use crate::application::OutputMode;
 use crate::application::workspace::emit_context_warning;
@@ -122,17 +122,37 @@ pub(super) enum StageResult<T> {
 /// How long the check before a first recording waits for the built-in speech-to-text address.
 const SETUP_PROBE_WAIT: Duration = Duration::from_millis(500);
 
+/// No speech-to-text server is set up and none answers at the built-in address, so a recording
+/// was not started.
+#[derive(Debug, thiserror::Error)]
+#[error("no speech-to-text server is set up, so taskvoice did not start recording")]
+pub struct VoiceNotSetUp;
+
 /// Before the microphone opens for a new recording, refuse when neither the config file
 /// nor a `TASKVOICE_ASR_*` variable set up a speech-to-text server (`asr_configured`), no
 /// `asr.command` is set, and nothing accepts a connection at the built-in local address: such a
-/// recording could only fail. A server someone set up is not checked here, since a recording it
-/// cannot take waits for `taskvoice retry`. The error is the usual [`AsrError`](crate::asr::AsrError), so the hint
-/// names `taskvoice init` when there is no config file.
+/// recording could only fail ([`VoiceNotSetUp`]). The same goes for an address nothing can be
+/// sent to. Any other server someone set up is not checked here, since a recording it cannot take
+/// waits for `taskvoice retry`.
 pub(crate) fn check_speech_to_text_is_set_up(
     cfg: &Config,
     asr_configured: bool,
 ) -> anyhow::Result<()> {
-    if asr_configured || !cfg.asr.command.is_empty() {
+    if !cfg.asr.command.is_empty() {
+        return Ok(());
+    }
+    if crate::config::check_base_url(&cfg.asr.base_url).is_err() {
+        let invalid = crate::asr::AsrError::ConnectionFailed {
+            url: crate::http::diagnostic_origin(&cfg.asr.base_url),
+            failure: crate::http::ConnectFailure::InvalidAddress,
+            details: "it is not an http:// or https:// address with a host".to_string(),
+            attempts: 1,
+        };
+        return Err(anyhow::Error::new(invalid).context(
+            "the speech-to-text address is not usable, so taskvoice did not start recording",
+        ));
+    }
+    if asr_configured {
         return Ok(());
     }
     let Ok(url) = reqwest::Url::parse(&cfg.asr.base_url) else {
@@ -145,16 +165,7 @@ pub(crate) fn check_speech_to_text_is_set_up(
     {
         return Ok(());
     }
-    let refused = crate::asr::AsrError::ConnectionFailed {
-        url: crate::http::diagnostic_origin(&cfg.asr.base_url),
-        failure: crate::http::ConnectFailure::Refused {
-            local: crate::http::is_local_url(&cfg.asr.base_url),
-        },
-        details: "nothing accepted a connection".to_string(),
-        attempts: 1,
-    };
-    Err(anyhow::Error::new(refused)
-        .context("no speech-to-text server is set up, so taskvoice did not start recording"))
+    Err(VoiceNotSetUp.into())
 }
 
 pub(crate) async fn run_voice_flow(
@@ -776,6 +787,10 @@ pub(crate) async fn run_text_flow(
     } else {
         bail!("provide text input (e.g. `taskvoice text \"fix bug by Friday\"`) or pipe via stdin");
     };
+    // Without any text there is nothing to confirm, so that problem is named first.
+    if !input.trim().is_empty() {
+        require_confirmation_possible(output.mode, output.ui, "structure the text")?;
+    }
 
     run_text_string_flow(request, output, &input, CaptureSource::Text).await
 }
