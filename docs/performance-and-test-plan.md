@@ -70,6 +70,22 @@ The MCP server used to run `git rev-parse` twice for every call. It now keeps ea
 
 Calls still run one after another. Running reads side by side would save at most one call's time when a client sends several reads at once: four `task export` processes in parallel took 179 ms against 247 ms one after another on the same loaded machine. It would also reorder replies and need a write barrier, so the server keeps its strict order. Every reply was checked in both builds, including a read sent right after a write.
 
+### Today and Triage keys
+
+A change in Today used to read the task, write it, read it back and then read the whole list again. The list read now also returns the changed task, so a change takes three `task` calls instead of four. The first read stays: it still notices a task changed elsewhere before overwriting it. Triage also takes three. The unit tests count these calls for every action. The screens now draw only after a key, a resize or when the minute changes, and they rewrite only the rows that changed.
+
+The table shows medians for release builds of 0.1.1 and the change, alternated in pairs on a 120 × 50 pseudo-terminal in December 2026. The small store held 40 open tasks in the project. The large one held 391 open tasks in the project among 5,050 tasks. `s` was measured alternating with `j` over five pairs on the small store and four on the large one. `j` alone was measured over three pairs. "Settle" is the time from the key press until the screen's last byte.
+
+| Measurement | Small before | After | Large before | After |
+| --- | ---: | ---: | ---: | ---: |
+| `s` (start or stop), settle in ms | 112 | 86 | 284 | 230 |
+| `task` calls per `s` | 4 | 3 | 4 | 3 |
+| `j` (move down), bytes written | 4,063 | 270 | 5,478 | 304 |
+| `j`, settle in ms | 0.6 | 0.6 | 0.7 | 0.8 |
+| CPU over 5 s without input, in ms | 40 | 0 | 50 | 0 |
+
+Neither build wrote anything while idle, but 0.1.1 rebuilt the frame every 50 ms to find that out. On the large store, the list read that also returns the changed task took 60 ms against 59 ms for the list alone, and saved a separate 48 ms read. An action whose status line pushes the list down by a row still rewrites the rows below it.
+
 ## Test feedback
 
 The Today listing test now seeds 14 tasks in one native import and uses the CLI to add one ready and one waiting task. The isolated test took a median of 2.89 seconds before and 0.56 seconds after across five paired runs with warm binaries.
