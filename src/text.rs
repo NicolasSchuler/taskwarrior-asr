@@ -1,6 +1,7 @@
 //! Local keyword matching for queries, review hints and selecting context for a prompt.
 
 pub mod search;
+pub(crate) mod secrets;
 pub(crate) mod spelling;
 
 use std::collections::HashSet;

@@ -518,7 +518,7 @@ impl AsrClient {
             },
             RequestError::Status { status: 404, .. } => AsrError::NotFound {
                 url,
-                model: self.config.model.clone(),
+                model: crate::config::shown_model(&self.config.model).to_string(),
             },
             RequestError::Status {
                 status,

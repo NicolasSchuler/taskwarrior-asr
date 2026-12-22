@@ -1242,6 +1242,7 @@ impl Config {
             warnings.extend(section.base_url_warning(base_url, env_set(section.base_url_var())));
             warnings.extend(section.api_key_env_warning(api_key_env));
         }
+        warnings.extend(model_key_warnings(&config));
         Ok(LoadedConfig {
             config,
             source,
@@ -2042,6 +2043,53 @@ pub enum SettingDisplay {
 /// Settings whose value is never printed.
 const SECRET_SETTINGS: &[&str] = &["asr.api_key", "llm.api_key"];
 
+/// Settings that name a model: shown and stored only through [`shown_model`].
+const MODEL_SETTINGS: &[&str] = &["asr.model", "llm.model", "llm.embedding_model"];
+
+/// How to store the key of server `section` (`asr`, `llm`) in the config file without putting
+/// it on the command line, for hints.
+pub(crate) fn store_key_hint(section: &str) -> String {
+    format!(
+        "to store the key itself, run `taskvoice config set {section}.api_key -` and paste it (read from standard input, it stays out of your shell history)"
+    )
+}
+
+/// A warning for each model setting that looks like a key; never contains the value.
+fn model_key_warnings(config: &Config) -> Vec<String> {
+    [
+        (ProviderSection::Asr, "asr.model", Some(config.asr.model.as_str())),
+        (ProviderSection::Llm, "llm.model", Some(config.llm.model.as_str())),
+        (
+            ProviderSection::Llm,
+            "llm.embedding_model",
+            config.llm.embedding_model.as_deref(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, value)| value.is_some_and(|value| shown_model(value) != value))
+    .map(|(section, setting, _)| {
+        format!(
+            "`{setting}` looks like an API key, so taskvoice does not show it: put the model's name there; {}",
+            store_key_hint(section.key())
+        )
+    })
+    .collect()
+}
+
+/// What taskvoice shows and records instead of a model setting that holds a key.
+pub(crate) const HIDDEN_MODEL: &str = "(hidden: looks like a key)";
+
+/// A model setting's value as taskvoice shows it (`doctor`, errors, notifications, the progress
+/// line) and records it (`perf.jsonl`): the name, or [`HIDDEN_MODEL`] when it holds something
+/// that looks like a key, pasted into the wrong setting.
+pub(crate) fn shown_model(model: &str) -> &str {
+    if crate::text::secrets::holds_secret(model) {
+        HIDDEN_MODEL
+    } else {
+        model
+    }
+}
+
 impl Config {
     /// The value of `setting` (a dotted key) for display, with secrets hidden and credentials
     /// in URLs masked. `None` when `setting` is not a setting.
@@ -2086,6 +2134,9 @@ impl Config {
             {
                 return Some(SettingDisplay::Hidden);
             }
+            toml::Value::String(s) if MODEL_SETTINGS.contains(&setting) && shown_model(s) != s => {
+                return Some(SettingDisplay::Hidden);
+            }
             toml::Value::String(s) if setting.ends_with(".base_url") => display_base_url(s),
             toml::Value::String(s) => s.clone(),
             other => other.to_string(),
@@ -2109,6 +2160,9 @@ impl Config {
     /// terms. Changing a server's scheme, host or port clears its saved key settings, as the
     /// setup wizard does; the returned list names what was cleared.
     pub fn set_setting(&mut self, setting: &str, raw: &str) -> Result<Vec<String>, String> {
+        if let Some(problem) = name_with_value(setting) {
+            return Err(problem);
+        }
         if let Some((table, field)) = PassThrough::parse(setting) {
             return self
                 .set_pass_through(table, field, raw)
@@ -2208,7 +2262,8 @@ impl Config {
             "asr.api_key_env" | "llm.api_key_env" if !is_valid_env_var_name(trimmed) => {
                 let section = setting.split('.').next().unwrap_or_default();
                 return Err(format!(
-                    "`{setting}` must be the name of an environment variable (letters, digits and _); to store the key itself, use `taskvoice config set {section}.api_key`"
+                    "`{setting}` must be the name of an environment variable (letters, digits and _); {}",
+                    store_key_hint(section)
                 ));
             }
             _ => {}
@@ -2362,12 +2417,38 @@ fn unknown_setting_message(setting: &str, schema: &TomlSchema) -> String {
         .map(|candidate| format!(" (did you mean `{candidate}`?)"))
         .unwrap_or_default();
     format!(
-        "`{setting}` is not a taskvoice setting{suggestion}; `taskvoice config example` lists them all"
+        "`{}` is not a taskvoice setting{suggestion}; `taskvoice config example` lists them all",
+        shown_setting_name(setting)
     )
+}
+
+/// `name` as messages show it: what follows a `=` (`llm.api_key=KEY`, a value typed into the
+/// name) is left out.
+fn shown_setting_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.split_once('=') {
+        Some((before, _)) => format!("{before}=…").into(),
+        None => name.into(),
+    }
+}
+
+/// The refusal of a setting name that holds a `=`: the value typed into it is never repeated.
+fn name_with_value(setting: &str) -> Option<String> {
+    let (name, _) = setting.split_once('=')?;
+    let name = name.trim();
+    let key_hint = name
+        .strip_suffix(".api_key")
+        .map(|section| format!("; {}", store_key_hint(section)))
+        .unwrap_or_default();
+    Some(format!(
+        "`{name}=…` is not a setting name: put the value after the name, separated by a space{key_hint}"
+    ))
 }
 
 /// Check that `setting` names a setting, for `config get` and `config unset`.
 pub fn check_setting_name(setting: &str) -> Result<(), String> {
+    if let Some(problem) = name_with_value(setting) {
+        return Err(problem);
+    }
     if let Some((_, field)) = PassThrough::parse(setting)
         && field.is_none_or(|field| !field.is_empty())
     {
@@ -2546,10 +2627,11 @@ fn collect_unknown_keys(
             }
             (_, Some(_)) => {}
             (value, None) => {
+                let shown = shown_setting_name(&path);
                 let label = if value.is_table() {
-                    format!("table `[{path}]`")
+                    format!("table `[{shown}]`")
                 } else {
-                    format!("key `{path}`")
+                    format!("key `{shown}`")
                 };
                 let suggestion = closest_name(key, known.keys().map(String::as_str))
                     .map(|candidate| format!(" (did you mean `{prefix}{candidate}`?)"))

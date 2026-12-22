@@ -228,7 +228,7 @@ impl LlmClient {
             },
             RequestError::Status { status: 404, .. } => LlmError::NotFound {
                 url,
-                model: self.config.model.clone(),
+                model: crate::config::shown_model(&self.config.model).to_string(),
             },
             RequestError::Status {
                 status,
@@ -573,7 +573,7 @@ impl LlmClient {
         if val.get("ok") == Some(&serde_json::Value::Bool(true)) {
             Ok(format!(
                 "reachable & JSON-compliant ({})",
-                self.config.model
+                crate::config::shown_model(&self.config.model)
             ))
         } else {
             Err(LlmError::InvalidSchema(
@@ -682,7 +682,7 @@ impl LlmClient {
         .map_err(|err| match self.request_error(err, &url, deadline) {
             LlmError::NotFound { url, .. } => LlmError::NotFound {
                 url,
-                model: model.to_string(),
+                model: crate::config::shown_model(model).to_string(),
             },
             other => other,
         })?;

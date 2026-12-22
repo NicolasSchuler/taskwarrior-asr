@@ -1,5 +1,6 @@
-//! The secrets a coding session's messages may hold, found in the text so `harvest` can replace
-//! them before anything leaves the computer. Pure: [`redact`] maps text to text.
+//! The secrets a text may hold, found so they can be replaced before anything leaves the
+//! computer (the messages `harvest` sends) or kept from view (a key pasted into a setting meant
+//! for something else, see [`holds_secret`]). Pure: [`redact`] maps text to text.
 //!
 //! The forms below are a list, and a list of forms is never complete: a secret written in a form
 //! not listed here is sent as written. Replaced, wherever they stand in the text:
@@ -119,7 +120,7 @@ const CREDENTIAL_HEADERS: [&str; 4] = [
 
 /// `text` with each secret this module recognises (see the module documentation) replaced by
 /// `[redacted]`. Everything else, line breaks included, is kept as it is.
-pub(super) fn redact(text: &str) -> String {
+pub(crate) fn redact(text: &str) -> String {
     let mut found = Vec::new();
     private_keys(text, &mut found);
     url_user_info(text, &mut found);
@@ -129,6 +130,30 @@ pub(super) fn redact(text: &str) -> String {
     json_web_tokens(text, &mut found);
     key_like_runs(text, &mut found);
     replace(text, found)
+}
+
+/// Whether `value`, a whole setting value such as a model's name, holds a key, so that it is
+/// neither shown nor stored: the forms [`redact`] knows, except that a long run of letters and
+/// digits counts only between punctuation (24 characters or more, with both). Names that
+/// models go by, such as `org/Model-R1-Distill-32B`, are long mixed runs with `-` and `/`,
+/// which `redact` would take for keys.
+pub(crate) fn holds_secret(value: &str) -> bool {
+    let mut found = Vec::new();
+    private_keys(value, &mut found);
+    url_user_info(value, &mut found);
+    named_values(value, &mut found);
+    bearer_tokens(value, &mut found);
+    prefixed_keys(value, &mut found);
+    json_web_tokens(value, &mut found);
+    let random_part = |part: &str| {
+        part.len() >= 24
+            && part.bytes().any(|b| b.is_ascii_digit())
+            && part.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    !found.is_empty()
+        || value
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(random_part)
 }
 
 /// `text` with the `found` byte ranges, merged where they overlap or touch, each replaced by
@@ -636,6 +661,41 @@ mod tests {
     // Key-like fixtures are assembled with `concat!` so that secret scanners run on this public
     // repository don't take them for real keys.
     use super::*;
+
+    #[test]
+    fn model_names_hold_no_secret_and_keys_pasted_in_their_place_do() {
+        for model in [
+            "gpt-5-mini",
+            "qwen3:8b",
+            "whisper-1",
+            "Systran/faster-whisper-large-v3",
+            "mlx-community/whisper-large-v3-turbo",
+            "text-embedding-3-small",
+            "nomic-embed-text:v1.5",
+            "claude-sonnet-4-5-20250929",
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+            "mistralai/Mistral-Small-24B-Instruct-2501",
+            "nvidia/Llama-3_1-Nemotron-Ultra-253B-v1",
+            "llama3.1:8b-instruct-q4_K_M",
+            "hf.co/bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M",
+            "command whisper-cli",
+        ] {
+            assert!(!holds_secret(model), "{model}");
+        }
+        // Assembled so that secret scanners don't take the fixtures for real keys.
+        for key in [
+            concat!("sk", "-proj-SECRETKEY0123456789abcdef"),
+            concat!("gsk", "_aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5hJ7kL9"),
+            concat!("AI", "zaSyD-abcdefghijklmnopqrstuvwxyz12345"),
+            concat!("hf", "_abcdefghijklmnopqrstuvwxyzABCDEF12"),
+            "3f9a1c0b7e2d4f6a8b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a",
+            "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE",
+            "https://user:pass@example.invalid/v1",
+        ] {
+            assert!(holds_secret(key), "{key}");
+        }
+    }
 
     #[test]
     fn secrets_in_every_known_form_are_replaced() {

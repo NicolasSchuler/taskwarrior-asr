@@ -189,6 +189,7 @@ Examples:
   taskvoice config get llm.model             The value in effect, keys hidden
   taskvoice config set llm.base_url http://localhost:8080/v1
   taskvoice config set vocabulary \"RoPE, FlashAttention-3\"
+  taskvoice config set llm.api_key -         Paste a key; it is not shown
   taskvoice config unset asr.timeout_secs    Back to the default
   taskvoice config example > my-config.toml  Every setting with its default
 
@@ -1551,7 +1552,8 @@ pub enum ConfigCommand {
         #[arg(value_name = "SETTING")]
         setting: String,
         /// The new value: text, a whole number, true/false, or comma-separated terms for
-        /// `vocabulary`.
+        /// `vocabulary`. `-` reads it from standard input (not shown on a terminal), which keeps
+        /// a key out of your shell history.
         #[arg(value_name = "VALUE", allow_hyphen_values = true)]
         value: String,
     },

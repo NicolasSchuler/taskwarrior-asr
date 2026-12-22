@@ -1,7 +1,7 @@
 //! What `taskvoice harvest` takes from a coding agent's session transcript: the newest messages
 //! of the user and the agent as plain text, without tool calls, tool output, reasoning or context
 //! the agent inserted, and with the known forms of keys and passwords replaced (see
-//! [`super::secrets`]). Pure: the caller reads the file.
+//! [`crate::text::secrets`]). Pure: the caller reads the file.
 //!
 //! Both agents write JSON Lines, one event per line, and Codex says its format "isn't a stable
 //! interface for hooks", so the reader accepts the shapes below and skips every other line:
@@ -16,7 +16,7 @@
 
 use serde_json::Value;
 
-use super::secrets;
+use crate::text::secrets;
 
 /// Who wrote a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

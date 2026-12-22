@@ -27,7 +27,7 @@ use crate::cli::{ConfigCommand, TrustArgs};
 use crate::config::{
     CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
     check_setting_name, clear_keys_of_moved_servers, default_config_path, display_path,
-    looks_like_literal_secret, setting_env_var, state_dir,
+    looks_like_literal_secret, setting_env_var, state_dir, store_key_hint,
 };
 use crate::context::{
     REPO_SETTINGS_FILE, RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions,
@@ -55,10 +55,56 @@ pub fn run_config_command(
             Ok(())
         }
         ConfigCommand::Get { setting } => show_settings(&path, setting.as_deref(), mode, ui),
+        ConfigCommand::Set { setting, value } if value == "-" => {
+            let value = value_from_stdin(setting, ui)?;
+            set_setting(&path, setting, &value, mode, ui)
+        }
         ConfigCommand::Set { setting, value } => set_setting(&path, setting, value, mode, ui),
         ConfigCommand::Unset { setting } => unset_setting(&path, setting, mode, ui),
         ConfigCommand::Edit => edit_config_file(&path, ui),
     }
+}
+
+/// Longest value `config set SETTING -` reads from standard input.
+const MAX_STDIN_VALUE: u64 = 64 * 1024;
+
+/// The value of `config set SETTING -`, so that a key need not be on the command line: typed or
+/// pasted on a terminal without being shown, or one line from a pipe.
+fn value_from_stdin(setting: &str, ui: UiContext) -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        let mut input = stdin.lock();
+        let mut out = io::stderr();
+        let mut prompter = crate::init::Prompter {
+            input: &mut input,
+            out: &mut out,
+            terminal: true,
+            color: ui.color,
+        };
+        let cancelled = || anyhow::anyhow!("cancelled; `{setting}` is unchanged");
+        return match prompter.ask_secret(&format!("Value for {setting} (not shown)"), "") {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(cancelled()),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Err(cancelled()),
+            Err(err) => Err(err.into()),
+        };
+    }
+    let mut raw = String::new();
+    stdin
+        .lock()
+        .take(MAX_STDIN_VALUE + 1)
+        .read_to_string(&mut raw)
+        .context("could not read the value from standard input")?;
+    if raw.len() as u64 > MAX_STDIN_VALUE {
+        bail!("the value on standard input is longer than 64 KiB; `{setting}` is unchanged");
+    }
+    let value = raw.strip_suffix('\n').unwrap_or(&raw);
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    if value.contains('\n') {
+        bail!("standard input holds more than one line; give `{setting}` its value on one line");
+    }
+    Ok(value.to_string())
 }
 
 fn note(ui: UiContext, message: &str) {
@@ -208,7 +254,8 @@ fn set_setting(
         warn(
             ui,
             &format!(
-                "`{setting}` should name an environment variable, and this does not look like one (not exported, not UPPER_SNAKE_CASE); if it is the key itself, use `taskvoice config set {section}.api_key` instead"
+                "`{setting}` should name an environment variable, and this does not look like one (not exported, not UPPER_SNAKE_CASE); if it is the key itself, {}",
+                store_key_hint(section)
             ),
         );
     }

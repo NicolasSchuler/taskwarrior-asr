@@ -144,7 +144,7 @@ impl<'a> Progress<'a> {
     pub fn row(&self, label: &str, env: RenderEnv) -> String {
         let spin = style::cyan(env.color, spinner_glyph(self.tick, env.animations));
         let secs = format!("{:.1}s", self.elapsed.as_secs_f64());
-        let model = sanitize_display_text(self.model);
+        let model = sanitize_display_text(crate::config::shown_model(self.model));
         // The indent, the spinner and the space after it.
         let room = env.width.saturating_sub(4);
         let mut detail = format!("{label} · {model} · {secs}");
