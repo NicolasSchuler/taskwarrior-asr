@@ -42,10 +42,12 @@ pub use capture::{
 pub use help::{HelpGroup, HelpOverlay};
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
 pub use inbox::{InboxRow, render_inbox_list};
+#[cfg(test)]
+pub use lists::Severity;
 pub use lists::{
-    DigestReport, PromptLine, Severity, StatusMessage, TodayView, TriageView,
-    render_digest_markdown, render_findings_table, render_today_frame, render_today_selection,
-    render_triage_selection, today_viewport_rows,
+    DigestReport, PromptLine, StatusMessage, TodayView, TriageView, render_digest_markdown,
+    render_findings_table, render_today_frame, render_today_selection, render_triage_selection,
+    today_viewport_rows,
 };
 pub use review::{
     CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, kind_label, plain_item_line,

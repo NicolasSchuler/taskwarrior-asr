@@ -611,7 +611,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
     let position = if index < total {
         format!("· {}/{total}", index + 1)
     } else {
-        format!("· {total}/{total} seen")
+        format!("· {total}/{total}")
     };
     lines.push(view_title(
         ("◆ taskvoice triage", style::amber),

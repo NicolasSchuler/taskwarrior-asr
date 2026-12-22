@@ -97,10 +97,11 @@ Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, `+3d`, 
 | Key | Action |
 | --- | --- |
 | <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd> | Select a task |
+| <kbd>g</kbd>/<kbd>G</kbd> or <kbd>Home</kbd>/<kbd>End</kbd> | Select the first or last task |
 | <kbd>Enter</kbd> | Show or hide the selected task's notes, tags and dates |
 | <kbd>s</kbd> | Start or stop |
 | <kbd>d</kbd> | Done |
-| <kbd>w</kbd> | Wait 7 days (hide the task until then). An active task is stopped too |
+| <kbd>w</kbd> | Wait 7 days (hide the task until then). An active task is stopped too, and the status line warns when the due date passes meanwhile |
 | <kbd>W</kbd> | Wait 30 days |
 | <kbd>p</kbd> | Cycle through H, M, L and no priority |
 | <kbd>a</kbd> | Type a note: <kbd>Enter</kbd> saves it, <kbd>Esc</kbd> cancels the note and stays in Today |
@@ -121,6 +122,7 @@ While you type a note or title, the line edits like [a field in Review](#changin
 | <kbd>Enter</kbd> or <kbd>n</kbd> | Keep the task as it is and show the next card |
 | <kbd>↓</kbd> or <kbd>j</kbd> | Show the next card (keeps this one) |
 | <kbd>↑</kbd> or <kbd>k</kbd> | Go back to the previous card |
+| <kbd>g</kbd>/<kbd>G</kbd> or <kbd>Home</kbd>/<kbd>End</kbd> | Go to the first or last card; the ones in between do not count as kept |
 | <kbd>d</kbd> | Done |
 | <kbd>s</kbd> | Start |
 | <kbd>w</kbd> | Wait 7 days |
@@ -140,7 +142,7 @@ After each change the status line names the task and what happened, such as `✓
 
 The selection stays on the task you were reading when the list is reordered or the window is resized. When the task leaves the list, the next one is selected.
 
-Keys are lower case, except <kbd>W</kbd>. Another capital letter does nothing, and the status line asks whether Caps Lock is on.
+Keys are lower case, except <kbd>W</kbd> and <kbd>G</kbd>. Another capital letter does nothing, and the status line asks whether Caps Lock is on.
 
 With [`behavior.single_active`](configuration.md#all-settings) turned on, starting a task stops the other active tasks of the list in the same change, so one undo restarts them.
 

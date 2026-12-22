@@ -702,6 +702,78 @@ fn triage_raises_the_priority_reports_the_action_and_allows_undo() {
     assert!(env.export()[0].get("priority").is_none());
 }
 
+/// The line Triage leaves behind says what became of the tasks: one whose change was undone and
+/// which was then kept counts as kept, and leaving at once leaves no line.
+#[test]
+fn triage_sums_up_what_is_left_after_an_undo() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Revisit baseline"]);
+    let args = ["triage", "--stale-days", "0"];
+    let mut term = Terminal::launch(env.cmd().args(args));
+    term.wait_until("Revisit baseline");
+    term.master().write_all(b"p").unwrap();
+    term.wait_until("That was the last stale task");
+    term.master().write_all(b"u").unwrap();
+    term.wait_until("undone: raised");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("That was the last stale task");
+    term.master().write_all(b"\r").unwrap();
+    let (status, left) = term.output_until_exit();
+    assert!(status.success());
+    assert!(
+        left.contains("0 reprioritized · 0 dropped · 1 kept"),
+        "{left:?}"
+    );
+
+    let mut term = Terminal::launch(env.cmd().args(args));
+    term.wait_until("Revisit baseline");
+    term.master().write_all(b"\x03").unwrap();
+    let (status, left) = term.output_until_exit();
+    assert!(status.success());
+    assert!(!left.contains("Triage: "), "{left:?}");
+}
+
+/// `G` goes to the last task, and hiding a task until after it is due says so.
+#[test]
+fn today_goes_to_the_last_task_and_warns_about_a_deferral_past_its_due_date() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "priority:H",
+        "First of all",
+    ]);
+    env.task(&["add", "project:paper.ablation", "Second to none"]);
+    let last = "Send the review";
+    // The lowest urgency of the three, although it is due before the week is over.
+    env.task(&["add", "project:paper.ablation", "due:today+3d", last]);
+    env.task(&[
+        "rc.confirmation=0",
+        "config",
+        "urgency.due.coefficient",
+        "-5",
+    ]);
+    let mut term = Terminal::launch(env.cmd().arg("today"));
+    term.wait_until(last);
+    term.master().write_all(b"Gw").unwrap();
+    term.wait_until("⚠ deferred past its due date");
+    term.master().write_all(b"q").unwrap();
+    assert!(term.wait_exit().success());
+    for task in env.export() {
+        assert_eq!(
+            task["wait"].is_string(),
+            task["description"] == last,
+            "{task}"
+        );
+    }
+}
+
 /// After an action the status line names the task and offers `u`; `u`
 /// takes back that change and not one another terminal recorded since, which stays for
 /// `taskvoice undo`.
