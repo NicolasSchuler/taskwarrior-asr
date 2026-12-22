@@ -5,6 +5,8 @@ Choose a recovery step based on what you know about the last write.
 | What happened? | First step |
 | --- | --- |
 | The receipt shows a change I want to reverse | [Preview undo](#preview-and-undo) |
+| Undo stops at a task I edited since | [Skip the conflicting changes](#skip-conflicting-changes) |
+| Taskwarrior or one of its hooks reported an error | [Check what was saved](#if-taskwarrior-reports-an-error) |
 | The command stopped or I lost the receipt | [Check Taskwarrior before repeating anything](#if-a-write-might-have-succeeded) |
 | A capture failed or only some items were saved | [List the saved inputs](#retry-a-saved-capture) |
 | I want to know what taskvoice kept | [Look up the failure stage](#when-something-fails) |
@@ -20,14 +22,16 @@ Undo acts on the **newest recorded batch across all projects**. It runs without 
    taskvoice undo --dry-run
    ```
 
-   In this example the batch contains three changes.
+   In this example the newest batch is a typed capture with three changes.
 
    ```text
-   ⚠ dry-run: Would revert 3 item(s) from batch 1b32fe4c via text:
-     - Fix the tokenizer test
-     - LoRA rank 16 matched full fine-tuning
-     - Submit camera-ready by Friday
+   Preview: undo would revert 3 changes from your typed capture (just now):
+     - reopen #1: Fix the tokenizer test
+     - remove finding: LoRA rank 16 matched full fine-tuning
+     - delete task: Submit camera-ready by Friday
    ```
+
+   Each line says what undo would do to one change. A change that left its task as it was says "nothing to revert". Add `--verbose` to also see the batch ID.
 
 2. Only if the preview matches what you want to reverse, apply the undo.
 
@@ -35,7 +39,7 @@ Undo acts on the **newest recorded batch across all projects**. It runs without 
    taskvoice undo
    ```
 
-   A successful receipt starts with `✓ Reverted` and shows the batch ID. If anything failed, [check the remaining changes](#if-undo-partly-fails).
+   A successful receipt starts with `✓ Reverted` and lists the same changes. If anything failed, [check the remaining changes](#if-undo-partly-fails).
 
 3. Optional: to go further back, preview again before each undo.
 
@@ -59,11 +63,41 @@ For example, undoing a priority change preserves a title or tag you edited later
 
 ### If undo partly fails
 
-Taskvoice reverses the items in reverse order. A conflict or failed command stops earlier changes to that same task. Other tasks can still be reverted. The journal keeps unfinished work. For example, if Taskvoice reopens a task but fails to remove the closing note, the next undo retries the note removal alone.
+Taskvoice reverses the items in reverse order. A conflict or failed command stops earlier changes to that same task. Other tasks can still be reverted. The receipt lists every change and gives the reason for each one it did not revert, and the command exits with an error. It still updates the project's [Markdown file](projects.md#per-repository-settings), if you have one. With `--json`, `complete` is `false` and each change has its own status ([JSON results](scripting.md#undo-results)).
+
+In this example a task was renamed after the capture created it.
+
+```text
+Reverted 2 of 3 changes from your typed capture (just now):
+  - reopened #1: Fix the tokenizer test
+  - removed finding: LoRA rank 16 matched full fine-tuning
+  - delete task: Submit camera-ready by Friday
+    not reverted: undo conflict for task 4873b3d3-0f8a-4ca5-b1e3-150ef8a669da: Task has changed since creation. Refusing to delete it
+```
+
+The journal keeps unfinished work. For example, if Taskvoice reopens a task but fails to remove the closing note, the next undo retries the note removal alone.
 
 Run `taskvoice undo --dry-run` to inspect the remaining changes. Check the affected tasks in Taskwarrior before retrying. Taskvoice coordinates its own writes, but other programs can edit the database between the check and the reversal.
 
 Older journal entries may lack the expected result of a change. Taskvoice reads them without a migration and skips changes it cannot verify. It also skips entries without a stable UUID. Running undo consumes skipped entries and reports them. If a commit reports that writing history failed, the change may already be in Taskwarrior and the next undo may belong to a different batch. Check the tasks and the preview before taking further action.
+
+### Skip conflicting changes
+
+Undo always starts with the newest batch, so a change that conflicts with a task's current state blocks every older batch. If you want to keep those tasks as they are now, drop the conflicting changes from undo history.
+
+1. Preview what would be reverted and what would be dropped.
+
+   ```bash
+   taskvoice undo --dry-run --skip-conflicts
+   ```
+
+2. Only if the preview matches what you want, apply it.
+
+   ```bash
+   taskvoice undo --skip-conflicts
+   ```
+
+Taskvoice reverts what it still can, names each dropped change, and leaves those tasks unchanged. **Dropping a change is permanent.** A change whose reversal failed for another reason, for example because Taskwarrior refused the command, stays in undo history. Without `--skip-conflicts`, undo never drops anything.
 
 ## Retry a saved capture
 
@@ -114,6 +148,19 @@ After a successful commit, taskvoice removes the saved copy. Adding `--yes` skip
 - Discarding Review keeps the saved input. After a confirmed failure, a more useful copy can replace the original. For example, a successful transcription can replace the audio. After a partial commit only outstanding items go back into the queue.
 - A damaged metadata file blocks replay because it can change which project gets the tasks or whether a recording was a question. Older saves with no metadata file still use the current context.
 - Re-recording (<kbd>r</kbd>) is not available when retrying.
+
+### If Taskwarrior reports an error
+
+Taskwarrior can save a change and still report an error, for example when a hook that syncs your tasks after each command fails. Taskvoice then reads the task back and decides from what it finds.
+
+| What the task shows | What taskvoice does |
+| --- | --- |
+| The change | Counts it as saved, records it for undo and warns "Taskwarrior saved this change but reported an error", quoting Taskwarrior's message. Retry does not repeat it |
+| No change | Counts it as rejected. A capture keeps the outstanding items for `retry` |
+| The requested values were already there | Warns and records nothing to revert, for example when you start a task that is already active |
+| Something else, or the task cannot be read | Treats the outcome as uncertain. [Check the task](#if-a-write-might-have-succeeded) before repeating anything |
+
+Undo works the same way: a reversal Taskwarrior saved despite an error counts as reverted and comes with a warning. Fix the hook separately, using the message in the warning.
 
 ### If a write might have succeeded
 

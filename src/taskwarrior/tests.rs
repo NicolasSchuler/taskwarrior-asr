@@ -1466,6 +1466,7 @@ fn undo_reports_a_corrupt_trailing_history_line_and_the_batch_it_acted_on() {
     let clean = UndoBatchReport {
         batch: empty_batch("clean"),
         history_warnings: vec![],
+        warnings: vec![],
         reversals: Vec::new(),
     };
     assert!(
@@ -1520,6 +1521,7 @@ fn failed_history_rewrite_after_a_partial_undo_is_reported() {
     let TaskwarriorError::UndoIncomplete {
         reason,
         history_warnings,
+        ..
     } = &err
     else {
         panic!("expected UndoIncomplete, got {err:?}");
@@ -1572,4 +1574,172 @@ fn a_mixed_review_plan_rebuilds_its_annotation_policy_when_selection_changes() {
     );
     let single = plan_batch(&selected[..1], &opts).unwrap();
     assert_eq!(preview_operation(&single.operations()[0]).len(), 2);
+}
+
+#[test]
+fn control_characters_are_cleaned_and_printable_text_survives() {
+    let cases = [
+        ("a\nb", "a b"),
+        ("a\r\n\r\nb", "a b"),
+        ("a \t b", "a b"),
+        ("\nleading", "leading"),
+        ("trailing\n", "trailing"),
+        ("Fix \u{1b}[31mred\u{1b}[0m bug", "Fix red bug"),
+        ("\u{1b}[38;5;208morange", "orange"),
+        ("title\u{1b}]0;window title\u{7}rest", "titlerest"),
+        ("link\u{1b}]8;;https://x\u{1b}\\text", "linktext"),
+        ("bell\u{7} and del\u{7f}", "bell and del"),
+        ("c1 \u{9b}31mcsi and \u{9d}0;osc\u{9c}end", "c1 csi and end"),
+        ("next\u{85}line", "next line"),
+        ("cursor \u{1b}OAup", "cursor up"),
+        ("\u{1b}(Bcharset", "charset"),
+        ("\u{1b}hello after Esc", "hello after Esc"),
+        ("unterminated \u{1b}[31", "unterminated "),
+        ("lone \u{1b}", "lone "),
+    ];
+    for (raw, clean) in cases {
+        assert_eq!(clean_task_text(raw), clean, "{raw:?}");
+    }
+    for printable in [
+        "emoji 😀 and e\u{301} and 研究 and Büro",
+        "zero\u{200d}width joiner and \u{202e} bidi stay for display code",
+        "",
+    ] {
+        assert!(matches!(
+            clean_task_text(printable),
+            std::borrow::Cow::Borrowed(text) if text == printable
+        ));
+    }
+    assert_eq!(
+        sanitize_project("\u{1b}[32mpaper").as_deref(),
+        Some("paper")
+    );
+    assert_eq!(
+        sanitize_tag("\u{1b}[31mred\u{1b}[0m").as_deref(),
+        Some("red")
+    );
+}
+
+#[test]
+fn exports_with_raw_control_characters_still_parse() {
+    let raw = "[\n{\"id\":1,\"description\":\"Fix \u{1b}[31mred\u{7} \\\"q\\\" \\\\ \u{1}😀 e\u{301}\",\
+               \"status\":\"pending\",\"uuid\":\"00000000-0000-4000-8000-000000000001\",\
+               \"annotations\":[{\"entry\":\"20261222T100000Z\",\"description\":\"note\u{1b}x\"}]}\n]\n";
+    let tasks: Vec<TwTask> = parse_export_json(raw).unwrap();
+    assert_eq!(
+        tasks[0].description,
+        "Fix \u{1b}[31mred\u{7} \"q\" \\ \u{1}😀 e\u{301}"
+    );
+    assert_eq!(tasks[0].annotations[0].description, "note\u{1b}x");
+    // Valid exports, including escaped control characters, parse as before.
+    let valid = "[{\"id\":1,\"description\":\"tab\\there\",\"status\":\"pending\",\"uuid\":\"u\"}]";
+    let tasks: Vec<TwTask> = parse_export_json(valid).unwrap();
+    assert_eq!(tasks[0].description, "tab\there");
+    assert!(parse_export_json::<Vec<TwTask>>("[{\"id\":\u{1b}}]").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_writes_quote_stderr_then_stdout_and_logs_get_only_the_exit_code() {
+    use std::os::unix::process::ExitStatusExt;
+    let output = |stdout: &str, stderr: &str| std::process::Output {
+        status: std::process::ExitStatus::from_raw(4 << 8),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    let message = |stdout, stderr| FailedExit::from_output(4, &output(stdout, stderr)).message;
+    assert_eq!(message("ignored\n", " sync failed \n"), "sync failed");
+    assert_eq!(
+        message(
+            "Created task 3fa85f64-5717-4562-b3fc-2c963f66afa6.\nTask 2 'x' already started.\n",
+            ""
+        ),
+        "Task 2 'x' already started."
+    );
+    assert_eq!(message("Created task 7.\n", "  "), writes::NO_MESSAGE);
+
+    let secret = "Call Dr. Who about the biopsy";
+    let failed = FailedExit {
+        code: 4,
+        message: format!("hook refused '{secret}'\n\u{1b}[31msecond line"),
+    };
+    assert_eq!(
+        failed.summary(),
+        format!("exit code 4: hook refused '{secret}' second line")
+    );
+    assert_eq!(failed.log_summary(), "exit code 4");
+    let long = FailedExit {
+        code: 1,
+        message: "x".repeat(500),
+    };
+    assert_eq!(long.summary().chars().count(), "exit code 1: ".len() + 201);
+
+    let item = StructuredItem {
+        kind: ItemKind::Todo,
+        description: secret.into(),
+        target: None,
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    };
+    let errors = [
+        failed.rejected(),
+        failed.uncertain("the task could not be found afterwards"),
+        TaskwarriorError::Signaled {
+            signal: 9,
+            stderr: secret.into(),
+        },
+        TaskwarriorError::InvalidDue { raw: secret.into() },
+        TaskwarriorError::InvalidIdentifier { raw: secret.into() },
+        TaskwarriorError::InvalidFilter {
+            field: "tag",
+            raw: secret.into(),
+        },
+        TaskwarriorError::NoOpUpdate { id: secret.into() },
+        TaskwarriorError::Conflict {
+            uuid: "00000000-0000-4000-8000-000000000001".into(),
+            reason: secret.into(),
+        },
+        TaskwarriorError::MutationUnknown {
+            committed_batch: None,
+            uncertain: Box::new(item.clone()),
+            remaining: vec![item.clone()],
+            history_warning: Some(secret.into()),
+            reason: secret.into(),
+        },
+        TaskwarriorError::PartialBatch {
+            committed_batch: Box::new(empty_batch("b")),
+            remaining: vec![item],
+            history_warning: Some(secret.into()),
+            reason: secret.into(),
+        },
+        TaskwarriorError::ParseExport(
+            serde_json::from_str::<Vec<TwTask>>(&format!(
+                "[{{\"description\": 1, \"x\": \"{secret}\""
+            ))
+            .unwrap_err(),
+        ),
+    ];
+    for err in errors {
+        let log = err.log_summary();
+        assert!(!log.contains("Dr. Who") && !log.contains("biopsy"), "{log}");
+        assert!(!log.contains("Some(") && !log.contains("None"), "{log}");
+    }
+    assert_eq!(
+        failed.rejected().log_summary(),
+        "taskwarrior command failed (exit code 4)"
+    );
+    assert_eq!(
+        failed.rejected().to_string(),
+        format!(
+            "taskwarrior command failed (exit code 4): hook refused '{secret}'\n\u{1b}[31msecond line"
+        )
+    );
+    let unknown = TaskwarriorError::CommandFailed {
+        code: None,
+        stderr: String::new(),
+    };
+    assert!(!unknown.to_string().contains("None"), "{unknown}");
 }

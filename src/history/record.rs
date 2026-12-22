@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
 
+use super::effects::WriteVerdict;
 use super::{
     AnnotationOutcome, CommittedItem, CreationSnapshot, PriorTaskState, UndoBatch, UndoEffect,
     UndoStep, effects, journal, plan::plan_direct, plan_batch,
@@ -14,8 +15,12 @@ use crate::domain::{
     CommitOptions, CommittedKind, DirectChange, Operation, PatchField, StructuredItem,
 };
 use crate::taskwarrior::{
-    TaskwarriorClient, TaskwarriorError as Error, TwTask, project_matches_scope,
+    ExportedTask, FailedExit, TaskwarriorClient, TaskwarriorError as Error, TwTask,
+    project_matches_scope,
 };
+
+/// Pause before reading a task back a second time after a failed read.
+const READ_BACK_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn check_before_write() -> Result<(), Error> {
     if crate::termination_requested() {
@@ -247,8 +252,65 @@ impl TaskwarriorClient {
         Ok(first)
     }
 
+    /// Read a task back after writing it, once more after a short pause if the first read
+    /// fails: a lookup right after a write (a busy database, a slow hook) can fail transiently.
+    pub(super) fn read_back(&self, key: &str) -> Result<Option<TwTask>, Error> {
+        self.fetch_task(key).or_else(|_| {
+            std::thread::sleep(READ_BACK_PAUSE);
+            self.fetch_task(key)
+        })
+    }
+
+    /// The task a failed write targeted (`key`), read again so the write can be judged.
+    pub(super) fn read_back_after(&self, key: &str, failed: &FailedExit) -> Result<TwTask, Error> {
+        match self.read_back(key) {
+            Ok(Some(task)) => Ok(task),
+            Ok(None) => Err(failed.uncertain("the task could not be found afterwards")),
+            Err(err) => Err(failed.uncertain(&format!(
+                "the task could not be read back afterwards ({err})"
+            ))),
+        }
+    }
+
+    /// Decide a primary write whose `task` process exited non-zero, from the task itself:
+    /// `Ok` with the warning to show (and the task read back, for a targeted write) when the
+    /// change is there, `CommandFailed` when it is not, `UnknownWrite` when that is unclear.
+    fn confirm_failed_write(
+        &self,
+        op: &Operation,
+        prior: Option<&TwTask>,
+        uuid: Option<&str>,
+        failed: &FailedExit,
+    ) -> Result<(String, Option<TwTask>), Error> {
+        let Some(prior) = prior else {
+            // A creation: Taskwarrior printed the new task's receipt before it failed.
+            let uuid =
+                uuid.ok_or_else(|| failed.uncertain("the new task could not be identified"))?;
+            self.read_back_after(uuid, failed)?;
+            return Ok((failed.saved_warning(), None));
+        };
+        let after = self.read_back_after(&prior.uuid, failed)?;
+        let warning = match effects::verify_write(op, prior, &after) {
+            WriteVerdict::Applied => failed.saved_warning(),
+            WriteVerdict::AlreadyInPlace => failed.unchanged_warning(),
+            WriteVerdict::NotApplied => return Err(failed.rejected()),
+            WriteVerdict::Unknown(why) => return Err(failed.uncertain(why)),
+        };
+        Ok((warning, Some(after)))
+    }
+
     fn write_item(&self, op: &Operation, prior: Option<TwTask>) -> Result<CommittedItem, Error> {
         let receipt = self.apply_operation(op)?;
+        // A non-zero exit is not a rejection until the task says so: Taskwarrior also exits
+        // non-zero when a hook fails after the change was saved.
+        let (exit_warning, mut checked_after) = match &receipt.failed {
+            Some(failed) => {
+                let (warning, after) =
+                    self.confirm_failed_write(op, prior.as_ref(), receipt.uuid.as_deref(), failed)?;
+                (Some(warning), after)
+            }
+            None => (None, None),
+        };
         let command = receipt.command;
         let mut item = CommittedItem {
             kind: op.kind(),
@@ -286,6 +348,9 @@ impl TaskwarriorClient {
                 follow_up_notes: Vec::new(),
             })),
         };
+        if let Some(warning) = exit_warning {
+            item.warn(&warning);
+        }
         let Some(uuid) = item.uuid.clone() else {
             item.undo.as_mut().unwrap().follow_up_notes =
                 vec![AnnotationOutcome::MissingUuid; op.follow_up_notes().len()];
@@ -295,11 +360,17 @@ impl TaskwarriorClient {
             return Ok(item);
         };
         let mut unknown_follow_up_notes = Vec::new();
-        for note in op.follow_up_notes() {
+        // Notes whose `task` exited non-zero: decided below from the task read back.
+        let mut unconfirmed_notes = Vec::new();
+        for (position, note) in op.follow_up_notes().iter().enumerate() {
             let outcome = match self.attach_note(&uuid, note) {
-                Ok(()) => {
+                Ok(None) => {
                     item.annotation.get_or_insert_with(|| note.clone());
                     AnnotationOutcome::Applied
+                }
+                Ok(Some(failed)) => {
+                    unconfirmed_notes.push((position, note.as_str(), failed));
+                    AnnotationOutcome::Unknown
                 }
                 Err(Error::UnknownWrite { .. }) => {
                     unknown_follow_up_notes.push(note.as_str());
@@ -317,8 +388,57 @@ impl TaskwarriorClient {
             };
             item.undo.as_mut().unwrap().follow_up_notes.push(outcome);
         }
+        if !op.follow_up_notes().is_empty() {
+            // The notes changed the task since it was last read.
+            checked_after = None;
+        }
+        let after = match checked_after {
+            Some(after) => Some(after),
+            None if prior.is_some() || !unconfirmed_notes.is_empty() => {
+                self.read_back(&uuid).ok().flatten()
+            }
+            None => None,
+        };
+        for (position, note, failed) in unconfirmed_notes {
+            let before = prior.as_ref().map_or(&[][..], |task| &task.annotations);
+            let verdict = match &after {
+                // A new task: nobody else has had the chance to annotate it.
+                Some(after) if prior.is_none() => {
+                    if after.annotations.iter().any(|a| effects::has_text(a, note)) {
+                        WriteVerdict::Applied
+                    } else {
+                        WriteVerdict::NotApplied
+                    }
+                }
+                Some(after) => effects::verify_note(before, &after.annotations, note),
+                None => WriteVerdict::Unknown("the task could not be read back"),
+            };
+            let outcome = match verdict {
+                WriteVerdict::Applied | WriteVerdict::AlreadyInPlace => {
+                    item.annotation.get_or_insert_with(|| note.to_owned());
+                    item.warn(&failed.saved_warning());
+                    AnnotationOutcome::Applied
+                }
+                WriteVerdict::NotApplied => {
+                    item.warn(&format!(
+                        "Change applied but Taskwarrior could not save an additional annotation ({})",
+                        failed.summary()
+                    ));
+                    AnnotationOutcome::Rejected
+                }
+                WriteVerdict::Unknown(_) => {
+                    unknown_follow_up_notes.push(note);
+                    item.warn(&format!(
+                        "Change applied. Check whether Taskwarrior saved the additional annotation ({})",
+                        failed.summary()
+                    ));
+                    AnnotationOutcome::Unknown
+                }
+            };
+            item.undo.as_mut().unwrap().follow_up_notes[position] = outcome;
+        }
         if let Some(prior) = prior {
-            if let Ok(Some(after)) = self.fetch_task(&uuid) {
+            if let Some(after) = after {
                 item.description.clone_from(&after.description);
                 let mut steps = effects::changes(op, &prior, &after, item.annotation.as_deref());
                 let had_unavailable = steps.contains(&UndoStep::Unavailable);
@@ -352,7 +472,26 @@ impl TaskwarriorClient {
         if uuids.is_empty() {
             return;
         }
-        let rows = self.fetch_by_uuids(&uuids).unwrap_or_default();
+        let rows = self.fetch_by_uuids(&uuids).or_else(|_| {
+            std::thread::sleep(READ_BACK_PAUSE);
+            self.fetch_by_uuids(&uuids)
+        });
+        let rows: HashMap<String, ExportedTask> = match rows {
+            Ok(rows) => rows,
+            Err(err) => {
+                // Not the same as a missing task: the task is probably there, but unverified.
+                let message = format!(
+                    "Could not verify the created task: reading it back from Taskwarrior failed twice ({}). Undo is unavailable",
+                    crate::taskwarrior::clean_task_text(&err.to_string())
+                );
+                for item in items.iter_mut().filter(is_create) {
+                    if item.uuid.is_some() {
+                        item.unavailable(&message);
+                    }
+                }
+                return;
+            }
+        };
         for item in items.iter_mut().filter(is_create) {
             let Some(uuid) = &item.uuid else { continue };
             if let Some(row) = rows.get(&uuid.to_ascii_lowercase()) {
@@ -367,7 +506,7 @@ impl TaskwarriorClient {
                 });
             } else {
                 item.unavailable(
-                    "Could not verify the created task or look up its ID. Undo is unavailable",
+                    "Could not verify the created task: Taskwarrior did not list it afterwards. Undo is unavailable",
                 );
             }
         }
@@ -408,6 +547,9 @@ impl TaskwarriorClient {
 impl CommittedItem {
     fn warn(&mut self, message: &str) {
         let warning = self.warning.get_or_insert_with(String::new);
+        if warning.contains(message) {
+            return;
+        }
         if !warning.is_empty() {
             warning.push_str(". ");
         }
