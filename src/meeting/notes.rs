@@ -173,6 +173,58 @@ pub(super) fn render_note(record: &MeetingRecord, view: NoteView) -> String {
     out
 }
 
+/// A copy of the note to share: no meeting ID, warnings or task numbers, the transcript and
+/// bookmarks only when `view` asks for them, and each of `homes` (the home folder as given and as
+/// resolved) shown as `~`.
+pub(super) fn render_share_copy(
+    record: &MeetingRecord,
+    view: NoteView,
+    homes: &[PathBuf],
+) -> String {
+    let mut note = render_note(record, NoteView { own: false, ..view });
+    for home in homes {
+        if let Some(home) = home
+            .to_str()
+            .map(|h| h.trim_end_matches('/'))
+            .filter(|h| !h.is_empty())
+        {
+            note = hide_home(&note, home);
+        }
+    }
+    note
+}
+
+/// `text` with every path in `home` written from `~`. A path that only contains `home`
+/// (`/data/home/ana`) or a longer name that starts like it (`/home/anabel`) is left alone.
+fn hide_home(text: &str, home: &str) -> String {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(home) {
+        let after = &rest[at + home.len()..];
+        let starts_path = out
+            .chars()
+            .chain(rest[..at].chars())
+            .next_back()
+            .is_none_or(|c| !in_name(c));
+        let ends_name = after.chars().next().is_none_or(|c| c == '/' || !in_name(c));
+        out.push_str(&rest[..at]);
+        out.push_str(if starts_path && ends_name { "~" } else { home });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `text` starts like a meeting's own note: its third line is the generated header with a
+/// meeting ID.
+pub(super) fn is_own_note(text: &str) -> bool {
+    text.lines().nth(2).is_some_and(|line| {
+        let line = line.trim_end_matches('\r');
+        line.starts_with("_Date: ") && line.ends_with('_') && line.contains(" · ID: ")
+    })
+}
+
 /// One section as [`render_note`] shows it, heading included; empty when it has no content.
 pub(super) fn render_section(
     record: &MeetingRecord,

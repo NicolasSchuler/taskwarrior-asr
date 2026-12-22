@@ -956,3 +956,104 @@ async fn one_section_is_written_again_and_every_other_byte_of_the_note_stays() {
         note.replace("- Who hosts?\n", "- Something else?\n")
     );
 }
+
+#[tokio::test]
+async fn a_shareable_copy_is_printed_or_written_locally_and_never_replaces_a_note() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    let env = meeting_environment(&llm);
+    let data = env.repo.join("data.csv");
+    answer_meeting(
+        &llm,
+        json!({
+            "title": "Design discussion",
+            "summary": format!("The numbers are in {}.", data.display()),
+            "key_decisions": ["Ship on Friday"],
+            "items": [{"kind": "todo", "description": "Schedule the next meeting"}]
+        }),
+    )
+    .await;
+    let first = json_result(
+        env.cmd()
+            .args(["meeting", "--transcript", "notes.txt", "--yes", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let id = first["meeting"]["id"].as_str().unwrap().to_string();
+    let own_path = first["markdown_path"].as_str().unwrap().to_string();
+    let own = fs::read_to_string(&own_path).unwrap();
+
+    let printed = env.cmd().args(["meeting", "share", &id]).output().unwrap();
+    assert!(printed.status.success(), "{}", stderr(&printed));
+    let copy = String::from_utf8(printed.stdout).unwrap();
+    assert!(copy.starts_with("# Design discussion\n"), "{copy}");
+    assert!(copy.contains("The numbers are in ~/"), "{copy}");
+    assert!(
+        copy.contains("- [ ] Schedule the next meeting · saved as a task\n"),
+        "{copy}"
+    );
+    for private in [
+        id.as_str(),
+        "## Transcript",
+        "Schedule the next meeting.\n",
+        "task 1",
+    ] {
+        assert!(!copy.contains(private), "{private} in {copy}");
+    }
+
+    // Writing a file asks first; without a terminal that needs --yes.
+    let shared = env.repo.join("shared.md");
+    let refused = env
+        .cmd()
+        .args(["meeting", "share", &id, "-o", "shared.md"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("pass --yes"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!shared.exists());
+    let written = env
+        .cmd()
+        .args(["meeting", "share", &id, "-o", "shared.md", "--yes"])
+        .output()
+        .unwrap();
+    assert!(written.status.success(), "{}", stderr(&written));
+    assert_eq!(fs::read_to_string(&shared).unwrap(), copy);
+    let json = json_result(
+        env.cmd()
+            .args(["meeting", "share", &id, "--transcript", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(json["path"].is_null(), "{json}");
+    assert!(
+        json["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("## Transcript\n\nSchedule the next meeting.\n"),
+        "{json}"
+    );
+
+    // Neither the meeting's own note nor a copy of one is replaced.
+    let elsewhere = env.repo.join("copy-of-note.md");
+    fs::write(&elsewhere, &own).unwrap();
+    for target in [own_path.as_str(), elsewhere.to_str().unwrap()] {
+        let out = env
+            .cmd()
+            .args(["meeting", "share", &id, "-o", target, "--yes"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{target}");
+        assert!(
+            stderr(&out).contains("refusing to replace a meeting's own note"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), own);
+    }
+}

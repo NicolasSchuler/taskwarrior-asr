@@ -30,7 +30,7 @@ Your vocabulary includes the spellings you [remembered](capture.md#remember-corr
 
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 
-Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `standup`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries, listing, showing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
+Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `standup`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries, listing, showing, sharing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
 
 ### Current limits
 
@@ -62,6 +62,8 @@ Check these two [repository settings](projects.md#per-repository-settings) befor
 
 - `sync_markdown` writes a brief with ready tasks and recent findings. It may include annotations with your original words. Changes through MCP can update the file. Undo refreshes only the current directory’s file.
 - `meetings_dir` stores summaries with full transcripts.
+
+To pass a meeting's notes on, use [`meeting share`](meetings.md#share-a-meeting) instead of the note itself: its copy leaves out the transcript, bookmarks, meeting ID, warnings and task numbers unless you ask for them, and shows your home folder as `~`. It only prints or writes a local file.
 
 New files follow your process umask. Replacing an existing file preserves its Unix permission bits. For example, if both paths are under `.taskvoice/`, add this line to the repository’s `.gitignore` before staging the files.
 

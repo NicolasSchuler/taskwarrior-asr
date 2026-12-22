@@ -1824,3 +1824,64 @@ fn saving_tasks_updates_only_the_actions_of_the_note_and_keeps_the_users_edits()
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), renamed);
 }
+
+#[test]
+fn a_shareable_copy_leaves_out_what_is_private_unless_asked() {
+    use crate::domain::CommittedKind;
+    let mut rec = record_with_actions();
+    rec.attendees = vec!["Ana".into()];
+    rec.warning = Some("Taskwarrior workspace data was incomplete".into());
+    rec.transcript = "[00:00] Ana: the draft is in /home/ana/private/draft.pdf".into();
+    rec.bookmarks = vec![MeetingBookmark {
+        offset_secs: 61.0,
+        note: Some("Budget talk".into()),
+    }];
+    rec.saved_tasks = vec![saved(CommittedKind::Todo, 12, "Send the draft")];
+    if let Some(analysis) = rec.analysis.as_mut() {
+        analysis.summary =
+            "The draft is in /home/ana/private/draft.pdf, not /home/anabel or /data/home/ana."
+                .into();
+    }
+    let home = [std::path::PathBuf::from("/home/ana")];
+    let view = |transcript, bookmarks| super::notes::NoteView {
+        transcript,
+        bookmarks,
+        own: false,
+    };
+
+    let copy = super::notes::render_share_copy(&rec, view(false, false), &home);
+    assert!(copy.starts_with("# "), "{copy}");
+    assert!(copy.contains("Attendees: Ana"), "{copy}");
+    for private in [
+        rec.id.as_str(),
+        "ID:",
+        "incomplete",
+        "task 12",
+        "/home/ana/",
+        "## Transcript",
+        "## Bookmarks",
+        "Budget talk",
+    ] {
+        assert!(!copy.contains(private), "{private} in {copy}");
+    }
+    assert!(
+        copy.contains("The draft is in ~/private/draft.pdf, not /home/anabel or /data/home/ana."),
+        "{copy}"
+    );
+    assert!(copy.contains("Send the  draft · saved as a task"), "{copy}");
+    assert!(!super::notes::is_own_note(&copy));
+    assert!(super::notes::is_own_note(&render_meeting_markdown(
+        &rec, false
+    )));
+
+    let full = super::notes::render_share_copy(&rec, view(true, true), &home);
+    assert!(
+        full.contains("## Bookmarks\n\n- `[01:01]` Budget talk\n"),
+        "{full}"
+    );
+    assert!(
+        full.contains("## Transcript\n\n[00:00] Ana: the draft is in ~/private/draft.pdf\n"),
+        "{full}"
+    );
+    assert!(!full.contains(rec.id.as_str()), "{full}");
+}

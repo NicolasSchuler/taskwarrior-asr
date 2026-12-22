@@ -1,6 +1,6 @@
 //! Meeting mode (`taskvoice meeting`, alias `meet`): record or ingest a long conversation,
 //! transcribe it in chunks, have the LLM summarize it and propose tasks, write a Markdown note,
-//! and commit the reviewed tasks. Also `meeting list | show | reprocess | delete`.
+//! and commit the reviewed tasks. Also `meeting list | show | reprocess | share | delete`.
 //!
 //! Each meeting is a session directory `meeting_sessions/<id>/` in the state directory, owned by
 //! the [`store`] submodule, which sits below the workflows so commit, retry, MCP and the views
@@ -43,7 +43,7 @@ use live::{
     LiveRecordingResult, LiveScreen, run_live_meeting_recording_loop, spawn_live_chunk_pipeline,
 };
 pub use notes::{render_meeting_markdown, resolve_meetings_output_dir};
-use queries::{run_meeting_delete, run_meeting_list, run_meeting_show};
+use queries::{run_meeting_delete, run_meeting_list, run_meeting_share, run_meeting_show};
 use sections::NoteSection;
 use store::{
     AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingProgress, MeetingRecord, MeetingStatus,
@@ -98,6 +98,7 @@ pub async fn run_meeting_command(
         Some(MeetingCommand::Reprocess(re_args)) => {
             run_meeting_reprocess(request, output, re_args).await
         }
+        Some(MeetingCommand::Share(share_args)) => run_meeting_share(request, output, share_args),
         Some(MeetingCommand::Delete(del_args)) => run_meeting_delete(request, output, del_args),
         None => run_meeting_capture_flow(request, output, args).await,
     }

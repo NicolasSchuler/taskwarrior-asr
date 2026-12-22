@@ -191,6 +191,17 @@ taskvoice meeting reprocess MEETING_ID --section decisions
 
 Taskvoice refuses, before it asks the LLM, when the section is no longer clear: the header no longer names the meeting, the heading appears twice, or a section that had content has lost its heading. It also refuses while audio is untranscribed, before the meeting has a summary, and with `-p` or `--no-project`, because those would change the other sections or the header. If the LLM fails, nothing changes. The JSON output adds `section`.
 
+### Share a meeting
+
+`share` prints a copy of the note that you can pass on. It leaves out the transcript, the bookmarks with the notes you typed, the meeting ID, warnings and task numbers ("saved as a task"), and shows your home folder as `~` wherever a path mentions it. `--transcript` and `--bookmarks` put those parts back. Nothing is sent anywhere: the copy goes to stdout or to a local file.
+
+```bash
+taskvoice meeting share MEETING_ID
+taskvoice meeting share MEETING_ID -o weekly-sync-shared.md
+```
+
+With `-o`, taskvoice first shows the exact text it will write and asks before writing; without a terminal, pass `--yes`. It never replaces the meeting's own note or another file that starts with a meeting's header. Read the copy before you send it: summaries and actions can still quote what was said, and paths outside your home folder stay as they are.
+
 ### Change a meeting’s project
 
 1. Check `taskvoice meeting list --all` and copy the full `MEETING_ID`. With all projects in view, `latest` could select a different meeting.

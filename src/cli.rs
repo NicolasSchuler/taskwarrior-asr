@@ -51,9 +51,10 @@ Examples:
   taskvoice meeting list
   taskvoice meeting show latest
   taskvoice meeting reprocess latest --yes
+  taskvoice meeting share latest -o notes.md
 
 The options above are for recording or processing a new meeting; options of `list`, `show`,
-`reprocess` and `delete` go after the subcommand (`taskvoice meeting list --all`).";
+`reprocess`, `share` and `delete` go after the subcommand (`taskvoice meeting list --all`).";
 
 const TEXT_EXAMPLES: &str = "\
 Examples:
@@ -489,7 +490,10 @@ impl Command {
                 None => CommandPolicy::CAPTURE,
                 Some(MeetingCommand::Reprocess(_)) => CommandPolicy::REPROCESS,
                 Some(
-                    MeetingCommand::List(_) | MeetingCommand::Show(_) | MeetingCommand::Delete(_),
+                    MeetingCommand::List(_)
+                    | MeetingCommand::Show(_)
+                    | MeetingCommand::Share(_)
+                    | MeetingCommand::Delete(_),
                 ) => CommandPolicy::WATCHED,
             },
             Self::Retry(args) if args.list || args.drop => CommandPolicy::WATCHED,
@@ -613,6 +617,11 @@ pub enum MeetingCommand {
     /// Re-run ASR on any failed/untranscribed chunks and re-summarize a saved meeting session.
     Reprocess(MeetingReprocessArgs),
 
+    /// Print a copy of a meeting's note to share, or write it to a local file. It leaves out the
+    /// transcript, bookmarks, meeting ID, warnings and task numbers, and shows your home folder as
+    /// `~`.
+    Share(MeetingShareArgs),
+
     /// Delete a saved meeting session (and its stored audio chunks, if any).
     #[command(visible_alias = "rm")]
     Delete(MeetingDeleteArgs),
@@ -707,6 +716,30 @@ pub enum MeetingSection {
     Actions,
     /// The open questions.
     Questions,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingShareArgs {
+    /// Meeting ID, unique ID prefix, or `latest` (defaults to `latest`).
+    #[arg(default_value = "latest")]
+    pub id: String,
+
+    /// Search across all projects instead of scoping to the active repository.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Write the copy to this file instead of printing it. Shows the exact text first and asks
+    /// (without a terminal, pass `--yes`). Never replaces a meeting's own note.
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Include the transcript.
+    #[arg(long)]
+    pub transcript: bool,
+
+    /// Include the bookmarks and the notes typed with them.
+    #[arg(long)]
+    pub bookmarks: bool,
 }
 
 #[derive(Debug, Args)]

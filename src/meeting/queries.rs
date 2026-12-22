@@ -1,15 +1,21 @@
-//! Terminal and JSON interfaces for listing, showing and deleting meetings.
+//! Terminal and JSON interfaces for listing, showing, sharing and deleting meetings.
+use anyhow::{Context, bail};
 use serde_json::json;
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
-use super::notes::delete_session;
+use super::MeetingRecord;
+use super::notes::{NoteView, absolutize_path, delete_session, is_own_note, render_share_copy};
 use super::presentation::render_meetings_table;
 use super::store::{MeetingScan, lock_selected, scan_meetings};
 use super::{load_meeting_session_scoped, render_meeting_markdown};
 use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest};
-use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShowArgs};
+use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShareArgs, MeetingShowArgs};
+use crate::config::{display_path, home_dir};
 use crate::context::resolve_context;
+use crate::state::write_file_atomic_preserving_mode;
 use crate::ui::views::render_markdown_answer;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -113,6 +119,142 @@ pub(super) fn run_meeting_show(
             "{}",
             render_markdown_answer(&md, scope, true)
         )?;
+    }
+    Ok(())
+}
+
+pub(super) fn run_meeting_share(
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
+    args: &MeetingShareArgs,
+) -> anyhow::Result<()> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
+    let scope_project = ctx.query_scope(args.all)?.project();
+    let record = load_meeting_session_scoped(state_dir, &args.id, scope_project)?;
+    let view = NoteView {
+        transcript: args.transcript,
+        bookmarks: args.bookmarks,
+        own: false,
+    };
+    // The longer, resolved form first, so a path given that way is not cut short.
+    let homes: Vec<PathBuf> = home_dir()
+        .ok()
+        .map(|home| {
+            let resolved = home.canonicalize().ok().filter(|r| *r != home);
+            resolved.into_iter().chain([home]).collect()
+        })
+        .unwrap_or_default();
+    let copy = render_share_copy(&record, view, &homes);
+    let id = &record.id;
+
+    let Some(output_path) = args.output.as_deref() else {
+        if mode.json {
+            let doc = json!({ "id": id, "markdown": copy, "path": null });
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string_pretty(&doc)?
+            )?;
+        } else {
+            write!(io::stdout().lock(), "{copy}")?;
+        }
+        return Ok(());
+    };
+    let target = absolutize_path(output_path, cwd);
+    check_share_target(&record, &target)?;
+    if !mode.yes {
+        if !ui.can_prompt || mode.json {
+            return Err(crate::application::ConfirmationRequired(format!(
+                "refusing to write the shareable copy of meeting `{id}` without confirmation in non-interactive mode (pass --yes, or leave out -o to print it)"
+            ))
+            .into());
+        }
+        let rule = style::dim(ui.color, &"─".repeat(40));
+        let mut err = io::stderr().lock();
+        writeln!(
+            err,
+            "Shareable copy of meeting `{id}`, exactly as it will be written:\n{rule}"
+        )?;
+        write!(err, "{copy}")?;
+        if !copy.ends_with('\n') {
+            writeln!(err)?;
+        }
+        write!(
+            err,
+            "{rule}\nWrite it to {}? [y/N]: ",
+            display_path(&target)
+        )?;
+        err.flush()?;
+        drop(err);
+        let answer = crate::ui::input::read_prompt_line()?;
+        let answer = answer.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            eprintln!(
+                "{}",
+                style::dim(ui.color, "Cancelled. Nothing was written.")
+            );
+            return Ok(());
+        }
+    }
+    if crate::shutdown::termination_requested() {
+        return Ok(());
+    }
+    write_file_atomic_preserving_mode(&target, copy.as_bytes(), false)
+        .with_context(|| format!("could not write the shareable copy of meeting `{id}`"))?;
+    if mode.json {
+        let doc = json!({ "id": id, "markdown": copy, "path": target });
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&doc)?
+        )?;
+    } else {
+        writeln!(
+            io::stdout().lock(),
+            "{} Wrote the shareable copy of meeting {id} to {}",
+            style::green(ui.stdout_color, "✓"),
+            display_path(&target)
+        )?;
+    }
+    Ok(())
+}
+
+/// Refuse a target that is not a plain file to replace: a directory, a symbolic link, the
+/// meeting's own note, or any file that starts like a meeting's own note.
+fn check_share_target(record: &MeetingRecord, target: &Path) -> anyhow::Result<()> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("could not check the file for the shareable copy"),
+    };
+    if meta.is_symlink() {
+        bail!("refusing to write the shareable copy through a symbolic link; choose another file");
+    }
+    if !meta.is_file() {
+        bail!("the path for the shareable copy is not a file; choose a file name");
+    }
+    let canonical = target.canonicalize()?;
+    let own_note = record
+        .markdown_path
+        .as_deref()
+        .and_then(|p| p.canonicalize().ok())
+        .is_some_and(|p| p == canonical);
+    let mut head = String::new();
+    fs::File::open(target)
+        .and_then(|f| f.take(64 * 1024).read_to_string(&mut head))
+        .ok();
+    if own_note || is_own_note(&head) {
+        bail!(
+            "refusing to replace a meeting's own note with a shareable copy; choose another file"
+        );
     }
     Ok(())
 }

@@ -1110,3 +1110,68 @@ fn question_mark_shows_the_review_keys_and_the_next_key_only_closes_them() {
     assert!(term.wait_exit().success());
     assert_eq!(env.export().len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shareable_copy_is_shown_before_it_is_written_and_only_y_writes_it() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": serde_json::json!({
+                    "title": "Design discussion",
+                    "summary": "We will meet next week.",
+                    "key_decisions": ["Ship the parser first"]
+                }).to_string()}}]
+            })),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
+    tokio::task::block_in_place(|| {
+        let made = env
+            .cmd()
+            .args([
+                "meeting",
+                "--transcript",
+                "notes.txt",
+                "--no-tasks",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let made: serde_json::Value = serde_json::from_slice(&made.stdout).unwrap();
+        let id = made["meeting"]["id"].as_str().unwrap();
+        let shared = env.repo.join("shared.md");
+        let args = ["meeting", "share", "latest", "-o", "shared.md"];
+        for (answer, writes) in [(&b"n\n"[..], false), (&b"y\n"[..], true)] {
+            let mut term = Terminal::launch(env.cmd().args(args));
+            let frame = term.wait_until("[y/N]");
+            assert!(
+                frame.contains("exactly as it will be written")
+                    && frame.contains("Ship the parser first")
+                    && frame.contains("Write it to ")
+                    && frame.contains("paper-ablation/shared.md? [y/N]"),
+                "{frame}"
+            );
+            let preview = &frame[frame.find("# Design discussion").expect("preview")..];
+            assert!(!preview.contains(id), "{preview}");
+            term.master().write_all(answer).unwrap();
+            assert!(term.wait_exit().success());
+            assert_eq!(shared.exists(), writes, "{answer:?}");
+        }
+        assert!(
+            std::fs::read_to_string(&shared)
+                .unwrap()
+                .contains("- Ship the parser first\n")
+        );
+        std::fs::remove_file(&shared).unwrap();
+        assert_ends_when_the_terminal_closes(&env, &args, "[y/N]");
+        assert!(!shared.exists());
+    });
+}
