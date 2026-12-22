@@ -541,9 +541,11 @@ fn add_to_file(
             let mut backup_note = String::new();
             if !text.is_empty() {
                 let backup = backup_path(&target);
-                fs::write(&backup, &text).with_context(|| {
-                    format!("could not back up {}; nothing changed", path.display())
-                })?;
+                // Owner-only from the start: the settings can hold other servers' keys.
+                crate::state::write_private_file_atomic(&backup, text.as_bytes(), true)
+                    .with_context(|| {
+                        format!("could not back up {}; nothing changed", path.display())
+                    })?;
                 backup_note = format!(" (the previous version is in {})", display_path(&backup));
             }
             crate::state::write_file_atomic_preserving_mode(&target, updated.as_bytes(), false)
@@ -741,6 +743,15 @@ mod tests {
             typed_stdio_entry("/opt/tv/bin/taskvoice")
         );
         assert_eq!(fs::read_to_string(backup_path(&cursor)).unwrap(), original);
+        // Settings files can hold other servers' keys: the copy is private whatever the original is.
+        assert_eq!(
+            fs::metadata(backup_path(&cursor))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         assert_eq!(
             fs::metadata(&cursor).unwrap().permissions().mode() & 0o777,
             0o640
