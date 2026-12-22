@@ -1,13 +1,18 @@
 //! `taskvoice doctor`: a checklist that exercises each dependency the way a capture would and
 //! says what to change when one fails. The rows are the configuration, the Taskwarrior binary
 //! and data store, the microphone, the ASR endpoint, the LLM's JSON mode, captures waiting in
-//! `failed/`, the hotkey worker's last run, and the Kitty and MCP integrations.
+//! `failed/`, the hotkey worker's last run, and the Kitty and coding-agent integrations.
 //!
 //! The ASR and LLM checks send real requests with the configured model (a one-second silent WAV
 //! and a minimal JSON-mode chat request); the microphone check opens the input device unless
-//! `--skip-mic` is given. Doctor reads state but does not change it: no task is written and no
-//! file in the state directory is created or removed. The live checklist is drawn on stderr;
-//! the final table, or the `--json` report, goes to stdout.
+//! `--skip-mic` is given or voice capture is not set up. A server nobody configured (no `[asr]`
+//! or `[llm]` settings) is optional: it is still tried at its built-in address, and is marked
+//! as not set up rather than failed when nothing usable answers there. Only failures count
+//! against `doctor`; every failure and warning comes with a next step, listed under the table.
+//!
+//! Doctor reads state but does not change it: no task is written and no file in the state
+//! directory is created or removed. The live checklist is drawn on stderr; the final table and
+//! its next steps, or the `--json` report, go to stdout.
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -20,19 +25,20 @@ use serde::Serialize;
 use crate::asr::{AsrClient, AsrError};
 use crate::audio::{MicProbe, encode_mono_wav_i16, probe_microphone};
 use crate::config::{
-    AsrConfig, Config, ConfigSource, LlmConfig, is_valid_env_var_name, looks_like_literal_secret,
+    AsrConfig, CLEAR_ON_BLANK_ENV_VARS, Config, ConfigSource, ConfiguredServers, LlmConfig,
+    ProviderSection, SETTING_ENV_VARS, display_path, is_valid_env_var_name,
+    looks_like_literal_secret,
 };
 use crate::http::{ConnectFailure, diagnostic_origin};
-use crate::install::detect_integrations;
-use crate::kitty;
+use crate::install::IntegrationStatus;
 use crate::llm::{LlmClient, LlmError};
 use crate::poll_cancel_key;
 use crate::recovery::failed_captures_hint;
 use crate::recovery::store::count_failed_captures;
 use crate::taskwarrior::{FALLBACK_TASK_DIRS, TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::render_doctor_checks;
-use crate::ui::{TerminalGuard, UiContext};
+use crate::ui::views::{render_doctor_checks, wrap_words};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
 use crate::worker_log::{last_run_error, worker_log_path};
 
 /// Row names, in the order the rows appear (also the `name` of each check in `--json`).
@@ -59,16 +65,30 @@ const QUIET_MIC_RMS: f32 = 0.001;
 #[derive(Debug, Clone)]
 pub struct DoctorOptions {
     pub skip_mic: bool,
+    /// Leave the speech-to-text server alone (`--skip-asr`).
+    pub skip_asr: bool,
+    /// Leave the language model alone (`--skip-llm`).
+    pub skip_llm: bool,
     /// The Taskwarrior client to check; `None` uses [`TaskwarriorClient::default`].
     pub taskwarrior: Option<TaskwarriorClient>,
     /// Where the configuration was loaded from.
     pub config_source: ConfigSource,
-    /// Warnings from loading the configuration and the repository's `.taskvoice.toml`. `doctor`
-    /// shows them in its configuration row, so the caller must not print them as well.
+    /// Warnings from loading the configuration (the file and the `TASKVOICE_*` variables).
+    /// `doctor` shows them in its configuration row, so the caller must not print them as well;
+    /// the same holds for the two lists below.
     pub config_warnings: Vec<String>,
-    /// Names of the `TASKVOICE_*` environment variables in effect (see
+    /// Problems with the repository's `.taskvoice.toml`.
+    pub repository_warnings: Vec<String>,
+    /// One notice per repository whose instructions or vocabulary are left out of model
+    /// requests until approved with `taskvoice trust`.
+    pub unapproved_repository_text: Vec<String>,
+    /// Names of the `TASKVOICE_*` environment variables that override a setting (see
     /// [`taskvoice_env_overrides`]).
     pub env_overrides: Vec<String>,
+    /// Which servers the configuration sets up; a server nobody set up is optional.
+    pub configured: ConfiguredServers,
+    /// Which integrations are set up (see [`crate::install::detect_integrations`]).
+    pub integrations: IntegrationStatus,
     pub state_dir: PathBuf,
 }
 
@@ -81,6 +101,17 @@ pub enum CheckStatus {
     Pass,
     Warn,
     Fail,
+    /// Not checked: skipped by a flag, or a part the user has not set up.
+    Skip,
+}
+
+/// What to do about one problem: a line of advice and, when one command does it, that command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NextStep {
+    pub text: String,
+    /// The command to run. UPPERCASE words stand for values only the user knows (for example
+    /// `taskvoice config set asr.base_url ADDRESS`).
+    pub command: Option<String>,
 }
 
 /// One row of the report, as printed by `doctor --json`.
@@ -88,15 +119,39 @@ pub enum CheckStatus {
 pub struct DoctorCheckResult {
     /// The row name (one of the `*_ROW` constants).
     pub name: String,
-    /// `pass`, `warn` or `fail`.
+    /// `pass`, `warn`, `fail` or `skip`.
     pub status: CheckStatus,
+    /// What the check found and, for a problem, what to change.
     pub detail: String,
+    /// Whether this part belongs to the user's setup: false for a server nobody configured, the
+    /// microphone without voice capture, and the optional rows (captures to retry, hotkey
+    /// worker, integrations).
+    pub required: bool,
+    /// What to do about each problem this row found; empty when there is none.
+    pub next_steps: Vec<NextStep>,
+    /// The detail as the table shows it, without the advice the next steps repeat.
+    #[serde(skip)]
+    pub summary: String,
+}
+
+impl DoctorCheckResult {
+    /// A row with `detail` and nothing to do.
+    pub fn new(name: &str, status: CheckStatus, detail: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            status,
+            detail: detail.to_string(),
+            required: false,
+            next_steps: Vec::new(),
+            summary: detail.to_string(),
+        }
+    }
 }
 
 /// The finished checklist, printed as JSON by `doctor --json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
-    /// True when no check failed; warnings do not count as failures.
+    /// True when no check failed; warnings and skipped checks do not count as failures.
     pub all_passed: bool,
     pub checks: Vec<DoctorCheckResult>,
 }
@@ -129,25 +184,72 @@ impl DoctorReport {
     }
 }
 
-/// Names (never values) of active `TASKVOICE_*` overrides among `vars`, sorted.
-/// Includes the three variables whose blank value deliberately clears a config setting.
+/// A finished check, before it is written into its row.
+#[derive(Debug)]
+struct Verdict {
+    status: CheckStatus,
+    summary: String,
+    /// Advice that belongs in the detail after the summary (`summary — advice`).
+    advice: Vec<String>,
+    steps: Vec<NextStep>,
+}
+
+impl Verdict {
+    fn new(status: CheckStatus, summary: impl Into<String>) -> Self {
+        Self {
+            status,
+            summary: summary.into(),
+            advice: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
+
+    fn skip(summary: impl Into<String>) -> Self {
+        Self::new(CheckStatus::Skip, summary)
+    }
+
+    /// Add a next step whose advice the summary does not give yet.
+    fn fix(mut self, text: impl Into<String>, command: Option<String>) -> Self {
+        let text = text.into();
+        self.advice.push(text.clone());
+        self.steps.push(NextStep { text, command });
+        self
+    }
+
+    /// Add a next step for advice the summary already gives.
+    fn step(mut self, text: impl Into<String>, command: Option<String>) -> Self {
+        self.steps.push(NextStep {
+            text: text.into(),
+            command,
+        });
+        self
+    }
+
+    fn detail(&self) -> String {
+        if self.advice.is_empty() {
+            self.summary.clone()
+        } else {
+            format!("{} — {}", self.summary, self.advice.join("; "))
+        }
+    }
+}
+
+/// Names (never values) of the `TASKVOICE_*` variables among `vars` that override a setting,
+/// sorted. A blank value counts only for the three variables whose blank value deliberately
+/// clears a setting. Variables that choose files or switch `doctor`'s own checks (such as
+/// `TASKVOICE_CONFIG` or `TASKVOICE_DOCTOR_SKIP_MIC`) are not overrides.
 pub fn taskvoice_env_overrides(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<String> {
-    const CLEAR_ON_BLANK: &[&str] = &[
-        "TASKVOICE_INBOX_TAG",
-        "TASKVOICE_LLM_INSTRUCTIONS",
-        "TASKVOICE_MEETING_DIR",
-    ];
     let mut names: Vec<String> = vars
         .into_iter()
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
-            if !name.starts_with("TASKVOICE_") {
+            if !SETTING_ENV_VARS.iter().any(|(_, var)| *var == name) {
                 return None;
             }
             let non_blank = !value.to_string_lossy().trim().is_empty();
-            (non_blank || CLEAR_ON_BLANK.contains(&name.as_str())).then_some(name)
+            (non_blank || CLEAR_ON_BLANK_ENV_VARS.contains(&name.as_str())).then_some(name)
         })
         .collect();
     names.sort();
@@ -155,43 +257,76 @@ pub fn taskvoice_env_overrides(
     names
 }
 
+/// The failure for a server whose key variable is missing, before anything is sent.
 fn check_missing_api_key_env(
+    section: ProviderSection,
     resolved_key: Option<String>,
     api_key_env: Option<&str>,
-) -> Option<String> {
+) -> Option<Verdict> {
     if resolved_key.is_some() {
         return None;
     }
     let env_name = api_key_env.map(str::trim).filter(|s| !s.is_empty())?;
+    let key = section.key();
     if !is_valid_env_var_name(env_name) {
         return Some(
-            "api_key_env is not a valid environment variable name — move a literal key to api_key or run `taskvoice init`"
-                .into(),
+            Verdict::new(
+                CheckStatus::Fail,
+                format!("`{key}.api_key_env` is not a valid environment variable name"),
+            )
+            .fix(
+                format!(
+                    "move a pasted key to `{key}.api_key`, or set `{key}.api_key_env` to the name of the variable that holds it"
+                ),
+                Some("taskvoice config edit".to_string()),
+            ),
         );
     }
     if looks_like_literal_secret(env_name) {
         return Some(
-            "the configured API key variable is unset. Check api_key_env or run `taskvoice init`"
-                .into(),
+            Verdict::new(
+                CheckStatus::Fail,
+                "the configured API key variable is unset",
+            )
+            .fix(
+                format!("check `{key}.api_key_env`, or run `taskvoice init`"),
+                Some("taskvoice config edit".to_string()),
+            ),
         );
     }
-    Some(format!(
-        "env var `{env_name}` is not set (export {env_name}=... or run `taskvoice init`)"
-    ))
+    Some(
+        Verdict::new(
+            CheckStatus::Fail,
+            format!("env var `{env_name}` is not set"),
+        )
+        .fix(
+            format!("export {env_name}=... in your shell profile, or run `taskvoice init`"),
+            Some("taskvoice init".to_string()),
+        ),
+    )
 }
 
 fn new_row(rows: &mut Vec<DoctorCheckResult>, label: &str) -> usize {
-    rows.push(DoctorCheckResult {
-        name: label.into(),
-        status: CheckStatus::Pending,
-        detail: "waiting…".into(),
-    });
+    rows.push(DoctorCheckResult::new(
+        label,
+        CheckStatus::Pending,
+        "waiting…",
+    ));
     rows.len() - 1
 }
 
-fn set_row(row: &mut DoctorCheckResult, (status, detail): (CheckStatus, String)) {
-    row.status = status;
-    row.detail = detail;
+fn set_running(row: &mut DoctorCheckResult, summary: String) {
+    row.status = CheckStatus::Running;
+    row.detail.clone_from(&summary);
+    row.summary = summary;
+}
+
+fn set_row(row: &mut DoctorCheckResult, verdict: Verdict, required: bool) {
+    row.status = verdict.status;
+    row.detail = verdict.detail();
+    row.summary = verdict.summary;
+    row.required = required;
+    row.next_steps = verdict.steps;
 }
 
 /// Run the live diagnostic checklist (`taskvoice doctor`) with an injectable Taskwarrior client
@@ -227,18 +362,10 @@ pub async fn run_doctor_with_options(
     let mut tick = 0usize;
 
     // Which configuration is in effect, and what was wrong with it.
-    set_row(
-        &mut rows[config_row],
-        configuration_check(
-            &opts.config_source,
-            &opts.config_warnings,
-            &opts.env_overrides,
-        ),
-    );
+    set_row(&mut rows[config_row], configuration_check(&opts), true);
 
     // Taskwarrior binary, version & rc/store readiness
-    rows[tw_row].status = CheckStatus::Running;
-    rows[tw_row].detail = "checking `task`…".into();
+    set_running(&mut rows[tw_row], "checking `task`…".into());
     let tw = opts.taskwarrior.unwrap_or_default();
     let Some(tw_check) = run_with_spinner(&mut renderer, &rows, &mut tick, ui, async {
         tokio::task::spawn_blocking(move || {
@@ -251,15 +378,46 @@ pub async fn run_doctor_with_options(
         cleanup_doctor(&mut renderer, &mut guard);
         anyhow::bail!("doctor cancelled");
     };
-    set_row(&mut rows[tw_row], taskwarrior_check(tw_check));
+    set_row(&mut rows[tw_row], taskwarrior_check(tw_check), true);
+
+    // Speech to text before the microphone: whether voice capture works decides whether the
+    // microphone matters.
+    let asr_verdict = if opts.skip_asr {
+        Verdict::skip("skipped (--skip-asr)")
+    } else {
+        set_running(
+            &mut rows[asr_row],
+            format!(
+                "transcribing a test clip via {}…",
+                diagnostic_origin(&cfg.asr.base_url)
+            ),
+        );
+        let asr_cfg = cfg.asr.clone();
+        let Some(verdict) = run_with_spinner(&mut renderer, &rows, &mut tick, ui, async move {
+            check_asr_server(asr_cfg).await
+        })
+        .await
+        else {
+            cleanup_doctor(&mut renderer, &mut guard);
+            anyhow::bail!("doctor cancelled");
+        };
+        unless_not_set_up(
+            verdict,
+            ProviderSection::Asr,
+            opts.configured.asr,
+            &cfg.asr.base_url,
+        )
+    };
+    let voice_set_up = opts.configured.asr || asr_verdict.status == CheckStatus::Pass;
+    set_row(&mut rows[asr_row], asr_verdict, opts.configured.asr);
 
     // Microphone capture & signal check
-    if opts.skip_mic {
-        rows[mic_row].status = CheckStatus::Warn;
-        rows[mic_row].detail = "skipped (--skip-mic)".into();
+    let mic_verdict = if !voice_set_up {
+        Verdict::skip("not checked: voice capture is not set up")
+    } else if opts.skip_mic {
+        Verdict::skip("skipped (--skip-mic)")
     } else {
-        rows[mic_row].status = CheckStatus::Running;
-        rows[mic_row].detail = "sampling microphone…".into();
+        set_running(&mut rows[mic_row], "sampling microphone…".into());
         let preferred_device = cfg.audio.device.clone();
         let Some(mic_res) = run_with_spinner(&mut renderer, &rows, &mut tick, ui, async move {
             tokio::task::spawn_blocking(move || {
@@ -272,96 +430,60 @@ pub async fn run_doctor_with_options(
             cleanup_doctor(&mut renderer, &mut guard);
             anyhow::bail!("doctor cancelled");
         };
-
-        set_row(
-            &mut rows[mic_row],
-            match mic_res {
-                Ok(Ok(probe)) => microphone_verdict(&probe, cfg!(target_os = "macos")),
-                Ok(Err(e)) => (CheckStatus::Fail, e.to_string()),
-                Err(e) => (CheckStatus::Fail, format!("mic probe panicked: {e}")),
-            },
-        );
-    }
-
-    // ASR: transcribe a short clip with the configured model, as a capture would.
-    rows[asr_row].status = CheckStatus::Running;
-    rows[asr_row].detail = format!(
-        "transcribing a test clip via {}…",
-        diagnostic_origin(&cfg.asr.base_url)
-    );
-    if let Some(env_err) =
-        check_missing_api_key_env(cfg.asr.resolve_api_key(), cfg.asr.api_key_env.as_deref())
-    {
-        set_row(&mut rows[asr_row], (CheckStatus::Fail, env_err));
-    } else {
-        let asr_cfg = cfg.asr.clone();
-        let Some(asr_res) = run_with_spinner(&mut renderer, &rows, &mut tick, ui, async move {
-            match AsrClient::new(asr_cfg.clone()) {
-                Ok(client) => check_asr(&client, &asr_cfg).await,
-                Err(e) => (CheckStatus::Fail, e.to_string()),
-            }
-        })
-        .await
-        else {
-            cleanup_doctor(&mut renderer, &mut guard);
-            anyhow::bail!("doctor cancelled");
-        };
-        set_row(&mut rows[asr_row], asr_res);
-    }
+        match mic_res {
+            Ok(Ok(probe)) => microphone_verdict(&probe, cfg!(target_os = "macos")),
+            Ok(Err(e)) => Verdict::new(CheckStatus::Fail, e.to_string()).fix(
+                "check the input device in your system settings, or type instead with `taskvoice text`",
+                None,
+            ),
+            Err(e) => Verdict::new(CheckStatus::Fail, format!("mic probe panicked: {e}")).fix(
+                "run `taskvoice doctor` again; if it fails the same way, report it",
+                None,
+            ),
+        }
+    };
+    set_row(&mut rows[mic_row], mic_verdict, voice_set_up);
 
     // LLM: a minimal chat request with the configured model, checked for JSON compliance.
-    rows[llm_row].status = CheckStatus::Running;
-    rows[llm_row].detail = format!("testing JSON mode on {}…", cfg.llm.model);
-    if let Some(env_err) =
-        check_missing_api_key_env(cfg.llm.resolve_api_key(), cfg.llm.api_key_env.as_deref())
-    {
-        set_row(&mut rows[llm_row], (CheckStatus::Fail, env_err));
+    let llm_verdict = if opts.skip_llm {
+        Verdict::skip("skipped (--skip-llm)")
     } else {
+        set_running(
+            &mut rows[llm_row],
+            format!("testing JSON mode on {}…", cfg.llm.model),
+        );
         let llm_cfg = cfg.llm.clone();
-        let Some(llm_res) = run_with_spinner(&mut renderer, &rows, &mut tick, ui, async move {
-            match LlmClient::new(llm_cfg.clone()) {
-                Ok(client) => check_llm(&client, &llm_cfg).await,
-                Err(e) => (CheckStatus::Fail, e.to_string()),
-            }
+        let Some(verdict) = run_with_spinner(&mut renderer, &rows, &mut tick, ui, async move {
+            check_llm_server(llm_cfg).await
         })
         .await
         else {
             cleanup_doctor(&mut renderer, &mut guard);
             anyhow::bail!("doctor cancelled");
         };
-        set_row(&mut rows[llm_row], llm_res);
-    }
-
-    set_row(&mut rows[retry_row], failed_captures_check(&opts.state_dir));
-    set_row(&mut rows[worker_row], hotkey_worker_check(&opts.state_dir));
-
-    // Kitty, shell & Antigravity integration status
-    let status = detect_integrations();
-    let mut parts = Vec::new();
-    if kitty::is_kitty() {
-        if kitty::is_tmux() {
-            parts.push("Kitty inside tmux (OS notifications fallback)".to_string());
-        } else {
-            parts.push("running inside Kitty (OSC 99 ready)".to_string());
-        }
-    } else if status.kitty_conf_configured {
-        parts.push("kitty.conf bound".to_string());
-    } else {
-        parts.push("Kitty binding not yet installed (`taskvoice install kitty`)".to_string());
-    }
-    if status.agy_mcp_configured {
-        parts.push("agy MCP registered".to_string());
-    } else {
-        parts.push("agy MCP optional (`taskvoice install agy`)".to_string());
-    }
-    let integrations_status = if kitty::is_kitty() || status.kitty_conf_configured {
-        CheckStatus::Pass
-    } else {
-        CheckStatus::Warn
+        unless_not_set_up(
+            verdict,
+            ProviderSection::Llm,
+            opts.configured.llm,
+            &cfg.llm.base_url,
+        )
     };
+    set_row(&mut rows[llm_row], llm_verdict, opts.configured.llm);
+
+    set_row(
+        &mut rows[retry_row],
+        failed_captures_check(&opts.state_dir),
+        false,
+    );
+    set_row(
+        &mut rows[worker_row],
+        hotkey_worker_check(&opts.state_dir),
+        false,
+    );
     set_row(
         &mut rows[integrations_row],
-        (integrations_status, parts.join(" · ")),
+        integrations_check(&opts.integrations),
+        false,
     );
 
     cleanup_doctor(&mut renderer, &mut guard);
@@ -371,13 +493,10 @@ pub async fn run_doctor_with_options(
     if json_output {
         writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
     } else {
-        for line in render_doctor_checks(
-            &report.checks,
-            0,
-            ui.stdout_color,
-            false,
-            ui.current_width(),
-        ) {
+        let width = ui.current_width();
+        let table = render_doctor_checks(&report.checks, 0, ui.stdout_color, false, width);
+        let steps = render_next_steps(&report.checks, ui.stdout_color, width);
+        for line in table.iter().chain(&steps) {
             writeln!(out, "{line}")?;
         }
     }
@@ -385,31 +504,85 @@ pub async fn run_doctor_with_options(
     Ok(report)
 }
 
-/// The configuration row: the file in use (or that built-in defaults are), the `TASKVOICE_*`
-/// overrides in effect by name, and the warnings from loading the configuration. Warnings
-/// make it a warning, and so does running on built-in defaults.
-fn configuration_check(
-    source: &ConfigSource,
-    warnings: &[String],
-    env_overrides: &[String],
-) -> (CheckStatus, String) {
-    let mut status = CheckStatus::Pass;
-    let mut parts = Vec::new();
-    match source {
-        ConfigSource::File(path) => parts.push(format!("using {}", path.display())),
-        ConfigSource::Defaults { default_path } => {
-            status = CheckStatus::Warn;
-            parts.push(format!(
-                "no config file at {}, so built-in defaults are in use (local servers on 127.0.0.1) — run `taskvoice init` to create one",
-                default_path.display()
-            ));
+/// The "Next steps" block under the table: what to do about each failure, then each warning,
+/// with the command on a line of its own. Empty when there is nothing to do.
+pub(crate) fn render_next_steps(
+    checks: &[DoctorCheckResult],
+    color: bool,
+    width: usize,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let in_order = [CheckStatus::Fail, CheckStatus::Warn]
+        .into_iter()
+        .flat_map(|status| checks.iter().filter(move |check| check.status == status));
+    let text_width = width.saturating_sub(4).max(20);
+    for check in in_order {
+        for step in &check.next_steps {
+            if lines.is_empty() {
+                lines.push(String::new());
+                lines.push(style::white_bold(color, "Next steps"));
+            }
+            let text = sanitize_display_text(&format!("{}: {}", check.name, step.text));
+            for (i, line) in wrap_words(&text, text_width).iter().enumerate() {
+                let bullet = if i == 0 { "  • " } else { "    " };
+                lines.push(format!("{bullet}{line}"));
+            }
+            if let Some(command) = &step.command {
+                lines.push(format!(
+                    "    {}",
+                    style::cyan(color, &sanitize_display_text(command))
+                ));
+            }
         }
     }
-    if env_overrides.is_empty() {
+    lines
+}
+
+/// The configuration row: the file in use (or that built-in defaults are), the `TASKVOICE_*`
+/// setting overrides in effect by name, and the warnings about the configuration and the
+/// repository's `.taskvoice.toml`. Warnings make it a warning, and so does a configuration that
+/// sets up no server.
+fn configuration_check(opts: &DoctorOptions) -> Verdict {
+    let mut status = CheckStatus::Pass;
+    let mut parts = Vec::new();
+    let mut steps = Vec::new();
+    let no_server = !opts.configured.any();
+    match &opts.config_source {
+        ConfigSource::File(path) => parts.push(format!("using {}", display_path(path))),
+        ConfigSource::Defaults { default_path } if no_server => parts.push(format!(
+            "no config file at {}, so built-in defaults are in use (local servers on 127.0.0.1)",
+            display_path(default_path)
+        )),
+        ConfigSource::Defaults { default_path } => parts.push(format!(
+            "no config file at {}; the servers come from TASKVOICE_* variables",
+            display_path(default_path)
+        )),
+    }
+    if no_server {
+        status = CheckStatus::Warn;
+        if matches!(opts.config_source, ConfigSource::File(_)) {
+            parts.push(
+                "no speech-to-text or language-model server is set up, so built-in defaults are in use (local servers on 127.0.0.1)"
+                    .to_string(),
+            );
+        }
+        steps.push(NextStep {
+            text: "to capture by voice or typed text, set up your speech-to-text and language-model servers".to_string(),
+            command: Some("taskvoice init".to_string()),
+        });
+    }
+    if opts.env_overrides.is_empty() {
         parts.push("no TASKVOICE_* overrides".to_string());
     } else {
-        parts.push(format!("overridden by {}", env_overrides.join(", ")));
+        parts.push(format!("overridden by {}", opts.env_overrides.join(", ")));
     }
+    let warnings: Vec<&str> = opts
+        .config_warnings
+        .iter()
+        .chain(&opts.repository_warnings)
+        .chain(&opts.unapproved_repository_text)
+        .map(String::as_str)
+        .collect();
     if !warnings.is_empty() {
         status = CheckStatus::Warn;
         parts.push(format!(
@@ -418,7 +591,29 @@ fn configuration_check(
             warnings.join("; ")
         ));
     }
-    (status, parts.join(" · "))
+    if !opts.config_warnings.is_empty() {
+        steps.push(NextStep {
+            text: "correct the settings or TASKVOICE_* variables the warnings name".to_string(),
+            command: Some("taskvoice config edit".to_string()),
+        });
+    }
+    if !opts.repository_warnings.is_empty() {
+        steps.push(NextStep {
+            text: "correct the repository's `.taskvoice.toml` as the warning says".to_string(),
+            command: None,
+        });
+    }
+    if !opts.unapproved_repository_text.is_empty() {
+        steps.push(NextStep {
+            text:
+                "review the repository's instructions and vocabulary, then approve or decline them"
+                    .to_string(),
+            command: Some("taskvoice trust".to_string()),
+        });
+    }
+    let mut verdict = Verdict::new(status, parts.join(" · "));
+    verdict.steps = steps;
+    verdict
 }
 
 type TaskwarriorProbe = (
@@ -427,45 +622,59 @@ type TaskwarriorProbe = (
     Option<PathBuf>,
 );
 
-fn taskwarrior_check(
-    probe: Result<TaskwarriorProbe, tokio::task::JoinError>,
-) -> (CheckStatus, String) {
+fn taskwarrior_check(probe: Result<TaskwarriorProbe, tokio::task::JoinError>) -> Verdict {
     let at = |path: &Option<PathBuf>| {
         path.as_ref()
-            .map(|p| format!(" · {}", p.display()))
+            .map(|p| format!(" · {}", display_path(p)))
             .unwrap_or_default()
     };
     match probe {
-        Ok((Ok(ver), Ok(()), path)) => (
+        Ok((Ok(ver), Ok(()), path)) => Verdict::new(
             CheckStatus::Pass,
             format!("task {ver} (ready){}", at(&path)),
         ),
-        Ok((Ok(ver), Err(e), path)) => (
+        Ok((Ok(ver), Err(e), path)) => Verdict::new(
             CheckStatus::Fail,
             format!(
-                "task {ver} installed{}, but store not initialized ({e}) — run `task` once to create ~/.taskrc",
+                "task {ver} installed{}, but store not initialized ({e})",
                 at(&path)
             ),
+        )
+        .fix(
+            "run `task` once to create ~/.taskrc",
+            Some("task".to_string()),
         ),
-        Ok((Err(e @ TaskwarriorError::NotFound { .. }), _, _)) => (
+        Ok((Err(e @ TaskwarriorError::NotFound { .. }), _, _)) => Verdict::new(
             CheckStatus::Fail,
             format!(
-                "{e} — install Taskwarrior (`brew install task` on macOS, `sudo apt install taskwarrior` on Debian/Ubuntu) or set `{TASK_BIN_ENV}` to its path (searched PATH, then {})",
+                "{e} (searched PATH, then {})",
                 FALLBACK_TASK_DIRS.join(", ")
             ),
+        )
+        .fix(
+            format!(
+                "install Taskwarrior (`brew install task` on macOS, `sudo apt install taskwarrior` on Debian/Ubuntu) or set `{TASK_BIN_ENV}` to its path"
+            ),
+            Some(
+                if cfg!(target_os = "macos") {
+                    "brew install task"
+                } else {
+                    "sudo apt install taskwarrior"
+                }
+                .to_string(),
+            ),
         ),
-        Ok((Err(e), _, path)) => (
-            CheckStatus::Fail,
-            format!("{e}{} (install Taskwarrior 3.x or 2.x)", at(&path)),
-        ),
-        Err(e) => (CheckStatus::Fail, format!("task check failed: {e}")),
+        Ok((Err(e), _, path)) => Verdict::new(CheckStatus::Fail, format!("{e}{}", at(&path)))
+            .fix("install Taskwarrior 3.x or 2.x", None),
+        Err(e) => Verdict::new(CheckStatus::Fail, format!("task check failed: {e}"))
+            .fix("run `task --version` to see what goes wrong", Some("task --version".to_string())),
     }
 }
 
 /// Judge a microphone probe. Only exact digital silence (every sample zero, or no samples at
 /// all) fails: that is what a muted input or a denied microphone permission delivers. A quiet
 /// but non-zero signal is a warning, since a silent room is quiet too.
-fn microphone_verdict(probe: &MicProbe, macos: bool) -> (CheckStatus, String) {
+fn microphone_verdict(probe: &MicProbe, macos: bool) -> Verdict {
     let dev = &probe.device_name;
     let permission = if macos {
         "; on macOS allow your terminal in System Settings → Privacy & Security → Microphone"
@@ -473,32 +682,38 @@ fn microphone_verdict(probe: &MicProbe, macos: bool) -> (CheckStatus, String) {
         ""
     };
     if probe.samples == 0 {
-        return (
+        return Verdict::new(
             CheckStatus::Fail,
             format!(
-                "{dev} opened but delivered no audio in {:.1}s — check that it is connected and not held by another app{permission}",
+                "{dev} opened but delivered no audio in {:.1}s",
                 MIC_PROBE_DURATION.as_secs_f64()
             ),
+        )
+        .fix(
+            format!("check that it is connected and not held by another app{permission}"),
+            None,
         );
     }
     if probe.all_zero {
-        return (
+        return Verdict::new(
             CheckStatus::Fail,
             format!(
-                "{dev} delivered only digital silence (every sample zero): the input is muted or microphone access is denied — unmute it{permission}"
+                "{dev} delivered only digital silence (every sample zero): the input is muted or microphone access is denied"
             ),
-        );
+        )
+        .fix(format!("unmute it{permission}"), None);
     }
     if probe.peak_rms < QUIET_MIC_RMS {
-        return (
+        return Verdict::new(
             CheckStatus::Warn,
-            format!(
-                "{dev} opened, near-silent (peak RMS {:.4}) — speak during the check, or raise the input level",
-                probe.peak_rms
-            ),
+            format!("{dev} opened, near-silent (peak RMS {:.4})", probe.peak_rms),
+        )
+        .fix(
+            "speak during the check, or raise the input level",
+            Some("taskvoice doctor".to_string()),
         );
     }
-    (
+    Verdict::new(
         CheckStatus::Pass,
         format!(
             "{dev} (live signal peak RMS {:.4}, {} ticks)",
@@ -507,103 +722,212 @@ fn microphone_verdict(probe: &MicProbe, macos: bool) -> (CheckStatus, String) {
     )
 }
 
+/// A server check that did not pass for a server nobody configured becomes "not set up": it
+/// is optional, so it is not blamed for what its built-in address did.
+fn unless_not_set_up(
+    verdict: Verdict,
+    section: ProviderSection,
+    configured: bool,
+    base_url: &str,
+) -> Verdict {
+    if configured || verdict.status == CheckStatus::Pass {
+        return verdict;
+    }
+    let needed_for = match section {
+        ProviderSection::Asr => "voice capture needs it",
+        ProviderSection::Llm => "typed and voice capture need it",
+    };
+    Verdict::skip(format!(
+        "not set up ({needed_for}): no `[{}]` settings, and nothing usable answers at the built-in address {} — `taskvoice init` sets one up",
+        section.key(),
+        diagnostic_origin(base_url)
+    ))
+}
+
+async fn check_asr_server(cfg: AsrConfig) -> Verdict {
+    if let Some(verdict) = check_missing_api_key_env(
+        ProviderSection::Asr,
+        cfg.resolve_api_key(),
+        cfg.api_key_env.as_deref(),
+    ) {
+        return verdict;
+    }
+    match AsrClient::new(cfg.clone()) {
+        Ok(client) => check_asr(&client, &cfg).await,
+        Err(e) => asr_failure(&e, &cfg),
+    }
+}
+
 /// Send a short silent WAV through the real transcription endpoint with the configured model.
 /// Any transcript passes, an empty one included.
-async fn check_asr(client: &AsrClient, cfg: &AsrConfig) -> (CheckStatus, String) {
+async fn check_asr(client: &AsrClient, cfg: &AsrConfig) -> Verdict {
     let url = diagnostic_origin(&client.transcriptions_url());
     let silence = vec![0.0_f32; (ASR_PROBE_SECS * ASR_PROBE_SAMPLE_RATE) as usize];
     let wav = match encode_mono_wav_i16(&silence, ASR_PROBE_SAMPLE_RATE) {
         Ok(wav) => wav,
         Err(e) => {
-            return (
+            return Verdict::new(
                 CheckStatus::Fail,
                 format!("could not build the test clip: {e}"),
+            )
+            .fix(
+                "run `taskvoice doctor` again; if it fails the same way, report it",
+                None,
             );
         }
     };
     match client.transcribe(wav, "audio.wav", &[]).await {
-        Ok(_) | Err(AsrError::EmptyTranscript) => (
+        Ok(_) | Err(AsrError::EmptyTranscript) => Verdict::new(
             CheckStatus::Pass,
             format!(
                 "transcribed a {ASR_PROBE_SECS}s test clip via {url} · model {}",
                 cfg.model
             ),
         ),
-        Err(e) => (
-            CheckStatus::Fail,
-            format!(
-                "sent a {ASR_PROBE_SECS}s silent WAV with model `{}`: {e} — {}",
-                cfg.model,
-                asr_fix(&e, cfg)
-            ),
-        ),
+        Err(e) => asr_failure(&e, cfg),
     }
 }
 
-/// What to change when the ASR check failed with `e`.
-fn asr_fix(e: &AsrError, cfg: &AsrConfig) -> String {
-    match e {
-        AsrError::NotFound { .. } => not_found_fix("asr", &cfg.model),
-        AsrError::HttpStatus { status, body, .. } => http_status_fix("asr", &cfg.model, *status, body),
-        AsrError::Unauthorized { .. } => key_source(
-            "asr",
-            "TASKVOICE_ASR_API_KEY",
-            cfg.api_key_env.as_deref(),
-            cfg.api_key.as_deref(),
+/// What the ASR check found when it failed with `e`, and what to change.
+fn asr_failure(e: &AsrError, cfg: &AsrConfig) -> Verdict {
+    const SECTION: ProviderSection = ProviderSection::Asr;
+    let summary = match e {
+        AsrError::ConnectionFailed {
+            url,
+            failure,
+            details,
+            ..
+        } => connection_summary(url, *failure, details),
+        _ => format!(
+            "sent a {ASR_PROBE_SECS}s silent WAV with model `{}`: {e}",
+            cfg.model
         ),
-        AsrError::Timeout { .. } => {
-            "raise `asr.timeout_secs` or check the server's load (a model still loading can take this long)"
-                .to_string()
+    };
+    let verdict = Verdict::new(CheckStatus::Fail, summary);
+    match e {
+        AsrError::NotFound { .. } => verdict.fix(
+            not_found_fix("asr", &cfg.model),
+            Some("taskvoice config edit".into()),
+        ),
+        AsrError::HttpStatus { status, body, .. } => {
+            let (text, command) = http_status_fix(SECTION, &cfg.model, *status, body);
+            verdict.fix(text, command)
         }
-        AsrError::ConnectionFailed { failure, .. } => connect_fix("asr", *failure),
-        AsrError::InvalidResponse(_) => {
-            "the server answered, but not with a transcript: check that `asr.base_url` points at the OpenAI-compatible API (it usually ends in `/v1`), not a web page"
-                .to_string()
+        AsrError::Unauthorized { .. } => {
+            let (text, command) = key_source(
+                SECTION,
+                cfg.api_key_env.as_deref(),
+                cfg.api_key.as_deref(),
+            );
+            verdict.fix(text, command)
         }
-        AsrError::EmptyTranscript => String::new(),
+        AsrError::Timeout { .. } => verdict.fix(
+            "raise `asr.timeout_secs` or check the server's load (a model still loading can take this long)",
+            Some(set_command(SECTION, "timeout_secs", "SECONDS")),
+        ),
+        AsrError::ConnectionFailed { failure, .. } => {
+            let (text, command) = connect_fix(SECTION, *failure);
+            verdict.fix(text, command)
+        }
+        AsrError::InvalidResponse(_) => verdict.fix(
+            "the server answered, but not with a transcript: check that `asr.base_url` points at the OpenAI-compatible API (it usually ends in `/v1`), not a web page",
+            Some(set_command(SECTION, "base_url", "ADDRESS")),
+        ),
+        AsrError::EmptyTranscript => verdict,
+    }
+}
+
+async fn check_llm_server(cfg: LlmConfig) -> Verdict {
+    if let Some(verdict) = check_missing_api_key_env(
+        ProviderSection::Llm,
+        cfg.resolve_api_key(),
+        cfg.api_key_env.as_deref(),
+    ) {
+        return verdict;
+    }
+    match LlmClient::new(cfg.clone()) {
+        Ok(client) => check_llm(&client, &cfg).await,
+        Err(e) => llm_failure(&e, &cfg),
     }
 }
 
 /// Send the minimal JSON-mode chat request with the configured model.
-async fn check_llm(client: &LlmClient, cfg: &LlmConfig) -> (CheckStatus, String) {
+async fn check_llm(client: &LlmClient, cfg: &LlmConfig) -> Verdict {
     match client.doctor_check().await {
-        Ok(msg) => (
+        Ok(msg) => Verdict::new(
             CheckStatus::Pass,
             format!("{msg} via {}", diagnostic_origin(&client.chat_url())),
         ),
-        Err(e) => (
-            CheckStatus::Fail,
+        Err(e) => llm_failure(&e, cfg),
+    }
+}
+
+/// What the LLM check found when it failed with `e`, and what to change.
+fn llm_failure(e: &LlmError, cfg: &LlmConfig) -> Verdict {
+    const SECTION: ProviderSection = ProviderSection::Llm;
+    let summary = match e {
+        LlmError::ConnectionFailed {
+            url,
+            failure,
+            details,
+            ..
+        } => connection_summary(url, *failure, details),
+        _ => format!(
+            "sent a one-line chat request with model `{}`: {e}",
+            cfg.model
+        ),
+    };
+    let verdict = Verdict::new(CheckStatus::Fail, summary);
+    match e {
+        LlmError::NotFound { .. } => verdict.fix(
+            not_found_fix("llm", &cfg.model),
+            Some("taskvoice config edit".into()),
+        ),
+        LlmError::HttpStatus { status, body, .. } => {
+            let (text, command) = http_status_fix(SECTION, &cfg.model, *status, body);
+            verdict.fix(text, command)
+        }
+        LlmError::Unauthorized { .. } => {
+            let (text, command) = key_source(
+                SECTION,
+                cfg.api_key_env.as_deref(),
+                cfg.api_key.as_deref(),
+            );
+            verdict.fix(text, command)
+        }
+        LlmError::Timeout { .. } => verdict.fix(
+            "raise `llm.timeout_secs`, use a faster model, or check the server's load",
+            Some(set_command(SECTION, "timeout_secs", "SECONDS")),
+        ),
+        LlmError::ConnectionFailed { failure, .. } => {
+            let (text, command) = connect_fix(SECTION, *failure);
+            verdict.fix(text, command)
+        }
+        LlmError::InvalidSchema(_) => verdict.fix(
             format!(
-                "sent a one-line chat request with model `{}`: {e} — {}",
-                cfg.model,
-                llm_fix(&e, cfg)
+                "the server answered, but model `{}` did not return the requested JSON object; taskvoice needs a model that follows JSON instructions — try another `llm.model`",
+                cfg.model
             ),
+            Some(set_command(SECTION, "model", "MODEL")),
         ),
     }
 }
 
-/// What to change when the LLM check failed with `e`.
-fn llm_fix(e: &LlmError, cfg: &LlmConfig) -> String {
-    match e {
-        LlmError::NotFound { .. } => not_found_fix("llm", &cfg.model),
-        LlmError::HttpStatus { status, body, .. } => {
-            http_status_fix("llm", &cfg.model, *status, body)
-        }
-        LlmError::Unauthorized { .. } => key_source(
-            "llm",
-            "TASKVOICE_LLM_API_KEY",
-            cfg.api_key_env.as_deref(),
-            cfg.api_key.as_deref(),
-        ),
-        LlmError::Timeout { .. } => {
-            "raise `llm.timeout_secs`, use a faster model, or check the server's load".to_string()
-        }
-        LlmError::ConnectionFailed { failure, .. } => connect_fix("llm", *failure),
-        LlmError::InvalidSchema(_) => format!(
-            "the server answered, but model `{}` did not return the requested JSON object; taskvoice needs a model that follows JSON instructions — try another `llm.model`",
-            cfg.model
-        ),
+/// A failed connection, naming the server's address once. The details already name it, except
+/// for a connection that broke off for another reason.
+fn connection_summary(url: &str, failure: ConnectFailure, details: &str) -> String {
+    match failure {
+        ConnectFailure::Other => format!("{details} ({url})"),
+        _ => details.to_string(),
     }
+}
+
+/// `taskvoice config set <section>.<setting> <PLACEHOLDER>`.
+fn set_command(section: ProviderSection, setting: &str, placeholder: &str) -> String {
+    format!(
+        "taskvoice config set {}.{setting} {placeholder}",
+        section.key()
+    )
 }
 
 fn not_found_fix(section: &str, model: &str) -> String {
@@ -612,103 +936,190 @@ fn not_found_fix(section: &str, model: &str) -> String {
     )
 }
 
-fn http_status_fix(section: &str, model: &str, status: u16, body: &str) -> String {
+fn http_status_fix(
+    section: ProviderSection,
+    model: &str,
+    status: u16,
+    body: &str,
+) -> (String, Option<String>) {
+    let key = section.key();
     match status {
-        405 => format!(
-            "the path does not accept this request: check that `{section}.base_url` ends with the API prefix your server uses, usually `/v1`"
+        405 => (
+            format!(
+                "the path does not accept this request: check that `{key}.base_url` ends with the API prefix your server uses, usually `/v1`"
+            ),
+            Some(set_command(section, "base_url", "ADDRESS")),
         ),
-        400 | 422 if body.to_ascii_lowercase().contains("model") => format!(
-            "the server rejected model `{model}`: set `{section}.model` to a model your server serves"
+        400 | 422 if body.to_ascii_lowercase().contains("model") => (
+            format!(
+                "the server rejected model `{model}`: set `{key}.model` to a model your server serves"
+            ),
+            Some(set_command(section, "model", "MODEL")),
         ),
-        400..=499 => format!(
-            "the server refused the request: check `{section}.model` and that `{section}.base_url` is an OpenAI-compatible API"
+        400..=499 => (
+            format!(
+                "the server refused the request: check `{key}.model` and that `{key}.base_url` is an OpenAI-compatible API"
+            ),
+            Some("taskvoice config edit".to_string()),
         ),
-        _ => "the server failed while handling the request: check its logs (a model that is not loaded often shows up this way)".to_string(),
+        _ => (
+            "the server failed while handling the request: check its logs (a model that is not loaded often shows up this way)".to_string(),
+            None,
+        ),
     }
 }
 
-fn connect_fix(section: &str, failure: ConnectFailure) -> String {
+fn connect_fix(section: ProviderSection, failure: ConnectFailure) -> (String, Option<String>) {
+    let key = section.key();
+    let set_address = Some(set_command(section, "base_url", "ADDRESS"));
     match failure {
-        ConnectFailure::Refused { local: true } => {
-            format!("start your local server, or correct the port in `{section}.base_url`")
-        }
-        ConnectFailure::Refused { local: false } => {
-            format!("check the host and port in `{section}.base_url` and that the server is up")
-        }
-        ConnectFailure::NameResolution => {
-            format!("check the host name in `{section}.base_url` and your network connection")
-        }
-        ConnectFailure::Tls => format!(
-            "use `http://` in `{section}.base_url` if the server does not speak TLS; otherwise check its certificate"
+        ConnectFailure::Refused { local: true } => (
+            format!("start your local server, or correct the port in `{key}.base_url`"),
+            set_address,
         ),
-        ConnectFailure::TimedOut => {
-            format!("check `{section}.base_url`, your network or VPN, and any firewall")
-        }
-        ConnectFailure::Other => format!("check `{section}.base_url` and that the server is up"),
+        ConnectFailure::Refused { local: false } => (
+            format!("check the host and port in `{key}.base_url` and that the server is up"),
+            set_address,
+        ),
+        ConnectFailure::NameResolution => (
+            format!("check the host name in `{key}.base_url` and your network connection"),
+            set_address,
+        ),
+        ConnectFailure::Tls => (
+            format!(
+                "use `http://` in `{key}.base_url` if the server does not speak TLS; otherwise check its certificate"
+            ),
+            set_address,
+        ),
+        ConnectFailure::TimedOut => (
+            format!("check `{key}.base_url`, your network or VPN, and any firewall"),
+            None,
+        ),
+        ConnectFailure::Other => (
+            format!("check `{key}.base_url` and that the server is up"),
+            set_address,
+        ),
     }
 }
 
-/// Where the API key that was rejected came from, in the order `resolve_api_key` looks.
+/// Where the API key that was rejected came from, in the order `resolve_api_key` looks, and
+/// the command that changes it when one does.
 fn key_source(
-    section: &str,
-    override_var: &str,
+    section: ProviderSection,
     api_key_env: Option<&str>,
     api_key: Option<&str>,
-) -> String {
+) -> (String, Option<String>) {
+    let key = section.key();
+    let override_var = section.api_key_var();
     let is_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
     if is_set(override_var) {
-        return format!("the key sent came from `{override_var}`; check its value");
+        return (
+            format!("the key sent came from `{override_var}`; check its value"),
+            None,
+        );
     }
     if let Some(name) = api_key_env
         .map(str::trim)
         .filter(|name| is_valid_env_var_name(name) && is_set(name))
     {
-        return format!(
-            "the key sent came from environment variable `{name}` (`{section}.api_key_env`); check its value"
+        return (
+            format!(
+                "the key sent came from environment variable `{name}` (`{key}.api_key_env`); check its value"
+            ),
+            None,
         );
     }
-    if api_key.is_some_and(|key| !key.trim().is_empty()) {
-        return format!(
-            "the key sent is `{section}.api_key` in the config file; check it or run `taskvoice init`"
+    if api_key.is_some_and(|k| !k.trim().is_empty()) {
+        return (
+            format!(
+                "the key sent is `{key}.api_key` in the config file; check it or run `taskvoice init`"
+            ),
+            Some("taskvoice config edit".to_string()),
         );
     }
-    format!(
-        "no key was sent because none is configured: set `{section}.api_key_env` (or `{override_var}`), or run `taskvoice init`"
+    (
+        format!(
+            "no key was sent because none is configured: set `{key}.api_key_env` (or `{override_var}`), or run `taskvoice init`"
+        ),
+        Some(set_command(section, "api_key_env", "VARIABLE")),
     )
 }
 
-fn failed_captures_check(state_dir: &Path) -> (CheckStatus, String) {
+fn failed_captures_check(state_dir: &Path) -> Verdict {
     match failed_captures_hint(count_failed_captures(state_dir)) {
-        Some(hint) => (CheckStatus::Warn, hint),
-        None => (CheckStatus::Pass, "none waiting".to_string()),
+        Some(hint) => Verdict::new(CheckStatus::Warn, hint).step(
+            "send the saved captures again, or drop the ones you no longer need",
+            Some("taskvoice retry".to_string()),
+        ),
+        None => Verdict::new(CheckStatus::Pass, "none waiting"),
     }
 }
 
-fn hotkey_worker_check(state_dir: &Path) -> (CheckStatus, String) {
+fn hotkey_worker_check(state_dir: &Path) -> Verdict {
     let log = worker_log_path(state_dir);
     match last_run_error(state_dir) {
-        Some(error) => (
+        Some(error) => Verdict::new(
             CheckStatus::Warn,
             format!(
                 "the last hotkey capture logged an error at {}: {} — log: {}",
                 error.timestamp,
                 error.message,
-                log.display()
+                display_path(&log)
             ),
+        )
+        .step(
+            "read the end of the hotkey worker's log",
+            Some(format!("tail -n 20 {}", crate::settings::shell_arg(&log))),
         ),
-        None if log.exists() => (
+        None if log.exists() => Verdict::new(
             CheckStatus::Pass,
             format!(
                 "no error in the last hotkey capture (log: {})",
-                log.display()
+                display_path(&log)
             ),
         ),
-        None => (
+        None => Verdict::new(
             CheckStatus::Pass,
-            "no hotkey captures yet (`taskvoice install hotkey` shows how to set one up)"
-                .to_string(),
+            "no hotkey captures yet (`taskvoice install hotkey` shows how to set one up)",
         ),
     }
+}
+
+/// The integrations row: what is set up passes, nothing set up is skipped (they are all
+/// optional), and only Kitty keys that take one of Kitty's own shortcuts warn.
+fn integrations_check(status: &IntegrationStatus) -> Verdict {
+    let mut parts = Vec::new();
+    if status.kitty_conf_configured {
+        parts.push("Kitty overlay keys mapped".to_string());
+    }
+    if status.in_kitty {
+        parts.push(if status.in_tmux {
+            "Kitty inside tmux (notifications fall back to the OS)".to_string()
+        } else {
+            "running inside Kitty (OSC 99 notifications)".to_string()
+        });
+    }
+    if !status.agents.is_empty() {
+        parts.push(format!(
+            "MCP server registered with {}",
+            status.agents.join(", ")
+        ));
+    }
+    if let Some(advice) = &status.kitty_key_advice {
+        parts.push("an overlay key takes one of Kitty's own shortcuts".to_string());
+        return advice.lines().fold(
+            Verdict::new(CheckStatus::Warn, parts.join(" · ")),
+            |verdict, line| verdict.fix(line, None),
+        );
+    }
+    if !status.kitty_conf_configured && status.agents.is_empty() {
+        parts.push(
+            "none set up (optional): `taskvoice install kitty` adds overlay keys, and a coding agent connects through `taskvoice mcp`"
+                .to_string(),
+        );
+        return Verdict::skip(parts.join(" · "));
+    }
+    Verdict::new(CheckStatus::Pass, parts.join(" · "))
 }
 
 fn cleanup_doctor(renderer: &mut Option<InlineRenderer>, guard: &mut Option<TerminalGuard>) {
@@ -769,32 +1180,51 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use tempfile::TempDir;
+    use unicode_width::UnicodeWidthStr;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// A setup with both servers configured and no integration; the microphone is never opened.
     fn options(state_dir: &Path, taskwarrior: TaskwarriorClient) -> DoctorOptions {
         DoctorOptions {
             skip_mic: true,
+            skip_asr: false,
+            skip_llm: false,
             taskwarrior: Some(taskwarrior),
             config_source: ConfigSource::File(state_dir.join("config.toml")),
             config_warnings: Vec::new(),
+            repository_warnings: Vec::new(),
+            unapproved_repository_text: Vec::new(),
             env_overrides: Vec::new(),
+            configured: ConfiguredServers {
+                asr: true,
+                llm: true,
+            },
+            integrations: IntegrationStatus::default(),
             state_dir: state_dir.to_path_buf(),
         }
     }
 
-    fn status(report: &DoctorReport, name: &str) -> CheckStatus {
+    fn row<'a>(report: &'a DoctorReport, name: &str) -> &'a DoctorCheckResult {
         report
             .check(name)
             .unwrap_or_else(|| panic!("no {name} row"))
-            .status
+    }
+
+    fn commands(check: &DoctorCheckResult) -> Vec<&str> {
+        check
+            .next_steps
+            .iter()
+            .filter_map(|step| step.command.as_deref())
+            .collect()
+    }
+
+    fn status(report: &DoctorReport, name: &str) -> CheckStatus {
+        row(report, name).status
     }
 
     fn detail<'a>(report: &'a DoctorReport, name: &str) -> &'a str {
-        &report
-            .check(name)
-            .unwrap_or_else(|| panic!("no {name} row"))
-            .detail
+        &row(report, name).detail
     }
 
     /// An ASR server whose transcription endpoint answers like a healthy one does for silence.
@@ -863,11 +1293,8 @@ mod tests {
 
     #[test]
     fn report_status_and_serialization_are_independent_of_display() {
-        let row = |status| DoctorCheckResult {
-            name: "Synthetic".into(),
-            status,
-            detail: "unrelated text saying fail".into(),
-        };
+        let row =
+            |status| DoctorCheckResult::new("Synthetic", status, "unrelated text saying fail");
         let report =
             DoctorReport::finish(vec![row(CheckStatus::Warn), row(CheckStatus::Pass)]).unwrap();
         assert_eq!(report.failure_count(), 0);
@@ -934,7 +1361,9 @@ mod tests {
                 "the resolved binary path is shown: {report:?}"
             );
         }
-        assert_eq!(status(&report, MICROPHONE_ROW), CheckStatus::Warn); // skipped mic
+        // A skipped check is not a problem, so it is marked as skipped rather than as a warning.
+        assert_eq!(status(&report, MICROPHONE_ROW), CheckStatus::Skip);
+        assert_eq!(detail(&report, MICROPHONE_ROW), "skipped (--skip-mic)");
         assert_eq!(status(&report, ASR_ROW), CheckStatus::Pass, "{report:?}");
         assert!(detail(&report, ASR_ROW).contains(&asr.uri()));
         assert!(!detail(&report, ASR_ROW).contains("/v1/audio/transcriptions"));
@@ -1157,8 +1586,9 @@ mod tests {
             ..Default::default()
         };
         let client = AsrClient::new(cfg.clone()).unwrap();
-        let (status, detail) = check_asr(&client, &cfg).await;
-        assert_eq!(status, CheckStatus::Fail);
+        let verdict = check_asr(&client, &cfg).await;
+        assert_eq!(verdict.status, CheckStatus::Fail);
+        let detail = verdict.detail();
         assert!(detail.contains("HTTP 401/403"), "{detail}");
         assert!(
             detail.contains("`asr.api_key` in the config file"),
@@ -1179,28 +1609,32 @@ mod tests {
 
     #[test]
     fn microphone_digital_silence_fails_and_a_quiet_signal_warns() {
+        let verdict = |probe: MicProbe, macos: bool| {
+            let verdict = microphone_verdict(&probe, macos);
+            (verdict.status, verdict.detail())
+        };
         // Every sample zero: a muted input or denied permission fails, with the settings pointer.
-        let (status, detail) = microphone_verdict(&probe(16_000, true, 0.0), true);
+        let (status, detail) = verdict(probe(16_000, true, 0.0), true);
         assert_eq!(status, CheckStatus::Fail);
         assert!(detail.contains("every sample zero"), "{detail}");
         assert!(
             detail.contains("System Settings → Privacy & Security → Microphone"),
             "{detail}"
         );
-        let (_, other_os) = microphone_verdict(&probe(16_000, true, 0.0), false);
+        let (_, other_os) = verdict(probe(16_000, true, 0.0), false);
         assert!(!other_os.contains("System Settings"), "{other_os}");
 
         // No samples at all fails too.
-        let (status, _) = microphone_verdict(&probe(0, true, 0.0), true);
+        let (status, _) = verdict(probe(0, true, 0.0), true);
         assert_eq!(status, CheckStatus::Fail);
 
         // Quiet but not exactly zero (a silent room): a warning only.
-        let (status, detail) = microphone_verdict(&probe(16_000, false, 0.0002), true);
+        let (status, detail) = verdict(probe(16_000, false, 0.0002), true);
         assert_eq!(status, CheckStatus::Warn);
         assert!(detail.contains("near-silent"), "{detail}");
 
         // A live signal passes.
-        let (status, _) = microphone_verdict(&probe(16_000, false, 0.05), true);
+        let (status, _) = verdict(probe(16_000, false, 0.05), true);
         assert_eq!(status, CheckStatus::Pass);
     }
 
@@ -1215,9 +1649,12 @@ mod tests {
         assert_eq!(overrides, ["TASKVOICE_ASR_MODEL", "TASKVOICE_LLM_API_KEY"]);
 
         let file = PathBuf::from("/home/me/.config/taskvoice/config.toml");
-        let (status, detail) =
-            configuration_check(&ConfigSource::File(file.clone()), &[], &overrides);
-        assert_eq!(status, CheckStatus::Pass);
+        let mut opts = options(Path::new("/unused"), TaskwarriorClient::default());
+        opts.config_source = ConfigSource::File(file.clone());
+        opts.env_overrides = overrides;
+        let verdict = configuration_check(&opts);
+        let detail = verdict.detail();
+        assert_eq!(verdict.status, CheckStatus::Pass, "{detail}");
         assert!(
             detail.contains(&format!("using {}", file.display())),
             "{detail}"
@@ -1227,19 +1664,312 @@ mod tests {
             "{detail}"
         );
         assert!(!detail.contains("secret"), "{detail}");
+        assert!(verdict.steps.is_empty(), "{:?}", verdict.steps);
 
-        let (status, detail) = configuration_check(
-            &ConfigSource::Defaults {
-                default_path: file.clone(),
-            },
-            &["key `llm.modle` in config.toml is not a taskvoice setting and is ignored".into()],
-            &[],
-        );
-        assert_eq!(status, CheckStatus::Warn);
+        // Built-in defaults: no server is set up (DX-21), which is a warning with `init` as the
+        // way out, next to the step for the warnings.
+        opts.config_source = ConfigSource::Defaults {
+            default_path: file.clone(),
+        };
+        opts.configured = ConfiguredServers::default();
+        opts.env_overrides = Vec::new();
+        opts.config_warnings =
+            vec!["key `llm.modle` in config.toml is not a taskvoice setting and is ignored".into()];
+        let verdict = configuration_check(&opts);
+        let detail = verdict.detail();
+        assert_eq!(verdict.status, CheckStatus::Warn);
         assert!(detail.contains("built-in defaults are in use"), "{detail}");
         assert!(detail.contains(&file.display().to_string()), "{detail}");
         assert!(detail.contains("no TASKVOICE_* overrides"), "{detail}");
         assert!(detail.contains("1 warning(s): key `llm.modle`"), "{detail}");
+        let commands: Vec<_> = verdict
+            .steps
+            .iter()
+            .filter_map(|step| step.command.as_deref())
+            .collect();
+        assert_eq!(commands, ["taskvoice init", "taskvoice config edit"]);
+    }
+
+    #[test]
+    fn only_variables_that_override_a_setting_count_as_overrides() {
+        let overrides = taskvoice_env_overrides([
+            ("TASKVOICE_CONFIG".into(), "/tmp/config.toml".into()),
+            ("TASKVOICE_DOCTOR_SKIP_MIC".into(), "1".into()),
+            ("TASKVOICE_STATE_DIR".into(), "/tmp/state".into()),
+            ("TASKVOICE_TASK_BIN".into(), "/usr/bin/task".into()),
+            ("TASKVOICE_WORKER_INSTRUCTIONS".into(), "x".into()),
+            ("TASKVOICE_LLM_MODEL".into(), "qwen3".into()),
+            ("TASKVOICE_MEETING_DIR".into(), "".into()),
+        ]);
+        assert_eq!(overrides, ["TASKVOICE_LLM_MODEL", "TASKVOICE_MEETING_DIR"]);
+    }
+
+    #[test]
+    fn a_file_without_server_settings_warns_and_points_to_init() {
+        let mut opts = options(Path::new("/unused"), TaskwarriorClient::default());
+        opts.configured = ConfiguredServers::default();
+        let verdict = configuration_check(&opts);
+        assert_eq!(verdict.status, CheckStatus::Warn);
+        assert!(
+            verdict
+                .summary
+                .contains("no speech-to-text or language-model server is set up"),
+            "{}",
+            verdict.summary
+        );
+        assert_eq!(verdict.steps.len(), 1, "{:?}", verdict.steps);
+        assert_eq!(verdict.steps[0].command.as_deref(), Some("taskvoice init"));
+
+        // A broken `.taskvoice.toml` and unapproved repository text each get their own step.
+        opts.configured = ConfiguredServers {
+            asr: false,
+            llm: true,
+        };
+        opts.repository_warnings = vec!["`.taskvoice.toml` in /repo could not be parsed".into()];
+        opts.unapproved_repository_text =
+            vec!["Not sent to your models: the instructions from /repo/.taskvoice.toml".into()];
+        let verdict = configuration_check(&opts);
+        assert_eq!(verdict.status, CheckStatus::Warn);
+        assert!(
+            verdict.summary.contains("2 warning(s)"),
+            "{}",
+            verdict.summary
+        );
+        assert_eq!(verdict.steps.len(), 2, "{:?}", verdict.steps);
+        assert_eq!(verdict.steps[0].command, None);
+        assert_eq!(verdict.steps[1].command.as_deref(), Some("taskvoice trust"));
+    }
+
+    #[tokio::test]
+    async fn a_text_only_setup_passes_with_voice_marked_as_not_set_up() {
+        let llm = healthy_llm().await;
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.asr.base_url = crate::http::tests::closed_local_port_url();
+        cfg.llm.base_url = format!("{}/v1", llm.uri());
+        let mut opts = options(tmp.path(), missing_task(&tmp));
+        opts.configured = ConfiguredServers {
+            asr: false,
+            llm: true,
+        };
+
+        let report = run_doctor_with_options(&cfg, UiContext::plain_for_tests(80), true, opts)
+            .await
+            .unwrap();
+
+        let asr = row(&report, ASR_ROW);
+        assert_eq!(asr.status, CheckStatus::Skip, "{asr:?}");
+        assert!(!asr.required);
+        assert!(asr.detail.contains("not set up"), "{asr:?}");
+        assert!(asr.detail.contains("taskvoice init"), "{asr:?}");
+        assert!(asr.next_steps.is_empty(), "{asr:?}");
+        // Without voice capture the microphone does not matter, whatever the flags say.
+        let mic = row(&report, MICROPHONE_ROW);
+        assert_eq!(mic.status, CheckStatus::Skip);
+        assert!(
+            mic.detail.contains("voice capture is not set up"),
+            "{mic:?}"
+        );
+        assert!(!mic.required);
+        let llm_row = row(&report, LLM_ROW);
+        assert_eq!(llm_row.status, CheckStatus::Pass);
+        assert!(llm_row.required);
+        // Only the missing Taskwarrior fails.
+        assert_eq!(report.failure_count(), 1, "{report:?}");
+        assert_eq!(status(&report, TASKWARRIOR_ROW), CheckStatus::Fail);
+    }
+
+    #[tokio::test]
+    async fn a_setup_without_servers_passes_with_both_marked_as_not_set_up() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.asr.base_url = crate::http::tests::closed_local_port_url();
+        cfg.llm.base_url = crate::http::tests::closed_local_port_url();
+        let mut opts = options(tmp.path(), missing_task(&tmp));
+        opts.configured = ConfiguredServers::default();
+        opts.integrations = IntegrationStatus {
+            agents: vec!["Claude Code", "Codex"],
+            ..Default::default()
+        };
+
+        let report = run_doctor_with_options(&cfg, UiContext::plain_for_tests(80), true, opts)
+            .await
+            .unwrap();
+
+        for name in [MICROPHONE_ROW, ASR_ROW, LLM_ROW] {
+            assert_eq!(status(&report, name), CheckStatus::Skip, "{report:?}");
+            assert!(!row(&report, name).required);
+        }
+        assert_eq!(status(&report, CONFIG_ROW), CheckStatus::Warn);
+        assert_eq!(commands(row(&report, CONFIG_ROW)), ["taskvoice init"]);
+        let integrations = row(&report, INTEGRATIONS_ROW);
+        assert_eq!(integrations.status, CheckStatus::Pass);
+        assert!(
+            integrations.detail.contains("Claude Code, Codex"),
+            "{integrations:?}"
+        );
+        assert_eq!(report.failure_count(), 1, "only Taskwarrior: {report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_configured_server_that_refuses_fails_naming_its_address_once() {
+        let tmp = TempDir::new().unwrap();
+        let address = crate::http::tests::closed_local_port_url();
+        let authority = address
+            .trim_start_matches("http://")
+            .trim_end_matches("/v1")
+            .to_string();
+        let mut cfg = Config::default();
+        cfg.asr.base_url = address.clone();
+        cfg.llm.base_url = address;
+        let mut opts = options(tmp.path(), missing_task(&tmp));
+        opts.configured = ConfiguredServers {
+            asr: true,
+            llm: false,
+        };
+
+        let report = run_doctor_with_options(&cfg, UiContext::plain_for_tests(80), true, opts)
+            .await
+            .unwrap();
+
+        let asr = row(&report, ASR_ROW);
+        assert_eq!(asr.status, CheckStatus::Fail, "{asr:?}");
+        assert!(asr.required);
+        assert_eq!(asr.summary.matches(&authority).count(), 1, "{asr:?}");
+        assert!(!asr.detail.contains("attempts"), "sent once: {asr:?}");
+        assert_eq!(
+            commands(asr),
+            ["taskvoice config set asr.base_url ADDRESS"],
+            "{asr:?}"
+        );
+        assert!(asr.detail.contains("start your local server"), "{asr:?}");
+        // The language model nobody configured is not blamed for the same refusal.
+        assert_eq!(status(&report, LLM_ROW), CheckStatus::Skip);
+        // Voice capture is set up, so the microphone matters (here skipped by the flag).
+        let mic = row(&report, MICROPHONE_ROW);
+        assert!(mic.required);
+        assert_eq!(mic.detail, "skipped (--skip-mic)");
+    }
+
+    #[tokio::test]
+    async fn skip_flags_leave_both_servers_alone() {
+        let asr = healthy_asr().await;
+        let llm = healthy_llm().await;
+        let tmp = TempDir::new().unwrap();
+        let mut opts = options(tmp.path(), missing_task(&tmp));
+        opts.skip_asr = true;
+        opts.skip_llm = true;
+
+        let report = run_doctor_with_options(
+            &endpoints(&asr, &llm),
+            UiContext::plain_for_tests(80),
+            true,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(detail(&report, ASR_ROW), "skipped (--skip-asr)");
+        assert_eq!(detail(&report, LLM_ROW), "skipped (--skip-llm)");
+        assert_eq!(status(&report, ASR_ROW), CheckStatus::Skip);
+        assert_eq!(status(&report, LLM_ROW), CheckStatus::Skip);
+        assert!(asr.received_requests().await.unwrap().is_empty());
+        assert!(llm.received_requests().await.unwrap().is_empty());
+        let json = serde_json::to_value(&report).unwrap();
+        let asr_json = &json["checks"][3];
+        assert_eq!(asr_json["name"], ASR_ROW);
+        assert_eq!(asr_json["status"], "skip");
+        assert_eq!(asr_json["required"], true);
+        assert!(asr_json["next_steps"].as_array().unwrap().is_empty());
+        assert!(asr_json.get("summary").is_none());
+    }
+
+    #[tokio::test]
+    async fn every_problem_gets_a_next_step_and_failures_come_first() {
+        let tmp = TempDir::new().unwrap();
+        crate::recovery::store::save_failed_audio(tmp.path(), b"RIFF-one").unwrap();
+        let mut cfg = Config::default();
+        cfg.asr.base_url = crate::http::tests::closed_local_port_url();
+        cfg.llm.base_url = crate::http::tests::closed_local_port_url();
+        let report = run_doctor_with_options(
+            &cfg,
+            UiContext::plain_for_tests(80),
+            true,
+            options(tmp.path(), missing_task(&tmp)),
+        )
+        .await
+        .unwrap();
+
+        for check in &report.checks {
+            if matches!(check.status, CheckStatus::Fail | CheckStatus::Warn) {
+                assert!(!check.next_steps.is_empty(), "{check:?}");
+            }
+        }
+        let task_install = if cfg!(target_os = "macos") {
+            "brew install task"
+        } else {
+            "sudo apt install taskwarrior"
+        };
+        assert_eq!(commands(row(&report, TASKWARRIOR_ROW)), [task_install]);
+        assert_eq!(commands(row(&report, RETRY_ROW)), ["taskvoice retry"]);
+
+        let lines = render_next_steps(&report.checks, false, 80);
+        let text = lines.join("\n");
+        assert!(text.contains("Next steps"), "{text}");
+        let taskwarrior = text.find("Taskwarrior: ").unwrap();
+        let retry = text.find("Captures to retry: ").unwrap();
+        assert!(taskwarrior < retry, "failures first: {text}");
+        assert!(
+            lines.iter().any(|line| line.trim() == task_install),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 80),
+            "{text}"
+        );
+
+        // Nothing to do, nothing printed.
+        let quiet = vec![DoctorCheckResult::new(
+            "Synthetic",
+            CheckStatus::Pass,
+            "fine",
+        )];
+        assert!(render_next_steps(&quiet, false, 80).is_empty());
+    }
+
+    #[test]
+    fn integrations_never_warn_about_something_unused() {
+        let verdict = integrations_check(&IntegrationStatus::default());
+        assert_eq!(verdict.status, CheckStatus::Skip);
+        assert!(verdict.steps.is_empty());
+        assert!(
+            verdict.summary.contains("taskvoice install kitty"),
+            "{}",
+            verdict.summary
+        );
+
+        let verdict = integrations_check(&IntegrationStatus {
+            kitty_conf_configured: true,
+            ..Default::default()
+        });
+        assert_eq!(verdict.status, CheckStatus::Pass, "{}", verdict.summary);
+
+        let verdict = integrations_check(&IntegrationStatus {
+            kitty_conf_configured: true,
+            kitty_key_advice: Some(
+                "~/.config/kitty/kitty.conf:3 maps taskvoice to `ctrl+shift+v`, which is Kitty's paste. To get it back, change it".into(),
+            ),
+            ..Default::default()
+        });
+        assert_eq!(verdict.status, CheckStatus::Warn);
+        assert_eq!(verdict.steps.len(), 1);
+        assert!(
+            verdict.detail().contains("kitty.conf:3"),
+            "{}",
+            verdict.detail()
+        );
     }
 
     #[tokio::test]
@@ -1319,7 +2049,9 @@ mod tests {
 
     #[test]
     fn doctor_flags_pasted_secret_in_api_key_env_and_lists_blank_clearing_overrides() {
-        let diag = check_missing_api_key_env(None, Some("sk-proj-secret123")).unwrap();
+        let diag = check_missing_api_key_env(ProviderSection::Llm, None, Some("sk-proj-secret123"))
+            .unwrap()
+            .detail();
         assert!(!diag.contains("sk-proj-secret123"));
         assert!(diag.contains("api_key_env"));
 

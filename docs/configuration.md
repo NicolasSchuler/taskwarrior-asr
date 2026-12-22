@@ -10,7 +10,7 @@ Use this reference to find your settings, change how taskvoice works and check w
 | --- | --- |
 | `--config PATH` given, or `TASKVOICE_CONFIG` set | That file. It must already exist unless you’re running `taskvoice init` |
 | Otherwise | `$XDG_CONFIG_HOME/taskvoice/config.toml`, else `~/.config/taskvoice/config.toml` (on macOS too) |
-| No file at that path | Built-in defaults, which point at local servers. `taskvoice doctor` warns about this |
+| No file at that path | Built-in defaults, which point at local servers. `taskvoice doctor` warns about this, and about a file without `[asr]` or `[llm]` settings, unless `TASKVOICE_ASR_*` or `TASKVOICE_LLM_*` variables set a server up |
 
 If you’ve changed a setting and it seems to have no effect, check for overrides. Later entries win.
 
@@ -81,7 +81,7 @@ A key taskvoice does not know is ignored, with a warning that names it. When the
 - A server address without `http://` or `https://` (such as `localhost:8080`) is reported when the config loads, with the corrected address when it is safe to print (`http://localhost:8080`). Requests to that server fail until you fix it. Other commands keep working.
 - An `api_key_env` that is not a valid variable name (letters, digits and `_`, not starting with a digit) is reported and ignored. If it holds a pasted key, move it to `api_key`.
 - Warnings never show the values from your file or environment, and TOML parse errors (for both `config.toml` and `.taskvoice.toml`) never quote the file or echo invalid option values, so neither can leak a key.
-- Commands print warnings on stderr, except with `--json` and `status --oneline` (the hotkey worker writes them to its log). `taskvoice doctor` shows them all in its Configuration row, together with the file in use and the names of the `TASKVOICE_*` variables that override a setting.
+- Commands print warnings on stderr, except with `--json` and `status --oneline` (the hotkey worker writes them to its log). `taskvoice doctor` shows them all in its Configuration row, together with the file in use and the names of the `TASKVOICE_*` variables that override a setting (not `TASKVOICE_CONFIG`, `TASKVOICE_STATE_DIR` or `TASKVOICE_DOCTOR_SKIP_MIC`, which choose files or checks).
 - Invalid TOML stops the command. The error gives the location and a diagnosis. A value of the wrong type names the setting and what it must be, for example ``line 2, col 16: `asr.timeout_secs` must be a whole number``. An invalid `behavior.default_due_time` names the field and the accepted time formats.
 
 ## API keys

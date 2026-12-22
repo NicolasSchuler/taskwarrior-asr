@@ -372,16 +372,11 @@ pub async fn run_with_start_and_notify(
             unreachable!("handled before Config::load")
         }
         Some(Command::Doctor(args)) => {
-            // The repository's `.taskvoice.toml` warning joins the config warnings in the
-            // configuration row (and is not printed on its own).
+            // The repository's `.taskvoice.toml` warning and the notice about its unapproved
+            // text join the config warnings in the configuration row (and are not printed on
+            // their own).
             let ctx = resolve_context(&cfg, &cwd, &state, cli.project.as_deref(), false, false);
             let mut config_warnings = loaded.warnings.clone();
-            config_warnings.extend(ctx.config_warning);
-            config_warnings.extend(
-                context::take_withheld()
-                    .iter()
-                    .map(settings::withheld_notice),
-            );
             let (skip_mic_env, skip_mic_warning) =
                 doctor_skip_mic_env(env::var(DOCTOR_SKIP_MIC_ENV).ok().as_deref());
             config_warnings.extend(skip_mic_warning);
@@ -391,10 +386,19 @@ pub async fn run_with_start_and_notify(
                 cli.json,
                 DoctorOptions {
                     skip_mic: args.skip_mic || skip_mic_env,
+                    skip_asr: args.skip_asr,
+                    skip_llm: args.skip_llm,
                     taskwarrior: None,
                     config_source: loaded.source.clone(),
                     config_warnings,
+                    repository_warnings: ctx.config_warning.into_iter().collect(),
+                    unapproved_repository_text: context::take_withheld()
+                        .iter()
+                        .map(settings::withheld_notice)
+                        .collect(),
                     env_overrides: doctor::taskvoice_env_overrides(env::vars_os()),
+                    configured: loaded.configured,
+                    integrations: install::detect_integrations(),
                     state_dir: state.clone(),
                 },
             )

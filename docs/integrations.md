@@ -61,7 +61,7 @@ In the [Kitty](https://sw.kovidgoyal.net/kitty/) terminal, a key can open taskvo
    This appends to `$XDG_CONFIG_HOME/kitty/kitty.conf` (by default `~/.config/kitty/kitty.conf`). It reads that file and the files it includes, and skips any key you already mapped (also as the start of a sequence, with `kitty_mod` taken into account). It names each skipped key with the line that maps it and shows the line to add for another key. It does nothing if a taskvoice overlay mapping exists already. `taskvoice init` offers the same step when you run it inside Kitty.
 3. Reload Kitty's configuration.
 
-> **Set up the overlay with an earlier taskvoice?** Earlier versions suggested <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd>, which are Kitty's paste and the start of its background-opacity keys. taskvoice never rewrites your `kitty.conf`. `taskvoice install kitty --apply` names the lines that still use those keys. Change `ctrl+shift+v` to `ctrl+shift+d` and `ctrl+shift+a` to `ctrl+shift+i` on them, then reload Kitty.
+> **Set up the overlay with an earlier taskvoice?** Earlier versions suggested <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd>, which are Kitty's paste and the start of its background-opacity keys. taskvoice never rewrites your `kitty.conf`. `taskvoice install kitty --apply` and the Integrations row of `taskvoice doctor` name the lines that still use those keys. Change `ctrl+shift+v` to `ctrl+shift+d` and `ctrl+shift+a` to `ctrl+shift+i` on them, then reload Kitty.
 
 `--overlay` makes taskvoice close the overlay according to `ui.overlay_exit` after a successful capture, question or meeting.
 
@@ -114,5 +114,7 @@ If a notifier is missing or fails, taskvoice continues silently.
 ## Coding agents
 
 `taskvoice install agy` prints the command that registers taskvoice with the Antigravity CLI, and `--apply` runs it. That and other agents are covered in [Connect your agent](coding-agents.md#connect-your-agent).
+
+`taskvoice doctor` lists the agents whose configuration registers taskvoice's MCP server in its Integrations row. It reads the user-level files of Claude Code (`~/.claude.json`, for all projects or one), Codex (`~/.codex/config.toml`, or `$CODEX_HOME`), Gemini CLI (`~/.gemini/settings.json`), Antigravity (`~/.gemini/config/mcp_config.json`), Cursor (`~/.cursor/mcp.json`), VS Code (its user `mcp.json`) and Claude Desktop. A server counts when it is named `taskvoice` or its command is `taskvoice`. A project's own `.mcp.json` is not read. Kitty keys and agents are optional, so nothing set up is shown as ○, never as a warning.
 
 Next: [How taskvoice picks a project](projects.md) · [Daily commands](daily-use.md) · [Share tasks with your coding agent](coding-agents.md)

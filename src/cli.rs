@@ -218,7 +218,8 @@ pub enum Command {
     Init,
 
     /// Check the config, Taskwarrior, microphone, saved captures, hotkey worker and
-    /// integrations, and send a small test request to each server.
+    /// integrations, and send a small test request to each server. A server you have not set
+    /// up is marked as optional instead of failing; each problem ends with a next step.
     Doctor(DoctorArgs),
 
     /// Show or change settings in the config file, or print the example file.
@@ -721,6 +722,14 @@ pub struct DoctorArgs {
     /// `TASKVOICE_DOCTOR_SKIP_MIC` to true, yes, on or 1 does the same.
     #[arg(long)]
     pub skip_mic: bool,
+
+    /// Skip the speech-to-text check: send nothing to that server.
+    #[arg(long)]
+    pub skip_asr: bool,
+
+    /// Skip the language-model check: send nothing to that server.
+    #[arg(long)]
+    pub skip_llm: bool,
 }
 
 #[derive(Debug, Args, Default)]

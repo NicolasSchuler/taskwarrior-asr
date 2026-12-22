@@ -607,7 +607,7 @@ fn decision_receipt(trust: &RepoTrust, decision: Option<TrustDecision>, ui: UiCo
 
 /// `path` as one shell word for a command line to copy: `~/…` when that needs no quoting, else
 /// the full path in single quotes.
-fn shell_arg(path: &Path) -> String {
+pub(crate) fn shell_arg(path: &Path) -> String {
     let shown = display_path(path);
     let plain = |s: &str| {
         s.chars()
