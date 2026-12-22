@@ -1405,6 +1405,30 @@ fn completed_since_matches_filtering_the_full_export_in_rust() {
     );
 }
 
+/// The configuration file is looked for where Taskwarrior looks: `TASKRC`, then `~/.taskrc`,
+/// then the XDG folder.
+#[test]
+fn the_configuration_file_is_found_where_taskwarrior_looks() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let os = |path: &Path| Some(path.as_os_str().to_owned());
+    let find = |taskrc, xdg| process::find_rc_file(taskrc, os(home), xdg);
+    let default = home.join(".taskrc");
+    let own = home.join("own-taskrc");
+    assert_eq!(find(None, None), Some(default.clone()), "nothing exists");
+    let xdg_default = home.join(".config/task/taskrc");
+    fs::create_dir_all(xdg_default.parent().unwrap()).unwrap();
+    fs::write(&xdg_default, "").unwrap();
+    assert_eq!(find(None, None), Some(xdg_default));
+    let elsewhere = home.join("xdg");
+    assert_eq!(find(None, os(&elsewhere)), Some(default.clone()));
+    fs::write(&default, "").unwrap();
+    assert_eq!(find(None, None), Some(default));
+    assert_eq!(find(os(&own), None), Some(own));
+    assert_eq!(find(Some("~/own-taskrc".into()), None), None);
+    assert_eq!(process::find_rc_file(None, None, None), None);
+}
+
 /// Asked with `rc.confirmation=no`, Taskwarrior 2.x creates a missing configuration file without
 /// asking, where 3.x refuses. The readiness check must see the missing file on both and leave
 /// creating it to the user (DX-9).

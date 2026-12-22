@@ -314,3 +314,35 @@ fn new_tasks_and_findings_are_written_with_their_notes_by_one_task_run() {
     let global = find("Renew the lab license");
     assert!(global.get("project").is_none(), "{global}");
 }
+
+/// Without a configuration file, Taskwarrior 2.x creates a sample one and a data folder when told
+/// not to ask (`rc.confirmation=no`), where 3.x refuses. Every call then leaves that switch out,
+/// so both refuse, nothing is created, and the command says what to do.
+#[test]
+fn a_missing_taskwarrior_configuration_is_reported_and_never_created() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let missing = env.repo.join("no-such-taskrc");
+    for args in [
+        &["status", "--json"][..],
+        &["add", "--", "Email the reviewers"],
+    ] {
+        let mut cmd = without_terminal(&env);
+        let log = env.log_subprocesses(&mut cmd, &["task"]);
+        let out = cmd.env("TASKRC", &missing).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} {out:?}");
+        assert!(stderr.contains("run `task` once"), "{args:?}: {stderr}");
+        assert!(!missing.exists(), "{args:?} created the configuration file");
+        let calls = log.calls("task");
+        assert!(!calls.is_empty(), "{args:?}");
+        for call in calls {
+            assert!(!call.contains("rc.confirmation=no"), "{args:?}: {call}");
+        }
+    }
+}

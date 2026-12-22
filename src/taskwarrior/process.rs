@@ -180,7 +180,9 @@ fn wait_for_exit(pid: u32) -> std::io::Result<()> {
 /// Every call except [`Self::version`] is built by `run_command` as
 /// `<task_bin> <extra_rc…> rc.confirmation=no rc.bulk=0 rc.context=none <args…>` with `LC_ALL=C`:
 /// - `rc.confirmation=no`: stdin is `/dev/null`, so a confirmation prompt (deleting, modifying a
-///   recurring task) could never be answered.
+///   recurring task) could never be answered. Left out while Taskwarrior has no configuration
+///   file: with it, 2.x creates a sample file and a data folder without asking, where 3.x
+///   refuses. Without it, both refuse ([`TaskwarriorClient::lacks_rc_file`]).
 /// - `rc.bulk=0`: no "this command will modify N tasks, proceed?" prompt either, whatever the
 ///   user's bulk threshold.
 /// - `rc.context=none`: the user's active context would otherwise add its filter to every read
@@ -356,7 +358,9 @@ impl TaskwarriorClient {
         for rc in &self.extra_rc {
             cmd.arg(rc);
         }
-        cmd.arg("rc.confirmation=no");
+        if !self.rc_file_missing() {
+            cmd.arg("rc.confirmation=no");
+        }
         cmd.arg("rc.bulk=0");
         cmd.arg("rc.context=none");
         cmd.args(args);
@@ -438,27 +442,56 @@ impl TaskwarriorClient {
             if stderr.contains("Cannot proceed without rc file"))
     }
 
+    /// Whether Taskwarrior would find no configuration file for this client: the `rc:<file>` it is
+    /// given, else the user's (see [`find_rc_file`]).
+    fn rc_file_missing(&self) -> bool {
+        let file = match self.extra_rc.iter().find_map(|arg| arg.strip_prefix("rc:")) {
+            Some(file) => Some(PathBuf::from(file)),
+            None => find_rc_file(
+                std::env::var_os("TASKRC"),
+                std::env::var_os("HOME"),
+                std::env::var_os("XDG_CONFIG_HOME"),
+            ),
+        };
+        file.is_some_and(|file| !file.exists())
+    }
+
     /// Check whether Taskwarrior can execute a read query (verifies `.taskrc` / data store).
-    ///
-    /// Unlike every other call, without `rc.confirmation=no`: with it, Taskwarrior 2.x creates a
-    /// missing configuration file without asking, where 3.x refuses ([`Self::lacks_rc_file`]).
-    /// Without it, 2.x asks, reads no answer from the empty standard input and refuses too.
     pub(crate) fn check_ready(&self) -> Result<(), TaskwarriorError> {
-        self.call_counter.fetch_add(1, Ordering::Relaxed);
-        let mut cmd = Command::new(&self.task_bin);
-        cmd.args(&self.extra_rc)
-            .args([
-                "rc.bulk=0",
-                "rc.context=none",
-                "rc.verbose=nothing",
-                "rc.gc=0",
-                "_version",
-            ])
-            .env("LC_ALL", "C");
-        let out = self.run_with_deadline(&mut cmd, false, None)?;
+        let args = vec![
+            "rc.verbose=nothing".to_string(),
+            "rc.gc=0".to_string(),
+            "_version".to_string(),
+        ];
+        let out = self.run_raw(&args)?;
         if !out.status.success() {
             return Err(TaskwarriorError::from_failed_output(&out));
         }
         Ok(())
     }
+}
+
+/// The configuration file Taskwarrior reads, given the values of `TASKRC`, `HOME` and
+/// `XDG_CONFIG_HOME`: `TASKRC`, else `~/.taskrc`, else `task/taskrc` in the XDG folder if it
+/// exists; when none exists, the one Taskwarrior would create. `None` when that cannot be told
+/// (no home folder, or a `~` that Taskwarrior expands itself).
+pub(super) fn find_rc_file(
+    taskrc: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    xdg_config: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(taskrc) = taskrc {
+        let expands = taskrc.to_string_lossy().starts_with('~');
+        return (!expands).then(|| PathBuf::from(taskrc));
+    }
+    let home = PathBuf::from(home.filter(|home| !home.is_empty())?);
+    let default = home.join(".taskrc");
+    if default.exists() {
+        return Some(default);
+    }
+    let xdg = xdg_config
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("task/taskrc");
+    Some(if xdg.exists() { xdg } else { default })
 }
