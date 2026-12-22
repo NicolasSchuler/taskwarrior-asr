@@ -381,6 +381,70 @@ async fn worker_handles_a_stop_during_startup_and_releases_the_slot() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
+    // Real stop-signal handlers again, so in a process of its own as above.
+    const CHILD: &str = "TASKVOICE_TEST_WORKER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "toggle::tests::worker_that_records_nothing_frees_the_slot_and_logs_no_instructions",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut cfg = Config::default();
+    cfg.behavior.auto_detect_repo = false;
+    let instructions = "private instruction words";
+    let run = WorkerRun {
+        capture: WorkerCapture {
+            instructions: Some(instructions),
+            allow_fallback: false,
+        },
+        ..worker_run(&cfg, state)
+    };
+    let worker = run_capture_worker_with(run, || {
+        let capture = AudioCapture::without_device_for_tests(Vec::new(), 16_000);
+        capture.report_microphone_lost_for_tests();
+        Ok(capture)
+    });
+    let result = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap();
+
+    let err = result.expect_err("a recording without audio cannot be encoded");
+    assert!(
+        matches!(
+            err.downcast_ref::<crate::audio::AudioError>(),
+            Some(crate::audio::AudioError::MicrophoneLost(_))
+        ),
+        "{err:#}"
+    );
+    // The slot is given up before encoding, so the next press can start a worker at once.
+    assert!(!default_pid_file(state).exists());
+    assert!(!is_capture_lock_held(&default_lock_file(state)));
+    let log = fs::read_to_string(worker_log_path(state)).unwrap();
+    assert!(
+        log.contains("instructions for this capture: given")
+            && log.contains("recording stopped (microphone stream lost)")
+            && log.contains("could not encode the recording"),
+        "{log}"
+    );
+    assert!(!log.contains(instructions), "{log}");
+    // Nothing was recorded, so nothing is offered for retry.
+    assert_eq!(count_failed_captures(state), 0);
+}
+
+#[cfg(unix)]
 #[test]
 fn unpublished_workers_are_cancelled_and_reaped_even_if_another_process_holds_the_lock() {
     let tmp = TempDir::new().unwrap();

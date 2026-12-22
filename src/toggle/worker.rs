@@ -13,9 +13,10 @@ use super::{
     remove_pid_file_if_matches, write_pid_file,
 };
 use crate::application::capture_origin;
-use crate::audio::AudioCapture;
+use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio};
+use crate::capture_commit::CaptureOrigin;
 use crate::config::Config;
-use crate::context::{merge_instructions, resolve_context};
+use crate::context::{ResolvedContext, merge_instructions, resolve_context};
 use crate::notify::send_notification;
 use crate::perf::RunMetrics;
 use crate::providers::{Providers, WarmUp};
@@ -145,7 +146,14 @@ pub async fn run_capture_worker(run: WorkerRun<'_>) -> anyhow::Result<()> {
     .await
 }
 
+/// Title of the notification for a capture that failed before transcription.
+const CAPTURE_ERROR: &str = "taskvoice · capture error";
+
 /// Keep the device boundary after signal registration and PID publication.
+///
+/// Steps: open the redacting log, register stop signals, claim `capture.lock`, open the
+/// microphone, resolve the repository context while recording, record until stopped, release the
+/// slot, encode, and hand the recording to [`process_worker_capture`].
 pub(super) async fn run_capture_worker_with(
     run: WorkerRun<'_>,
     open_microphone: impl FnOnce() -> Result<AudioCapture, crate::audio::AudioError>,
@@ -159,33 +167,11 @@ pub(super) async fn run_capture_worker_with(
         pid_file,
         notify_enabled,
     } = run;
-    let explicit_instructions = capture_flags.instructions;
     let mut metrics = RunMetrics::new("toggle");
     metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
+    let mut log = open_worker_log(&run);
 
-    let mut log = WorkerLog::new(state_dir);
-    for secret in [cfg.asr.resolve_api_key(), cfg.llm.resolve_api_key()]
-        .into_iter()
-        .flatten()
-    {
-        log.redact(&secret);
-    }
-    if let Some(text) = explicit_instructions {
-        log.redact(text);
-    }
-    log.info(&format!(
-        "worker started (cwd: {}, project: {}, instructions for this capture: {})",
-        cwd.display(),
-        explicit_project.unwrap_or("from repository"),
-        if explicit_instructions.is_some_and(|s| !s.trim().is_empty()) {
-            "given"
-        } else {
-            "none"
-        }
-    ));
-
-    let my_pid = std::process::id();
     let pid_path = pid_file
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_pid_file(state_dir));
@@ -196,26 +182,19 @@ pub(super) async fn run_capture_worker_with(
     // still opening is kept and ends the recording at once. Without them a press would kill the
     // worker and lose the recording, so the worker stops before it records anything.
     #[cfg(unix)]
-    let mut signals = match register_stop_signals() {
-        Ok(signals) => signals,
-        Err(err) => {
-            let err = anyhow::Error::new(err).context(
-                "could not handle the stop signal, so a second hotkey press would lose the recording; not recording",
-            );
-            log.error(&format!("{err:#}"));
-            send_notification(
-                notify_enabled,
-                "taskvoice · capture error",
-                &format!("{err:#}"),
-            );
-            return Err(err);
-        }
-    };
+    let mut signals = register_stop_signals().map_err(|err| {
+        let err = anyhow::Error::new(err).context(
+            "could not handle the stop signal, so a second hotkey press would lose the recording; not recording",
+        );
+        let text = format!("{err:#}");
+        give_up(&mut log, notify_enabled, CAPTURE_ERROR, &text, &text);
+        err
+    })?;
 
     // `capture.lock` is taken and the PID published before opening the microphone, which can
     // take seconds (e.g. a Bluetooth profile switch).
     let mut record = CapturePidRecord {
-        pid: my_pid,
+        pid: std::process::id(),
         started_at: Utc::now(),
         project: explicit_project.map(ToString::to_string),
         cwd: cwd.to_path_buf(),
@@ -231,26 +210,26 @@ pub(super) async fn run_capture_worker_with(
             return Ok(());
         }
         Err(err) => {
-            log.error(&format!("{err:#}"));
-            send_notification(
-                notify_enabled,
-                "taskvoice · capture error",
-                &format!("{err:#}"),
-            );
+            let text = format!("{err:#}");
+            give_up(&mut log, notify_enabled, CAPTURE_ERROR, &text, &text);
             return Err(err);
         }
     };
     log.info(&format!("PID published in {}", pid_path.display()));
 
     let mic_t0 = Instant::now();
-    let capture = match open_microphone() {
-        Ok(capture) => capture,
-        Err(err) => {
-            log.error(&format!("microphone error: {err}"));
-            send_notification(notify_enabled, "taskvoice · mic error", &err.to_string());
-            return Err(err.into());
-        }
-    };
+    let capture = open_microphone().map_err(|err| {
+        let body = err.to_string();
+        let logged = format!("microphone error: {body}");
+        give_up(
+            &mut log,
+            notify_enabled,
+            "taskvoice · mic error",
+            &logged,
+            &body,
+        );
+        anyhow::Error::from(err)
+    })?;
     let device_name = capture.device_name.clone();
     metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
     // Connections to both servers open while the user speaks; a client that cannot be built is
@@ -264,34 +243,7 @@ pub(super) async fn run_capture_worker_with(
         mic_t0.elapsed().as_millis()
     ));
 
-    // Resolve repository context while already recording.
-    let ctx_t0 = Instant::now();
-    if let Some(text) = &cfg.llm.instructions {
-        log.redact(text);
-    }
-    if let Some(text) = explicit_instructions {
-        log.redact(text);
-    }
-    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, true, true);
-    if let Some(text) = &ctx.instructions {
-        log.redact(text);
-    }
-    ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-    if let Some(text) = &ctx.instructions {
-        log.redact(text);
-    }
-    metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-    metrics.project = ctx.project.clone();
-    if let Some(warning) = &ctx.config_warning {
-        log.error(&format!("repository configuration: {warning}"));
-    }
-
-    let origin = capture_origin(
-        &ctx,
-        cwd,
-        explicit_instructions,
-        Local::now().fixed_offset(),
-    );
+    let (ctx, origin) = resolve_while_recording(&run, &mut log, &mut metrics);
     record.project = ctx.project.clone();
     record.cwd = origin.cwd.clone();
     record.mic_open = true;
@@ -304,18 +256,12 @@ pub(super) async fn run_capture_worker_with(
     let stop_reason = wait_for_stop_or_limit(&capture, &mut signals).await;
     log.info(&format!("recording stopped ({stop_reason})"));
 
-    let raw_audio = match capture.stop_raw() {
-        Ok(res) => res,
-        Err(err) => {
-            log.error(&format!("capture error: {err}"));
-            send_notification(
-                notify_enabled,
-                "taskvoice · capture error",
-                &err.to_string(),
-            );
-            return Err(err.into());
-        }
-    };
+    let raw_audio = capture.stop_raw().map_err(|err| {
+        let body = err.to_string();
+        let logged = format!("capture error: {body}");
+        give_up(&mut log, notify_enabled, CAPTURE_ERROR, &logged, &body);
+        anyhow::Error::from(err)
+    })?;
 
     // The PID file is removed while `capture.lock` is still held, then the lock is released, so
     // this exiting worker cannot unlink a successor's PID file.
@@ -327,22 +273,17 @@ pub(super) async fn run_capture_worker_with(
     }
 
     let enc_t0 = Instant::now();
-    let encoded = tokio::task::spawn_blocking(move || raw_audio.into_wav_result())
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|res| res.map_err(anyhow::Error::from));
-    let audio = match encoded {
-        Ok(audio) => audio,
-        Err(err) => {
-            log.error(&format!("could not encode the recording: {err:#}"));
-            send_notification(
-                notify_enabled,
-                "taskvoice · capture error",
-                &err.to_string(),
-            );
-            return Err(err);
-        }
-    };
+    let audio = encode_recording(raw_audio).await.map_err(|err| {
+        let logged = format!("could not encode the recording: {err:#}");
+        give_up(
+            &mut log,
+            notify_enabled,
+            CAPTURE_ERROR,
+            &logged,
+            &err.to_string(),
+        );
+        err
+    })?;
     metrics.ms.encode = Some(enc_t0.elapsed().as_millis() as u64);
 
     let tw = TaskwarriorClient::default();
@@ -359,6 +300,92 @@ pub(super) async fn run_capture_worker_with(
     let (notice, result) = process_worker_capture(job, clients, audio, metrics, &mut log).await;
     send_notification(notify_enabled, &notice.title, &notice.body);
     result
+}
+
+/// The worker log with the keys and this capture's instructions registered for redaction, and
+/// its start line written. The start line names the directory and project, never the
+/// instructions.
+fn open_worker_log(run: &WorkerRun<'_>) -> WorkerLog {
+    let explicit_instructions = run.capture.instructions;
+    let mut log = WorkerLog::new(run.state_dir);
+    for secret in [run.cfg.asr.resolve_api_key(), run.cfg.llm.resolve_api_key()]
+        .into_iter()
+        .flatten()
+    {
+        log.redact(&secret);
+    }
+    if let Some(text) = explicit_instructions {
+        log.redact(text);
+    }
+    log.info(&format!(
+        "worker started (cwd: {}, project: {}, instructions for this capture: {})",
+        run.cwd.display(),
+        run.explicit_project.unwrap_or("from repository"),
+        if explicit_instructions.is_some_and(|s| !s.trim().is_empty()) {
+            "given"
+        } else {
+            "none"
+        }
+    ));
+    log
+}
+
+/// Log a failure that ends the worker before transcription and say so in a notification.
+fn give_up(log: &mut WorkerLog, notify_enabled: bool, title: &str, logged: &str, body: &str) {
+    log.error(logged);
+    send_notification(notify_enabled, title, body);
+}
+
+/// Resolve the repository context while already recording: project, merged instructions (all
+/// registered for redaction first) and the capture's origin.
+fn resolve_while_recording(
+    run: &WorkerRun<'_>,
+    log: &mut WorkerLog,
+    metrics: &mut RunMetrics,
+) -> (ResolvedContext, CaptureOrigin) {
+    let explicit_instructions = run.capture.instructions;
+    let ctx_t0 = Instant::now();
+    if let Some(text) = &run.cfg.llm.instructions {
+        log.redact(text);
+    }
+    if let Some(text) = explicit_instructions {
+        log.redact(text);
+    }
+    let mut ctx = resolve_context(
+        run.cfg,
+        run.cwd,
+        run.state_dir,
+        run.explicit_project,
+        true,
+        true,
+    );
+    if let Some(text) = &ctx.instructions {
+        log.redact(text);
+    }
+    ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+    if let Some(text) = &ctx.instructions {
+        log.redact(text);
+    }
+    metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+    metrics.project = ctx.project.clone();
+    if let Some(warning) = &ctx.config_warning {
+        log.error(&format!("repository configuration: {warning}"));
+    }
+    let origin = capture_origin(
+        &ctx,
+        run.cwd,
+        explicit_instructions,
+        Local::now().fixed_offset(),
+    );
+    (ctx, origin)
+}
+
+/// Encode the recording to WAV off the async runtime.
+async fn encode_recording(raw_audio: RawCapturedAudio) -> anyhow::Result<AudioCaptureResult> {
+    tokio::task::spawn_blocking(move || raw_audio.into_wav_result())
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|res| res.map_err(anyhow::Error::from))
 }
 
 /// Why the recording must end without a stop signal: the length cap or a lost microphone.
