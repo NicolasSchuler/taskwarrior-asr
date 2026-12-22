@@ -194,6 +194,7 @@ taskvoice spellings remove LoRA                # forget the one for this project
 - A spelling for a project also applies to its subprojects: one for `paper` is used in `paper.ablation`, but not in another project, so “Call Laura” elsewhere stays as it is. Without a project (outside a repository, or with `--global`) it applies everywhere. `-p` names another project.
 - `--heard` is kept for the list only and never sent.
 - taskvoice keeps up to 200 spellings in `spellings.json` in the [state directory](privacy.md#what-is-stored-on-your-machine), readable only by you, and sends at most the 50 newest that apply to a capture.
+- If that file is damaged or a newer taskvoice wrote it, captures go on without its words and say so, and `taskvoice spellings` leaves the file as it is.
 - Set `behavior.remember_spellings = false` to stop sending them without deleting them. `taskvoice spellings --json` lists them for scripts.
 
 ## Transcript annotations

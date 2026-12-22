@@ -34,7 +34,7 @@ pub fn run_spellings_flow(
 
     match &args.action {
         None | Some(SpellingsCommand::List) => {
-            let all = spellings::list(state_dir);
+            let all = spellings::list(state_dir)?;
             if mode.json {
                 let entries: Vec<_> = all
                     .iter()
@@ -98,7 +98,7 @@ pub fn run_spellings_flow(
                     scope(project)
                 )?;
             } else {
-                let elsewhere: Vec<String> = spellings::list(state_dir)
+                let elsewhere: Vec<String> = spellings::list(state_dir)?
                     .iter()
                     .filter(|entry| entry.spelling.to_lowercase() == spelling.to_lowercase())
                     .map(|entry| scope(entry.project.as_deref()))

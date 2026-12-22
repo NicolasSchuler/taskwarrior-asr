@@ -430,27 +430,28 @@ pub fn read_last_repo(state_dir: &Path) -> Option<LastRepoRecord> {
     None
 }
 
-/// `raw` as a language tag in the shape of BCP 47 (a primary language of two or three letters,
-/// then up to three subtags of two to eight letters or digits, separated by `-` or `_`), or
-/// `None`. The primary language is lowercased; nothing else changes. Keeping the shape this
-/// narrow is what lets `.taskvoice.toml`'s `language` reach the model without approval.
+/// `raw` as a language tag in the shape of BCP 47: a primary language of two or three letters,
+/// then an optional script of four letters (`Hant`) and an optional region of two letters or
+/// three digits (`BR`, `419`), separated by `-` or `_`. Everything else is `None`, also longer
+/// tags: this shape leaves no room for words, which is what lets `.taskvoice.toml`'s `language`
+/// reach the model without approval. The primary language is lowercased; nothing else changes.
 pub(crate) fn language_tag(raw: &str) -> Option<String> {
     let raw = raw.trim();
+    let letters = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
     let mut parts = raw.split(['-', '_']);
-    let primary = parts.next()?;
-    let primary_ok =
-        (2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_alphabetic());
-    let mut subtags = 0;
-    for part in parts {
-        subtags += 1;
-        if subtags > 3
-            || !(2..=8).contains(&part.len())
-            || !part.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
-            return None;
-        }
+    let primary = parts
+        .next()
+        .filter(|part| (2..=3).contains(&part.len()) && letters(part))?;
+    let mut next = parts.next();
+    if next.is_some_and(|part| part.len() == 4 && letters(part)) {
+        next = parts.next();
     }
-    primary_ok.then(|| format!("{}{}", primary.to_ascii_lowercase(), &raw[primary.len()..]))
+    let region_ok = next.is_none_or(|part| {
+        (part.len() == 2 && letters(part))
+            || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    (region_ok && parts.next().is_none())
+        .then(|| format!("{}{}", primary.to_ascii_lowercase(), &raw[primary.len()..]))
 }
 
 /// Merge and deduplicate global + per-repo technical vocabulary terms (case-insensitive dedupe,
@@ -791,7 +792,10 @@ pub(crate) fn resolve_context_using(
     // The user's own remembered spellings for this project join the vocabulary (no approval:
     // they come from `taskvoice spellings add`, not from the repository).
     let remembered = if cfg.behavior.remember_spellings {
-        spellings::active_terms(state_dir, project.as_deref())
+        spellings::active_terms(state_dir, project.as_deref()).unwrap_or_else(|err| {
+            warning.get_or_insert_with(|| format!("remembered spellings are not used: {err}"));
+            Vec::new()
+        })
     } else {
         Vec::new()
     };

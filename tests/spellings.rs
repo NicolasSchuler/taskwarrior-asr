@@ -157,3 +157,36 @@ fn spellings_with_control_characters_or_too_long_are_refused() {
     }
     assert!(!env.state_dir.join("spellings.json").exists());
 }
+
+/// The words exist nowhere else, so a file taskvoice cannot read is reported and kept, and a
+/// capture goes on without them.
+#[tokio::test]
+async fn an_unreadable_spellings_file_is_reported_and_kept() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let stored = env.state_dir.join("spellings.json");
+    fs::create_dir_all(&env.state_dir).unwrap();
+    for (contents, reason) in [
+        ("{\"v\": 1, \"entries\": [", "is damaged"),
+        ("{\"v\": 9, \"words\": []}", "a newer taskvoice"),
+    ] {
+        fs::write(&stored, contents).unwrap();
+        for args in [&["spellings"][..], &["spellings", "add", "LoRA"]] {
+            let out = env.cmd().args(args).output().unwrap();
+            assert!(!out.status.success(), "{args:?}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(reason), "{stderr}");
+        }
+        assert_eq!(fs::read_to_string(&stored).unwrap(), contents);
+
+        let out = env.cmd().args(["add", "Train it"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("remembered spellings are not used") && stderr.contains(reason),
+            "{stderr}"
+        );
+    }
+}

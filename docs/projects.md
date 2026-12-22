@@ -101,7 +101,7 @@ instructions = "Keep task descriptions short."
 | `sync_markdown` | A Markdown file that taskvoice keeps up to date with the project's open tasks and recent findings, like the brief `taskvoice context` prints |
 | `meetings_dir` | Folder for [meeting summaries](meetings.md), instead of `meeting.dir` |
 | `instructions` | LLM instructions for this repository, added after your global ones ([Custom instructions](configuration.md#custom-instructions)) once you [approve them](#approve-text-for-your-models) |
-| `language` | Language for task descriptions, findings and meeting notes captured here, such as `en`, `de` or `pt-BR`, whatever language you speak or type. Without it they stay in the language of your words. It must be a language tag; anything else is ignored with a warning |
+| `language` | Language for task descriptions, findings and meeting notes captured here, such as `en`, `de` or `pt-BR`, whatever language you speak or type. Without it they stay in the language of your words. Only a language code, with a script or region if you need one (`zh-Hant`, `es-419`), is accepted; anything else is ignored with a warning |
 
 ### Approve text for your models
 
@@ -116,7 +116,7 @@ instructions = "Keep task descriptions short."
 
 Decisions are kept in `repo_trust.json` in the [state directory](privacy.md#what-is-stored-on-your-machine), readable only by you, with the file's path and a SHA-256 digest of the text, not the text itself.
 
-What the file can do without approval: choose the project (`project`), add tags (`tags`, `finding_tag`), name the language of descriptions (`language`, which must be a language tag such as `de`, so it cannot carry instructions), and write the Markdown brief and meeting summaries to paths inside the repository (`sync_markdown`, `meetings_dir`, confined as described below). It cannot change your servers, keys or any other setting from your config file, and it cannot write outside the repository.
+What the file can do without approval: choose the project (`project`), add tags (`tags`, `finding_tag`), name the language of descriptions (`language`, only a code such as `de` or `pt-BR`, which leaves no room for instructions), and write the Markdown brief and meeting summaries to paths inside the repository (`sync_markdown`, `meetings_dir`, confined as described below). It cannot change your servers, keys or any other setting from your config file, and it cannot write outside the repository.
 
 ### File and path rules
 

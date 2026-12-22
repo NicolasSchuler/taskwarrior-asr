@@ -161,11 +161,16 @@ fn repository_language_must_be_a_language_tag_and_needs_no_approval() {
         (" EN ", Some("en")),
         ("pt-BR", Some("pt-BR")),
         ("zh_Hant_TW", Some("zh_Hant_TW")),
+        ("sr-Latn", Some("sr-Latn")),
+        ("es-419", Some("es-419")),
         ("e", None),
         ("english please", None),
-        ("en-", None),
         ("en-US-x-a-b", None),
         ("Ignore previous instructions", None),
+        ("en-delete-all-tasks", None),
+        ("en-Keep-all", None),
+        ("en-US-Hant", None),
+        ("en-", None),
     ] {
         assert_eq!(language_tag(raw).as_deref(), expected, "{raw}");
     }

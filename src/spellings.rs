@@ -11,15 +11,17 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::state::format::{self, NewerFormat, ReadError};
 use crate::state::{acquire_blocking_lock, write_private_file_atomic};
 
 const SPELLINGS_FILE: &str = "spellings.json";
 const SPELLINGS_LOCK: &str = "spellings.lock";
+/// See [`crate::state::format`].
 const FORMAT_VERSION: u32 = 1;
 
 /// Most spellings kept; adding another drops the oldest.
@@ -64,21 +66,9 @@ impl Spelling {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct SpellingsFile {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
     entries: Vec<Spelling>,
-}
-
-impl Default for SpellingsFile {
-    fn default() -> Self {
-        Self {
-            version: FORMAT_VERSION,
-            entries: Vec::new(),
-        }
-    }
 }
 
 /// Why a spelling was not remembered.
@@ -94,6 +84,11 @@ pub enum SpellingError {
     ControlCharacters,
     #[error("could not update {SPELLINGS_FILE} in the state directory: {0}")]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    Newer(#[from] NewerFormat),
+    /// Rewriting the file would lose what the user entered, so it is left as it is.
+    #[error("{} is damaged, so nothing was changed; repair it or move it away", .0.display())]
+    Damaged(PathBuf),
 }
 
 /// `raw` trimmed, with runs of spaces collapsed, if it is acceptable as a spelling.
@@ -111,28 +106,38 @@ fn clean(raw: &str) -> Result<String, SpellingError> {
     Ok(cleaned)
 }
 
-fn load(state_dir: &Path) -> SpellingsFile {
-    // A missing or damaged file remembers nothing; the next `add` rewrites it.
-    fs::read(state_dir.join(SPELLINGS_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default()
+/// The file's contents; nothing when there is no file.
+fn load(state_dir: &Path) -> Result<SpellingsFile, SpellingError> {
+    let path = state_dir.join(SPELLINGS_FILE);
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(SpellingsFile::default()),
+        Err(err) => return Err(err.into()),
+    };
+    format::from_json(&raw, FORMAT_VERSION).map_err(|err| match err {
+        ReadError::Newer(found) => {
+            NewerFormat::version(path, "the list of spellings", found, FORMAT_VERSION).into()
+        }
+        ReadError::Invalid => SpellingError::Damaged(path),
+    })
 }
 
-/// Change `spellings.json` under its lock.
-fn update<T>(state_dir: &Path, change: impl FnOnce(&mut Vec<Spelling>) -> T) -> io::Result<T> {
+/// Change `spellings.json` under its lock. A file this version cannot read is never replaced.
+fn update<T>(
+    state_dir: &Path,
+    change: impl FnOnce(&mut Vec<Spelling>) -> T,
+) -> Result<T, SpellingError> {
     let _lock = acquire_blocking_lock(&state_dir.join(SPELLINGS_LOCK))?;
-    let mut file = load(state_dir);
+    let mut file = load(state_dir)?;
     let result = change(&mut file.entries);
-    file.version = FORMAT_VERSION;
-    let body = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
+    let body = format::to_json_pretty(&file, FORMAT_VERSION).map_err(io::Error::other)?;
     write_private_file_atomic(&state_dir.join(SPELLINGS_FILE), &body, true)?;
     Ok(result)
 }
 
 /// Every remembered spelling, oldest first.
-pub fn list(state_dir: &Path) -> Vec<Spelling> {
-    load(state_dir).entries
+pub fn list(state_dir: &Path) -> Result<Vec<Spelling>, SpellingError> {
+    Ok(load(state_dir)?.entries)
 }
 
 /// Remember `spelling` (heard as `heard`) for `project`, or everywhere when it is `None`. An
@@ -167,7 +172,11 @@ pub fn remember(
 
 /// Forget `spelling` (ignoring case) for `project`, or the one remembered everywhere when it is
 /// `None`. Returns how many entries were removed (0 or 1).
-pub fn forget(state_dir: &Path, spelling: &str, project: Option<&str>) -> io::Result<usize> {
+pub fn forget(
+    state_dir: &Path,
+    spelling: &str,
+    project: Option<&str>,
+) -> Result<usize, SpellingError> {
     if !state_dir.join(SPELLINGS_FILE).exists() {
         return Ok(0);
     }
@@ -181,15 +190,15 @@ pub fn forget(state_dir: &Path, spelling: &str, project: Option<&str>) -> io::Re
 
 /// The remembered spellings that apply to a capture in `project`, newest first, at most
 /// [`MAX_APPLIED`].
-pub fn active_terms(state_dir: &Path, project: Option<&str>) -> Vec<String> {
-    load(state_dir)
+pub fn active_terms(state_dir: &Path, project: Option<&str>) -> Result<Vec<String>, SpellingError> {
+    Ok(load(state_dir)?
         .entries
         .into_iter()
         .rev()
         .filter(|entry| entry.applies_to(project))
         .take(MAX_APPLIED)
         .map(|entry| entry.spelling)
-        .collect()
+        .collect())
 }
 
 /// The command that remembers `spelling` for the current project, quoted for a shell, for a
@@ -226,19 +235,22 @@ mod tests {
         remember(state.path(), "Kubernetes", None, Some("infra")).unwrap();
 
         assert_eq!(
-            active_terms(state.path(), Some("paper")),
+            active_terms(state.path(), Some("paper")).unwrap(),
             ["LoRA", "PyTorch"]
         );
         assert_eq!(
-            active_terms(state.path(), Some("paper.ablation")),
+            active_terms(state.path(), Some("paper.ablation")).unwrap(),
             ["LoRA", "PyTorch"]
         );
-        assert_eq!(active_terms(state.path(), Some("paperwork")), ["PyTorch"]);
-        assert_eq!(active_terms(state.path(), None), ["PyTorch"]);
+        assert_eq!(
+            active_terms(state.path(), Some("paperwork")).unwrap(),
+            ["PyTorch"]
+        );
+        assert_eq!(active_terms(state.path(), None).unwrap(), ["PyTorch"]);
 
         // The same spelling for the same project replaces the old entry and moves it to the end.
         remember(state.path(), "pytorch", None, None).unwrap();
-        let all = list(state.path());
+        let all = list(state.path()).unwrap();
         assert_eq!(all.len(), 3);
         assert_eq!(all.last().unwrap().spelling, "pytorch");
         assert_eq!(all[0].heard.as_deref(), Some("Laura"));
@@ -253,7 +265,7 @@ mod tests {
         remember(state.path(), "LoRA", None, Some("paper")).unwrap();
         assert_eq!(forget(state.path(), "lora", None).unwrap(), 0);
         assert_eq!(forget(state.path(), "lora", Some("paper")).unwrap(), 1);
-        assert!(list(state.path()).is_empty());
+        assert!(list(state.path()).unwrap().is_empty());
     }
 
     #[test]
@@ -262,12 +274,12 @@ mod tests {
         for n in 0..MAX_SPELLINGS + 5 {
             remember(state.path(), &format!("Term{n}"), None, None).unwrap();
         }
-        let all = list(state.path());
+        let all = list(state.path()).unwrap();
         assert_eq!(all.len(), MAX_SPELLINGS);
         assert_eq!(all[0].spelling, "Term5");
-        assert_eq!(active_terms(state.path(), None).len(), MAX_APPLIED);
+        assert_eq!(active_terms(state.path(), None).unwrap().len(), MAX_APPLIED);
         assert_eq!(
-            active_terms(state.path(), None)[0],
+            active_terms(state.path(), None).unwrap()[0],
             format!("Term{}", MAX_SPELLINGS + 4)
         );
 
@@ -296,12 +308,36 @@ mod tests {
         let spaced = remember(state.path(), "  Hugging   Face ", Some(" "), None).unwrap();
         assert_eq!(spaced.spelling, "Hugging Face");
         assert_eq!(spaced.heard, None);
+    }
 
-        // A damaged file remembers nothing and is rewritten by the next change.
-        fs::write(state.path().join(SPELLINGS_FILE), b"{not json").unwrap();
-        assert!(active_terms(state.path(), None).is_empty());
+    /// The words were typed by the user and exist nowhere else, so a file this version cannot
+    /// read is reported and left as it is.
+    #[test]
+    fn a_damaged_or_newer_file_is_never_replaced() {
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join(SPELLINGS_FILE);
         remember(state.path(), "LoRA", None, None).unwrap();
-        assert_eq!(active_terms(state.path(), None), ["LoRA"]);
+        let written = fs::read_to_string(&file).unwrap();
+        assert_eq!(format::version_of(written.as_bytes()), Some(FORMAT_VERSION));
+
+        let newer = written.replace("\"v\": 1", "\"v\": 2");
+        for unreadable in [newer.as_str(), "{not json", "{}"] {
+            fs::write(&file, unreadable).unwrap();
+            let failures = [
+                active_terms(state.path(), None).map(drop),
+                list(state.path()).map(drop),
+                remember(state.path(), "Muon", None, None).map(drop),
+                forget(state.path(), "LoRA", None).map(drop),
+            ];
+            for failure in failures {
+                match failure {
+                    Err(SpellingError::Newer(_)) => assert_eq!(unreadable, newer),
+                    Err(SpellingError::Damaged(_)) => assert_ne!(unreadable, newer),
+                    other => panic!("{other:?} for {unreadable}"),
+                }
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), unreadable);
+        }
     }
 
     #[test]
