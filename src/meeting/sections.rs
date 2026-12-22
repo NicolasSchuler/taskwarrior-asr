@@ -6,6 +6,9 @@
 //! header no longer names the meeting, the heading appears more than once, or the heading is gone
 //! although the section had content (the user removed or renamed it).
 
+use crate::cli::MeetingSection;
+use crate::llm::MeetingAnalysis;
+
 /// A section of a meeting note that can be written again on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteSection {
@@ -26,6 +29,29 @@ impl NoteSection {
         Self::Questions,
     ];
 
+    /// The name `meeting reprocess --section` takes and `--json` reports.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Decisions => "decisions",
+            Self::Topics => "topics",
+            Self::Actions => "actions",
+            Self::Questions => "questions",
+        }
+    }
+
+    /// Replace this section's part of `stored` with the same part of `fresh`; the other parts
+    /// (and the title) stay.
+    pub(super) fn replace_part(self, stored: &mut MeetingAnalysis, fresh: MeetingAnalysis) {
+        match self {
+            Self::Summary => stored.summary = fresh.summary,
+            Self::Decisions => stored.key_decisions = fresh.key_decisions,
+            Self::Topics => stored.discussion_topics = fresh.discussion_topics,
+            Self::Actions => stored.items = fresh.items,
+            Self::Questions => stored.open_questions = fresh.open_questions,
+        }
+    }
+
     pub(super) fn heading(self) -> &'static str {
         match self {
             Self::Summary => "## Executive Summary",
@@ -33,6 +59,18 @@ impl NoteSection {
             Self::Topics => "## Discussion Topics",
             Self::Actions => "## Action Items & Findings",
             Self::Questions => "## Open Questions",
+        }
+    }
+}
+
+impl From<MeetingSection> for NoteSection {
+    fn from(section: MeetingSection) -> Self {
+        match section {
+            MeetingSection::Summary => Self::Summary,
+            MeetingSection::Decisions => Self::Decisions,
+            MeetingSection::Topics => Self::Topics,
+            MeetingSection::Actions => Self::Actions,
+            MeetingSection::Questions => Self::Questions,
         }
     }
 }

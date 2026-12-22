@@ -742,3 +742,217 @@ async fn the_note_names_the_task_each_saved_action_became() {
     );
     assert_eq!(env.export().len(), 1);
 }
+
+async fn answer_meeting(llm: &MockServer, analysis: Value) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": analysis.to_string()}}]
+        })))
+        .mount(llm)
+        .await;
+}
+
+#[tokio::test]
+async fn one_section_is_written_again_and_every_other_byte_of_the_note_stays() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    answer_meeting(
+        &llm,
+        json!({
+            "title": "Design discussion",
+            "summary": "We will meet next week.",
+            "key_decisions": ["Ship on Friday"],
+            "open_questions": ["Who hosts?"],
+            "items": [{"kind": "todo", "description": "Schedule the next meeting"}]
+        }),
+    )
+    .await;
+    let env = meeting_environment(&llm);
+    let first = json_result(
+        env.cmd()
+            .args([
+                "meeting",
+                "--transcript",
+                "notes.txt",
+                "--no-tasks",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let path = first["markdown_path"].as_str().unwrap().to_string();
+    let id = first["meeting"]["id"].as_str().unwrap().to_string();
+    let written = fs::read_to_string(&path).unwrap();
+    // The user adds a line to the summary and a section of their own.
+    let edited = written
+        .replace(
+            "We will meet next week.\n",
+            "We will meet next week.\nMy own line.\n",
+        )
+        .replace(
+            "## Open Questions",
+            "## My notes\n\nKeep this.\n\n## Open Questions",
+        );
+    assert_ne!(edited, written);
+    fs::write(&path, &edited).unwrap();
+
+    llm.reset().await;
+    answer_meeting(
+        &llm,
+        json!({
+            "title": "Another title",
+            "summary": "A different summary.",
+            "key_decisions": ["Ship on Monday", "Hire a tester"],
+            "open_questions": ["Something else?"],
+            "items": []
+        }),
+    )
+    .await;
+    let result = json_result(
+        env.cmd()
+            .args([
+                "meeting",
+                "reprocess",
+                &id,
+                "--section",
+                "decisions",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["section"], "decisions", "{result}");
+    assert!(result["committed_batch"].is_null(), "{result}");
+    let note = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        note,
+        edited.replace("- Ship on Friday\n", "- Ship on Monday\n- Hire a tester\n")
+    );
+    // Only that part of the stored analysis changed, and it is saved.
+    let shown = json_result(
+        env.cmd()
+            .args(["meeting", "show", &id, "--json"])
+            .output()
+            .unwrap(),
+    );
+    for meeting in [&result["meeting"], &shown] {
+        let analysis = &meeting["analysis"];
+        assert_eq!(
+            analysis["key_decisions"],
+            json!(["Ship on Monday", "Hire a tester"]),
+            "{meeting}"
+        );
+        assert_eq!(analysis["summary"], "We will meet next week.", "{meeting}");
+        assert_eq!(
+            analysis["open_questions"],
+            json!(["Who hosts?"]),
+            "{meeting}"
+        );
+        assert_eq!(analysis["items"].as_array().unwrap().len(), 1, "{meeting}");
+        assert_eq!(meeting["title"], "Design discussion", "{meeting}");
+    }
+    assert!(env.export().is_empty());
+
+    // A heading the user doubled makes the section unclear: refused before the model is asked.
+    let asked = llm.received_requests().await.unwrap().len();
+    let doubled = format!("{note}\n## Key Decisions\n\nMine.\n");
+    fs::write(&path, &doubled).unwrap();
+    let out = env
+        .cmd()
+        .args(["meeting", "reprocess", &id, "--section", "decisions"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out).contains("has the heading `## Key Decisions` more than once"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(llm.received_requests().await.unwrap().len(), asked);
+    assert_eq!(fs::read_to_string(&path).unwrap(), doubled);
+
+    // So does a section with content whose heading the user renamed.
+    let renamed = note.replace("## Open Questions", "## Questions");
+    fs::write(&path, &renamed).unwrap();
+    let out = env
+        .cmd()
+        .args(["meeting", "reprocess", &id, "--section", "questions"])
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&out).contains("the heading `## Open Questions` is gone"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), renamed);
+
+    // A new project would change the header, which the section keeps.
+    fs::write(&path, &note).unwrap();
+    let out = env
+        .cmd()
+        .args([
+            "meeting",
+            "reprocess",
+            &id,
+            "--section",
+            "summary",
+            "--no-project",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&out).contains("change the note's header"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(llm.received_requests().await.unwrap().len(), asked);
+
+    // Without an answer from the model nothing changes.
+    llm.reset().await;
+    let out = env
+        .cmd()
+        .args(["meeting", "reprocess", &id, "--section", "summary"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out).contains("no new summary section; the note and the session are unchanged"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), note);
+    let after = json_result(
+        env.cmd()
+            .args(["meeting", "show", &id, "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(after["analysis"], shown["analysis"]);
+
+    // On a terminal the receipt names the note and shows the new section.
+    answer_meeting(
+        &llm,
+        json!({"title": "T", "summary": "S", "open_questions": ["Something else?"]}),
+    )
+    .await;
+    let out = env
+        .cmd()
+        .args(["meeting", "reprocess", &id, "--section", "questions"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "Rewrote Open Questions in {path}; the rest of the note is unchanged."
+        )) && stdout.ends_with("## Open Questions\n\n- Something else?\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        note.replace("- Who hosts?\n", "- Something else?\n")
+    );
+}

@@ -90,7 +90,7 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its `name`, `status` (`pass`, `warn`, `fail` or `skip`), `detail`, `required` (false for a server you have not set up, the microphone without voice capture, and the optional rows) and `next_steps`: one `{"text", "command"}` per problem, where `command` can be `null` |
 | `toggle` | Whether the press started or stopped a recording, and the worker's process ID |
 | `spellings`, `spellings add`, `spellings remove` | The list (`enabled`, the current `project` and `spellings`, each with `spelling`, `added_at`, `applies_here`, and `heard` and `project` when set), the spelling remembered, or the number `removed` |
-| `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success |
+| `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success; with `--section`, also `section`, the name of the section written again |
 | `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
 
 `--json` changes nothing for `init`, `install` and `mcp`.

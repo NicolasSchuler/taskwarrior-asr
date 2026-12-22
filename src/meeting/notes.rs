@@ -590,29 +590,74 @@ pub fn write_meeting_markdown(
     Ok(target.canonicalize().unwrap_or(target))
 }
 
+/// One section of the meeting's own note to write again.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SectionEdit {
+    pub(super) section: NoteSection,
+    /// Whether the section had content when the note was last written (see [`splice_section`]).
+    pub(super) had_content: bool,
+}
+
 /// Rewrite the actions section of the meeting's own note at `path` after tasks were saved, so it
-/// shows which proposals became which tasks. Every other byte of the note stays as it is; a note
-/// that no longer clearly has that section (see [`splice_section`]) is left alone and the error
-/// says why.
+/// shows which proposals became which tasks.
 pub(super) fn update_saved_tasks(
     session: &SessionLock,
     record: &MeetingRecord,
     path: &Path,
 ) -> anyhow::Result<()> {
-    let _notes = session.lock_notes()?;
-    if !owned_note_exists(record, path)? {
-        bail!("the note {} no longer exists", path.display());
-    }
-    let note = fs::read_to_string(path)
-        .with_context(|| format!("could not read the note {}", path.display()))?;
-    let rendered = render_section(record, NoteSection::Actions, NoteView::own(true));
     // Tasks are saved only from proposals, so the note was written with this section.
-    let updated = splice_section(&note, &record.id, NoteSection::Actions, &rendered, true)
-        .map_err(|why| anyhow::anyhow!("the note {} is left as it is: {why}", path.display()))?;
+    let edit = SectionEdit {
+        section: NoteSection::Actions,
+        had_content: true,
+    };
+    rewrite_section(session, record, path, edit)
+}
+
+/// Fail as [`rewrite_section`] would, without writing anything.
+pub(super) fn check_section(
+    session: &SessionLock,
+    record: &MeetingRecord,
+    path: &Path,
+    edit: SectionEdit,
+) -> anyhow::Result<()> {
+    let _notes = session.lock_notes()?;
+    splice_note(record, path, edit).map(drop)
+}
+
+/// Replace one section of the meeting's own note at `path` with how `record` shows it now. Every
+/// other byte of the note stays as it is; a note that no longer clearly has that section (see
+/// [`splice_section`]) is left alone and the error says why.
+pub(super) fn rewrite_section(
+    session: &SessionLock,
+    record: &MeetingRecord,
+    path: &Path,
+    edit: SectionEdit,
+) -> anyhow::Result<()> {
+    let _notes = session.lock_notes()?;
+    let (note, updated) = splice_note(record, path, edit)?;
     if updated != note {
         write_file_atomic_preserving_mode(path, updated.as_bytes(), false)?;
     }
     Ok(())
+}
+
+/// The note at `path` and the same note with `edit` applied. Error messages name the meeting,
+/// not the note, whose file name comes from the meeting's title.
+fn splice_note(
+    record: &MeetingRecord,
+    path: &Path,
+    edit: SectionEdit,
+) -> anyhow::Result<(String, String)> {
+    let id = &record.id;
+    if !owned_note_exists(record, path)? {
+        bail!("the note of meeting `{id}` no longer exists");
+    }
+    let note =
+        fs::read_to_string(path).with_context(|| format!("could not read the note of `{id}`"))?;
+    let rendered = render_section(record, edit.section, NoteView::own(true));
+    let updated = splice_section(&note, id, edit.section, &rendered, edit.had_content)
+        .map_err(|why| anyhow::anyhow!("the note of meeting `{id}` is left as it is: {why}"))?;
+    Ok((note, updated))
 }
 
 /// Serialize the short ownership check and update across sessions that reuse an

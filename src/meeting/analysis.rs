@@ -1,6 +1,7 @@
 //! Meeting analysis, Review, and recording the Taskwarrior outcome.
 
 use super::presentation::{render_meeting_summarizing_frame, render_meeting_summary_card};
+use super::sections::NoteSection;
 use super::{AnalysisStatus, MeetingRecord, MeetingStatus, SessionLock, notes};
 use crate::application::review::{ReviewDecision, review_items_interactive};
 use crate::application::workspace::PrefetchedWorkspace;
@@ -362,6 +363,130 @@ impl SummaryRun<'_> {
             unsummarized,
             metrics,
         )
+    }
+
+    /// Ask the model again and replace one section of the meeting's own note and the same part of
+    /// the stored analysis; the rest of both stays. Refused before the model is asked when the note
+    /// no longer clearly has that section, and with nothing changed when the model gives no
+    /// summary. Writes no tasks.
+    pub(super) async fn regenerate_section(
+        self,
+        renderer: &mut InlineRenderer,
+        guard: &mut TerminalGuard,
+        record: &mut MeetingRecord,
+        section: NoteSection,
+        mut metrics: RunMetrics,
+    ) -> anyhow::Result<()> {
+        let CaptureRequest { cfg, state_dir, .. } = self.request;
+        let CaptureOutput { mode, ui, .. } = self.output;
+        let id = record.id.clone();
+        let path = record
+            .markdown_path
+            .clone()
+            .filter(|path| path.is_absolute())
+            .with_context(|| {
+                format!("meeting `{id}` has no note to change; run `taskvoice meeting reprocess {id}` without `--section`")
+            })?;
+        let edit = notes::SectionEdit {
+            section,
+            had_content: !notes::render_section(record, section, notes::NoteView::own(true))
+                .is_empty(),
+        };
+        notes::check_section(self.session, record, &path, edit)?;
+
+        let options = SummaryOptions {
+            title_hint: None,
+            explicit_output: None,
+            no_tasks: true,
+            log_summary: false,
+            recommit: false,
+            save_on_cancel: false,
+        };
+        let Some((outcome, _workspace)) = self
+            .summarize(renderer, guard, record, &options, &mut metrics)
+            .await?
+        else {
+            return Ok(());
+        };
+        renderer.clear()?;
+        guard.restore();
+        let fresh = match outcome {
+            MeetingAnalysisOutcome::Analyzed {
+                analysis,
+                repaired,
+                usage,
+                ..
+            } => {
+                metrics.llm_repaired = repaired;
+                metrics.prompt_tokens = usage.prompt_tokens;
+                metrics.completion_tokens = usage.completion_tokens;
+                analysis
+            }
+            MeetingAnalysisOutcome::Fallback { error, usage, .. } => {
+                metrics.llm_fallback = true;
+                metrics.prompt_tokens = usage.prompt_tokens;
+                metrics.completion_tokens = usage.completion_tokens;
+                record_perf(
+                    state_dir,
+                    cfg.behavior.record_metrics,
+                    &metrics.into_record("llm_error"),
+                );
+                return Err(anyhow::Error::new(error).context(format!(
+                    "meeting `{id}`: no new {} section; the note and the session are unchanged",
+                    section.name()
+                )));
+            }
+        };
+        let mut updated = record.clone();
+        if let Some(stored) = updated.analysis.as_mut() {
+            section.replace_part(stored, fresh);
+        }
+        updated.updated_at = Utc::now();
+        notes::rewrite_section(self.session, &updated, &path, edit)?;
+        *record = updated;
+        self.session.save(record).with_context(|| {
+            format!("the note was updated but meeting `{id}` could not be saved; run the same command again")
+        })?;
+
+        if mode.json {
+            let doc = json!({
+                "meeting": record,
+                "markdown_path": path,
+                "committed_batch": null,
+                "section": section.name(),
+            });
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string_pretty(&doc)?
+            )?;
+        } else {
+            let rendered = notes::render_section(record, section, notes::NoteView::own(true));
+            let heading = section.heading().trim_start_matches("## ");
+            let what = if rendered.is_empty() {
+                format!("Removed {heading}, now empty, from")
+            } else {
+                format!("Rewrote {heading} in")
+            };
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "{} {what} {}; the rest of the note is unchanged.",
+                style::green(ui.stdout_color, "✓"),
+                path.display()
+            )?;
+            if !rendered.is_empty() {
+                write!(out, "\n{}", rendered.trim_end())?;
+                writeln!(out)?;
+            }
+        }
+        crate::shutdown::mark_work_completed();
+        record_perf(
+            state_dir,
+            cfg.behavior.record_metrics,
+            &metrics.into_record("ok"),
+        );
+        Ok(())
     }
 
     /// Warn about earlier commits that still need attention, write the Markdown note and save the

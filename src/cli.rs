@@ -681,6 +681,32 @@ pub struct MeetingReprocessArgs {
     /// Also propose a one-line meeting summary as a finding in Review.
     #[arg(long)]
     pub log_summary: bool,
+
+    /// Ask the model again for this one section of the note and replace only it: the rest of the
+    /// note, including your own edits, stays byte for byte. Refused when the note no longer
+    /// clearly has that section. Writes no tasks.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "SECTION",
+        conflicts_with_all = ["title", "attendees", "output", "recommit", "log_summary"]
+    )]
+    pub section: Option<MeetingSection>,
+}
+
+/// A section of a meeting note that `meeting reprocess --section` writes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MeetingSection {
+    /// The executive summary.
+    Summary,
+    /// The key decisions.
+    Decisions,
+    /// The discussion topics.
+    Topics,
+    /// The action items and findings.
+    Actions,
+    /// The open questions.
+    Questions,
 }
 
 #[derive(Debug, Args)]

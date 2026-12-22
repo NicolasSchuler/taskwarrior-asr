@@ -44,6 +44,7 @@ use live::{
 };
 pub use notes::{render_meeting_markdown, resolve_meetings_output_dir};
 use queries::{run_meeting_delete, run_meeting_list, run_meeting_show};
+use sections::NoteSection;
 use store::{
     AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingProgress, MeetingRecord, MeetingStatus,
     SessionLock, assemble_chunks_transcript, format_human_duration, format_offset_ts,
@@ -546,6 +547,56 @@ impl Transcribing<'_> {
     }
 }
 
+/// The context of the workspace a meeting was recorded in (`source_cwd`) when it still exists, so
+/// reprocessing from another repository uses the meeting's own vocabulary and `meetings_dir`.
+fn origin_context(
+    cfg: &Config,
+    cwd: &Path,
+    state_dir: &Path,
+    record: &MeetingRecord,
+) -> ResolvedContext {
+    let source_cwd = record.source_cwd.as_deref().filter(|p| p.is_dir());
+    let mut origin_cfg = cfg.clone();
+    if record.project.is_none() || source_cwd.is_none() {
+        // A global origin stays global. A missing workspace must not borrow this repository.
+        origin_cfg.behavior.auto_detect_repo = false;
+    }
+    resolve_context(
+        &origin_cfg,
+        source_cwd.unwrap_or(cwd),
+        state_dir,
+        record.project.as_deref(),
+        false,
+        false,
+    )
+}
+
+/// Why `meeting reprocess --section` cannot run on `record`: the other sections would no longer
+/// match a changed transcript or header, and there must be a summary to change.
+fn check_section_reprocess(record: &MeetingRecord, changes_project: bool) -> anyhow::Result<()> {
+    let id = &record.id;
+    if changes_project {
+        bail!(
+            "`--project` and `--no-project` change the note's header, which `--section` keeps; run `taskvoice meeting reprocess {id}` without `--section`"
+        );
+    }
+    if record
+        .chunks
+        .iter()
+        .any(|c| matches!(c.status, ChunkStatus::Pending | ChunkStatus::Failed))
+    {
+        bail!(
+            "meeting `{id}` has audio that is not transcribed yet, which would change every section; run `taskvoice meeting reprocess {id}` without `--section` first"
+        );
+    }
+    if !analysis::has_prior_good_summary(record) {
+        bail!(
+            "meeting `{id}` has no summary to change; run `taskvoice meeting reprocess {id}` without `--section` first"
+        );
+    }
+    Ok(())
+}
+
 async fn run_meeting_reprocess(
     request: CaptureRequest<'_>,
     output: CaptureOutput,
@@ -568,6 +619,33 @@ async fn run_meeting_reprocess(
     let lookup_ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let lookup_scope = lookup_ctx.query_scope(args.all)?.project();
     let (session, mut record) = lock_selected(state_dir, &args.id, lookup_scope)?;
+    if let Some(section) = args.section {
+        check_section_reprocess(&record, explicit_project.is_some() || no_project)?;
+        let section = NoteSection::from(section);
+        let ctx = origin_context(cfg, cwd, state_dir, &record);
+        ctx.ensure_query_scope(false)?;
+        emit_context_warning(&ctx, mode, ui);
+        metrics.project = ctx.project.clone();
+        if let Some(inst) = explicit_instructions
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            record.instructions = Some(inst.to_string());
+        }
+        let (_, llm) = meeting_clients(cfg)?;
+        let mut renderer = InlineRenderer::new(ui);
+        let mut guard = TerminalGuard::enter(ui)?;
+        return SummaryRun {
+            request,
+            output,
+            session: &session,
+            ctx: &ctx,
+            llm: &llm,
+            tw: TaskwarriorClient::default(),
+        }
+        .regenerate_section(&mut renderer, &mut guard, &mut record, section, metrics)
+        .await;
+    }
     if args.recommit && record.progress.pending_retry {
         bail!(
             "meeting `{}` has tasks awaiting retry. Resolve them with `taskvoice retry` before using `--recommit`",
@@ -585,22 +663,7 @@ async fn run_meeting_reprocess(
         record.project = Some(clean);
     }
 
-    // Resolve context in the originating workspace (`source_cwd`) when it still exists, so
-    // reprocessing from another repository uses the meeting's own vocabulary and `meetings_dir`.
-    let source_cwd = record.source_cwd.as_deref().filter(|p| p.is_dir());
-    let mut origin_cfg = cfg.clone();
-    if record.project.is_none() || source_cwd.is_none() {
-        // A global origin stays global. A missing workspace must not borrow this repository.
-        origin_cfg.behavior.auto_detect_repo = false;
-    }
-    let ctx = resolve_context(
-        &origin_cfg,
-        source_cwd.unwrap_or(cwd),
-        state_dir,
-        record.project.as_deref(),
-        false,
-        false,
-    );
+    let ctx = origin_context(cfg, cwd, state_dir, &record);
     ctx.ensure_query_scope(false)?;
     emit_context_warning(&ctx, mode, ui);
     metrics.project = ctx.project.clone();

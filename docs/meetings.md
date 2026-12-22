@@ -171,7 +171,7 @@ Put options after the subcommand, as in `taskvoice meeting list --all`. Recordin
 
 ### Reprocess a saved meeting
 
-`reprocess` retries missing transcriptions and rewrites the summary file. Save any manual edits elsewhere first. Replace `MEETING_ID` with the ID from the list.
+`reprocess` retries missing transcriptions and rewrites the summary file. Save any manual edits elsewhere first, or [rewrite one section](#rewrite-one-section-and-keep-your-edits) instead. Replace `MEETING_ID` with the ID from the list.
 
 ```bash
 taskvoice meeting reprocess MEETING_ID -i "focus on action items"
@@ -180,6 +180,16 @@ taskvoice meeting reprocess MEETING_ID -i "focus on action items"
 - After task creation, reprocessing skips further task writes even if Taskwarrior returned no UUID. **`--recommit` can create duplicates.** Check [the previous outcome](#when-writing-tasks-fails) before using it.
 - Reprocessing normally keeps the original project, including a global meeting.
 - If the LLM fails while reprocessing a meeting that already has a summary, taskvoice keeps the existing summary and file. `-i` adds [instructions](configuration.md#custom-instructions) for the summary.
+
+### Rewrite one section and keep your edits
+
+`--section` asks the LLM again for one section (`summary`, `decisions`, `topics`, `actions` or `questions`) and replaces only that section of the note. Everything else in the file, including your own edits and sections you added, stays byte for byte. A section that is now empty is removed. It writes no tasks.
+
+```bash
+taskvoice meeting reprocess MEETING_ID --section decisions
+```
+
+Taskvoice refuses, before it asks the LLM, when the section is no longer clear: the header no longer names the meeting, the heading appears twice, or a section that had content has lost its heading. It also refuses while audio is untranscribed, before the meeting has a summary, and with `-p` or `--no-project`, because those would change the other sections or the header. If the LLM fails, nothing changes. The JSON output adds `section`.
 
 ### Change a meeting’s project
 
@@ -216,6 +226,6 @@ With `meeting show --json`, check the chunk entries and `progress` alongside `st
 
 ## More options
 
-`meeting` also takes `--device` (another microphone), `--chunk-secs`, `--no-live-transcribe`, `--keep-audio` and `-o`. `reprocess` accepts `--title`, `-a`, `-o`, `--no-tasks` and `--log-summary` to change a saved meeting. Run `taskvoice meeting --help` or, for a specific action, a command such as `taskvoice meeting reprocess --help`.
+`meeting` also takes `--device` (another microphone), `--chunk-secs`, `--no-live-transcribe`, `--keep-audio` and `-o`. `reprocess` accepts `--title`, `-a`, `-o`, `--no-tasks`, `--log-summary` and `--section` to change a saved meeting. Run `taskvoice meeting --help` or, for a specific action, a command such as `taskvoice meeting reprocess --help`.
 
 Next: [Daily commands](daily-use.md) · [Undo changes and recover failed captures](undo-and-retry.md) · [How taskvoice picks a project](projects.md)
