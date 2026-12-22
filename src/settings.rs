@@ -33,6 +33,7 @@ use crate::context::{
     REPO_SETTINGS_FILE, RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions,
     detect_git_root, repo_trust, revoke, take_withheld,
 };
+use crate::text::{to_json, to_json_pretty};
 use crate::ui::{UiContext, reveal_hidden_characters, sanitize_display_text, style};
 use crate::worker_log;
 
@@ -124,7 +125,11 @@ fn warn(ui: UiContext, message: &str) {
 fn show_path(path: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Result<()> {
     let mut out = io::stdout().lock();
     if mode.json {
-        writeln!(out, "{}", json!({"path": path, "exists": path.exists()}))?;
+        writeln!(
+            out,
+            "{}",
+            to_json(&json!({"path": path, "exists": path.exists()}))?
+        )?;
     } else {
         writeln!(out, "{}", path.display())?;
         if !path.exists() {
@@ -183,7 +188,7 @@ fn show_settings(
                 .iter()
                 .map(|(setting, shown)| setting_json(setting, shown))
                 .collect();
-            writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
+            writeln!(out, "{}", to_json_pretty(&rows)?)?;
             return Ok(());
         }
         for (setting, shown) in &all {
@@ -204,7 +209,7 @@ fn show_settings(
         .display_setting(setting)
         .context("not a setting")?;
     if mode.json {
-        writeln!(out, "{}", setting_json(setting, &shown))?;
+        writeln!(out, "{}", to_json(&setting_json(setting, &shown))?)?;
         return Ok(());
     }
     match &shown {
@@ -306,13 +311,13 @@ fn report_json(setting: &str, path: &Path, result: &str, cleared: &[String]) -> 
     writeln!(
         io::stdout().lock(),
         "{}",
-        json!({
+        to_json(&json!({
             "setting": setting,
             "result": result,
             "path": path,
             "cleared": cleared,
             "overridden_by": active_override(setting),
-        })
+        }))?
     )?;
     Ok(())
 }
@@ -424,7 +429,11 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         let file = file.canonicalize().unwrap_or(file);
         let removed = revoke(&state, &file)?;
         if mode.json {
-            writeln!(out, "{}", json!({"file": file, "revoked": removed}))?;
+            writeln!(
+                out,
+                "{}",
+                to_json(&json!({"file": file, "revoked": removed}))?
+            )?;
         } else if removed {
             writeln!(
                 out,
@@ -447,7 +456,7 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
             writeln!(
                 out,
                 "{}",
-                json!({"file": file, "status": "nothing_to_approve"})
+                to_json(&json!({"file": file, "status": "nothing_to_approve"}))?
             )?;
         } else {
             writeln!(
@@ -461,7 +470,11 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
     acknowledge(&trust.file);
     if trust.status == TrustStatus::Approved {
         if mode.json {
-            writeln!(out, "{}", trust_json(&trust, Some(TrustDecision::Approved)))?;
+            writeln!(
+                out,
+                "{}",
+                to_json(&trust_json(&trust, Some(TrustDecision::Approved)))?
+            )?;
         } else {
             writeln!(
                 out,
@@ -490,7 +503,7 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         decide(&state, &trust, decision)?;
     }
     if mode.json {
-        writeln!(out, "{}", trust_json(&trust, decision))?;
+        writeln!(out, "{}", to_json(&trust_json(&trust, decision))?)?;
     } else {
         writeln!(out, "{}", decision_receipt(&trust, decision, ui))?;
     }
@@ -565,7 +578,7 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
                 })
             })
             .collect();
-        writeln!(out, "{}", serde_json::to_string_pretty(&shown)?)?;
+        writeln!(out, "{}", to_json_pretty(&shown)?)?;
         return Ok(());
     }
     if rows.is_empty() {

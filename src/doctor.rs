@@ -508,7 +508,7 @@ pub async fn run_doctor_with_options(
     let report = DoctorReport::finish(rows)?;
     let mut out = io::stdout().lock();
     if json_output {
-        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+        writeln!(out, "{}", crate::text::to_json_pretty(&report)?)?;
     } else {
         let width = ui.current_width();
         let env = RenderEnv {

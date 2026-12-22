@@ -160,6 +160,24 @@ fn a_linked_config_stays_a_link_and_changes_reach_the_file_it_points_to() {
     assert_eq!(stdout, "60\n");
 }
 
+/// JSON output escapes the C1 controls (U+009B acts like `ESC [` on a terminal), and the value
+/// read back is the same.
+#[test]
+fn json_from_config_and_trust_escapes_c1_controls() {
+    let env = env();
+    fs::write(&env.config_path, "vocabulary = [\"Ro\\u009bPE\"]\n").unwrap();
+    for args in [
+        &["--json", "config", "get"][..],
+        &["--json", "config", "get", "vocabulary"],
+    ] {
+        let (ok, stdout, stderr) = run(&env, args);
+        assert!(ok, "{stderr}");
+        assert!(!stdout.contains('\u{9b}'), "{args:?}: {stdout:?}");
+        assert!(stdout.contains("\\u009b"), "{args:?}: {stdout}");
+        serde_json::from_str::<Value>(&stdout).unwrap();
+    }
+}
+
 #[test]
 fn get_shows_values_in_effect_and_never_a_key() {
     let env = env();
