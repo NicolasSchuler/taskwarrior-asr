@@ -193,6 +193,67 @@ record_metrics = true
     }
 }
 
+/// The calls logged by the stand-ins of [`IsolatedEnv::log_subprocesses`].
+pub struct SubprocessLog {
+    path: PathBuf,
+}
+
+impl SubprocessLog {
+    /// How many times `program` ran since the last [`Self::clear`].
+    pub fn count(&self, program: &str) -> usize {
+        self.calls(program).len()
+    }
+
+    /// The arguments of each call of `program`, oldest first.
+    pub fn calls(&self, program: &str) -> Vec<String> {
+        let prefix = format!("{program} ");
+        fs::read_to_string(&self.path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+            .collect()
+    }
+
+    pub fn clear(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl IsolatedEnv {
+    /// Put logging stand-ins for `programs` (such as `git`, `task` or `tput`) first on the `PATH`
+    /// of `cmd`. Each call appends the program's name and arguments to the returned log, then
+    /// runs the real program found on the current `PATH`.
+    #[cfg(unix)]
+    pub fn log_subprocesses(&self, cmd: &mut Command, programs: &[&str]) -> SubprocessLog {
+        use std::os::unix::fs::PermissionsExt;
+        let shims = self._tmp.path().join("logging-shims");
+        fs::create_dir_all(&shims).unwrap();
+        let log = self._tmp.path().join("subprocess-calls");
+        for program in programs {
+            let real = Command::new("sh")
+                .args(["-c", &format!("command -v {program}")])
+                .output()
+                .unwrap();
+            let real = String::from_utf8(real.stdout).unwrap();
+            assert!(!real.trim().is_empty(), "{program} is not installed");
+            let shim = shims.join(program);
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\necho \"{program} $*\" >> '{}'\nexec '{}' \"$@\"\n",
+                    log.display(),
+                    real.trim()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", shims.display(), std::env::var("PATH").unwrap());
+        cmd.env("PATH", path);
+        SubprocessLog { path: log }
+    }
+}
+
 /// Where a [`IsolatedEnv::task_rejecting`] stand-in prints its rejection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RejectOn {

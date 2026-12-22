@@ -110,9 +110,8 @@ impl UiContext {
             plain,
             json,
         );
-        let width = terminal::size()
-            .map(|(w, _)| usize::from(w))
-            .unwrap_or(80)
+        let width = crate::tty::size()
+            .map_or(80, |(w, _)| usize::from(w))
             .max(40);
         Self {
             color: modes.stderr_color,
@@ -133,9 +132,9 @@ impl UiContext {
 
     /// The terminal's current columns and rows (see [`usable_size`]).
     pub fn current_size(&self) -> (usize, usize) {
-        match terminal::size() {
-            Ok((cols, rows)) => usable_size(cols, rows),
-            Err(_) => (self.width.max(40), 24),
+        match crate::tty::size() {
+            Some((cols, rows)) => usable_size(cols, rows),
+            None => (self.width.max(40), 24),
         }
     }
 
