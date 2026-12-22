@@ -133,7 +133,7 @@ async fn end_to_end_file_capture_context_findings_ask_and_undo() {
 
     // Verify atomic sync_markdown mirror was written and preserves raw transcript notes.
     let mirror = fs::read_to_string(env.repo.join(".taskvoice/TASKS.md")).unwrap();
-    assert!(mirror.contains("# Taskvoice Context (paper.ablation)"));
+    assert!(mirror.contains("# taskvoice context (paper.ablation)"));
     assert!(mirror.contains("Benchmark FlashAttention-3 with RoPE"));
     assert!(mirror.contains("Cosine warmup already worked at lr=1e-3"));
     assert!(mirror.contains("transcript: Benchmark FlashAttention-3 with RoPE by Friday"));
@@ -190,7 +190,7 @@ async fn end_to_end_file_capture_context_findings_ask_and_undo() {
     let undo_out = env.cmd().args(["undo", "--json"]).output().unwrap();
     assert!(undo_out.status.success());
     let mirror_after = fs::read_to_string(env.repo.join(".taskvoice/TASKS.md")).unwrap();
-    assert!(mirror_after.contains("_No open TODOs._"));
+    assert!(mirror_after.contains("_No open tasks._"));
     assert!(!mirror_after.contains("Cosine warmup already worked"));
 }
 
@@ -514,7 +514,7 @@ fn mcp_stdio_subprocess_emits_pure_jsonrpc_batch_and_full_tool_list() {
     {
         let stdin = child.stdin.as_mut().unwrap();
         let reqs = [
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_todo","arguments":{"description":"Verify MCP subprocess"}}}),

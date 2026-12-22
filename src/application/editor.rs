@@ -216,11 +216,7 @@ pub fn parse_edited_document(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let options = CommitOptions {
-        default_due_time: default_due_time.into(),
-        raw_transcript: transcript.clone(),
-        ..Default::default()
-    };
+    let options = CommitOptions::for_draft(default_due_time, transcript.clone());
     let plan = plan_batch(&parsed.items, &options)?;
     Ok(EditedReviewDraft {
         transcript,

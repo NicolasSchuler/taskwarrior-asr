@@ -24,7 +24,7 @@ For a new capture, taskvoice picks the **default project** using the first rule 
 2. The Git repository that contains the current directory, while `behavior.auto_detect_repo` is on (the default). The project is `project` from the repository's `.taskvoice.toml`, or else the repository's directory name, cleaned up as described in [Name cleanup](#name-cleanup).
 3. The last repository you used in these two cases.
    - `taskvoice toggle` (the [global hotkey](integrations.md#global-hotkey)) running outside any repository.
-   - a coding agent's request over MCP that names neither a directory nor a project, when the server was started outside any repository and without `-p` (see [Share tasks with your coding agent](coding-agents.md)).
+   - a coding agent's request over MCP that names neither a directory nor a project, when neither the client's project folder (`CLAUDE_PROJECT_DIR` or the client's first root) nor the server's starting directory is in a repository, and the server has no `-p` or `--lock-project` (see [how tool calls behave](coding-agents.md#how-tool-calls-behave)).
 
    taskvoice remembers a repository whenever a capture, `add`, `note`, `ask` or meeting runs in it. The shell hook from `taskvoice install shell` also records the repository you `cd` into.
 4. If none applies, the default is global.

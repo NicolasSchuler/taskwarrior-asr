@@ -333,10 +333,8 @@ impl SummaryRun<'_> {
         let provenance = format!("meeting: {} ({md_label})", record.title);
 
         // Meetings never annotate tasks with the (long) meeting transcript; they link the note instead.
-        let preview_opts = CommitOptions {
-            source_annotation: Some(provenance.clone()),
-            ..CommitOptions::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
-        };
+        let preview_opts = CommitOptions::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
+            .with_source_annotation(Some(provenance.clone()));
 
         let mut committed_batch = None;
         if !no_tasks && !already_committed_skip && !proposed_items.is_empty() {
@@ -370,10 +368,8 @@ impl SummaryRun<'_> {
                     if crate::termination_requested() {
                         return Ok(());
                     }
-                    let commit_opts = CommitOptions {
-                        source_annotation: Some(provenance),
-                        ..CommitOptions::for_capture(cfg, ctx, review, None)
-                    };
+                    let commit_opts = CommitOptions::for_capture(cfg, ctx, review, None)
+                        .with_source_annotation(Some(provenance));
                     let origin = CaptureOrigin {
                         project: ctx.project.clone(),
                         cwd: record

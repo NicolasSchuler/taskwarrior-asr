@@ -165,6 +165,8 @@ record_metrics = true
                 c.env_remove(k);
             }
         }
+        // An MCP client's project folder would otherwise point `taskvoice mcp` at a real repository.
+        c.env_remove("CLAUDE_PROJECT_DIR");
         c.current_dir(&self.repo)
             .env("HOME", self._tmp.path())
             .env("XDG_CONFIG_HOME", self._tmp.path().join("config"))
@@ -219,4 +221,57 @@ record_metrics = true
     pub fn export(&self) -> Vec<Value> {
         serde_json::from_slice(&self.task(&["export"]).stdout).unwrap()
     }
+}
+
+/// Run `command` (a `taskvoice mcp` invocation) with an `initialize` at `version`, then each of
+/// `calls` as a `tools/call`. Returns each call's payload (`structuredContent`, or the parsed
+/// text block when the version has none) and whether it was a tool error.
+pub fn mcp_calls(command: Command, version: &str, calls: &[(&str, Value)]) -> Vec<(Value, bool)> {
+    use serde_json::json;
+    use std::process::Stdio;
+
+    let mut command = command;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":version,"capabilities":{}}});
+        writeln!(stdin, "{init}").unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let call = json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            writeln!(stdin, "{call}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), calls.len() + 1, "{lines:?}");
+    lines[1..]
+        .iter()
+        .map(|line| {
+            let result = &line["result"];
+            let is_error = result["isError"] == true;
+            let payload = match result.get("structuredContent") {
+                Some(structured) => structured.clone(),
+                None => {
+                    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+                    serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+                }
+            };
+            (payload, is_error)
+        })
+        .collect()
 }
