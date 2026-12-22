@@ -161,6 +161,9 @@ pub enum EventKind {
     Committed,
     /// A capture ended without writing everything it meant to.
     Failed,
+    /// A capture waits in the inbox for Review (`TASKVOICE_COUNT` proposals, 0 when its words
+    /// are not structured yet).
+    Queued,
 }
 
 impl EventKind {
@@ -170,6 +173,7 @@ impl EventKind {
             Self::RecordingStopped => "recording_stopped",
             Self::Committed => "committed",
             Self::Failed => "failed",
+            Self::Queued => "queued",
         }
     }
 }

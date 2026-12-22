@@ -1183,3 +1183,208 @@ fn correcting_a_misheard_term_in_the_editor_suggests_remembering_it() {
     );
     assert!(!env.state_dir.join("spellings.json").exists());
 }
+
+/// Put an entry in the inbox as the hotkey would: `body` is the payload after `"v": 1`.
+fn queue_in_inbox(env: &IsolatedEnv, name: &str, body: &str) -> std::path::PathBuf {
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let path = queue.join(format!("{name}.inbox.json"));
+    write(&path, format!(r#"{{"v": 1, {body}}}"#)).unwrap();
+    write(
+        queue.join(format!("{name}.inbox.json.meta.json")),
+        serde_json::to_string(&serde_json::json!({
+            "v": 1,
+            "project": "paper.ablation",
+            "cwd": env.repo,
+            "stage": "inbox",
+            "created_at": "2026-12-22T09:15:00Z",
+            "captured_at": "2026-12-22T10:15:00+01:00",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+/// P3: `taskvoice inbox` opens the oldest capture in Review, commits it once and leaves the
+/// rest waiting; the list shows when, where from and the words; a target changed since the
+/// capture is flagged, and cancelling keeps the capture.
+#[test]
+fn the_inbox_reviews_the_oldest_capture_and_lets_the_rest_wait() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Run the ablation"]);
+    let task = env.export()[0].clone();
+    let uuid = task["uuid"].as_str().unwrap();
+    let modified = task["modified"].as_str().unwrap();
+    let done = queue_in_inbox(
+        &env,
+        "20261222-091500-000-aaaaaa",
+        &format!(
+            r#""source": "hotkey", "transcript": "the ablation run is done",
+            "items": [{{"kind": "complete", "target": "{uuid}"}}],
+            "targets": [{{"uuid": "{uuid}", "id": 1, "modified": "{modified}"}}]"#
+        ),
+    );
+    let email = queue_in_inbox(
+        &env,
+        "20261222-093000-000-bbbbbb",
+        r#""source": "hotkey", "transcript": "email the reviewers",
+        "items": [{"kind": "todo", "description": "Email the reviewers"}]"#,
+    );
+
+    let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.contains("◆ Inbox: 2 captures wait for review"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("  20261222-091500-000-aaaaaa  ")
+            && listed.contains("proj:paper.ablation · hotkey · 1 proposal")
+            && listed.contains("\n      the ablation run is done\n"),
+        "{listed}"
+    );
+    let status = env.cmd().args(["status", "--json"]).output().unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["inbox"], 2);
+
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
+    let frame = term.wait_until("Commit?");
+    assert!(
+        frame.contains("Opening 20261222-091500-000-aaaaaa"),
+        "{frame}"
+    );
+    assert!(!frame.contains("changed since"), "{frame}");
+    term.master().write_all(b"y\n").unwrap();
+    let frame = term.wait_until("more capture waits in the inbox");
+    assert!(term.wait_exit().success(), "{frame}");
+    assert_eq!(env.export()[0]["status"], "completed");
+    assert!(
+        !done.exists()
+            && !env
+                .state_dir
+                .join("failed/20261222-091500-000-aaaaaa.inbox.json.meta.json")
+                .exists()
+    );
+    assert!(email.exists());
+
+    // Someone edits the target of a waiting capture: opening it says so.
+    env.task(&["add", "project:paper.ablation", "Book the room"]);
+    let room = env
+        .export()
+        .into_iter()
+        .find(|t| t["description"] == "Book the room")
+        .unwrap();
+    let room_uuid = room["uuid"].as_str().unwrap().to_string();
+    let changed = queue_in_inbox(
+        &env,
+        "20261222-080000-000-cccccc",
+        &format!(
+            r#""source": "hotkey", "transcript": "the room is booked",
+            "items": [{{"kind": "complete", "target": "{room_uuid}"}}],
+            "targets": [{{"uuid": "{room_uuid}", "id": 1, "modified": "20200101T000000Z"}}]"#
+        ),
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
+    let frame = term.wait_until("Commit?");
+    assert!(
+        frame.contains("changed since this was captured: #1 was edited"),
+        "{frame}"
+    );
+    term.master().write_all(b"n\n").unwrap();
+    term.wait_until("Kept in the inbox");
+    assert!(term.wait_exit().success());
+    assert!(changed.exists());
+    assert_eq!(
+        env.export()
+            .into_iter()
+            .filter(|t| t["status"] == "pending")
+            .count(),
+        1
+    );
+}
+
+/// P3: an inbox capture a newer taskvoice wrote is listed with a warning and never opened, a
+/// claim left by a crash is a pending check rather than a capture to open again, and closing
+/// the terminal in the inbox's Review keeps the capture.
+#[test]
+fn the_inbox_refuses_newer_entries_reports_claims_and_survives_a_closed_terminal() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let newer = env
+        .state_dir
+        .join("failed/20261222-070000-000-dddddd.inbox.json");
+    create_dir_all(newer.parent().unwrap()).unwrap();
+    write(
+        &newer,
+        r#"{"v": 2, "source": "watch", "transcript": "x", "plan": {}}"#,
+    )
+    .unwrap();
+    let listed = env.cmd().args(["inbox", "--json"]).output().unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(
+        listed[0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("newer taskvoice")),
+        "{listed}"
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "inbox"]));
+    let frame = term.wait_until("newer taskvoice");
+    assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
+    assert!(newer.exists());
+    std::fs::remove_file(&newer).unwrap();
+
+    let claimed = env
+        .state_dir
+        .join("failed/20261222-071500-000-eeeeee.inbox.json.committing");
+    write(
+        &claimed,
+        r#"{"v": 1, "source": "hotkey", "transcript": "x"}"#,
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "inbox"]));
+    let frame = term.wait_until("The inbox is empty.");
+    assert!(
+        frame.contains("Check Taskwarrior before manually recovering"),
+        "{frame}"
+    );
+    assert!(term.wait_exit().success());
+    assert!(claimed.exists());
+
+    let waiting = queue_in_inbox(
+        &env,
+        "20261222-093000-000-ffffff",
+        r#""source": "hotkey", "transcript": "email the reviewers",
+        "items": [{"kind": "todo", "description": "Email the reviewers"}]"#,
+    );
+    assert_ends_when_the_terminal_closes(&env, &["inbox"], "Email the reviewers");
+    assert!(waiting.exists());
+    assert!(env.export().is_empty());
+}
+
+/// P3: words queued without proposals are structured when opened; when the model is still
+/// unavailable, saving them for later keeps them in the inbox, not the retry queue.
+#[test]
+fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let entry = queue_in_inbox(
+        &env,
+        "20261222-093000-000-gggggg",
+        r#""source": "import", "transcript": "email the reviewers", "source_file": "memo.m4a""#,
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
+    term.wait_until("s save for later");
+    term.master().write_all(b"s").unwrap();
+    let frame = term.wait_until("stays in the inbox");
+    assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
+    assert!(entry.exists());
+    assert!(env.failed_captures().is_empty());
+}

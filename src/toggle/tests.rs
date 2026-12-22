@@ -166,6 +166,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
         capture: WorkerCapture {
             instructions: Some("  focus on deadlines  "),
             allow_fallback: false,
+            inbox: false,
         },
         cwd,
         pid_file: pid,
@@ -180,6 +181,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
             "paper",
             "--no-notify",
             "_capture-worker",
+            "--no-inbox",
             "--cwd",
             "/work/paper",
             "--pid-file",
@@ -203,6 +205,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
         capture: WorkerCapture {
             instructions: Some("  "),
             allow_fallback: true,
+            inbox: true,
         },
         cwd,
         pid_file: pid,
@@ -213,6 +216,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
             "--no-project",
             "--allow-fallback",
             "_capture-worker",
+            "--inbox",
             "--cwd",
             "/work/paper",
             "--pid-file",
@@ -524,6 +528,7 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
         capture: WorkerCapture {
             instructions: Some(instructions),
             allow_fallback: false,
+            inbox: false,
         },
         ..worker_run(&cfg, state)
     };
@@ -832,6 +837,8 @@ struct WorkerHarness {
     tw: TaskwarriorClient,
     /// `toggle --allow-fallback`.
     allow_fallback: bool,
+    /// `toggle --inbox`.
+    inbox: bool,
 }
 
 impl WorkerHarness {
@@ -860,6 +867,7 @@ impl WorkerHarness {
             origin,
             tw,
             allow_fallback: false,
+            inbox: false,
         }
     }
 
@@ -937,6 +945,7 @@ impl WorkerHarness {
             tw: &self.tw,
             device_name: "Test Microphone",
             allow_fallback: self.allow_fallback,
+            inbox: self.inbox,
         };
         let clients = WorkerProviders {
             providers: None,
@@ -1689,4 +1698,108 @@ fn failed_captures_are_counted_without_metadata_or_stray_files() {
         count_failed_captures(tmp.path()),
         list_failed_captures(tmp.path()).len()
     );
+}
+
+/// P3: in inbox mode the hotkey records, transcribes and structures, then queues the proposals
+/// for Review: a spoken "done" leaves the task open, the entry holds the target's UUID and its
+/// state at capture, the recording is retired, the notification says where it went (no task
+/// text), and the event command hears `queued` with the count.
+#[tokio::test]
+async fn inbox_mode_queues_a_spoken_done_without_touching_taskwarrior() {
+    if !crate::taskwarrior::task_available_for_tests(
+        "inbox_mode_queues_a_spoken_done_without_touching_taskwarrior",
+    ) {
+        return;
+    }
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_transcript(&asr, "the ablation run is done").await;
+    mount(
+        &llm,
+        "/v1/chat/completions",
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"content":
+                r#"{"items":[{"kind":"complete","target":"1","description":"","tags":[]}]}"#
+            }}]
+        })),
+    )
+    .await;
+    let mut harness = WorkerHarness::new(&asr, &llm);
+    harness.use_isolated_taskwarrior();
+    harness.inbox = true;
+    let events = TempDir::new().unwrap();
+    harness.cfg.behavior.on_event = event_recorder(events.path());
+    let seeded = std::process::Command::new("task")
+        .args(&harness.tw.extra_rc)
+        .args([
+            "rc.confirmation=no",
+            "add",
+            "project:paper",
+            "Run the ablation",
+        ])
+        .output()
+        .unwrap();
+    assert!(seeded.status.success(), "{seeded:?}");
+    let task = harness.tw.fetch_task("1").unwrap().unwrap();
+
+    let (notice, result) = harness.run().await;
+    result.unwrap();
+    assert_eq!(notice.title, "taskvoice · in the inbox");
+    assert!(
+        notice
+            .body
+            .contains("1 proposal for proj:paper wait for review")
+            && notice.body.contains("taskvoice inbox"),
+        "{}",
+        notice.body
+    );
+    assert!(!notice.body.contains("ablation"), "{}", notice.body);
+    let still = harness.tw.fetch_task(&task.uuid).unwrap().unwrap();
+    assert_eq!(still.status, "pending");
+    assert!(harness.in_flight_dirs().is_empty());
+    assert!(list_failed_captures(harness.state()).is_empty());
+    let entries = crate::recovery::inbox::list_entries(harness.state());
+    assert_eq!(entries.len(), 1);
+    let entry = crate::recovery::inbox::read_entry(&entries[0]).unwrap();
+    assert_eq!(entry.transcript, "the ablation run is done");
+    let items = entry.items.unwrap();
+    assert_eq!(items[0].target.as_deref(), Some(task.uuid.as_str()));
+    assert_eq!(entry.targets[0].uuid, task.uuid);
+    assert_eq!(entry.targets[0].modified, task.modified);
+    let log = harness.log();
+    assert!(log.contains("queued 1 item(s) in the inbox"), "{log}");
+    assert!(!log.contains("ablation"), "{log}");
+    let events = recorded_events(events.path(), 1);
+    assert_eq!(
+        events,
+        [
+            "TASKVOICE_COUNT=1 TASKVOICE_EVENT=queued TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey"
+        ]
+    );
+}
+
+/// P3: in inbox mode, words the model could not structure wait in the inbox too, instead of
+/// the retry queue, and opening them structures them then.
+#[tokio::test]
+async fn inbox_mode_queues_the_words_when_the_model_is_unavailable() {
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_transcript(&asr, "email the reviewers").await;
+    let mut harness = WorkerHarness::new(&asr, &llm);
+    harness.inbox = true;
+
+    let (notice, result) = harness.run().await;
+    result.unwrap();
+    assert!(
+        notice
+            .body
+            .contains("your words for proj:paper wait unstructured"),
+        "{}",
+        notice.body
+    );
+    assert!(list_failed_captures(harness.state()).is_empty());
+    let entries = crate::recovery::inbox::list_entries(harness.state());
+    let entry = crate::recovery::inbox::read_entry(&entries[0]).unwrap();
+    assert_eq!(entry.items, None);
+    assert_eq!(entry.transcript, "email the reviewers");
 }

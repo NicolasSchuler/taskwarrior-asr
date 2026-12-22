@@ -14,7 +14,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 
 ## Global hotkey
 
-> **The hotkey saves without Review.** The first `taskvoice toggle` starts recording in the background. The next stops recording and sends the capture for transcription and automatic task changes. Check the project in the start notification.
+> **The hotkey saves without Review.** The first `taskvoice toggle` starts recording in the background. The next stops recording and sends the capture for transcription and automatic task changes. Check the project in the start notification. To review hotkey captures before anything changes, use [the inbox](capture.md#review-captures-later-the-inbox) (`behavior.hotkey_inbox = true` or `taskvoice toggle --inbox`).
 
 - Desktop notifications tell you when recording starts (with the project), when it stops, what was saved, and what went wrong.
 - To reverse a capture, [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run`. Check the preview because undo covers every project.

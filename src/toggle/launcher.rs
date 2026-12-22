@@ -474,6 +474,12 @@ pub(crate) fn capture_worker_command(launch: &WorkerLaunch<'_>) -> Command {
         None => cmd.env_remove(WORKER_INSTRUCTIONS_ENV),
     };
     cmd.arg("_capture-worker")
+        // Resolved here, so the worker does what this press asked for.
+        .arg(if capture.inbox {
+            "--inbox"
+        } else {
+            "--no-inbox"
+        })
         .arg("--cwd")
         .arg(cwd)
         .arg("--pid-file")

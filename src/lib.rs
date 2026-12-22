@@ -260,6 +260,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                 capture: toggle::WorkerCapture {
                     instructions: cli.instructions.as_deref(),
                     allow_fallback: cli.allow_fallback,
+                    inbox: args.inbox || (!args.no_inbox && cfg.behavior.hotkey_inbox),
                 },
                 config_path: cli.config.as_deref(),
                 notify_enabled,
@@ -293,6 +294,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                         .as_deref()
                         .or(forwarded_instructions.as_deref()),
                     allow_fallback: cli.allow_fallback,
+                    inbox: args.inbox || (!args.no_inbox && cfg.behavior.hotkey_inbox),
                 },
                 pid_file: args.pid_file.as_deref(),
                 notify_enabled,
@@ -307,6 +309,9 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),
         Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
         Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,
+        Some(Command::Inbox(args)) => {
+            application::inbox::run_inbox_flow(request, output, args).await
+        }
         Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
         Some(Command::Mcp(args)) => {
             let tw = TaskwarriorClient::default();

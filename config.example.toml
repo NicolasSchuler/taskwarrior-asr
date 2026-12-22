@@ -94,6 +94,9 @@ notify = true
 # Show task descriptions (and Taskwarrior's reason for a refused change) in notifications. Off,
 # they show kinds, task numbers and counts only, so no task text reaches the notification history.
 notify_task_text = false
+# Queue hotkey captures in the inbox (`taskvoice inbox`) for Review instead of writing them to
+# Taskwarrior. `toggle --inbox` / `--no-inbox` override it for one capture.
+hotkey_inbox = false
 # A command run on capture events, for a status bar (SketchyBar, Waybar) or a phone push: the
 # program and its arguments, without a shell, never waited for. It gets TASKVOICE_EVENT
 # (recording_started, recording_stopped, committed, failed, queued), TASKVOICE_PROJECT,

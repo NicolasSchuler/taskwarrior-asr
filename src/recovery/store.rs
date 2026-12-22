@@ -77,6 +77,8 @@ pub enum CaptureStage {
     Error,
     /// `interrupted`: cut short by a termination signal, or its process died.
     Interrupted,
+    /// `inbox`: waiting in the inbox for Review (see [`crate::recovery::inbox`]).
+    Inbox,
     /// A stage a newer version wrote, kept as it was.
     Other(String),
 }
@@ -93,6 +95,7 @@ impl CaptureStage {
             Self::CommitPartial => "Taskwarrior saved only part of it",
             Self::Error => "an unexpected error",
             Self::Interrupted => "interrupted",
+            Self::Inbox => "waiting in the inbox",
             Self::Other(stage) => stage,
         }
     }
@@ -108,6 +111,7 @@ impl CaptureStage {
             Self::CommitPartial => "commit_partial",
             Self::Error => "error",
             Self::Interrupted => "interrupted",
+            Self::Inbox => "inbox",
             Self::Other(stage) => stage,
         }
     }
@@ -125,6 +129,7 @@ impl From<String> for CaptureStage {
             "commit_partial" => Self::CommitPartial,
             "error" => Self::Error,
             "interrupted" => Self::Interrupted,
+            "inbox" => Self::Inbox,
             _ => Self::Other(stage),
         }
     }
@@ -418,6 +423,11 @@ pub fn failed_capture_preview(capture: &FailedCapture) -> Option<String> {
             })
         }
     };
+    words_preview(&text)
+}
+
+/// The start of `text` on one line, at most [`PREVIEW_CHARS`] characters; `None` when blank.
+pub fn words_preview(text: &str) -> Option<String> {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.is_empty() {
         return None;

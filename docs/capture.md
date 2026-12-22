@@ -200,6 +200,29 @@ task +inbox list
 
 [Preview undo](undo-and-retry.md#preview-and-undo) before reversing an automatic write. Undo follows the most recent recorded batch across all projects.
 
+## Review captures later: the inbox
+
+The inbox holds captures that nothing has written to Taskwarrior yet, until you review them. The [global hotkey](integrations.md#global-hotkey) puts captures there in inbox mode: set `behavior.hotkey_inbox = true` in your config file, or press `taskvoice toggle --inbox` for one capture (`--no-inbox` overrides the setting the other way). The hotkey still records, transcribes and asks the model, then queues the proposals, a spoken "done" included. The notification says how many proposals for which project wait. If the model is unavailable, the words wait unstructured, and opening them asks the model then.
+
+List what waits, oldest first, with when it was said, the project, where it came from and the start of the words:
+
+```bash
+taskvoice inbox --list
+```
+
+```text
+◆ Inbox: 2 captures wait for review
+  20261222-091500-000-0ddd92  09:15 · proj:paper · hotkey · 1 proposal
+      the ablation run is done
+  20261222-093000-000-4b1a07  09:30 · proj:paper · hotkey · not structured yet
+      email the reviewers about the camera-ready deadline
+  `taskvoice inbox` opens the oldest, `taskvoice inbox NAME` a given one
+```
+
+`taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in, with relative dates such as "tomorrow" counted from when you spoke. The rest keep waiting. If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number. Confirming writes the capture and removes it from the inbox; discarding Review, or closing the terminal, leaves it there. `taskvoice inbox NAME --drop` discards one (without a name it asks first).
+
+The inbox opens only in Review: it needs a terminal and refuses `--yes`. Only one inbox or `retry` opens a capture at a time; a second one waits. `taskvoice status` counts the captures waiting. The inbox is not the [inbox tag](#captures-without-review), which marks tasks that reached Taskwarrior without Review.
+
 ## Remember corrected spellings
 
 When speech-to-text keeps writing a name or term wrongly, remember how it is spelled. Captures in the project then send it with your [vocabulary](connect-servers.md#language-and-vocabulary) to the speech-to-text server and the LLM.

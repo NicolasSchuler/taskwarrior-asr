@@ -891,3 +891,60 @@ fn done_never_completes_a_weak_match_without_asking() {
         "completed"
     );
 }
+
+/// P3: the inbox never writes without Review: `--yes` and a missing terminal are refused and
+/// leave the capture; `--drop` needs a name or a confirmation; `status` counts what waits.
+#[test]
+fn the_inbox_opens_only_in_review_and_drops_only_what_is_named() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    std::fs::create_dir_all(&queue).unwrap();
+    let entry = queue.join("20261222-093000-000-aaaaaa.inbox.json");
+    std::fs::write(
+        &entry,
+        r#"{"v": 1, "source": "hotkey", "transcript": "email the reviewers",
+        "items": [{"kind": "todo", "description": "Email the reviewers"}]}"#,
+    )
+    .unwrap();
+
+    for args in [&["--yes", "inbox"][..], &["inbox"], &["inbox", "20261222"]] {
+        let out = env.cmd().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Review"), "{args:?}: {stderr}");
+        assert!(entry.exists());
+    }
+    let status = env.cmd().args(["status"]).output().unwrap();
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.contains("1 capture waits in the inbox — run `taskvoice inbox`"),
+        "{status}"
+    );
+    // Retry never sees an inbox capture.
+    let retry = env
+        .cmd()
+        .args(["retry", "--list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&retry.stdout).trim(), "[]");
+
+    let unnamed = env
+        .cmd()
+        .args(["--json", "inbox", "--drop"])
+        .output()
+        .unwrap();
+    assert_eq!(unnamed.status.code(), Some(1), "{unnamed:?}");
+    assert!(entry.exists());
+    let dropped = env
+        .cmd()
+        .args(["--json", "inbox", "20261222-0930", "--drop"])
+        .output()
+        .unwrap();
+    assert!(dropped.status.success(), "{dropped:?}");
+    assert!(!entry.exists());
+    let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout).trim(),
+        "The inbox is empty."
+    );
+}

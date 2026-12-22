@@ -10,6 +10,7 @@ use crate::application::workspace::emit_context_warning;
 use crate::application::{ConfirmationRequired, require_confirmation_possible};
 use crate::capture_commit::{CaptureOrigin, CaptureReview};
 use crate::cli::{AskArgs, RetryArgs};
+use crate::config::Config;
 use crate::context::resolve_context;
 use crate::domain::CommitOptions;
 use crate::in_flight::promote_orphaned_captures;
@@ -29,19 +30,23 @@ use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{display_width, fit_width};
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
 use anyhow::bail;
-use chrono::Local;
+use chrono::{DateTime, FixedOffset, Local};
 use serde_json::json;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
-fn run_items_retry_flow(
+/// Reopen saved items in Review and commit what is confirmed: a retried `.items.json`, or an
+/// inbox entry the model already structured. `source` names the claimed file; `notice` is shown
+/// above the items (an inbox entry's changed targets).
+pub(super) fn run_saved_items_flow(
     request: CaptureRequest<'_>,
     output: CaptureOutput,
     saved: FailedItemsPayload,
-    path: &Path,
+    source: CaptureSource<'_>,
     meta: Option<&FailedCaptureMeta>,
+    notice: Option<String>,
 ) -> anyhow::Result<FlowOutcome> {
     let FailedItemsPayload { items, transcript } = saved;
     let CaptureRequest {
@@ -56,7 +61,7 @@ fn run_items_retry_flow(
     let CaptureOutput { mode, ui, .. } = output;
     let meeting_id = meta.and_then(|m| m.meeting_id.as_deref());
     let source_annotation = meta.and_then(|m| m.source_annotation.as_deref());
-    let mut metrics = RunMetrics::new("retry");
+    let mut metrics = RunMetrics::new(source.label());
     let ctx_t0 = Instant::now();
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
@@ -70,7 +75,10 @@ fn run_items_retry_flow(
         export_open_tasks_and_findings(&tw, &ctx, ui.is_tty && !mode.yes, &mut failures);
     metrics.ms.snapshot = Some(snapshot_start.elapsed().as_millis() as u64);
     metrics.task_calls += tw.call_count();
-    let workspace_warning = workspace_warning(&failures);
+    let workspace_warning = match (notice, workspace_warning(&failures)) {
+        (Some(notice), Some(warning)) => Some(format!("{notice} · {warning}")),
+        (notice, warning) => notice.or(warning),
+    };
 
     // Items saved after Review carry the transcript their tasks would have been annotated with.
     let commit_opts =
@@ -124,7 +132,7 @@ fn run_items_retry_flow(
                     state_dir,
                     origin: &origin,
                     tw: &tw,
-                    source: CaptureSource::Retry(path),
+                    source,
                 },
                 ReviewedCapture {
                     items: &selected,
@@ -257,19 +265,12 @@ pub(crate) async fn run_retry_flow(
                 .unwrap_or_default()
         );
     }
-    let mut retry_cfg = request.cfg.clone();
-    if scope.global {
-        retry_cfg.behavior.auto_detect_repo = false;
-    }
-    let saved = CaptureRequest {
-        cfg: &retry_cfg,
-        cwd: scope.cwd,
-        explicit_project: scope.project,
-        explicit_instructions: scope.instructions,
-        // Relative dates resolve from when the words were spoken, not from now.
-        captured_at: Some(saved_capture_time(capture.path(), meta.as_ref())),
-        ..request
-    };
+    let retry_cfg = scope.config(request.cfg);
+    let saved = scope.request(
+        &request,
+        &retry_cfg,
+        saved_capture_time(capture.path(), meta.as_ref()),
+    );
     let result = match &capture {
         FailedCapture::AudioWav(path) if question => {
             let ask = AskArgs {
@@ -287,12 +288,13 @@ pub(crate) async fn run_retry_flow(
             let text = fs::read_to_string(path)?;
             run_text_string_flow(saved, output, &text, CaptureSource::Retry(path)).await
         }
-        FailedCapture::Items(path) => run_items_retry_flow(
+        FailedCapture::Items(path) => run_saved_items_flow(
             saved,
             output,
             read_failed_items_payload(path)?,
-            path,
+            CaptureSource::Retry(path),
             meta.as_ref(),
+            None,
         ),
     };
 
@@ -324,7 +326,7 @@ pub(crate) async fn run_retry_flow(
 /// Taskwarrior check, and make captures whose process died retryable. Captures still being
 /// processed stay invisible. `None` when `--list` found the lock taken: claims in progress are
 /// then not reported as needing a check.
-fn prepare_retry(
+pub(super) fn prepare_retry(
     state_dir: &Path,
     output: CaptureOutput,
     list_only: bool,
@@ -617,19 +619,51 @@ fn drop_summary(saved: SavedCapture<'_>) -> String {
 
 /// Where and for which project a saved capture is replayed.
 #[derive(Debug, PartialEq, Eq)]
-struct RetryScope<'a> {
+pub(super) struct RetryScope<'a> {
     /// `--project`, else the project the capture was saved with.
-    project: Option<&'a str>,
+    pub(super) project: Option<&'a str>,
     /// Stay global: `--no-project`, or the capture was saved without a project and no
     /// `--project` was given, so retrying inside a Git repository does not bind it to one.
-    global: bool,
+    pub(super) global: bool,
     /// `-i/--instructions`, else the instructions the capture was saved with.
-    instructions: Option<&'a str>,
+    pub(super) instructions: Option<&'a str>,
     /// The directory the capture was started from while it still exists, else the current one.
-    cwd: &'a Path,
+    pub(super) cwd: &'a Path,
 }
 
-fn retry_scope<'a>(
+impl<'a> RetryScope<'a> {
+    /// The config to replay with: repository detection off for a global capture.
+    pub(super) fn config(&self, cfg: &Config) -> Config {
+        let mut replay = cfg.clone();
+        if self.global {
+            replay.behavior.auto_detect_repo = false;
+        }
+        replay
+    }
+
+    /// `request` in this scope, with `cfg` from [`Self::config`], dated `captured_at`: relative
+    /// dates resolve from when the words were spoken, not from now.
+    pub(super) fn request<'r>(
+        &self,
+        request: &CaptureRequest<'r>,
+        cfg: &'r Config,
+        captured_at: DateTime<FixedOffset>,
+    ) -> CaptureRequest<'r>
+    where
+        'a: 'r,
+    {
+        CaptureRequest {
+            cfg,
+            cwd: self.cwd,
+            explicit_project: self.project,
+            explicit_instructions: self.instructions,
+            captured_at: Some(captured_at),
+            ..*request
+        }
+    }
+}
+
+pub(super) fn retry_scope<'a>(
     request: &CaptureRequest<'a>,
     meta: Option<&'a FailedCaptureMeta>,
 ) -> RetryScope<'a> {

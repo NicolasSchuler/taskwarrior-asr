@@ -189,4 +189,7 @@ pub struct WorkerCapture<'a> {
     /// `--allow-fallback`: commit the raw words as one task when the LLM cannot structure them,
     /// instead of keeping the capture for `taskvoice retry`.
     pub allow_fallback: bool,
+    /// Queue the capture in the inbox for Review instead of committing it (`--inbox`, or
+    /// `behavior.hotkey_inbox` unless `--no-inbox`).
+    pub inbox: bool,
 }

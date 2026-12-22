@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use crate::application::capture::{NOTHING_HEARD_TITLE, mic_warning, nothing_heard_message};
 use crate::application::capture_clock;
+use crate::application::inbox::QueueRequest;
 use crate::application::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use crate::audio::AudioCaptureResult;
 use crate::audio::speech::heard_nothing;
@@ -29,8 +30,10 @@ use crate::notify::{
 };
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, Warming};
+use crate::recovery::inbox::InboxSource;
 use crate::recovery::store::{CaptureStage, save_failed_transcript_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
+use crate::ui::count_noun;
 use crate::worker_log::{WorkerLog, error_fact};
 
 /// The desktop notification the worker sends once it has handled a capture.
@@ -80,6 +83,8 @@ pub(crate) struct WorkerJob<'a> {
     pub(crate) device_name: &'a str,
     /// `--allow-fallback`: commit the raw words as one task when the LLM cannot structure them.
     pub(crate) allow_fallback: bool,
+    /// Queue the capture in the inbox for Review instead of committing it (P3).
+    pub(crate) inbox: bool,
 }
 
 /// Everything the worker does after recording stops: skip a silent recording, keep the
@@ -144,6 +149,10 @@ impl Pipeline<'_, '_> {
         self.skip_silence(&audio)?;
         self.keep_recording(&audio);
         let (transcript, llm, workspace) = self.transcribe(clients, audio).await?;
+        if self.job.inbox {
+            let proposals = self.propose(&llm, &transcript, &workspace).await;
+            return Ok(self.queue(proposals, &transcript, &workspace));
+        }
         let items = self.structure(&llm, &transcript, &workspace).await?;
         Ok(self.dispose(&items, &transcript))
     }
@@ -390,6 +399,140 @@ impl Pipeline<'_, '_> {
             self.log.redact(&item.description);
         }
         Ok(items)
+    }
+
+    /// Inbox mode: what the model proposes, or why it could not structure the words (the
+    /// entry then waits with the words alone, and opening it structures them).
+    async fn propose(
+        &mut self,
+        llm: &LlmClient,
+        transcript: &str,
+        workspace: &PrefetchedWorkspace,
+    ) -> Result<Vec<StructuredItem>, String> {
+        let llm_t0 = Instant::now();
+        let outcome = llm
+            .structure_with_fallback(transcript, &workspace.snapshot)
+            .await;
+        self.metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
+        match outcome {
+            StructureOutcome::Structured {
+                items,
+                repaired,
+                usage,
+            } => {
+                self.metrics.llm_repaired = repaired;
+                self.metrics.prompt_tokens = usage.prompt_tokens;
+                self.metrics.completion_tokens = usage.completion_tokens;
+                for item in &items {
+                    self.log.redact(&item.description);
+                }
+                self.log
+                    .info(&format!("structured {} item(s)", items.len()));
+                Ok(items)
+            }
+            StructureOutcome::Fallback { usage, error, .. } => {
+                self.metrics.llm_fallback = true;
+                self.metrics.prompt_tokens = usage.prompt_tokens;
+                self.metrics.completion_tokens = usage.completion_tokens;
+                // `LlmError` never quotes provider bodies or model text.
+                self.log.error(&format!("structuring failed: {error}"));
+                Err(error.summary())
+            }
+        }
+    }
+
+    /// Inbox mode: queue the proposals (or the words alone) for Review and retire the recording.
+    /// Nothing reaches Taskwarrior, a spoken "done" included.
+    fn queue(
+        &mut self,
+        proposals: Result<Vec<StructuredItem>, String>,
+        transcript: &str,
+        workspace: &PrefetchedWorkspace,
+    ) -> Ended {
+        let WorkerJob {
+            state_dir,
+            ctx,
+            origin,
+            ..
+        } = self.job;
+        // Marked like a commit: should the worker die after queueing, `retry` does not replay
+        // the recording next to its inbox entry.
+        if let Some(copy) = &self.copy
+            && let Err(err) = copy.begin_commit()
+        {
+            let note = self.keep_for_retry(CaptureStage::Error);
+            let message = format!("could not queue the capture ({err}) — {note}");
+            self.log.error(&message);
+            self.record_perf("queue_error");
+            return (
+                WorkerNotice::new("taskvoice · not queued", message.clone()),
+                Err(anyhow::Error::new(err).context(message)),
+            );
+        }
+        let (items, unstructured) = match proposals {
+            Ok(items) => (Some(items), None),
+            Err(summary) => (None, Some(summary)),
+        };
+        let count = items.as_ref().map_or(0, Vec::len);
+        let queued = crate::application::inbox::queue(QueueRequest {
+            state_dir,
+            origin,
+            source: InboxSource::Hotkey,
+            transcript,
+            items,
+            open_tasks: &workspace.snapshot.open_tasks,
+            source_file: None,
+        });
+        let path = match queued {
+            Ok(path) => path,
+            Err(err) => {
+                if let Some(copy) = &self.copy {
+                    copy.clear_commit_marker();
+                }
+                let note = self.keep_for_retry(CaptureStage::Error);
+                let message = format!("could not queue the capture in the inbox ({err}) — {note}");
+                self.log.error(&message);
+                self.record_perf("queue_error");
+                return (
+                    WorkerNotice::new("taskvoice · not queued", message.clone()),
+                    Err(anyhow::Error::new(err).context(message)),
+                );
+            }
+        };
+        if let Some(copy) = self.copy.take()
+            && let Err(err) = copy.remove()
+        {
+            let warning = format!("could not delete the processed recording ({err})");
+            self.log.error(&warning);
+            self.warnings.push(warning);
+        }
+        self.log.info(&format!(
+            "queued {count} item(s) in the inbox at {}",
+            path.display()
+        ));
+        self.metrics.items = count;
+        self.written = Some((EventKind::Queued, count));
+        self.record_perf("queued");
+        let project = ctx
+            .project
+            .as_deref()
+            .map_or_else(|| "no project".to_string(), |p| format!("proj:{p}"));
+        let body = match unstructured {
+            None => format!(
+                "{} for {project} wait for review: run `taskvoice inbox`. Nothing was changed yet",
+                count_noun(count, "proposal", "proposals")
+            ),
+            Some(summary) => format!(
+                "{summary}: your words for {project} wait unstructured: run `taskvoice inbox`. Nothing was changed yet"
+            ),
+        };
+        (
+            WorkerNotice::new(
+                "taskvoice · in the inbox",
+                with_warnings(body, &self.warnings),
+            ),
+            Ok(()),
+        )
     }
 
     /// Decision D3 for the hotkey: keep the words for `taskvoice retry` (the in-flight copy at

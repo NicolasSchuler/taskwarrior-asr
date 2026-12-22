@@ -680,6 +680,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "TASKVOICE_REMEMBER_SPELLINGS",
     ),
     ("behavior.notify_task_text", "TASKVOICE_NOTIFY_TASK_TEXT"),
+    ("behavior.hotkey_inbox", "TASKVOICE_HOTKEY_INBOX"),
     ("meeting.dir", "TASKVOICE_MEETING_DIR"),
     ("meeting.chunk_secs", "TASKVOICE_MEETING_CHUNK_SECS"),
     (
@@ -879,6 +880,11 @@ pub struct BehaviorConfig {
     /// spoken words reach the system's notification history. Default false.
     /// Env: `TASKVOICE_NOTIFY_TASK_TEXT`.
     pub notify_task_text: bool,
+    /// Queue hotkey captures in the inbox (`taskvoice inbox`) for Review instead of writing them
+    /// to Taskwarrior: the hotkey still records, transcribes and structures, but nothing changes
+    /// until you confirm, a spoken "done" included. `toggle --inbox` / `--no-inbox` override it
+    /// for one capture. Default false. Env: `TASKVOICE_HOTKEY_INBOX`.
+    pub hotkey_inbox: bool,
     /// A command run on capture events, for a status bar or a phone push: the program and its
     /// arguments, run without a shell and never waited for, with `TASKVOICE_EVENT`
     /// (`recording_started`, `recording_stopped`, `committed`, `failed`, `queued`),
@@ -902,6 +908,7 @@ impl Default for BehaviorConfig {
             inbox_tag: None,
             remember_spellings: true,
             notify_task_text: false,
+            hotkey_inbox: false,
             on_event: Vec::new(),
         }
     }
@@ -1207,6 +1214,7 @@ impl Config {
                 inbox_tag: Some("inbox".into()),
                 remember_spellings: false,
                 notify_task_text: true,
+                hotkey_inbox: true,
                 on_event: vec!["sketchybar".into(), "--trigger".into(), "taskvoice".into()],
             },
             meeting: MeetingConfig {
@@ -1431,6 +1439,9 @@ impl Config {
         }
         if let Some(v) = read_env(lookup, w, "TASKVOICE_NOTIFY_TASK_TEXT", BOOL, parse_bool) {
             self.behavior.notify_task_text = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_HOTKEY_INBOX", BOOL, parse_bool) {
+            self.behavior.hotkey_inbox = v;
         }
         if let Some(v) = env_lookup("TASKVOICE_INBOX_TAG") {
             let trimmed = v.trim();

@@ -510,6 +510,8 @@ pub enum KeptWords {
     Saved(PathBuf),
     /// The capture came from the retry queue and is still there, at this path.
     StillQueued(PathBuf),
+    /// The capture came from the inbox and is still there, at this path.
+    StillInInbox(PathBuf),
     /// They could not be kept, for this reason.
     NotKept(String),
     /// A meeting keeps its transcript in its session, with this ID, for `meeting reprocess`.
@@ -533,7 +535,9 @@ impl ModelUnavailable {
     /// The capture `taskvoice retry` will pick up, if it was kept.
     pub fn saved_path(&self) -> Option<&Path> {
         match &self.kept {
-            KeptWords::Saved(path) | KeptWords::StillQueued(path) => Some(path),
+            KeptWords::Saved(path)
+            | KeptWords::StillQueued(path)
+            | KeptWords::StillInInbox(path) => Some(path),
             KeptWords::NotKept(_) | KeptWords::Meeting(_) => None,
         }
     }
@@ -578,6 +582,11 @@ impl fmt::Display for ModelUnavailable {
             KeptWords::StillQueued(path) => write!(
                 f,
                 "{} stays in the retry queue: run `taskvoice retry` again once the model works, or add `--allow-fallback` to save the words as one task, word for word",
+                path.display()
+            ),
+            KeptWords::StillInInbox(path) => write!(
+                f,
+                "{} stays in the inbox: run `taskvoice inbox` again once the model works",
                 path.display()
             ),
             KeptWords::NotKept(why) => write!(f, "Your words could NOT be kept for retry ({why})"),

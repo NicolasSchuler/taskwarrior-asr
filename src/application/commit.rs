@@ -50,20 +50,31 @@ pub(super) struct ReviewedCapture<'a> {
     pub(super) warnings: &'a [String],
 }
 
-/// Retried writes have a durable input that must be claimed before execution.
+/// Where a capture comes from. Saved input (a retry, an inbox entry) is a durable file that must
+/// be claimed before execution.
 #[derive(Clone, Copy)]
 pub(crate) enum CaptureSource<'a> {
     Voice,
     Text,
     Retry(&'a Path),
+    Inbox(&'a Path),
 }
 
-impl CaptureSource<'_> {
+impl<'a> CaptureSource<'a> {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Voice => "voice",
             Self::Text => "text",
             Self::Retry(_) => "retry",
+            Self::Inbox(_) => "inbox",
+        }
+    }
+
+    /// The saved file this capture replays, which is claimed before the first write.
+    pub(super) fn saved_input(self) -> Option<&'a Path> {
+        match self {
+            Self::Retry(path) | Self::Inbox(path) => Some(path),
+            Self::Voice | Self::Text => None,
         }
     }
 }
@@ -108,6 +119,7 @@ pub(super) fn keep_unstructured_capture(
     } = execution;
     let kept = match (source, in_flight) {
         (CaptureSource::Retry(path), _) => KeptWords::StillQueued(path.to_path_buf()),
+        (CaptureSource::Inbox(path), _) => KeptWords::StillInInbox(path.to_path_buf()),
         (_, Some(capture)) => match capture.move_to_failed(CaptureStage::Llm) {
             Ok(saved) => KeptWords::Saved(saved.path().to_path_buf()),
             Err(err) => KeptWords::NotKept(err.to_string()),
@@ -289,8 +301,8 @@ fn begin_commit<'a>(
             err.into(),
         ));
     }
-    let original = match execution.source {
-        CaptureSource::Retry(path) => match recovery::RetryClaim::begin(path) {
+    let original = match execution.source.saved_input() {
+        Some(path) => match recovery::RetryClaim::begin(path) {
             Ok(claim) => Original::Claimed(claim),
             Err(err) => {
                 if let Some(ref recording) = in_flight {
@@ -304,7 +316,7 @@ fn begin_commit<'a>(
                 ));
             }
         },
-        _ => Original::InFlight(in_flight),
+        None => Original::InFlight(in_flight),
     };
     Ok((session, original))
 }

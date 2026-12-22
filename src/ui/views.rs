@@ -17,6 +17,7 @@
 mod answer;
 mod capture;
 mod hints;
+mod inbox;
 mod lists;
 mod review;
 mod stepper;
@@ -34,6 +35,7 @@ pub use capture::{
     render_unstructured_choice_frame, responsive_waveform_width,
 };
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
+pub use inbox::{InboxRow, render_inbox_list};
 pub use lists::{
     DigestReport, Severity, StatusMessage, TodayView, render_digest_markdown,
     render_findings_table, render_today_frame, render_today_selection, render_triage_selection,

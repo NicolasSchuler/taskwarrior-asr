@@ -292,6 +292,7 @@ pub(super) async fn run_capture_worker_with(
         tw: &tw,
         device_name: &device_name,
         allow_fallback: capture_flags.allow_fallback,
+        inbox: capture_flags.inbox,
     };
     let clients = WorkerProviders { providers, warming };
     let (notice, result) = process_worker_capture(job, clients, audio, metrics, &mut log).await;

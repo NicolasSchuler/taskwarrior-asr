@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub(crate) mod capture;
 pub(crate) mod commit;
 pub(crate) mod editor;
+pub(crate) mod inbox;
 pub(crate) mod questions;
 pub(crate) mod retry;
 pub(crate) mod review;

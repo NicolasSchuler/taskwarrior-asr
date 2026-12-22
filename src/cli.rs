@@ -84,6 +84,14 @@ Examples:
   taskvoice retry <NAME> --yes       Retry one capture (file name or prefix) without review
   taskvoice retry <NAME> --drop      Discard one";
 
+const INBOX_EXAMPLES: &str = "\
+Examples:
+  taskvoice inbox --list             What waits for review
+  taskvoice inbox                    Review the oldest capture
+  taskvoice inbox <NAME>             Review one capture (file name or prefix)
+  taskvoice inbox <NAME> --drop      Discard one
+  taskvoice toggle --inbox           Queue this hotkey capture instead of saving it";
+
 const MCP_EXAMPLES: &str = "\
 Examples:
   claude mcp add taskvoice -- taskvoice mcp
@@ -288,6 +296,11 @@ pub enum Command {
     #[command(after_help = RETRY_EXAMPLES)]
     Retry(RetryArgs),
 
+    /// Review captures queued for later (hotkey in inbox mode, `import`): list them, or open one
+    /// in Review. Nothing in the inbox has changed your tasks yet.
+    #[command(after_help = INBOX_EXAMPLES)]
+    Inbox(InboxArgs),
+
     /// Ask a spoken or typed question about your tasks and findings.
     Ask(AskArgs),
 
@@ -474,6 +487,8 @@ impl Command {
             },
             Self::Retry(args) if args.list || args.drop => CommandPolicy::WATCHED,
             Self::Retry(_) => CommandPolicy::REPROCESS,
+            Self::Inbox(args) if args.list || args.drop => CommandPolicy::WATCHED,
+            Self::Inbox(_) => CommandPolicy::REPROCESS,
             Self::Ask(_) => CommandPolicy {
                 runs_model_pass: false,
                 ..CommandPolicy::CAPTURE
@@ -792,6 +807,15 @@ pub struct ToggleArgs {
     /// cancelled.
     #[arg(long)]
     pub stop: bool,
+
+    /// Queue the capture in the inbox (`taskvoice inbox`) for Review instead of saving it to
+    /// Taskwarrior, whatever `behavior.hotkey_inbox` says.
+    #[arg(long, conflicts_with = "no_inbox")]
+    pub inbox: bool,
+
+    /// Save the capture to Taskwarrior even when `behavior.hotkey_inbox` is on.
+    #[arg(long)]
+    pub no_inbox: bool,
 }
 
 #[derive(Debug, Args)]
@@ -803,6 +827,14 @@ pub struct CaptureWorkerArgs {
     /// Explicit PID file path for worker lifecycle management.
     #[arg(long)]
     pub pid_file: Option<PathBuf>,
+
+    /// Queue the capture in the inbox instead of saving it (as `toggle --inbox`).
+    #[arg(long, conflicts_with = "no_inbox")]
+    pub inbox: bool,
+
+    /// Save the capture even when `behavior.hotkey_inbox` is on (as `toggle --no-inbox`).
+    #[arg(long)]
+    pub no_inbox: bool,
 }
 
 #[derive(Debug, Args)]
@@ -922,6 +954,22 @@ pub struct RetryArgs {
     pub list: bool,
 
     /// Delete/discard the targeted saved capture instead of retrying it (without NAME, asks for confirmation unless --yes).
+    #[arg(long)]
+    pub drop: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct InboxArgs {
+    /// File name or prefix of the inbox capture to open or drop (defaults to the oldest).
+    #[arg(value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// List the captures waiting in the inbox: when, project, source and the start of the words.
+    #[arg(long, conflicts_with_all = ["drop", "name"])]
+    pub list: bool,
+
+    /// Discard the capture instead of opening it (without NAME, asks for confirmation unless
+    /// --yes).
     #[arg(long)]
     pub drop: bool,
 }
@@ -1317,6 +1365,8 @@ impl Cli {
             let shown = match &self.command {
                 Some(Command::Retry(args)) if args.list => "retry --list".to_string(),
                 Some(Command::Retry(_)) => "retry --drop".to_string(),
+                Some(Command::Inbox(args)) if args.list => "inbox --list".to_string(),
+                Some(Command::Inbox(_)) => "inbox --drop".to_string(),
                 _ => command.clone(),
             };
             for (given, flag) in [

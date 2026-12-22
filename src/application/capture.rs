@@ -124,7 +124,7 @@ const SETUP_PROBE_WAIT: Duration = Duration::from_millis(500);
 /// nor a `TASKVOICE_ASR_*` variable set up a speech-to-text server (`asr_configured`), no
 /// `asr.command` is set, and nothing accepts a connection at the built-in local address: such a
 /// recording could only fail. A server someone set up is not checked here, since a recording it
-/// cannot take waits for `taskvoice retry`. The error is the usual [`AsrError`], so the hint
+/// cannot take waits for `taskvoice retry`. The error is the usual [`AsrError`](crate::asr::AsrError), so the hint
 /// names `taskvoice init` when there is no config file.
 pub(crate) fn check_speech_to_text_is_set_up(
     cfg: &Config,

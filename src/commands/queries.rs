@@ -23,6 +23,8 @@ use crate::context::{
 use crate::domain::{CommitOptions, sanitize_tag};
 use crate::perf::presentation::render_perf_report;
 use crate::perf::{PerfLog, load_perf_log, select_perf_records, summarize_selected};
+use crate::recovery::inbox::count_entries;
+use crate::recovery::inbox_hint;
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, short_id};
@@ -358,6 +360,7 @@ pub fn run_status_flow(
     let now = Utc::now();
     let (ready_tasks, waiting) = export_open_tasks_split(&tw, scope_project, now)?;
     let failed_captures = count_failed_captures(state_dir);
+    let inbox = count_entries(state_dir);
     let recording = current_recording(state_dir);
 
     let mut active = 0usize;
@@ -396,6 +399,7 @@ pub fn run_status_flow(
                 "stale": stale,
                 "waiting": waiting,
                 "failed_captures": failed_captures,
+                "inbox": inbox,
                 "recording": RecordingNow::json(recording.as_ref()),
             }))?
         )?;
@@ -408,6 +412,7 @@ pub fn run_status_flow(
             && overdue == 0
             && ready == 0
             && failed_captures == 0
+            && inbox == 0
             && recording.is_none()
         {
             return Ok(());
@@ -433,6 +438,12 @@ pub fn run_status_flow(
             parts.push(style::amber(
                 ui.stdout_color,
                 &format!("⚠ {failed_captures} failed (taskvoice retry)"),
+            ));
+        }
+        if inbox > 0 {
+            parts.push(style::cyan(
+                ui.stdout_color,
+                &format!("{inbox} in inbox (taskvoice inbox)"),
             ));
         }
         writeln!(
@@ -473,6 +484,13 @@ pub fn run_status_flow(
             io::stdout().lock(),
             "  {} {hint}",
             style::amber(ui.stdout_color, "⚠")
+        )?;
+    }
+    if let Some(hint) = inbox_hint(inbox) {
+        writeln!(
+            io::stdout().lock(),
+            "  {} {hint}",
+            style::cyan(ui.stdout_color, "◆")
         )?;
     }
     Ok(())
