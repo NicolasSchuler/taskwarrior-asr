@@ -895,8 +895,19 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let data = tmp.path().join("data");
         let taskrc = tmp.path().join("taskrc");
+        let hooks = tmp.path().join("hooks");
         fs::create_dir_all(&data).unwrap();
-        fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+        fs::create_dir_all(&hooks).unwrap();
+        // An empty hook directory, so the developer's own Taskwarrior hooks never run here.
+        fs::write(
+            &taskrc,
+            format!(
+                "data.location={}\nhooks.location={}\n",
+                data.display(),
+                hooks.display()
+            ),
+        )
+        .unwrap();
 
         let tw_installed = crate::taskwarrior::task_available_for_tests(
             "doctor_reports_pass_fail_and_missing_api_key_env",

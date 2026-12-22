@@ -255,7 +255,18 @@ fn sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project() {
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    // An empty hook directory, so the developer's own Taskwarrior hooks never run here.
+    let hooks = tmp.path().join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(
+        &taskrc,
+        format!(
+            "data.location={}\nhooks.location={}\n",
+            data.display(),
+            hooks.display()
+        ),
+    )
+    .unwrap();
     init_git_repo(&repo);
 
     // `.git/config` and non-`.md` targets are rejected by `resolve_safe_repo_path`.
