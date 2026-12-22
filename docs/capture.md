@@ -8,20 +8,20 @@ Once your [servers are connected](connect-servers.md), turn speech, text or an a
 
 In a repository called `paper`, imagine you say “Send the draft tomorrow. The editor needs a PDF. I finished the figures.”
 
-![Review in the paper project proposes a task due tomorrow, a finding about the PDF and completion of task number 5, Prepare figures.](assets/review.png)
+![taskvoice record --file memo.wav transcribes a voice memo and proposes three changes for the paper project: a new task, Send draft, due tomorrow; a finding, Editor needs a PDF; and marking task 5, Prepare figures, as done. Tab opens the new task's fields and its due date is changed to three days from now. Enter saves all three, the receipt lists them, and task list shows Send draft in Taskwarrior.](assets/hero.gif)
 
 Here the model matched “the figures” to an existing task. Check the match before you save. The editor’s request becomes a **finding**, a note you can [search later](daily-use.md#search-findings).
 
 1. For audio, taskvoice sends the recording to your speech-to-text server. Typed input skips this step.
 2. The language model receives the text and a selection of open tasks. [Check what goes to each server](privacy.md#what-leaves-your-machine).
 3. In an interactive terminal, [Review](#the-review-screen) lets you check the project and change or skip items. Press <kbd>Enter</kbd> to save. The [hotkey and `--yes`](#captures-without-review) bypass this step.
-4. taskvoice runs `task` and prints a receipt. In this example, pressing <kbd>p</kbd> on the draft before saving set its priority to high.
+4. taskvoice runs `task` and prints a receipt. In this example, the draft's due date was changed to three days from now in Review before saving.
 
 ```text
-✓ #6  Send draft  proj:paper  due:Tomorrow  P:H
+✓ #6  Send draft  proj:paper  due:Fri Dec 25 · in 3d
 ◆ logged (+finding)  Editor needs a PDF  proj:paper
 ✓ done #5  Prepare figures
-  undo: taskvoice undo · 0.2s
+  undo: taskvoice undo · 1.7s
 ```
 
 If Taskwarrior rejects an item partway through, the receipt still lists every item that was saved. The error below it gives Taskwarrior's reason and says where the rest was kept, so `taskvoice retry` saves only those ([What retry picks up](undo-and-retry.md#what-retry-picks-up)).
@@ -111,6 +111,10 @@ taskvoice text --clipboard "Reply to the reviewers"
 ## The Review screen
 
 Review shows the transcript at the top, one card per proposed item, and the keys at the bottom. Read each card’s label to see what will change.
+
+![Review of the typed capture Send the draft tomorrow, buy a birthday present, with two new tasks for the paper project. Tab opens the first task's fields and to the editor is added to its title; after Enter the card shows the new title with was Send draft beneath it. u undoes that change and the line above the items says Undid the last change. Space skips the second task, which then shows SKIP, and Enter saves the first: the receipt shows task 5, Send draft, due tomorrow.](assets/review.gif)
+
+In this recording, <kbd>Tab</kbd> changes a title, <kbd>u</kbd> takes the change back, <kbd>Space</kbd> skips the second item and <kbd>Enter</kbd> saves the rest.
 
 | Label | Item |
 | --- | --- |
@@ -268,6 +272,10 @@ taskvoice inbox --list
       email the reviewers about the camera-ready deadline
   `taskvoice inbox` opens the oldest, `taskvoice inbox NAME` a given one
 ```
+
+![taskvoice import -p paper voice-memos transcribes two recordings and queues them in the inbox. taskvoice inbox --list then shows two captures waiting for review in the paper project, imported from voice-memo-1.wav and voice-memo-2.wav, with their words: Ask Ben for the camera-ready template, and The ablation run is done. Rank 16 matched full fine-tuning.](assets/inbox.png)
+
+Here `taskvoice import -p paper` queued two phone recordings for the `paper` project. Their words are transcribed but not structured yet.
 
 `taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in, with relative dates such as "tomorrow" counted from when you spoke. The rest keep waiting. If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number. Confirming writes the capture and removes it from the inbox; discarding Review, or closing the terminal, leaves it there. `taskvoice inbox NAME --drop` discards one (without a name it asks first).
 

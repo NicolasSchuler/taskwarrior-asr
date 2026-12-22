@@ -43,6 +43,10 @@ Undo acts on the **newest recorded batch across all projects**. It runs without 
 
 3. Optional: to go further back, preview again before each undo.
 
+![taskvoice undo --dry-run previews reverting 3 changes from a typed capture: delete the task Send draft, remove the finding Editor needs a PDF, and reopen task 5, Prepare figures. taskvoice undo then reports Reverted 3 changes with the same three lines in the past tense.](assets/undo.png)
+
+Here a typed capture saved with `--yes` added a task and a finding and completed a task; the preview and the undo name the same three changes.
+
 A batch can be all items from a capture, hotkey, retry or meeting. A single `add`, `note` or `done`, an action in Today or Triage, or a coding agent’s write is one step. Undo does not restore files removed by `meeting delete` or `retry --drop`, or undo `install --apply`.
 
 [Undo history](privacy.md#what-is-stored-on-your-machine) is limited. For scripts, [JSON results](scripting.md#undo-results) list reversals in the original item order.

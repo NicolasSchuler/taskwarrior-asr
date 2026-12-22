@@ -144,6 +144,10 @@ This excerpt from a run with `--skip-mic` omits the server address and shortens 
 3. Say something like “Email the reviewers by Friday. The editor needs a PDF.”
 4. Press <kbd>Enter</kbd> to stop recording and send the audio for transcription. The language model proposes changes based on the transcript and your task context.
 
+![taskvoice in the paper repository: the recording screen shows a moving waveform, a level meter, a timer and the keys Enter send, Space pause and Esc/q cancel. After about five seconds it moves on to Transcribing with whisper-large-v3, then shows the transcript, Send the draft tomorrow. The editor needs a PDF. I finished the figures., above Structuring with qwen3-8b.](assets/recording.gif)
+
+The recording shows these steps with simulated microphone input. The steps at the top move from `REC` to `Transcribe` and `Structure`, with the repository on the right, and Review opens next.
+
 ### Review your capture
 
 1. Check the task, due date and project on each card. A finding is a note you can look up later.

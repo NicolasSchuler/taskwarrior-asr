@@ -18,6 +18,10 @@
 <a name="what-you-say-what-you-get"></a>
 <a name="why-youll-like-it"></a>
 
+<p align="center">
+  <img src="docs/assets/hero.gif" width="760" alt="In a terminal, taskvoice record --file memo.wav transcribes a voice memo and proposes three changes for the paper project: a new task, Send draft, due tomorrow; a finding, Editor needs a PDF; and marking task 5, Prepare figures, as done. Tab opens the new task's fields and its due date is changed to three days from now. Enter saves all three, the receipt lists them, and task list shows Send draft in Taskwarrior.">
+</p>
+
 > “Send the draft tomorrow. The editor needs a PDF. I finished the figures.”
 
 By default, taskvoice uses your [Git repository’s name](docs/projects.md) as the project. In `paper`, with “Prepare figures” on your list, Review might suggest these changes.
@@ -30,16 +34,7 @@ By default, taskvoice uses your [Git repository’s name](docs/projects.md) as t
 
 [Edit or skip suggestions](docs/capture.md#the-review-screen), then press <kbd>Enter</kbd> to save. A **finding** is a searchable note that stays out of your open tasks. Later, `taskvoice findings editor` brings back the editor’s request.
 
-<details>
-<summary>Watch this example in the terminal</summary>
-
-<p align="center">
-  <img src="docs/assets/demo.gif" width="760" alt="Review in the paper repository. The draft gets high priority, the editor’s request becomes a finding and Prepare figures is marked done. The receipt confirms all three changes.">
-</p>
-
-This demo runs taskvoice against a temporary Taskwarrior database with simulated speech and language model responses. Pressing <kbd>p</kbd> raises the first task’s priority. The receipt shows what changed.
-
-</details>
+The recording at the top shows this example from a voice memo of the sentence. In Review, <kbd>Tab</kbd> opens the task's fields to move its due date to three days from now. It ran in a [sandbox](CONTRIBUTING.md#re-recording-the-documentation-pictures) with a stand-in for the speech-to-text server and the language model, which return fixed answers.
 
 <a name="what-you-need"></a>
 <a name="install"></a>

@@ -16,6 +16,8 @@
 
 mod answer;
 mod capture;
+#[cfg(test)]
+pub(crate) mod doc_frames;
 mod help;
 mod hints;
 mod inbox;
