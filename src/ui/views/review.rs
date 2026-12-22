@@ -24,19 +24,40 @@ pub struct ReviewTargetInfo {
     pub description: String,
 }
 
-/// Interactive per-card selection/skip state during the Review stage.
+/// One Review card as the view draws it: the proposed item, whether it is skipped, the existing
+/// task it acts on, whether its target is unusable (not open in the workspace: it must be
+/// skipped or edited), and the "similar to …" hint. Built for each frame from the card that the
+/// application keeps (`application::review::ReviewCard`).
+#[derive(Debug, Clone, Copy)]
+pub struct CardView<'a> {
+    pub item: &'a StructuredItem,
+    pub skipped: bool,
+    pub target: Option<&'a ReviewTargetInfo>,
+    pub unresolved: bool,
+    pub hint: Option<&'a str>,
+}
+
+impl<'a> CardView<'a> {
+    /// A card for `item` with nothing looked up and nothing skipped.
+    #[cfg(test)]
+    pub fn new(item: &'a StructuredItem) -> Self {
+        Self {
+            item,
+            skipped: false,
+            target: None,
+            unresolved: false,
+            hint: None,
+        }
+    }
+}
+
+/// How Review is shown, apart from the cards: the selection, the command preview, the keys on
+/// offer and the size of the window of cards.
 #[derive(Debug, Clone)]
 pub struct ReviewViewState {
     pub selected: usize,
-    pub skipped: Vec<bool>,
     pub show_raw_commands: bool,
     pub allow_rerecord: bool,
-    /// Optional capture-time duplicate / related task hint aligned with each item index.
-    pub related_hints: Vec<Option<String>>,
-    /// Resolved existing-task identity and description for mutation items, aligned with each index.
-    pub target_tasks: Vec<Option<ReviewTargetInfo>>,
-    /// Flags items whose target is no longer an open task in the workspace (must be skipped/edited).
-    pub unresolved_targets: Vec<bool>,
     /// Optional viewport cap on visible cards (auto-windows around `selected` for big batches).
     pub max_visible_cards: Option<usize>,
     /// Whether this capture was recorded and transcribed, so the header shows those stages
@@ -47,55 +68,38 @@ pub struct ReviewViewState {
 }
 
 impl ReviewViewState {
-    pub fn new(item_count: usize, show_raw_commands: bool, allow_rerecord: bool) -> Self {
+    pub fn new(show_raw_commands: bool, allow_rerecord: bool) -> Self {
         Self {
             selected: 0,
-            skipped: vec![false; item_count],
             show_raw_commands,
             allow_rerecord,
-            related_hints: vec![None; item_count],
-            target_tasks: vec![None; item_count],
-            unresolved_targets: vec![false; item_count],
             max_visible_cards: None,
             audio_stages: true,
             confirm_discard: false,
         }
     }
 
-    pub fn sync_after_edit(&mut self, item_count: usize) {
-        self.selected = self.selected.min(item_count.saturating_sub(1));
-        self.skipped = vec![false; item_count];
-        self.related_hints = vec![None; item_count];
-        self.target_tasks = vec![None; item_count];
-        self.unresolved_targets = vec![false; item_count];
+    /// Keep the selection on a card after the cards were replaced by `card_count` others.
+    pub fn clamp_selection(&mut self, card_count: usize) {
+        self.selected = self.selected.min(card_count.saturating_sub(1));
     }
 
-    pub fn select_prev(&mut self, item_count: usize) {
-        if item_count == 0 {
+    pub fn select_prev(&mut self, card_count: usize) {
+        if card_count == 0 {
             return;
         }
         self.selected = if self.selected == 0 {
-            item_count - 1
+            card_count - 1
         } else {
             self.selected - 1
         };
     }
 
-    pub fn select_next(&mut self, item_count: usize) {
-        if item_count == 0 {
+    pub fn select_next(&mut self, card_count: usize) {
+        if card_count == 0 {
             return;
         }
-        self.selected = (self.selected + 1) % item_count;
-    }
-
-    pub fn toggle_skip_selected(&mut self) {
-        if let Some(slot) = self.skipped.get_mut(self.selected) {
-            *slot = !*slot;
-        }
-    }
-
-    pub fn active_count(&self) -> usize {
-        self.skipped.iter().filter(|&&s| !s).count()
+        self.selected = (self.selected + 1) % card_count;
     }
 }
 
@@ -112,7 +116,7 @@ pub fn review_visible_cards(rows: usize) -> usize {
 #[cfg(test)]
 pub fn render_review_frame(
     transcript: Option<&str>,
-    items: &[StructuredItem],
+    cards: &[CardView<'_>],
     commit_opts: &CommitOptions,
     repo_badge: Option<&str>,
     state: &ReviewViewState,
@@ -121,7 +125,7 @@ pub fn render_review_frame(
 ) -> Vec<String> {
     render_review_selection(
         transcript,
-        items,
+        cards,
         commit_opts,
         repo_badge,
         state,
@@ -134,7 +138,7 @@ pub fn render_review_frame(
 /// The Review frame with explicit card boundaries for the interactive renderer.
 pub fn render_review_selection(
     transcript: Option<&str>,
-    items: &[StructuredItem],
+    cards: &[CardView<'_>],
     commit_opts: &CommitOptions,
     repo_badge: Option<&str>,
     state: &ReviewViewState,
@@ -159,16 +163,12 @@ pub fn render_review_selection(
         lines.push(format!("  {}", style::dim(color, &quoted)));
     }
 
-    let active: Vec<_> = items
+    let active: Vec<_> = cards
         .iter()
-        .enumerate()
-        .filter(|(idx, _)| !state.skipped.get(*idx).copied().unwrap_or(false))
-        .map(|(_, item)| item.clone())
+        .filter(|card| !card.skipped)
+        .map(|card| card.item.clone())
         .collect();
-    let has_unresolved_active_target = items.iter().enumerate().any(|(idx, _)| {
-        !state.skipped.get(idx).copied().unwrap_or(false)
-            && state.unresolved_targets.get(idx).copied().unwrap_or(false)
-    });
+    let has_unresolved_active_target = cards.iter().any(|card| !card.skipped && card.unresolved);
     let plan = (!has_unresolved_active_target)
         .then(|| plan_batch(&active, commit_opts).ok())
         .flatten();
@@ -189,9 +189,9 @@ pub fn render_review_selection(
 
     lines.push(String::new());
 
-    let multi = items.len() > 1;
+    let multi = cards.len() > 1;
     let (win_start, win_end) =
-        viewport_window(items.len(), state.selected, state.max_visible_cards);
+        viewport_window(cards.len(), state.selected, state.max_visible_cards);
     if win_start > 0 {
         lines.push(format!(
             "  {}",
@@ -199,19 +199,18 @@ pub fn render_review_selection(
         ));
     }
 
-    let mut cards = Vec::new();
+    let mut card_rows = Vec::new();
     let mut planned_index = win_start
-        - state
-            .skipped
+        - cards
             .iter()
             .take(win_start)
-            .filter(|&&skip| skip)
+            .filter(|card| card.skipped)
             .count();
     let commit_opts = plan.as_ref().map_or(commit_opts, |p| p.options());
-    for (idx, item) in items.iter().enumerate().take(win_end).skip(win_start) {
+    for (idx, card) in cards.iter().enumerate().take(win_end).skip(win_start) {
         let start = lines.len();
         let is_selected = idx == state.selected;
-        let is_skipped = state.skipped.get(idx).copied().unwrap_or(false);
+        let is_skipped = card.skipped;
         let planned = if is_skipped {
             None
         } else {
@@ -220,7 +219,7 @@ pub fn render_review_selection(
             plan.as_ref()
                 .map(|p| (&p.items()[index], &p.operations()[index]))
         };
-        let item = planned.map_or(item, |(item, _)| item);
+        let item = planned.map_or(card.item, |(item, _)| item);
         let pointer = if is_selected {
             style::cyan_bold(color, "▸")
         } else {
@@ -241,7 +240,7 @@ pub fn render_review_selection(
             }
         };
 
-        let target_info = state.target_tasks.get(idx).and_then(|t| t.as_ref());
+        let target_info = card.target;
         let target_prefix = if let Some(info) = target_info {
             let label = if let Some(id) = info.id {
                 format!("#{id} ")
@@ -336,7 +335,7 @@ pub fn render_review_selection(
                 lines.push(format!("             {}", pills.join("  ")));
             }
 
-            if let Some(Some(hint)) = state.related_hints.get(idx) {
+            if let Some(hint) = card.hint {
                 let safe_hint = sanitize_display_text(hint);
                 lines.push(format!(
                     "             {}",
@@ -357,26 +356,26 @@ pub fn render_review_selection(
             }
         }
 
-        cards.push(start..lines.len());
+        card_rows.push(start..lines.len());
         if idx + 1 < win_end {
             lines.push(String::new());
         }
     }
 
-    if win_end < items.len() {
+    if win_end < cards.len() {
         lines.push(format!(
             "  {}",
-            style::dim(color, &format!("↓ {} more below", items.len() - win_end))
+            style::dim(color, &format!("↓ {} more below", cards.len() - win_end))
         ));
     }
 
     lines.push(String::new());
     let finish = |lines| SelectionFrame {
         lines,
-        cards,
+        cards: card_rows,
         first: win_start,
         selected: state.selected,
-        total: items.len(),
+        total: cards.len(),
         status,
         enabled: plan.is_some(),
     };
@@ -387,12 +386,12 @@ pub fn render_review_selection(
         ));
         return finish(lines);
     }
-    let active = state.active_count();
+    let active = cards.iter().filter(|card| !card.skipped).count();
     let mut controls = if plan.is_none() {
         Vec::new()
     } else {
-        let commit_hint = if multi && active < items.len() {
-            format!("[Enter] commit ({active}/{})", items.len())
+        let commit_hint = if multi && active < cards.len() {
+            format!("[Enter] commit ({active}/{})", cards.len())
         } else {
             "[Enter] commit".to_string()
         };

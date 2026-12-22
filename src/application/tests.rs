@@ -1184,6 +1184,69 @@ fn edited_working_id_is_pinned_before_confirmation() {
     assert!(pin_review_targets(&mut items, &[other]).is_err());
 }
 
+/// Each Review card carries its own proposal, skip, target and hint, so editing or skipping one
+/// card never shifts another card's state.
+#[test]
+fn review_cards_keep_each_items_proposal_skip_target_and_hint_together() {
+    let open: Vec<TwTask> = serde_json::from_value(json!([
+        {"uuid":"8045d1d7-aaaa-4bbb-8ccc-dddddddddddd", "id":3, "status":"pending", "description":"Benchmark RoPE kernels on the cluster"}
+    ]))
+    .unwrap();
+    let item = |kind: ItemKind, description: &str, target: Option<&str>| StructuredItem {
+        kind,
+        description: description.into(),
+        target: target.map(str::to_string),
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    };
+    let items = vec![
+        item(
+            ItemKind::Todo,
+            "Benchmark RoPE kernels on the new cluster",
+            None,
+        ),
+        item(ItemKind::Complete, "", Some("3")),
+        item(
+            ItemKind::Stop,
+            "",
+            Some("deadbeef-0000-4000-8000-000000000000"),
+        ),
+    ];
+    let mut cards = ReviewCard::deal(items.clone(), &[2], &open, &[]);
+    assert_eq!(cards.len(), items.len());
+    for (card, item) in cards.iter().zip(&items) {
+        assert_eq!(card.item, *item);
+        assert_eq!(card.original, *item);
+        assert!(!card.skipped);
+    }
+    assert!(
+        cards[0]
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.starts_with("similar to open #3")),
+        "{:?}",
+        cards[0].hint
+    );
+    assert_eq!(cards[1].hint, None);
+    assert_eq!(cards[0].target, None);
+    assert_eq!(cards[1].target.as_ref().and_then(|t| t.id), Some(3));
+    assert_eq!(cards[2].target, None);
+    let unresolved: Vec<bool> = cards.iter().map(|card| card.unresolved).collect();
+    assert_eq!(unresolved, vec![false, false, true]);
+
+    cards[1].item.description = "Closed after the rerun".into();
+    cards[1].skipped = true;
+    let view = cards[1].view();
+    assert_eq!(view.item.description, "Closed after the rerun");
+    assert!(view.skipped);
+    assert_eq!(view.target.and_then(|t| t.id), Some(3));
+    assert_eq!(cards[1].original, items[1]);
+    assert!(!cards[0].view().skipped && !cards[2].view().skipped);
+}
+
 /// Review shows a target's number and title only when the commit would accept the target: a
 /// working ID or a full UUID of an open task, matched like `pin_review_targets` does. A UUID
 /// prefix is not a target Taskwarrior writes accept, so Review does not dress it up as one.

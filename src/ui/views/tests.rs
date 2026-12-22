@@ -45,7 +45,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
     );
     assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
 
-    let mut state = ReviewViewState::new(0, false, false);
+    let mut state = ReviewViewState::new(false, false);
     state.audio_stages = false;
     let review = render_review_frame(
         Some("fix bug"),
@@ -76,10 +76,10 @@ fn review_cards_name_the_day_even_for_today_and_tomorrow() {
     let now = chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 6, 10, 0, 0)
         .single()
         .unwrap();
-    let state = ReviewViewState::new(items.len(), false, false);
+    let state = ReviewViewState::new(false, false);
     let frame = render_review_frame(
         None,
-        &items,
+        &cards(&items),
         &CommitOptions::default(),
         None,
         &state,
@@ -141,12 +141,13 @@ fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
         extra_tag: None,
     };
 
-    let mut state = ReviewViewState::new(items.len(), false, true);
-    state.related_hints[0] = Some("similar to #11 \"Benchmark RoPE kernels\"".into());
+    let mut state = ReviewViewState::new(false, true);
+    let mut card_views = cards(&items);
+    card_views[0].hint = Some("similar to #11 \"Benchmark RoPE kernels\"");
 
     let plain_closed = render_review_frame(
         Some("benchmark rope and lr diverged"),
-        &items,
+        &card_views,
         &opts,
         Some("my-paper"),
         &state,
@@ -169,11 +170,11 @@ fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
 
     // Skip second item and open command drawer.
     state.select_next(items.len());
-    state.toggle_skip_selected();
+    card_views[state.selected].skipped = true;
     state.show_raw_commands = true;
     let plain_open = render_review_frame(
         None,
-        &items,
+        &card_views,
         &opts,
         Some("my-paper"),
         &state,
@@ -398,11 +399,11 @@ fn today_plain_renders_15_rows_review_resets_skip_and_digest_sanitizes_summary()
         );
     }
 
-    // `sync_after_edit` must reset skipped flags even when item count is unchanged.
-    let mut rv = ReviewViewState::new(3, false, false);
-    rv.skipped[1] = true;
-    rv.sync_after_edit(3);
-    assert_eq!(rv.skipped, vec![false, false, false]);
+    // After an edit the cards are dealt again; the selection stays on one of them.
+    let mut rv = ReviewViewState::new(false, false);
+    rv.selected = 2;
+    rv.clamp_selection(2);
+    assert_eq!(rv.selected, 1);
 
     // `render_digest_markdown` strips ANSI control escapes from LLM summary while keeping newlines.
     let digest = render_digest_markdown(&DigestReport {
@@ -440,6 +441,11 @@ fn stale_task(n: u64) -> TwTask {
         depends: vec![],
         urgency: Some(1.0),
     }
+}
+
+/// A fresh Review card for each item.
+fn cards(items: &[StructuredItem]) -> Vec<CardView<'_>> {
+    items.iter().map(CardView::new).collect()
 }
 
 fn todo(description: &str) -> StructuredItem {
@@ -540,16 +546,21 @@ fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_command
         raw_transcript: Some("synthetic capture".into()),
         ..Default::default()
     };
-    let mut state = ReviewViewState::new(items.len(), true, false);
+    let mut state = ReviewViewState::new(true, false);
     state.selected = items.len() - 1;
     state.max_visible_cards = Some(5);
-    let render = |state: &ReviewViewState, items: &[StructuredItem]| {
+    let mut skipped = vec![false; items.len()];
+    let render = |skipped: &[bool], items: &[StructuredItem]| {
+        let mut card_views = cards(items);
+        for (card, &skip) in card_views.iter_mut().zip(skipped) {
+            card.skipped = skip;
+        }
         render_review_selection(
             Some("transcript"),
-            items,
+            &card_views,
             &opts,
             Some("repo"),
-            state,
+            &state,
             Some("warning"),
             RenderEnv {
                 now: Local::now(),
@@ -559,7 +570,7 @@ fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_command
             },
         )
     };
-    let frame = render(&state, &items);
+    let frame = render(&skipped, &items);
     assert!(
         !frame
             .lines
@@ -579,8 +590,8 @@ fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_command
             "{display}"
         );
     }
-    state.skipped[0] = true;
-    let frame = render(&state, &items);
+    skipped[0] = true;
+    let frame = render(&skipped, &items);
     assert!(
         frame
             .lines
@@ -588,7 +599,7 @@ fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_command
             .contains("transcript: synthetic capture")
     );
     items[6].project = Some("🎉".into());
-    let invalid = render(&state, &items);
+    let invalid = render(&skipped, &items);
     assert!(!invalid.layout((80, 24)).can_act);
     assert!(invalid.lines.join("\n").contains("Cannot commit"));
     assert!(!invalid.lines.join("\n").contains("[Enter] commit"));
@@ -617,14 +628,18 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
         ));
     }
     let items = [todo("one"), todo("two"), todo("three")];
-    let mut state = ReviewViewState::new(items.len(), true, true);
-    state.skipped[1] = true;
-    for (name, items) in [("review", &items[..]), ("review single", &items[..1])] {
+    let state = ReviewViewState::new(true, true);
+    let mut card_views = cards(&items);
+    card_views[1].skipped = true;
+    for (name, card_views) in [
+        ("review", &card_views[..]),
+        ("review single", &card_views[..1]),
+    ] {
         bars.push((
             name,
             last(render_review_frame(
                 None,
-                items,
+                card_views,
                 &CommitOptions::default(),
                 None,
                 &state,
@@ -753,11 +768,12 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
         assert!(display_width(notice) <= width, "{width}: {notice:?}");
         assert!(!notice.contains("Space pause"));
 
-        let mut state = ReviewViewState::new(1, false, false);
+        let mut state = ReviewViewState::new(false, false);
         state.confirm_discard = true;
+        let one = todo("one");
         let review = render_review_frame(
             None,
-            &[todo("one")],
+            &[CardView::new(&one)],
             &CommitOptions::default(),
             None,
             &state,
@@ -997,25 +1013,27 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
         },
     ];
 
-    let mut state = ReviewViewState::new(items.len(), false, false);
+    let state = ReviewViewState::new(false, false);
     // What application::workspace::resolve_review_targets finds for these items.
-    let info = |task: &TwTask| {
-        Some(ReviewTargetInfo {
-            id: task.id,
-            description: task.description.clone(),
-        })
+    let info = |task: &TwTask| ReviewTargetInfo {
+        id: task.id,
+        description: task.description.clone(),
     };
-    state.target_tasks = vec![
-        info(&open_tasks[0]),
-        info(&open_tasks[0]),
-        info(&open_tasks[0]),
-        info(&open_tasks[1]),
+    let targets = [
+        Some(info(&open_tasks[0])),
+        Some(info(&open_tasks[0])),
+        Some(info(&open_tasks[0])),
+        Some(info(&open_tasks[1])),
         None,
     ];
+    let mut card_views = cards(&items);
+    for (card, target) in card_views.iter_mut().zip(&targets) {
+        card.target = target.as_ref();
+    }
     let opts = CommitOptions::default();
     let frame = render_review_frame(
         None,
-        &items,
+        &card_views,
         &opts,
         None,
         &state,
