@@ -889,7 +889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_local_connection_is_retried_and_named_with_its_cause() {
+    async fn refused_local_connection_fails_at_once_and_is_named_with_its_cause() {
         let client = AsrClient::new(AsrConfig {
             base_url: crate::http::tests::closed_local_port_url(),
             ..Default::default()
@@ -907,9 +907,10 @@ mod tests {
             panic!("{err}");
         };
         assert_eq!(*failure, ConnectFailure::Refused { local: true });
-        assert_eq!(*attempts, 3);
+        // A refused connection is final: nothing listens there, so a retry would only add delay.
+        assert_eq!(*attempts, 1);
         let msg = err.to_string();
-        assert!(msg.contains("(after 3 attempts)"), "{msg}");
+        assert!(!msg.contains("attempts"), "{msg}");
         assert!(
             msg.contains("is your local Whisper/Parakeet server running?"),
             "{msg}"

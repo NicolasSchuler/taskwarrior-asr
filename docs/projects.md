@@ -96,11 +96,26 @@ instructions = "Keep task descriptions short."
 | --- | --- |
 | `project` | Project for this repository, instead of its directory name |
 | `tags` | Default tags for new tasks and findings in this repository |
-| `vocabulary` | Terms added to your global `vocabulary`, sent to speech-to-text and the LLM |
+| `vocabulary` | Terms added to your global `vocabulary`, sent to speech-to-text and the LLM once you [approve them](#approve-text-for-your-models) |
 | `finding_tag` | Tag that marks findings here, instead of `behavior.finding_tag` |
 | `sync_markdown` | A Markdown file that taskvoice keeps up to date with the project's open tasks and recent findings, like the brief `taskvoice context` prints |
 | `meetings_dir` | Folder for [meeting summaries](meetings.md), instead of `meeting.dir` |
-| `instructions` | LLM instructions for this repository, added after your global ones ([Custom instructions](configuration.md#custom-instructions)) |
+| `instructions` | LLM instructions for this repository, added after your global ones ([Custom instructions](configuration.md#custom-instructions)) once you [approve them](#approve-text-for-your-models) |
+
+### Approve text for your models
+
+`instructions` and `vocabulary` go into what taskvoice sends to your speech-to-text server and language model, so a repository you clone could use them to steer how your captures become tasks. taskvoice uses them only after you approve that exact text.
+
+- An interactive capture in the repository (`taskvoice`, `record`, `text`, `ask` or a new `meeting`) shows the text once and asks `[y/N]`. Yes sends it from then on. Any other answer leaves it out and is remembered, so it does not ask again. If you close the prompt without answering, this run leaves it out and the next one asks again.
+- Every other run leaves the text out and says so once, naming the command that approves it. That covers `--yes`, `--json`, piped input, `retry`, `meeting reprocess` and the hotkey (whose notice goes to its [log](troubleshooting.md#the-hotkey-does-nothing-or-its-capture-fails)). Text you declined is left out without a notice.
+- `taskvoice trust` shows this repository's text and asks. Hidden characters, which a model reads but a terminal does not show, appear as codes such as `\u{200b}`. Pass a path for another repository, `--yes` to approve without asking, `--list` to see every decision, and `--revoke` to withdraw one.
+- When you change `instructions` or `vocabulary`, taskvoice asks again. Changing other keys does not.
+- `taskvoice doctor` lists text that waits for a decision in its Configuration row.
+- The MCP server never sends repository text to a model.
+
+Decisions are kept in `repo_trust.json` in the [state directory](privacy.md#what-is-stored-on-your-machine), readable only by you, with the file's path and a SHA-256 digest of the text, not the text itself.
+
+What the file can do without approval: choose the project (`project`), add tags (`tags`, `finding_tag`), and write the Markdown brief and meeting summaries to paths inside the repository (`sync_markdown`, `meetings_dir`, confined as described below). It cannot change your servers, keys or any other setting from your config file, and it cannot write outside the repository.
 
 ### File and path rules
 

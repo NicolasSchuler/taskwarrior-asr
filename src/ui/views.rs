@@ -1725,16 +1725,13 @@ pub fn render_doctor_frame(
 ) -> Vec<String> {
     let checks: Vec<_> = rows
         .iter()
-        .map(|row| crate::doctor::DoctorCheckResult {
-            name: row.label.clone(),
-            status: row.status,
-            detail: row.detail.clone(),
-        })
+        .map(|row| crate::doctor::DoctorCheckResult::new(&row.label, row.status, &row.detail))
         .collect();
     render_doctor_checks(&checks, tick, color, animations, width)
 }
 
-/// Live checks and the final checklist read the same typed rows as JSON.
+/// Live checks and the final checklist read the same typed rows as JSON. Each row shows its
+/// summary: the detail without the advice that `doctor` lists under "Next steps".
 pub(crate) fn render_doctor_checks(
     rows: &[crate::doctor::DoctorCheckResult],
     tick: usize,
@@ -1753,16 +1750,17 @@ pub(crate) fn render_doctor_checks(
             CheckStatus::Pass => style::green(color, "✓"),
             CheckStatus::Warn => style::amber(color, "⚠"),
             CheckStatus::Fail => style::red(color, "✗"),
+            CheckStatus::Skip => style::muted(color, "○"),
         };
         let label = format!("{:<18}", row.name);
         let paint = |text: &str| match row.status {
             CheckStatus::Fail => style::red(color, text),
             CheckStatus::Warn => style::amber(color, text),
-            CheckStatus::Pass => style::muted(color, text),
+            CheckStatus::Pass | CheckStatus::Skip => style::muted(color, text),
             _ => style::dim(color, text),
         };
         let detail_width = width.saturating_sub(DOCTOR_DETAIL_COLUMN).max(16);
-        let wrapped = wrap_words(&sanitize_display_text(&row.detail), detail_width);
+        let wrapped = wrap_words(&sanitize_display_text(&row.summary), detail_width);
         let mut wrapped = wrapped.iter();
         lines.push(format!(
             "  {icon} {}  {}",
@@ -1781,7 +1779,8 @@ pub(crate) fn render_doctor_checks(
 }
 
 /// Word-wrap `text` into lines of at most `width` columns. Runs of spaces between words become
-/// line breaks or single spaces; a word wider than `width` is split.
+/// line breaks or single spaces; a word wider than `width` is split, after its last `/` that
+/// fits when it has one (so a path breaks between directories), else where the line ends.
 pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
@@ -1816,6 +1815,11 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
                 }
                 taken += w;
                 split_at = idx + cluster.len();
+            }
+            if split_at < word.len()
+                && let Some(slash) = word[..split_at].rfind('/').filter(|&at| at > 0)
+            {
+                split_at = slash + 1;
             }
             lines.push(word[..split_at].to_string());
             word = &word[split_at..];
@@ -3192,10 +3196,17 @@ mod tests {
         assert_eq!(wrap_words("", 10), vec![String::new()]);
         assert_eq!(wrap_words("one two three", 7), vec!["one two", "three"]);
         assert_eq!(wrap_words("one  two", 20), vec!["one two"]);
+        // A path wider than the line breaks after a `/`, never inside a directory name.
         assert_eq!(
             wrap_words("see /a/very/long/path/name now", 10),
-            vec!["see", "/a/very/lo", "ng/path/na", "me now"]
+            vec!["see", "/a/very/", "long/path/", "name now"]
         );
+        assert_eq!(
+            wrap_words("~/.config/taskvoice/config.toml", 12),
+            vec!["~/.config/", "taskvoice/", "config.toml"]
+        );
+        // A word without a separator is still split where the line ends.
+        assert_eq!(wrap_words("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(wrap_words("漢字漢字", 5), vec!["漢字", "漢字"]);
 
         let detail = "set TASKVOICE_ASR_API_KEY or `asr.api_key_env` in the config file, then run taskvoice doctor again";

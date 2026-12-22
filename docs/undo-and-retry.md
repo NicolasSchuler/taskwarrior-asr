@@ -211,7 +211,7 @@ Use the stage in `taskvoice retry --list` to see what happened.
 <summary>How taskvoice handles temporary errors, locks and microphone loss</summary>
 
 
-- **Network hiccups.** Requests to the speech-to-text and LLM servers are retried a few times on temporary errors, such as a dropped connection or an overloaded server, within the configured timeout.
+- **Network hiccups.** Requests to the speech-to-text and LLM servers are retried a few times on temporary errors, such as a dropped connection or an overloaded server, within the configured timeout. A refused connection or a host name that does not resolve is reported at once.
 - **Deadlines.** Every Taskwarrior and Git call has a deadline, so a hung hook cannot freeze taskvoice.
 - **Locks.** Undo history, timing metrics, saved captures and the hotkey worker use lock files, so parallel runs, including the MCP server, do not corrupt each other's state, and two `retry` runs never process the same capture. On non-Unix systems some of these locks are not used ([Known limitations](troubleshooting.md#known-limitations)).
 - **Microphone loss.** If the microphone stops working during a recording, the recording stops with a note, and taskvoice continues with the audio captured so far.
