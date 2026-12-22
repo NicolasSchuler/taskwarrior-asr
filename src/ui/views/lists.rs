@@ -68,7 +68,7 @@ pub fn render_findings_table(
         let tags_str = if extra_tags.is_empty() {
             String::new()
         } else {
-            format!("  {}", extra_tags.join(" "))
+            format!("  {}", extra_tags.join("  "))
         };
         lines.push(format!(
             "  {}{proj_col}  {}{tags_str}",
@@ -291,7 +291,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
             let suffix = if pills.is_empty() {
                 String::new()
             } else {
-                format!("  {}", pills.join(" "))
+                format!("  {}", pills.join("  "))
             };
             let start = lines.len();
             lines.push(format!(

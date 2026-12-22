@@ -288,6 +288,68 @@ fn receipt_is_compact_and_shows_ids_perf_badge_and_undo_hint() {
     assert!(!render_permanent_receipt(&[], "finding", None, Local::now(), false).contains("undo"));
 }
 
+/// Pills are separated by two spaces in every view; ` · ` only joins the parts of one pill
+/// (`due:Fri Dec 11 · in 5d`).
+#[test]
+fn pills_are_separated_by_two_spaces_in_every_view() {
+    let receipt = render_permanent_receipt(
+        &[CommittedItem {
+            kind: CommittedKind::Todo,
+            id: Some(42),
+            uuid: None,
+            description: "Finish ablation table".into(),
+            project: Some("my-paper".into()),
+            due: Some("2026-12-11T23:59:59".into()),
+            wait: None,
+            priority: Some(Priority::H),
+            tags: vec![],
+            annotation: None,
+            warning: None,
+            prior_state: None,
+            undo: None,
+        }],
+        "finding",
+        None,
+        Local::now(),
+        false,
+    );
+    let first = receipt.lines().next().unwrap();
+    assert!(
+        first.contains("Finish ablation table  proj:my-paper  due:"),
+        "{first}"
+    );
+    assert!(
+        first.ends_with("  P:H") && !first.contains("· P:"),
+        "{first}"
+    );
+
+    let mut task = stale_task(1);
+    task.priority = Some("H".into());
+    task.tags = vec!["a".into(), "b".into()];
+    let today = render_today_frame(
+        &TodayView {
+            tasks: std::slice::from_ref(&task),
+            waiting_count: 0,
+            scope: "all projects",
+            selected: None,
+            show_project: true,
+            status: None,
+            viewport_rows: 5,
+        },
+        RenderEnv::plain(200),
+    )
+    .join("\n");
+    assert!(
+        today.contains("Task number 1  proj:paper  P:H  #a  #b"),
+        "{today}"
+    );
+
+    let mut finding = stale_task(2);
+    finding.tags = vec!["finding".into(), "a".into(), "b".into()];
+    let table = render_findings_table(&[finding], "paper", "finding", false, false, None, false);
+    assert!(table.contains("Task number 2  #a  #b"), "{table}");
+}
+
 #[test]
 fn markdown_answer_handles_unmatched_delimiters_safely() {
     let styled = render_markdown_answer(

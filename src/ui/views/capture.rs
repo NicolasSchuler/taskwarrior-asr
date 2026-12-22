@@ -267,7 +267,7 @@ pub fn render_permanent_receipt(
         if suffix.is_empty() {
             out.push(format!("{mark}  {safe_desc}"));
         } else {
-            out.push(format!("{mark}  {safe_desc}  {}", suffix.join(" · ")));
+            out.push(format!("{mark}  {safe_desc}  {}", suffix.join("  ")));
         }
         if let Some(warn) = &item.warning {
             out.push(format!(

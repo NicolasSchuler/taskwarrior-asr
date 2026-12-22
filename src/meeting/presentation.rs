@@ -264,7 +264,7 @@ pub fn render_meeting_summary_card(
     lines.push(format!(
         "{}  {}",
         style::cyan_bold(color, &format!("◆ {safe_title}")),
-        style::dim(color, &meta.join(" · "))
+        style::dim(color, &meta.join("  "))
     ));
 
     if let Some(ref warn) = record.warning {
@@ -465,6 +465,10 @@ mod tests {
         };
         let card = render_meeting_summary_card(&rec, Path::new("/tmp/meeting.md"), false);
         assert!(card.contains("◆ Weekly Research Sync"));
+        assert!(
+            card.contains("15m 00s  proj:paper  id:20261206-120000-abc123"),
+            "{card}"
+        );
         assert!(card.contains("Freeze baselines Wednesday"));
         assert!(card.contains("Who owns appendix tables?"));
         assert!(card.contains("/tmp/meeting.md"));

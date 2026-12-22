@@ -18,7 +18,7 @@ Here the model matched “the figures” to an existing task. Check the match be
 4. taskvoice runs `task` and prints a receipt. In this example, pressing <kbd>p</kbd> on the draft before saving set its priority to high.
 
 ```text
-✓ #6  Send draft  proj:paper · due:Tomorrow · P:H
+✓ #6  Send draft  proj:paper  due:Tomorrow  P:H
 ◆ logged (+finding)  Editor needs a PDF  proj:paper
 ✓ done #5  Prepare figures
   undo: taskvoice undo · 0.2s
