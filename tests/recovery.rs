@@ -619,3 +619,278 @@ async fn partial_meeting_commit_with_json_prints_the_meeting_and_the_failure() {
         &env,
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// UX-17 / DX-7 (decision D3): an unattended capture never turns raw words into a task with exit 0
+// when the model cannot structure them.
+// ---------------------------------------------------------------------------------------------
+
+const UNREACHABLE: &str = "http://127.0.0.1:9/v1";
+
+/// The single saved capture, its text and its metadata.
+fn only_saved_transcript(env: &IsolatedEnv) -> (std::path::PathBuf, String, serde_json::Value) {
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let path = saved[0].clone();
+    assert!(path.to_string_lossy().ends_with(".txt"), "{path:?}");
+    let text = fs::read_to_string(&path).unwrap();
+    let meta = env.failed_meta(&path);
+    (path, text, meta)
+}
+
+#[test]
+fn yes_text_with_an_unreachable_model_keeps_the_words_for_retry_and_fails() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let out = env
+        .cmd()
+        .args(["text", "Email reviewers by Friday", "--yes"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(env.export().is_empty(), "nothing may be committed");
+    let (path, text, meta) = only_saved_transcript(&env);
+    assert_eq!(text, "Email reviewers by Friday");
+    assert_eq!(meta["stage"], "llm");
+    assert_eq!(meta["project"], "paper.ablation");
+    assert!(stderr.contains(&path.display().to_string()), "{stderr}");
+    assert!(stderr.contains("taskvoice retry"), "{stderr}");
+    assert!(stderr.contains("--allow-fallback"), "{stderr}");
+    assert!(
+        stderr.contains("hint: start your local ASR/LLM server"),
+        "the connection hint must stay: {stderr}"
+    );
+}
+
+#[test]
+fn yes_json_with_an_unreachable_model_prints_a_failure_document() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let out = env
+        .cmd()
+        .args(["text", "Email reviewers by Friday", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["items"], serde_json::json!([]), "{doc}");
+    assert!(doc["batch_id"].is_null(), "{doc}");
+    assert_eq!(doc["error"]["stage"], "llm", "{doc}");
+    assert!(
+        doc["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not connect"),
+        "{doc}"
+    );
+    let (path, _, _) = only_saved_transcript(&env);
+    assert_eq!(doc["error"]["saved_for_retry"], path.to_str().unwrap());
+    assert!(env.export().is_empty());
+}
+
+#[tokio::test]
+async fn yes_text_with_a_rejected_key_or_unusable_output_keeps_the_words_and_says_why() {
+    if !task_installed() {
+        return;
+    }
+    // 401: the API key hint.
+    let rejecting = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(401))
+        .mount(&rejecting)
+        .await;
+    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", rejecting.uri()));
+    let out = env
+        .cmd()
+        .args(["text", "Email reviewers by Friday", "--yes"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("hint: check your API key"), "{stderr}");
+    assert!(env.export().is_empty());
+    assert_eq!(only_saved_transcript(&env).2["stage"], "llm");
+
+    // The model answers, but its output is still unusable after the repair request.
+    let babbling = llm_replying("I would be happy to help with that!").await;
+    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", babbling.uri()));
+    let out = env
+        .cmd()
+        .args(["text", "Email reviewers by Friday", "--yes"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("unusable"), "{stderr}");
+    assert!(stderr.contains("taskvoice retry"), "{stderr}");
+    assert_eq!(babbling.received_requests().await.unwrap().len(), 2);
+    assert!(env.export().is_empty());
+    assert_eq!(only_saved_transcript(&env).2["stage"], "llm");
+}
+
+#[test]
+fn allow_fallback_keeps_the_old_raw_text_task() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let out = env
+        .cmd()
+        .args(["text", "Email reviewers by Friday", "--yes", "--json"])
+        .arg("--allow-fallback")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["items"][0]["description"], "Email reviewers by Friday");
+    assert!(
+        doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("could not connect")),
+        "{doc}"
+    );
+    assert_eq!(env.export().len(), 1);
+    assert!(env.failed_captures().is_empty());
+
+    // Plain output: the receipt badge says the words were saved as they were.
+    let out = env
+        .cmd()
+        .args(["text", "Book the train", "--yes", "--allow-fallback"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("saved word for word"), "{stdout}");
+    assert!(!stdout.contains("fallback"), "{stdout}");
+}
+
+#[test]
+fn allow_fallback_is_refused_where_no_model_structures_anything() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let out = env
+        .cmd()
+        .args(["add", "Book the train", "--allow-fallback"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`--allow-fallback` has no effect on `add`"),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn yes_file_capture_with_an_unreachable_model_keeps_the_transcript() {
+    if !task_installed() {
+        return;
+    }
+    let asr = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/audio/transcriptions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"text": "Email reviewers by Friday"})),
+        )
+        .mount(&asr)
+        .await;
+    let env = IsolatedEnv::new(&format!("{}/v1", asr.uri()), UNREACHABLE);
+    let wav = env.repo.join("memo.wav");
+    fs::write(
+        &wav,
+        taskvoice::audio::encode_mono_wav_i16(&[0.2_f32; 16_000], 16_000).unwrap(),
+    )
+    .unwrap();
+    let out = env
+        .cmd()
+        .args(["--file", wav.to_str().unwrap(), "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(env.export().is_empty());
+    let (_, text, meta) = only_saved_transcript(&env);
+    assert_eq!(text, "Email reviewers by Friday");
+    assert_eq!(meta["stage"], "llm");
+    assert!(wav.exists(), "the user's own file is untouched");
+}
+
+#[tokio::test]
+async fn retrying_with_the_model_still_down_keeps_the_capture_then_succeeds_later() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let first = env
+        .cmd()
+        .args(["text", "Email reviewers by Friday", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    let (saved, _, _) = only_saved_transcript(&env);
+
+    let again = env.cmd().args(["retry", "--yes"]).output().unwrap();
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
+    assert_eq!(env.failed_captures(), std::slice::from_ref(&saved));
+    assert!(env.export().is_empty());
+
+    // Once the model answers, `retry` commits the structured item and empties the queue.
+    let llm = llm_replying(
+        r#"{"items":[{"kind":"todo","description":"Email the reviewers","due":"2026-12-25"}]}"#,
+    )
+    .await;
+    let out = env
+        .cmd()
+        .env("TASKVOICE_LLM_BASE_URL", format!("{}/v1", llm.uri()))
+        .args(["retry", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(env.failed_captures().is_empty());
+    assert_eq!(descriptions(&env), ["Email the reviewers"]);
+}
+
+#[test]
+fn yes_meeting_with_an_unreachable_model_saves_the_notes_and_fails() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let transcript = env.repo.join("sync.txt");
+    fs::write(&transcript, "We agreed to benchmark the kernel by Friday.").unwrap();
+    let out = env
+        .cmd()
+        .args(["meeting", "--transcript", transcript.to_str().unwrap()])
+        .args(["--yes"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("taskvoice meeting reprocess"), "{stderr}");
+    assert!(
+        stderr.contains("hint: start your local ASR/LLM server"),
+        "{stderr}"
+    );
+    assert!(env.export().is_empty());
+    let list = env
+        .cmd()
+        .args(["meeting", "list", "--json"])
+        .output()
+        .unwrap();
+    let meetings: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(meetings.as_array().unwrap().len(), 1, "the session is kept");
+
+    let out = env
+        .cmd()
+        .args(["meeting", "--transcript", transcript.to_str().unwrap()])
+        .args(["--yes", "--allow-fallback"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}

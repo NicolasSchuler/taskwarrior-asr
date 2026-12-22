@@ -146,7 +146,8 @@ Use the stage in `taskvoice retry --list` to see what happened.
 | What fails | What is kept for `retry` | Stage in `retry --list` |
 | --- | --- | --- |
 | Transcription (speech-to-text server error) | The recording | `asr` |
-| The LLM request fails, or its reply stays unusable | Nothing. The transcript becomes one task with a warning ([Capture and review](capture.md)) | none |
+| The LLM request fails, or its reply stays unusable, on a `--yes` or hotkey capture | The transcript ([without `--allow-fallback`](capture.md#when-the-llm-cannot-structure-a-capture)) | `llm` |
+| The same in Review | Nothing. Review offers the transcript as one task ([Capture and review](capture.md#when-the-llm-cannot-structure-a-capture)) | none |
 | Structuring or Review hits an error (for example, the terminal fails) | The transcript | `review` |
 | Taskwarrior rejects the batch before anything is applied | The transcript, or the typed text | `commit` |
 | Taskwarrior rejects a write after earlier changes succeeded | Only the items that were not committed | `commit_partial` |

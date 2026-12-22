@@ -137,9 +137,15 @@ A line such as `↳ similar to open #12: "Fix the tokenizer test"` means a new t
 
 ### When the LLM cannot structure a capture
 
-If the request fails or the reply is still unusable after a repair attempt, taskvoice offers the **entire transcript as one task**. A warning explains what happened. With `--yes --json`, check the `warnings` list.
+The LLM may be unreachable, reject your API key or time out. Its reply may also stay unusable after one repair request. Then Review offers the **entire transcript as one task**, with one line saying why:
 
-In Review, press <kbd>e</kbd> to fix the draft, keep it as it is or discard it. No copy waits in `retry` for this fallback. The item counts as unreviewed for the [inbox tag](#captures-without-review), even if you confirm it. See [Troubleshooting](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
+```text
+⚠ LLM unreachable (127.0.0.1:8080): kept your words as one task · [e] edit
+```
+
+Press <kbd>e</kbd> to fix the draft, keep it as it is or discard it. No copy waits in `retry` for this fallback. The item counts as unreviewed for the [inbox tag](#captures-without-review), even if you confirm it. Its receipt says `saved word for word`. See [Troubleshooting](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
+
+Nobody reviews a capture made with `--yes` or the [global hotkey](integrations.md#global-hotkey), so taskvoice writes nothing to Taskwarrior then. It keeps your words for `taskvoice retry` (stage `llm`) and exits with code 1. The error names the saved file, and the hotkey sends a notification. An unusable reply is handled the same way: an unattended capture writes only items that the LLM structured or that a person confirmed. Add `--allow-fallback` to save the words as one task anyway, as earlier versions did.
 
 ### Discard
 
@@ -151,7 +157,7 @@ The following captures count as unreviewed.
 
 - The **global hotkey** (`taskvoice toggle`) skips Review. The second press stops the recording, and a notification lists what was saved. See [Global hotkey](integrations.md#global-hotkey).
 - **`--yes`** applies proposals without Review when capturing, [retrying](undo-and-retry.md#retry-a-saved-capture) or processing a meeting. See [Scripting](scripting.md).
-- The [single-task fallback](#when-the-llm-cannot-structure-a-capture) counts even when you confirm it in Review.
+- The [single-task fallback](#when-the-llm-cannot-structure-a-capture) counts even when you confirm it in Review, and with `--allow-fallback`.
 
 To find them later, set an inbox tag in your config file (unset by default).
 

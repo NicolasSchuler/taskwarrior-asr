@@ -2814,7 +2814,14 @@ fn yes_json_includes_llm_fallback_warning() {
     let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
     let out = env
         .cmd()
-        .args(["text", "Fallback warning check", "--yes", "--json"])
+        // `--yes` alone keeps the capture for `retry` instead (decision D3).
+        .args([
+            "text",
+            "Fallback warning check",
+            "--yes",
+            "--json",
+            "--allow-fallback",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2905,7 +2912,14 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
     .unwrap();
     let retry_no_proj = env
         .cmd()
-        .args(["retry", "--no-project", "--yes", "--json"])
+        // The LLM is unreachable: commit the raw words, as before decision D3.
+        .args([
+            "retry",
+            "--no-project",
+            "--yes",
+            "--json",
+            "--allow-fallback",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2937,7 +2951,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
     .unwrap();
     let retry_global = env
         .cmd()
-        .args(["retry", "--yes", "--json"])
+        .args(["retry", "--yes", "--json", "--allow-fallback"])
         .output()
         .unwrap();
     assert!(

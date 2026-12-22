@@ -33,7 +33,7 @@ pub use validation::{
 pub use crate::text::{rank_relevant_tasks, tokenize_lower};
 
 /// Why a chat-completion request failed or its reply was unusable.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum LlmError {
     /// The server answered HTTP 401 or 403. `hint` says where the API key was expected to come
     /// from, without revealing it.
@@ -170,6 +170,8 @@ pub enum MeetingAnalysisOutcome {
         analysis: MeetingAnalysis,
         warning: String,
         usage: TokenUsage,
+        /// Why the model produced no summary.
+        error: LlmError,
     },
 }
 
@@ -194,10 +196,14 @@ pub enum StructureOutcome {
         repaired: bool,
         usage: TokenUsage,
     },
+    /// The model could not structure the capture: `items` is the raw transcript as one todo.
     Fallback {
         items: Vec<StructuredItem>,
         warning: String,
         usage: TokenUsage,
+        /// Why: unreachable, rejected, timed out, or a reply still unusable after the repair
+        /// request.
+        error: LlmError,
     },
 }
 

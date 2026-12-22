@@ -29,14 +29,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::asr::AsrClient;
 use crate::audio::{AudioCapture, AudioCaptureResult};
-use crate::capture_commit::{CaptureOrigin, CaptureReview, OriginalAfterFailure, commit_capture};
+use crate::capture_commit::{
+    CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, OriginalAfterFailure, commit_capture,
+};
 use crate::config::Config;
 use crate::context::{
     ResolvedContext, merge_instructions, resolve_context, sync_markdown_if_configured,
 };
 use crate::http::build_http_client;
 use crate::in_flight::InFlightCapture;
-use crate::llm::{LlmClient, StructureOutcome};
+use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::{send_notification, summarize_commit_failure, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
@@ -233,6 +235,16 @@ pub fn is_capture_lock_held(lock_file: &Path) -> bool {
     matches!(try_acquire_exclusive_lock(lock_file), Ok(None))
 }
 
+/// The global flags `toggle` passes on to the capture it starts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkerCapture<'a> {
+    /// `-i/--instructions` for this capture.
+    pub instructions: Option<&'a str>,
+    /// `--allow-fallback`: commit the raw words as one task when the LLM cannot structure them,
+    /// instead of keeping the capture for `taskvoice retry`.
+    pub allow_fallback: bool,
+}
+
 /// Execute `taskvoice toggle`: serialize concurrent hotkey presses on `toggle.lock`, then either
 /// stop the running worker or spawn `_capture-worker`. A PID is signalled only while some worker
 /// holds `capture.lock`, so a dead worker's PID reused by another process is not signalled.
@@ -245,7 +257,7 @@ pub fn run_toggle(
     state_dir: &Path,
     cwd: &Path,
     explicit_project: Option<&str>,
-    explicit_instructions: Option<&str>,
+    capture: WorkerCapture<'_>,
     config_path: Option<&Path>,
     notify_enabled: bool,
 ) -> anyhow::Result<ToggleOutcome> {
@@ -322,7 +334,7 @@ pub fn run_toggle(
         ctx.project.as_deref(),
         cfg.behavior.auto_detect_repo,
         notify_enabled,
-        explicit_instructions,
+        capture,
         cwd,
         &pid_file,
     );
@@ -491,7 +503,7 @@ pub(crate) fn capture_worker_command(
     project: Option<&str>,
     auto_detect_repo: bool,
     notify_enabled: bool,
-    instructions: Option<&str>,
+    capture: WorkerCapture<'_>,
     cwd: &Path,
     pid_file: &Path,
 ) -> Command {
@@ -507,7 +519,14 @@ pub(crate) fn capture_worker_command(
     if !notify_enabled {
         cmd.arg("--no-notify");
     }
-    match instructions.map(str::trim).filter(|s| !s.is_empty()) {
+    if capture.allow_fallback {
+        cmd.arg("--allow-fallback");
+    }
+    match capture
+        .instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(text) => cmd.env(WORKER_INSTRUCTIONS_ENV, text),
         // Never let a value inherited from the caller's environment reach the worker.
         None => cmd.env_remove(WORKER_INSTRUCTIONS_ENV),
@@ -604,7 +623,7 @@ pub async fn run_capture_worker(
     state_dir: &Path,
     cwd: &Path,
     explicit_project: Option<&str>,
-    explicit_instructions: Option<&str>,
+    capture: WorkerCapture<'_>,
     pid_file: Option<&Path>,
     notify_enabled: bool,
 ) -> anyhow::Result<()> {
@@ -613,7 +632,7 @@ pub async fn run_capture_worker(
         state_dir,
         cwd,
         explicit_project,
-        explicit_instructions,
+        capture,
         pid_file,
         notify_enabled,
         || {
@@ -639,11 +658,12 @@ async fn run_capture_worker_with(
     state_dir: &Path,
     cwd: &Path,
     explicit_project: Option<&str>,
-    explicit_instructions: Option<&str>,
+    capture_flags: WorkerCapture<'_>,
     pid_file: Option<&Path>,
     notify_enabled: bool,
     open_microphone: impl FnOnce() -> Result<AudioCapture, crate::audio::AudioError>,
 ) -> anyhow::Result<()> {
+    let explicit_instructions = capture_flags.instructions;
     let process_start = Instant::now();
     let mut metrics = RunMetrics::new("toggle", process_start);
     metrics.asr_model = Some(cfg.asr.model.clone());
@@ -822,6 +842,7 @@ async fn run_capture_worker_with(
         &device_name,
         metrics,
         &mut log,
+        capture_flags.allow_fallback,
     )
     .await;
     send_notification(notify_enabled, &notice.title, &notice.body);
@@ -868,6 +889,7 @@ pub(crate) async fn process_worker_capture(
     device_name: &str,
     mut metrics: RunMetrics,
     log: &mut WorkerLog,
+    allow_fallback: bool,
 ) -> (WorkerNotice, anyhow::Result<()>) {
     metrics.ms.first_audio = audio.first_audio_ms;
     metrics.audio_secs = Some(audio.duration.as_secs_f64());
@@ -1034,12 +1056,31 @@ pub(crate) async fn process_worker_capture(
             items,
             warning,
             usage,
+            error,
         } => {
             metrics.llm_fallback = true;
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;
+            if !allow_fallback {
+                // Decision D3: nobody reviews a hotkey capture, so its words are kept for
+                // `taskvoice retry` instead of becoming a raw-text task.
+                return keep_unstructured_for_retry(
+                    error,
+                    in_flight,
+                    no_safety_copy.as_deref(),
+                    log,
+                    UnstructuredCapture {
+                        cfg,
+                        state_dir,
+                        origin,
+                        transcript: &transcript,
+                        metrics,
+                    },
+                );
+            }
+            // `LlmError` never quotes provider bodies or model text, so `warning` is log-safe.
             log.error(&format!("structuring fell back: {warning}"));
-            extra_warnings.push(format!("saved unparsed ({warning})"));
+            extra_warnings.push(format!("{}: saved your words as one task", error.summary()));
             items
         }
     };
@@ -1197,6 +1238,80 @@ pub(crate) async fn process_worker_capture(
     );
 
     (notice, Ok(()))
+}
+
+/// A hotkey capture whose words the LLM could not structure.
+struct UnstructuredCapture<'a> {
+    cfg: &'a Config,
+    state_dir: &'a Path,
+    origin: &'a CaptureOrigin,
+    transcript: &'a str,
+    metrics: RunMetrics,
+}
+
+/// Decision D3 for the hotkey: keep the words for `taskvoice retry` (the in-flight copy at stage
+/// `llm`, or the transcript when there is no copy), log it, record perf and say so in the
+/// notification. Ends with [`ModelUnavailable`], so the worker exits non-zero.
+fn keep_unstructured_for_retry(
+    error: LlmError,
+    in_flight: Option<InFlightCapture>,
+    no_safety_copy: Option<&str>,
+    log: &WorkerLog,
+    capture: UnstructuredCapture<'_>,
+) -> (WorkerNotice, anyhow::Result<()>) {
+    let UnstructuredCapture {
+        cfg,
+        state_dir,
+        origin,
+        transcript,
+        metrics,
+    } = capture;
+    let kept = match in_flight {
+        Some(recording) => match recording.move_to_failed("llm") {
+            Ok(saved) => KeptWords::Saved(saved.path().to_path_buf()),
+            Err(err) => KeptWords::NotKept(err.to_string()),
+        },
+        None => match save_failed_transcript_with_meta(
+            state_dir,
+            transcript,
+            Some(&origin.failed_meta("llm")),
+        ) {
+            Ok(path) => KeptWords::Saved(path),
+            Err(err) => KeptWords::NotKept(format!(
+                "{err}; {}",
+                no_safety_copy.unwrap_or("the recording has no safety copy")
+            )),
+        },
+    };
+    let failure = ModelUnavailable { error, kept };
+    log.error(&format!(
+        "structuring failed: {} — {}",
+        failure.error,
+        match failure.saved_path() {
+            Some(path) => format!("kept for `taskvoice retry` at {}", path.display()),
+            None => "could NOT be kept for retry".to_string(),
+        }
+    ));
+    record_perf(
+        state_dir,
+        cfg.behavior.record_metrics,
+        &metrics.into_record("llm_error"),
+    );
+    let body = match failure.saved_path() {
+        Some(path) => format!(
+            "{}: nothing saved to Taskwarrior. Your words are kept for `taskvoice retry` ({})",
+            failure.error.summary(),
+            path.display()
+        ),
+        None => format!(
+            "{}: nothing saved to Taskwarrior, and your words could NOT be kept for retry",
+            failure.error.summary()
+        ),
+    };
+    (
+        WorkerNotice::new("taskvoice · not saved, kept for retry", body),
+        Err(anyhow::Error::new(failure)),
+    )
 }
 
 /// Move the worker's in-flight capture into `failed/` at `stage` and say where it went, for the
@@ -1429,7 +1544,10 @@ mod tests {
             Some("paper"),
             true,
             false,
-            Some("  focus on deadlines  "),
+            WorkerCapture {
+                instructions: Some("  focus on deadlines  "),
+                allow_fallback: false,
+            },
             cwd,
             pid,
         );
@@ -1457,11 +1575,24 @@ mod tests {
         assert_eq!(cmd.get_envs().count(), 1);
 
         // Without instructions an inherited value is removed, not passed on.
-        let cmd = capture_worker_command(exe, None, None, false, true, Some("  "), cwd, pid);
+        let cmd = capture_worker_command(
+            exe,
+            None,
+            None,
+            false,
+            true,
+            WorkerCapture {
+                instructions: Some("  "),
+                allow_fallback: true,
+            },
+            cwd,
+            pid,
+        );
         assert_eq!(
             args(&cmd),
             [
                 "--no-project",
+                "--allow-fallback",
                 "_capture-worker",
                 "--cwd",
                 "/work/paper",
@@ -1558,7 +1689,7 @@ mod tests {
                 state,
                 state,
                 Some("paper"),
-                None,
+                WorkerCapture::default(),
                 None,
                 false,
                 || {
@@ -1655,8 +1786,16 @@ mod tests {
         .unwrap()
         .expect("the slot is free");
 
-        let outcome =
-            run_toggle(&Config::default(), state, state, None, None, None, false).unwrap();
+        let outcome = run_toggle(
+            &Config::default(),
+            state,
+            state,
+            None,
+            WorkerCapture::default(),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(outcome.action, "stopped");
         assert_eq!(outcome.pid, worker.id());
         assert_stopped_by_sigterm(&mut worker);
@@ -1684,8 +1823,16 @@ mod tests {
             })
         };
 
-        let outcome =
-            run_toggle(&Config::default(), &state, &state, None, None, None, false).unwrap();
+        let outcome = run_toggle(
+            &Config::default(),
+            &state,
+            &state,
+            None,
+            WorkerCapture::default(),
+            None,
+            false,
+        )
+        .unwrap();
         publisher.join().unwrap();
         assert_eq!(outcome.action, "stopped");
         assert_eq!(outcome.pid, worker.id());
@@ -1701,9 +1848,17 @@ mod tests {
         let _lock = try_acquire_exclusive_lock(&default_lock_file(state))
             .unwrap()
             .unwrap();
-        let err = run_toggle(&Config::default(), state, state, None, None, None, false)
-            .unwrap_err()
-            .to_string();
+        let err = run_toggle(
+            &Config::default(),
+            state,
+            state,
+            None,
+            WorkerCapture::default(),
+            None,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("published no PID"), "{err}");
         assert!(err.contains("worker.log"), "{err}");
     }
@@ -1754,6 +1909,8 @@ mod tests {
         origin: CaptureOrigin,
         /// Never available unless a test replaces it: every Taskwarrior call fails.
         tw: TaskwarriorClient,
+        /// `toggle --allow-fallback`.
+        allow_fallback: bool,
     }
 
     impl WorkerHarness {
@@ -1778,6 +1935,7 @@ mod tests {
                 ctx,
                 origin,
                 tw,
+                allow_fallback: false,
             }
         }
 
@@ -1847,6 +2005,7 @@ mod tests {
                 "Test Microphone",
                 RunMetrics::new("toggle", Instant::now()),
                 &mut log,
+                self.allow_fallback,
             )
             .await
         }
@@ -2206,10 +2365,75 @@ mod tests {
         assert!(body.contains(INSTRUCTIONS), "{body}");
     }
 
+    /// Decision D3: nobody reviews a hotkey capture, so words the LLM could not structure are
+    /// kept for `taskvoice retry` (and the worker fails) unless `--allow-fallback` was given.
     #[tokio::test]
-    async fn worker_without_llm_commits_the_raw_transcript_with_the_inbox_tag() {
+    async fn worker_without_llm_keeps_the_capture_for_retry_and_notifies() {
         if !crate::taskwarrior::task_available_for_tests(
-            "worker_without_llm_commits_the_raw_transcript_with_the_inbox_tag",
+            "worker_without_llm_keeps_the_capture_for_retry_and_notifies",
+        ) {
+            return;
+        }
+        let asr = wiremock::MockServer::start().await;
+        let llm = wiremock::MockServer::start().await;
+        mount_transcript(&asr, "email the reviewers about the camera-ready").await;
+        mount(
+            &llm,
+            "/v1/chat/completions",
+            wiremock::ResponseTemplate::new(401),
+        )
+        .await;
+        let mut harness = WorkerHarness::new(&asr, &llm);
+        harness.use_isolated_taskwarrior();
+
+        let (notice, result) = harness.run().await;
+        let err = result.unwrap_err();
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<LlmError>(),
+                Some(LlmError::Unauthorized { .. })
+            )),
+            "the CLI hint needs the model error: {err:#}"
+        );
+        assert_eq!(notice.title, "taskvoice · not saved, kept for retry");
+        assert!(
+            notice
+                .body
+                .starts_with("LLM rejected the API key: nothing saved to Taskwarrior"),
+            "{}",
+            notice.body
+        );
+        assert!(notice.body.contains("`taskvoice retry`"), "{}", notice.body);
+        assert!(
+            harness
+                .tw
+                .export_tasks(Some("paper"), Some("pending"), None)
+                .unwrap()
+                .is_empty()
+        );
+        let saved = list_failed_captures(harness.state());
+        assert_eq!(saved.len(), 1);
+        assert!(
+            matches!(saved[0], FailedCapture::Transcript(_)),
+            "{saved:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(saved[0].path()).unwrap(),
+            "email the reviewers about the camera-ready"
+        );
+        let meta = read_failed_meta(saved[0].path()).unwrap();
+        assert_eq!(meta.stage, "llm");
+        assert_eq!(meta.instructions.as_deref(), Some(INSTRUCTIONS));
+        assert!(harness.in_flight_dirs().is_empty());
+        let log = harness.log();
+        assert!(log.contains("ERROR structuring failed"), "{log}");
+        assert!(!log.contains("camera-ready"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn worker_with_allow_fallback_commits_the_raw_transcript_with_the_inbox_tag() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "worker_with_allow_fallback_commits_the_raw_transcript_with_the_inbox_tag",
         ) {
             return;
         }
@@ -2224,10 +2448,15 @@ mod tests {
         .await;
         let mut harness = WorkerHarness::new(&asr, &llm);
         harness.use_isolated_taskwarrior();
+        harness.allow_fallback = true;
 
         let (notice, result) = harness.run().await;
         result.unwrap();
-        assert!(notice.body.contains("saved unparsed"), "{}", notice.body);
+        assert!(
+            notice.body.contains("saved your words as one task"),
+            "{}",
+            notice.body
+        );
         let committed = harness
             .tw
             .export_tasks(Some("paper"), Some("pending"), None)

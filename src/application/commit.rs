@@ -3,13 +3,16 @@
 use super::{CaptureOutput, preserve_in_flight, remove_in_flight};
 use crate::application::workspace::sync_markdown_warn;
 use crate::capture_commit::{
-    CaptureCommitFailure, CaptureOrigin, CaptureReview, OriginalAfterFailure, commit_capture,
+    CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable,
+    OriginalAfterFailure, commit_capture,
 };
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::llm::LlmError;
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
+use crate::recovery::store::save_failed_transcript_with_meta;
 use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::style;
@@ -58,6 +61,59 @@ impl CaptureSource<'_> {
             Self::Retry(_) => "retry",
         }
     }
+}
+
+/// Decision D3: keep the words of an unattended capture the language model could not structure
+/// for `taskvoice retry` instead of committing them. The in-flight copy moves to `failed/` at
+/// stage `llm`; without one, `transcript` is saved with the capture's origin; a capture retried
+/// from the queue stays where it is. With `--json`, prints the failure document. Returns the
+/// error to exit with.
+pub(super) fn keep_unstructured_capture(
+    error: LlmError,
+    in_flight: Option<InFlightCapture>,
+    execution: CaptureExecution<'_>,
+    transcript: &str,
+    output: CaptureOutput<'_>,
+    metrics: RunMetrics,
+) -> anyhow::Error {
+    let CaptureExecution {
+        cfg,
+        ctx,
+        state_dir,
+        origin,
+        source,
+        ..
+    } = execution;
+    let kept = match (source, in_flight) {
+        (CaptureSource::Retry(path), _) => KeptWords::StillQueued(path.to_path_buf()),
+        (_, Some(capture)) => match capture.move_to_failed("llm") {
+            Ok(saved) => KeptWords::Saved(saved.path().to_path_buf()),
+            Err(err) => KeptWords::NotKept(err.to_string()),
+        },
+        (_, None) => {
+            match save_failed_transcript_with_meta(
+                state_dir,
+                transcript,
+                Some(&origin.failed_meta("llm")),
+            ) {
+                Ok(path) => KeptWords::Saved(path),
+                Err(err) => KeptWords::NotKept(err.to_string()),
+            }
+        }
+    };
+    record_perf(
+        state_dir,
+        cfg.behavior.record_metrics,
+        &metrics.into_record("llm_error"),
+    );
+    let failure = ModelUnavailable { error, kept };
+    if output.cli.json
+        && let Ok(doc) = failure.receipt_json(ctx.project.as_deref())
+        && let Ok(text) = serde_json::to_string_pretty(&doc)
+    {
+        let _ = writeln!(io::stdout().lock(), "{text}");
+    }
+    anyhow::Error::new(failure)
 }
 
 /// Commit a reviewed capture, then print the receipt, notify and sync.

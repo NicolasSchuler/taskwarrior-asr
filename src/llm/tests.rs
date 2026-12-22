@@ -504,6 +504,7 @@ async fn failed_repair_keeps_usage_and_excludes_private_data_from_the_warning() 
         items,
         warning,
         usage,
+        error,
     } = outcome
     else {
         panic!("expected fallback after failed repair");
@@ -512,6 +513,55 @@ async fn failed_repair_keeps_usage_and_excludes_private_data_from_the_warning() 
     assert_eq!(usage.completion_tokens, None);
     assert_eq!(items[0].description, "PRIVATE transcript");
     assert!(!warning.contains("PRIVATE"));
+    assert!(matches!(error, LlmError::InvalidSchema(_)), "{error:?}");
+    assert_eq!(error.summary(), "LLM reply was unusable");
+}
+
+#[test]
+fn model_error_summaries_are_one_short_line_without_paths_or_provider_text() {
+    let cases = [
+        (
+            LlmError::ConnectionFailed {
+                url: "http://127.0.0.1:9".into(),
+                failure: crate::http::ConnectFailure::Refused { local: true },
+                details: "connection refused".into(),
+                attempts: 2,
+            },
+            "LLM unreachable (127.0.0.1:9)",
+        ),
+        (
+            LlmError::Unauthorized {
+                hint: "PRIVATE key source".into(),
+            },
+            "LLM rejected the API key",
+        ),
+        (
+            LlmError::Timeout {
+                url: "https://api.example.com".into(),
+                timeout_secs: 30,
+            },
+            "LLM did not answer within 30s",
+        ),
+        (
+            LlmError::NotFound {
+                url: "https://api.example.com".into(),
+                model: "qwen3".into(),
+            },
+            "LLM model `qwen3` or endpoint not found",
+        ),
+        (
+            LlmError::HttpStatus {
+                status: 500,
+                url: "https://api.example.com".into(),
+                body: "PRIVATE".into(),
+                attempts: 3,
+            },
+            "LLM server error (HTTP 500)",
+        ),
+    ];
+    for (error, summary) in cases {
+        assert_eq!(error.summary(), summary);
+    }
 }
 
 #[tokio::test]

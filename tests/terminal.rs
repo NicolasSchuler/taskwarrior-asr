@@ -204,6 +204,29 @@ fn cancelling_after_an_invalid_edit_keeps_the_draft_and_original_queue_entry() {
     assert!(!env.state_dir.join("history.jsonl").exists());
 }
 
+/// UX-17: when the LLM is down, Review still offers the raw words as one task, explained in one
+/// line that fits an 80-column terminal, and the receipt says the task holds them word for word.
+#[test]
+fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
+    let notice = "LLM unreachable (127.0.0.1:9): kept your words as one task · [e] edit";
+    let screen = term.wait_until(notice);
+    assert!(!screen.contains("LLM structuring failed"), "{screen:?}");
+    assert!("  ⚠ ".chars().count() + notice.chars().count() <= 80);
+    term.master().write_all(b"\r").unwrap();
+    let receipt = term.wait_until("saved word for word");
+    assert!(!receipt.contains("fallback"), "{receipt:?}");
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
+    assert!(env.failed_captures().is_empty());
+}
+
 #[test]
 fn triage_promotes_the_selected_task_reports_the_action_and_allows_undo() {
     if !task_installed() {

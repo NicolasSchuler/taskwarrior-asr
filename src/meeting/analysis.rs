@@ -3,9 +3,13 @@
 use super::{AnalysisStatus, MeetingRecord, MeetingRun, MeetingStatus, SessionLock, notes};
 use crate::application::workspace::PrefetchedWorkspace;
 use crate::application::workspace::sync_markdown_warn;
-use crate::capture_commit::{CaptureCommitFailure, CaptureOrigin, CaptureReview, commit_capture};
+use crate::capture_commit::{
+    CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, commit_capture,
+};
 use crate::context::{ResolvedContext, merge_instructions};
-use crate::llm::{LlmClient, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome};
+use crate::llm::{
+    LlmClient, LlmError, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome,
+};
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
 use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem, TaskwarriorClient, UndoBatch};
@@ -17,7 +21,7 @@ use crate::ui::{TerminalGuard, style};
 use crate::{
     ReviewDecision, poll_cancel_key, review_items_interactive, spawn_workspace_prefetch_at,
 };
-use anyhow::{Context, bail};
+use anyhow::Context;
 use chrono::{Local, Utc};
 use serde_json::json;
 use std::io::{self, Write};
@@ -57,6 +61,12 @@ pub(super) struct SummaryOptions<'a> {
 }
 
 /// The session lock covers the full operation, including the time spent in Review.
+/// What `analyze` resolved: the workspace for Review, and why the model produced no summary.
+struct Analyzed {
+    workspace: PrefetchedWorkspace,
+    model_error: Option<LlmError>,
+}
+
 pub(super) struct SummaryRun<'a> {
     pub run: MeetingRun<'a>,
     pub session: &'a SessionLock,
@@ -74,7 +84,7 @@ impl SummaryRun<'_> {
         record: &mut MeetingRecord,
         options: &SummaryOptions<'_>,
         metrics: &mut RunMetrics,
-    ) -> anyhow::Result<Option<PrefetchedWorkspace>> {
+    ) -> anyhow::Result<Option<Analyzed>> {
         let MeetingRun { cfg, ui, cli, .. } = self.run;
         let Self {
             session,
@@ -184,6 +194,7 @@ impl SummaryRun<'_> {
         metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
 
         let had_prior_good_summary = has_prior_good_summary(record);
+        let mut model_error = None;
 
         let (analysis, llm_warning) = match outcome {
             MeetingAnalysisOutcome::Analyzed {
@@ -205,6 +216,7 @@ impl SummaryRun<'_> {
                 analysis,
                 warning,
                 usage,
+                error,
             } => {
                 metrics.llm_fallback = true;
                 metrics.prompt_tokens = usage.prompt_tokens;
@@ -213,14 +225,15 @@ impl SummaryRun<'_> {
                     // An LLM outage during reprocess keeps the previous summary and Markdown note.
                     renderer.clear()?;
                     guard.restore();
-                    bail!(
-                        "reprocess aborted ({warning}); preserved previous summary and Markdown export intact"
-                    );
+                    return Err(anyhow::Error::new(error).context(
+                        "reprocess aborted; preserved previous summary and Markdown export intact",
+                    ));
                 }
                 if record.status != MeetingStatus::PartialAsrError {
                     record.status = MeetingStatus::LlmFallback;
                 }
                 record.progress.analysis = Some(AnalysisStatus::Fallback);
+                model_error = Some(error);
                 (analysis, Some(warning))
             }
         };
@@ -231,7 +244,10 @@ impl SummaryRun<'_> {
         }
         record.analysis = Some(analysis);
         record.updated_at = Utc::now();
-        Ok(Some(prefetched))
+        Ok(Some(Analyzed {
+            workspace: prefetched,
+            model_error,
+        }))
     }
 
     pub(super) async fn finish(
@@ -262,12 +278,23 @@ impl SummaryRun<'_> {
         let session = self.session;
         let ctx = self.ctx;
         let tw = &self.tw;
-        let Some(workspace) = self
+        let Some(Analyzed {
+            workspace,
+            model_error,
+        }) = self
             .analyze(renderer, guard, record, &options, &mut metrics)
             .await?
         else {
             return Ok(());
         };
+        // Decision D3: unattended, a meeting without a summary is an error unless
+        // `--allow-fallback` accepts the raw-only note. Its session is the copy to reprocess.
+        let unsummarized = model_error
+            .filter(|_| cli.yes && !cli.allow_fallback)
+            .map(|error| ModelUnavailable {
+                error,
+                kept: KeptWords::Meeting(record.id.clone()),
+            });
         if record.progress.commit_pending && !recommit {
             record.add_warning("An earlier Taskwarrior write has an unknown outcome. Check Taskwarrior before using `--recommit`");
         }
@@ -472,10 +499,19 @@ impl SummaryRun<'_> {
             }
         } else {
             guard.restore();
+            let body = match &unsummarized {
+                Some(failure) => format!(
+                    "{}: no summary. Transcript saved to {} (run `taskvoice meeting reprocess {}`)",
+                    failure.error.summary(),
+                    md_path.display(),
+                    record.id
+                ),
+                None => format!("Saved summary to {}", md_path.display()),
+            };
             send_notification(
                 notify_enabled,
                 &format!("taskvoice meeting · {}", record.title),
-                &format!("Saved summary to {}", md_path.display()),
+                &body,
             );
         }
 
@@ -484,24 +520,35 @@ impl SummaryRun<'_> {
                 .as_ref()
                 .map(|batch| batch.receipt_json())
                 .transpose()?;
+            let mut doc = json!({
+                "meeting": record,
+                "markdown_path": md_path,
+                "committed_batch": committed_batch,
+            });
+            if let Some(failure) = &unsummarized {
+                doc["error"] = failure.error_json();
+            }
             writeln!(
                 io::stdout().lock(),
                 "{}",
-                serde_json::to_string_pretty(&json!({
-                    "meeting": record,
-                    "markdown_path": md_path,
-                    "committed_batch": committed_batch,
-                }))?
+                serde_json::to_string_pretty(&doc)?
             )?;
         }
         crate::mark_work_completed();
 
-        let final_record = metrics.into_record("ok");
+        let final_record = metrics.into_record(if unsummarized.is_some() {
+            "llm_error"
+        } else {
+            "ok"
+        });
         record_perf(state_dir, cfg.behavior.record_metrics, &final_record);
         if cli.timings && !cli.json {
             eprintln!("\n{}", format_timings_waterfall(&final_record, ui.color));
         }
 
+        if let Some(failure) = unsummarized {
+            return Err(failure.into());
+        }
         crate::kitty::handle_overlay_exit(cli.overlay, cfg.ui.overlay_exit, cli.plain || cli.json);
         Ok(())
     }

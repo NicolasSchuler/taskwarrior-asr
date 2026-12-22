@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::context::ResolvedContext;
+use crate::llm::LlmError;
 use crate::recovery::store::{
     FailedCaptureMeta, save_failed_items_with_meta, save_failed_transcript_with_meta,
 };
@@ -322,6 +323,98 @@ pub fn failure_document(
     };
     doc["error"] = error;
     Ok(doc)
+}
+
+/// Where the words of a capture the language model could not structure went.
+#[derive(Debug)]
+pub enum KeptWords {
+    /// Saved for `taskvoice retry` at this path.
+    Saved(PathBuf),
+    /// The capture came from the retry queue and is still there, at this path.
+    StillQueued(PathBuf),
+    /// They could not be kept, for this reason.
+    NotKept(String),
+    /// A meeting keeps its transcript in its session, with this ID, for `meeting reprocess`.
+    Meeting(String),
+}
+
+/// Decision D3: an unattended capture (`--yes` or the hotkey) whose words the language model
+/// could not structure is kept for `taskvoice retry` instead of becoming a raw-text task. This
+/// also covers a model that answers but whose reply is still unusable after the repair request:
+/// unattended commits hold only model-structured or human-confirmed items. `--allow-fallback`
+/// restores the raw-text task.
+///
+/// The model error is the [`std::error::Error::source`], so the CLI shows its hint.
+#[derive(Debug)]
+pub struct ModelUnavailable {
+    pub error: LlmError,
+    pub kept: KeptWords,
+}
+
+impl ModelUnavailable {
+    /// The capture `taskvoice retry` will pick up, if it was kept.
+    pub fn saved_path(&self) -> Option<&Path> {
+        match &self.kept {
+            KeptWords::Saved(path) | KeptWords::StillQueued(path) => Some(path),
+            KeptWords::NotKept(_) | KeptWords::Meeting(_) => None,
+        }
+    }
+
+    /// The `error` object of the `--json` failure document, at stage `llm`. For a meeting,
+    /// `retry_command` is its `meeting reprocess` command.
+    pub fn error_json(&self) -> Value {
+        let mut error = FailureDetails {
+            stage: "llm",
+            reason: self.error.to_string(),
+            not_committed: &[],
+            uncertain: &[],
+            saved_for_retry: self.saved_path(),
+            check: None,
+        }
+        .to_json();
+        if let KeptWords::Meeting(id) = &self.kept {
+            error["retry_command"] = json!(format!("taskvoice meeting reprocess {id}"));
+        }
+        error
+    }
+
+    /// The single `--json` document: an empty receipt for `project` plus the `error` object.
+    pub fn receipt_json(&self, project: Option<&str>) -> serde_json::Result<Value> {
+        failure_document(None, project, self.error_json())
+    }
+}
+
+impl fmt::Display for ModelUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}, so nothing was written to Taskwarrior. ",
+            self.error.summary()
+        )?;
+        match &self.kept {
+            KeptWords::Saved(path) => write!(
+                f,
+                "Your words are kept at {}: run `taskvoice retry` once the model works, or add `--allow-fallback` to save them as one task, word for word",
+                path.display()
+            ),
+            KeptWords::StillQueued(path) => write!(
+                f,
+                "{} stays in the retry queue: run `taskvoice retry` again once the model works, or add `--allow-fallback` to save the words as one task, word for word",
+                path.display()
+            ),
+            KeptWords::NotKept(why) => write!(f, "Your words could NOT be kept for retry ({why})"),
+            KeptWords::Meeting(id) => write!(
+                f,
+                "The meeting has no summary; its transcript and note are saved: run `taskvoice meeting reprocess {id}` once the model works, or add `--allow-fallback` to accept the note without a summary"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModelUnavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// Taskwarrior can fail without a word on stderr; never show an empty reason.

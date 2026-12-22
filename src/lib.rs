@@ -283,7 +283,10 @@ pub async fn run_with_start_and_notify(
                 &state,
                 effective_cwd,
                 cli.project.as_deref(),
-                cli.instructions.as_deref(),
+                toggle::WorkerCapture {
+                    instructions: cli.instructions.as_deref(),
+                    allow_fallback: cli.allow_fallback,
+                },
                 cli.config.as_deref(),
                 notify_enabled,
             )?;
@@ -313,9 +316,13 @@ pub async fn run_with_start_and_notify(
                 &state,
                 effective_cwd,
                 cli.project.as_deref(),
-                cli.instructions
-                    .as_deref()
-                    .or(forwarded_instructions.as_deref()),
+                toggle::WorkerCapture {
+                    instructions: cli
+                        .instructions
+                        .as_deref()
+                        .or(forwarded_instructions.as_deref()),
+                    allow_fallback: cli.allow_fallback,
+                },
                 args.pid_file.as_deref(),
                 notify_enabled,
             )

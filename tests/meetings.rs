@@ -121,22 +121,37 @@ async fn a_failed_summary_is_never_logged_as_a_finding_or_allowed_to_block_recov
     }
     let llm = MockServer::start().await;
     let env = meeting_environment(&llm);
-    // An unmounted local endpoint returns HTTP 404.
-    let first = json_result(
-        env.cmd()
-            .args([
-                "meeting",
-                "--transcript",
-                "notes.txt",
-                "--yes",
-                "--log-summary",
-                "--json",
-            ])
-            .output()
-            .unwrap(),
-    );
+    // An unmounted local endpoint returns HTTP 404. Unattended, a meeting without a summary
+    // fails (decision D3) but keeps its session for `meeting reprocess`.
+    let failed = env
+        .cmd()
+        .args([
+            "meeting",
+            "--transcript",
+            "notes.txt",
+            "--yes",
+            "--log-summary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let first: Value = serde_json::from_slice(&failed.stdout).unwrap();
     assert!(first["committed_batch"].is_null(), "{first}");
     assert_eq!(first["meeting"]["status"], "llm_fallback");
+    assert_eq!(first["error"]["stage"], "llm", "{first}");
+    assert_eq!(
+        first["error"]["retry_command"],
+        format!(
+            "taskvoice meeting reprocess {}",
+            first["meeting"]["id"].as_str().unwrap()
+        ),
+        "{first}"
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("hint: check `llm.base_url`"),
+        "{failed:?}"
+    );
     assert!(env.export().is_empty());
     return_todo(&llm).await;
     let second = json_result(
