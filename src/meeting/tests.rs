@@ -265,7 +265,10 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
 
     let pipeline = spawn_live_chunk_pipeline(
         rx,
-        asr,
+        ChunkAsr {
+            client: &asr,
+            parallel: 1,
+        },
         lock_session(&state, &id).unwrap(),
         rec,
         vec!["RoPE".into()],
@@ -387,6 +390,10 @@ fn start_test_pipeline(
 ) -> (live::LivePipelineHandles, ChunkedCaptureSummary) {
     let (capture, callback, _levels, chunks) =
         ChunkedAudioCapture::without_stream(1, 8_000, 8_000, 15, None);
+    let asr = ChunkAsr {
+        client: &asr,
+        parallel: 1,
+    };
     let pipeline = spawn_live_chunk_pipeline(chunks, asr, session.clone(), record, vec![], true);
     callback.ingest(&[0.3_f32; 8_000], |s| s);
     drop(callback);
@@ -467,9 +474,19 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
     let ui = UiContext::plain_for_tests(80);
     let mut renderer = InlineRenderer::new(ui);
     assert!(
-        !transcribe_pending_or_failed_chunks(&mut renderer, &asr, &session, &mut saved, &ctx, ui)
-            .await
-            .unwrap()
+        !transcribe_pending_or_failed_chunks(
+            &mut renderer,
+            ChunkAsr {
+                client: &asr,
+                parallel: 1,
+            },
+            &session,
+            &mut saved,
+            &ctx,
+            ui,
+        )
+        .await
+        .unwrap()
     );
     let recovered = load_meeting_session(state, "interrupted").unwrap();
     assert_eq!(recovered.chunks[0].status, ChunkStatus::Transcribed);
@@ -640,7 +657,10 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         ChunkedAudioCapture::without_stream(1, RATE, RATE, 15, None);
     let pipeline = spawn_live_chunk_pipeline(
         chunks,
-        asr,
+        ChunkAsr {
+            client: &asr,
+            parallel: 1,
+        },
         lock_session(&state, &rec.id).unwrap(),
         rec.clone(),
         vec![],
@@ -1335,4 +1355,310 @@ fn listing_without_generated_ids_or_with_ties_matches_the_full_scan() {
         limited[0].id, "handmade",
         "a name that is no ID turns the early stop off"
     );
+}
+
+/// A file being split, driven by the test: `send(i)` writes chunk `i`'s audio and hands over its
+/// record; `finish(result)` ends the split.
+struct ManualSplit {
+    chunks_dir: PathBuf,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<MeetingChunkRecord>>,
+    done: Option<tokio::sync::oneshot::Sender<Result<f64, crate::audio::AudioError>>>,
+}
+
+impl ManualSplit {
+    fn start(session: &SessionLock) -> (Self, transcription::SplitFeed) {
+        let chunks_dir = session.chunks_dir().unwrap();
+        fs::create_dir_all(&chunks_dir).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done = tokio::spawn(async move { done_rx.await.unwrap() });
+        let feed = transcription::SplitFeed::new_for_tests(rx, done);
+        let split = Self {
+            chunks_dir,
+            tx: Some(tx),
+            done: Some(done_tx),
+        };
+        (split, feed)
+    }
+
+    fn send(&self, index: usize) {
+        let name = format!("chunk_{index:04}.wav");
+        let tone: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        fs::write(
+            self.chunks_dir.join(&name),
+            crate::audio::encode_mono_wav_i16(&tone, 16_000).unwrap(),
+        )
+        .unwrap();
+        let chunk = MeetingChunkRecord {
+            index,
+            start_secs: index as f64,
+            end_secs: index as f64 + 1.0,
+            audio_filename: Some(name),
+            status: ChunkStatus::Pending,
+            transcript: None,
+            error: None,
+        };
+        self.tx.as_ref().unwrap().send(chunk).unwrap();
+    }
+
+    fn finish(&mut self, result: Result<f64, crate::audio::AudioError>) {
+        self.tx = None;
+        let _ = self.done.take().unwrap().send(result);
+    }
+}
+
+async fn received(server: &wiremock::MockServer, n: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.received_requests().await.unwrap().len() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ASR request");
+}
+
+async fn echo_chunk_server(delay: Duration) -> wiremock::MockServer {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            let name = body
+                .split("filename=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or("?")
+                .to_string();
+            ResponseTemplate::new(200)
+                .set_delay(delay)
+                .set_body_json(serde_json::json!({ "text": format!("words of {name}") }))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+fn file_test_setup(
+    server: &wiremock::MockServer,
+    id: &str,
+) -> (TempDir, AsrClient, SessionLock, MeetingRecord) {
+    let asr = AsrClient::new(crate::config::AsrConfig {
+        base_url: format!("{}/v1", server.uri()),
+        ..Default::default()
+    })
+    .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let mut rec = live_test_record(id);
+    rec.source = "file".into();
+    let session = SessionLock::start(tmp.path(), &rec.id).unwrap();
+    session.save(&rec).unwrap();
+    (tmp, asr, session, rec)
+}
+
+#[tokio::test]
+async fn a_file_chunk_is_sent_while_the_file_is_still_being_split() {
+    let server = echo_chunk_server(Duration::from_millis(20)).await;
+    let (tmp, asr, session, mut rec) = file_test_setup(&server, "split-early");
+    let ctx = resolve_context(
+        &Config::default(),
+        tmp.path(),
+        tmp.path(),
+        None,
+        false,
+        false,
+    );
+    let ui = UiContext::plain_for_tests(80);
+    let mut renderer = InlineRenderer::new(ui);
+    let (mut split, feed) = ManualSplit::start(&session);
+    split.send(0);
+    let asr = ChunkAsr {
+        client: &asr,
+        parallel: 2,
+    };
+    let drive = async {
+        // Chunk 0 reaches the server while the split goes on, and is saved before it is sent.
+        received(&server, 1).await;
+        let saved = load_meeting_session(tmp.path(), "split-early").unwrap();
+        assert_eq!(saved.chunks.len(), 1);
+        split.send(1);
+        split.send(2);
+        received(&server, 3).await;
+        split.finish(Ok(3.0));
+    };
+    let (cancelled, ()) = tokio::join!(
+        transcribe_chunks(&mut renderer, asr, &session, &mut rec, &ctx, ui, Some(feed)),
+        drive
+    );
+    assert!(!cancelled.unwrap());
+    assert_eq!(rec.duration_secs, Some(3.0));
+    let texts: Vec<_> = rec.chunks.iter().map(|c| c.transcript.as_deref()).collect();
+    assert_eq!(
+        texts,
+        [
+            Some("words of chunk_0000.wav"),
+            Some("words of chunk_0001.wav"),
+            Some("words of chunk_0002.wav")
+        ]
+    );
+    let saved = load_meeting_session(tmp.path(), "split-early").unwrap();
+    assert_eq!(saved.transcript, rec.transcript);
+    assert!(
+        saved.transcript.find("chunk_0001").unwrap() < saved.transcript.find("chunk_0002").unwrap()
+    );
+}
+
+#[tokio::test]
+async fn cancelling_while_a_file_is_split_still_records_every_chunk() {
+    let server = echo_chunk_server(Duration::from_secs(10)).await;
+    let (tmp, asr, session, mut rec) = file_test_setup(&server, "split-cancel");
+    let ctx = resolve_context(
+        &Config::default(),
+        tmp.path(),
+        tmp.path(),
+        None,
+        false,
+        false,
+    );
+    let ui = UiContext::plain_for_tests(80);
+    let mut renderer = InlineRenderer::new(ui);
+    let (mut split, feed) = ManualSplit::start(&session);
+    split.send(0);
+    let asr = ChunkAsr {
+        client: &asr,
+        parallel: 2,
+    };
+    let drive = async {
+        received(&server, 1).await;
+        crate::shutdown::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(true));
+        // The split goes on after the cancel, and every chunk it writes is recorded.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        split.send(1);
+        split.send(2);
+        split.finish(Ok(3.0));
+    };
+    let started = Instant::now();
+    let (cancelled, ()) = tokio::join!(
+        transcribe_chunks(&mut renderer, asr, &session, &mut rec, &ctx, ui, Some(feed)),
+        drive
+    );
+    crate::shutdown::TEST_TERMINATION_REQUESTED.with(|flag| flag.set(false));
+    assert!(cancelled.unwrap());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the request was not stopped"
+    );
+    let saved = load_meeting_session(tmp.path(), "split-cancel").unwrap();
+    let statuses: Vec<_> = saved.chunks.iter().map(|c| c.status).collect();
+    assert_eq!(statuses, [ChunkStatus::Pending; 3]);
+    assert_eq!(saved.duration_secs, Some(3.0));
+    // Nothing more was sent after the cancel.
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_split_that_fails_stops_the_requests_and_keeps_the_chunks_written() {
+    let server = echo_chunk_server(Duration::from_secs(10)).await;
+    let (tmp, asr, session, mut rec) = file_test_setup(&server, "split-error");
+    let ctx = resolve_context(
+        &Config::default(),
+        tmp.path(),
+        tmp.path(),
+        None,
+        false,
+        false,
+    );
+    let ui = UiContext::plain_for_tests(80);
+    let mut renderer = InlineRenderer::new(ui);
+    let (mut split, feed) = ManualSplit::start(&session);
+    split.send(0);
+    let asr = ChunkAsr {
+        client: &asr,
+        parallel: 2,
+    };
+    let drive = async {
+        received(&server, 1).await;
+        split.finish(Err(crate::audio::AudioError::EncodeError(
+            "failed decoding int16 WAV".into(),
+        )));
+    };
+    let started = Instant::now();
+    let (result, ()) = tokio::join!(
+        transcribe_chunks(&mut renderer, asr, &session, &mut rec, &ctx, ui, Some(feed)),
+        drive
+    );
+    let err = result.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("failed decoding int16 WAV"),
+        "{err:#}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let saved = load_meeting_session(tmp.path(), "split-error").unwrap();
+    assert_eq!(saved.chunks.len(), 1);
+    assert_eq!(saved.chunks[0].status, ChunkStatus::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_chunks_go_one_at_a_time_while_recording_and_the_backlog_in_parallel_after_stop() {
+    const RATE: u32 = 8_000;
+    let server = echo_chunk_server(Duration::from_millis(1_500)).await;
+    let (tmp, asr, session, rec) = file_test_setup(&server, "live-backlog");
+    let (capture, callback, _levels, chunks) =
+        ChunkedAudioCapture::without_stream(1, RATE, RATE, 15, None);
+    let pipeline = spawn_live_chunk_pipeline(
+        chunks,
+        ChunkAsr {
+            client: &asr,
+            parallel: 2,
+        },
+        session.clone(),
+        rec,
+        vec![],
+        true,
+    );
+    let second = vec![0.3_f32; RATE as usize];
+    for written in 1..=3 {
+        for _ in 0..30 {
+            callback.ingest(&second, |s| s);
+        }
+        while pipeline.shared_record.lock().unwrap().chunks.len() < written {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    received(&server, 1).await;
+    let first_sent = Instant::now();
+    // While recording, the next chunk waits for the tail of the one before it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    drop(callback);
+    let summary = tokio::task::spawn_blocking(move || capture.stop())
+        .await
+        .unwrap();
+    // Once recording stopped, the backlog goes out beside the request still in flight.
+    received(&server, 2).await;
+    assert!(
+        first_sent.elapsed() < Duration::from_millis(1_400),
+        "the second request waited for the first"
+    );
+    let (record, cancelled) = pipeline
+        .finish(&session, summary, vec![], 0, |_| false)
+        .await
+        .unwrap();
+    assert!(!cancelled);
+    assert!(
+        record
+            .chunks
+            .iter()
+            .all(|c| c.status == ChunkStatus::Transcribed)
+    );
+    let at: Vec<_> = record
+        .chunks
+        .iter()
+        .map(|c| {
+            let name = c.audio_filename.as_deref().unwrap();
+            record.transcript.find(&format!("words of {name}")).unwrap()
+        })
+        .collect();
+    assert!(at.is_sorted(), "{}", record.transcript);
+    drop(tmp);
 }

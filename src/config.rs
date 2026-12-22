@@ -690,6 +690,10 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "meeting.llm_timeout_secs",
         "TASKVOICE_MEETING_LLM_TIMEOUT_SECS",
     ),
+    (
+        "meeting.asr_concurrency",
+        "TASKVOICE_MEETING_ASR_CONCURRENCY",
+    ),
     ("ask.context_chars", "TASKVOICE_ASK_CONTEXT_CHARS"),
 ];
 
@@ -907,6 +911,11 @@ pub struct MeetingConfig {
     /// Seconds allowed for the meeting summary and task extraction call; the larger of this and
     /// `llm.timeout_secs` applies. Default 180. Env: `TASKVOICE_MEETING_LLM_TIMEOUT_SECS`.
     pub llm_timeout_secs: u64,
+    /// How many audio chunks may be at the speech-to-text server at once: for a `--file`, a
+    /// reprocess and the chunks left when a recording stops (while recording, one at a time). 1
+    /// sends one after the other as before; 0 counts as 1, at most 8; `asr.command` always runs
+    /// one at a time. Default 2. Env: `TASKVOICE_MEETING_ASR_CONCURRENCY`.
+    pub asr_concurrency: usize,
 }
 
 impl Default for MeetingConfig {
@@ -918,6 +927,7 @@ impl Default for MeetingConfig {
             live_transcribe: true,
             keep_audio: false,
             llm_timeout_secs: 180,
+            asr_concurrency: 2,
         }
     }
 }
@@ -1188,6 +1198,7 @@ impl Config {
                 live_transcribe: false,
                 keep_audio: true,
                 llm_timeout_secs: 90,
+                asr_concurrency: 4,
             },
             ask: AskConfig {
                 context_chars: 8_000,
@@ -1450,6 +1461,15 @@ impl Config {
             parse_u64,
         ) {
             self.meeting.llm_timeout_secs = secs;
+        }
+        if let Some(requests) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_MEETING_ASR_CONCURRENCY",
+            "a whole number of requests",
+            parse_u64,
+        ) {
+            self.meeting.asr_concurrency = usize::try_from(requests).unwrap_or(usize::MAX);
         }
         if let Some(chars) = read_env(
             lookup,
@@ -2437,6 +2457,7 @@ mod tests {
             ("TASKVOICE_MEETING_LIVE_TRANSCRIBE", "false"),
             ("TASKVOICE_MEETING_KEEP_AUDIO", "true"),
             ("TASKVOICE_MEETING_LLM_TIMEOUT_SECS", "240"),
+            ("TASKVOICE_MEETING_ASR_CONCURRENCY", "3"),
         ]
         .into_iter()
         .collect();
@@ -2448,6 +2469,7 @@ mod tests {
         assert!(!cfg.meeting.live_transcribe);
         assert!(cfg.meeting.keep_audio);
         assert_eq!(cfg.meeting.llm_timeout_secs, 240);
+        assert_eq!(cfg.meeting.asr_concurrency, 3);
     }
 
     #[test]

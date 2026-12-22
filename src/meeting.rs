@@ -13,7 +13,9 @@
 //!
 //! Live recording runs a pipeline of the audio callback, a disk spooler and a live ASR task (see
 //! `LivePipelineHandles`). Every chunk is recorded in `session.json` before it is transcribed,
-//! so an interrupted meeting can be finished with `meeting reprocess`.
+//! so an interrupted meeting can be finished with `meeting reprocess`. Live recording, `--file`
+//! and reprocess send chunks through one runner (`asr_queue`), up to `meeting.asr_concurrency`
+//! at a time.
 //!
 //! [`LlmClient::analyze_meeting_with_fallback`] builds the summary prompt. Reviewed writes
 //! go through [`crate::capture_commit::commit_capture`]. Session locks serialize writers
@@ -24,6 +26,7 @@
 //! are refused. Reusing an exported note requires its matching meeting ID.
 
 mod analysis;
+mod asr_queue;
 mod live;
 mod notes;
 mod presentation;
@@ -34,6 +37,7 @@ mod tests;
 mod transcription;
 
 use analysis::{SummaryOptions, SummaryRun};
+use asr_queue::ChunkAsr;
 use live::{
     LiveRecordingResult, LiveScreen, run_live_meeting_recording_loop, spawn_live_chunk_pipeline,
 };
@@ -46,7 +50,7 @@ use store::{
 };
 use transcription::{
     finalize_chunks_and_cleanup, ingest_audio_file, read_transcript_input,
-    rebuild_orphan_chunks_if_needed, transcribe_pending_or_failed_chunks,
+    rebuild_orphan_chunks_if_needed, transcribe_chunks, transcribe_pending_or_failed_chunks,
 };
 
 use std::path::Path;
@@ -345,17 +349,16 @@ impl Transcribing<'_> {
         session.save(record)?;
         let asr_t0 = Instant::now();
         let max_dur = (cfg.meeting.max_duration_secs > 0).then_some(cfg.meeting.max_duration_secs);
-        ingest_audio_file(
+        let feed = ingest_audio_file(
             audio_path,
             chunk_secs,
             cfg.audio.sample_rate,
             max_dur,
             record,
             session,
-        )
-        .await?;
-        let cancelled =
-            transcribe_pending_or_failed_chunks(renderer, asr, session, record, ctx, ui).await?;
+        )?;
+        let asr = ChunkAsr::new(cfg, asr);
+        let cancelled = transcribe_chunks(renderer, asr, session, record, ctx, ui, feed).await?;
         if cancelled {
             renderer.clear()?;
             guard.restore();
@@ -419,7 +422,7 @@ impl Transcribing<'_> {
 
         let pipeline = spawn_live_chunk_pipeline(
             chunk_rx,
-            asr.clone(),
+            ChunkAsr::new(cfg, asr),
             session.clone(),
             record.clone(),
             ctx.vocabulary.clone(),
@@ -509,9 +512,15 @@ impl Transcribing<'_> {
 
                 // Transcribe any Pending chunks (`--no-live-transcribe`) or retry any Failed chunks once.
                 let extra_asr_t0 = Instant::now();
-                let cancelled =
-                    transcribe_pending_or_failed_chunks(renderer, asr, session, record, ctx, ui)
-                        .await?;
+                let cancelled = transcribe_pending_or_failed_chunks(
+                    renderer,
+                    ChunkAsr::new(cfg, asr),
+                    session,
+                    record,
+                    ctx,
+                    ui,
+                )
+                .await?;
                 if cancelled {
                     renderer.clear()?;
                     guard.restore();
@@ -622,7 +631,7 @@ async fn run_meeting_reprocess(
         let asr_t0 = Instant::now();
         let cancelled = transcribe_pending_or_failed_chunks(
             &mut renderer,
-            &asr,
+            ChunkAsr::new(cfg, &asr),
             &session,
             &mut record,
             &ctx,

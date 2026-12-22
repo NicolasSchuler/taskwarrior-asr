@@ -1,11 +1,12 @@
 //! File ingestion, interrupted recording recovery and audio cleanup.
 
+use super::asr_queue::{ChunkAsr, ChunkRunner};
 use super::presentation::render_meeting_transcribing_frame;
 use super::store::{SessionLock, is_safe_single_component};
 use super::{
     ChunkStatus, MeetingChunkRecord, MeetingRecord, MeetingStatus, assemble_chunks_transcript,
 };
-use crate::asr::AsrClient;
+use crate::audio::AudioError;
 use crate::audio::speech::{MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS};
 use crate::audio::{is_wav_file, load_audio_file, split_wav_file_into_chunks};
 use crate::context::ResolvedContext;
@@ -20,6 +21,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 pub(super) fn read_transcript_input(path: &Path) -> anyhow::Result<String> {
     if path.as_os_str() == "-" {
@@ -34,37 +36,46 @@ pub(super) fn read_transcript_input(path: &Path) -> anyhow::Result<String> {
         .with_context(|| format!("failed reading transcript file {}", path.display()))
 }
 
-/// Make the audio durable before the first provider call.
-pub(super) async fn ingest_audio_file(
+/// Chunks of a WAV file as the splitter writes them: each chunk's audio is on disk before its
+/// record arrives, and `done` gives the file's length once every chunk was written.
+pub(super) struct SplitFeed {
+    chunks: mpsc::UnboundedReceiver<MeetingChunkRecord>,
+    done: tokio::task::JoinHandle<Result<f64, AudioError>>,
+}
+
+/// Save the audio of `--file` as chunks: a WAV file is split on Tokio's blocking pool while the
+/// first chunks are already transcribed (the returned feed); any other format is saved as the
+/// single chunk before this returns. Memory holds one chunk of audio at a time; the feed holds
+/// only chunk records.
+pub(super) fn ingest_audio_file(
     audio_path: &Path,
     chunk_secs: u64,
     target_sample_rate: u32,
     max_duration_secs: Option<u64>,
     record: &mut MeetingRecord,
     session: &SessionLock,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<SplitFeed>> {
     let chunks_dir = session.chunks_dir()?;
     ensure_private_dir(&chunks_dir)?;
 
     if is_wav_file(audio_path) {
-        // Stream the WAV from disk one chunk at a time, so memory does not grow with its length.
         let path_owned = audio_path.to_path_buf();
-        let chunks_dir_bg = chunks_dir.clone();
-        let (chunk_records, total_secs) = tokio::task::spawn_blocking(move || {
-            let mut created = Vec::new();
-            let secs = split_wav_file_into_chunks(
+        let (tx, rx) = mpsc::unbounded_channel();
+        let done = tokio::task::spawn_blocking(move || {
+            split_wav_file_into_chunks(
                 &path_owned,
                 chunk_secs,
                 target_sample_rate,
                 max_duration_secs,
                 |ec| {
                     let wav_name = format!("chunk_{:04}.wav", ec.index);
-                    write_private_file_atomic(&chunks_dir_bg.join(&wav_name), &ec.wav_bytes, true)
-                        .map_err(|e| crate::audio::AudioError::EncodeError(e.to_string()))?;
+                    write_private_file_atomic(&chunks_dir.join(&wav_name), &ec.wav_bytes, true)
+                        .map_err(|e| AudioError::EncodeError(e.to_string()))?;
                     let is_silent = (ec.end_secs - ec.start_secs) * 1000.0
                         < (MIN_SPEECH_DURATION_MS as f64)
                         || ec.peak_rms < MIN_SPEECH_PEAK_RMS;
-                    created.push(MeetingChunkRecord {
+                    // Gone only once the meeting stopped listening; the chunk is on disk anyway.
+                    let _ = tx.send(MeetingChunkRecord {
                         index: ec.index,
                         start_secs: ec.start_secs,
                         end_secs: ec.end_secs,
@@ -79,14 +90,9 @@ pub(super) async fn ingest_audio_file(
                     });
                     Ok(())
                 },
-            )?;
-            Ok::<_, crate::audio::AudioError>((created, secs))
-        })
-        .await??;
-
-        record.duration_secs = Some(total_secs);
-        record.chunks = chunk_records;
-        return session.save(record);
+            )
+        });
+        return Ok(Some(SplitFeed { chunks: rx, done }));
     }
 
     // Non-WAV audio formats (mp3, m4a, ogg, flac): preserve file & transcribe directly in one call.
@@ -102,7 +108,37 @@ pub(super) async fn ingest_audio_file(
         transcript: None,
         error: None,
     });
-    session.save(record)
+    session.save(record)?;
+    Ok(None)
+}
+
+impl SplitFeed {
+    /// A feed driven by a test instead of the WAV splitter.
+    #[cfg(test)]
+    pub(super) fn new_for_tests(
+        chunks: mpsc::UnboundedReceiver<MeetingChunkRecord>,
+        done: tokio::task::JoinHandle<Result<f64, AudioError>>,
+    ) -> Self {
+        Self { chunks, done }
+    }
+
+    /// The next chunk, or `None` once the splitter is done.
+    async fn next(feed: &mut Option<Self>) -> Option<MeetingChunkRecord> {
+        match feed {
+            Some(feed) => feed.chunks.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Every chunk still to come, and the file's length unless splitting failed.
+    async fn finish(mut self, record: &mut MeetingRecord) -> Result<f64, AudioError> {
+        while let Some(chunk) = self.chunks.recv().await {
+            record.chunks.push(chunk);
+        }
+        self.done
+            .await
+            .map_err(|err| AudioError::EncodeError(format!("the WAV splitter stopped: {err}")))?
+    }
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -192,133 +228,129 @@ pub(super) fn rebuild_orphan_chunks_if_needed(
     session.save(record)
 }
 
-/// Transcribe all `Pending` and `Failed` chunks in `record` sequentially with prompt continuity.
-/// Returns `Ok(true)` if cancelled mid-way by user keypress, `Ok(false)` when finished.
+/// Transcribe all `Pending` and `Failed` chunks in `record`, up to `asr.parallel` at a time (see
+/// [`super::asr_queue`]). Returns `Ok(true)` if cancelled mid-way by user keypress, `Ok(false)`
+/// when finished.
 pub(super) async fn transcribe_pending_or_failed_chunks(
     renderer: &mut InlineRenderer,
-    asr: &AsrClient,
+    asr: ChunkAsr<'_>,
     session: &SessionLock,
     record: &mut MeetingRecord,
     ctx: &ResolvedContext,
     ui: UiContext,
 ) -> anyhow::Result<bool> {
-    let total_chunks = record.chunks.len();
-    if total_chunks == 0 {
-        return Ok(false);
-    }
+    transcribe_chunks(renderer, asr, session, record, ctx, ui, None).await
+}
 
+/// [`transcribe_pending_or_failed_chunks`] while `feed` may still add the chunks of a file being
+/// split. Chunks are saved in `session.json` before they are sent. On a key press the requests in
+/// flight stop, the splitter still writes every chunk, and the session is saved for
+/// `meeting reprocess`. If splitting fails, the requests stop and its error is returned.
+pub(super) async fn transcribe_chunks(
+    renderer: &mut InlineRenderer,
+    asr: ChunkAsr<'_>,
+    session: &SessionLock,
+    record: &mut MeetingRecord,
+    ctx: &ResolvedContext,
+    ui: UiContext,
+    mut feed: Option<SplitFeed>,
+) -> anyhow::Result<bool> {
     let needs_work = record
         .chunks
         .iter()
         .any(|c| matches!(c.status, ChunkStatus::Pending | ChunkStatus::Failed));
-    if !needs_work {
+    if !needs_work && feed.is_none() {
         return Ok(false);
     }
 
-    let chunks_dir = session.chunks_dir()?;
+    let mut runner = ChunkRunner::new(asr, session.chunks_dir()?, &ctx.vocabulary);
     let started = Instant::now();
     let mut tick = 0usize;
-    let mut previous_tail: Option<String> = None;
+    let mut interval = tokio::time::interval(Duration::from_millis(80));
+    interval.tick().await;
+    let mut redraw = true;
 
-    for idx in 0..total_chunks {
-        if record.chunks[idx].status == ChunkStatus::Transcribed {
-            previous_tail = record.chunks[idx].transcript.clone();
-            continue;
+    loop {
+        runner.send_ready(&mut record.chunks, &record.attendees, feed.is_some());
+        if feed.is_none() && !runner.busy() {
+            return Ok(false);
         }
-        if record.chunks[idx].status == ChunkStatus::Silent {
-            continue;
+        if redraw {
+            let done_count = record
+                .chunks
+                .iter()
+                .filter(|c| matches!(c.status, ChunkStatus::Transcribed | ChunkStatus::Silent))
+                .count();
+            let frame = render_meeting_transcribing_frame(
+                Progress {
+                    tick,
+                    model: asr.client.model(),
+                    elapsed: started.elapsed(),
+                },
+                done_count,
+                record.chunks.len(),
+                ctx.badge_label().as_deref(),
+                RenderEnv::current(ui),
+            );
+            let _ = renderer.render(&frame);
         }
+        redraw = true;
 
-        let Some(wav_name) = record.chunks[idx].audio_filename.clone() else {
-            record.chunks[idx].status = ChunkStatus::Failed;
-            continue;
-        };
-        if !is_safe_single_component(&wav_name) {
-            record.chunks[idx].status = ChunkStatus::Failed;
-            record.chunks[idx].error = Some("invalid chunk filename".to_string());
-            continue;
-        }
-        let wav_path = chunks_dir.join(&wav_name);
-        if fs::symlink_metadata(&wav_path)
-            .map(|m| !m.is_file())
-            .unwrap_or(false)
-        {
-            record.chunks[idx].status = ChunkStatus::Failed;
-            record.chunks[idx].error = Some("refusing symlinked or invalid chunk file".to_string());
-            continue;
-        }
-        let Ok(bytes) = fs::read(&wav_path) else {
-            record.chunks[idx].status = ChunkStatus::Failed;
-            record.chunks[idx].error = Some(format!("missing audio chunk {}", wav_path.display()));
-            continue;
-        };
-
-        let prompt = AsrClient::format_meeting_prompt(
-            &ctx.vocabulary,
-            &record.attendees,
-            previous_tail.as_deref(),
-        );
-
-        let done_count = record
-            .chunks
-            .iter()
-            .filter(|c| matches!(c.status, ChunkStatus::Transcribed | ChunkStatus::Silent))
-            .count();
-
-        let initial = render_meeting_transcribing_frame(
-            Progress {
-                tick,
-                model: asr.model(),
-                elapsed: started.elapsed(),
-            },
-            done_count,
-            total_chunks,
-            ctx.badge_label().as_deref(),
-            RenderEnv::current(ui),
-        );
-        let _ = renderer.render(&initial);
-
-        let mut fut = Box::pin(asr.transcribe_with_prompt(bytes, &wav_name, prompt.as_deref()));
-        let mut interval = tokio::time::interval(Duration::from_millis(80));
-        interval.tick().await;
-
-        let res = loop {
-            tokio::select! {
-                r = &mut fut => break r,
-                _ = interval.tick() => {
-                    if poll_cancel_key(ui) {
-                        record.transcript = assemble_chunks_transcript(&record.chunks);
-                        record.updated_at = Utc::now();
-                        session.save(record)?;
-                        return Ok(true);
+        tokio::select! {
+            chunk = SplitFeed::next(&mut feed) => {
+                match chunk {
+                    Some(chunk) => {
+                        record.chunks.push(chunk);
+                        // Take whatever else is written already, then save once.
+                        while let Some(more) = feed.as_mut().and_then(|f| f.chunks.try_recv().ok()) {
+                            record.chunks.push(more);
+                        }
                     }
-                    if ui.animations {
-                        tick = tick.wrapping_add(1);
-                        let frame = render_meeting_transcribing_frame(Progress { tick, model: asr.model(), elapsed: started.elapsed() }, done_count, total_chunks, ctx.badge_label().as_deref(), RenderEnv::current(ui));
-                        let _ = renderer.render(&frame);
+                    None => {
+                        let split = match feed.take() {
+                            Some(feed) => feed.finish(record).await,
+                            None => continue,
+                        };
+                        match split {
+                            Ok(secs) => record.duration_secs = Some(secs),
+                            Err(err) => {
+                                runner.abort();
+                                record.transcript = assemble_chunks_transcript(&record.chunks);
+                                session.save(record)?;
+                                return Err(err.into());
+                            }
+                        }
                     }
                 }
+                record.updated_at = Utc::now();
+                session.save(record)?;
             }
-        };
-
-        match res {
-            Ok(text) => {
-                previous_tail = Some(text.clone());
-                record.chunks[idx].status = ChunkStatus::Transcribed;
-                record.chunks[idx].transcript = Some(text);
-                record.chunks[idx].error = None;
+            reply = runner.next_reply(), if runner.busy() => {
+                runner.apply(&mut record.chunks, reply);
+                record.transcript = assemble_chunks_transcript(&record.chunks);
+                record.updated_at = Utc::now();
+                session.save(record)?;
             }
-            Err(err) => {
-                record.chunks[idx].status = ChunkStatus::Failed;
-                record.chunks[idx].error = Some(err.to_string());
+            _ = interval.tick() => {
+                if poll_cancel_key(ui) {
+                    runner.abort();
+                    if let Some(feed) = feed.take()
+                        && let Ok(secs) = feed.finish(record).await
+                    {
+                        record.duration_secs = Some(secs);
+                    }
+                    record.transcript = assemble_chunks_transcript(&record.chunks);
+                    record.updated_at = Utc::now();
+                    session.save(record)?;
+                    return Ok(true);
+                }
+                redraw = ui.animations;
+                if redraw {
+                    tick = tick.wrapping_add(1);
+                }
             }
         }
-        record.transcript = assemble_chunks_transcript(&record.chunks);
-        record.updated_at = Utc::now();
-        session.save(record)?;
     }
-
-    Ok(false)
 }
 
 pub(super) fn finalize_chunks_and_cleanup(

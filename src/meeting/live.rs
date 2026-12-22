@@ -3,13 +3,13 @@
 use anyhow::Context;
 use chrono::Utc;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+use super::asr_queue::{ChunkAsr, ChunkRunner};
 use super::presentation::{MeetingRecordingStatus, render_meeting_recording_frame};
 use super::store::SessionLock;
 use super::{
@@ -143,7 +143,7 @@ impl LivePipelineHandles {
 /// `live_transcribe` off, chunks are only written and stay `Pending`.
 pub(crate) fn spawn_live_chunk_pipeline(
     chunks: ChunkReceiver,
-    asr: AsrClient,
+    asr: ChunkAsr<'_>,
     session: SessionLock,
     initial_record: MeetingRecord,
     vocabulary: Vec<String>,
@@ -166,7 +166,8 @@ pub(crate) fn spawn_live_chunk_pipeline(
     );
     let asr_handle = spawn_live_asr(
         LiveAsr {
-            asr,
+            asr: asr.client.clone(),
+            parallel: asr.parallel,
             session,
             record: Arc::clone(&shared_record),
             progress: Arc::clone(&progress),
@@ -335,6 +336,7 @@ fn spool_chunk(
 /// What the live ASR task works with.
 struct LiveAsr {
     asr: AsrClient,
+    parallel: usize,
     session: SessionLock,
     record: Arc<Mutex<MeetingRecord>>,
     progress: Arc<Mutex<LiveProgress>>,
@@ -342,13 +344,16 @@ struct LiveAsr {
     vocabulary: Vec<String>,
 }
 
-/// The live ASR task: transcribes each queued chunk and updates its record in place.
+/// The live ASR task: transcribes the chunks the spooler queues and updates their records in
+/// place. While recording, a chunk waits for the one before it; once the spooler is done, the
+/// backlog goes out up to `meeting.asr_concurrency` at a time (see [`super::asr_queue`]).
 fn spawn_live_asr(
     live: LiveAsr,
     mut asr_rx: mpsc::UnboundedReceiver<(usize, String)>,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let LiveAsr {
         asr,
+        parallel,
         session,
         record: rec_asr,
         progress: prog_asr,
@@ -356,91 +361,70 @@ fn spawn_live_asr(
         vocabulary,
     } = live;
     tokio::spawn(async move {
-        let mut previous_tail: Option<String> = None;
-        while let Some((idx, wav_name)) = asr_rx.recv().await {
-            if skip_flag.load(Ordering::Relaxed) {
-                // Leave remaining queued chunks durable as `Pending` on disk for `reprocess`.
-                continue;
+        let asr = ChunkAsr {
+            client: &asr,
+            parallel,
+        };
+        // The spooler reports a chunk directory it cannot use; nothing reaches this task then.
+        let Ok(chunks_dir) = session.chunks_dir() else {
+            return Ok(());
+        };
+        let mut runner = ChunkRunner::new(asr, chunks_dir, &vocabulary);
+        // Chunks arrive while the spooler runs; the queue only wakes this task. With live
+        // transcription off nothing is queued, so nothing is sent.
+        let mut queued = 0usize;
+        let mut spooling = true;
+        loop {
+            // Leave chunks that were not sent before a cancel `Pending` on disk for `reprocess`.
+            if queued > 0 && !skip_flag.load(Ordering::Relaxed) {
+                let mut rec = rec_asr
+                    .lock()
+                    .ok()
+                    .context("meeting ASR lost its session")?;
+                let MeetingRecord {
+                    chunks, attendees, ..
+                } = &mut *rec;
+                runner.send_ready(chunks, attendees, spooling);
             }
-            let attendees = rec_asr
-                .lock()
-                .map(|r| r.attendees.clone())
-                .unwrap_or_default();
             if let Ok(mut p) = prog_asr.lock() {
-                p.in_flight = true;
+                p.in_flight = runner.busy();
             }
-            let prompt =
-                AsrClient::format_meeting_prompt(&vocabulary, &attendees, previous_tail.as_deref());
-            let t0 = Instant::now();
-            let path = session.chunks_dir()?.join(&wav_name);
-            let audio = fs::symlink_metadata(&path).and_then(|meta| {
-                if !meta.is_file() {
-                    return Err(std::io::Error::other(
-                        "refusing symlinked or invalid chunk file",
-                    ));
-                }
-                fs::read(&path)
-            });
-            let res = match audio {
-                Ok(wav_bytes) => asr
-                    .transcribe_with_prompt(wav_bytes, &wav_name, prompt.as_deref())
-                    .await
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(format!("could not read audio chunk {wav_name}: {err}")),
-            };
-            let elapsed_ms = t0.elapsed().as_millis() as u64;
-
-            match res {
-                Ok(text) => {
-                    previous_tail = Some(text.clone());
-                    let words = text.split_whitespace().count();
-                    let snippet = last_chars(&text, 72);
+            if !spooling && !runner.busy() {
+                return Ok(());
+            }
+            tokio::select! {
+                job = asr_rx.recv(), if spooling => match job {
+                    Some(_) => queued += 1,
+                    None => spooling = false,
+                },
+                reply = runner.next_reply(), if runner.busy() => {
+                    let elapsed_ms = reply.elapsed.as_millis() as u64;
                     if let Ok(mut p) = prog_asr.lock() {
-                        p.in_flight = false;
-                        p.chunks_transcribed += 1;
-                        p.word_count += words;
-                        p.last_snippet = Some(snippet);
-                        p.last_error = None;
+                        match &reply.result {
+                            Ok(text) => {
+                                p.chunks_transcribed += 1;
+                                p.word_count += text.split_whitespace().count();
+                                p.last_snippet = Some(last_chars(text, 72));
+                                p.last_error = None;
+                            }
+                            Err(msg) => {
+                                p.chunks_failed += 1;
+                                p.last_error = Some(msg.clone());
+                            }
+                        }
                         p.total_asr_ms = p.total_asr_ms.saturating_add(elapsed_ms);
                     }
-                    {
-                        let mut rec = rec_asr
-                            .lock()
-                            .ok()
-                            .context("meeting ASR lost its session")?;
-                        if let Some(slot) = rec.chunks.iter_mut().find(|c| c.index == idx) {
-                            slot.status = ChunkStatus::Transcribed;
-                            slot.transcript = Some(text);
-                            slot.error = None;
-                        }
-                        rec.transcript = assemble_chunks_transcript(&rec.chunks);
-                        rec.updated_at = Utc::now();
-                        session.save(&rec)?;
-                    }
-                }
-                Err(msg) => {
-                    if let Ok(mut p) = prog_asr.lock() {
-                        p.in_flight = false;
-                        p.chunks_failed += 1;
-                        p.last_error = Some(msg.clone());
-                        p.total_asr_ms = p.total_asr_ms.saturating_add(elapsed_ms);
-                    }
-                    {
-                        let mut rec = rec_asr
-                            .lock()
-                            .ok()
-                            .context("meeting ASR lost its session")?;
-                        if let Some(slot) = rec.chunks.iter_mut().find(|c| c.index == idx) {
-                            slot.status = ChunkStatus::Failed;
-                            slot.error = Some(msg);
-                        }
-                        rec.updated_at = Utc::now();
-                        session.save(&rec)?;
-                    }
+                    let mut rec = rec_asr
+                        .lock()
+                        .ok()
+                        .context("meeting ASR lost its session")?;
+                    runner.apply(&mut rec.chunks, reply);
+                    rec.transcript = assemble_chunks_transcript(&rec.chunks);
+                    rec.updated_at = Utc::now();
+                    session.save(&rec)?;
                 }
             }
         }
-        Ok(())
     })
 }
 

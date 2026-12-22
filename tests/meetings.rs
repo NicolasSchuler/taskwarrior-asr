@@ -483,3 +483,210 @@ fn meetings_saved_by_0_1_1_list_and_show_and_a_damaged_one_is_named() {
         assert!(err.contains(damaged), "{target}: {err}");
     }
 }
+
+/// A chunk's index and the prompt it was sent with.
+type ChunkRequest = (usize, Option<String>);
+
+/// A speech-to-text server on a loopback port that answers each chunk after a delay of its own,
+/// so replies arrive out of order. It records every request (chunk index and prompt) and the
+/// most requests it held at once.
+struct ChunkServer {
+    url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<ChunkRequest>>>,
+    peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// `answer(chunk, attempt)` gives the HTTP status and the delay in milliseconds.
+fn chunk_server(answer: fn(usize, usize) -> (u16, u64)) -> ChunkServer {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let (log, top) = (Arc::clone(&requests), Arc::clone(&peak));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (log, top, active) = (Arc::clone(&log), Arc::clone(&top), Arc::clone(&active));
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                top.fetch_max(now, Ordering::SeqCst);
+                let body = String::from_utf8_lossy(&body);
+                let chunk: usize = body.split("chunk_").nth(1).unwrap()[..4].parse().unwrap();
+                let prompt = body
+                    .split("name=\"prompt\"\r\n\r\n")
+                    .nth(1)
+                    .map(|rest| rest.split("\r\n--").next().unwrap().to_string());
+                let attempt = {
+                    let mut log = log.lock().unwrap();
+                    log.push((chunk, prompt));
+                    log.iter().filter(|(c, _)| *c == chunk).count()
+                };
+                let (status, delay) = answer(chunk, attempt);
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                active.fetch_sub(1, Ordering::SeqCst);
+                let reply = json!({ "text": format!("words of chunk {chunk} end.") }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            });
+        }
+    });
+    ChunkServer {
+        url,
+        requests,
+        peak,
+    }
+}
+
+/// 16 kHz speech-like tone in six 15-second parts, each followed by a second of silence where
+/// `--chunk-secs 15` cuts.
+fn six_part_wav() -> Vec<u8> {
+    let rate = 16_000usize;
+    let mut samples = Vec::new();
+    for _ in 0..6 {
+        samples.extend((0..15 * rate).map(|i| (i as f32 * 0.07).sin() * 0.4));
+        samples.extend(std::iter::repeat_n(0.0, rate));
+    }
+    taskvoice::testing::encode_mono_wav_i16(&samples, rate as u32).unwrap()
+}
+
+#[tokio::test]
+async fn file_chunks_go_out_in_parallel_and_keep_their_order_hints_and_retries() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    // Chunk 2 fails once with 503 (retried), chunk 4 is refused (400, kept for reprocess); the
+    // delays make later chunks answer before earlier ones.
+    let server = chunk_server(|chunk, attempt| match (chunk, attempt) {
+        (2, 1) => (503, 50),
+        (4, 1) => (400, 50),
+        _ => (200, [600, 50, 300, 50, 200, 50][chunk.min(5)]),
+    });
+    let env = IsolatedEnv::new(&server.url, &format!("{}/v1", llm.uri()));
+    let wav = env.repo.join("call.wav");
+    fs::write(&wav, six_part_wav()).unwrap();
+
+    let out = env
+        .cmd()
+        .env("TASKVOICE_MEETING_ASR_CONCURRENCY", "3")
+        .args(["meeting", "--file"])
+        .arg(&wav)
+        .args(["--chunk-secs", "15", "--no-tasks", "--keep-audio", "--json"])
+        .output()
+        .unwrap();
+    let result = json_result(out);
+    let meeting = &result["meeting"];
+    let id = meeting["id"].as_str().unwrap().to_string();
+    let chunks = meeting["chunks"].as_array().unwrap();
+    assert_eq!(chunks.len(), 6, "{meeting}");
+    let statuses: Vec<&str> = chunks
+        .iter()
+        .map(|c| c["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            "transcribed",
+            "transcribed",
+            "transcribed",
+            "transcribed",
+            "failed",
+            "transcribed"
+        ]
+    );
+
+    let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((2..=3).contains(&peak), "{peak} requests at once");
+    let requests = server.requests.lock().unwrap().clone();
+    let mut sent: Vec<usize> = requests.iter().map(|(c, _)| *c).collect();
+    sent.sort_unstable();
+    assert_eq!(
+        sent,
+        [0, 1, 2, 2, 3, 4, 5],
+        "chunk 2 retried once, the rest sent once"
+    );
+    // The retry carries the same prompt as the first attempt.
+    let chunk2: Vec<_> = requests.iter().filter(|(c, _)| *c == 2).collect();
+    assert_eq!(chunk2[0].1, chunk2[1].1);
+    // A tail is the text just before the chunk; only the refused chunk 4 may lie between.
+    let mut with_tail = 0;
+    for (chunk, prompt) in &requests {
+        let prompt = prompt.as_deref().unwrap_or_default();
+        assert!(
+            prompt.contains("Domain vocabulary: Taskwarrior"),
+            "{prompt}"
+        );
+        if let Some(source) = prompt
+            .split("words of chunk ")
+            .nth(1)
+            .map(|rest| rest[..1].parse::<usize>().unwrap())
+        {
+            with_tail += 1;
+            assert!(
+                source < *chunk,
+                "chunk {chunk} got the tail of chunk {source}"
+            );
+            assert!(
+                (source + 1..*chunk).all(|between| between == 4),
+                "chunk {chunk} got the tail of chunk {source}"
+            );
+        }
+    }
+    assert!(with_tail >= 3, "{requests:?}");
+    // The transcript is in chunk order whatever order the replies came in.
+    let transcript = meeting["transcript"].as_str().unwrap();
+    let at = |chunk: usize| transcript.find(&format!("words of chunk {chunk} end."));
+    let order: Vec<_> = [0, 1, 2, 3, 5].iter().map(|&c| at(c).unwrap()).collect();
+    assert!(order.is_sorted(), "{transcript}");
+    assert!(at(4).is_none());
+
+    // Reprocess sends the refused chunk again, with the tail of chunk 3, and fills the gap.
+    let out = env
+        .cmd()
+        .env("TASKVOICE_MEETING_ASR_CONCURRENCY", "3")
+        .args(["meeting", "reprocess", &id, "--no-tasks", "--json"])
+        .output()
+        .unwrap();
+    let result = json_result(out);
+    let transcript = result["meeting"]["transcript"].as_str().unwrap();
+    let order: Vec<_> = (0..6)
+        .map(|c| {
+            transcript
+                .find(&format!("words of chunk {c} end."))
+                .unwrap()
+        })
+        .collect();
+    assert!(order.is_sorted(), "{transcript}");
+    let requests = server.requests.lock().unwrap().clone();
+    let (chunk, prompt) = requests.last().unwrap();
+    assert_eq!(*chunk, 4);
+    assert!(
+        prompt
+            .as_deref()
+            .unwrap()
+            .ends_with("words of chunk 3 end."),
+        "{prompt:?}"
+    );
+    assert_eq!(requests.len(), 8);
+}
