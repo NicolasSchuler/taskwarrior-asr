@@ -10,6 +10,7 @@
 
 mod layout;
 pub mod renderer;
+pub(crate) mod tty;
 pub mod views;
 pub mod waveform;
 
@@ -242,7 +243,15 @@ impl TerminalGuard {
     }
 
     /// Explicitly restore terminal state before invoking an external program like `$EDITOR`.
+    /// Nothing is sent once the terminal has hung up ([`tty::terminal_hung_up`]): there is no
+    /// terminal left to restore, and crossterm would fall back to another one (`/dev/tty`).
     pub fn restore(&mut self) {
+        if tty::terminal_hung_up() {
+            self.keyboard_enhanced = false;
+            self.cursor_hidden = false;
+            self.raw_enabled = false;
+            return;
+        }
         let mut err = io::stderr();
         if self.keyboard_enhanced {
             let _ = execute!(err, PopKeyboardEnhancementFlags);

@@ -15,10 +15,10 @@ use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     ReviewViewState, render_review_selection, resolve_review_targets, review_visible_cards,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty, usable_size};
 use crate::{ConfirmationRequired, read_prompt_line, taskwarrior, termination_requested};
 use chrono::Local;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
@@ -244,12 +244,12 @@ pub(crate) fn review_items_interactive(
         );
         renderer.render_selection(&frame)?;
 
-        while !event::poll(Duration::from_millis(50))? {
+        while !tty::poll_event(Duration::from_millis(50))? {
             if termination_requested() {
                 return Ok(ReviewDecision::Cancel);
             }
         }
-        let key = match event::read()? {
+        let key = match tty::read_event()? {
             Event::Key(key) => key,
             Event::Resize(new_cols, new_rows) => {
                 let (new_cols, new_rows) = usable_size(new_cols, new_rows);

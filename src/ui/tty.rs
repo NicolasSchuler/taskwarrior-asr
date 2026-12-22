@@ -1,0 +1,220 @@
+//! Keyboard input from the terminal, and what happens when the terminal goes away.
+//!
+//! Every interactive screen reads keys through [`poll_event`] and [`read_event`] instead of
+//! `crossterm::event::{poll, read}`. crossterm (0.29) reads the terminal in a loop that ends only
+//! on a parsed event or `WouldBlock`. Once the terminal hangs up (its window closed, an SSH
+//! connection lost) every read returns end-of-file or `EIO`, so a crossterm call in progress never
+//! returns: the process keeps one core busy and never gets back to check for a termination
+//! signal.
+//!
+//! A hang-up is handled once, by whichever notices it first: [`poll_event`] before it calls
+//! crossterm, the prompt reader ([`crate::prompt`]), or the watch thread started by
+//! [`watch_for_hangup`], which also frees a crossterm call that was already waiting when the
+//! terminal closed. Handling it means:
+//! - [`terminal_hung_up`] turns true, and the command ends as if SIGHUP had arrived (which it
+//!   usually does too, when the terminal was the controlling one): every screen takes its
+//!   termination path, which keeps the capture for `taskvoice retry`.
+//! - Standard input becomes an empty pipe that never delivers data, so reads report "nothing
+//!   yet" (`WouldBlock`) instead of end-of-file and a crossterm call returns.
+//! - Standard output and error, where they are the same terminal, go to `/dev/null`: writing to a
+//!   closed terminal fails with `EIO`, which would make `eprintln!` panic on the way out.
+
+use std::io;
+use std::time::Duration;
+
+use crossterm::event::{self, Event};
+
+/// Wait up to `timeout` for a terminal event, like `crossterm::event::poll`. Once the terminal
+/// has hung up this returns `Ok(false)` after waiting at most `timeout`, so the caller's loop
+/// sees the termination signal ([`crate::termination_requested`]) without spinning.
+pub(crate) fn poll_event(timeout: Duration) -> io::Result<bool> {
+    if notice_hangup() {
+        std::thread::sleep(timeout.min(imp::WATCH_INTERVAL));
+        return Ok(false);
+    }
+    event::poll(timeout)
+}
+
+/// Read the event [`poll_event`] reported, like `crossterm::event::read`. Fails with
+/// [`io::ErrorKind::BrokenPipe`] once the terminal has hung up.
+pub(crate) fn read_event() -> io::Result<Event> {
+    if terminal_hung_up() {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "the terminal was closed",
+        ));
+    }
+    event::read()
+}
+
+/// Whether the terminal on standard input has hung up during this run.
+pub(crate) fn terminal_hung_up() -> bool {
+    imp::HUNG_UP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether the terminal on standard input has hung up, checking it now (without waiting) and
+/// handling a new hang-up as described in the module documentation. Call it before writing to
+/// a terminal that may have closed, e.g. once a termination signal arrived.
+pub(crate) fn notice_hangup() -> bool {
+    imp::check_hangup()
+}
+
+/// Start the thread that notices a hang-up while a crossterm call waits for input. Only when
+/// standard input is a terminal; at most once per process.
+pub(crate) fn watch_for_hangup() {
+    imp::watch_for_hangup();
+}
+
+/// For the prompt reader: `revents` from polling standard input with `POLLIN` reported a
+/// hang-up of the terminal (not just the end of piped input). Handles it as described in the
+/// module documentation and returns true.
+#[cfg(unix)]
+pub(crate) fn note_poll_result(revents: libc::c_short) -> bool {
+    imp::note_poll_result(revents)
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::sync::Once;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    pub(super) static HUNG_UP: AtomicBool = AtomicBool::new(false);
+    static DETACH: Once = Once::new();
+    static WATCH: Once = Once::new();
+    /// The device of the terminal on standard input when first asked, before any hang-up (a
+    /// hung-up terminal may no longer answer `isatty`). `None` when stdin is not a terminal.
+    static STDIN_TERMINAL: OnceLock<Option<libc::dev_t>> = OnceLock::new();
+
+    /// How often the watch thread looks for a hang-up, and the longest [`super::poll_event`]
+    /// waits once the terminal is gone.
+    pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+    fn stdin_terminal() -> Option<libc::dev_t> {
+        *STDIN_TERMINAL.get_or_init(|| terminal_device(libc::STDIN_FILENO))
+    }
+
+    /// The device number of `fd` when it is a terminal.
+    fn terminal_device(fd: libc::c_int) -> Option<libc::dev_t> {
+        // SAFETY: isatty only inspects the descriptor.
+        if unsafe { libc::isatty(fd) } != 1 {
+            return None;
+        }
+        character_device(fd)
+    }
+
+    fn character_device(fd: libc::c_int) -> Option<libc::dev_t> {
+        // SAFETY: an all-zero `stat` is a valid out-parameter; fstat writes it for a valid fd.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `st` is writable for the call.
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return None;
+        }
+        (st.st_mode & libc::S_IFMT == libc::S_IFCHR).then_some(st.st_rdev)
+    }
+
+    pub(super) fn watch_for_hangup() {
+        WATCH.call_once(|| {
+            if stdin_terminal().is_none() {
+                return;
+            }
+            let spawned = std::thread::Builder::new()
+                .name("taskvoice-hangup".into())
+                .spawn(|| {
+                    while !check_hangup() {
+                        std::thread::sleep(WATCH_INTERVAL);
+                    }
+                });
+            // Without the thread a closed terminal is still noticed between crossterm calls.
+            drop(spawned);
+        });
+    }
+
+    /// Whether the terminal has hung up, looking at standard input without waiting.
+    pub(super) fn check_hangup() -> bool {
+        if HUNG_UP.load(Ordering::SeqCst) {
+            return true;
+        }
+        if stdin_terminal().is_none() {
+            return false;
+        }
+        let mut fd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd, writable for the call; zero timeout.
+        let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+        ready > 0 && note_poll_result(fd.revents)
+    }
+
+    pub(super) fn note_poll_result(revents: libc::c_short) -> bool {
+        if HUNG_UP.load(Ordering::SeqCst) {
+            return true;
+        }
+        // macOS reports a hang-up only to a poll that asked for input (`POLLIN | POLLHUP`);
+        // Linux adds `POLLERR`. A pipe whose writer closed also reports `POLLHUP`, so only a
+        // terminal counts.
+        if revents & (libc::POLLHUP | libc::POLLERR) == 0 || stdin_terminal().is_none() {
+            return false;
+        }
+        detach_from_terminal();
+        true
+    }
+
+    /// See the module documentation. Runs once; the descriptors are swapped before
+    /// [`HUNG_UP`] is published, so whoever sees the flag also sees the new descriptors.
+    fn detach_from_terminal() {
+        DETACH.call_once(|| {
+            let terminal = stdin_terminal();
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` has room for the two descriptors pipe() writes.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
+                let [read_end, write_end] = fds;
+                // SAFETY: plain fcntl/dup2/close calls on descriptors this function owns, and
+                // dup2 onto standard input, which nothing else here closes. The write end stays
+                // open (and unwritten) for the life of the process, so the read end reports
+                // "no data yet" rather than end-of-file.
+                unsafe {
+                    for fd in [read_end, write_end] {
+                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    }
+                    let flags = libc::fcntl(read_end, libc::F_GETFL);
+                    libc::fcntl(read_end, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    libc::dup2(read_end, libc::STDIN_FILENO);
+                    libc::close(read_end);
+                }
+            }
+            // SAFETY: open() of a constant, NUL-terminated path.
+            let null =
+                unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+            if null >= 0 {
+                for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                    if terminal.is_some() && character_device(fd) == terminal {
+                        // SAFETY: dup2 of a descriptor this function owns onto a standard one.
+                        unsafe { libc::dup2(null, fd) };
+                    }
+                }
+                // SAFETY: `null` is owned here and no longer needed.
+                unsafe { libc::close(null) };
+            }
+            HUNG_UP.store(true, Ordering::SeqCst);
+        });
+    }
+}
+
+#[cfg(not(unix))]
+mod imp {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    pub(super) static HUNG_UP: AtomicBool = AtomicBool::new(false);
+    pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+    pub(super) fn watch_for_hangup() {}
+
+    pub(super) fn check_hangup() -> bool {
+        false
+    }
+}

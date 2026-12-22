@@ -30,13 +30,13 @@ use crate::ui::views::{
     responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty, usable_size};
 use crate::{
     audio, kitty, poll_prompt_line, read_prompt_line, stopped_by_signal_error,
     termination_requested,
 };
 use anyhow::bail;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind};
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -837,10 +837,10 @@ pub(super) fn capture_microphone_loop(
             rendered_static = true;
         }
 
-        if !event::poll(Duration::from_millis(33))? {
+        if !tty::poll_event(Duration::from_millis(33))? {
             continue;
         }
-        let key = match event::read()? {
+        let key = match tty::read_event()? {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 key
             }

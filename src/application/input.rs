@@ -1,9 +1,9 @@
 //! Keyboard events, cancellation and repeated-key handling for interactive workflows.
 
 use crate::termination_requested;
-use crate::ui::UiContext;
 use crate::ui::views::render_processing_discard_notice;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::ui::{UiContext, tty};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::{Duration, Instant};
 
 /// Poll keyboard events briefly during async stages so `Esc` / `Ctrl+C` (or SIGTERM / SIGHUP)
@@ -15,8 +15,8 @@ pub(crate) fn poll_cancel_key(ui: UiContext) -> bool {
     if !ui.is_tty {
         return false;
     }
-    while let Ok(true) = event::poll(Duration::ZERO) {
-        if let Ok(Event::Key(key)) = event::read()
+    while let Ok(true) = tty::poll_event(Duration::ZERO) {
+        if let Ok(Event::Key(key)) = tty::read_event()
             && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && matches!(
                 (key.code, key.modifiers),
@@ -35,8 +35,8 @@ pub(crate) fn drain_pending_key_events(ui: UiContext) {
     if !ui.is_tty {
         return;
     }
-    while let Ok(true) = event::poll(Duration::ZERO) {
-        let _ = event::read();
+    while let Ok(true) = tty::poll_event(Duration::ZERO) {
+        let _ = tty::read_event();
     }
 }
 
@@ -284,8 +284,8 @@ impl ProcessingCancel {
             return ProcessingPoll::Continue;
         }
         let showing_before = self.notice_showing;
-        while let Ok(true) = event::poll(Duration::ZERO) {
-            let Ok(Event::Key(key)) = event::read() else {
+        while let Ok(true) = tty::poll_event(Duration::ZERO) {
+            let Ok(Event::Key(key)) = tty::read_event() else {
                 continue;
             };
             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {

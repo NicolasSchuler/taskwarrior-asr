@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use chrono::Utc;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ use crate::ui::views::{
     MeetingRecordingStatus, render_meeting_recording_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{UiContext, usable_size};
+use crate::ui::{UiContext, tty, usable_size};
 use crate::{
     LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, is_separate_press,
     termination_requested,
@@ -591,8 +591,8 @@ pub(super) fn run_live_meeting_recording_loop(
             rendered_static = true;
         }
 
-        if event::poll(Duration::from_millis(33))? {
-            let key = match event::read()? {
+        if tty::poll_event(Duration::from_millis(33))? {
+            let key = match tty::read_event()? {
                 Event::Key(key) => key,
                 Event::Resize(cols, rows) => {
                     meter.set_width(responsive_waveform_width(usable_size(cols, rows).0));

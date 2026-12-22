@@ -376,6 +376,8 @@ pub async fn run_with_start_and_notify(
         }
     };
 
+    // The caller prints the error next: not to a terminal that closed meanwhile.
+    ui::tty::notice_hangup();
     // A command stopped by a signal did not finish what it was asked to do. `mcp` is the
     // exception (SIGTERM is normal shutdown), and commands that already completed their work and
     // delivered output are not turned into failures if a signal arrives during overlay pause.
@@ -466,10 +468,12 @@ fn installs_termination_watcher(command: Option<&Command>) -> bool {
 /// Catch SIGTERM, SIGHUP and SIGINT instead of dying: the flows poll [`termination_requested`]
 /// and end through their normal exit path (terminal restored, in-flight writes finished and
 /// recorded, unstarted captures preserved). The receiver fires on the first of them, for servers
-/// that wait instead of polling.
+/// that wait instead of polling. A terminal that closes without sending SIGHUP counts as one
+/// ([`ui::tty`] watches for it).
 fn install_termination_watcher() -> tokio::sync::watch::Receiver<bool> {
     let (tx, rx) = tokio::sync::watch::channel(false);
     TERMINATION_SIGNAL.store(0, Ordering::Relaxed);
+    ui::tty::watch_for_hangup();
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -498,11 +502,23 @@ fn install_termination_watcher() -> tokio::sync::watch::Receiver<bool> {
 
 /// The termination signal (`SIGTERM`, `SIGHUP`, or `SIGINT`) this process received, if any.
 pub fn termination_signal() -> Option<&'static str> {
-    match TERMINATION_SIGNAL.load(Ordering::Relaxed) {
+    let signal = match TERMINATION_SIGNAL.load(Ordering::Relaxed) {
         RECEIVED_SIGTERM => Some("SIGTERM"),
         RECEIVED_SIGHUP => Some("SIGHUP"),
         RECEIVED_SIGINT => Some("SIGINT"),
         _ => None,
+    };
+    match signal {
+        // A signal often comes with a closed terminal (SIGHUP always does). Notice that before
+        // the exit path writes to it.
+        Some(_) => {
+            ui::tty::notice_hangup();
+            signal
+        }
+        // A closed terminal ends the command like the SIGHUP that usually comes with it, also
+        // when it was not the controlling terminal (see `ui::tty`).
+        None if ui::tty::terminal_hung_up() => Some("SIGHUP"),
+        None => None,
     }
 }
 
