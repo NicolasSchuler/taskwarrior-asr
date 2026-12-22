@@ -116,14 +116,13 @@ pub fn render_meeting_recording_frame(
     let mut lines = Vec::new();
     lines.push(render_meeting_header(0, repo_badge, st.paused, env));
 
-    let wave_line = render_meter_row(
+    lines.extend(render_meter_row(
         meter,
         &format_hh_mm_ss(st.elapsed),
         st.paused,
         st.stream_warning,
         env,
-    );
-    lines.push(wave_line);
+    ));
 
     // Compact live chunk + bookmark status line
     let mut stats = Vec::new();

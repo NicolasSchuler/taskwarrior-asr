@@ -103,15 +103,16 @@ pub fn responsive_waveform_width(term_cols: usize) -> usize {
     }
 }
 
-/// The meter row of the recording frames: waveform, VU meter (from 50 columns), `timer`, and a
-/// warning about the microphone cut to the columns left.
+/// The meter rows of the recording frames: waveform, VU meter (from 50 columns), `timer` and a
+/// short "quiet mic?" hint, then a microphone error on a row of its own (cut to `env.width`),
+/// so it never wraps onto the waveform.
 pub(crate) fn render_meter_row(
     meter: &WaveformMeter,
     timer: &str,
     paused: bool,
     stream_warning: Option<&str>,
     env: RenderEnv,
-) -> String {
+) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
     let mut row = format!("  {}", meter.render_bars(color, paused));
     if width >= VU_MIN_WIDTH {
@@ -124,19 +125,23 @@ pub(crate) fn render_meter_row(
     } else {
         style::white_bold(color, timer)
     });
-    let warning: Option<(String, Paint)> = match stream_warning {
-        Some(err) => Some((format!("mic: {}", sanitize_display_text(err)), style::red)),
-        None if meter.is_quiet_warning() && !paused => Some(("quiet mic?".into(), style::amber)),
-        None => None,
-    };
-    if let Some((text, paint)) = warning {
+    if stream_warning.is_none() && meter.is_quiet_warning() && !paused {
         let room = width.saturating_sub(display_width(&row) + 2);
         if room > 0 {
             row.push_str("  ");
-            row.push_str(&paint(color, &fit_width(&text, room)));
+            row.push_str(&style::amber(color, &fit_width("quiet mic?", room)));
         }
     }
-    row
+    let mut rows = vec![row];
+    if let Some(err) = stream_warning {
+        let text = format!("mic: {}", sanitize_display_text(err));
+        rows.push(format!(
+            "  {} {}",
+            style::red(color, "⚠"),
+            style::red(color, &fit_width(&text, width.saturating_sub(4)))
+        ));
+    }
+    rows
 }
 
 /// What the recording frame shows besides the meter.
@@ -166,7 +171,7 @@ pub fn render_recording_frame(
     } = *status;
     let RenderEnv { width, color, .. } = env;
     let header = render_header(PipelineStage::Recording, repo_badge, paused, true, env);
-    let wave_line = render_meter_row(meter, &format_mm_ss_t(elapsed), paused, stream_warning, env);
+    let meter_rows = render_meter_row(meter, &format_mm_ss_t(elapsed), paused, stream_warning, env);
 
     let hints = if confirm_discard {
         fit_notice(&RECORDING_DISCARD_NOTICE, width, color)
@@ -184,7 +189,10 @@ pub fn render_recording_frame(
         render_key_hints(&hints, width, color)
     };
 
-    vec![header, wave_line, hints]
+    let mut rows = vec![header];
+    rows.extend(meter_rows);
+    rows.push(hints);
+    rows
 }
 
 /// Transcription progress frame (`⠋ Transcribing · whisper-large-v3 · 0.4s`).

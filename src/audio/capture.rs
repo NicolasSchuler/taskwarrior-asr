@@ -57,7 +57,6 @@ pub struct AudioLevel {
     /// Root-mean-square amplitude in [0.0, 1.0].
     pub rms: f32,
     /// Peak amplitude in [0.0, 1.0].
-    #[cfg_attr(not(test), expect(dead_code, reason = "read only by tests"))]
     pub peak: f32,
     pub paused: bool,
 }

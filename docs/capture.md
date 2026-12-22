@@ -35,7 +35,7 @@ A capture cannot delete tasks. Deletion requires confirmation in [Today or Triag
 ## Capture from the microphone
 
 1. Open a terminal in your [project](projects.md#how-the-project-is-chosen).
-2. Start recording. The microphone opens immediately and you’ll see a live waveform.
+2. Start recording. The microphone opens immediately and you’ll see a live waveform. Bars turn red only when the input comes close to clipping; move away from the microphone or lower its input level then. A problem with the microphone shows on its own line below.
 
    ```bash
    taskvoice

@@ -166,7 +166,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
                 Some("taskvoice"),
                 env,
             );
-            let mut rows = recording[..2].to_vec();
+            let mut rows = recording[..3].to_vec();
             rows.extend(render_transcribing_frame(progress, Some("taskvoice"), env));
             let structuring =
                 render_structuring_frame(progress, "fix it", Some("taskvoice"), true, env);
@@ -182,9 +182,15 @@ fn capture_progress_rows_fit_narrow_terminals() {
             }
             let wave = strip_ansi(&rows[1]);
             assert_eq!(wave.contains('▱'), width >= 50, "{width}: {wave:?}");
-            assert!(
-                wave.contains("01:15.0") && wave.contains("mi"),
-                "{width}: {wave:?}"
+            assert!(wave.contains("01:15.0"), "{width}: {wave:?}");
+            // UX-32: the microphone error has a row of its own, below the waveform.
+            assert!(!wave.contains("mic"), "{width}: {wave:?}");
+            let mic = strip_ansi(&rows[2]);
+            assert!(mic.starts_with("  ⚠ mic: the"), "{width}: {mic:?}");
+            assert_eq!(
+                mic.contains("the input device went away"),
+                width >= 40,
+                "{width}: {mic:?}"
             );
         }
     }
