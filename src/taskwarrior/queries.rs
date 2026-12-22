@@ -1,5 +1,5 @@
 //! Native read-only queries. All exports disable garbage collection and recurrence.
-use super::ExportedTask;
+use super::{ExportedTask, parse_export_json};
 use super::{
     ProjectSummaryRow, TW_UTC_FORMAT, TaskwarriorClient, TaskwarriorError, TwTask,
     project_matches_scope, sanitize_project, sanitize_tag, validate_task_identifier,
@@ -110,11 +110,7 @@ impl TaskwarriorClient {
 
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr,
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
 
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -122,7 +118,7 @@ impl TaskwarriorClient {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tasks: Vec<TwTask> = serde_json::from_str(trimmed)?;
+        let mut tasks: Vec<TwTask> = parse_export_json(trimmed)?;
         if let Some(ref scope) = scope_project {
             tasks.retain(|t| project_matches_scope(t.project.as_deref(), scope));
         }
@@ -149,16 +145,13 @@ impl TaskwarriorClient {
         ];
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
         let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let tasks: Vec<ExportedTask> = serde_json::from_str(&trimmed)?;
+        let tasks: Vec<ExportedTask> = parse_export_json(&trimmed)?;
         let numeric = validated.parse::<u64>().ok();
         Ok(tasks.into_iter().find(|row| {
             let task = &row.task;
@@ -215,10 +208,7 @@ impl TaskwarriorClient {
         ];
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -307,17 +297,14 @@ impl TaskwarriorClient {
         args.push("export".to_string());
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         let trimmed = stdout.trim();
         if trimmed.is_empty() {
             return Ok(HashMap::new());
         }
-        let tasks: Vec<ExportedTask> = serde_json::from_str(trimmed)?;
+        let tasks: Vec<ExportedTask> = parse_export_json(trimmed)?;
         Ok(tasks
             .into_iter()
             .map(|task| (task.task.uuid.to_ascii_lowercase(), task))

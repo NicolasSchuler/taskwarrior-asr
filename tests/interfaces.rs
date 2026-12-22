@@ -142,7 +142,7 @@ fn undo_preview_explains_conflicts_without_changing_the_task_or_history() {
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(
-        text.contains("Would revert 0 of 1") && text.contains("conflict"),
+        text.contains("would revert 0 of 1 change") && text.contains("conflict"),
         "{text}"
     );
     assert_eq!(env.export()[0]["priority"], "H");

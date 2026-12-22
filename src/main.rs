@@ -192,6 +192,14 @@ fn taskwarrior_hint(err: &TaskwarriorError) -> Option<String> {
                     .to_string(),
             )
         }
+        TaskwarriorError::UndoIncomplete { conflicts, .. } if *conflicts > 0 => Some(
+            "a task changed after this change was made; to revert the rest and drop the conflicting changes from undo history (so older changes can be undone), run `taskvoice undo --skip-conflicts` (preview it with `--dry-run`)"
+                .to_string(),
+        ),
+        TaskwarriorError::UndoIncomplete { .. } => Some(
+            "the changes that were not reverted stay in undo history; check the task in Taskwarrior, then run `taskvoice undo` again"
+                .to_string(),
+        ),
         _ => None,
     }
 }
@@ -216,6 +224,25 @@ mod tests {
             failure,
             details: "details".into(),
             attempts: 3,
+        }
+    }
+
+    fn undo_incomplete(conflicts: usize) -> TaskwarriorError {
+        let batch: taskvoice::taskwarrior::UndoBatch = serde_json::from_value(serde_json::json!({
+            "batch_id": "b", "timestamp": "2026-12-22T10:00:00Z", "project": null,
+            "finding_tag": "finding", "items": []
+        }))
+        .unwrap();
+        TaskwarriorError::UndoIncomplete {
+            reason: "undo conflict".into(),
+            history_warnings: Vec::new(),
+            conflicts,
+            report: Box::new(taskvoice::taskwarrior::UndoBatchReport {
+                batch,
+                history_warnings: Vec::new(),
+                warnings: Vec::new(),
+                reversals: Vec::new(),
+            }),
         }
     }
 
@@ -305,6 +332,16 @@ mod tests {
                 }
                 .into(),
                 "run `task` once",
+            ),
+            (
+                "undo blocked by a conflict",
+                undo_incomplete(1).into(),
+                "taskvoice undo --skip-conflicts",
+            ),
+            (
+                "undo failed for another reason",
+                undo_incomplete(0).into(),
+                "run `taskvoice undo` again",
             ),
             (
                 "missing task binary",
