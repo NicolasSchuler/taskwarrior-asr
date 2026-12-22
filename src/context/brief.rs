@@ -1,7 +1,7 @@
 //! Project-level task queries, Markdown rendering and optional repository mirror.
 use super::ResolvedContext;
 use crate::domain::TwTask;
-use crate::state::write_file_atomic_preserving_mode;
+use crate::state::{Durability, FileAccess, write_file_atomic_with};
 use crate::taskwarrior::{TaskwarriorClient, short_id};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -401,6 +401,12 @@ pub fn sync_markdown_if_configured(
         target.clone()
     };
 
-    write_file_atomic_preserving_mode(&write_target, markdown.as_bytes(), false)?;
+    // Rebuilt from Taskwarrior by the next change, so a power cut may bring back the last one.
+    write_file_atomic_with(
+        &write_target,
+        markdown.as_bytes(),
+        FileAccess::PreserveExisting,
+        Durability::Crash,
+    )?;
     Ok(Some(write_target))
 }

@@ -35,7 +35,7 @@ use crate::config::{
     Config, TomlSchema, describe_toml_error, unknown_keys, unknown_settings_warning,
 };
 use crate::domain::{sanitize_project, sanitize_tag};
-use crate::state::{ensure_private_dir, write_private_file_atomic};
+use crate::state::{Durability, FileAccess, ensure_private_dir, write_file_atomic_with};
 use crate::taskwarrior::output_with_deadline;
 
 /// The per-repository settings file at the root of a Git repository.
@@ -312,6 +312,7 @@ impl ResolvedContext {
 pub struct LastRepoRecord {
     pub repo_root: PathBuf,
     pub project: Option<String>,
+    /// When this repository and project were recorded; not renewed while they stay the same.
     pub updated_at: DateTime<Utc>,
 }
 
@@ -421,7 +422,17 @@ fn path_basename(p: &Path) -> Option<String> {
 }
 
 /// Persist the last active repository so global hotkeys (`taskvoice toggle`) inherit scope.
+/// Nothing is written when `last_repo` already names this repository and project. A power cut
+/// may bring back the previous record ([`Durability::Crash`]): the next capture writes it again.
 pub fn write_last_repo(state_dir: &Path, repo_root: &Path, project: Option<&str>) {
+    let target = state_dir.join("last_repo");
+    if let Ok(raw) = fs::read_to_string(&target)
+        && let Ok(current) = serde_json::from_str::<LastRepoRecord>(raw.trim())
+        && current.repo_root == repo_root
+        && current.project.as_deref() == project
+    {
+        return;
+    }
     let record = LastRepoRecord {
         repo_root: repo_root.to_path_buf(),
         project: project.map(ToString::to_string),
@@ -430,9 +441,13 @@ pub fn write_last_repo(state_dir: &Path, repo_root: &Path, project: Option<&str>
     let Ok(serialized) = serde_json::to_string_pretty(&record) else {
         return;
     };
-    let target = state_dir.join("last_repo");
     let _ = ensure_private_dir(state_dir);
-    let _ = write_private_file_atomic(&target, serialized.as_bytes(), true);
+    let _ = write_file_atomic_with(
+        &target,
+        serialized.as_bytes(),
+        FileAccess::Private,
+        Durability::Crash,
+    );
 }
 
 /// Read the last active repository from `last_repo` in the state directory: either a JSON

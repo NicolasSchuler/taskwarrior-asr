@@ -15,7 +15,9 @@ use chrono::Duration as ChronoDuration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
+use crate::state::{
+    Durability, FileAccess, acquire_blocking_lock, open_private_append, write_file_atomic_with,
+};
 pub(crate) mod presentation;
 
 /// Maximum size of the log including the next record.
@@ -256,7 +258,13 @@ fn rotate_perf_log(path: &Path, available: usize) -> std::io::Result<()> {
     if !kept.is_empty() {
         kept.push('\n');
     }
-    write_private_file_atomic(path, kept.as_bytes(), true)
+    // A power cut may undo the rotation, keeping the longer log: timings only.
+    write_file_atomic_with(
+        path,
+        kept.as_bytes(),
+        FileAccess::Private,
+        Durability::Crash,
+    )
 }
 
 /// Receipts only need the latest valid records. Reports still read the entire history.

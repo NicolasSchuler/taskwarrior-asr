@@ -50,7 +50,7 @@ use crate::process::{
 };
 use crate::providers::{Providers, WarmUp};
 use crate::recovery::store::save_failed_transcript_with_meta;
-use crate::state::{ensure_private_dir, write_private_file_atomic};
+use crate::state::{Durability, FileAccess, ensure_private_dir, write_file_atomic_with};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
 
@@ -148,7 +148,14 @@ pub fn write_pid_file(pid_file: &Path, rec: &CapturePidRecord) -> std::io::Resul
         ensure_private_dir(parent)?;
     }
     let body = serde_json::to_string_pretty(rec)?;
-    write_private_file_atomic(pid_file, body.as_bytes(), true)
+    // It names a running worker, which a power cut ends anyway: no full disk flush on the way
+    // to the microphone.
+    write_file_atomic_with(
+        pid_file,
+        body.as_bytes(),
+        FileAccess::Private,
+        Durability::Crash,
+    )
 }
 
 pub fn remove_pid_file_if_matches(pid_file: &Path, expected_pid: u32) {

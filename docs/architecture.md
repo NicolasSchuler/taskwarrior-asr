@@ -51,13 +51,15 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 
 | Owner | Files and responsibilities |
 | --- | --- |
-| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement, and exclusive `File::lock` guards; format-agnostic. |
+| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement at two levels of durability, and exclusive `File::lock` guards; format-agnostic. |
 | [journal](../src/history/journal.rs) and [undo](../src/history/undo.rs) | `history.jsonl`, expected values, inverse steps, and conflict-aware partial reversals. |
 | [in_flight](../src/in_flight.rs) | `processing/<id>/`, owner lock, audio, transcript, and the write-started marker. |
 | [recovery](../src/recovery.rs) and [store](../src/recovery/store.rs) | `failed/`, `.meta.json` sidecars, and `.committing` claim transitions before external writes. |
 | [session](../src/meeting/session.rs) and [notes](../src/meeting/notes.rs) | `meeting_sessions/`, chunk metadata, pending task work, and exported Markdown ownership. |
 | [toggle](../src/toggle.rs) and [worker_log](../src/worker_log.rs) | Hotkey worker launch, PID/lock coordination, startup timeout, and private diagnostics. |
 | [perf](../src/perf.rs) and [presentation](../src/perf/presentation.rs) | `perf.jsonl` timing records, bounded rotation, filtering, and report formatting. |
+
+Every replacement is atomic, but [state](../src/state.rs) offers two levels of `Durability` for what a power cut may undo (a crash of taskvoice itself loses nothing it finished writing). `PowerLoss` flushes past the drive's cache before taskvoice goes on (`F_FULLFSYNC` on Apple systems, several milliseconds per file) and is used for what cannot be rebuilt: `history.jsonl` and its rewrites, `failed/` captures with their sidecars and `.committing` claims, `processing/` safety copies with the write-started marker, meeting sessions and chunks, the configuration, approvals and agent files. `Crash` uses a plain `fsync` without syncing the directory, so a power cut may bring back the previous version: `last_repo` (the hotkey falls back to the previous repository until the next capture; it is not rewritten while unchanged), the hotkey worker's PID file and lock payload (they describe a process that the power cut ended), the `sync_markdown` mirror (rebuilt by the next change), the rotation of `perf.jsonl` and `worker.log` (the longer log comes back) and editor drafts.
 
 Lock acquisition order is strictly `retry.lock` → meeting session lock (if any) → `history.lock`. Note publication releases its lock before committing tasks. Keep model requests and interactive Review outside `history.lock`. Use `receipt_json()` for caller receipts and reserve inverse-step serialization for the journal; consult [recovery guidance](undo-and-retry.md#if-a-write-might-have-succeeded) for uncertain writes.
 
