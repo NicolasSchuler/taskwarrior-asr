@@ -296,3 +296,18 @@ impl TaskwarriorClient {
             .collect())
     }
 }
+
+/// The result of a read that ran beside others: when Taskwarrior ran and failed, the read runs
+/// once more, alone. Two `task` processes that open a store that does not exist yet race to
+/// create it, and Taskwarrior 3 then fails one of them ("attempt to write a readonly
+/// database"); any other such failure simply happens again. A missing binary, a timeout or a
+/// cancellation is returned at once. Call it after the other reads have finished.
+pub(crate) fn retry_alone<T>(
+    first: Result<T, TaskwarriorError>,
+    read: impl FnOnce() -> Result<T, TaskwarriorError>,
+) -> Result<T, TaskwarriorError> {
+    match first {
+        Err(TaskwarriorError::CommandFailed { .. }) => read(),
+        other => other,
+    }
+}

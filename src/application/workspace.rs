@@ -5,7 +5,7 @@ use crate::context::{ResolvedContext, recent_findings_cutoff, sync_markdown_if_c
 use crate::domain::{StructuredItem, TwTask, validate_task_identifier};
 use crate::llm::WorkspaceSnapshot;
 use crate::taskwarrior;
-use crate::taskwarrior::TaskwarriorClient;
+use crate::taskwarrior::{TaskwarriorClient, retry_alone};
 use crate::ui::{UiContext, sanitize_display_text, style};
 use chrono::{DateTime, Local};
 use std::io::{self, Write};
@@ -87,37 +87,113 @@ fn describe_read_failures(
 }
 
 /// Open tasks and recently logged findings (newest first, within
-/// [`crate::context::RECENT_FINDINGS_WINDOW_DAYS`]) in `ctx`'s project, for Review hints. Failures are
-/// recorded in `failures` and yield empty lists.
+/// [`crate::context::RECENT_FINDINGS_WINDOW_DAYS`]) in `ctx`'s project, for Review hints, read
+/// side by side. Failures are recorded in `failures` and yield empty lists.
 pub(super) fn export_open_tasks_and_findings(
     tw: &TaskwarriorClient,
     ctx: &ResolvedContext,
     include_findings: bool,
     failures: &mut Vec<(&'static str, taskwarrior::TaskwarriorError)>,
 ) -> (Vec<TwTask>, Vec<TwTask>) {
-    let Ok(scope) = ctx.query_scope(false) else {
-        return (Vec::new(), Vec::new());
+    let reads = read_workspace(tw, ctx, include_findings, false);
+    failures.extend(reads.failures);
+    (reads.open_tasks, reads.recent_findings)
+}
+
+/// What [`read_workspace`] got; failed reads are empty and listed in `failures`.
+struct WorkspaceReads {
+    open_tasks: Vec<TwTask>,
+    recent_findings: Vec<TwTask>,
+    projects: Vec<String>,
+    tags: Vec<String>,
+    failures: Vec<(&'static str, taskwarrior::TaskwarriorError)>,
+}
+
+/// Run the workspace's Taskwarrior reads at the same time, each in its own `task` process:
+/// open tasks in scope, recent findings (`include_findings`, for Review hints) and all projects
+/// and tags (`include_vocabulary`, for the model). Each is a separate read-only snapshot, as
+/// before when they ran one after another. A failed read runs once more on its own
+/// ([`retry_alone`]); failures are listed in a fixed order.
+fn read_workspace(
+    tw: &TaskwarriorClient,
+    ctx: &ResolvedContext,
+    include_findings: bool,
+    include_vocabulary: bool,
+) -> WorkspaceReads {
+    let mut reads = WorkspaceReads {
+        open_tasks: Vec::new(),
+        recent_findings: Vec::new(),
+        projects: Vec::new(),
+        tags: Vec::new(),
+        failures: Vec::new(),
     };
-    let open_tasks = tw.export_open_tasks(scope.project()).unwrap_or_else(|err| {
-        failures.push(("open tasks", err));
-        Vec::new()
-    });
-    // Targets always need an identity check. Only the interactive cards
-    // display related findings, which are never sent to the model.
-    if !include_findings {
-        return (open_tasks, Vec::new());
-    }
-    let recent_findings = tw
-        .export_completed_since(
-            scope.project(),
-            Some(&ctx.finding_tag),
-            recent_findings_cutoff(chrono::Utc::now()),
-        )
-        .unwrap_or_else(|err| {
-            failures.push(("findings", err));
-            Vec::new()
+    let Ok(scope) = ctx.query_scope(false) else {
+        return reads;
+    };
+    let project = scope.project();
+    let (open, findings, projects, tags) = std::thread::scope(|threads| {
+        let open = threads.spawn(|| tw.export_open_tasks(project));
+        // Targets always need an identity check. Only the interactive cards display related
+        // findings, which are never sent to the model.
+        let findings = include_findings.then(|| {
+            threads.spawn(|| {
+                tw.export_completed_since(
+                    project,
+                    Some(&ctx.finding_tag),
+                    recent_findings_cutoff(chrono::Utc::now()),
+                )
+            })
         });
-    (open_tasks, recent_findings)
+        let projects = include_vocabulary.then(|| threads.spawn(|| tw.list_projects()));
+        let tags = include_vocabulary.then(|| threads.spawn(|| tw.list_tags()));
+        (
+            join(open),
+            findings.map(join),
+            projects.map(join),
+            tags.map(join),
+        )
+    });
+    let open = retry_alone(open, || tw.export_open_tasks(project));
+    let findings = findings.map(|first| {
+        retry_alone(first, || {
+            tw.export_completed_since(
+                project,
+                Some(&ctx.finding_tag),
+                recent_findings_cutoff(chrono::Utc::now()),
+            )
+        })
+    });
+    let projects = projects.map(|first| retry_alone(first, || tw.list_projects()));
+    let tags = tags.map(|first| retry_alone(first, || tw.list_tags()));
+    let failures = &mut reads.failures;
+    reads.open_tasks = keep(failures, "open tasks", Some(open));
+    reads.recent_findings = keep(failures, "findings", findings);
+    reads.projects = keep(failures, "projects", projects);
+    reads.tags = keep(failures, "tags", tags);
+    reads
+}
+
+/// The result of a finished read thread; a panic in it continues here.
+fn join<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// What a read returned, or nothing (listing the failure as `what`) when it failed or did not run.
+fn keep<T>(
+    failures: &mut Vec<(&'static str, taskwarrior::TaskwarriorError)>,
+    what: &'static str,
+    result: Option<Result<Vec<T>, taskwarrior::TaskwarriorError>>,
+) -> Vec<T> {
+    match result {
+        Some(Ok(rows)) => rows,
+        Some(Err(err)) => {
+            failures.push((what, err));
+            Vec::new()
+        }
+        None => Vec::new(),
+    }
 }
 
 /// Fetch the Taskwarrior workspace (open tasks, recent findings, projects, tags) on the blocking
@@ -135,22 +211,8 @@ pub(crate) fn spawn_workspace_prefetch_at(
     tokio::task::spawn_blocking(move || {
         tw.reset_call_count();
         let t0 = Instant::now();
-        let mut failures = Vec::new();
-        let (open_tasks, recent_findings) =
-            export_open_tasks_and_findings(&tw, &ctx, include_findings, &mut failures);
-        let (existing_projects, existing_tags) = if ctx.ensure_query_scope(false).is_ok() {
-            let projects = tw.list_projects().unwrap_or_else(|err| {
-                failures.push(("projects", err));
-                Vec::new()
-            });
-            let tags = tw.list_tags().unwrap_or_else(|err| {
-                failures.push(("tags", err));
-                Vec::new()
-            });
-            (projects, tags)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let include_vocabulary = ctx.ensure_query_scope(false).is_ok();
+        let reads = read_workspace(&tw, &ctx, include_findings, include_vocabulary);
         let snapshot = WorkspaceSnapshot {
             now,
             active_project: ctx.project.clone(),
@@ -158,18 +220,18 @@ pub(crate) fn spawn_workspace_prefetch_at(
             finding_tag: ctx.finding_tag.clone(),
             default_due_time,
             vocabulary: ctx.vocabulary.clone(),
-            existing_projects,
-            existing_tags,
-            open_tasks,
+            existing_projects: reads.projects,
+            existing_tags: reads.tags,
+            open_tasks: reads.open_tasks,
             custom_instructions: ctx.instructions.clone(),
         };
         PrefetchedWorkspace {
             snapshot,
-            recent_findings,
+            recent_findings: reads.recent_findings,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             task_calls: tw.call_count(),
-            warning: workspace_warning(&failures),
-            log_warning: workspace_log_warning(&failures),
+            warning: workspace_warning(&reads.failures),
+            log_warning: workspace_log_warning(&reads.failures),
         }
     })
 }

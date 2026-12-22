@@ -2436,6 +2436,10 @@ async fn metrics_match_native_calls_for_automatic_capture_items_retry_and_ask() 
         .mount(&llm)
         .await;
     let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    // Taskwarrior creates its store on first use. Reads that run side by side on a store that
+    // does not exist yet can race to create it, and the failed one runs again: this count is
+    // about a store in use.
+    env.task(&["count"]);
     let task = task_substitute(
         &env,
         r#"#!/bin/sh

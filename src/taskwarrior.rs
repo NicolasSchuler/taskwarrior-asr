@@ -16,6 +16,7 @@ pub use error::TaskwarriorError;
 pub use export::*;
 pub use fields::*;
 pub use process::*;
+pub(crate) use queries::retry_alone;
 
 #[cfg(test)]
 pub(crate) use crate::domain::TwAnnotation;

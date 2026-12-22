@@ -26,7 +26,7 @@ use crate::perf::presentation::render_perf_report;
 use crate::perf::{load_perf_records, select_perf_records, summarize_selected};
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
-use crate::taskwarrior::{TaskwarriorClient, short_id};
+use crate::taskwarrior::{TaskwarriorClient, retry_alone, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
 use crate::ui::views::{render_digest_markdown, render_findings_table, render_today_frame};
 use crate::ui::{sanitize_display_text, style};
@@ -520,14 +520,27 @@ pub async fn run_digest_flow(
 
     let cutoff = lookback_cutoff(args.since)?;
 
-    // Completed since the cutoff, newest first.
-    let since_cutoff = tw.export_completed_since(scope_project, None, cutoff)?;
-    let (findings, completed): (Vec<_>, Vec<_>) = since_cutoff
+    // Completed since the cutoff (newest first) and pending tasks, read at the same time.
+    let (since_cutoff, pending) = std::thread::scope(|threads| {
+        let pending = threads.spawn(|| tw.export_tasks(scope_project, Some("pending"), None));
+        let since_cutoff = tw.export_completed_since(scope_project, None, cutoff);
+        let pending = pending
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (since_cutoff, pending)
+    });
+    let since_cutoff = retry_alone(since_cutoff, || {
+        tw.export_completed_since(scope_project, None, cutoff)
+    });
+    let pending = retry_alone(pending, || {
+        tw.export_tasks(scope_project, Some("pending"), None)
+    });
+    let (findings, completed): (Vec<_>, Vec<_>) = since_cutoff?
         .into_iter()
         .partition(|task| task.tags.iter().any(|t| t == &ctx.finding_tag));
 
     let now = Utc::now();
-    let pending = tw.export_tasks(scope_project, Some("pending"), None)?;
+    let pending = pending?;
     let active_count = pending.iter().filter(|t| t.is_active()).count();
     let ready_count = pending.iter().filter(|t| !t.is_waiting_at(now)).count();
     let stale_count = pending

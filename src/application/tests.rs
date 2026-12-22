@@ -492,6 +492,59 @@ fn silence_thresholds_and_the_nothing_heard_message_name_the_device() {
     assert!(macos.chars().count() < 240, "{}", macos.chars().count());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_reads_run_side_by_side_and_a_failed_one_runs_again_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = Config::default();
+    let ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
+    // Each read waits until all four have started (proving they overlap), and the first
+    // `_projects` fails as a race on a new store would.
+    let script = tmp.path().join("task");
+    let dir = tmp.path().display();
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do last="$arg"; done
+echo "$last" >> "{dir}/calls"
+if [ ! -e "{dir}/second" ]; then
+  n=0
+  while [ "$(wc -l < "{dir}/calls")" -lt 4 ] && [ $n -lt 200 ]; do sleep 0.01; n=$((n+1)); done
+fi
+case "$last" in
+  _projects)
+    if [ ! -e "{dir}/second" ]; then touch "{dir}/second"; echo "attempt to write a readonly database" >&2; exit 2; fi
+    echo paper ;;
+  _tags) echo research ;;
+  *) echo '[]' ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut tw = TaskwarriorClient::default();
+    tw.task_bin = script;
+    let started = std::time::Instant::now();
+    let prefetched = spawn_workspace_prefetch_at(
+        tw,
+        ctx,
+        cfg.behavior.default_due_time.clone(),
+        chrono::Local::now(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prefetched.warning, None);
+    assert_eq!(prefetched.snapshot.existing_projects, ["paper"]);
+    assert_eq!(prefetched.snapshot.existing_tags, ["research"]);
+    assert_eq!(prefetched.task_calls, 5, "four reads and one repeat");
+    // Run one after another, the first read would have waited the full two seconds.
+    assert!(started.elapsed() < std::time::Duration::from_millis(1800));
+}
+
 #[tokio::test]
 async fn workspace_prefetch_reports_a_taskwarrior_it_cannot_read() {
     let tmp = tempfile::TempDir::new().unwrap();
