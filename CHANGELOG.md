@@ -11,7 +11,7 @@ Not released yet. Files written by 0.1.1 (task history, saved captures, meeting 
 - **Keys.** In Review, <kbd>c</kbd> shows the `task` commands that will run; <kbd>d</kbd> now only says that they moved. <kbd>Esc</kbd> asks whether to discard and <kbd>y</kbd> confirms. In Today, <kbd>W</kbd> waits 30 days instead of 7, and <kbd>Enter</kbd> shows the task's notes, tags and dates. In Triage, <kbd>k</kbd> goes back one card (keep is <kbd>n</kbd> or <kbd>Enter</kbd>) and <kbd>p</kbd> cycles through H, M, L and no priority. Upper-case letters such as <kbd>D</kbd> and <kbd>X</kbd> do nothing in Today and Triage; <kbd>W</kbd> is the only upper-case key there. The full table is in [Keyboard reference](docs/keys.md#changed-since-011).
 - **A model that cannot be reached no longer turns your words into one raw task** when nobody reviews the capture (`--yes`, the hotkey). The capture is kept for `taskvoice retry` and the command exits with code 1; the hotkey sends a notification. `--allow-fallback` restores the old behavior. In Review you choose what happens ([details](docs/capture.md#when-the-llm-cannot-structure-a-capture)).
 - **Repository text needs your approval.** The `instructions` and `vocabulary` of a repository's `.taskvoice.toml` reach your models only after you approve them with `taskvoice trust`. Interactive commands ask once; the others leave the text out and say so. `project` and `tags` apply as before ([Per-repository settings](docs/projects.md#per-repository-settings)).
-- **Notifications leave out task text.** They name the project, the kind of change and the task number. Set `behavior.notify_task_text = true` to see descriptions again ([why](docs/privacy.md#notifications)).
+- **Notifications leave out task text.** They name the project, the kind of change and the task number, and a meeting by its ID. Set `behavior.notify_task_text = true` to see descriptions again ([why](docs/privacy.md#notifications)).
 - **Exit codes.** A `--yes` capture or meeting the model could not structure exits with 1 (see above). An interactive command whose terminal closes now stops with code 1; 0.1.1 could keep running and use a whole processor core. `done` with words that do not all match a task completes nothing without asking and, in scripts, exits with 1. New flag combinations that make no sense exit with 2, such as `--clipboard` with `--yes`. An unknown `TASKVOICE_DOCTOR_SKIP_MIC` value no longer exits with 2: it skips the microphone check with a warning. See [Exit codes](docs/scripting.md#exit-codes).
 - **MCP results are smaller.** `get_project_context` returns at most 30 ready tasks and 10 findings unless `limit` and `findings_limit` say otherwise, with total counts and `has_more` markers, and no longer includes a Markdown copy of the brief. `list_todos`, `search_findings` and `list_meetings` are capped too ([Tools](docs/coding-agents.md#tools)).
 - **Today and Triage use the whole terminal window** and give it back when you leave.
@@ -39,6 +39,8 @@ Not released yet. Files written by 0.1.1 (task history, saved captures, meeting 
 - **`init`** finds servers running on this computer, offers common providers and tests the connection before saving; <kbd>Esc</kbd> goes back a step. `doctor` marks parts you have not set up as optional instead of warning, ends with next steps, and has `--notify` to send a test notification.
 - **`install`** prints or applies setups for tmux, Zellij, WezTerm, Claude Code, Codex, Gemini CLI, Cursor, VS Code, Zed and Claude Desktop, besides Kitty, the shell, the hotkey and Antigravity. The shell setup also comes ready for fish and nushell.
 - **MCP:** `taskvoice mcp --read-only` and `--lock-project NAME` limit what an agent can do ([details](docs/coding-agents.md#limit-what-an-agent-can-do)). The server speaks protocol 2026-07-28 next to the earlier versions and offers prompts, resource templates and argument completion.
+- **Meetings:** `meeting share` prints a copy of a note without the transcript, bookmarks, meeting ID and task numbers ([Share a meeting](docs/meetings.md#share-a-meeting)). `meeting reprocess --section` asks the model again for one section and keeps the rest of the note, your edits included. The note says which actions were saved as tasks, and a decision shows the time in the recording it was made where the transcript marks it. The audio left to transcribe when a recording stops, a `--file` and a reprocess go to the server two at a time.
+- **Meetings, off by default:** `--speakers` asks the speech-to-text server to tell speakers apart, and `--system-audio` records what the computer plays together with the microphone. Neither has been tried with real servers or devices yet ([Speakers](docs/meetings.md#speakers), [Record what the computer plays](docs/meetings.md#record-what-the-computer-plays)).
 - **Issue links** that bugwarrior stores on tasks appear in Today, Triage, `context` and MCP.
 - **Packages:** Linux binaries run on glibc 2.28 and newer.
 
@@ -59,5 +61,12 @@ All are optional; [config.example.toml](config.example.toml) lists each with its
 | `behavior.on_event` | Run a command when a recording starts or stops, or a capture is saved, fails or is queued |
 | `behavior.remember_spellings` | Send the spellings you remembered with the vocabulary of their project (on by default) |
 | `behavior.single_active` | Starting a task in Today or Triage stops the others |
+| `meeting.asr_concurrency` | How many audio chunks of a meeting go to the speech-to-text server at once (2 by default) |
+| `meeting.speakers` | Ask the speech-to-text server to tell speakers apart (off by default) |
+| `meeting.system_audio_device` | Where `meeting --system-audio` records the computer's sound from |
 | `ui.plain` | Always use plain output |
 | `language` in `.taskvoice.toml` | The language of the descriptions, findings and meeting notes captured in that repository |
+
+### Fixes
+
+- With Taskwarrior 2.x, taskvoice no longer lets `task` create a missing `~/.taskrc` and `~/.task` without asking. It reports the missing file as with 3.x, and `taskvoice init` offers Taskwarrior's own first-run setup.
