@@ -207,7 +207,13 @@ fn hide_home(text: &str, home: &str) -> String {
             .chain(rest[..at].chars())
             .next_back()
             .is_none_or(|c| !in_name(c));
-        let ends_name = after.chars().next().is_none_or(|c| c == '/' || !in_name(c));
+        // `.`, `-` and `_` belong to a longer name only when a letter or digit follows them
+        // (`/home/ana.bak`); at the end of a sentence (`/home/ana.`) they do not.
+        let ends_name = after
+            .trim_start_matches(['.', '-', '_'])
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
         out.push_str(&rest[..at]);
         out.push_str(if starts_path && ends_name { "~" } else { home });
         rest = after;
@@ -303,7 +309,7 @@ fn render_actions(
             None if saved_any => " · not saved".to_string(),
             None => String::new(),
         };
-        out.push_str(&action_line(item, &mark));
+        out.push_str(&action_line(item, &mark, view));
     }
     if !items.is_empty() {
         out.push('\n');
@@ -386,8 +392,9 @@ fn match_saved_tasks<'a>(
     (matched, unmatched)
 }
 
-/// One proposed item as a Markdown list line, ending with `mark`.
-fn action_line(item: &StructuredItem, mark: &str) -> String {
+/// One proposed item as a Markdown list line, ending with `mark`. The task an item changes is
+/// named by its number only in the meeting's own note.
+fn action_line(item: &StructuredItem, mark: &str, view: NoteView) -> String {
     let mut pills = Vec::new();
     if let Some(ref due) = item.due {
         let short = due.get(..10).unwrap_or(due);
@@ -414,15 +421,19 @@ fn action_line(item: &StructuredItem, mark: &str) -> String {
         format!(" ({})", pills.join(" · "))
     };
     let desc = sanitize_display_text(&item.description);
-    let target = item.target.as_deref().unwrap_or("?");
+    let target = if view.own {
+        format!(" #{}", item.target.as_deref().unwrap_or("?"))
+    } else {
+        String::new()
+    };
     match item.kind {
         ItemKind::Todo => format!("- [ ] {desc}{suffix}{mark}\n"),
         ItemKind::Finding => format!("- **[Finding]** {desc}{suffix}{mark}\n"),
-        ItemKind::Complete => format!("- [x] Done #{target}: {desc}{mark}\n"),
-        ItemKind::Update => format!("- **[Update #{target}]** {desc}{suffix}{mark}\n"),
-        ItemKind::Annotate => format!("- **[Note #{target}]** {desc}{mark}\n"),
-        ItemKind::Start => format!("- **[Start #{target}]** {desc}{mark}\n"),
-        ItemKind::Stop => format!("- **[Stop #{target}]** {desc}{mark}\n"),
+        ItemKind::Complete => format!("- [x] Done{target}: {desc}{mark}\n"),
+        ItemKind::Update => format!("- **[Update{target}]** {desc}{suffix}{mark}\n"),
+        ItemKind::Annotate => format!("- **[Note{target}]** {desc}{mark}\n"),
+        ItemKind::Start => format!("- **[Start{target}]** {desc}{mark}\n"),
+        ItemKind::Stop => format!("- **[Stop{target}]** {desc}{mark}\n"),
     }
 }
 
@@ -766,4 +777,34 @@ pub(super) fn export_session_note(
     }
     record.markdown_path = Some(md_path.clone());
     Ok(md_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hide_home;
+
+    #[test]
+    fn the_home_folder_is_hidden_up_to_where_its_name_ends() {
+        let home = "/home/ana";
+        for (text, hidden) in [
+            ("/home/ana", "~"),
+            ("/home/ana/notes.md", "~/notes.md"),
+            ("It is in /home/ana.", "It is in ~."),
+            ("It is in /home/ana...", "It is in ~..."),
+            ("/home/ana- and more", "~- and more"),
+            ("/home/ana_ and more", "~_ and more"),
+            ("(/home/ana)", "(~)"),
+            ("/home/ana\nnext", "~\nnext"),
+            ("/home/ana/x and /home/ana/y", "~/x and ~/y"),
+            // Other names that start like it, or a path that only contains it.
+            ("/home/ana.bak", "/home/ana.bak"),
+            ("/home/ana-old", "/home/ana-old"),
+            ("/home/ana_old", "/home/ana_old"),
+            ("/home/ana..bak", "/home/ana..bak"),
+            ("/home/anabel", "/home/anabel"),
+            ("/data/home/ana/x", "/data/home/ana/x"),
+        ] {
+            assert_eq!(hide_home(text, home), hidden, "{text}");
+        }
+    }
 }

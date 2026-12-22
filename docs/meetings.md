@@ -193,7 +193,7 @@ Taskvoice refuses, before it asks the LLM, when the section is no longer clear: 
 
 ### Share a meeting
 
-`share` prints a copy of the note that you can pass on. It leaves out the transcript, the bookmarks with the notes you typed, the meeting ID, warnings and task numbers ("saved as a task"), and shows your home folder as `~` wherever a path mentions it. `--transcript` and `--bookmarks` put those parts back. Nothing is sent anywhere: the copy goes to stdout or to a local file.
+`share` prints a copy of the note that you can pass on. It leaves out the transcript, the bookmarks with the notes you typed, the meeting ID, warnings and task numbers ("saved as a task", "Done: ..." instead of "Done #12: ..."), and shows your home folder as `~` wherever a path mentions it. `--transcript` and `--bookmarks` put those parts back. Nothing is sent anywhere: the copy goes to stdout or to a local file.
 
 ```bash
 taskvoice meeting share MEETING_ID

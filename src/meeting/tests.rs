@@ -1885,3 +1885,62 @@ fn a_shareable_copy_leaves_out_what_is_private_unless_asked() {
     );
     assert!(!full.contains(rec.id.as_str()), "{full}");
 }
+
+#[test]
+fn a_shareable_copy_shows_no_task_number_from_a_target() {
+    let mut rec = record_with_actions();
+    if let Some(analysis) = rec.analysis.as_mut() {
+        analysis.items = ItemKind::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| StructuredItem {
+                kind,
+                description: format!("Item {i}"),
+                target: kind.targets_existing().then(|| format!("{}", 41 + i)),
+                project: None,
+                due: None,
+                wait: None,
+                priority: None,
+                tags: vec!["ops".into()],
+            })
+            .collect();
+    }
+    let targets: Vec<String> = rec
+        .analysis
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|item| item.target.clone())
+        .collect();
+    assert_eq!(targets.len(), ItemKind::ALL.len() - 2, "{targets:?}");
+    let shared = super::notes::render_share_copy(
+        &rec,
+        super::notes::NoteView {
+            transcript: false,
+            bookmarks: false,
+            own: false,
+        },
+        &[],
+    );
+    let own = render_meeting_markdown(&rec, false);
+    for target in &targets {
+        assert!(
+            !shared.contains(&format!("#{target}")),
+            "#{target} in {shared}"
+        );
+        assert!(
+            own.contains(&format!("#{target}")),
+            "#{target} not in {own}"
+        );
+    }
+    for line in [
+        "- [x] Done: Item 2",
+        "- **[Update]** Item 3 (#ops)",
+        "- **[Note]** Item 4",
+        "- **[Start]** Item 5",
+        "- **[Stop]** Item 6",
+    ] {
+        assert!(shared.contains(line), "{line} not in {shared}");
+    }
+}
