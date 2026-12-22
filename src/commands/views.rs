@@ -469,7 +469,7 @@ impl Session {
                     (Effect::Noted, "noted"),
                     (Effect::Renamed, "renamed"),
                 ]));
-                Some(format!("Triage complete: {}", parts.join(" · ")))
+                Some(format!("Triage: {}", parts.join(" · ")))
             }
             View::Today { .. } => {
                 let parts = counted(&[
