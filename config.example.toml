@@ -72,6 +72,9 @@ sample_rate = 16000
 # there and continues with what was recorded: to Review, answered (`ask`), or committed directly
 # (`toggle` or `--yes`).
 max_duration_secs = 600
+# Stop recording after this many seconds of quiet, once speech was heard (2 or more; values
+# from 1 are raised to 2). 0 keeps recording until you stop it.
+stop_after_silence_secs = 0
 
 [ui]
 # Animated spinners and waveform.
@@ -91,6 +94,17 @@ default_due_time = "23:59:59"
 auto_detect_repo = true
 # Desktop / Kitty notifications.
 notify = true
+# Show task descriptions (and Taskwarrior's reason for a refused change) in notifications. Off,
+# they show kinds, task numbers and counts only, so no task text reaches the notification history.
+notify_task_text = false
+# Queue hotkey captures in the inbox (`taskvoice inbox`) for Review instead of writing them to
+# Taskwarrior. `toggle --inbox` / `--no-inbox` override it for one capture.
+hotkey_inbox = false
+# A command run on capture events, for a status bar (SketchyBar, Waybar) or a phone push: the
+# program and its arguments, without a shell, never waited for. It gets TASKVOICE_EVENT
+# (recording_started, recording_stopped, committed, failed, queued), TASKVOICE_PROJECT,
+# TASKVOICE_COUNT and TASKVOICE_SOURCE, never task text or what you said. Only this file sets it.
+# on_event = ["sketchybar", "--trigger", "taskvoice"]
 # Tag that marks findings (notes).
 finding_tag = "finding"
 # Annotate a task with the raw transcript when it differs from the task description.

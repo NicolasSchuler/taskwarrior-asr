@@ -118,7 +118,7 @@ pub use crate::cli::Cli;
 pub use crate::config::{ConfigError, default_config_path};
 pub use crate::http::ConnectFailure;
 pub use crate::llm::LlmError;
-pub use crate::notify::send_notification;
+pub use crate::notify::{error_notification_body, send_notification};
 pub use crate::state::format::NewerFormat;
 pub use crate::taskwarrior::TaskwarriorError;
 pub use crate::ui::overlay::handle_overlay_error;
@@ -176,6 +176,8 @@ use std::path::{Path, PathBuf};
 /// Run the command `cli` describes. `notify_out` receives whether notifications are enabled
 /// (config and `--no-notify`), so the caller can notify about an error the same way.
 pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
+    // Before the config loads: `toggle --stop` compares it with a `--start` still starting.
+    let pressed_at = chrono::Utc::now();
     shutdown::begin_run();
     let policy = cli.policy();
     if policy.before_config {
@@ -237,6 +239,9 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                 Some(Command::Record(args)) => args.file.as_deref().or(cli.file.as_deref()),
                 _ => cli.file.as_deref(),
             };
+            if file.is_none() {
+                application::capture::check_speech_to_text_is_set_up(&cfg, loaded.configured.asr)?;
+            }
             run_voice_flow(request, output, file, CaptureSource::Voice)
                 .await
                 .map(|_| ())
@@ -253,18 +258,26 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Done(args)) => commands::run_done_flow(request, output, args),
         Some(Command::Toggle(args)) => {
             let effective_cwd = args.cwd.as_deref().unwrap_or(&cwd);
-            let outcome = toggle::run_toggle(
-                &cfg,
-                &state,
-                effective_cwd,
-                cli.project.as_deref(),
-                toggle::WorkerCapture {
+            let intent = match (args.start, args.stop) {
+                (true, _) => toggle::ToggleIntent::Start,
+                (_, true) => toggle::ToggleIntent::Stop,
+                _ => toggle::ToggleIntent::Toggle,
+            };
+            let outcome = toggle::run_toggle(toggle::ToggleRequest {
+                cfg: &cfg,
+                state_dir: &state,
+                cwd: effective_cwd,
+                explicit_project: cli.project.as_deref(),
+                capture: toggle::WorkerCapture {
                     instructions: cli.instructions.as_deref(),
                     allow_fallback: cli.allow_fallback,
+                    inbox: args.inbox || (!args.no_inbox && cfg.behavior.hotkey_inbox),
                 },
-                cli.config.as_deref(),
+                config_path: cli.config.as_deref(),
                 notify_enabled,
-            )?;
+                intent,
+                pressed_at,
+            })?;
             if cli.json {
                 writeln!(
                     io::stdout().lock(),
@@ -272,12 +285,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                     serde_json::to_string_pretty(&outcome)?
                 )?;
             } else {
-                writeln!(
-                    io::stdout().lock(),
-                    "taskvoice toggle: {} (pid {})",
-                    outcome.action,
-                    outcome.pid
-                )?;
+                writeln!(io::stdout().lock(), "{}", outcome.summary())?;
             }
             Ok(())
         }
@@ -297,6 +305,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                         .as_deref()
                         .or(forwarded_instructions.as_deref()),
                     allow_fallback: cli.allow_fallback,
+                    inbox: args.inbox || (!args.no_inbox && cfg.behavior.hotkey_inbox),
                 },
                 pid_file: args.pid_file.as_deref(),
                 notify_enabled,
@@ -312,6 +321,12 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),
         Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
         Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,
+        Some(Command::Inbox(args)) => {
+            application::inbox::run_inbox_flow(request, output, args).await
+        }
+        Some(Command::Import(args)) => {
+            application::import::run_import_flow(request, output, args).await
+        }
         Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
         Some(Command::Pause(args)) => commands::run_pause_flow(request, output, args),
         Some(Command::Resume(args)) => commands::run_resume_flow(request, output, args),

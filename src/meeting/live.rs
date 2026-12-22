@@ -550,7 +550,7 @@ pub(super) fn run_live_meeting_recording_loop(
         }
 
         while let Ok(level) = level_rx.try_recv() {
-            meter.push(level.rms, level.paused);
+            meter.push(level.rms, level.peak, level.paused);
         }
 
         let paused = capture.is_paused();

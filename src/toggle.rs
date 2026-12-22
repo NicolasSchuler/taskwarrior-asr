@@ -17,7 +17,8 @@
 //!   a PID the OS reused after a worker died is not signalled.
 //! - `capture.pid`: the worker's [`CapturePidRecord`], written by the lock holder right after it
 //!   takes the lock and removed by it (while still holding the lock) when recording ends.
-//! - `toggle.lock`: serializes concurrent presses.
+//! - `toggle.lock`: serializes concurrent presses, and holds when a `--stop` last found nothing
+//!   to stop (so a `--start` it overtook starts nothing).
 //!
 //! This module does not decide what is committed: that goes through
 //! [`crate::capture_commit::commit_capture`] like every other flow.
@@ -28,7 +29,7 @@ mod pipeline;
 mod tests;
 mod worker;
 
-pub use launcher::run_toggle;
+pub use launcher::{ToggleIntent, ToggleRequest, run_toggle};
 pub use worker::{WorkerRun, run_capture_worker};
 
 use std::fs;
@@ -37,7 +38,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::process::is_valid_signal_pid;
+use crate::process::{is_valid_signal_pid, process_is_alive};
 use crate::state::{
     Durability, FileAccess, ensure_private_dir, try_acquire_exclusive_lock, write_file_atomic_with,
 };
@@ -150,6 +151,45 @@ pub fn is_capture_lock_held(lock_file: &Path) -> bool {
     matches!(try_acquire_exclusive_lock(lock_file), Ok(None))
 }
 
+/// A hotkey recording in progress, as `status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordingNow {
+    /// The capture's project, once the worker has resolved it.
+    pub project: Option<String>,
+    /// When the worker started.
+    pub since: DateTime<Utc>,
+    /// The microphone is open (it can take a moment after the start).
+    pub mic_open: bool,
+}
+
+impl RecordingNow {
+    /// The `recording` object of `status --json`: `{"active": false}` when nothing records.
+    pub(crate) fn json(now: Option<&Self>) -> serde_json::Value {
+        match now {
+            None => serde_json::json!({ "active": false }),
+            Some(rec) => serde_json::json!({
+                "active": true,
+                "project": rec.project,
+                "since": rec.since.to_rfc3339(),
+                "mic_open": rec.mic_open,
+            }),
+        }
+    }
+}
+
+/// The hotkey recording in progress: the record a live worker published in `capture.lock`
+/// (written as it takes the lock, cleared as soon as its recording stops). Read only, and it
+/// never tries the lock itself, so polling `status` cannot make a starting worker believe
+/// another one is recording.
+pub(crate) fn current_recording(state_dir: &Path) -> Option<RecordingNow> {
+    let rec = inspect_lock_payload(&default_lock_file(state_dir), process_is_alive)?;
+    Some(RecordingNow {
+        project: rec.project,
+        since: rec.started_at,
+        mic_open: rec.mic_open,
+    })
+}
+
 /// The global flags `toggle` passes on to the capture it starts.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorkerCapture<'a> {
@@ -158,4 +198,7 @@ pub struct WorkerCapture<'a> {
     /// `--allow-fallback`: commit the raw words as one task when the LLM cannot structure them,
     /// instead of keeping the capture for `taskvoice retry`.
     pub allow_fallback: bool,
+    /// Queue the capture in the inbox for Review instead of committing it (`--inbox`, or
+    /// `behavior.hotkey_inbox` unless `--no-inbox`).
+    pub inbox: bool,
 }

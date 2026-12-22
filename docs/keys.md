@@ -30,6 +30,16 @@ These screens show progress but no key bar.
 
 <kbd>q</kbd> does not cancel here.
 
+### When the model cannot structure your words
+
+[This question](capture.md#when-the-llm-cannot-structure-a-capture) comes before Review. Keys pressed while the words were being structured do not answer it.
+
+| Key | Action |
+| --- | --- |
+| <kbd>Enter</kbd> | Review the words as one task |
+| <kbd>s</kbd> | Save them for `taskvoice retry` and exit |
+| <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard them |
+
 ## Review
 
 See [an example of Review](capture.md#the-review-screen) for the item labels and how to change an item. The key bar shows only the keys that act on the selected item; a key that does not apply says why in the line above the items.
@@ -154,6 +164,7 @@ With `--plain`, prompts use lines of text. To have that every time, for a screen
 | Screen | What to type |
 | --- | --- |
 | Recording | <kbd>Enter</kbd> stops. There is no pause or discard key. <kbd>Ctrl</kbd>+<kbd>C</kbd> interrupts the process. A non-silent capture can be saved for retry. |
+| The model could not structure your words | <kbd>Enter</kbd> reviews them as one task, `d` discards them, `s` or any other answer saves them for retry. |
 | Review | A numbered list with the same labels and dates as the cards, what a commit saves, and a `Commit? [Y/n/e]` prompt. <kbd>Enter</kbd>, `y` or `yes` commits every item that is not skipped. `e` goes through the items one by one: at `Keep? [Y/n/e]`, <kbd>Enter</kbd> keeps the item, `n` skips it and `e` asks for each of its fields (<kbd>Enter</kbd> keeps a value, `-` clears it, and a date that does not fit is asked for again); then the list and the prompt come back. Any other answer discards the items. |
 | Meeting recording | <kbd>Enter</kbd> finishes. |
 | Today, triage | They print a list without shortcuts. |

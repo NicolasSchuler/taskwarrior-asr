@@ -35,7 +35,7 @@ A capture cannot delete tasks. Deletion requires confirmation in [Today or Triag
 ## Capture from the microphone
 
 1. Open a terminal in your [project](projects.md#how-the-project-is-chosen).
-2. Start recording. The microphone opens immediately and you’ll see a live waveform.
+2. Start recording. The microphone opens immediately and you’ll see a live waveform. Bars turn red only when the input comes close to clipping; move away from the microphone or lower its input level then. A problem with the microphone shows on its own line below.
 
    ```bash
    taskvoice
@@ -49,6 +49,15 @@ A capture cannot delete tasks. Deletion requires confirmation in [Today or Triag
 - If the recording is silent or too short, taskvoice prints "Nothing heard" and saves nothing. See [Troubleshooting](troubleshooting.md).
 - A recording stops on its own after `audio.max_duration_secs` seconds (default 600, or set `0` for no limit) and goes on to Review with a warning. Hotkey captures that hit the limit are committed directly.
 - If the state directory is writable, taskvoice saves the audio there before sending it. This can help you recover a failed capture. See [When something fails](undo-and-retry.md#when-something-fails).
+
+### Stop after silence
+
+Set `audio.stop_after_silence_secs` (for example `3`) to end a recording by itself once you have spoken and then stayed quiet that long; `taskvoice config set audio.stop_after_silence_secs 3` does it. It is off by default, and values below 2 seconds are raised to 2.
+
+- It starts counting only after it heard speech, so thinking before you speak never ends a recording.
+- Quiet means close to your room's own background level, so a soft voice keeps the recording going. In a room about as loud as your voice it never stops by itself.
+- For the last seconds the key hints are replaced by `Stopping in 3s`; speaking again, or pausing with <kbd>Space</kbd>, starts the count over.
+- It applies to `taskvoice`, `record` and the hotkey (which then stops without a second press). Spoken `ask` questions and meetings ignore it.
 
 ## Capture typed or piped text
 
@@ -69,7 +78,7 @@ taskvoice record --file AUDIO_FILE
 ```
 
 - The whole file is sent in one request, so very long compressed files depend on the server's limits ([Known limitations](troubleshooting.md#known-limitations)).
-- A WAV file in another format, such as 48 kHz stereo, is sent as 16 kHz mono, the format speech-to-text works in, which makes the upload several times smaller. Other formats, and WAV files taskvoice cannot read, are sent as they are.
+- A WAV file in another format, such as 48 kHz stereo, is sent as 16 kHz mono, the format speech-to-text works in, which makes the upload several times smaller. Other formats, and WAV files taskvoice cannot read, are sent as they are. A WAV file longer than two hours (by its header) is refused rather than converted or sent; use `taskvoice meeting --file`, which transcribes it in chunks.
 - The file is not copied. If transcription fails, run the command again with the same file.
 - Re-recording (<kbd>r</kbd>) is not available in Review.
 
@@ -192,16 +201,25 @@ The result is an ordinary change to #12, so the receipt and [`taskvoice undo`](u
 
 ### When the LLM cannot structure a capture
 
-The LLM may be unreachable, reject your API key or time out. Its reply may also stay unusable after one repair request. Then Review offers the **entire transcript as one task**, with one line saying why:
+The LLM may be unreachable, reject your API key or time out. Its reply may also stay unusable after one repair request. Then taskvoice shows your words and asks what to do with them:
 
 ```text
-⚠ LLM unreachable (127.0.0.1:8080): kept your words as one task · [e] edit
-    ↳ taskvoice doctor checks the LLM server and says what to change
+⚠ LLM unreachable (127.0.0.1:8080): your words are not structured
+Enter review as one task · s save for later · Esc discard
 ```
 
-The line beneath names what usually fixes it. For an unusable reply that is `llm.response_format = "json_schema"` and `llm.disable_thinking = true` (those not yet set); for a timeout, thinking off or a longer `llm.timeout_secs`.
+- <kbd>s</kbd> keeps the words for `taskvoice retry` (stage `llm`) and exits with code 1. Retry starts again at structuring once the model answers, without recording or transcribing again. Closing the terminal at this question does the same.
+- <kbd>Esc</kbd> discards them.
+- <kbd>Enter</kbd> opens Review with the **entire transcript as one task**, with one line saying why and one beneath it naming what usually fixes it:
 
-Press <kbd>e</kbd> to fix the draft, keep it as it is or discard it. No copy waits in `retry` for this fallback. The item counts as unreviewed for the [inbox tag](#captures-without-review), even if you confirm it. Its receipt says `saved word for word`. See [Troubleshooting](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
+  ```text
+  ⚠ LLM unreachable (127.0.0.1:8080): kept your words as one task · [e] edit
+      ↳ taskvoice doctor checks the LLM server and says what to change
+  ```
+
+  For an unusable reply the line beneath names `llm.response_format = "json_schema"` and `llm.disable_thinking = true` (those not yet set); for a timeout, thinking off or a longer `llm.timeout_secs`. Press <kbd>e</kbd> to fix the draft, keep it as it is or discard it. No copy waits in `retry` once you discard it here.
+
+With `--plain` the question is a line: an empty answer reviews, `d` discards, `s` (or anything else) saves for later. The item counts as unreviewed for the [inbox tag](#captures-without-review), even if you confirm it. Its receipt says `saved word for word`. See [Troubleshooting](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
 
 Nobody reviews a capture made with `--yes` or the [global hotkey](integrations.md#global-hotkey), so taskvoice writes nothing to Taskwarrior then. It keeps your words for `taskvoice retry` (stage `llm`) and exits with code 1. The error names the saved file, and the hotkey sends a notification. An unusable reply is handled the same way: an unattended capture writes only items that the LLM structured or that a person confirmed. Add `--allow-fallback` to save the words as one task anyway, as earlier versions did.
 
@@ -231,6 +249,29 @@ task +inbox list
 ```
 
 [Preview undo](undo-and-retry.md#preview-and-undo) before reversing an automatic write. Undo follows the most recent recorded batch across all projects.
+
+## Review captures later: the inbox
+
+The inbox holds captures that nothing has written to Taskwarrior yet, until you review them. The [global hotkey](integrations.md#global-hotkey) puts captures there in inbox mode: set `behavior.hotkey_inbox = true` in your config file, or press `taskvoice toggle --inbox` for one capture (`--no-inbox` overrides the setting the other way). The hotkey still records, transcribes and asks the model, then queues the proposals, a spoken "done" included. The notification says how many proposals for which project wait. If the model is unavailable, the words wait unstructured, and opening them asks the model then. [`taskvoice import DIR`](integrations.md#import-recordings-from-a-synced-folder) queues recordings from a folder, such as your phone's synced voice memos, the same way: transcribed, not structured yet.
+
+List what waits, oldest first, with when it was said, the project, where it came from and the start of the words:
+
+```bash
+taskvoice inbox --list
+```
+
+```text
+◆ Inbox: 2 captures wait for review
+  20261222-091500-000-0ddd92  09:15 · proj:paper · hotkey · 1 proposal
+      the ablation run is done
+  20261222-093000-000-4b1a07  09:30 · proj:paper · hotkey · not structured yet
+      email the reviewers about the camera-ready deadline
+  `taskvoice inbox` opens the oldest, `taskvoice inbox NAME` a given one
+```
+
+`taskvoice inbox` opens the oldest capture in [Review](#the-review-screen), in the project and directory it was made in, with relative dates such as "tomorrow" counted from when you spoke. The rest keep waiting. If a task a proposal acts on was edited, completed or deleted since you spoke, a warning above the proposals names it by number. Confirming writes the capture and removes it from the inbox; discarding Review, or closing the terminal, leaves it there. `taskvoice inbox NAME --drop` discards one (without a name it asks first).
+
+The inbox opens only in Review: it needs a terminal and refuses `--yes`. Only one inbox or `retry` opens a capture at a time; a second one waits. `taskvoice status` counts the captures waiting. The inbox is not the [inbox tag](#captures-without-review), which marks tasks that reached Taskwarrior without Review.
 
 ## Remember corrected spellings
 
