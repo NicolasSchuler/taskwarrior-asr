@@ -490,17 +490,21 @@ fn meetings_saved_by_0_1_1_list_and_show_and_a_damaged_one_is_named() {
 /// A chunk's index and the prompt it was sent with.
 type ChunkRequest = (usize, Option<String>);
 
-/// A speech-to-text server on a loopback port that answers each chunk after a delay of its own,
-/// so replies arrive out of order. It records every request (chunk index and prompt) and the
-/// most requests it held at once.
+/// A speech-to-text server on a loopback port that holds each reply until a condition on the
+/// requests received so far, so the order of the replies does not depend on the computer's speed.
+/// It records every request (chunk index and prompt) and the most requests it held at once.
 struct ChunkServer {
     url: String,
     requests: std::sync::Arc<std::sync::Mutex<Vec<ChunkRequest>>>,
     peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// `answer(chunk, attempt)` gives the HTTP status and the delay in milliseconds.
-fn chunk_server(answer: fn(usize, usize) -> (u16, u64)) -> ChunkServer {
+/// `status(chunk, attempt)` gives the HTTP status. The reply waits until
+/// `ready(chunk, attempt, received)` holds, where `received` is the chunk of every request so far.
+fn chunk_server(
+    status: fn(usize, usize) -> u16,
+    ready: fn(usize, usize, &[usize]) -> bool,
+) -> ChunkServer {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -544,8 +548,11 @@ fn chunk_server(answer: fn(usize, usize) -> (u16, u64)) -> ChunkServer {
                     log.push((chunk, prompt));
                     log.iter().filter(|(c, _)| *c == chunk).count()
                 };
-                let (status, delay) = answer(chunk, attempt);
-                std::thread::sleep(std::time::Duration::from_millis(delay));
+                support::wait::wait_until(&format!("the reply to chunk {chunk}"), || {
+                    let received: Vec<_> = log.lock().unwrap().iter().map(|(c, _)| *c).collect();
+                    ready(chunk, attempt, &received)
+                });
+                let status = status(chunk, attempt);
                 active.fetch_sub(1, Ordering::SeqCst);
                 let reply = json!({ "text": format!("words of chunk {chunk} end.") }).to_string();
                 let _ = write!(
@@ -579,13 +586,25 @@ fn six_part_wav() -> Vec<u8> {
 async fn file_chunks_go_out_in_parallel_and_keep_their_order_hints_and_retries() {
     let llm = MockServer::start().await;
     return_todo(&llm).await;
-    // Chunk 2 fails once with 503 (retried), chunk 4 is refused (400, kept for reprocess); the
-    // delays make later chunks answer before earlier ones.
-    let server = chunk_server(|chunk, attempt| match (chunk, attempt) {
-        (2, 1) => (503, 50),
-        (4, 1) => (400, 50),
-        _ => (200, [600, 50, 300, 50, 200, 50][chunk.min(5)]),
-    });
+    // Chunk 2 fails once with 503 (retried), chunk 4 is refused (400, kept for reprocess).
+    let server = chunk_server(
+        |chunk, attempt| match (chunk, attempt) {
+            (2, 1) => 503,
+            (4, 1) => 400,
+            _ => 200,
+        },
+        // Nothing is answered before three requests are there at once. From then on later chunks
+        // answer before earlier ones: chunk 2 when chunk 5 has been sent, and chunk 0 when chunk
+        // 2 was sent again.
+        |chunk, attempt, received| {
+            let times = |chunk| received.iter().filter(|&&c| c == chunk).count();
+            match (chunk, attempt) {
+                (0, _) => times(2) == 2,
+                (2, 1) => times(5) > 0,
+                _ => received.len() >= 3,
+            }
+        },
+    );
     let env = IsolatedEnv::new(&server.url, &format!("{}/v1", llm.uri()));
     let wav = env.repo.join("call.wav");
     fs::write(&wav, six_part_wav()).unwrap();
@@ -620,7 +639,7 @@ async fn file_chunks_go_out_in_parallel_and_keep_their_order_hints_and_retries()
     );
 
     let peak = server.peak.load(std::sync::atomic::Ordering::SeqCst);
-    assert!((2..=3).contains(&peak), "{peak} requests at once");
+    assert_eq!(peak, 3, "requests at once");
     let requests = server.requests.lock().unwrap().clone();
     let mut sent: Vec<usize> = requests.iter().map(|(c, _)| *c).collect();
     sent.sort_unstable();
