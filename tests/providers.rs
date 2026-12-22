@@ -168,3 +168,238 @@ async fn files_the_converter_does_not_handle_are_uploaded_byte_for_byte() {
         );
     }
 }
+
+/// The text fields of a multipart request, in order, as `(name, value)`.
+fn form_fields(request: &Request) -> Vec<(String, String)> {
+    let content_type = request.headers["content-type"].to_str().unwrap();
+    let boundary = content_type.split("boundary=").nth(1).unwrap();
+    let body = String::from_utf8_lossy(&request.body);
+    body.split(&format!("--{boundary}"))
+        .filter_map(|part| {
+            let (head, value) = part.split_once("\r\n\r\n")?;
+            if head.contains("filename=") {
+                return None;
+            }
+            let name = head.split("name=\"").nth(1)?.split('"').next()?;
+            Some((name.to_string(), value.trim_end_matches("\r\n").to_string()))
+        })
+        .collect()
+}
+
+fn config(env: &IsolatedEnv, args: &[&str]) -> std::process::Output {
+    let out = env.cmd().arg("config").args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "config {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[tokio::test]
+async fn pass_through_fields_reach_the_servers_without_replacing_what_taskvoice_sends() {
+    if !task_installed() {
+        return;
+    }
+    let (asr, llm, env) = servers().await;
+    mock_transcript(&asr, "Benchmark RoPE").await;
+    mock_structuring(&llm, ONE_TODO).await;
+    config(&env, &["set", "asr.send_prompt", "off"]);
+    config(
+        &env,
+        &["set", "asr.extra_fields.languages[]", r#"["en", "de"]"#],
+    );
+    config(&env, &["set", "asr.extra_fields.temperature", "0.2"]);
+    config(&env, &["set", "asr.extra_fields.prompt", "my own prompt"]);
+    config(&env, &["set", "llm.extra_body.top_p", "0.5"]);
+    config(&env, &["set", "llm.extra_body.temperature", "0.9"]);
+    config(
+        &env,
+        &["set", "llm.extra_body.provider", "{ order = [\"a\"] }"],
+    );
+    // Reserved fields cannot be set from the command line, and a hand-edited one is not sent.
+    let refused = env
+        .cmd()
+        .args(["config", "set", "llm.extra_body.model", "other-model"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let file = fs::read_to_string(&env.config_path).unwrap();
+    let edited = file.replace(
+        "provider = { order = [\"a\"] }\n",
+        "provider = { order = [\"a\"] }\nmodel = \"other-model\"\n",
+    );
+    assert_ne!(edited, file, "{file}");
+    fs::write(&env.config_path, &edited).unwrap();
+    let listed = config(&env, &["get", "llm.extra_body"]);
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(
+        stderr.contains("`llm.extra_body.model` is not sent: taskvoice sets this field itself")
+            && !stderr.contains("other-model"),
+        "{stderr}"
+    );
+
+    let wav = env.repo.join("memo.wav");
+    fs::write(&wav, tone_wav(16_000, 1, 0.5)).unwrap();
+    capture_file(&env, &wav);
+
+    let [upload] = received(&asr, "/v1/audio/transcriptions")
+        .await
+        .try_into()
+        .unwrap();
+    let fields = form_fields(&upload);
+    let named = |name: &str| -> Vec<&str> {
+        fields
+            .iter()
+            .filter(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+    assert_eq!(named("model"), ["whisper-large-v3"]);
+    assert_eq!(named("languages[]"), ["en", "de"]);
+    assert_eq!(named("temperature"), ["0.2"]);
+    // With the vocabulary prompt off, the table's own prompt is sent instead.
+    assert_eq!(named("prompt"), ["my own prompt"]);
+    assert!(named("language").is_empty());
+
+    let [chat] = received(&llm, "/v1/chat/completions")
+        .await
+        .try_into()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&chat.body).unwrap();
+    assert_eq!(body["model"], "qwen3");
+    assert_eq!(body["top_p"], 0.5);
+    assert_eq!(body["provider"], json!({ "order": ["a"] }));
+    assert!(
+        (body["temperature"].as_f64().unwrap() - 0.1).abs() < 1e-6,
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn by_default_the_vocabulary_prompt_is_sent_and_no_other_field() {
+    if !task_installed() {
+        return;
+    }
+    let (asr, llm, env) = servers().await;
+    mock_transcript(&asr, "Benchmark RoPE").await;
+    mock_structuring(&llm, ONE_TODO).await;
+    // A repository cannot add pass-through fields: its file has no server tables.
+    let repo_file = env.repo.join(".taskvoice.toml");
+    let mut repo = fs::read_to_string(&repo_file).unwrap();
+    repo.push_str(
+        "\n[asr.extra_fields]\nrepo_field = \"x\"\n\n[llm.extra_body]\nrepo_field = \"x\"\n",
+    );
+    fs::write(&repo_file, repo).unwrap();
+
+    let wav = env.repo.join("memo.wav");
+    fs::write(&wav, tone_wav(16_000, 1, 0.5)).unwrap();
+    capture_file(&env, &wav);
+
+    let [upload] = received(&asr, "/v1/audio/transcriptions")
+        .await
+        .try_into()
+        .unwrap();
+    let names: Vec<String> = form_fields(&upload)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["model", "prompt"]);
+    let [chat] = received(&llm, "/v1/chat/completions")
+        .await
+        .try_into()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&chat.body).unwrap();
+    let mut keys: Vec<&str> = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["messages", "model", "temperature"]);
+}
+
+#[test]
+fn config_names_pass_through_fields_but_never_shows_their_values() {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let secret = "sk-proj-zzzSECRETzzz";
+    let set = config(&env, &["set", "llm.extra_body.api_hint", secret]);
+    let all = config(&env, &["get"]);
+    let one = config(&env, &["get", "llm.extra_body.api_hint"]);
+    let json = config(&env, &["--json", "get"]);
+    for out in [&set, &all, &one, &json] {
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!shown.contains("SECRET"), "{shown}");
+    }
+    assert!(
+        String::from_utf8_lossy(&all.stdout).contains("llm.extra_body = api_hint (values hidden)")
+    );
+    assert_eq!(String::from_utf8_lossy(&one.stdout).trim(), "(set, hidden)");
+    let refused = env
+        .cmd()
+        .args([
+            "config",
+            "set",
+            "asr.extra_fields.nested",
+            "{ key = \"SECRET\" }",
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("SECRET"));
+
+    let file = fs::read_to_string(&env.config_path).unwrap();
+    assert!(
+        file.contains("[llm.extra_body]\napi_hint = \"sk-proj-zzzSECRETzzz\""),
+        "{file}"
+    );
+    config(&env, &["unset", "llm.extra_body.api_hint"]);
+    let file = fs::read_to_string(&env.config_path).unwrap();
+    assert!(
+        !file.contains("extra_body") && !file.contains("SECRET"),
+        "{file}"
+    );
+    assert!(file.contains("model = \"qwen3\""), "{file}");
+}
+
+#[tokio::test]
+async fn a_server_error_never_repeats_a_pass_through_value() {
+    if !task_installed() {
+        return;
+    }
+    let (_asr, llm, env) = servers().await;
+    let secret = "zzzPASSEDzzz";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_string(format!("{{\"error\":\"unknown field top_k={secret}\"}}")),
+        )
+        .mount(&llm)
+        .await;
+    config(&env, &["set", "llm.extra_body.top_k", secret]);
+    let out = env
+        .cmd()
+        .args(["text", "Benchmark RoPE", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!shown.contains(secret), "{shown}");
+    let perf = fs::read_to_string(env.state_dir.join("perf.jsonl")).unwrap_or_default();
+    assert!(!perf.contains(secret));
+    let [chat] = received(&llm, "/v1/chat/completions")
+        .await
+        .try_into()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&chat.body).contains(secret));
+}

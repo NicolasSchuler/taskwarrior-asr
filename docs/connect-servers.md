@@ -90,7 +90,7 @@ model = "LLM_MODEL"
 
 > **Cloud service.** This configuration sends audio, text and task context to OpenAI. The project has not tested it. Check the [current models](https://developers.openai.com/api/docs/models) and [deprecations](https://developers.openai.com/api/docs/deprecations) before choosing IDs.
 
-1. Choose `ASR_MODEL` for [file transcription](https://developers.openai.com/api/docs/guides/speech-to-text) and `LLM_MODEL` for [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). The chat model must accept `temperature` and return JSON when prompted. Leave `asr.language` unset for models such as `gpt-transcribe` that take `languages` instead.
+1. Choose `ASR_MODEL` for [file transcription](https://developers.openai.com/api/docs/guides/speech-to-text) and `LLM_MODEL` for [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). The chat model must accept `temperature` and return JSON when prompted. Leave `asr.language` unset for models such as `gpt-transcribe` that take `languages` instead, and send those with [`asr.extra_fields`](#server-options-without-a-setting).
 
 2. Edit the corresponding sections of your config. Replace both model IDs and [clear any credentials from other servers](configuration.md#api-keys).
 
@@ -173,9 +173,32 @@ A slow model can also run into `llm.timeout_secs`. See [Troubleshooting](trouble
 ## Language and vocabulary
 
 - `asr.language` is a language hint such as `"en"` or `"de"`. Leave it unset to let the server detect the language. `taskvoice init` asks for it.
-- `vocabulary` (at the top of the config file) lists names and jargon, for example `vocabulary = ["Taskwarrior", "LoRA"]`. taskvoice sends the terms to the speech-to-text server as a prompt and to the LLM. Some speech-to-text models ignore the prompt.
+- `vocabulary` (at the top of the config file) lists names and jargon, for example `vocabulary = ["Taskwarrior", "LoRA"]`. taskvoice sends the terms to the speech-to-text server as a prompt and to the LLM. Some speech-to-text models ignore the prompt, and some servers refuse it: `asr.send_prompt = false` leaves it out.
 - A repository can add its own terms. See [Per-repository settings](projects.md#per-repository-settings).
 - Longer recordings automatically get more time. `asr.timeout_secs` sets the base timeout.
+
+## Server options without a setting
+
+Some servers take options taskvoice has no setting for, such as a list of languages or sampling settings. Add them to `[asr.extra_fields]` (form fields of every transcription request) or `[llm.extra_body]` (top-level fields of every chat request) in your own config file.
+
+```toml
+[asr]
+send_prompt = false                     # for a server that refuses `prompt`
+
+[asr.extra_fields]
+"languages[]" = ["en", "de"]            # OpenAI gpt-transcribe: sends languages[] twice
+context_bias = ["Taskwarrior", "LoRA"]  # Mistral: words to favour
+
+[llm.extra_body]
+top_p = 0.9
+```
+
+- A list is sent as one form field per item. Quote a name that holds brackets.
+- A field taskvoice sends itself wins: the model, the file or messages, and `stream` are never replaced, and `language`, `prompt`, `temperature` or `reasoning_effort` from the table count only when taskvoice does not send them. Leave `asr.language` unset and turn `asr.send_prompt` off to send your own.
+- A speech-to-text field takes text, a number, `true`/`false` or a list of them. A chat field takes any TOML value, including tables.
+- `taskvoice config set asr.extra_fields.NAME VALUE` reads the value as TOML (`0.2`, `true`, `'["en", "de"]'`, `'"42"'` for text that looks like a number) and otherwise as text. `taskvoice config unset llm.extra_body.NAME` removes one field.
+- The values may hold anything, so `taskvoice config get` shows only the field names, and warnings name the field without its value. A repository's `.taskvoice.toml` and environment variables cannot set these fields.
+- The field names are those of each server's documentation. The examples above follow the OpenAI and Mistral pages of December 2026 and have not been tried against those services.
 
 ## Switch servers or models
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::LlmConfig;
+use crate::config::{LlmConfig, merge_extra_body};
 use crate::http::{
     ConnectFailure, RequestError, RetryPolicy, build_http_client, diagnostic_origin, request,
 };
@@ -179,6 +179,7 @@ impl LlmClient {
                 enable_thinking: false,
             }),
         };
+        let body = self.encode_body(&body)?;
         let deadline = Duration::from_secs(self.config.timeout_secs.max(5));
         let api_key = self.config.resolve_api_key();
         let response = request(
@@ -187,7 +188,13 @@ impl LlmClient {
             api_key.as_deref(),
             self.retry,
             deadline,
-            || Ok(self.http.post(&url).json(&body)),
+            || {
+                Ok(self
+                    .http
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone()))
+            },
         )
         .await
         .map_err(|err| self.request_error(err, &url, deadline))?;
@@ -212,6 +219,20 @@ impl LlmClient {
             .ok_or_else(|| {
                 LlmError::InvalidSchema("LLM returned empty choices or null content".into())
             })
+    }
+
+    /// `body` as JSON, with the fields of `llm.extra_body` added when there are any (without
+    /// them the bytes are exactly the serialized `body`).
+    fn encode_body(&self, body: &impl Serialize) -> Result<Vec<u8>, LlmError> {
+        let failed = |_| LlmError::InvalidSchema("could not encode the chat request".into());
+        if self.config.extra_body.is_empty() {
+            return serde_json::to_vec(body).map_err(failed);
+        }
+        let mut value = serde_json::to_value(body).map_err(failed)?;
+        if let Some(object) = value.as_object_mut() {
+            merge_extra_body(object, &self.config.extra_body);
+        }
+        serde_json::to_vec(&value).map_err(failed)
     }
 
     pub(super) async fn complete(

@@ -17,7 +17,7 @@ use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::config::AsrConfig;
+use crate::config::{AsrConfig, extra_form_fields};
 use crate::http::{
     ConnectFailure, RequestError, RetryPolicy, attempts_note, diagnostic_origin, request,
 };
@@ -309,7 +309,12 @@ impl AsrClient {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+        let prompt = prompt
+            .map(str::trim)
+            .filter(|s| self.config.send_prompt && !s.is_empty());
+        let mut sent = vec!["file", "model"];
+        sent.extend(language.map(|_| "language"));
+        sent.extend(prompt.map(|_| "prompt"));
         let api_key = self.config.resolve_api_key();
         let response = request(
             &url,
@@ -330,6 +335,9 @@ impl AsrClient {
                 }
                 if let Some(prompt) = prompt {
                     form = form.text("prompt", prompt.to_string());
+                }
+                for (field, value) in extra_form_fields(&self.config.extra_fields, &sent) {
+                    form = form.text(field.to_owned(), value);
                 }
                 Ok(self.http.post(&url).multipart(form))
             },
@@ -531,6 +539,7 @@ mod tests {
             model: "whisper-large-v3".into(),
             timeout_secs: 10,
             language: Some("en".into()),
+            ..AsrConfig::default()
         };
         let client = AsrClient::new(cfg).unwrap();
         let vocab = vec!["FlashAttention".into(), "RoPE".into()];
@@ -558,6 +567,7 @@ mod tests {
             model: "whisper-1".into(),
             timeout_secs: 10,
             language: None,
+            ..AsrConfig::default()
         };
         let client = AsrClient::new(cfg).unwrap();
         let err = client

@@ -24,6 +24,12 @@ model = "whisper-large-v3"
 timeout_secs = 60
 # Language hint (for example "en" or "de"); unset lets the server detect the language.
 # language = "en"
+# Send the vocabulary as the `prompt` form field; turn off for a server that refuses it (Mistral).
+send_prompt = true
+# Extra form fields for server options taskvoice has no setting for; a list repeats the field.
+# Fields taskvoice sends itself win, and `config get` never shows the values.
+# See docs/connect-servers.md.
+# extra_fields = { "languages[]" = ["en"] }
 
 [llm]
 # OpenAI-compatible base URL; taskvoice POSTs to <base_url>/chat/completions.
@@ -42,6 +48,9 @@ timeout_secs = 45
 disable_thinking = false
 # Standing instructions added to every structuring and meeting pass.
 # instructions = "Keep task descriptions concise and tag GPU experiments with +gpu"
+# Extra top-level fields of every chat request, for server options taskvoice has no setting for.
+# Fields taskvoice sets itself win, and `config get` never shows the values.
+# extra_body = { top_p = 0.9 }
 
 [audio]
 # Input device name; unset uses the system default input.
