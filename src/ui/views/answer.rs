@@ -1,6 +1,6 @@
 //! `taskvoice ask`: the thinking spinner and the lightly styled Markdown answer.
 
-use super::text::{spinner_glyph, truncate_chars};
+use super::text::{display_width, fit_width, spinner_glyph};
 use super::{Progress, RenderEnv};
 use crate::ui::{sanitize_display_text, style};
 
@@ -17,22 +17,41 @@ pub fn render_thinking_frame(
         elapsed,
     } = progress;
     let RenderEnv {
-        color, animations, ..
+        width,
+        color,
+        animations,
+        ..
     } = env;
     let spin = style::cyan_bold(color, spinner_glyph(tick, animations));
     let secs = format!("{:.1}s", elapsed.as_secs_f64());
     let safe_q = sanitize_display_text(question);
     let safe_model = sanitize_display_text(model);
     let safe_scope = sanitize_display_text(scope);
+    let room = width.saturating_sub(2);
     let q_line = format!(
         "  {}",
-        style::dim(color, &format!("? {}", truncate_chars(&safe_q, 100)))
+        style::dim(color, &fit_width(&format!("? {safe_q}"), room))
     );
-    let status = format!(
-        "  {spin} {}  {}",
-        style::muted(color, &format!("Querying {safe_model} · {secs}")),
-        style::purple(color, &format!("[{safe_scope}]"))
-    );
+    // Narrow: the scope goes first, then the model name.
+    let querying = format!("Querying {safe_model} · {secs}");
+    let scope_badge = format!("[{safe_scope}]");
+    let status = if display_width(&format!("  · {querying}  {scope_badge}")) <= width {
+        format!(
+            "  {spin} {}  {}",
+            style::muted(color, &querying),
+            style::purple(color, &scope_badge)
+        )
+    } else if display_width(&format!("  · {querying}")) <= width {
+        format!("  {spin} {}", style::muted(color, &querying))
+    } else {
+        format!(
+            "  {spin} {}",
+            style::muted(
+                color,
+                &fit_width(&format!("Querying · {secs}"), room.saturating_sub(2))
+            )
+        )
+    };
     vec![q_line, status]
 }
 

@@ -4,14 +4,12 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
-
 use super::hints::{
     ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_key_hints,
     fit_notice,
 };
 use super::stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
-use super::text::{display_width, fit_width, format_mm_ss_t, truncate_chars};
+use super::text::{Run, display_width, fit_width, flow, format_mm_ss_t, plain, quote_rows};
 use super::{Progress, RenderEnv};
 use crate::domain::CommittedKind;
 use crate::history::CommittedItem;
@@ -199,7 +197,7 @@ pub fn render_transcribing_frame(
     vec![header, progress.row("Transcribing", env)]
 }
 
-/// Structuring progress frame: the transcript (first 120 characters, dimmed) above the spinner.
+/// Structuring progress frame: the transcript (at most two rows, dimmed) above the spinner.
 /// `audio_stages` shows the recording and transcription stages in the header.
 pub fn render_structuring_frame(
     progress: Progress<'_>,
@@ -217,19 +215,23 @@ pub fn render_structuring_frame(
         env,
     );
     let safe_raw = sanitize_display_text(transcript.trim());
-    let quoted = format!("“{}”", truncate_chars(&safe_raw, 120));
-    let transcript_line = format!("  {}", style::dim(color, &quoted));
-    vec![header, transcript_line, progress.row("Structuring", env)]
+    let mut rows = vec![header];
+    rows.extend(quote_rows(&safe_raw, 2, env.width, color));
+    rows.push(progress.row("Structuring", env));
+    rows
 }
 
-/// Compact permanent scrollback receipt printed after transient chrome is cleared.
+/// Compact permanent scrollback receipt printed after transient chrome is cleared. Long rows
+/// wrap under their own text at `env.width` (see [`RenderEnv::stdout`]).
 pub fn render_permanent_receipt(
     committed: &[CommittedItem],
     finding_tag: &str,
     perf_badge: Option<&str>,
-    now: DateTime<Local>,
-    color: bool,
+    env: RenderEnv,
 ) -> String {
+    let RenderEnv {
+        now, width, color, ..
+    } = env;
     let mut out = Vec::new();
     for item in committed {
         let id_str = item
@@ -253,42 +255,38 @@ pub fn render_permanent_receipt(
             CommittedKind::Delete => style::amber(color, &format!("✗ deleted {id_str}")),
         };
 
-        let mut suffix = Vec::new();
+        let mut suffix: Vec<(String, Paint)> = Vec::new();
         if let Some(proj) = &item.project {
-            suffix.push(style::purple(
-                color,
-                &format!("proj:{}", sanitize_display_text(proj)),
+            suffix.push((
+                format!("proj:{}", sanitize_display_text(proj)),
+                style::purple,
             ));
         }
         if let Some(due) = &item.due {
-            suffix.push(style::cyan(
-                color,
-                &format!("due:{}", sanitize_display_text(&format_due_pill(due, now))),
-            ));
+            let pill = sanitize_display_text(&format_due_pill(due, now));
+            suffix.push((format!("due:{pill}"), style::cyan));
         }
         if let Some(wait) = &item.wait {
-            suffix.push(style::amber(
-                color,
-                &format!(
-                    "wait:{}",
-                    sanitize_display_text(&format_due_pill(wait, now))
-                ),
-            ));
+            let pill = sanitize_display_text(&format_due_pill(wait, now));
+            suffix.push((format!("wait:{pill}"), style::amber));
         }
         if let Some(prio) = item.priority {
-            suffix.push(style::muted(color, &format!("P:{}", prio.as_str())));
+            suffix.push((format!("P:{}", prio.as_str()), style::muted));
         }
 
         let safe_desc = sanitize_display_text(&item.description);
-        if suffix.is_empty() {
-            out.push(format!("{mark}  {safe_desc}"));
-        } else {
-            out.push(format!("{mark}  {safe_desc}  {}", suffix.join("  ")));
-        }
+        let lead = format!("{mark}  ");
+        let mut runs = vec![Run::words(&safe_desc, plain).gap(0)];
+        runs.extend(suffix.iter().map(|(text, paint)| Run::pill(text, *paint)));
+        out.extend(flow(&lead, &runs, display_width(&lead), width, color));
         if let Some(warn) = &item.warning {
-            out.push(format!(
-                "  {}",
-                style::amber(color, &format!("⚠ {}", sanitize_display_text(warn)))
+            let warn = sanitize_display_text(warn);
+            out.extend(flow(
+                &format!("  {}", style::amber(color, "⚠ ")),
+                &[Run::words(&warn, style::amber).gap(0)],
+                4,
+                width,
+                color,
             ));
         }
     }

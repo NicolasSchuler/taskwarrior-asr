@@ -40,9 +40,10 @@ pub use review::{
     CardView, ReviewTargetInfo, ReviewViewState, render_review_selection, review_visible_cards,
 };
 pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
-#[cfg(test)]
-pub(crate) use text::display_width;
-pub(crate) use text::{highlight_matches, spinner_glyph, truncate_chars, wrap_words};
+pub(crate) use text::{
+    Run, display_width, fit_width, flow, highlight_matches, plain, spinner_glyph, truncate_chars,
+    wrap_words,
+};
 
 use std::time::Duration;
 
@@ -75,6 +76,22 @@ impl RenderEnv {
     /// Like [`RenderEnv::new`], at the terminal's current width.
     pub fn current(ui: UiContext) -> Self {
         Self::new(ui, ui.current_width())
+    }
+
+    /// A frame for a command's output on stdout, drawn now in stdout's colours. Long rows wrap
+    /// at the terminal's width only when stdout is the interactive terminal; printed to a pipe,
+    /// a file or with `--plain`, every row stays whole so scripts see one line per item.
+    pub fn stdout(ui: UiContext) -> Self {
+        Self {
+            now: Local::now(),
+            width: if ui.interactive_lists {
+                ui.current_width()
+            } else {
+                usize::MAX
+            },
+            color: ui.stdout_color,
+            animations: false,
+        }
     }
 
     /// A frame drawn now without colour or animations, for tests.

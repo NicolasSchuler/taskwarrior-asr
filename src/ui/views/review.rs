@@ -6,12 +6,18 @@ use chrono::{DateTime, Local};
 use super::RenderEnv;
 use super::capture::{PipelineStage, render_header};
 use super::hints::{ESSENTIAL, KeyHint, REVIEW_DISCARD_NOTICE, fit_key_hints, fit_notice};
-use super::text::{truncate_chars, viewport_window};
+use super::stepper::Paint;
+use super::text::{Run, flow, quote_rows, viewport_window};
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
 use crate::planning::plan_batch;
 use crate::taskwarrior::{format_dated_due_pill, preview_operation};
 use crate::ui::renderer::SelectionFrame;
 use crate::ui::{sanitize_display_text, style};
+
+/// Where a card's text starts, after the pointer and the kind badge; its rows wrap back to here.
+const CARD_INDENT: usize = 13;
+/// The most rows the transcript above the cards takes.
+const TRANSCRIPT_ROWS: usize = 2;
 
 /// Resolved display metadata for an existing task targeted by a Review card (`Complete`,
 /// `Update`, `Annotate`, `Start`, `Stop`). Keeps Review human-readable without mutating the
@@ -157,8 +163,7 @@ pub fn render_review_selection(
 
     if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
         let safe_raw = sanitize_display_text(raw.trim());
-        let quoted = format!("“{}”", truncate_chars(&safe_raw, 110));
-        lines.push(format!("  {}", style::dim(color, &quoted)));
+        lines.extend(quote_rows(&safe_raw, TRANSCRIPT_ROWS, width, color));
     }
 
     let active: Vec<_> = cards
@@ -239,27 +244,19 @@ pub fn render_review_selection(
         };
 
         let target_info = card.target;
-        let target_prefix = if let Some(info) = target_info {
-            let label = if let Some(id) = info.id {
-                format!("#{id} ")
+        let target_label = if let Some(info) = target_info {
+            if let Some(id) = info.id {
+                format!("#{id}")
             } else if let Some(t) = item
                 .target
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let safe_t = sanitize_display_text(t);
-                let short: String = safe_t.chars().take(8).collect();
-                format!("[{short}] ")
+                let short: String = sanitize_display_text(t).chars().take(8).collect();
+                format!("[{short}]")
             } else {
                 String::new()
-            };
-            if label.is_empty() {
-                String::new()
-            } else if is_skipped {
-                style::dim(color, &label)
-            } else {
-                style::cyan(color, &label)
             }
         } else {
             item.target
@@ -267,16 +264,11 @@ pub fn render_review_selection(
                 .filter(|t| !t.trim().is_empty())
                 .map(|t| {
                     let safe_t = sanitize_display_text(t.trim());
-                    let label = if safe_t.chars().all(|c| c.is_ascii_digit()) {
-                        format!("#{safe_t} ")
+                    if safe_t.chars().all(|c| c.is_ascii_digit()) {
+                        format!("#{safe_t}")
                     } else {
                         let short: String = safe_t.chars().take(8).collect();
-                        format!("[{short}] ")
-                    };
-                    if is_skipped {
-                        style::dim(color, &label)
-                    } else {
-                        style::cyan(color, &label)
+                        format!("[{short}]")
                     }
                 })
                 .unwrap_or_default()
@@ -314,42 +306,51 @@ pub fn render_review_selection(
             (title, None)
         };
 
-        let desc = if is_skipped {
-            style::dim(color, &desc_text)
+        let (label_paint, title_paint): (Paint, Paint) = if is_skipped {
+            (style::dim, style::dim)
         } else {
-            style::white_bold(color, &desc_text)
+            (style::cyan, style::white_bold)
         };
-        lines.push(format!("{pointer} {badge}  {target_prefix}{desc}"));
+        let lead = format!("{pointer} {badge}  ");
+        let title = [
+            Run::pill(&target_label, label_paint).gap(0),
+            Run::words(&desc_text, title_paint),
+        ];
+        lines.extend(flow(&lead, &title, CARD_INDENT, width, color));
 
         if !is_skipped {
+            let pad = " ".repeat(CARD_INDENT);
+            let marked = |mark: &str, text: &str, paint: Paint| {
+                let lead = format!("{pad}{}", paint(color, mark));
+                flow(
+                    &lead,
+                    &[Run::words(text, paint).gap(0)],
+                    CARD_INDENT + 2,
+                    width,
+                    color,
+                )
+            };
             if let Some(detail) = action_detail {
-                lines.push(format!(
-                    "             {}",
-                    style::dim(color, &format!("↳ {detail}"))
-                ));
+                lines.extend(marked("↳ ", &detail, style::dim));
             }
-            let pills = build_metadata_pills(item, commit_opts, now, color);
+            let pills = build_metadata_pills(item, commit_opts, now);
             if !pills.is_empty() {
-                lines.push(format!("             {}", pills.join("  ")));
+                let runs: Vec<Run<'_>> = pills
+                    .iter()
+                    .map(|(text, paint)| Run::pill(text, *paint))
+                    .collect();
+                lines.extend(flow(&pad, &runs, CARD_INDENT, width, color));
             }
 
             if let Some(hint) = card.hint {
-                let safe_hint = sanitize_display_text(hint);
-                lines.push(format!(
-                    "             {}",
-                    style::amber(color, &format!("↳ {safe_hint}"))
-                ));
+                lines.extend(marked("↳ ", &sanitize_display_text(hint), style::amber));
             }
 
             if state.show_raw_commands
                 && let Some((_, operation)) = planned
             {
                 for cmd in preview_operation(operation) {
-                    let safe_cmd = sanitize_display_text(&cmd);
-                    lines.push(format!(
-                        "             {}",
-                        style::dim(color, &format!("$ {safe_cmd}"))
-                    ));
+                    lines.extend(marked("$ ", &sanitize_display_text(&cmd), style::dim));
                 }
             }
         }
@@ -422,8 +423,7 @@ fn build_metadata_pills(
     item: &StructuredItem,
     opts: &CommitOptions,
     now: DateTime<Local>,
-    color: bool,
-) -> Vec<String> {
+) -> Vec<(String, Paint)> {
     let mut pills = Vec::new();
     if item.kind.accepts_project() {
         // A new task without a project goes to the default one; an update leaves it alone.
@@ -433,12 +433,11 @@ fn build_metadata_pills(
             .then_some(opts.default_project.as_deref())
             .flatten());
         match project {
-            Some("") if item.kind.creates_task() => pills.push(style::cyan(color, "proj:global")),
-            Some("") => pills.push(style::cyan(color, "proj:(clear)")),
-            Some(p) => pills.push(style::purple(
-                color,
-                &format!("proj:{}", sanitize_display_text(p)),
-            )),
+            Some("") if item.kind.creates_task() => {
+                pills.push(("proj:global".to_string(), style::cyan as Paint));
+            }
+            Some("") => pills.push(("proj:(clear)".to_string(), style::cyan)),
+            Some(p) => pills.push((format!("proj:{}", sanitize_display_text(p)), style::purple)),
             None => {}
         }
     }
@@ -447,30 +446,26 @@ fn build_metadata_pills(
         && let Some(due) = item.due.as_deref()
     {
         let pill = format_dated_due_pill(due, now);
-        pills.push(style::cyan(
-            color,
-            &format!("due:{}", sanitize_display_text(&pill)),
-        ));
+        pills.push((format!("due:{}", sanitize_display_text(&pill)), style::cyan));
     }
     if item.kind.accepts_schedule()
         && let Some(wait) = item.wait.as_deref()
     {
         let pill = format_dated_due_pill(wait, now);
-        pills.push(style::amber(
-            color,
-            &format!("wait:{}", sanitize_display_text(&pill)),
+        pills.push((
+            format!("wait:{}", sanitize_display_text(&pill)),
+            style::amber,
         ));
     }
     if item.kind.accepts_schedule()
         && let Some(prio) = item.priority
     {
-        let label = format!("P:{}", prio.as_str());
-        let styled = match prio {
-            Priority::H => style::red(color, &label),
-            Priority::M => style::amber(color, &label),
-            Priority::L => style::dim(color, &label),
+        let paint: Paint = match prio {
+            Priority::H => style::red,
+            Priority::M => style::amber,
+            Priority::L => style::dim,
         };
-        pills.push(styled);
+        pills.push((format!("P:{}", prio.as_str()), paint));
     }
 
     // A finding always gets the finding tag, and its FINDING badge already says so.
@@ -500,8 +495,7 @@ fn build_metadata_pills(
         .iter()
         .filter(|tag| Some(tag.as_str()) != shown_by_badge)
     {
-        let safe_tag = sanitize_display_text(tag);
-        pills.push(style::muted(color, &format!("#{safe_tag}")));
+        pills.push((format!("#{}", sanitize_display_text(tag)), style::muted));
     }
     pills
 }

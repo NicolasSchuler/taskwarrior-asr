@@ -323,7 +323,7 @@ impl SummaryRun<'_> {
         renderer.clear()?;
 
         if !mode.json {
-            let card = render_meeting_summary_card(record, &md_path, ui.stdout_color);
+            let card = render_meeting_summary_card(record, &md_path, RenderEnv::stdout(ui));
             guard.without_raw_mode(|| {
                 let mut out = io::stdout().lock();
                 writeln!(out, "{card}").and_then(|()| out.flush())
@@ -467,8 +467,7 @@ impl SummaryRun<'_> {
                             &batch.items,
                             &ctx.finding_tag,
                             Some(&perf_badge),
-                            Local::now(),
-                            ui.stdout_color,
+                            RenderEnv::stdout(ui),
                         );
                         writeln!(io::stdout().lock(), "\n{receipt}")?;
                     }
@@ -609,13 +608,8 @@ impl SummaryRun<'_> {
                 let _ = writeln!(io::stdout().lock(), "{text}");
             }
         } else if !committed.is_empty() {
-            let receipt = render_permanent_receipt(
-                &committed,
-                &ctx.finding_tag,
-                None,
-                Local::now(),
-                ui.stdout_color,
-            );
+            let receipt =
+                render_permanent_receipt(&committed, &ctx.finding_tag, None, RenderEnv::stdout(ui));
             let _ = writeln!(io::stdout().lock(), "\n{receipt}");
         }
 

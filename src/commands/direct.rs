@@ -4,7 +4,6 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
 use anyhow::bail;
-use chrono::Local;
 use serde_json::json;
 
 use crate::application::workspace::{emit_context_warning, sync_markdown_warn};
@@ -21,7 +20,7 @@ use crate::notify::{send_notification, summarize_committed_items};
 use crate::shutdown::termination_requested;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::text::search::{MatchStrength, SearchQuery, TaskMatch, rank_task_matches};
-use crate::ui::views::{highlight_matches, render_permanent_receipt};
+use crate::ui::views::{RenderEnv, highlight_matches, render_permanent_receipt};
 use crate::ui::{UiContext, sanitize_display_text, style};
 
 fn read_text_or_stdin(args_text: &[String], usage_hint: &str) -> anyhow::Result<String> {
@@ -58,13 +57,7 @@ fn finish_change(
     let receipt = if mode.json {
         serde_json::to_string_pretty(&batch.receipt_json()?)?
     } else {
-        render_permanent_receipt(
-            &batch.items,
-            &ctx.finding_tag,
-            None,
-            Local::now(),
-            ui.stdout_color,
-        )
+        render_permanent_receipt(&batch.items, &ctx.finding_tag, None, RenderEnv::stdout(ui))
     };
     writeln!(io::stdout().lock(), "{receipt}")
         .map_err(|error| anyhow::anyhow!("Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."))?;

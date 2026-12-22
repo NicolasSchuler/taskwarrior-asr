@@ -12,11 +12,13 @@ use chrono::Local;
 
 use super::model::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
 use crate::ui::views::{
-    ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, SHORTEST_DISCARD_NOTICE, Step, StepBadge,
-    StepState, fit_key_hints, fit_notice, fit_stepper, render_meter_row, truncate_chars,
+    ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, Run, SHORTEST_DISCARD_NOTICE, Step, StepBadge,
+    StepState, display_width, fit_key_hints, fit_notice, fit_stepper, fit_width, flow, plain,
+    render_meter_row, truncate_chars,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub fn format_hh_mm_ss(d: Duration) -> String {
     let total_secs = d.as_secs();
@@ -153,36 +155,31 @@ pub fn render_meeting_recording_frame(
             count_noun(st.bookmark_count, "bookmark", "bookmarks")
         ));
     }
-    lines.push(format!("  {}", style::muted(color, &stats.join(" · "))));
+    // The live rows keep their height while recording, so long text is cut to the width.
+    let room = width.saturating_sub(2);
+    let row = |paint: Paint, text: &str| format!("  {}", paint(color, &fit_width(text, room)));
+    lines.push(row(style::muted, &stats.join(" · ")));
 
     if let Some(err) = st.last_error {
         let safe = truncate_chars(&sanitize_display_text(err), 92);
-        lines.push(format!(
-            "  {}",
-            style::amber(color, &format!("⚠ ASR retry queued: {safe}"))
-        ));
+        lines.push(row(style::amber, &format!("⚠ ASR retry queued: {safe}")));
     } else if let Some(snippet) = st.last_snippet {
         let safe = truncate_chars(&sanitize_display_text(snippet), 92);
-        lines.push(format!("  {}", style::dim(color, &format!("“{safe}”"))));
+        lines.push(row(style::dim, &format!("“{safe}”")));
     } else if !st.title.trim().is_empty() {
         let safe_title = truncate_chars(&sanitize_display_text(st.title), 80);
-        lines.push(format!("  {}", style::dim(color, &safe_title)));
+        lines.push(row(style::dim, &safe_title));
     }
 
     if let Some(flash) = st.flash_message {
-        lines.push(format!(
-            "  {}",
-            style::cyan(color, &sanitize_display_text(flash))
-        ));
+        lines.push(row(style::cyan, &sanitize_display_text(flash)));
     }
 
     if let Some(draft) = st.bookmark_input {
-        let safe_draft = sanitize_display_text(draft);
-        lines.push(format!(
-            "  {} {}█  {}",
-            style::cyan_bold(color, "★ Bookmark note:"),
-            style::white_bold(color, &safe_draft),
-            style::dim(color, "(Enter save · Esc cancel)")
+        lines.push(render_bookmark_input(
+            &sanitize_display_text(draft),
+            width,
+            color,
         ));
     } else if st.confirm_discard {
         lines.push(fit_notice(&MEETING_DISCARD_NOTICE, width, color));
@@ -203,6 +200,49 @@ pub fn render_meeting_recording_frame(
     }
 
     lines
+}
+
+/// The bookmark note being typed: the label, the end of the draft that fits with the cursor,
+/// and the keys while there is room for them.
+fn render_bookmark_input(draft: &str, width: usize, color: bool) -> String {
+    const KEYS: &str = "(Enter save · Esc cancel)";
+    // The indent, the space after the label and the cursor.
+    let room_after = |label: &str| width.saturating_sub(display_width(label) + 4);
+    let label = if room_after("★ Bookmark note:") >= 12 {
+        "★ Bookmark note:"
+    } else {
+        "★ Note:"
+    };
+    let room = room_after(label);
+    let keys_fit = display_width(draft) + 2 + display_width(KEYS) <= room;
+    let shown = if display_width(draft) <= room {
+        draft.to_string()
+    } else if room == 0 {
+        String::new()
+    } else {
+        // Keep the end the user is typing at, after a `…`.
+        let mut tail: Vec<&str> = Vec::new();
+        let mut used = 1;
+        for cluster in draft.graphemes(true).rev() {
+            let w = display_width(cluster);
+            if used + w > room {
+                break;
+            }
+            used += w;
+            tail.push(cluster);
+        }
+        tail.reverse();
+        format!("…{}", tail.concat())
+    };
+    let mut row = format!(
+        "  {} {}█",
+        style::cyan_bold(color, label),
+        style::white_bold(color, &shown)
+    );
+    if keys_fit {
+        row.push_str(&format!("  {}", style::dim(color, KEYS)));
+    }
+    row
 }
 
 /// Chunked transcription progress frame for `taskvoice meeting`.
@@ -237,14 +277,16 @@ pub fn render_meeting_summarizing_frame(
     vec![header, progress.row(&label, env)]
 }
 
-/// Summary printed to scrollback once a meeting is summarized and saved.
+/// Summary printed to scrollback once a meeting is summarized and saved. Long rows wrap under
+/// their own text at `env.width` (see [`RenderEnv::stdout`]); the saved path stays whole.
 pub fn render_meeting_summary_card(
     record: &MeetingRecord,
     markdown_path: &Path,
-    color: bool,
+    env: RenderEnv,
 ) -> String {
+    let RenderEnv { width, color, .. } = env;
     let mut lines = Vec::new();
-    let safe_title = sanitize_display_text(&record.title);
+    let title = format!("◆ {}", sanitize_display_text(&record.title));
     let mut meta = Vec::new();
     if let Some(dur) = record.duration_secs {
         meta.push(format_human_duration(dur));
@@ -253,34 +295,40 @@ pub fn render_meeting_summary_card(
         meta.push(format!("proj:{}", sanitize_display_text(proj)));
     }
     meta.push(format!("id:{}", record.id));
+    let mut runs = vec![Run::words(&title, style::cyan_bold).gap(0)];
+    runs.extend(meta.iter().map(|m| Run::pill(m, style::dim)));
+    lines.extend(flow("", &runs, 2, width, color));
 
-    lines.push(format!(
-        "{}  {}",
-        style::cyan_bold(color, &format!("◆ {safe_title}")),
-        style::dim(color, &meta.join("  "))
-    ));
-
+    // A row of text after `mark`, wrapping beneath its own start.
+    let marked = |lead: String, indent: usize, text: &str, paint: Paint| {
+        flow(
+            &lead,
+            &[Run::words(text, paint).gap(0)],
+            indent,
+            width,
+            color,
+        )
+    };
     if let Some(ref warn) = record.warning {
-        lines.push(format!(
-            "  {} {}",
-            style::amber(color, "⚠"),
-            style::amber(color, &sanitize_display_text(warn))
-        ));
+        let lead = format!("  {} ", style::amber(color, "⚠"));
+        lines.extend(marked(lead, 4, &sanitize_display_text(warn), style::amber));
     }
 
     if let Some(ref analysis) = record.analysis {
         lines.push(String::new());
-        lines.push(format!("  {}", sanitize_display_text(&analysis.summary)));
+        lines.extend(marked(
+            "  ".to_string(),
+            2,
+            &sanitize_display_text(&analysis.summary),
+            plain,
+        ));
 
         if !analysis.key_decisions.is_empty() {
             lines.push(String::new());
             lines.push(format!("  {}", style::white_bold(color, "Key Decisions")));
             for d in &analysis.key_decisions {
-                lines.push(format!(
-                    "    {} {}",
-                    style::green(color, "•"),
-                    sanitize_display_text(d)
-                ));
+                let lead = format!("    {} ", style::green(color, "•"));
+                lines.extend(marked(lead, 6, &sanitize_display_text(d), plain));
             }
         }
 
@@ -288,11 +336,8 @@ pub fn render_meeting_summary_card(
             lines.push(String::new());
             lines.push(format!("  {}", style::white_bold(color, "Open Questions")));
             for q in &analysis.open_questions {
-                lines.push(format!(
-                    "    {} {}",
-                    style::amber(color, "?"),
-                    sanitize_display_text(q)
-                ));
+                let lead = format!("    {} ", style::amber(color, "?"));
+                lines.extend(marked(lead, 6, &sanitize_display_text(q), plain));
             }
         }
     }
@@ -391,6 +436,7 @@ pub fn render_meetings_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::strip_ansi;
     use crate::ui::views::{display_width, responsive_waveform_width};
 
     fn recording(confirm_discard: bool, paused: bool) -> MeetingRecordingStatus<'static> {
@@ -510,8 +556,20 @@ mod tests {
                 let meter = WaveformMeter::new(responsive_waveform_width(width));
                 let mut status = recording(false, false);
                 status.stream_warning = Some("the input device went away");
+                status.last_snippet = Some("so the plan is to freeze the baselines on Wednesday");
+                status.flash_message = Some("★ bookmarked at 00:19:42 with a note");
                 let frame = render_meeting_recording_frame(&meter, &status, Some("paper"), env);
-                let mut rows = vec![frame[0].clone(), frame[1].clone()];
+                // Every row but the key hints, which fit from 30 columns.
+                let mut rows = frame[..frame.len() - 1].to_vec();
+                if width >= 30 {
+                    rows.push(frame[frame.len() - 1].clone());
+                }
+                status.bookmark_input = Some("freeze baselines before the rerun of everything");
+                let typing = render_meeting_recording_frame(&meter, &status, Some("paper"), env);
+                let input = strip_ansi(typing.last().unwrap());
+                // The end being typed stays in view, next to the cursor.
+                assert!(input.contains("thing█") && input.contains("★"), "{input}");
+                rows.push(typing.last().unwrap().clone());
                 rows.extend(render_meeting_transcribing_frame(
                     progress,
                     1,
@@ -597,7 +655,8 @@ mod tests {
             progress: Default::default(),
             warning: None,
         };
-        let card = render_meeting_summary_card(&rec, Path::new("/tmp/meeting.md"), false);
+        let card =
+            render_meeting_summary_card(&rec, Path::new("/tmp/meeting.md"), RenderEnv::plain(80));
         assert!(card.contains("◆ Weekly Research Sync"));
         assert!(
             card.contains("15m 00s  proj:paper  id:20261206-120000-abc123"),
@@ -606,6 +665,34 @@ mod tests {
         assert!(card.contains("Freeze baselines Wednesday"));
         assert!(card.contains("Who owns appendix tables?"));
         assert!(card.contains("/tmp/meeting.md"));
+
+        // UX-16: in a narrow terminal the card wraps beneath each row's own text.
+        let mut long = rec.clone();
+        if let Some(analysis) = long.analysis.as_mut() {
+            analysis.key_decisions =
+                vec!["Freeze the baselines on Wednesday and rerun the ablations".into()];
+        }
+        let card =
+            render_meeting_summary_card(&long, Path::new("/tmp/meeting.md"), RenderEnv::plain(40));
+        let rows: Vec<&str> = card.lines().collect();
+        assert_eq!(
+            rows[..2],
+            [
+                "◆ Weekly Research Sync  15m 00s",
+                "  proj:paper  id:20261206-120000-abc123"
+            ]
+        );
+        let decision = rows.iter().position(|r| r.starts_with("    • ")).unwrap();
+        assert_eq!(
+            rows[decision..decision + 2],
+            [
+                "    • Freeze the baselines on Wednesday",
+                "      and rerun the ablations",
+            ]
+        );
+        for row in &rows {
+            assert!(display_width(row) <= 40, "{row:?}");
+        }
 
         let entries = vec![MeetingListEntry::from(&rec)];
         let table = render_meetings_table(&entries, "paper", false, false);

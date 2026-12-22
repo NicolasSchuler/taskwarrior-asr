@@ -6,6 +6,7 @@ use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::stepper::Paint;
 use crate::text::search::SearchQuery;
 use crate::text::strip_ansi;
 use crate::ui::style;
@@ -41,7 +42,8 @@ pub(super) fn viewport_window(
     (start, (start + cap).min(total))
 }
 
-pub(super) fn plain(_color: bool, text: &str) -> String {
+/// The [`Paint`] for text drawn in the terminal's default style.
+pub(crate) fn plain(_color: bool, text: &str) -> String {
     text.to_string()
 }
 
@@ -133,6 +135,134 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+/// A piece of a row drawn in one style, for [`flow`].
+#[derive(Clone, Copy)]
+pub(crate) struct Run<'a> {
+    pub text: &'a str,
+    pub paint: Paint,
+    /// Kept on one row (a pill), cut with `…` only when longer than a whole row; otherwise the
+    /// text breaks between words.
+    pub whole: bool,
+    /// Spaces before the run when it follows another one on the same row.
+    pub gap: usize,
+}
+
+impl<'a> Run<'a> {
+    /// Text that may break between words, one space after what comes before it.
+    pub fn words(text: &'a str, paint: Paint) -> Self {
+        Self {
+            text,
+            paint,
+            whole: false,
+            gap: 1,
+        }
+    }
+
+    /// A pill: kept whole, two spaces after what comes before it.
+    pub fn pill(text: &'a str, paint: Paint) -> Self {
+        Self {
+            text,
+            paint,
+            whole: true,
+            gap: 2,
+        }
+    }
+
+    pub fn gap(self, gap: usize) -> Self {
+        Self { gap, ..self }
+    }
+}
+
+/// Lay `runs` out in rows of at most `width` columns under a hanging indent: the first row
+/// starts with `lead` (already styled), later rows start `indent` columns in, so a long task
+/// wraps beneath its own text instead of at column 0. When `lead` leaves no room for the first
+/// word, the text starts on the next row.
+pub(crate) fn flow(
+    lead: &str,
+    runs: &[Run<'_>],
+    indent: usize,
+    width: usize,
+    color: bool,
+) -> Vec<String> {
+    let room = width.saturating_sub(indent).max(1);
+    let mut tokens: Vec<(usize, String, usize)> = Vec::new();
+    for (at, run) in runs.iter().enumerate() {
+        if run.whole {
+            if !run.text.is_empty() {
+                tokens.push((at, fit_width(run.text, room), run.gap));
+            }
+            continue;
+        }
+        for (n, word) in run.text.split_whitespace().enumerate() {
+            for (piece, chunk) in wrap_words(word, room).into_iter().enumerate() {
+                let gap = match (piece, n) {
+                    (1.., _) => 0,
+                    (0, 0) => run.gap,
+                    (0, _) => 1,
+                };
+                tokens.push((at, chunk, gap));
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut row = lead.to_string();
+    let mut used = display_width(lead);
+    let mut fresh = true;
+    let mut segment = String::new();
+    let mut segment_run: Option<usize> = None;
+    let close = |row: &mut String, segment: &mut String, segment_run: &mut Option<usize>| {
+        if let Some(at) = segment_run.take() {
+            row.push_str(&(runs[at].paint)(color, segment));
+            segment.clear();
+        }
+    };
+    for (at, text, gap) in tokens {
+        let w = UnicodeWidthStr::width(text.as_str());
+        let mut gap = if fresh { 0 } else { gap };
+        if used + gap + w > width && !(fresh && used <= indent) {
+            close(&mut row, &mut segment, &mut segment_run);
+            rows.push(std::mem::replace(&mut row, " ".repeat(indent)));
+            used = indent;
+            gap = 0;
+        }
+        if segment_run == Some(at) {
+            segment.push_str(&" ".repeat(gap));
+        } else {
+            close(&mut row, &mut segment, &mut segment_run);
+            row.push_str(&" ".repeat(gap));
+            segment_run = Some(at);
+        }
+        segment.push_str(&text);
+        used += gap + w;
+        fresh = false;
+    }
+    close(&mut row, &mut segment, &mut segment_run);
+    rows.push(row);
+    rows
+}
+
+/// `text` as a dimmed quote under a two-column indent, wrapped beneath its opening mark and
+/// cut to `max_rows` rows (the last ending in `…` when anything was left out).
+pub(crate) fn quote_rows(text: &str, max_rows: usize, width: usize, color: bool) -> Vec<String> {
+    let quoted = format!("“{text}”");
+    let room = width.saturating_sub(3).max(1);
+    let mut rows = wrap_words(&quoted, room);
+    if rows.len() > max_rows {
+        rows.truncate(max_rows.max(1));
+        if let Some(last) = rows.last_mut() {
+            *last = fit_width(&format!("{last}…"), room);
+        }
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(n, row)| {
+            let indent = if n == 0 { "  " } else { "   " };
+            format!("{indent}{}", style::dim(color, row))
+        })
+        .collect()
 }
 
 pub fn format_mm_ss_t(d: Duration) -> String {

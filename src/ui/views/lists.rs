@@ -3,7 +3,8 @@
 
 use super::RenderEnv;
 use super::hints::{ESSENTIAL, KeyHint, fit_key_hints};
-use super::text::{highlight_matches, plain, viewport_window};
+use super::stepper::Paint;
+use super::text::{Run, display_width, flow, highlight_matches, plain, viewport_window};
 use crate::domain::TwTask;
 use crate::taskwarrior::{format_due_pill, short_id};
 use crate::text::search::SearchQuery;
@@ -162,6 +163,29 @@ pub struct TodayView<'a> {
     pub viewport_rows: usize,
 }
 
+/// The first row of Today and Triage: the view's name, `[scope]` and `meta`, fitted to `width` by
+/// leaving out the meta, then the scope.
+fn view_title(
+    (name, paint): (&str, Paint),
+    scope: &str,
+    meta: &str,
+    width: usize,
+    color: bool,
+) -> String {
+    let scope = format!("[{scope}]");
+    let fits = |parts: &[&str]| display_width(&parts.join(" ")) <= width;
+    let mut row = paint(color, name);
+    if fits(&[name, &scope]) || fits(&[name, &scope, meta]) {
+        row.push(' ');
+        row.push_str(&style::purple(color, &scope));
+        if fits(&[name, &scope, meta]) {
+            row.push(' ');
+            row.push_str(&style::dim(color, meta));
+        }
+    }
+    row
+}
+
 /// The daily focus view for `taskvoice today` / `taskvoice focus`. With a selection it
 /// shows at most `viewport_rows` tasks around it and a key-hint bar fitting `env.width` columns.
 pub fn render_today_frame(view: &TodayView<'_>, env: RenderEnv) -> Vec<String> {
@@ -182,6 +206,10 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
     let RenderEnv {
         now, width, color, ..
     } = env;
+    // The interactive view wraps long rows under their own text; the printed list keeps one
+    // row per task for scripts.
+    let interactive = selected.is_some();
+    let row_width = if interactive { width } else { usize::MAX };
     let mut lines = Vec::new();
     let safe_scope = sanitize_display_text(scope);
     let active_count = tasks.iter().filter(|t| t.is_active()).count();
@@ -192,11 +220,12 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
     if waiting_count > 0 {
         meta.push_str(&format!(" · {waiting_count} waiting"));
     }
-    lines.push(format!(
-        "{} {} {}",
-        style::cyan_bold(color, "◆ taskvoice today"),
-        style::purple(color, &format!("[{safe_scope}]")),
-        style::dim(color, &meta)
+    lines.push(view_title(
+        ("◆ taskvoice today", style::cyan_bold),
+        &safe_scope,
+        &meta,
+        row_width,
+        color,
     ));
 
     let status = status_msg.map(|_| lines.len());
@@ -249,54 +278,48 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
             };
 
             let desc = sanitize_display_text(&task.description);
-            let desc_styled = if is_sel || task.is_active() {
-                style::white_bold(color, &desc)
+            let desc_paint: Paint = if is_sel || task.is_active() {
+                style::white_bold
             } else {
-                desc
+                plain
             };
 
-            let mut pills = Vec::new();
+            let mut pills: Vec<(String, Paint)> = Vec::new();
             if show_project && let Some(p) = task.project.as_deref() {
-                pills.push(style::purple(
-                    color,
-                    &format!("proj:{}", sanitize_display_text(p)),
-                ));
+                pills.push((format!("proj:{}", sanitize_display_text(p)), style::purple));
             }
             if let Some(due) = task.due_iso() {
                 let pill = sanitize_display_text(&format_due_pill(&due, now));
                 if task.is_overdue_at(now.into()) {
-                    pills.push(style::red(color, &format!("overdue:{pill}")));
+                    pills.push((format!("overdue:{pill}"), style::red));
                 } else {
-                    pills.push(style::cyan(color, &format!("due:{pill}")));
+                    pills.push((format!("due:{pill}"), style::cyan));
                 }
             }
             if let Some(prio) = task.priority.as_deref() {
-                let styled = match prio {
-                    "H" => style::red(color, "P:H"),
-                    "M" => style::amber(color, "P:M"),
-                    _ => style::dim(color, &format!("P:{}", sanitize_display_text(prio))),
+                let paint: Paint = match prio {
+                    "H" => style::red,
+                    "M" => style::amber,
+                    _ => style::dim,
                 };
-                pills.push(styled);
+                pills.push((format!("P:{}", sanitize_display_text(prio)), paint));
             }
             if let Some(stale) = task.untouched_days(now.into()).filter(|&d| d >= 14) {
-                pills.push(style::amber(color, &format!("{stale}d stale")));
+                pills.push((format!("{stale}d stale"), style::amber));
             }
             for t in task.tags.iter().take(3) {
-                pills.push(style::muted(
-                    color,
-                    &format!("#{}", sanitize_display_text(t)),
-                ));
+                pills.push((format!("#{}", sanitize_display_text(t)), style::muted));
             }
 
-            let suffix = if pills.is_empty() {
-                String::new()
+            let lead = format!("{pointer} {active_mark}{id_styled} ");
+            let mut runs = vec![if interactive {
+                Run::words(&desc, desc_paint).gap(0)
             } else {
-                format!("  {}", pills.join("  "))
-            };
+                Run::pill(&desc, desc_paint).gap(0)
+            }];
+            runs.extend(pills.iter().map(|(text, paint)| Run::pill(text, *paint)));
             let start = lines.len();
-            lines.push(format!(
-                "{pointer} {active_mark}{id_styled} {desc_styled}{suffix}"
-            ));
+            lines.extend(flow(&lead, &runs, display_width(&lead), row_width, color));
             cards.push(start..lines.len());
         }
 
@@ -330,6 +353,9 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
     }
 }
 
+/// Where Triage's details start; the task's own rows wrap back to here.
+const TRIAGE_INDENT: usize = 6;
+
 /// The one-task-at-a-time view for `taskvoice triage` (task `index` of `total`), with a
 /// key-hint bar fitting `env.width` columns.
 #[cfg(test)]
@@ -358,11 +384,12 @@ pub fn render_triage_selection(
     } = env;
     let mut lines = Vec::new();
     let safe_scope = sanitize_display_text(scope);
-    lines.push(format!(
-        "{} {} {}",
-        style::amber(color, "◆ taskvoice triage"),
-        style::purple(color, &format!("[{safe_scope}]")),
-        style::dim(color, &format!("· {}/{total}", index + 1))
+    lines.push(view_title(
+        ("◆ taskvoice triage", style::amber),
+        &safe_scope,
+        &format!("· {}/{total}", index + 1),
+        width,
+        color,
     ));
     let status = status_msg.map(|_| lines.len());
     if let Some(msg) = status_msg {
@@ -375,53 +402,53 @@ pub fn render_triage_selection(
         .id
         .map(|id| format!("#{id}"))
         .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))));
-    lines.push(format!(
-        "  {}  {}",
-        style::cyan_bold(color, &id_badge),
-        style::white_bold(color, &sanitize_display_text(&task.description))
+    let desc = sanitize_display_text(&task.description);
+    lines.extend(flow(
+        &format!("  {}  ", style::cyan_bold(color, &id_badge)),
+        &[Run::words(&desc, style::white_bold).gap(0)],
+        TRIAGE_INDENT,
+        width,
+        color,
     ));
 
-    let mut pills = Vec::new();
+    let mut pills: Vec<(String, Paint)> = Vec::new();
     if let Some(p) = task.project.as_deref() {
-        pills.push(style::purple(
-            color,
-            &format!("proj:{}", sanitize_display_text(p)),
-        ));
+        pills.push((format!("proj:{}", sanitize_display_text(p)), style::purple));
     }
     if let Some(days) = task.untouched_days(now.into()) {
-        pills.push(style::amber(color, &format!("untouched {days}d")));
+        pills.push((format!("untouched {days}d"), style::amber));
     }
     if let Some(due) = task.due_iso() {
         let pill = sanitize_display_text(&format_due_pill(&due, now));
         if task.is_overdue_at(now.into()) {
-            pills.push(style::red(color, &format!("overdue:{pill}")));
+            pills.push((format!("overdue:{pill}"), style::red));
         } else {
-            pills.push(style::cyan(color, &format!("due:{pill}")));
+            pills.push((format!("due:{pill}"), style::cyan));
         }
     }
     if let Some(prio) = task.priority.as_deref() {
-        pills.push(style::muted(
-            color,
-            &format!("P:{}", sanitize_display_text(prio)),
-        ));
+        pills.push((format!("P:{}", sanitize_display_text(prio)), style::muted));
     }
     for t in &task.tags {
-        pills.push(style::muted(
-            color,
-            &format!("#{}", sanitize_display_text(t)),
-        ));
+        pills.push((format!("#{}", sanitize_display_text(t)), style::muted));
     }
+    let pad = " ".repeat(TRIAGE_INDENT);
     if !pills.is_empty() {
-        lines.push(format!("      {}", pills.join("  ")));
+        let runs: Vec<Run<'_>> = pills
+            .iter()
+            .map(|(text, paint)| Run::pill(text, *paint))
+            .collect();
+        lines.extend(flow(&pad, &runs, TRIAGE_INDENT, width, color));
     }
 
     for ann in task.annotations.iter().take(2) {
-        lines.push(format!(
-            "      {}",
-            style::dim(
-                color,
-                &format!("↳ {}", sanitize_display_text(&ann.description))
-            )
+        let note = sanitize_display_text(&ann.description);
+        lines.extend(flow(
+            &format!("{pad}{}", style::dim(color, "↳ ")),
+            &[Run::words(&note, style::dim).gap(0)],
+            TRIAGE_INDENT + 2,
+            width,
+            color,
         ));
     }
 
