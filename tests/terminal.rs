@@ -2215,6 +2215,8 @@ fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
     let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
     term.wait_until("[Y/n]");
     term.master().write_all(b"\r").unwrap();
+    term.wait_until("Enter review as one task");
+    term.master().write_all(b"\r").unwrap();
     term.wait_until("kept your words as one task");
     term.master().write_all(b"\r").unwrap();
     term.wait_until("saved word for word");
