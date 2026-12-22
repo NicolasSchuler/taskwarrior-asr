@@ -340,6 +340,106 @@ fn cancelling_after_an_invalid_edit_keeps_the_draft_and_original_queue_entry() {
     assert!(!env.state_dir.join("history.jsonl").exists());
 }
 
+/// A draft with a mistake says where and why, and the next `e` opens that same draft, so the
+/// other edits in it are not lost. Changes made on the cards in between come back with `u`.
+#[test]
+fn a_draft_with_a_mistake_says_where_and_the_next_e_opens_it_again() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    // The first run rewords the first title and drops the last quote of the file's first
+    // `kind`; the second puts that quote back, which only works on the same draft.
+    write(
+        env.repo.join("editor.sh"),
+        r#"if [ -e fixing ]; then
+  sed 's/^kind = "todo$/kind = "todo"/' "$1" > new
+else
+  touch fixing
+  awk '/^kind/ && !n++ { sub(/"$/, "") } { sub(/Draft one/, "Draft one, reworded") } 1' "$1" > new
+fi
+cat new > "$1"
+"#,
+    )
+    .unwrap();
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"}"#,
+        "Draft two",
+    );
+    term.master().write_all(b"e").unwrap();
+    let refused = term.wait_until("open your draft again");
+    let kept: Vec<_> = std::fs::read_dir(env.state_dir.join("tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let draft = std::fs::read_to_string(&kept[0]).unwrap();
+    let line = 1 + draft
+        .lines()
+        .position(|line| line == "kind = \"todo")
+        .unwrap();
+    // The line's 8 characters up to the string, which is never closed.
+    assert!(
+        refused.contains(&format!("Edit error: line {line}, column ")),
+        "{refused}"
+    );
+    assert!(refused.contains("string"), "{refused}");
+    assert!(refused.contains("Draft two"), "{refused}");
+
+    // Skip the first card, then open the draft again: it holds the first edit, not the skip.
+    term.master().write_all(b" ").unwrap();
+    term.wait_until("Saves 1 of 2 items.");
+    term.master().write_all(b"e").unwrap();
+    let back = term.wait_until_all(&["Your draft replaced the changes", "Saves 2 items."]);
+    assert!(back.contains("Draft one, reworded"), "{back}");
+    assert!(!kept[0].exists());
+    term.master().write_all(b"u").unwrap();
+    term.wait_until("Saves 1 of 2 items.");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0]["description"], "Draft two");
+}
+
+/// A draft saved empty changes nothing and is not opened again: the way out of a draft that is
+/// not worth repairing.
+#[test]
+fn a_draft_saved_empty_leaves_the_cards_and_the_next_e_starts_over() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    write(
+        env.repo.join("editor.sh"),
+        "if [ -e emptied ]; then sed 's/Draft/Final/' \"$1\" > new; cat new > \"$1\"\n\
+         elif [ -e broken ]; then : > \"$1\"; touch emptied\n\
+         else echo '[broken' > \"$1\"; touch broken; fi\n",
+    )
+    .unwrap();
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Draft one"}"#,
+        "Draft one",
+    );
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("Edit error: line 1, column ");
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("The draft was empty, so nothing changed.");
+    term.master().write_all(b"e").unwrap();
+    term.wait_until("Final one");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.export()[0]["description"], "Final one");
+    assert_eq!(
+        std::fs::read_dir(env.state_dir.join("tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
 /// When the LLM is down, Review still offers the raw words as one task, explained in one
 /// line that fits an 80-column terminal, and the receipt says the task holds them word for word.
 /// (P4b: Enter at the question before it chooses Review.)

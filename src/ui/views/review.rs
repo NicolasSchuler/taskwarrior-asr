@@ -23,6 +23,7 @@ use crate::planning::{BatchPlan, plan_batch};
 use crate::ui::renderer::SelectionFrame;
 use crate::ui::{sanitize_display_text, style};
 use card::{CARD_INDENT, CardBody, badge, body_rows, target_label, title_and_detail};
+use std::ops::Range;
 
 /// The most rows the transcript above the cards takes.
 const TRANSCRIPT_ROWS: usize = 2;
@@ -169,7 +170,7 @@ pub fn render_review_frame(
 }
 
 /// The rows above the cards: the header, the transcript, clipboard text, and the status line (a
-/// warning, or information when the flag says so; its row index is returned) with how to fix a
+/// warning, or information when the flag says so; its rows are returned) with how to fix a
 /// warning.
 fn top_rows(
     transcript: Option<&str>,
@@ -177,7 +178,7 @@ fn top_rows(
     state: &ReviewViewState,
     (warning, informational): (Option<&str>, bool),
     env: RenderEnv,
-) -> (Vec<String>, Option<usize>) {
+) -> (Vec<String>, Range<usize>) {
     let RenderEnv { width, color, .. } = env;
     let mut lines = vec![state.header.clone().unwrap_or_else(|| {
         render_header(PipelineStage::Review, repo_badge, false, state.input, env)
@@ -194,7 +195,7 @@ fn top_rows(
         rows.truncate(TRANSCRIPT_ROWS);
         lines.extend(rows);
     }
-    let status = warning.map(|_| lines.len());
+    let mut status = lines.len()..lines.len();
     if let Some(warn) = warning {
         let safe_warn = sanitize_display_text(warn);
         let glyph = if informational {
@@ -202,7 +203,9 @@ fn top_rows(
         } else {
             style::amber(color, "⚠")
         };
-        lines.push(format!("  {glyph} {}", style::muted(color, &safe_warn)));
+        let runs = [Run::words(&safe_warn, style::muted).gap(0)];
+        lines.extend(flow(&format!("  {glyph} "), &runs, 4, width, color));
+        status.end = lines.len();
         if let Some(fix) = state.warning_hint.as_deref() {
             let runs = [Run::words(fix, style::dim).gap(0)];
             lines.extend(flow(

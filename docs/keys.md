@@ -56,7 +56,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>p</kbd> | Cycle through H, M, L and no priority (new tasks and updates) |
 | <kbd>u</kbd> | Undo the last change made in Review (a skip, a field, <kbd>t</kbd>, <kbd>g</kbd>, <kbd>p</kbd> or an edit in the editor) |
 | <kbd>m</kbd> | Remember a name or term your last change corrected, such as “Laura” to “LoRA” (offered only then; see [Remember corrected spellings](capture.md#remember-corrected-spellings)) |
-| <kbd>e</kbd> | Edit all items and the transcript in `$VISUAL` or `$EDITOR` (default `vi`) |
+| <kbd>e</kbd> | Edit all items and the transcript in `$VISUAL` or `$EDITOR` (default `vi`), or open a draft with a mistake again |
 | <kbd>v</kbd> | Show the whole transcript when it is longer than the two lines above the items |
 | <kbd>c</kbd> | Show or hide the `task` commands that will run |
 | <kbd>r</kbd> | Re-record (microphone captures only) |

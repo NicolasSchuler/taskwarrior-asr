@@ -1,7 +1,7 @@
 //! Review on a terminal: the cards, the keys that change them, the fields opened in place with
 //! Tab, undo with `u`, and the round trip through the editor with `e`.
 
-use super::super::editor::{DraftEntry, edit_items_in_editor};
+use super::super::editor::{DraftEntry, EditorOutcome, KeptDraft, edit_items_in_editor};
 use super::super::workspace::{pin_resolvable_targets, pin_review_targets};
 use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
 use super::fallback::fallback_fix;
@@ -10,6 +10,7 @@ use super::keys::{ReviewKey, is_ctrl_c, review_key};
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
 use crate::capture_commit::CaptureReview;
+use crate::config::display_path;
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
 use crate::planning::plan_batch;
 use crate::shutdown::termination_requested;
@@ -58,6 +59,8 @@ struct Session<'a> {
     draft: Option<StructuredItem>,
     /// A spelling the last edit corrected, which `m` remembers.
     spelling: Option<Correction>,
+    /// An editor draft with a mistake in it, which the next `e` opens again.
+    kept_draft: Option<KeptDraft>,
 }
 
 pub(super) fn run(
@@ -189,6 +192,7 @@ impl<'a> Session<'a> {
             transcript_edited: false,
             draft: None,
             spelling: None,
+            kept_draft: None,
         }
     }
 
@@ -659,8 +663,8 @@ impl<'a> Session<'a> {
         self.offer_spelling(&before.description, &after);
     }
 
-    /// `e`: every item, its skip mark and the transcript in the editor. Cards that come back
-    /// unchanged keep what Review knew about them.
+    /// `e`: every item, its skip mark and the transcript in the editor, or the draft that could
+    /// not be used last time. Cards that come back unchanged keep what Review knew about them.
     fn edit_in_editor(&mut self) {
         let cfg = self.request.cfg;
         let entries: Vec<DraftEntry> = self
@@ -679,8 +683,13 @@ impl<'a> Session<'a> {
             cfg.behavior.annotate_transcript,
             &cfg.behavior.default_due_time,
             self.request.open_tasks,
+            self.kept_draft.as_ref(),
         ) {
-            Ok(edited) => {
+            Ok(EditorOutcome::Edited {
+                draft: edited,
+                replaces_changes,
+            }) => {
+                self.kept_draft = None;
                 let opts = self.effective_opts();
                 self.remember();
                 let before_transcript = self.transcript.clone();
@@ -715,8 +724,24 @@ impl<'a> Session<'a> {
                         break;
                     }
                 }
+                if replaces_changes {
+                    self.inform(
+                        "Your draft replaced the changes on the cards: u brings them back.",
+                    );
+                }
             }
-            Err(error) => self.warn(format!("Edit error: {error}")),
+            Ok(EditorOutcome::Emptied) => {
+                self.kept_draft = None;
+                self.inform("The draft was empty, so nothing changed.");
+            }
+            Ok(EditorOutcome::Rejected { reason, kept }) => {
+                self.warn(format!(
+                    "Edit error: {reason}. Press e to open your draft again; it is kept at {}",
+                    display_path(&kept.path)
+                ));
+                self.kept_draft = Some(kept);
+            }
+            Err(error) => self.warn(format!("Edit error: {error:#}")),
         }
     }
 }

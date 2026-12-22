@@ -38,6 +38,7 @@ Not released yet. Files written by 0.1.1 (task history, saved captures, meeting 
 ### New in existing commands
 
 - **Review:** <kbd>Tab</kbd> changes a card's fields in place, <kbd>u</kbd> undoes the last change, <kbd>a</kbd> adds a new item to an open task it looks like, and <kbd>?</kbd> lists every key ([The Review screen](docs/capture.md#the-review-screen)).
+- **Review's editor:** a draft with a mistake says what is wrong and where, and <kbd>e</kbd> opens that draft again instead of a new one ([Edit everything in your editor](docs/capture.md#edit-everything-in-your-editor)).
 - **Captures:** `--dry-run` previews proposals and writes nothing; `--clipboard` attaches the clipboard to the new tasks. Relative dates in a retried capture count from when you spoke. `retry --list` shows the step that failed and a preview.
 - **Today and Triage:** the same keys on both screens, notes and titles typed on the screen, <kbd>u</kbd> to undo the screen's own changes, and <kbd>?</kbd> for help ([Today](docs/keys.md#today)).
 - **Hotkey:** `toggle --start` and `--stop` for push-to-talk, the recording state in `status`, and `behavior.on_event` to run your own command when a recording starts or stops ([Show the recording in a status bar](docs/integrations.md#show-the-recording-in-a-status-bar)). A press with no speech-to-text server set up or answering starts nothing and sends a notification that names `taskvoice init`.

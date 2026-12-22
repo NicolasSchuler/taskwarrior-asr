@@ -458,7 +458,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         color,
     ));
 
-    let status = status_msg.map(|_| lines.len());
+    let status = lines.len()..lines.len() + usize::from(status_msg.is_some());
     if let Some(msg) = status_msg {
         lines.push(fit_status_line(msg, row_width, color));
     }
@@ -620,7 +620,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         width,
         color,
     ));
-    let status = status_msg.map(|_| lines.len());
+    let status = lines.len()..lines.len() + usize::from(status_msg.is_some());
     if let Some(msg) = status_msg {
         lines.push(fit_status_line(msg, width, color));
     }

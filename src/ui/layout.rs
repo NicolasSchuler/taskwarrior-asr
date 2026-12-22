@@ -14,7 +14,8 @@ pub struct SelectionFrame {
     pub(super) first: usize,
     pub(super) selected: usize,
     pub(super) total: usize,
-    pub(super) status: Option<usize>,
+    /// The rows of the status line (a warning wraps onto several); empty without one.
+    pub(super) status: Range<usize>,
     pub(super) enabled: bool,
 }
 
@@ -169,6 +170,27 @@ impl MeasuredFrame {
         }
     }
 
+    /// The lines of `range` in at most `limit` rows, ending in `…` when some are left out.
+    fn push_cut(&self, out: &mut Layout, range: Range<usize>, limit: usize) {
+        let end = out.rows + limit;
+        for index in range.clone() {
+            let left = end - out.rows;
+            if left == 0 {
+                return;
+            }
+            let height = self.heights[index];
+            if index + 1 < range.end && height >= left {
+                // The last row there is room for, with more text after it.
+                let more = format!("{} …", strip_ansi(&self.lines[index]));
+                let emitted = truncated(&more, self.cols, left);
+                out.rows += visual_rows(&emitted, self.cols);
+                out.lines.push(emitted);
+                return;
+            }
+            self.push(out, index, left);
+        }
+    }
+
     fn progress(&self) -> Layout {
         let last = self.lines.len() - 1;
         let footer_rows = self.heights[last].min(self.max_rows.saturating_sub(1).max(1));
@@ -191,7 +213,7 @@ impl MeasuredFrame {
     fn selection(&self, frame: &SelectionFrame, slot: usize) -> Layout {
         // Reserve a position indicator, key bar and one row for any warning or
         // confirmation. Give the selected card first use of the remaining rows.
-        let budget = self.max_rows - 2 - usize::from(frame.status.is_some());
+        let budget = self.max_rows - 2 - usize::from(!frame.status.is_empty());
         let selected = frame.cards[slot].clone();
         let card_rows = self.height(selected.clone());
         let mut spare = budget.saturating_sub(card_rows);
@@ -200,15 +222,13 @@ impl MeasuredFrame {
             selection_visible: true,
             ..Layout::default()
         };
-        let status_rows = frame.status.map_or(0, |i| self.heights[i].min(1 + spare));
+        let status_rows = self.height(frame.status.clone()).min(1 + spare);
         spare -= status_rows.saturating_sub(1);
         if self.heights[0] <= spare {
             self.push(&mut out, 0, spare);
             spare -= self.heights[0];
         }
-        if let Some(i) = frame.status {
-            self.push(&mut out, i, status_rows);
-        }
+        self.push_cut(&mut out, frame.status.clone(), status_rows);
         let position = format!("  {}/{} · …", frame.selected + 1, frame.total);
         out.lines.push(truncated(&position, self.cols, 1));
         out.rows += 1;
