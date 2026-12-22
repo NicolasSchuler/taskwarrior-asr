@@ -824,6 +824,84 @@ async fn a_title_the_user_gave_survives_reprocessing_until_another_is_given() {
     }
 }
 
+/// A meeting in a repository whose approved `meetings_dir` is `minutes`, and its note there.
+fn meeting_noted_in_the_repository(llm: &MockServer) -> (IsolatedEnv, std::path::PathBuf) {
+    let env = meeting_environment(llm);
+    fs::write(
+        env.repo.join(".taskvoice.toml"),
+        "project = \"paper\"\nmeetings_dir = \"minutes\"\n",
+    )
+    .unwrap();
+    env.approve_settings_in(&env.repo);
+    let first = summarize_notes(&env, &[]);
+    let note = std::path::PathBuf::from(first["markdown_path"].as_str().unwrap());
+    let minutes = env.repo.canonicalize().unwrap().join("minutes");
+    assert_eq!(note.parent(), Some(minutes.as_path()));
+    (env, note)
+}
+
+fn withdraw_approval(env: &IsolatedEnv) {
+    let revoked = env.cmd().args(["trust", "--revoke"]).output().unwrap();
+    assert!(revoked.status.success(), "{}", stderr(&revoked));
+}
+
+/// The user's own meetings folder may contain the repository (`~/Documents`): that allows no
+/// note inside the repository.
+#[tokio::test]
+async fn an_own_folder_around_the_repository_does_not_stand_in_for_its_approval() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let (env, in_repo) = meeting_noted_in_the_repository(&llm);
+    let before = fs::read_to_string(&in_repo).unwrap();
+    withdraw_approval(&env);
+    let around = env.repo.canonicalize().unwrap();
+    let around = around.parent().unwrap();
+    let moved = json_result(
+        env.cmd()
+            .env("TASKVOICE_MEETING_DIR", around)
+            .args(["meeting", "reprocess", "latest", "--all", "--title", "New"])
+            .args(["--no-tasks", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let note = std::path::Path::new(moved["markdown_path"].as_str().unwrap());
+    assert_eq!(note.parent(), Some(around));
+    assert_eq!(fs::read_to_string(&in_repo).unwrap(), before);
+}
+
+/// A session that does not name the repository of its note, as older ones, is recognized by where
+/// the note is, for `--section` too.
+#[tokio::test]
+async fn a_section_is_refused_too_when_the_session_does_not_name_the_repository() {
+    let llm = MockServer::start().await;
+    return_todo(&llm).await;
+    let (env, in_repo) = meeting_noted_in_the_repository(&llm);
+    let session = fs::read_dir(env.state_dir.join("meeting_sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("session.json"))
+        .find(|path| path.exists())
+        .unwrap();
+    let mut record: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+    assert!(record["progress"]["note_repository"].is_string());
+    record["progress"]["note_repository"] = Value::Null;
+    fs::write(&session, record.to_string()).unwrap();
+    let section = ["--all", "--section", "summary"];
+    json_result(reprocess_latest(&env, &section));
+
+    withdraw_approval(&env);
+    let before = fs::read_to_string(&in_repo).unwrap();
+    let requests = llm.received_requests().await.unwrap().len();
+    let refused = reprocess_latest(&env, &section);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("`meetings_dir` is not approved"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(llm.received_requests().await.unwrap().len(), requests);
+    assert_eq!(fs::read_to_string(&in_repo).unwrap(), before);
+}
+
 /// Once the approval of a repository's `meetings_dir` is withdrawn, a meeting whose note is there
 /// is written where a new meeting's note goes, with a warning; the note in the repository stays
 /// as it was, and `--section`, which changes a note in place, is refused.
@@ -831,30 +909,20 @@ async fn a_title_the_user_gave_survives_reprocessing_until_another_is_given() {
 async fn a_note_leaves_the_repository_once_its_folder_is_not_approved_any_more() {
     let llm = MockServer::start().await;
     return_todo(&llm).await;
-    let env = meeting_environment(&llm);
-    fs::write(
-        env.repo.join(".taskvoice.toml"),
-        "project = \"paper\"\nmeetings_dir = \"minutes\"\n",
-    )
-    .unwrap();
-    env.approve_settings_in(&env.repo);
-    let minutes = env.repo.canonicalize().unwrap().join("minutes");
-    let first = summarize_notes(&env, &[]);
-    let in_repo = std::path::PathBuf::from(first["markdown_path"].as_str().unwrap());
-    assert!(in_repo.starts_with(&minutes), "{in_repo:?}");
+    let (env, in_repo) = meeting_noted_in_the_repository(&llm);
+    let minutes = in_repo.parent().unwrap();
     let before = fs::read_to_string(&in_repo).unwrap();
 
     // While it is approved the note stays, also from outside the project.
     let again = json_result(reprocess_latest(&env, &["--no-project"]));
-    assert_eq!(again["markdown_path"], first["markdown_path"]);
+    assert_eq!(again["markdown_path"], in_repo.to_str().unwrap());
     let before = {
         let now = fs::read_to_string(&in_repo).unwrap();
         assert_ne!(now, before, "the header has no project now");
         now
     };
 
-    let revoked = env.cmd().args(["trust", "--revoke"]).output().unwrap();
-    assert!(revoked.status.success(), "{}", stderr(&revoked));
+    withdraw_approval(&env);
     let requests = llm.received_requests().await.unwrap().len();
     let refused = reprocess_latest(&env, &["--all", "--section", "summary"]);
     assert_eq!(refused.status.code(), Some(1));
@@ -876,7 +944,7 @@ async fn a_note_leaves_the_repository_once_its_folder_is_not_approved_any_more()
         "{warning}"
     );
     assert_eq!(fs::read_to_string(&in_repo).unwrap(), before);
-    assert_eq!(fs::read_dir(&minutes).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(minutes).unwrap().count(), 1);
 
     // The note has its new place now: no second copy and no second warning.
     let again = reprocess_latest(&env, &["--all"]);

@@ -88,23 +88,45 @@ impl NotePlace {
                 .meetings_dir
                 .as_ref()
                 .and(ctx.repo_root.as_deref())
-                .map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf())),
+                .map(resolved),
         }
     }
 }
 
-/// Whether `place`, the note of `record` or the directory it is due in, lies where a repository
-/// chose and is no longer allowed to: the approval of its `meetings_dir` was withdrawn, or it
-/// names another directory now. A repository that is gone is reported when the note is written.
-fn lost_approval(record: &MeetingRecord, place: &Path, cfg: &Config, state_dir: &Path) -> bool {
-    let Some(root) = record.progress.note_repository.as_deref() else {
+/// The repository whose `meetings_dir` chose where the note of `record` is: the one the session
+/// names or, when it names none, the one the meeting was recorded in if the note is still in the
+/// directory fixed then.
+fn note_repository(record: &MeetingRecord, state_dir: &Path) -> Option<PathBuf> {
+    if record.progress.note_repository.is_some() || record.progress.explicit_note {
+        return record.progress.note_repository.clone();
+    }
+    let root = record.source_cwd.as_deref()?;
+    let dir = absolutize_path(record.source_meetings_dir.as_deref()?, root);
+    let note = record.markdown_path.as_deref()?;
+    (root.join(".git").exists()
+        && dir != state_dir.join("meetings")
+        && dir != root
+        && dir.starts_with(root)
+        && note.starts_with(&dir))
+    .then(|| resolved(root))
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `dir`, where the note of `record` is or is due, was a repository's choice and is not
+/// allowed any more: the approval of its `meetings_dir` was withdrawn, or it names another
+/// directory now. Notes lie directly in their directory, so one that only contains `dir` allows
+/// nothing. A repository that is gone is reported when the note is written.
+fn lost_approval(record: &MeetingRecord, dir: &Path, cfg: &Config, state_dir: &Path) -> bool {
+    let Some(root) = note_repository(record, state_dir) else {
         return false;
     };
-    let own = absolutize_path(&own_meetings_dir(cfg, state_dir), root);
-    let holds = |dir: PathBuf| {
-        place.starts_with(&dir) || dir.canonicalize().is_ok_and(|dir| place.starts_with(dir))
-    };
-    root.is_dir() && !holds(own) && !approved_meetings_dir(root, state_dir).is_some_and(holds)
+    let is_dir = |allowed: PathBuf| resolved(&allowed) == resolved(dir);
+    root.is_dir()
+        && !is_dir(absolutize_path(&own_meetings_dir(cfg, state_dir), &root))
+        && !approved_meetings_dir(&root, state_dir).is_some_and(is_dir)
 }
 
 /// Slugify a meeting title into a safe ASCII filename stem.
@@ -758,7 +780,8 @@ pub(super) fn check_section(
     cfg: &Config,
 ) -> anyhow::Result<()> {
     let _notes = session.lock_notes()?;
-    if lost_approval(record, path, cfg, &session.state_dir) {
+    let dir = path.parent().unwrap_or(path);
+    if lost_approval(record, dir, cfg, &session.state_dir) {
         let id = &record.id;
         bail!(
             "the note of meeting `{id}` is in a repository whose `meetings_dir` is not approved for it any more. Approve it with `taskvoice trust`, or run `taskvoice meeting reprocess {id}` without `--section` to write the whole note to another place"
@@ -833,28 +856,11 @@ pub(super) fn export_session_note(
         .clone()
         .unwrap_or_else(|| resolve_meetings_output_dir(cfg, ctx, state_dir));
     target_dir = absolutize_path(&target_dir, record.source_cwd.as_deref().unwrap_or(cwd));
-    if !record.progress.explicit_note
-        && target_dir != default_state_meetings
-        && record.progress.note_repository.is_none()
-        && let Some(existing_note) = record.markdown_path.as_deref()
-        && let Some(root) = record.source_cwd.as_deref()
-        && root.join(".git").exists()
-        && target_dir.starts_with(root)
-        && target_dir != root
-        && existing_note.starts_with(&target_dir)
-    {
-        // Legacy sessions created inside a Git repo carry the origin directory and an existing
-        // markdown_path, but no dedicated `note_repository` field.
-        record.progress.note_repository =
-            Some(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
-    }
-    let place = record
-        .markdown_path
-        .as_deref()
-        .filter(|path| path.is_absolute())
-        .unwrap_or(&target_dir);
-    let moved_from = (explicit_output.is_none() && lost_approval(record, place, cfg, state_dir))
-        .then(|| place.to_path_buf());
+    record.progress.note_repository = note_repository(record, state_dir);
+    let note = record.markdown_path.as_deref().filter(|p| p.is_absolute());
+    let dir = note.and_then(Path::parent).unwrap_or(&target_dir);
+    let moved_from = (explicit_output.is_none() && lost_approval(record, dir, cfg, state_dir))
+        .then(|| note.unwrap_or(dir).to_path_buf());
     if moved_from.is_some() {
         let place = NotePlace::of_new_meeting(cfg, ctx, state_dir, cwd);
         target_dir.clone_from(&place.dir);
