@@ -42,8 +42,8 @@ impl LockGuard {
     }
 
     /// Clear the locked file's contents before releasing the lock.
-    pub(crate) fn clear_payload(&self) {
-        let _ = self.file.set_len(0);
+    pub(crate) fn clear_payload(&self) -> std::io::Result<()> {
+        self.file.set_len(0)
     }
 }
 
@@ -109,6 +109,12 @@ pub(crate) fn acquire_interruptible_lock(
         }
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
+}
+
+/// Lock an existing file through a read-only descriptor, so every payload write fails.
+#[cfg(test)]
+pub(crate) fn try_lock_read_only_for_tests(path: &Path) -> std::io::Result<Option<LockGuard>> {
+    try_lock(File::open(path)?)
 }
 
 /// Try to lock an existing lock file without creating it (or its directory). `Ok(None)` means

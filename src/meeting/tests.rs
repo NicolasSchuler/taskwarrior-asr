@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 #[test]
-fn holding_esc_or_ctrl_c_never_confirms_discarding_a_meeting_recording() {
+fn holding_esc_or_ctrl_c_never_discards_a_meeting_recording_and_only_y_does() {
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     for key in [esc, ctrl_c] {
@@ -26,8 +26,8 @@ fn holding_esc_or_ctrl_c_never_confirms_discarding_a_meeting_recording() {
                 Duration::from_millis(interval),
                 Duration::from_secs(5),
             );
-            // As the recording loop does: the first press shows the notice (recording longer
-            // than 10 s), every later one goes through the confirmation.
+            // As the recording loop does: the first press opens the question (recording longer
+            // than 10 s), every later one goes through the question.
             let start = Instant::now();
             let mut last = LastCancelKey::default();
             last.since_previous(true, start);
@@ -35,45 +35,53 @@ fn holding_esc_or_ctrl_c_never_confirms_discarding_a_meeting_recording() {
                 let since = last.since_previous(is_meeting_cancel_key(&key), start + at);
                 assert_eq!(
                     confirm_discard_key(&key, since),
-                    ConfirmDiscardKey::StillHeld,
+                    ConfirmDiscardKey::Ignore,
                     "{key:?} at {at:?}"
                 );
             }
-            // Released, then pressed again after a pause: discarded.
+            // Released, then pressed again after a pause: keeps recording.
             let again = *times.last().unwrap() + crate::HELD_KEY_GAP + Duration::from_millis(1);
             let since = last.since_previous(true, start + again);
-            assert_eq!(confirm_discard_key(&key, since), ConfirmDiscardKey::Discard);
+            assert_eq!(confirm_discard_key(&key, since), ConfirmDiscardKey::Keep);
         }
     }
 
-    // A quick second tap inside the gap keeps the notice; a separate press discards.
+    // A quick second tap inside the gap leaves the question open; a separate press closes it.
     let ms = Duration::from_millis;
     assert_eq!(
         confirm_discard_key(&esc, Some(ms(250))),
-        ConfirmDiscardKey::StillHeld
+        ConfirmDiscardKey::Ignore
     );
     assert_eq!(
         confirm_discard_key(&esc, Some(crate::HELD_KEY_GAP + ms(1))),
+        ConfirmDiscardKey::Keep
+    );
+    assert_eq!(confirm_discard_key(&esc, None), ConfirmDiscardKey::Keep);
+    // `y` discards and `n` keeps recording, whatever the timing; Enter still finishes; other
+    // keys do nothing.
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    assert_eq!(
+        confirm_discard_key(&key('y'), Some(ms(10))),
         ConfirmDiscardKey::Discard
     );
-    assert_eq!(confirm_discard_key(&esc, None), ConfirmDiscardKey::Discard);
-    // Enter still finishes and other keys still dismiss, whatever the timing.
+    assert_eq!(
+        confirm_discard_key(&key('n'), Some(ms(10))),
+        ConfirmDiscardKey::Keep
+    );
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
     assert_eq!(
         confirm_discard_key(&enter, Some(ms(10))),
         ConfirmDiscardKey::Finish
     );
     assert_eq!(
-        confirm_discard_key(&space, Some(ms(10))),
-        ConfirmDiscardKey::Dismiss
+        confirm_discard_key(&key(' '), Some(ms(10))),
+        ConfirmDiscardKey::Ignore
     );
     // A plain `c` is not a cancel key.
-    let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
-    assert!(!is_meeting_cancel_key(&c));
+    assert!(!is_meeting_cancel_key(&key('c')));
     assert_eq!(
-        confirm_discard_key(&c, Some(ms(10))),
-        ConfirmDiscardKey::Dismiss
+        confirm_discard_key(&key('c'), Some(ms(10))),
+        ConfirmDiscardKey::Ignore
     );
 }
 use crate::llm::MeetingTopic;

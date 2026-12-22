@@ -8,7 +8,7 @@ use std::{
 };
 
 use chrono::{Days, Local, NaiveDate};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::load_today_tasks;
 use crate::taskwarrior::{
@@ -19,7 +19,7 @@ use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     Severity, StatusMessage, render_today_selection, render_triage_selection, today_viewport_rows,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
+use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, tty};
 use crate::{drain_pending_key_events, read_prompt_line, termination_requested};
 
 /// A change the `today` or `triage` view applies to the selected task. Every action is recorded
@@ -368,10 +368,10 @@ fn interact_loop(
             ),
         };
         renderer.render_selection(&frame)?;
-        if !event::poll(Duration::from_millis(50))? {
+        if !tty::poll_event(Duration::from_millis(50))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
+        let Event::Key(key) = tty::read_event()? else {
             continue;
         };
         let input = interpret_key(view, key, renderer.can_act(), pending_delete);
