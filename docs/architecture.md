@@ -52,7 +52,7 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 
 | Owner | Files and responsibilities |
 | --- | --- |
-| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement at two levels of durability, exclusive `File::lock` guards, and `read_regular`, the one way to read a file someone else controls (a repository's `.taskvoice.toml`, the `sync_markdown` target, Git's own files, meeting notes, imported recordings): a regular file only, through one handle that never waits on a pipe or device, up to a limit; format-agnostic. |
+| [state](../src/state.rs) | Private directories (`0700`), files (`0600`), atomic replacement at two levels of durability (through a symbolic link with `resolve_link`, so a linked config or agent settings file stays linked), exclusive `File::lock` guards, and `read_regular`, the one way to read a file someone else controls (a repository's `.taskvoice.toml`, the `sync_markdown` target, Git's own files, meeting notes, imported recordings): a regular file only, through one handle that never waits on a pipe or device, up to a limit; format-agnostic. |
 | [journal](../src/history/journal.rs) and [undo](../src/history/undo.rs) | `history.jsonl`, expected values, inverse steps, and conflict-aware partial reversals. |
 | [in_flight](../src/in_flight.rs) | `processing/<id>/`, owner lock, audio, transcript, and the write-started marker. |
 | [recovery](../src/recovery.rs) and [store](../src/recovery/store.rs) | `failed/`, `.meta.json` sidecars, and `.committing` claim transitions before external writes. A sidecar's `stage` and `kind` are closed enums (`CaptureStage`, `CaptureKind`) serialized as plain strings; one a newer version wrote is kept unchanged when the sidecar is written again. |

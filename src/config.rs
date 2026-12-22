@@ -1389,13 +1389,13 @@ impl Config {
             source: std::io::Error::other(format!("could not serialize config: {e}")),
         })?;
         // Always write config.toml with owner-only `0600` permissions so credentials or
-        // private endpoints/vocabulary are never world-readable.
-        write_private_file_atomic(path, body.as_bytes(), true).map_err(|source| {
-            ConfigError::WriteFailed {
+        // private endpoints/vocabulary are never world-readable; through a link, as `save` does.
+        write_private_file_atomic(&crate::state::resolve_link(path), body.as_bytes(), true).map_err(
+            |source| ConfigError::WriteFailed {
                 path: path.to_path_buf(),
                 source,
-            }
-        })
+            },
+        )
     }
 
     /// Apply `TASKVOICE_*` environment overrides; returns a warning for each one that could not
@@ -1832,11 +1832,13 @@ impl ConfigDocument {
     }
 
     /// Write the document atomically with owner-only permissions (`0600`), after checking that
-    /// it still loads.
+    /// it still loads. A config that is a symbolic link (into a dotfiles folder, say) stays one:
+    /// the file it points to is replaced.
     pub fn save(&self) -> Result<(), ConfigError> {
         let body = self.render();
         Config::parse_file_contents(&body, &self.path)?;
-        if let Some(parent) = self.path.parent()
+        let target = crate::state::resolve_link(&self.path);
+        if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
@@ -1844,7 +1846,7 @@ impl ConfigDocument {
                 source,
             })?;
         }
-        write_private_file_atomic(&self.path, body.as_bytes(), true).map_err(|source| {
+        write_private_file_atomic(&target, body.as_bytes(), true).map_err(|source| {
             ConfigError::WriteFailed {
                 path: self.path.clone(),
                 source,

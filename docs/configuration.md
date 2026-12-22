@@ -39,6 +39,7 @@ taskvoice config edit                       # open it in $VISUAL or $EDITOR, the
 - Pointing a server at another scheme, host or port with `config set`, or returning it to the default address with `config unset`, removes the `api_key` and `api_key_env` saved for the old server, so its key is not sent elsewhere. The command names what it removed.
 - `config edit` keeps what you write. If you point a server at another address and leave its key in place, it warns that the key will now be sent there.
 - `config` works while the file does not load, so you can use it to fix the file.
+- A config file that is a symbolic link (into a dotfiles folder, say) stays one: `config set`, `config unset` and the setup wizard change the file it points to.
 
 To start from the full example, with every setting, its default and a comment, print it into place. This replaces the file, so do it only when you have none yet.
 

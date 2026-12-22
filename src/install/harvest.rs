@@ -16,8 +16,9 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 use super::json_edit::{JsonInsert, insert_hook};
-use super::{IntegrationPaths, resolve_link, shell_word};
+use super::{IntegrationPaths, shell_word};
 use crate::config::display_path;
+use crate::state::resolve_link;
 
 /// Seconds the agent gives the hook; `harvest` itself returns at once.
 const HOOK_TIMEOUT_SECS: u64 = 3;

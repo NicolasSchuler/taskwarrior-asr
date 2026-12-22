@@ -108,6 +108,58 @@ fn set_creates_a_private_file_holding_only_that_setting() {
     }
 }
 
+/// A config kept elsewhere (a dotfiles folder) and linked into place stays linked: `config set`
+/// and `unset` change the file the link points to.
+#[cfg(unix)]
+#[test]
+fn a_linked_config_stays_a_link_and_changes_reach_the_file_it_points_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = env();
+    let dotfiles = env._tmp.path().join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+    let shared = dotfiles.join("taskvoice.toml");
+    fs::write(&shared, "# shared\n[llm]\nmodel = \"qwen3\"\n").unwrap();
+    let linked = env._tmp.path().join("linked").join("config.toml");
+    fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../dotfiles/taskvoice.toml", &linked).unwrap();
+    let config = linked.to_str().unwrap();
+
+    let (ok, _, stderr) = run(
+        &env,
+        &[
+            "--config",
+            config,
+            "config",
+            "set",
+            "llm.timeout_secs",
+            "60",
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let (ok, _, stderr) = run(&env, &["--config", config, "config", "unset", "llm.model"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&shared).unwrap(),
+        "# shared\n[llm]\ntimeout_secs = 60\n"
+    );
+    assert_eq!(
+        fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let (ok, stdout, _) = run(
+        &env,
+        &["--config", config, "config", "get", "llm.timeout_secs"],
+    );
+    assert!(ok);
+    assert_eq!(stdout, "60\n");
+}
+
 #[test]
 fn get_shows_values_in_effect_and_never_a_key() {
     let env = env();

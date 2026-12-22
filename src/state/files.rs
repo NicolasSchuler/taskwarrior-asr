@@ -38,6 +38,18 @@ pub enum FileAccess {
     PreserveExisting,
 }
 
+/// The file `path` names: the file a symbolic link points to (followed to the end), so that a
+/// replacement written there keeps the link, or `path` itself when it is not a link or the link
+/// leads nowhere.
+pub(crate) fn resolve_link(path: &Path) -> std::path::PathBuf {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Write via a temporary file in the same directory. With `restrict_0600`, only the owner
 /// has access on Unix, even while the file is being written. [`Durability::PowerLoss`].
 pub fn write_private_file_atomic(
