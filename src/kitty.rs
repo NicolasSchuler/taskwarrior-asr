@@ -1,23 +1,11 @@
-//! Kitty terminal support: detecting Kitty and tmux, desktop notifications through Kitty's
-//! OSC 99 escape sequence, and how a `--overlay` window closes when the command is done.
+//! Kitty terminal support: detecting Kitty and tmux, and desktop notifications through Kitty's
+//! OSC 99 escape sequence. How a `--overlay` window closes lives in [`crate::ui::overlay`].
 //!
 //! Notification text comes from speech and task descriptions, so everything placed in an OSC 99
 //! sequence goes through [`sanitize_osc99_payload`] / [`sanitize_osc99_id`] first. Inside tmux
-//! no OSC 99 is sent, so [`crate::notify`] falls back to the OS notifier. The overlay waits never
-//! block a process that received SIGTERM or SIGHUP.
+//! no OSC 99 is sent, so [`crate::notify`] falls back to the OS notifier.
 
 use std::io::{self, IsTerminal, Write};
-use std::time::{Duration, Instant};
-
-use crossterm::event::{Event, KeyEventKind};
-use crossterm::terminal;
-
-use crate::config::OverlayExit;
-use crate::tty;
-
-/// How long, in milliseconds, an overlay in `notify` exit mode stays open after the command
-/// finished, unless a key is pressed first.
-const OVERLAY_NOTIFY_FLASH_MS: u64 = 450;
 
 /// Detect whether the current process is running inside a Kitty terminal.
 pub fn is_kitty() -> bool {
@@ -111,108 +99,6 @@ pub fn send_osc99_notification(id: &str, title: &str, body: &str) -> bool {
         }
     }
     false
-}
-
-/// Apply the Kitty overlay exit policy when `--overlay` is active: `notify` stays open for
-/// `OVERLAY_NOTIFY_FLASH_MS` unless a key is pressed, `pause` waits for a key, `instant` returns
-/// immediately. After SIGTERM / SIGHUP it returns at once instead of waiting for a key nobody may
-/// be able to press.
-pub fn handle_overlay_exit(overlay: bool, mode: OverlayExit, plain: bool) {
-    if !overlay || crate::shutdown::termination_requested() {
-        return;
-    }
-    match mode {
-        OverlayExit::Instant => {}
-        OverlayExit::Notify => {
-            wait_interruptible_flash(Duration::from_millis(OVERLAY_NOTIFY_FLASH_MS));
-        }
-        OverlayExit::Pause => {
-            wait_for_overlay_keypress(plain, "Press any key to close");
-        }
-    }
-}
-
-/// Keep a Kitty overlay open on error so the user can read the error message before closing
-/// (not after SIGTERM / SIGHUP: the process should exit at once).
-pub fn handle_overlay_error(overlay: bool, plain: bool) {
-    hold_overlay_open(overlay, plain, "Error above — press any key to close");
-}
-
-/// Keep a Kitty overlay open with `prompt` until a key is pressed, so a message above it can be
-/// read (not after SIGTERM / SIGHUP: the process should exit at once).
-pub fn hold_overlay_open(overlay: bool, plain: bool, prompt: &str) {
-    if !overlay || crate::shutdown::termination_requested() {
-        return;
-    }
-    wait_for_overlay_keypress(plain, prompt);
-}
-
-fn wait_interruptible_flash(duration: Duration) {
-    wait_for_key(Some(Instant::now() + duration));
-}
-
-fn wait_for_overlay_keypress(plain: bool, prompt: &str) {
-    if !io::stdin().is_terminal() {
-        return;
-    }
-    let mut err = io::stderr();
-    if !plain && err.is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-        let _ = write!(err, "\x1b[2m{prompt}…\x1b[0m");
-    } else {
-        let _ = write!(err, "{prompt}...");
-    }
-    let _ = err.flush();
-    wait_for_key(None);
-    let _ = writeln!(err);
-}
-
-struct RawModeGuard(bool);
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            let _ = terminal::disable_raw_mode();
-        }
-    }
-}
-
-/// Bound every terminal read by a poll so the signal watcher can interrupt an overlay even
-/// when no input arrives. If raw mode is unavailable, wait for a line in canonical mode.
-fn wait_for_key(deadline: Option<Instant>) {
-    let tty = io::stdin().is_terminal();
-    let raw = RawModeGuard(tty && terminal::enable_raw_mode().is_ok());
-    if !raw.0 && deadline.is_none() {
-        if tty {
-            let _ = crate::read_prompt_line();
-        }
-        return;
-    }
-    while !crate::shutdown::termination_requested() {
-        let mut timeout = Duration::from_millis(50);
-        if let Some(deadline) = deadline {
-            timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
-            if timeout.is_zero() {
-                break;
-            }
-        }
-        if !raw.0 {
-            std::thread::sleep(timeout);
-            continue;
-        }
-        match tty::poll_event(timeout) {
-            Ok(true) => match tty::read_event() {
-                Ok(Event::Key(k))
-                    if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
-                    break;
-                }
-                Ok(_) => continue,
-                Err(_) => break,
-            },
-            Ok(false) => continue,
-            Err(_) => break,
-        }
-    }
 }
 
 #[cfg(test)]

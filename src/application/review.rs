@@ -1,9 +1,6 @@
 //! Present, edit and confirm operations against a stable workspace snapshot.
 
 use super::editor::edit_items_in_editor;
-use super::input::{
-    DiscardKey, LastCancelKey, discard_key, drain_pending_key_events, is_discard_key,
-};
 use super::workspace::{pin_resolvable_targets, pin_review_targets};
 use crate::application::ConfirmationRequired;
 use crate::capture_commit::CaptureReview;
@@ -11,15 +8,19 @@ use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::shutdown::termination_requested;
+use crate::taskwarrior;
 use crate::taskwarrior::{CommitOptions, ItemKind, Priority, StructuredItem, TwTask, short_id};
 use crate::text::tokenize_lower;
 use crate::tty;
+use crate::ui::input::read_prompt_line;
+use crate::ui::input::{
+    DiscardKey, LastCancelKey, discard_key, drain_pending_key_events, is_discard_key,
+};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     ReviewViewState, render_review_selection, resolve_review_targets, review_visible_cards,
 };
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
-use crate::{read_prompt_line, taskwarrior};
 use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;

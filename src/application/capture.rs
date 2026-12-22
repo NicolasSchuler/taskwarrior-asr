@@ -4,10 +4,6 @@ use super::commit::{
     CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize,
     keep_unstructured_capture,
 };
-use super::input::{
-    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, is_discard_key,
-    recording_discard_key,
-};
 use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
 use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
@@ -16,6 +12,8 @@ use super::{
 };
 use crate::application::workspace::emit_context_warning;
 use crate::asr::AsrClient;
+use crate::audio;
+use crate::audio::speech::{MIN_SPEECH_DURATION_MS, heard_nothing};
 use crate::audio::{AudioCapture, AudioCaptureResult, RawCapturedAudio, load_audio_file};
 use crate::capture_commit::CaptureReview;
 use crate::cli::{Cli, TextArgs};
@@ -29,6 +27,11 @@ use crate::perf::{RunMetrics, record_perf};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::tty;
+use crate::ui::input::{
+    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, is_discard_key,
+    recording_discard_key,
+};
+use crate::ui::input::{poll_prompt_line, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
@@ -36,7 +39,6 @@ use crate::ui::views::{
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
-use crate::{audio, kitty, poll_prompt_line, read_prompt_line};
 use anyhow::bail;
 use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEventKind};
@@ -44,19 +46,8 @@ use std::io::{self, IsTerminal, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Shortest recording, and lowest peak level, that can hold speech. Shorter or quieter
-/// recordings are dropped before transcription as "nothing heard".
-pub(crate) const MIN_SPEECH_DURATION_MS: u64 = 250;
-/// Peak RMS level, on the 0.0–1.0 scale of normalized samples.
-pub(crate) const MIN_SPEECH_PEAK_RMS: f32 = 0.0015;
-
 /// Notification title for a recording that held no speech.
 pub(crate) const NOTHING_HEARD_TITLE: &str = "taskvoice · nothing heard";
-
-/// Whether a recording is too short or too quiet to hold speech.
-pub(crate) fn heard_nothing(duration: Duration, peak_rms: f32) -> bool {
-    duration < Duration::from_millis(MIN_SPEECH_DURATION_MS) || peak_rms < MIN_SPEECH_PEAK_RMS
-}
 
 /// What to tell the user when a recording from `device` held no speech: nothing was saved, and
 /// where to look (a muted or wrong input device, or on macOS a missing microphone permission).
@@ -90,7 +81,7 @@ pub(super) fn report_nothing_heard(device: &str, cli: &Cli, ui: UiContext, notif
     }
     if cli.overlay && !termination_requested() {
         send_notification(notify_enabled, NOTHING_HEARD_TITLE, &message);
-        kitty::hold_overlay_open(
+        crate::ui::overlay::hold_overlay_open(
             true,
             cli.plain || cli.json,
             "Nothing saved — press any key to close",

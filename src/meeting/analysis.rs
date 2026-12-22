@@ -1,7 +1,9 @@
 //! Meeting analysis, Review, and recording the Taskwarrior outcome.
 
 use super::{AnalysisStatus, MeetingRecord, MeetingRun, MeetingStatus, SessionLock, notes};
+use crate::application::review::{ReviewDecision, review_items_interactive};
 use crate::application::workspace::PrefetchedWorkspace;
+use crate::application::workspace::spawn_workspace_prefetch_at;
 use crate::application::workspace::sync_markdown_warn;
 use crate::capture_commit::{
     CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, commit_capture,
@@ -13,14 +15,12 @@ use crate::llm::{
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
 use crate::taskwarrior::{CommitOptions, ItemKind, StructuredItem, TaskwarriorClient, UndoBatch};
+use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     render_meeting_summarizing_frame, render_meeting_summary_card, render_permanent_receipt,
 };
 use crate::ui::{TerminalGuard, style};
-use crate::{
-    ReviewDecision, poll_cancel_key, review_items_interactive, spawn_workspace_prefetch_at,
-};
 use anyhow::Context;
 use chrono::{Local, Utc};
 use serde_json::json;
@@ -369,7 +369,7 @@ impl SummaryRun<'_> {
                 renderer,
                 guard,
                 proposed_items,
-                crate::ReviewRequest {
+                crate::application::review::ReviewRequest {
                     cfg,
                     state_dir,
                     ctx,
@@ -547,7 +547,11 @@ impl SummaryRun<'_> {
         if let Some(failure) = unsummarized {
             return Err(failure.into());
         }
-        crate::kitty::handle_overlay_exit(cli.overlay, cfg.ui.overlay_exit, cli.plain || cli.json);
+        crate::ui::overlay::handle_overlay_exit(
+            cli.overlay,
+            cfg.ui.overlay_exit,
+            cli.plain || cli.json,
+        );
         Ok(())
     }
 

@@ -8,7 +8,7 @@
 //! signal.
 //!
 //! A hang-up is handled once, by whichever notices it first: [`poll_event`] before it calls
-//! crossterm, the prompt reader ([`crate::prompt`]), a termination signal ([`notice_hangup`]),
+//! crossterm, the prompt reader ([`crate::ui::input`]), a termination signal ([`notice_hangup`]),
 //! or the watch thread started by [`watch_for_hangup`]. A screen spends most of its time waiting
 //! inside crossterm, so usually the watch thread notices first and frees that call within
 //! 100 ms. Handling it means:

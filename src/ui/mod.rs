@@ -8,7 +8,9 @@
 //! result. Each stream is coloured only when it is itself a terminal. Text that came from speech,
 //! the LLM or Taskwarrior must pass through [`sanitize_display_text`] before it is drawn.
 
+pub(crate) mod input;
 mod layout;
+pub mod overlay;
 pub mod renderer;
 pub mod views;
 pub mod waveform;

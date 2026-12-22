@@ -19,9 +19,10 @@ use crate::recovery::store::{
     read_failed_items, saved_capture_time, try_retry_lock,
 };
 use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
+use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
-use crate::{meeting, read_prompt_line, recovery};
+use crate::{meeting, recovery};
 use anyhow::bail;
 use chrono::Local;
 use serde_json::json;

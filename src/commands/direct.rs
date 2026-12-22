@@ -402,7 +402,7 @@ fn select_candidate(
         }
         err.flush()?;
     }
-    let choice = crate::read_prompt_line()?;
+    let choice = crate::ui::input::read_prompt_line()?;
     let trimmed = choice.trim();
     let picked = if single {
         matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes").then_some(0)

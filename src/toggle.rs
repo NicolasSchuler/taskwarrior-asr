@@ -27,7 +27,11 @@ use anyhow::Context as _;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::application::capture::{NOTHING_HEARD_TITLE, nothing_heard_message};
+use crate::application::workspace::spawn_workspace_prefetch_at;
+use crate::application::{capture_clock, capture_origin};
 use crate::asr::AsrClient;
+use crate::audio::speech::heard_nothing;
 use crate::audio::{AudioCapture, AudioCaptureResult};
 use crate::capture_commit::{
     CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, OriginalAfterFailure, commit_capture,
@@ -44,10 +48,6 @@ use crate::perf::{RunMetrics, record_perf};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
-use crate::{
-    NOTHING_HEARD_TITLE, capture_clock, capture_origin, heard_nothing, nothing_heard_message,
-    spawn_workspace_prefetch_at,
-};
 
 /// Environment variable that carries the per-invocation `--instructions` / `--focus` text from
 /// `toggle` to the background worker. Not a command-line argument: those are visible to every
@@ -974,7 +974,7 @@ pub(crate) async fn process_worker_capture(
             cfg.audio.max_duration_secs
         ));
     }
-    extra_warnings.extend(crate::mic_warning(
+    extra_warnings.extend(crate::application::capture::mic_warning(
         audio.stream_error.as_deref(),
         audio.microphone_lost,
         audio.duration,
@@ -1186,7 +1186,7 @@ pub(crate) async fn process_worker_capture(
                             .into(),
                     )
                 }
-                OriginalAfterFailure::Superseded => crate::remove_in_flight(in_flight),
+                OriginalAfterFailure::Superseded => crate::application::remove_in_flight(in_flight),
                 OriginalAfterFailure::Keep => {
                     if let Some(ref recording) = in_flight {
                         recording.clear_commit_marker();
@@ -1233,13 +1233,11 @@ pub(crate) async fn process_worker_capture(
             );
         }
     };
-    for warning in
-        crate::remove_in_flight(in_flight)
-            .into_iter()
-            .chain((!batch.undo_available()).then(|| {
-                "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior."
-                    .to_string()
-            }))
+    for warning in crate::application::remove_in_flight(in_flight)
+        .into_iter()
+        .chain((!batch.undo_available()).then(|| {
+            "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior.".to_string()
+        }))
     {
         log.error(&warning);
         extra_warnings.push(warning);

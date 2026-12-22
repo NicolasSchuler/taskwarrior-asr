@@ -20,6 +20,7 @@ use anyhow::{Context, bail};
 use serde_json::json;
 
 use crate::application::ConfirmationRequired;
+use crate::application::editor::split_editor_command;
 use crate::cli::{Cli, Command, ConfigCommand, TrustArgs};
 use crate::config::{
     CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
@@ -31,7 +32,7 @@ use crate::context::{
     detect_git_root, repo_trust, revoke, take_withheld,
 };
 use crate::ui::{UiContext, reveal_hidden_characters, sanitize_display_text, style};
-use crate::{split_editor_command, worker_log};
+use crate::worker_log;
 
 /// Run `taskvoice config <action>` on the file named by `--config` / `TASKVOICE_CONFIG`, else
 /// the default config file.
@@ -591,7 +592,7 @@ fn ask_to_send(
         describe_repository_text(trust, ui)
     )?;
     out.flush()?;
-    let answer = crate::prompt::read_prompt_line()?;
+    let answer = crate::ui::input::read_prompt_line()?;
     if answer.is_empty() {
         writeln!(out)?;
         return Ok(None);

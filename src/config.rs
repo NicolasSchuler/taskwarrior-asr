@@ -696,7 +696,7 @@ impl Default for AudioConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum OverlayExit {
-    /// Show the result briefly (`kitty::OVERLAY_NOTIFY_FLASH_MS`), then close; any key closes it
+    /// Show the result briefly (`ui::overlay::OVERLAY_NOTIFY_FLASH_MS`), then close; any key closes it
     /// earlier.
     #[default]
     Notify,

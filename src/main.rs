@@ -56,7 +56,7 @@ async fn main() -> ExitCode {
                     "taskvoice · error",
                     &safe_err,
                 );
-                taskvoice::kitty::handle_overlay_error(true, plain);
+                taskvoice::ui::overlay::handle_overlay_error(true, plain);
             }
             ExitCode::FAILURE
         }

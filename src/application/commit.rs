@@ -18,7 +18,7 @@ use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::style;
 use crate::ui::views::render_permanent_receipt;
-use crate::{kitty, meeting, recovery};
+use crate::{meeting, recovery};
 use chrono::Local;
 use serde_json::json;
 use std::io::{self, Write};
@@ -370,7 +370,11 @@ pub(super) fn commit_and_finalize(
         eprintln!("\n{}", format_timings_waterfall(&final_record, ui.color));
     }
 
-    kitty::handle_overlay_exit(cli.overlay, cfg.ui.overlay_exit, cli.plain || cli.json);
+    crate::ui::overlay::handle_overlay_exit(
+        cli.overlay,
+        cfg.ui.overlay_exit,
+        cli.plain || cli.json,
+    );
     Ok(())
 }
 

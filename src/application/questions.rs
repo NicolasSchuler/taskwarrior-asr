@@ -1,13 +1,13 @@
 //! Answer typed, recorded, and recovered questions without creating tasks.
 
 use super::capture::{
-    CaptureStageOutput, StageResult, capture_microphone_loop, heard_nothing, microphone_lost_note,
+    CaptureStageOutput, StageResult, capture_microphone_loop, microphone_lost_note,
     report_nothing_heard, run_transcribing_stage,
 };
-use super::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, safety_copy_note};
 use crate::application::workspace::emit_context_warning;
 use crate::asr::AsrClient;
+use crate::audio::speech::heard_nothing;
 use crate::audio::{AudioCapture, load_audio_file};
 use crate::cli::AskArgs;
 use crate::config::OverlayExit;
@@ -15,12 +15,13 @@ use crate::context::resolve_context;
 use crate::http::build_http_client;
 use crate::llm::LlmClient;
 use crate::perf::{RunMetrics, format_timings_waterfall, record_perf};
+use crate::qa;
 use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
+use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{render_markdown_answer, render_thinking_frame};
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
-use crate::{kitty, qa};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
@@ -320,6 +321,6 @@ pub(crate) async fn run_ask_flow(
         OverlayExit::Instant => OverlayExit::Instant,
         OverlayExit::Notify | OverlayExit::Pause => OverlayExit::Pause,
     };
-    kitty::handle_overlay_exit(cli.overlay, ask_overlay_exit, cli.plain || cli.json);
+    crate::ui::overlay::handle_overlay_exit(cli.overlay, ask_overlay_exit, cli.plain || cli.json);
     Ok(FlowOutcome::Committed)
 }

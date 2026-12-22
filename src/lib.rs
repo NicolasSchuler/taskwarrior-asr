@@ -70,10 +70,8 @@ pub mod meeting;
 pub mod notify;
 pub mod perf;
 mod planning;
-mod prompt;
-mod recovery;
-pub(crate) use prompt::{poll_prompt_line, read_prompt_line};
 pub mod qa;
+mod recovery;
 mod settings;
 mod shutdown;
 mod state;
@@ -91,23 +89,7 @@ mod application;
 #[path = "../tests/support/git.rs"]
 pub(crate) mod test_git;
 
-pub(crate) use application::capture::{
-    MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, NOTHING_HEARD_TITLE, heard_nothing, mic_warning,
-    nothing_heard_message,
-};
-pub use application::editor::{
-    EditedReviewDraft, parse_edited_document, parse_edited_items, split_editor_command,
-};
-pub(crate) use application::input::{
-    DiscardKey, LastCancelKey, answer_discard_question, drain_pending_key_events, poll_cancel_key,
-};
-#[cfg(test)]
-pub(crate) use application::input::{HELD_KEY_GAP, HELD_KEY_TIMINGS, held_key_press_times};
-pub use application::review::compute_related_hints;
-pub(crate) use application::review::{ReviewDecision, ReviewRequest, review_items_interactive};
-pub(crate) use application::workspace::spawn_workspace_prefetch_at;
 use application::{CaptureOutput, CaptureRequest};
-pub(crate) use application::{capture_clock, capture_origin, remove_in_flight};
 
 use crate::cli::{Cli, Command};
 use crate::config::{Config, state_dir};

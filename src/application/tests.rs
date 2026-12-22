@@ -1,4 +1,5 @@
 use crate::application::require_confirmation_possible;
+use crate::audio::speech::heard_nothing;
 use crate::audio::{AudioCapture, AudioCaptureResult};
 use crate::capture_commit::CaptureOrigin;
 use crate::cli::Cli;
@@ -27,10 +28,10 @@ use std::time::{Duration, Instant};
 use super::capture::*;
 use super::commit::*;
 use super::editor::*;
-use super::input::*;
 use super::review::*;
 use super::workspace::*;
 use super::*;
+use crate::ui::input::*;
 
 #[test]
 fn every_command_that_enters_raw_mode_or_holds_a_capture_gets_the_signal_watcher() {

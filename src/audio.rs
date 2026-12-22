@@ -29,6 +29,8 @@ use tokio::sync::mpsc;
 
 use crate::config::MIN_AUDIO_SAMPLE_RATE;
 
+pub(crate) mod speech;
+
 /// Why recording, reading or converting audio failed.
 #[derive(Debug, Error)]
 pub enum AudioError {

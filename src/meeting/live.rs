@@ -15,21 +15,20 @@ use super::{
     format_human_duration, format_offset_ts,
 };
 use crate::asr::AsrClient;
+use crate::audio::speech::{MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS};
 use crate::audio::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary};
 use crate::context::ResolvedContext;
 use crate::llm::MeetingBookmark;
 use crate::shutdown::termination_requested;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::tty;
+use crate::ui::input::{DiscardKey, LastCancelKey, answer_discard_question};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
     MeetingRecordingStatus, render_meeting_recording_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{UiContext, usable_size};
-use crate::{
-    DiscardKey, LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, answer_discard_question,
-};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct LiveProgress {
@@ -519,8 +518,8 @@ pub(super) fn run_live_meeting_recording_loop(
         eprintln!("Recording meeting… press Enter to finish or send SIGTERM/Ctrl+C.");
         level_rx.close();
         while !meeting_capture_must_stop(&capture) {
-            if crate::poll_prompt_line()? {
-                let _ = crate::read_prompt_line()?;
+            if crate::ui::input::poll_prompt_line()? {
+                let _ = crate::ui::input::read_prompt_line()?;
                 break;
             }
         }

@@ -14,7 +14,6 @@ use std::time::Instant;
 pub(crate) mod capture;
 pub(crate) mod commit;
 pub(crate) mod editor;
-pub(crate) mod input;
 pub(crate) mod questions;
 pub(crate) mod retry;
 pub(crate) mod review;

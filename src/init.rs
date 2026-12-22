@@ -426,7 +426,7 @@ impl Prompter<'_> {
         self.show_label(label, default)?;
         let mut line = String::new();
         if self.secret_from_terminal {
-            line = crate::read_prompt_line()?;
+            line = crate::ui::input::read_prompt_line()?;
         } else {
             self.input.read_line(&mut line)?;
         }

@@ -32,10 +32,10 @@ use crate::config::{
 use crate::http::{ConnectFailure, diagnostic_origin};
 use crate::install::IntegrationStatus;
 use crate::llm::{LlmClient, LlmError};
-use crate::poll_cancel_key;
 use crate::recovery::failed_captures_hint;
 use crate::recovery::store::count_failed_captures;
 use crate::taskwarrior::{FALLBACK_TASK_DIRS, TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
+use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{render_doctor_checks, wrap_words};
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};

@@ -110,7 +110,7 @@ pub(super) fn run_meeting_delete(
             sanitize_display_text(&target.title)
         )?;
         io::stderr().flush()?;
-        let answer = crate::read_prompt_line()?;
+        let answer = crate::ui::input::read_prompt_line()?;
         let trimmed = answer.trim().to_ascii_lowercase();
         if trimmed != "y" && trimmed != "yes" {
             eprintln!("{}", style::dim(ui.color, "Cancelled."));

@@ -119,7 +119,7 @@ pub(super) fn export_open_tasks_and_findings(
 /// Fetch the Taskwarrior workspace (open tasks, recent findings, projects, tags) on the blocking
 /// pool, so it runs while the user records or ASR transcribes. Read failures become the
 /// snapshot's `warning`, never an error. `now` is the clock the model resolves "tomorrow"
-/// against: when the words were spoken ([`crate::capture_clock`]), or the meeting's start, so a
+/// against: when the words were spoken ([`crate::application::capture_clock`]), or the meeting's start, so a
 /// retry or `meeting reprocess` keeps the original dates.
 pub(crate) fn spawn_workspace_prefetch_at(
     tw: TaskwarriorClient,
