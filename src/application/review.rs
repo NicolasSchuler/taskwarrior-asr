@@ -460,9 +460,6 @@ pub(crate) enum ReviewKey {
     Nothing,
 }
 
-/// Decide what `key` does in Review with `item_count` items. Navigation also follows
-/// auto-repeat; every other key acts on a press only. Discarding always asks first; while the
-/// question is open only its answers act (see [`discard_key`]).
 /// After an edit that corrected a misheard name or term (P11), the command that remembers its
 /// spelling for later captures. Only suggested: nothing is stored unless the user runs it.
 /// Descriptions are compared item by item when the edit kept the number of items, and the
@@ -486,6 +483,9 @@ fn spelling_notice(
     ))
 }
 
+/// Decide what `key` does in Review with `item_count` items. Navigation also follows
+/// auto-repeat; every other key acts on a press only. Discarding always asks first; while the
+/// question is open only its answers act (see [`discard_key`]).
 pub(crate) fn review_key(
     key: &KeyEvent,
     item_count: usize,
