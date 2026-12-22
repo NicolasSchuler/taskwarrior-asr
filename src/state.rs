@@ -1,4 +1,4 @@
-//! Local filesystem operations shared by Taskvoice stores.
+//! Local filesystem operations shared by taskvoice stores.
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

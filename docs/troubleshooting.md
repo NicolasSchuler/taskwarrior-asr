@@ -256,7 +256,7 @@ LLM structuring failed (LLM returned invalid JSON structure: item[2].target is n
 
 ### An answer is empty or a response is too large
 
-Taskvoice rejects blank answers and replies containing only reasoning. A saved spoken question stays in the queue. Check that the selected model returns visible answer text. An oversized response also fails. Check the server logs and try a shorter input or a lower output limit. Provider error messages omit raw response bodies because they can repeat sensitive input.
+taskvoice rejects blank answers and replies containing only reasoning. A saved spoken question stays in the queue. Check that the selected model returns visible answer text. An oversized response also fails. Check the server logs and try a shorter input or a lower output limit. Provider error messages omit raw response bodies because they can repeat sensitive input.
 
 ## A command stopped during a write
 

@@ -177,7 +177,7 @@ skip = true
 
 Here too, if your edit corrected a misheard name or term, press <kbd>m</kbd> to remember its spelling.
 
-The model can change only tasks included in the prompt it received. The same restriction applies to a repaired reply. In the editor you can target any open task in the current Review snapshot. Taskvoice resolves a working ID to its UUID before confirmation, so renumbering cannot redirect the action. It checks the task status and project again before writing.
+The model can change only tasks included in the prompt it received. The same restriction applies to a repaired reply. In the editor you can target any open task in the current Review snapshot. taskvoice resolves a working ID to its UUID before confirmation, so renumbering cannot redirect the action. It checks the task status and project again before writing.
 
 If the draft has an invalid target or another error, Review shows the problem and keeps the draft file so your edits are not lost.
 

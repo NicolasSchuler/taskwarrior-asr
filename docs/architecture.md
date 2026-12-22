@@ -1,10 +1,10 @@
-# Taskvoice architecture
+# taskvoice architecture
 
 Contributors can use this guide to trace a command from input through Taskwarrior, see allowed module dependencies, and know which seams are meant to extend versus stay concrete.
 
 ## Module map and dependency direction
 
-Taskvoice is a single Rust crate. A module may use modules in its own layer or a lower one, never a higher one: lower layers never import workflows, CLI, or UI. [The layering test](../tests/layering.rs) enforces this table. It reads every `use` and path in `src/` outside test code, maps both ends to the most specific module named below, and fails on an upward dependency or a circle of modules that it does not list with a reason, on a listed exception that no longer exists, and on a module missing from the table, so a new module gets its place here in the same change. The remaining exceptions and their reasons are listed in that test.
+taskvoice is a single Rust crate. A module may use modules in its own layer or a lower one, never a higher one: lower layers never import workflows, CLI, or UI. [The layering test](../tests/layering.rs) enforces this table. It reads every `use` and path in `src/` outside test code, maps both ends to the most specific module named below, and fails on an upward dependency or a circle of modules that it does not list with a reason, on a listed exception that no longer exists, and on a module missing from the table, so a new module gets its place here in the same change. The remaining exceptions and their reasons are listed in that test.
 
 | Layer | Modules | Allowed dependencies |
 | --- | --- | --- |

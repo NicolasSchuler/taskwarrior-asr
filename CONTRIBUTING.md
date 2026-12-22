@@ -122,6 +122,7 @@ Give each kind of fact one home.
 - Describe behavior, not tuning constants: no seconds, counts, sizes, retry numbers or protocol codes, unless users type them or they are configurable defaults. The "Current limits" section of `docs/privacy.md` is the one exception.
 - Point to `taskvoice COMMAND --help`, `taskvoice install TARGET` and the MCP `tools/list` reply instead of copying flags, snippets or schemas.
 - Write procedures as numbered steps with one action each, and start optional steps with "Optional:". Commands must run as pasted, with UPPER_CASE placeholders that the text explains. Keep input and output in separate code blocks, and use real output from a sandbox run or label it "Example output".
+- Write the product name as `taskvoice`, in lowercase, also at the start of a sentence and in headings.
 - Use the glossary terms in `docs/README.md` (capture, task, finding, project, Review), American spelling, sentence-case headings and `<kbd>` for keys. Do not hard-wrap prose.
 - Link between pages with relative `.md` links, and to files at the repository root with `../`. Do not use mdBook preprocessor syntax such as `{{#include}}`, because GitHub shows it as plain text.
 
