@@ -425,6 +425,17 @@ pub mod style {
     pub fn white_bold(color: bool, text: &str) -> String {
         paint(color, "1;39", text)
     }
+
+    /// The selected row of a list: reverse video, so the terminal's own foreground and
+    /// background swap and it stands out in every theme.
+    pub fn selected(color: bool, text: &str) -> String {
+        paint(color, "7", text)
+    }
+
+    /// A selected row that is also primary text (an active task): bold and reverse video.
+    pub fn selected_bold(color: bool, text: &str) -> String {
+        paint(color, "1;7", text)
+    }
 }
 
 #[cfg(test)]

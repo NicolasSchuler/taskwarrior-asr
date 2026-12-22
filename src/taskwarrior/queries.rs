@@ -215,6 +215,51 @@ impl TaskwarriorClient {
         Ok(tasks)
     }
 
+    /// [`Self::export_open_tasks`] and the task `uuid` (whatever its status or project) from one
+    /// `task export`: for a screen that reloads its list right after changing that task.
+    pub(crate) fn export_open_tasks_and(
+        &self,
+        project: Option<&str>,
+        uuid: &str,
+    ) -> Result<(Vec<TwTask>, Option<TwTask>), TaskwarriorError> {
+        let uuid = validate_task_identifier(uuid)?;
+        let scope = match project.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(raw) => Some(
+                sanitize_project(raw).ok_or_else(|| InputError::InvalidFilter {
+                    field: "project",
+                    raw: raw.to_string(),
+                })?,
+            ),
+            None => None,
+        };
+        let open = "( status:pending or status:waiting )";
+        let filter = match &scope {
+            Some(p) => format!("( project:{p} and {open} ) or uuid:{uuid}"),
+            None => format!("{open} or uuid:{uuid}"),
+        };
+        let rows = self.export_tasks_filtered(None, None, None, Some(&filter))?;
+        let mut target = None;
+        let mut seen = HashSet::with_capacity(rows.len());
+        let mut tasks = Vec::with_capacity(rows.len());
+        for task in rows {
+            if !seen.insert(task.uuid.to_ascii_lowercase()) {
+                continue;
+            }
+            if task.uuid.eq_ignore_ascii_case(&uuid) {
+                target = Some(task.clone());
+            }
+            let open = matches!(task.status.as_str(), "pending" | "waiting");
+            if open
+                && scope
+                    .as_deref()
+                    .is_none_or(|scope| project_matches_scope(task.project.as_deref(), scope))
+            {
+                tasks.push(task);
+            }
+        }
+        Ok((tasks, target))
+    }
+
     /// Summarize pending/active/overdue/waiting/stale counts grouped by project across all projects.
     pub(crate) fn project_summaries(&self) -> Result<Vec<ProjectSummaryRow>, TaskwarriorError> {
         let tasks = self.export_open_tasks(None)?;

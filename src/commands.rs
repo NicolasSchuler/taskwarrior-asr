@@ -37,19 +37,31 @@ fn export_open_tasks_split(
     scope_project: Option<&str>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<(Vec<TwTask>, usize)> {
-    let mut ready = tw.export_open_tasks(scope_project)?;
-    let total = ready.len();
-    ready.retain(|t| t.status != "waiting" && !t.is_waiting_at(now));
-    let waiting = total - ready.len();
-    Ok((ready, waiting))
+    Ok(split_waiting(tw.export_open_tasks(scope_project)?, now))
+}
+
+/// `open` tasks split into those ready at `now` and the number waiting.
+fn split_waiting(mut open: Vec<TwTask>, now: DateTime<Utc>) -> (Vec<TwTask>, usize) {
+    let total = open.len();
+    open.retain(|t| t.status != "waiting" && !t.is_waiting_at(now));
+    let waiting = total - open.len();
+    (open, waiting)
 }
 
 fn load_today_tasks(
     tw: &TaskwarriorClient,
     scope_project: Option<&str>,
 ) -> anyhow::Result<(Vec<TwTask>, usize)> {
-    let now = Utc::now();
-    let (ready, waiting) = export_open_tasks_split(tw, scope_project, now)?;
+    Ok(today_order(
+        tw.export_open_tasks(scope_project)?,
+        Utc::now(),
+    ))
+}
+
+/// Today's list from the scope's `open` tasks: the ready ones, active first, then overdue, then
+/// by urgency; and how many are waiting.
+fn today_order(open: Vec<TwTask>, now: DateTime<Utc>) -> (Vec<TwTask>, usize) {
+    let (ready, waiting) = split_waiting(open, now);
     let mut ranked: Vec<_> = ready
         .into_iter()
         .map(|t| ((t.is_active(), t.is_overdue_at(now)), t))
@@ -61,5 +73,5 @@ fn load_today_tasks(
                 .total_cmp(&a.urgency.unwrap_or_default())
         })
     });
-    Ok((ranked.into_iter().map(|(_, task)| task).collect(), waiting))
+    (ranked.into_iter().map(|(_, task)| task).collect(), waiting)
 }

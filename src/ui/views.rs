@@ -34,11 +34,12 @@ pub use capture::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
+pub use help::{HelpGroup, render_help};
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
 pub use lists::{
-    DigestReport, Severity, StatusMessage, TodayView, render_digest_markdown,
-    render_findings_table, render_today_frame, render_today_selection, render_triage_selection,
-    today_viewport_rows,
+    DigestReport, PromptLine, Severity, StatusMessage, TodayView, TriageView,
+    render_digest_markdown, render_findings_table, render_today_frame, render_today_selection,
+    render_triage_selection, today_viewport_rows,
 };
 pub use review::{
     CardView, ReviewTargetInfo, ReviewViewState, render_review_help, render_review_selection,

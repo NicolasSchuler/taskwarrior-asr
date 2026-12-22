@@ -1,10 +1,13 @@
 //! The task lists: the `findings` table, the interactive `today` and `triage` views with their
 //! status line, and the `digest` report.
 
+use chrono::{DateTime, Datelike, Local, NaiveDateTime};
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::RenderEnv;
 use super::hints::{ESSENTIAL, KeyHint, render_key_hints};
 use super::stepper::Paint;
-use super::text::{Run, display_width, flow, highlight_matches, plain, viewport_window};
+use super::text::{Run, display_width, fit_width, flow, highlight_matches, plain, viewport_window};
 use crate::domain::TwTask;
 use crate::taskwarrior::{format_due_pill, short_id};
 use crate::text::search::SearchQuery;
@@ -108,6 +111,8 @@ pub enum Severity {
 pub struct StatusMessage {
     pub severity: Severity,
     pub text: String,
+    /// The change it reports can be undone with `u`: the line ends in `· u undo`.
+    pub undo: bool,
 }
 
 impl StatusMessage {
@@ -127,42 +132,133 @@ impl StatusMessage {
         Self::with(Severity::Confirmation, text)
     }
 
+    /// The same message, ending in the `u undo` hint.
+    pub fn with_undo(self) -> Self {
+        Self { undo: true, ..self }
+    }
+
     fn with(severity: Severity, text: impl Into<String>) -> Self {
         Self {
             severity,
             text: text.into(),
+            undo: false,
         }
     }
 }
 
-/// Render a status line. Each severity has its own prefix as well as its own colour, so the
-/// meaning survives without colour: information as is, `⚠` for warnings, `error:` for errors
-/// and `?` for a question waiting for its answer.
+/// A status line without a width limit (see [`fit_status_line`]).
+#[cfg(test)]
 pub fn render_status_line(msg: &StatusMessage, color: bool) -> String {
+    fit_status_line(msg, usize::MAX, color)
+}
+
+/// Render a status line fitted to `width` columns. Each severity has its own mark as well as
+/// its own colour, so the meaning survives without colour: an information's own glyph (`✓`,
+/// `▶`), `⚠` for warnings, `error:` for errors and `?` for a question waiting for its answer.
+/// The sentence is cut with `…` where needed, while its mark and the `u undo` hint stay.
+pub fn fit_status_line(msg: &StatusMessage, width: usize, color: bool) -> String {
     let text = sanitize_display_text(&msg.text);
-    // Only the mark is coloured; the sentence keeps the default foreground (see `style`).
-    let (mark, text) = match msg.severity {
+    let (mark, paint, sentence): (String, Paint, &str) = match msg.severity {
         Severity::Information => match text.split_once(' ') {
             Some((glyph, rest)) if !glyph.chars().any(char::is_alphanumeric) => {
-                (style::green(color, glyph), style::muted(color, rest))
+                (glyph.to_string(), style::green, rest)
             }
-            _ => (String::new(), style::muted(color, &text)),
+            _ => (String::new(), style::green, text.as_str()),
         },
-        Severity::Warning => (style::amber(color, "⚠"), style::muted(color, &text)),
-        Severity::Error => (style::red(color, "error:"), style::muted(color, &text)),
-        Severity::Confirmation => (style::cyan(color, "?"), style::white_bold(color, &text)),
+        Severity::Warning => ("⚠".into(), style::amber, text.as_str()),
+        Severity::Error => ("error:".into(), style::red, text.as_str()),
+        Severity::Confirmation => ("?".into(), style::cyan, text.as_str()),
     };
-    if mark.is_empty() {
-        format!("  {text}")
+    const UNDO: &str = " · u undo";
+    let hint_width = if msg.undo { display_width(UNDO) } else { 0 };
+    let mark_width = if mark.is_empty() {
+        0
     } else {
-        format!("  {mark} {text}")
+        display_width(&mark) + 1
+    };
+    let room = width.saturating_sub(2 + mark_width + hint_width);
+    let sentence = fit_width(sentence, room);
+    // Only the mark is coloured; the sentence keeps the default foreground (see `style`).
+    let sentence = match msg.severity {
+        Severity::Confirmation => style::white_bold(color, &sentence),
+        _ => style::muted(color, &sentence),
+    };
+    let mut line = String::from("  ");
+    if !mark.is_empty() {
+        line.push_str(&paint(color, &mark));
+        line.push(' ');
+    }
+    line.push_str(&sentence);
+    if msg.undo {
+        // As in the key-hint bars: the key in the default foreground, the rest faint.
+        line.push_str(&style::dim(color, " · "));
+        line.push('u');
+        line.push_str(&style::dim(color, " undo"));
+    }
+    line
+}
+
+/// A line being typed in place of the key hints: a note for the selected task (`label` "Note for
+/// #3") or its new title. `draft` is what has been typed so far.
+#[derive(Debug, Clone, Copy)]
+pub struct PromptLine<'a> {
+    pub label: &'a str,
+    pub draft: &'a str,
+}
+
+/// The prompt row: the label, the end of the draft that fits with a cursor after it, and the
+/// keys while there is room for them.
+fn render_prompt_line(prompt: PromptLine<'_>, width: usize, color: bool) -> String {
+    const KEYS: &str = "Enter save · Esc cancel";
+    let label = format!("✎ {}:", sanitize_display_text(prompt.label));
+    let label = fit_width(&label, width.saturating_sub(4).max(1) / 2);
+    let draft = sanitize_display_text(prompt.draft);
+    // The indent, the space after the label and the cursor.
+    let room = width.saturating_sub(display_width(&label) + 4);
+    let keys_fit = display_width(&draft) + 2 + display_width(KEYS) <= room;
+    let shown = if display_width(&draft) <= room {
+        draft
+    } else {
+        // Keep the end the user is typing at, after a `…`.
+        let mut tail: Vec<&str> = Vec::new();
+        let mut used = 1;
+        for cluster in draft.graphemes(true).rev() {
+            let w = display_width(cluster);
+            if used + w > room {
+                break;
+            }
+            used += w;
+            tail.push(cluster);
+        }
+        tail.reverse();
+        format!("…{}", tail.concat())
+    };
+    let mut line = format!(
+        "  {} {shown}{}",
+        style::cyan(color, &label),
+        cursor_mark(color)
+    );
+    if keys_fit {
+        line.push_str("  ");
+        line.push_str(&style::dim(color, KEYS));
+    }
+    line
+}
+
+/// Where the next typed character goes: a reversed space with colour, `_` without.
+fn cursor_mark(color: bool) -> String {
+    if color {
+        style::paint(color, "7", " ")
+    } else {
+        "_".into()
     }
 }
 
 /// What the Today view lists: the ready tasks in their order, how many more are waiting, the
 /// scope label, the selected row (none for the static list), whether rows name their project,
-/// the status line, and how many task rows fit.
-#[derive(Debug, Clone, Copy)]
+/// the status line, how many task rows fit, whether the selected task shows its details, and a
+/// line being typed in place of the key hints.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct TodayView<'a> {
     pub tasks: &'a [TwTask],
     pub waiting_count: usize,
@@ -171,6 +267,8 @@ pub struct TodayView<'a> {
     pub show_project: bool,
     pub status: Option<&'a StatusMessage>,
     pub viewport_rows: usize,
+    pub details: bool,
+    pub prompt: Option<PromptLine<'a>>,
 }
 
 /// The first row of Today and Triage: the view's name, `[scope]` and `meta`, fitted to `width` by
@@ -196,6 +294,117 @@ fn view_title(
     row
 }
 
+/// The `#7` (or `[1a2b3c4d]` without a working ID) a row starts with.
+fn id_badge(task: &TwTask) -> String {
+    task.id
+        .filter(|id| *id > 0)
+        .map(|id| format!("#{id}"))
+        .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))))
+}
+
+/// The pills after a task's title in Today: project (in an all-project list), due date,
+/// priority, staleness and up to three tags.
+fn today_pills(task: &TwTask, show_project: bool, now: DateTime<Local>) -> Vec<(String, Paint)> {
+    let mut pills: Vec<(String, Paint)> = Vec::new();
+    if show_project && let Some(p) = task.project.as_deref() {
+        pills.push((format!("proj:{}", sanitize_display_text(p)), style::purple));
+    }
+    if let Some(due) = task.due_iso() {
+        let pill = sanitize_display_text(&format_due_pill(&due, now));
+        if task.is_overdue_at(now.into()) {
+            pills.push((format!("overdue:{pill}"), style::red));
+        } else {
+            pills.push((format!("due:{pill}"), style::cyan));
+        }
+    }
+    if let Some(prio) = task.priority.as_deref() {
+        let paint: Paint = match prio {
+            "H" => style::red,
+            "M" => style::amber,
+            _ => style::dim,
+        };
+        pills.push((format!("P:{}", sanitize_display_text(prio)), paint));
+    }
+    if let Some(stale) = task.untouched_days(now.into()).filter(|&d| d >= 14) {
+        pills.push((format!("{stale}d stale"), style::amber));
+    }
+    for t in task.tags.iter().take(3) {
+        pills.push((format!("#{}", sanitize_display_text(t)), style::muted));
+    }
+    pills
+}
+
+/// When something happened, from a local ISO time such as [`TwTask::start_iso`] gives: `today`
+/// (or the time, `17:48`, with `time`), `Mon Dec 21` this year, `Dec 21 2025` before.
+fn moment(iso: &str, now: DateTime<Local>, time: bool) -> String {
+    let Ok(at) = NaiveDateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S") else {
+        return sanitize_display_text(iso);
+    };
+    let today = now.date_naive();
+    if at.date() == today {
+        if time {
+            at.format("%H:%M").to_string()
+        } else {
+            "today".into()
+        }
+    } else if at.year() == today.year() {
+        at.format("%a %b %-d").to_string()
+    } else {
+        at.format("%b %-d %Y").to_string()
+    }
+}
+
+/// The rows under the selected task when its details are open, indented by `indent`: every
+/// note, then the tags the row had no room for, when it was added and since when it is active.
+fn task_details(
+    task: &TwTask,
+    indent: usize,
+    (width, now): (usize, DateTime<Local>),
+    color: bool,
+) -> Vec<String> {
+    let pad = " ".repeat(indent);
+    let mut rows = Vec::new();
+    for ann in &task.annotations {
+        let note = sanitize_display_text(&ann.description);
+        rows.extend(flow(
+            &format!("{pad}{}", style::dim(color, "↳ ")),
+            &[Run::words(&note, style::dim).gap(0)],
+            indent + 2,
+            width,
+            color,
+        ));
+    }
+    // The row shows up to three tags.
+    let tags: Vec<String> = if task.tags.len() > 3 {
+        task.tags
+            .iter()
+            .map(|t| format!("#{}", sanitize_display_text(t)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut facts: Vec<String> = Vec::new();
+    if task.annotations.is_empty() {
+        facts.push("no notes".into());
+    }
+    if let Some(entry) = task.entry_iso() {
+        facts.push(format!("added {}", moment(&entry, now, false)));
+    }
+    if let Some(start) = task.start_iso().filter(|_| task.is_active()) {
+        facts.push(format!("active since {}", moment(&start, now, true)));
+    }
+    let facts = facts.join(" · ");
+    let mut runs: Vec<Run<'_>> = tags.iter().map(|t| Run::pill(t, style::muted)).collect();
+    if !facts.is_empty() {
+        runs.push(Run::words(&facts, style::dim).gap(2));
+    }
+    if let Some(first) = runs.first_mut() {
+        first.gap = 0;
+        rows.extend(flow(&pad, &runs, indent, width, color));
+    }
+    rows
+}
+
 /// The daily focus view for `taskvoice today` / `taskvoice focus`. With a selection it
 /// shows at most `viewport_rows` tasks around it and a key-hint bar fitting `env.width` columns.
 pub fn render_today_frame(view: &TodayView<'_>, env: RenderEnv) -> Vec<String> {
@@ -203,6 +412,9 @@ pub fn render_today_frame(view: &TodayView<'_>, env: RenderEnv) -> Vec<String> {
 }
 
 /// The Today frame with explicit card boundaries for the interactive renderer.
+///
+/// The selected row is drawn in reverse video and an active task in bold with a green `▶`, so
+/// the two never look alike; without colour the selection is marked with `>` instead of `▸`.
 pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> SelectionFrame {
     let TodayView {
         tasks,
@@ -212,6 +424,8 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         show_project,
         status: status_msg,
         viewport_rows,
+        details,
+        prompt,
     } = *view;
     let RenderEnv {
         now, width, color, ..
@@ -240,7 +454,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
 
     let status = status_msg.map(|_| lines.len());
     if let Some(msg) = status_msg {
-        lines.push(render_status_line(msg, color));
+        lines.push(fit_status_line(msg, row_width, color));
     }
 
     lines.push(String::new());
@@ -251,10 +465,13 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         None => (0, tasks.len()),
     };
     if tasks.is_empty() {
+        // A card of its own, so the screen still takes `u` once the last task is gone.
+        let start = lines.len();
         lines.push(format!(
             "  {}",
             style::muted(color, "All clear — no ready tasks in this scope.")
         ));
+        cards.push(start..lines.len());
     } else {
         if win_start > 0 {
             lines.push(format!(
@@ -265,21 +482,19 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
 
         for (idx, task) in tasks.iter().enumerate().take(win_end).skip(win_start) {
             let is_sel = selected == Some(idx);
-            let pointer = if is_sel {
-                style::cyan(color, "▸")
-            } else {
-                " ".to_string()
+            let active = task.is_active();
+            let pointer = match (is_sel, color) {
+                (true, true) => style::cyan(color, "▸"),
+                (true, false) => ">".to_string(),
+                (false, _) => " ".to_string(),
             };
-            let active_mark = if task.is_active() {
+            let active_mark = if active {
                 style::green(color, "▶ ")
             } else {
                 "  ".to_string()
             };
-            let id_col = task
-                .id
-                .map(|id| format!("#{id:<3}"))
-                .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))));
-            let id_styled = if task.is_active() {
+            let id_col = format!("{:<4}", id_badge(task));
+            let id_styled = if active {
                 style::green(color, &id_col)
             } else if task.is_overdue_at(now.into()) {
                 style::red(color, &id_col)
@@ -288,39 +503,14 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
             };
 
             let desc = sanitize_display_text(&task.description);
-            let desc_paint: Paint = if is_sel || task.is_active() {
-                style::white_bold
-            } else {
-                plain
+            let desc_paint: Paint = match (is_sel, active) {
+                (true, true) => style::selected_bold,
+                (true, false) => style::selected,
+                (false, true) => style::white_bold,
+                (false, false) => plain,
             };
 
-            let mut pills: Vec<(String, Paint)> = Vec::new();
-            if show_project && let Some(p) = task.project.as_deref() {
-                pills.push((format!("proj:{}", sanitize_display_text(p)), style::purple));
-            }
-            if let Some(due) = task.due_iso() {
-                let pill = sanitize_display_text(&format_due_pill(&due, now));
-                if task.is_overdue_at(now.into()) {
-                    pills.push((format!("overdue:{pill}"), style::red));
-                } else {
-                    pills.push((format!("due:{pill}"), style::cyan));
-                }
-            }
-            if let Some(prio) = task.priority.as_deref() {
-                let paint: Paint = match prio {
-                    "H" => style::red,
-                    "M" => style::amber,
-                    _ => style::dim,
-                };
-                pills.push((format!("P:{}", sanitize_display_text(prio)), paint));
-            }
-            if let Some(stale) = task.untouched_days(now.into()).filter(|&d| d >= 14) {
-                pills.push((format!("{stale}d stale"), style::amber));
-            }
-            for t in task.tags.iter().take(3) {
-                pills.push((format!("#{}", sanitize_display_text(t)), style::muted));
-            }
-
+            let pills = today_pills(task, show_project, now);
             let lead = format!("{pointer} {active_mark}{id_styled} ");
             let mut runs = vec![if interactive {
                 Run::words(&desc, desc_paint).gap(0)
@@ -329,7 +519,11 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
             }];
             runs.extend(pills.iter().map(|(text, paint)| Run::pill(text, *paint)));
             let start = lines.len();
-            lines.extend(flow(&lead, &runs, display_width(&lead), row_width, color));
+            let indent = display_width(&lead);
+            lines.extend(flow(&lead, &runs, indent, row_width, color));
+            if is_sel && details {
+                lines.extend(task_details(task, indent, (row_width, now), color));
+            }
             cards.push(start..lines.len());
         }
 
@@ -342,16 +536,24 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
     }
 
     lines.push(String::new());
-    let hints = [
-        KeyHint::new("[↑/↓] select", 1),
-        KeyHint::new("[s] start/stop", 2),
-        KeyHint::new("[d] done", ESSENTIAL).or_short("d done"),
-        KeyHint::new("[w] wait +7d", 3).or_short("[w] wait"),
-        KeyHint::new("[a] note", 4),
-        KeyHint::new("[x] del", 5),
-        KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
-    ];
-    lines.push(render_key_hints(&hints, width, color));
+    match prompt {
+        Some(prompt) => lines.push(render_prompt_line(prompt, width, color)),
+        None => {
+            let hints = [
+                KeyHint::new("[↑/↓] select", 1),
+                KeyHint::new("[s] start/stop", 2).or_short("[s] start"),
+                KeyHint::new("[d] done", ESSENTIAL).or_short("d done"),
+                KeyHint::new("[w] wait +7d", 3).or_short("[w] wait"),
+                KeyHint::new("[a] note", 4),
+                KeyHint::new("[p] priority", 6),
+                KeyHint::new("[e] edit", 7),
+                KeyHint::new("[x] delete", 5).or_short("[x] del"),
+                KeyHint::new("[?] help", ESSENTIAL).or_short("? help"),
+                KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
+            ];
+            lines.push(render_key_hints(&hints, width, color));
+        }
+    }
     SelectionFrame {
         lines,
         cards,
@@ -366,55 +568,94 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
 /// Where Triage's details start; the task's own rows wrap back to here.
 const TRIAGE_INDENT: usize = 6;
 
-/// The one-task-at-a-time view for `taskvoice triage` (task `index` of `total`), with a
-/// key-hint bar fitting `env.width` columns.
+/// What Triage shows: the stale tasks one card at a time, the card at `index` (`tasks.len()`
+/// for the card after the last one), the scope label, the status line and a line being typed in
+/// place of the key hints.
+#[derive(Debug, Clone, Copy)]
+pub struct TriageView<'a> {
+    pub tasks: &'a [TwTask],
+    pub index: usize,
+    pub scope: &'a str,
+    pub status: Option<&'a StatusMessage>,
+    pub prompt: Option<PromptLine<'a>>,
+}
+
+/// The one-task-at-a-time view for `taskvoice triage`, with a key-hint bar fitting `env.width`
+/// columns.
 #[cfg(test)]
-pub fn render_triage_frame(
-    task: &TwTask,
-    index: usize,
-    total: usize,
-    scope: &str,
-    status_msg: Option<&StatusMessage>,
-    env: RenderEnv,
-) -> Vec<String> {
-    render_triage_selection(task, index, total, scope, status_msg, env).lines
+pub fn render_triage_frame(view: &TriageView<'_>, env: RenderEnv) -> Vec<String> {
+    render_triage_selection(view, env).lines
 }
 
 /// The Triage frame with explicit card boundaries for the interactive renderer.
-pub fn render_triage_selection(
-    task: &TwTask,
-    index: usize,
-    total: usize,
-    scope: &str,
-    status_msg: Option<&StatusMessage>,
-    env: RenderEnv,
-) -> SelectionFrame {
+pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> SelectionFrame {
+    let TriageView {
+        tasks,
+        index,
+        scope,
+        status: status_msg,
+        prompt,
+    } = *view;
     let RenderEnv {
         now, width, color, ..
     } = env;
+    let total = tasks.len();
     let mut lines = Vec::new();
     let safe_scope = sanitize_display_text(scope);
+    let position = if index < total {
+        format!("· {}/{total}", index + 1)
+    } else {
+        format!("· {total}/{total} seen")
+    };
     lines.push(view_title(
         ("◆ taskvoice triage", style::amber),
         &safe_scope,
-        &format!("· {}/{total}", index + 1),
+        &position,
         width,
         color,
     ));
     let status = status_msg.map(|_| lines.len());
     if let Some(msg) = status_msg {
-        lines.push(render_status_line(msg, color));
+        lines.push(fit_status_line(msg, width, color));
     }
     lines.push(String::new());
 
     let start = lines.len();
-    let id_badge = task
-        .id
-        .map(|id| format!("#{id}"))
-        .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))));
+    let Some(task) = tasks.get(index) else {
+        lines.extend(flow(
+            &format!("  {} ", style::green(color, "✓")),
+            &[Run::words(
+                "That was the last stale task. Press Enter or q to finish.",
+                style::muted,
+            )
+            .gap(0)],
+            4,
+            width,
+            color,
+        ));
+        let end = lines.len();
+        lines.push(String::new());
+        let hints = [
+            KeyHint::new("[Enter] finish", ESSENTIAL).or_short("Enter finish"),
+            KeyHint::new("[k] back", 1),
+            KeyHint::new("[u] undo", 2),
+            KeyHint::new("[?] help", 3),
+        ];
+        lines.push(render_key_hints(&hints, width, color));
+        let last = total.saturating_sub(1);
+        return SelectionFrame {
+            lines,
+            cards: std::iter::once(start..end).collect(),
+            first: last,
+            selected: last,
+            total,
+            status,
+            enabled: true,
+        };
+    };
     let desc = sanitize_display_text(&task.description);
     lines.extend(flow(
-        &format!("  {}  ", style::cyan(color, &id_badge)),
+        &format!("  {}  ", style::cyan(color, &id_badge(task))),
         &[Run::words(&desc, style::white_bold).gap(0)],
         TRIAGE_INDENT,
         width,
@@ -422,6 +663,12 @@ pub fn render_triage_selection(
     ));
 
     let mut pills: Vec<(String, Paint)> = Vec::new();
+    if !matches!(task.status.as_str(), "pending" | "waiting") {
+        pills.push((sanitize_display_text(&task.status), style::green));
+    }
+    if task.is_active() {
+        pills.push(("▶ active".into(), style::green));
+    }
     if let Some(p) = task.project.as_deref() {
         pills.push((format!("proj:{}", sanitize_display_text(p)), style::purple));
     }
@@ -435,6 +682,10 @@ pub fn render_triage_selection(
         } else {
             pills.push((format!("due:{pill}"), style::cyan));
         }
+    }
+    if let Some(wait) = task.wait_iso().filter(|_| task.is_waiting_at(now.into())) {
+        let pill = sanitize_display_text(&format_due_pill(&wait, now));
+        pills.push((format!("wait:{pill}"), style::dim));
     }
     if let Some(prio) = task.priority.as_deref() {
         pills.push((format!("P:{}", sanitize_display_text(prio)), style::muted));
@@ -451,7 +702,7 @@ pub fn render_triage_selection(
         lines.extend(flow(&pad, &runs, TRIAGE_INDENT, width, color));
     }
 
-    for ann in task.annotations.iter().take(2) {
+    for ann in task.annotations.iter().rev().take(2).rev() {
         let note = sanitize_display_text(&ann.description);
         lines.extend(flow(
             &format!("{pad}{}", style::dim(color, "↳ ")),
@@ -464,16 +715,22 @@ pub fn render_triage_selection(
 
     let end = lines.len();
     lines.push(String::new());
-    let hints = [
-        KeyHint::new("[d] done", ESSENTIAL).or_short("d done"),
-        KeyHint::new("[w] wait +7d", 1).or_short("[w] +7d"),
-        KeyHint::new("[W] wait +30d", 4).or_short("[W] +30d"),
-        KeyHint::new("[p] promote P:H", 3).or_short("[p] P:H"),
-        KeyHint::new("[k] keep", ESSENTIAL).or_short("k keep"),
-        KeyHint::new("[x] drop", 2),
-        KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
-    ];
-    lines.push(render_key_hints(&hints, width, color));
+    match prompt {
+        Some(prompt) => lines.push(render_prompt_line(prompt, width, color)),
+        None => {
+            let hints = [
+                KeyHint::new("[d] done", ESSENTIAL).or_short("d done"),
+                KeyHint::new("[n] keep", ESSENTIAL).or_short("n keep"),
+                KeyHint::new("[w] wait +7d", 2).or_short("[w] +7d"),
+                KeyHint::new("[W] wait +30d", 5).or_short("[W] +30d"),
+                KeyHint::new("[p] priority", 4).or_short("[p] P"),
+                KeyHint::new("[x] delete", 3).or_short("[x] del"),
+                KeyHint::new("[?] help", 1),
+                KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
+            ];
+            lines.push(render_key_hints(&hints, width, color));
+        }
+    }
     SelectionFrame {
         lines,
         cards: std::iter::once(start..end).collect(),

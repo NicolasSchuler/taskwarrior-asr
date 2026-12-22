@@ -317,13 +317,15 @@ fn long_task_rows_wrap_in_the_terminal_and_stay_whole_when_printed() {
         show_project: false,
         status: None,
         viewport_rows: 12,
+        ..TodayView::default()
     };
     let today = render_today_frame(&view(Some(0)), RenderEnv::plain(50));
-    let row = today.iter().position(|l| l.starts_with('▸')).unwrap();
+    // Without colour the selection is marked with `>`.
+    let row = today.iter().position(|l| l.starts_with('>')).unwrap();
     assert_eq!(
         today[row..row + 3],
         [
-            "▸   #3   Write the related work section for the",
+            ">   #3   Write the related work section for the",
             "         workshop paper draft  P:H  #writing",
             "    #4   Task number 4",
         ]
@@ -337,7 +339,7 @@ fn long_task_rows_wrap_in_the_terminal_and_stay_whole_when_printed() {
         "{printed:?}"
     );
 
-    let triage = render_triage_frame(&tasks[0], 0, 2, "paper", None, RenderEnv::plain(50));
+    let triage = render_triage_frame(&triage_view(&tasks, 0, None), RenderEnv::plain(50));
     let row = triage.iter().position(|l| l.starts_with("  #3")).unwrap();
     assert_eq!(
         triage[row..row + 3],
@@ -389,7 +391,7 @@ fn long_task_rows_wrap_in_the_terminal_and_stay_whole_when_printed() {
                 ..RenderEnv::plain(width)
             };
             let mut rows = render_today_frame(&view(Some(0)), env);
-            rows.extend(render_triage_frame(&tasks[0], 0, 2, "paper", None, env));
+            rows.extend(render_triage_frame(&triage_view(&tasks, 0, None), env));
             rows.extend(
                 render_permanent_receipt(&committed, "finding", None, env)
                     .lines()
@@ -709,6 +711,7 @@ fn pills_are_separated_by_two_spaces_in_every_view() {
             show_project: true,
             status: None,
             viewport_rows: 5,
+            ..TodayView::default()
         },
         RenderEnv::plain(200),
     )
@@ -803,6 +806,7 @@ fn findings_table_today_triage_and_digest_views_render_cleanly() {
             show_project: false,
             status: None,
             viewport_rows: 12,
+            ..TodayView::default()
         },
         RenderEnv::plain(160),
     )
@@ -812,9 +816,9 @@ fn findings_table_today_triage_and_digest_views_render_cleanly() {
     assert!(today.contains("#7"));
 
     let triage =
-        render_triage_frame(&sample[0], 0, 3, "paper", None, RenderEnv::plain(160)).join("\n");
+        render_triage_frame(&triage_view(&sample, 0, None), RenderEnv::plain(160)).join("\n");
     assert!(triage.contains("taskvoice triage"));
-    assert!(triage.contains("1/3"));
+    assert!(triage.contains("1/1"));
 
     let digest = render_digest_markdown(&DigestReport {
         completed: &sample,
@@ -869,6 +873,7 @@ fn today_plain_renders_15_rows_review_resets_skip_and_digest_sanitizes_summary()
             show_project: false,
             status: None,
             viewport_rows: 12,
+            ..TodayView::default()
         },
         RenderEnv::plain(80),
     )
@@ -900,6 +905,21 @@ fn today_plain_renders_15_rows_review_resets_skip_and_digest_sanitizes_summary()
     });
     assert!(!digest.contains('\x1b'));
     assert!(digest.contains("- Red bullet\n- Second bullet"));
+}
+
+/// Triage in the `paper` project showing `tasks[index]`.
+fn triage_view<'a>(
+    tasks: &'a [TwTask],
+    index: usize,
+    status: Option<&'a StatusMessage>,
+) -> TriageView<'a> {
+    TriageView {
+        tasks,
+        index,
+        scope: "paper",
+        status,
+        prompt: None,
+    }
 }
 
 fn stale_task(n: u64) -> TwTask {
@@ -966,7 +986,6 @@ fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
         .collect();
     let question = StatusMessage::confirmation("[y] delete selected task?");
     for selected in [15, 14, 8, 0] {
-        let task = &tasks[selected];
         let today = render_today_selection(
             &TodayView {
                 tasks: &tasks,
@@ -976,6 +995,7 @@ fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
                 show_project: true,
                 status: Some(&question),
                 viewport_rows: today_viewport_rows(24),
+                ..TodayView::default()
             },
             RenderEnv {
                 now: Local::now(),
@@ -985,11 +1005,7 @@ fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
             },
         );
         let triage = render_triage_selection(
-            task,
-            selected,
-            tasks.len(),
-            "paper",
-            Some(&question),
+            &triage_view(&tasks, selected, Some(&question)),
             RenderEnv {
                 now: Local::now(),
                 width: 80,
@@ -1147,6 +1163,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
                 show_project: false,
                 status: None,
                 viewport_rows: 12,
+                ..TodayView::default()
             },
             RenderEnv::plain(width),
         )),
@@ -1155,11 +1172,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
     bars.push((
         "triage",
         last(render_triage_frame(
-            &tasks[0],
-            0,
-            3,
-            "paper",
-            None,
+            &triage_view(&tasks, 0, None),
             RenderEnv::plain(width),
         )),
         vec!["done", "keep", "quit"],
@@ -1191,8 +1204,8 @@ fn key_hint_bars_fit_one_row_and_keep_the_primary_action_and_cancel() {
             "  Enter send · Esc cancel · …",
             "  Enter commit · Esc cancel",
             "  Enter commit · Esc cancel",
-            "  [d] done · [q] quit · …",
-            "  d done · k keep · q quit · …",
+            "  d done · ? help · q quit · …",
+            "  d done · n keep · q quit · …",
         ]
     );
     // At 120 columns the recording, Today and Triage bars show every hint.
@@ -1378,6 +1391,7 @@ fn layout_follows_the_terminal_size() {
                 show_project: false,
                 status: Some(&StatusMessage::information("✓ completed Task number 0")),
                 viewport_rows: today_viewport_rows(rows),
+                ..TodayView::default()
             },
             RenderEnv::plain(80),
         );
@@ -1645,4 +1659,72 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
         joined.contains("■ STOP     [deadbeef] (stop active timer)"),
         "{joined}"
     );
+}
+
+/// UX-15: Enter in Today opens the selected task's details under its row: every note, the tags
+/// the row has no room for, when it was added and since when it is active.
+#[test]
+fn todays_details_show_the_notes_the_hidden_tags_and_dates_of_the_selected_task() {
+    use chrono::TimeZone;
+    let now = Local
+        .with_ymd_and_hms(2026, 12, 22, 18, 0, 0)
+        .single()
+        .unwrap();
+    let utc = |h, d| {
+        Local
+            .with_ymd_and_hms(2026, 12, d, h, 5, 0)
+            .single()
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+            .format("%Y%m%dT%H%M%SZ")
+            .to_string()
+    };
+    let mut noted = stale_task(1);
+    noted.annotations = vec![TwAnnotation {
+        entry: None,
+        description: "Checked with Ana".into(),
+    }];
+    noted.tags = ["a", "b", "c", "d"].map(String::from).to_vec();
+    noted.entry = Some(utc(9, 1));
+    noted.start = Some(utc(17, 22));
+    let mut bare = stale_task(2);
+    bare.entry = Some(utc(8, 22));
+    let tasks = [noted, bare];
+    let frame = |selected| {
+        render_today_frame(
+            &TodayView {
+                tasks: &tasks,
+                scope: "paper",
+                selected: Some(selected),
+                viewport_rows: 10,
+                details: true,
+                ..TodayView::default()
+            },
+            RenderEnv {
+                now,
+                ..RenderEnv::plain(80)
+            },
+        )
+    };
+    let first = frame(0);
+    let row = first
+        .iter()
+        .position(|l| l.contains("Task number 1"))
+        .unwrap();
+    assert_eq!(
+        first[row + 1..row + 3],
+        [
+            "         ↳ Checked with Ana",
+            "         #a  #b  #c  #d  added Tue Dec 1 · active since 17:05",
+        ],
+        "{first:#?}"
+    );
+    let second = frame(1);
+    let row = second
+        .iter()
+        .position(|l| l.contains("Task number 2"))
+        .unwrap();
+    assert_eq!(second[row + 1], "         no notes · added today");
+    // Only the selected task shows its details.
+    assert!(!second.iter().any(|l| l.contains("Checked with Ana")));
 }

@@ -82,6 +82,7 @@ pub fn run_today_flow(
                 show_project: scope_project.is_none(),
                 status: None,
                 viewport_rows: tasks.len(),
+                ..TodayView::default()
             },
             RenderEnv {
                 color: ui.stdout_color,
@@ -114,6 +115,7 @@ pub fn run_today_flow(
         tw: &tw,
         state_dir,
         opts: &view_opts,
+        single_active: cfg.behavior.single_active,
     };
     let session = views::interact(tasks, view, writes, ui)?;
     if session.modified {
@@ -208,6 +210,7 @@ pub fn run_triage_flow(
         tw: &tw,
         state_dir,
         opts: &view_opts,
+        single_active: cfg.behavior.single_active,
     };
     let session = views::interact(stale, view, writes, ui)?;
     if session.modified {

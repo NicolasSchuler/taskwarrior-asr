@@ -188,6 +188,12 @@ pub enum DirectChange {
     Snooze { wait: String },
     /// Delete the task; undo returns it to pending.
     Delete,
+    /// Complete the task without a closing note; undo reopens it.
+    Complete,
+    /// Start the task (it becomes active); undo stops it again.
+    Start,
+    /// Stop the active task; undo starts it again with its old start time.
+    Stop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -274,7 +274,7 @@ pub enum Command {
     #[command(visible_alias = "focus")]
     Today(TodayArgs),
 
-    /// Go through stale open tasks one at a time: done, wait, promote to P:H, keep or drop.
+    /// Go through stale open tasks one at a time: done, wait, change the priority, keep or drop.
     Triage(TriageArgs),
 
     /// Complete a task by ID, UUID or words from its description (no LLM).

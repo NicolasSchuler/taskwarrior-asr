@@ -90,9 +90,10 @@ taskvoice today
 
 Today (alias `focus`) shows active tasks first, then overdue tasks, then the rest by urgency. Waiting tasks count toward the total waiting, but stay out of the list.
 
-1. Select a task with <kbd>↑</kbd> or <kbd>↓</kbd>.
+1. Select a task with <kbd>↑</kbd> or <kbd>↓</kbd>. <kbd>Enter</kbd> shows its notes, tags and dates.
 2. Press <kbd>s</kbd> to start or stop it, <kbd>a</kbd> to add a note, <kbd>w</kbd> to wait a week or <kbd>d</kbd> to finish. The selection follows a task if it moves.
-3. Press <kbd>q</kbd> to leave. Changes take effect as you make them.
+3. The status line says what happened, such as `✓ completed Send draft · u undo`. Press <kbd>u</kbd> to take it back.
+4. Press <kbd>q</kbd> to leave. Changes take effect as you make them, and a summary of them stays in the terminal.
 
 ### Revisit neglected tasks
 
@@ -104,9 +105,9 @@ Triage shows one stale task at a time. By default these are open tasks that have
 
 ![Triage shows Fix the tokenizer test, the first of five tasks, with keys to finish, defer, prioritize, keep or drop it.](assets/triage.png)
 
-Press <kbd>k</kbd> to keep the task unchanged, <kbd>p</kbd> to raise its priority, <kbd>w</kbd> or <kbd>W</kbd> to defer it, or <kbd>d</kbd> to complete it. Press <kbd>q</kbd> to leave.
+Press <kbd>n</kbd> or <kbd>Enter</kbd> to keep the task unchanged, <kbd>p</kbd> to change its priority, <kbd>w</kbd> or <kbd>W</kbd> to defer it, or <kbd>d</kbd> to complete it. <kbd>k</kbd> goes back a card. After the last card, press <kbd>Enter</kbd> or <kbd>q</kbd> to leave.
 
-In both screens, <kbd>x</kbd> asks to delete and <kbd>y</kbd> confirms. Each recorded change has its own undo step. If the selection doesn’t fit, enlarge the terminal to enable task actions. Use `--plain` or redirect output for a noninteractive list. See [all keys](keys.md#today).
+Both screens take the same keys, and <kbd>?</kbd> lists them. <kbd>x</kbd> asks to delete and only <kbd>y</kbd> confirms. <kbd>u</kbd> undoes the screen's own last change, never one made elsewhere in the meantime, and each recorded change is also a step for `taskvoice undo`. If the selection doesn’t fit, enlarge the terminal to enable task actions. Use `--plain` or redirect output for a noninteractive list. See [all keys](keys.md#today).
 
 ## Search findings
 
