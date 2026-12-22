@@ -105,7 +105,7 @@ use crate::cli::{Cli, Command};
 use crate::config::{Config, state_dir};
 use crate::context::resolve_context;
 use crate::doctor::DoctorOptions;
-use crate::mcp::McpServer;
+use crate::mcp::{McpOptions, McpServer};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::{UiContext, sanitize_display_text, style};
 use anyhow::bail;
@@ -332,9 +332,17 @@ pub async fn run_with_start_and_notify(
         Some(Command::Context(args)) => {
             commands::run_context_flow(&cfg, &state, &cwd, args, &cli, ui)
         }
-        Some(Command::Mcp) => {
+        Some(Command::Mcp(args)) => {
             let tw = TaskwarriorClient::default();
-            let server = McpServer::new(cfg, state, cwd, cli.project.clone(), tw);
+            let server = McpServer::new(cfg, state, cwd, cli.project.clone(), tw).with_options(
+                McpOptions {
+                    read_only: args.read_only,
+                    lock_project: args.lock_project.clone(),
+                    client_project_dir: std::env::var_os("CLAUDE_PROJECT_DIR")
+                        .filter(|dir| !dir.is_empty())
+                        .map(PathBuf::from),
+                },
+            )?;
             if let Some(rx) = sigterm_rx {
                 server.run_stdio_with_shutdown(rx).await
             } else {
@@ -383,7 +391,7 @@ pub async fn run_with_start_and_notify(
         Some(signal)
             if result.is_ok()
                 && !work_completed()
-                && !matches!(cli.command, Some(Command::Mcp)) =>
+                && !matches!(cli.command, Some(Command::Mcp(_))) =>
         {
             bail!("stopped by {signal}")
         }
@@ -458,7 +466,7 @@ fn installs_termination_watcher(command: Option<&Command>) -> bool {
                 | Command::Today(_)
                 | Command::Triage(_)
                 | Command::Doctor(_)
-                | Command::Mcp
+                | Command::Mcp(_)
         )
     )
 }

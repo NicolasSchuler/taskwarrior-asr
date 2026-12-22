@@ -103,10 +103,8 @@ pub(super) fn commit_and_finalize(
             stopped_by_signal_error(),
         ));
     }
-    let commit_opts = CommitOptions {
-        source_annotation: source_annotation.map(ToString::to_string),
-        ..CommitOptions::for_capture(cfg, ctx, review, annotation_transcript)
-    };
+    let commit_opts = CommitOptions::for_capture(cfg, ctx, review, annotation_transcript)
+        .with_source_annotation(source_annotation.map(ToString::to_string));
     let transcript_to_save =
         fallback_transcript.map(|original| annotation_transcript.unwrap_or(original));
 

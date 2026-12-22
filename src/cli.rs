@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::bail;
-use chrono::{DateTime, Days, Local, Utc};
+use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -18,6 +18,7 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
 use crate::taskwarrior::{
     Priority, TaskwarriorError, normalize_due, sanitize_project, sanitize_tag,
 };
+use crate::text::search::parse_date_bound;
 
 /// Heading under which every subcommand's help lists the options shared by all commands, so they
 /// are not interleaved with the subcommand's own options.
@@ -83,6 +84,12 @@ Examples:
   taskvoice retry                    Retry the newest saved capture
   taskvoice retry <NAME> --yes       Retry one capture (file name or prefix) without review
   taskvoice retry <NAME> --drop      Discard one";
+
+const MCP_EXAMPLES: &str = "\
+Examples:
+  claude mcp add taskvoice -- taskvoice mcp
+  taskvoice mcp --read-only
+  taskvoice mcp --lock-project paper";
 
 const STATUS_EXAMPLES: &str = "\
 Examples:
@@ -261,7 +268,8 @@ pub enum Command {
     Context(ContextArgs),
 
     /// Run the MCP server that lets coding agents read and update your tasks and findings.
-    Mcp,
+    #[command(after_help = MCP_EXAMPLES)]
+    Mcp(McpArgs),
 
     /// Print or install integrations for Kitty, your shell, global hotkeys or the Antigravity
     /// CLI.
@@ -496,7 +504,9 @@ pub struct TriageArgs {
 
 #[derive(Debug, Args)]
 pub struct DoneArgs {
-    /// Task numeric ID, UUID, or fuzzy description keywords.
+    /// Task numeric ID, UUID, or words from its description or tags. A task that contains
+    /// every word (or the whole phrase) is completed; when only some words match, `done` shows
+    /// the closest tasks with the words found and missing, and asks first.
     #[arg(value_name = "ID_OR_QUERY")]
     pub query: Vec<String>,
 
@@ -504,10 +514,25 @@ pub struct DoneArgs {
     #[arg(long)]
     pub all: bool,
 
-    /// When the query matches several tasks, complete the top-ranked match instead of failing
-    /// (`--yes` alone refuses an ambiguous query).
+    /// When several tasks contain every word of the query, complete the top-ranked one instead
+    /// of failing (`--yes` alone refuses an ambiguous query). A weak match, where some words
+    /// are missing, is never completed without asking.
     #[arg(long)]
     pub first: bool,
+}
+
+/// Limits for `taskvoice mcp`, enforced on every call (not only by hiding tools).
+#[derive(Debug, Args, Default)]
+pub struct McpArgs {
+    /// Offer only the tools that read: listing, searching and meeting notes. Calls to tools that
+    /// change tasks are refused.
+    #[arg(long)]
+    pub read_only: bool,
+
+    /// Confine every call to this project and its subprojects: other projects, `all_projects`,
+    /// `any_project`, and `cwd` or `project` arguments that point elsewhere are refused.
+    #[arg(long, value_name = "PROJECT", value_parser = parse_project)]
+    pub lock_project: Option<String>,
 }
 
 #[derive(Debug, Args, Default)]
@@ -545,13 +570,36 @@ pub struct AskArgs {
 
 #[derive(Debug, Args)]
 pub struct FindingsArgs {
-    /// Optional keyword search across descriptions, tags, and annotations.
+    /// Words to search for. Every word must appear in the description, project, a tag or an
+    /// annotation; letter case is ignored and words are matched exactly as typed (`LR`, `C++`,
+    /// `lr=1e-2`). A word of one or two characters must stand alone. Put a phrase in double
+    /// quotes, and `--` before a word that starts with a dash.
     #[arg(value_name = "QUERY")]
     pub query: Vec<String>,
 
-    /// Filter by an additional tag (e.g. `--tag lora`).
+    /// Only findings with this tag; repeat to require several (e.g. `-t lora -t opt`).
     #[arg(short = 't', long, value_name = "TAG", value_parser = parse_tag_flag)]
-    pub tag: Option<String>,
+    pub tag: Vec<String>,
+
+    /// Only findings logged on or after DATE: `YYYY-MM-DD`, `today`, `yesterday`, or a number
+    /// of days back (`7` or `7d`).
+    #[arg(long, value_name = "DATE", value_parser = parse_date_bound_flag)]
+    pub since: Option<NaiveDate>,
+
+    /// Only findings logged on or before DATE (same forms as `--since`).
+    #[arg(long, value_name = "DATE", value_parser = parse_date_bound_flag)]
+    pub until: Option<NaiveDate>,
+
+    /// Only findings logged on a Git branch: `--branch=NAME`, or `--branch` alone for the
+    /// branch the repository is on now.
+    #[arg(
+        long,
+        value_name = "NAME",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ""
+    )]
+    pub branch: Option<String>,
 
     /// Display attached annotations (`git:`, `transcript:`, etc.) beneath each finding.
     #[arg(short = 'v', long)]
@@ -793,6 +841,11 @@ fn parse_priority_flag(raw: &str) -> Result<String, String> {
     Priority::parse_loose(raw)
         .map(|p| p.as_str().to_string())
         .ok_or_else(|| format!("invalid priority `{}` (expected H, M, or L)", raw.trim()))
+}
+
+/// Clap value parser for `findings --since` / `--until`, relative to today's local date.
+fn parse_date_bound_flag(raw: &str) -> Result<NaiveDate, String> {
+    parse_date_bound(raw, Local::now().date_naive())
 }
 
 fn parse_tag_flag(raw: &str) -> Result<String, String> {

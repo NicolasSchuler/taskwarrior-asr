@@ -1,5 +1,7 @@
 //! Local keyword matching for queries, review hints and selecting context for a prompt.
 
+pub mod search;
+
 use std::collections::HashSet;
 
 use crate::taskwarrior::TwTask;

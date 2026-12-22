@@ -289,3 +289,497 @@ fn perf_uses_one_window_for_counts_records_and_chart() {
         }
     }
 }
+
+/// One `taskvoice mcp` session in the repository; see [`support::mcp_calls`].
+fn mcp_calls(env: &IsolatedEnv, version: &str, calls: &[(&str, Value)]) -> Vec<(Value, bool)> {
+    let mut command = env.cmd();
+    command.arg("mcp");
+    support::mcp_calls(command, version, calls)
+}
+
+fn descriptions(list: &Value) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .as_array()
+        .unwrap_or_else(|| panic!("not a list: {list}"))
+        .iter()
+        .map(|t| t["description"].as_str().unwrap().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+fn seed_findings(env: &IsolatedEnv) {
+    let finding = |n: u32, text: &str, tags: &[&str], end: &str, git: &str| {
+        let mut tags: Vec<&str> = tags.to_vec();
+        tags.push("finding");
+        json!({
+            "uuid": format!("00000000-0000-4000-8000-{n:012}"), "status": "completed",
+            "description": text, "project": "paper.ablation", "tags": tags,
+            "entry": end, "end": end,
+            "annotations": [{"entry": end, "description": format!("git: {git}")}],
+        })
+    };
+    env.import_tasks(&[
+        finding(
+            1,
+            "LR 0.1 diverges on the small split",
+            &["opt"],
+            "20261201T120000Z",
+            "main@aaaaaaa",
+        ),
+        finding(
+            2,
+            "LRU cache thrashes under load",
+            &[],
+            "20261202T120000Z",
+            "main@bbbbbbb",
+        ),
+        finding(
+            3,
+            "Tokenizer drops emoji",
+            &["data"],
+            "20261203T120000Z",
+            "feature/tok@ccccccc",
+        ),
+        finding(
+            4,
+            "Port kernel to C++ 20 was slower",
+            &["perf"],
+            "20261204T120000Z",
+            "main@ddddddd",
+        ),
+        finding(
+            5,
+            "AdamW lr=1e-2 diverged, lr=1e-3 converged",
+            &["opt"],
+            "20261205T120000Z",
+            "main@eeeeeee",
+        ),
+        finding(
+            6,
+            "Running with --flag hides the warning",
+            &[],
+            "20261206T120000Z",
+            "feature/tok@fffffff",
+        ),
+    ]);
+}
+
+#[test]
+fn findings_search_is_exact_and_identical_in_the_cli_and_mcp() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    seed_findings(&env);
+    let cases: [(&[&str], &str, &[&str]); 6] = [
+        // `LR` stands alone in "lr=1e-2" but is part of "LRU".
+        (
+            &["LR"],
+            "LR",
+            &[
+                "AdamW lr=1e-2 diverged, lr=1e-3 converged",
+                "LR 0.1 diverges on the small split",
+            ],
+        ),
+        (&["C++"], "C++", &["Port kernel to C++ 20 was slower"]),
+        (
+            &["lr=1e-2"],
+            "lr=1e-2",
+            &["AdamW lr=1e-2 diverged, lr=1e-3 converged"],
+        ),
+        (
+            &["--", "--flag"],
+            "--flag",
+            &["Running with --flag hides the warning"],
+        ),
+        // `paper` is only in the project name: every term must be found, in any field.
+        (
+            &["tokenizer", "paper"],
+            "tokenizer paper",
+            &["Tokenizer drops emoji"],
+        ),
+        (&["tokenizer", "missing"], "tokenizer missing", &[]),
+    ];
+    let calls: Vec<(&str, Value)> = cases
+        .iter()
+        .map(|(_, query, _)| ("search_findings", json!({"query": query})))
+        .collect();
+    let mcp = mcp_calls(&env, "2025-06-18", &calls);
+    for ((cli_args, query, expected), (payload, is_error)) in cases.iter().zip(&mcp) {
+        // `--json` goes first: after `--` it would be a search word.
+        let out = env
+            .cmd()
+            .args(["--json", "findings"])
+            .args(*cli_args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{query}: {out:?}");
+        let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(descriptions(&cli), *expected, "CLI {query}");
+        assert!(!is_error, "{payload}");
+        assert_eq!(descriptions(&payload["findings"]), *expected, "MCP {query}");
+    }
+
+    // A query with no words is refused instead of listing everything.
+    let out = env.cmd().args(["findings", "", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let mcp = mcp_calls(
+        &env,
+        "2025-06-18",
+        &[("search_findings", json!({"query": "  "}))],
+    );
+    assert!(mcp[0].1, "{:?}", mcp[0]);
+}
+
+#[test]
+fn explicitly_global_items_get_no_repository_tags_from_the_cli_or_mcp() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    json_result(&env, &["add", "--global", "CLI global task"]);
+    json_result(&env, &["note", "--global", "CLI global finding"]);
+    let mcp = mcp_calls(
+        &env,
+        "2025-06-18",
+        &[
+            (
+                "add_todo",
+                json!({"description": "MCP global task", "project": ""}),
+            ),
+            (
+                "log_finding",
+                json!({"description": "MCP global finding", "project": ""}),
+            ),
+            ("add_todo", json!({"description": "MCP repo task"})),
+        ],
+    );
+    assert!(mcp.iter().all(|(_, is_error)| !is_error), "{mcp:?}");
+    let tasks = env.export();
+    let by_name = |name: &str| {
+        tasks
+            .iter()
+            .find(|t| t["description"] == name)
+            .unwrap_or_else(|| panic!("{name} missing: {tasks:?}"))
+            .clone()
+    };
+    for global in ["CLI global task", "MCP global task"] {
+        let task = by_name(global);
+        assert!(task["project"].is_null(), "{task}");
+        assert!(task.get("tags").is_none(), "{task}");
+    }
+    for global in ["CLI global finding", "MCP global finding"] {
+        let task = by_name(global);
+        assert!(task["project"].is_null(), "{task}");
+        assert_eq!(task["tags"], json!(["finding"]), "{task}");
+        assert!(
+            task.get("annotations").is_none(),
+            "no repository git ref: {task}"
+        );
+    }
+    let repo_task = by_name("MCP repo task");
+    assert_eq!(repo_task["project"], "paper.ablation");
+    assert_eq!(repo_task["tags"], json!(["research"]));
+}
+
+/// ARCH-7: every surface builds `CommitOptions` through a named constructor, so the command
+/// line, the MCP server and captures cannot drift apart again. Test code may build literals.
+#[test]
+fn commit_options_are_built_only_by_named_constructors() {
+    fn visit(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    visit(&src, &mut files);
+    let allowed = ["domain.rs", "capture_commit.rs"];
+    let mut offenders = Vec::new();
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        if name == "tests.rs" || allowed.contains(&name.as_str()) {
+            continue;
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        // Unit tests sit in a trailing `#[cfg(test)]` module.
+        let production = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for (n, line) in production.lines().enumerate() {
+            let Some(at) = line.find("CommitOptions {") else {
+                continue;
+            };
+            let before = line[..at].trim_end().trim_end_matches('&').trim_end();
+            let declaration = ["struct", "for", "impl", "->"]
+                .iter()
+                .any(|word| before.ends_with(word));
+            if !declaration {
+                offenders.push(format!("{}:{}: {}", file.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "build CommitOptions with a constructor from capture_commit.rs:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// CQ-10: a Markdown brief that cannot be written is reported, not hidden behind `null`.
+#[test]
+fn mcp_reports_a_markdown_brief_it_could_not_update() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mirror = env.repo.join(".taskvoice/TASKS.md");
+    fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+    fs::write(&mirror, "# My own notes\n").unwrap();
+    let results = mcp_calls(
+        &env,
+        "2025-06-18",
+        &[
+            ("add_todo", json!({"description": "Saved anyway"})),
+            ("complete_todo", json!({"id_or_uuid": 1})),
+        ],
+    );
+    for (payload, is_error) in &results {
+        assert!(!is_error, "{payload}");
+        assert!(payload["synced_markdown"].is_null(), "{payload}");
+        let warning = payload["sync_warning"].as_str().unwrap_or_default();
+        assert!(
+            warning.contains("could not be updated") && warning.contains("non-taskvoice"),
+            "{payload}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&mirror).unwrap(), "# My own notes\n");
+    assert_eq!(env.export()[0]["status"], "completed");
+
+    // With the file gone, the brief is written and no warning is returned.
+    fs::remove_file(&mirror).unwrap();
+    let results = mcp_calls(
+        &env,
+        "2025-06-18",
+        &[("add_todo", json!({"description": "Next"}))],
+    );
+    assert!(
+        results[0].0.get("sync_warning").is_none(),
+        "{:?}",
+        results[0]
+    );
+    assert!(results[0].0["synced_markdown"].as_str().is_some());
+    assert!(
+        fs::read_to_string(&mirror)
+            .unwrap()
+            .starts_with("# taskvoice context (")
+    );
+}
+
+/// PERF-2: the project context stays small however many tasks are open.
+#[test]
+fn mcp_project_context_is_capped_and_compact() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let tasks: Vec<Value> = (0..134)
+        .map(|i| {
+            json!({
+                "uuid": format!("00000000-0000-4000-8000-{i:012}"), "status": "pending",
+                "description": format!("Synthetic task number {i} for measuring the brief"),
+                "project": "paper.ablation", "entry": "20261201T100000Z", "tags": ["x"],
+            })
+        })
+        .collect();
+    env.import_tasks(&tasks);
+    use std::io::Write;
+    let mut child = env
+        .cmd()
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"get_project_context","arguments":{{}}}}}}"#).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let line = String::from_utf8(out.stdout).unwrap();
+    let response = line.lines().nth(1).unwrap();
+    // 0.1.1 answered with 108 KB here (Markdown, pretty and compact JSON of all 134 tasks).
+    assert!(response.len() < 20_000, "{} bytes", response.len());
+    let result: Value = serde_json::from_str(response).unwrap();
+    let context = &result["result"]["structuredContent"];
+    assert_eq!(context["todo_count"], 134);
+    assert_eq!(context["todos"].as_array().unwrap().len(), 30);
+    assert_eq!(context["has_more_todos"], true);
+    assert!(context.get("markdown").is_none());
+}
+
+// --- 1d CLI: findings filters and done matching ---
+
+fn findings_json(env: &IsolatedEnv, args: &[&str]) -> Vec<String> {
+    let out = env
+        .cmd()
+        .args(["--json", "findings"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    descriptions(&serde_json::from_slice(&out.stdout).unwrap())
+}
+
+#[test]
+fn findings_narrow_by_tags_dates_and_branch() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    seed_findings(&env);
+    let lr_opt = [
+        "AdamW lr=1e-2 diverged, lr=1e-3 converged",
+        "LR 0.1 diverges on the small split",
+    ];
+    assert_eq!(findings_json(&env, &["-t", "opt"]), lr_opt);
+    assert_eq!(findings_json(&env, &["-t", "OPT", "lr"]), lr_opt);
+    assert!(findings_json(&env, &["-t", "opt", "-t", "perf"]).is_empty());
+    assert_eq!(
+        findings_json(&env, &["--since", "2026-12-03", "--until", "2026-12-04"]),
+        ["Port kernel to C++ 20 was slower", "Tokenizer drops emoji"]
+    );
+    assert_eq!(
+        findings_json(&env, &["--branch=feature/tok"]),
+        [
+            "Running with --flag hides the warning",
+            "Tokenizer drops emoji"
+        ]
+    );
+    assert_eq!(
+        findings_json(&env, &["--branch=feature/tok", "--since", "2026-12-04"]),
+        ["Running with --flag hides the warning"]
+    );
+
+    // A bare `--branch` means the branch the repository is on now.
+    let checkout = std::process::Command::new("git")
+        .args(["checkout", "-q", "-b", "topic/bare-branch"])
+        .current_dir(&env.repo)
+        .status()
+        .unwrap();
+    assert!(checkout.success());
+    json_result(&env, &["note", "Logged on the topic branch"]);
+    assert_eq!(
+        findings_json(&env, &["--branch"]),
+        ["Logged on the topic branch"]
+    );
+
+    for bad in [
+        &["--since", "tomorrow"][..],
+        &["--until", "2026-13-01"],
+        &["--since", "2026-12-05", "--until", "2026-12-01"],
+    ] {
+        let out = env.cmd().arg("findings").args(bad).output().unwrap();
+        assert!(!out.status.success(), "{bad:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{bad:?}");
+    }
+}
+
+#[test]
+fn findings_table_without_colour_has_no_escape_sequences() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    seed_findings(&env);
+    let out = env.cmd().args(["findings", "-v", "lr"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let table = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        table.contains("LR 0.1 diverges on the small split"),
+        "{table}"
+    );
+    assert!(table.contains("git: main@aaaaaaa"), "{table}");
+    assert!(!table.contains('\x1b'), "{table:?}");
+}
+
+fn history_lines(env: &IsolatedEnv) -> usize {
+    fs::read_to_string(env.state_dir.join("history.jsonl"))
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn done_never_completes_a_weak_match_without_asking() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let manuscript = json_result(&env, &["add", "Send manuscript", "--due", "2099-01-02"]);
+    let id = manuscript["items"][0]["id"].as_u64().unwrap().to_string();
+    let batches = history_lines(&env);
+
+    // `--yes`, `--first` and a missing terminal all mean "do not ask", never "guess".
+    for args in [
+        &["done", "send", "invoice", "--yes"][..],
+        &["done", "send", "invoice", "--first"],
+        &["done", "send", "invoice"],
+    ] {
+        let out = env.cmd().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for expected in ["Send manuscript", "invoice", "paper.ablation", "2099-01-02"] {
+            assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        }
+        assert!(stderr.contains(&format!("taskvoice done {id}")), "{stderr}");
+    }
+
+    let out = env
+        .cmd()
+        .args(["--json", "done", "send", "invoice"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["completed"], false);
+    assert_eq!(report["reason"], "weak_match");
+    assert_eq!(report["query"], "send invoice");
+    let candidate = &report["candidates"][0];
+    assert_eq!(candidate["description"], "Send manuscript");
+    assert_eq!(candidate["id"].to_string(), id);
+    assert_eq!(candidate["project"], "paper.ablation");
+    assert!(candidate["due"].as_str().unwrap().starts_with("2099-01-02"));
+    assert_eq!(candidate["matched"], json!(["send"]));
+    assert_eq!(candidate["missing"], json!(["invoice"]));
+    assert_eq!(report["candidates"].as_array().unwrap().len(), 1);
+
+    assert_eq!(env.export()[0]["status"], "pending");
+    assert_eq!(history_lines(&env), batches, "nothing was recorded");
+
+    // Every distinctive word found: completed without asking, the weak candidate untouched.
+    json_result(&env, &["add", "Send the invoice to ACME"]);
+    let done = json_result(&env, &["done", "send", "invoice", "--yes"]);
+    assert_eq!(done["items"][0]["description"], "Send the invoice to ACME");
+    let tasks = env.export();
+    let status =
+        |name: &str| tasks.iter().find(|t| t["description"] == name).unwrap()["status"].clone();
+    assert_eq!(status("Send the invoice to ACME"), "completed");
+    assert_eq!(status("Send manuscript"), "pending");
+
+    // An explicit ID still acts directly.
+    json_result(&env, &["done", &id]);
+    assert_eq!(
+        env.export()
+            .iter()
+            .find(|t| t["description"] == "Send manuscript")
+            .unwrap()["status"],
+        "completed"
+    );
+}

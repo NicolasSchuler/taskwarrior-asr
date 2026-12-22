@@ -114,7 +114,7 @@ Give each kind of fact one home.
 | Product orientation and links for language models | [llm.txt](llm.txt). Keep it short and point to the guides for procedures |
 | Every setting and its default | [config.example.toml](config.example.toml). A test checks it against the built-in defaults and that it names every setting |
 | A command's flags and examples | `taskvoice COMMAND --help`, from `src/cli.rs` |
-| MCP tool arguments | The server's `tools/list` reply, from `tool_definitions` in `src/mcp/arguments.rs` |
+| MCP tool arguments | The server's `tools/list` reply, from the tool table in `src/mcp/tools.rs` |
 | Kitty, shell, hotkey and Antigravity snippets | `taskvoice install TARGET`, from `src/install.rs` |
 
 ### Writing a guide
