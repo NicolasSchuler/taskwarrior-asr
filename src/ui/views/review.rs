@@ -477,6 +477,7 @@ fn build_metadata_pills(
         pills.push(styled);
     }
 
+    // A finding always gets the finding tag, and its FINDING badge already says so.
     let mut all_tags = Vec::new();
     if item.kind == ItemKind::Finding {
         all_tags.push(opts.finding_tag.clone());
@@ -498,7 +499,11 @@ fn build_metadata_pills(
             all_tags.push(t.clone());
         }
     }
-    for tag in all_tags {
+    let shown_by_badge = (item.kind == ItemKind::Finding).then_some(opts.finding_tag.as_str());
+    for tag in all_tags
+        .iter()
+        .filter(|tag| Some(tag.as_str()) != shown_by_badge)
+    {
         let safe_tag = sanitize_display_text(&tag);
         pills.push(style::muted(color, &format!("#{safe_tag}")));
     }

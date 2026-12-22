@@ -96,6 +96,50 @@ fn review_cards_name_the_day_even_for_today_and_tomorrow() {
     assert!(frame.contains("wait:Sun Dec 06 09:00 · today"), "{frame}");
 }
 
+/// The FINDING badge already says what the finding tag would: its pill is left out there, and
+/// only there.
+#[test]
+fn the_finding_badge_replaces_the_finding_tag_pill() {
+    let finding = StructuredItem {
+        tags: vec!["training".into(), "finding".into()],
+        ..todo("lr=3e-4 diverged")
+    };
+    let finding = StructuredItem {
+        kind: ItemKind::Finding,
+        ..finding
+    };
+    let tagged_todo = StructuredItem {
+        tags: vec!["finding".into()],
+        ..todo("Write up the divergence")
+    };
+    let opts = CommitOptions {
+        finding_tag: "finding".into(),
+        default_tags: vec!["finding".into()],
+        ..CommitOptions::default()
+    };
+    let items = [finding, tagged_todo];
+    let frame = render_review_frame(
+        None,
+        &cards(&items),
+        &opts,
+        None,
+        &ReviewViewState::new(false, false),
+        None,
+        RenderEnv::plain(120),
+    );
+    let pills_after = |title: &str| {
+        let at = frame.iter().position(|l| l.contains(title)).unwrap();
+        frame[at + 1].clone()
+    };
+    let finding_pills = pills_after("lr=3e-4 diverged");
+    assert!(finding_pills.contains("#training"), "{frame:#?}");
+    assert!(!finding_pills.contains("#finding"), "{frame:#?}");
+    assert!(
+        pills_after("Write up the divergence").contains("#finding"),
+        "{frame:#?}"
+    );
+}
+
 #[test]
 fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
     let items = vec![
