@@ -1191,8 +1191,9 @@ fn skips_and_card_edits_survive_each_other_and_u_takes_back_the_last() {
     term.master().write_all(b"j\t\x15Third plan\r").unwrap();
     term.wait_until("was “Third draft”");
     term.master().write_all(b"u").unwrap();
-    // The status row comes before the summary in the frame.
-    term.wait_until_all(&["Undid the last change.", "Saves 2 of 3 items."]);
+    // The renderer rewrites only rows that changed, and the summary still reads "Saves 2 of 3
+    // items.", so it is not sent again; the commit below shows that the skip survived.
+    term.wait_until_all(&["Undid the last change.", "Third draft"]);
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     let mut titles: Vec<String> = env
