@@ -1466,6 +1466,7 @@ fn undo_reports_a_corrupt_trailing_history_line_and_the_batch_it_acted_on() {
     let clean = UndoBatchReport {
         batch: empty_batch("clean"),
         history_warnings: vec![],
+        warnings: vec![],
         reversals: Vec::new(),
     };
     assert!(
@@ -1634,4 +1635,110 @@ fn exports_with_raw_control_characters_still_parse() {
     let tasks: Vec<TwTask> = parse_export_json(valid).unwrap();
     assert_eq!(tasks[0].description, "tab\there");
     assert!(parse_export_json::<Vec<TwTask>>("[{\"id\":\u{1b}}]").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_writes_quote_stderr_then_stdout_and_logs_get_only_the_exit_code() {
+    use std::os::unix::process::ExitStatusExt;
+    let output = |stdout: &str, stderr: &str| std::process::Output {
+        status: std::process::ExitStatus::from_raw(4 << 8),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    let message = |stdout, stderr| FailedExit::from_output(4, &output(stdout, stderr)).message;
+    assert_eq!(message("ignored\n", " sync failed \n"), "sync failed");
+    assert_eq!(
+        message(
+            "Created task 3fa85f64-5717-4562-b3fc-2c963f66afa6.\nTask 2 'x' already started.\n",
+            ""
+        ),
+        "Task 2 'x' already started."
+    );
+    assert_eq!(message("Created task 7.\n", "  "), writes::NO_MESSAGE);
+
+    let secret = "Call Dr. Who about the biopsy";
+    let failed = FailedExit {
+        code: 4,
+        message: format!("hook refused '{secret}'\n\u{1b}[31msecond line"),
+    };
+    assert_eq!(
+        failed.summary(),
+        format!("exit code 4: hook refused '{secret}' second line")
+    );
+    assert_eq!(failed.log_summary(), "exit code 4");
+    let long = FailedExit {
+        code: 1,
+        message: "x".repeat(500),
+    };
+    assert_eq!(long.summary().chars().count(), "exit code 1: ".len() + 201);
+
+    let item = StructuredItem {
+        kind: ItemKind::Todo,
+        description: secret.into(),
+        target: None,
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    };
+    let errors = [
+        failed.rejected(),
+        failed.uncertain("the task could not be found afterwards"),
+        TaskwarriorError::Signaled {
+            signal: 9,
+            stderr: secret.into(),
+        },
+        TaskwarriorError::InvalidDue { raw: secret.into() },
+        TaskwarriorError::InvalidIdentifier { raw: secret.into() },
+        TaskwarriorError::InvalidFilter {
+            field: "tag",
+            raw: secret.into(),
+        },
+        TaskwarriorError::NoOpUpdate { id: secret.into() },
+        TaskwarriorError::Conflict {
+            uuid: "00000000-0000-4000-8000-000000000001".into(),
+            reason: secret.into(),
+        },
+        TaskwarriorError::MutationUnknown {
+            committed_batch: None,
+            uncertain: Box::new(item.clone()),
+            remaining: vec![item.clone()],
+            history_warning: Some(secret.into()),
+            reason: secret.into(),
+        },
+        TaskwarriorError::PartialBatch {
+            committed_batch: Box::new(empty_batch("b")),
+            remaining: vec![item],
+            history_warning: Some(secret.into()),
+            reason: secret.into(),
+        },
+        TaskwarriorError::ParseExport(
+            serde_json::from_str::<Vec<TwTask>>(&format!(
+                "[{{\"description\": 1, \"x\": \"{secret}\""
+            ))
+            .unwrap_err(),
+        ),
+    ];
+    for err in errors {
+        let log = err.log_summary();
+        assert!(!log.contains("Dr. Who") && !log.contains("biopsy"), "{log}");
+        assert!(!log.contains("Some(") && !log.contains("None"), "{log}");
+    }
+    assert_eq!(
+        failed.rejected().log_summary(),
+        "taskwarrior command failed (exit code 4)"
+    );
+    assert_eq!(
+        failed.rejected().to_string(),
+        format!(
+            "taskwarrior command failed (exit code 4): hook refused '{secret}'\n\u{1b}[31msecond line"
+        )
+    );
+    let unknown = TaskwarriorError::CommandFailed {
+        code: None,
+        stderr: String::new(),
+    };
+    assert!(!unknown.to_string().contains("None"), "{unknown}");
 }

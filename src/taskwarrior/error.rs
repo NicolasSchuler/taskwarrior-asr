@@ -27,7 +27,8 @@ pub enum TaskwarriorError {
     TimedOut { bin: PathBuf, timeout: Duration },
 
     /// `task` exited unsuccessfully, or a task looked up by ID or UUID does not exist (`code` 1
-    /// with a "not found" message).
+    /// with a "not found" message). For a write this is only raised once the task was re-read
+    /// and shows the change was not applied.
     #[error("taskwarrior command failed ({}): {stderr}", describe_exit_code(*.code))]
     CommandFailed { code: Option<i32>, stderr: String },
 
@@ -144,7 +145,50 @@ pub(crate) fn describe_exit_status(status: std::process::ExitStatus) -> String {
 }
 
 impl TaskwarriorError {
-    /// The error for a `task` process that failed.
+    /// This error without any text that Taskwarrior, a hook or the user supplied (task titles,
+    /// notes, raw values, hook messages): what failed plus the exit code or signal. For logs such
+    /// as the hotkey worker's `worker.log`, which must never contain task text; show
+    /// [`std::fmt::Display`] on the terminal and in results instead.
+    pub fn log_summary(&self) -> String {
+        match self {
+            Self::CommandFailed { code, .. } => {
+                format!("taskwarrior command failed ({})", describe_exit_code(*code))
+            }
+            Self::Signaled { signal, .. } => {
+                format!("taskwarrior command was stopped by signal {signal}")
+            }
+            Self::InvalidDue { .. } => "invalid due/wait date".to_owned(),
+            Self::InvalidIdentifier { .. } => "invalid task identifier".to_owned(),
+            Self::InvalidFilter { field, .. } => format!("invalid filter `{field}` value"),
+            Self::PartialBatch {
+                committed_batch, ..
+            } => format!(
+                "partial batch failure after committing {} item(s)",
+                committed_batch.items.len()
+            ),
+            Self::MutationUnknown { .. } | Self::UnknownWrite { .. } => {
+                "Taskwarrior write outcome unknown".to_owned()
+            }
+            Self::Conflict { uuid, .. } => format!("undo conflict for task {uuid}"),
+            Self::NoOpUpdate { .. } => "no update fields supplied".to_owned(),
+            Self::UndoIncomplete { .. } => "undo stopped before every item was reverted".to_owned(),
+            Self::ParseExport(err) => format!(
+                "failed to parse taskwarrior export JSON (line {}, column {})",
+                err.line(),
+                err.column()
+            ),
+            // Fixed text, paths, durations, task IDs and OS errors only.
+            Self::Cancelled
+            | Self::NotFound { .. }
+            | Self::Spawn { .. }
+            | Self::TimedOut { .. }
+            | Self::EmptyDescription
+            | Self::InvalidText
+            | Self::Io(_) => self.to_string(),
+        }
+    }
+
+    /// The error for a read (or a verified, rejected write) whose `task` process failed.
     pub(crate) fn from_failed_output(output: &std::process::Output) -> Self {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         #[cfg(unix)]

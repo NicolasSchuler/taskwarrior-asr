@@ -147,6 +147,7 @@ pub(super) fn peek_last_undo_batch_unlocked(
             return Ok(Some(UndoBatchReport {
                 batch,
                 history_warnings,
+                warnings: Vec::new(),
                 reversals: Vec::new(),
             }));
         }

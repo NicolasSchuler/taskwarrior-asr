@@ -9,7 +9,7 @@ use super::sync_markdown_warn;
 use crate::cli::{Cli, UndoArgs};
 use crate::config::Config;
 use crate::context::resolve_context;
-use crate::taskwarrior::{TaskwarriorClient, UndoOutcome, short_id};
+use crate::taskwarrior::{TaskwarriorClient, UndoBatchReport, UndoOutcome, short_id};
 use crate::termination_requested;
 use crate::ui::{UiContext, sanitize_display_text, style};
 
@@ -39,7 +39,7 @@ pub fn run_undo_flow(
         writeln!(io::stdout().lock(), "{message}")?;
         return Ok(());
     };
-    emit_history_warnings(&report.history_warnings, cli, ui);
+    emit_warnings(&report, cli, ui);
     if !args.dry_run {
         let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
         sync_markdown_warn(&ctx, &tw, cli, ui);
@@ -135,17 +135,27 @@ pub fn run_undo_flow(
     Ok(())
 }
 
-/// Print undo-history damage on stderr in human mode. In `--json` mode stderr stays quiet and
-/// the `history_warnings` field carries the same text.
-fn emit_history_warnings(warnings: &[String], cli: &Cli, ui: UiContext) {
+/// Print undo-history damage and reversals Taskwarrior reported an error for on stderr in human
+/// mode. In `--json` mode stderr stays quiet and the `history_warnings` and `warnings` fields
+/// carry the same text.
+fn emit_warnings(report: &UndoBatchReport, cli: &Cli, ui: UiContext) {
     if cli.json {
         return;
     }
-    for warn in warnings {
+    let mut err = io::stderr().lock();
+    for warn in &report.history_warnings {
         let _ = writeln!(
-            io::stderr().lock(),
+            err,
             "{} {}",
             style::amber(ui.color, "⚠ undo history:"),
+            sanitize_display_text(warn)
+        );
+    }
+    for warn in &report.warnings {
+        let _ = writeln!(
+            err,
+            "{} {}",
+            style::amber(ui.color, "⚠"),
             sanitize_display_text(warn)
         );
     }

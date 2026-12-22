@@ -5,6 +5,7 @@ Choose a recovery step based on what you know about the last write.
 | What happened? | First step |
 | --- | --- |
 | The receipt shows a change I want to reverse | [Preview undo](#preview-and-undo) |
+| Taskwarrior or one of its hooks reported an error | [Check what was saved](#if-taskwarrior-reports-an-error) |
 | The command stopped or I lost the receipt | [Check Taskwarrior before repeating anything](#if-a-write-might-have-succeeded) |
 | A capture failed or only some items were saved | [List the saved inputs](#retry-a-saved-capture) |
 | I want to know what taskvoice kept | [Look up the failure stage](#when-something-fails) |
@@ -114,6 +115,19 @@ After a successful commit, taskvoice removes the saved copy. Adding `--yes` skip
 - Discarding Review keeps the saved input. After a confirmed failure, a more useful copy can replace the original. For example, a successful transcription can replace the audio. After a partial commit only outstanding items go back into the queue.
 - A damaged metadata file blocks replay because it can change which project gets the tasks or whether a recording was a question. Older saves with no metadata file still use the current context.
 - Re-recording (<kbd>r</kbd>) is not available when retrying.
+
+### If Taskwarrior reports an error
+
+Taskwarrior can save a change and still report an error, for example when a hook that syncs your tasks after each command fails. Taskvoice then reads the task back and decides from what it finds.
+
+| What the task shows | What taskvoice does |
+| --- | --- |
+| The change | Counts it as saved, records it for undo and warns "Taskwarrior saved this change but reported an error", quoting Taskwarrior's message. Retry does not repeat it |
+| No change | Counts it as rejected. A capture keeps the outstanding items for `retry` |
+| The requested values were already there | Warns and records nothing to revert, for example when you start a task that is already active |
+| Something else, or the task cannot be read | Treats the outcome as uncertain. [Check the task](#if-a-write-might-have-succeeded) before repeating anything |
+
+Undo works the same way: a reversal Taskwarrior saved despite an error counts as reverted and comes with a warning. Fix the hook separately, using the message in the warning.
 
 ### If a write might have succeeded
 

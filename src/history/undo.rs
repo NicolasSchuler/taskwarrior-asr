@@ -1,10 +1,12 @@
 //! Check observed state first, then reverse only effects still owned by this batch.
 //! Dry runs simulate the same reverse order without sending write commands.
+use super::effects::WriteVerdict;
 use super::{
     CommittedItem, CreationSnapshot, Field, UndoBatchReport, UndoOutcome, UndoStep, journal,
 };
 use crate::taskwarrior::{
-    ExportedTask, Restoration, TaskwarriorClient, TaskwarriorError as Error, TwTask,
+    ExportedTask, Restoration, Restored, TaskwarriorClient, TaskwarriorError as Error, TwTask,
+    clean_task_text,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -66,7 +68,11 @@ impl TaskwarriorClient {
                     reason: "A later change to this task must be undone first".into(),
                 })
             } else {
-                self.reverse(&mut item, preview.then_some(&mut simulated))
+                self.reverse(
+                    &mut item,
+                    preview.then_some(&mut simulated),
+                    &mut report.warnings,
+                )
             };
             let outcome = match result {
                 Ok(outcome) => outcome,
@@ -105,10 +111,13 @@ impl TaskwarriorClient {
         Ok(Some(report))
     }
 
+    /// Revert one change, or in a preview (`simulation`) check it against the snapshot. A write
+    /// that Taskwarrior saved but reported an error for adds a line to `warnings`.
     pub(super) fn reverse(
         &self,
         item: &mut CommittedItem,
         simulation: Option<&mut HashMap<String, ExportedTask>>,
+        warnings: &mut Vec<String>,
     ) -> Result<UndoOutcome, Error> {
         let Some(uuid) = &item.uuid else {
             return Ok(UndoOutcome::Skipped {
@@ -139,6 +148,7 @@ impl TaskwarriorClient {
                 reason: "Task missing or purged".into(),
             })?,
         };
+        let current = row.task.clone();
         let mut inverse = Restoration::default();
         for step in &effect.steps {
             if matches!(step, UndoStep::Created { .. })
@@ -152,8 +162,8 @@ impl TaskwarriorClient {
             }
             check_step(step, &mut row.task, &mut inverse)?;
         }
-        let changed = self.restore_fields(&uuid, &inverse, simulation.is_some())?;
-        if !changed && inverse.annotation.is_none() {
+        let restored = self.restore_fields(&uuid, &inverse, simulation.is_some())?;
+        if matches!(restored, Restored::Nothing) && inverse.annotation.is_none() {
             if effect.steps.contains(&UndoStep::Unavailable) {
                 return Ok(UndoOutcome::Skipped {
                     reason: "Insufficient information for a safe reversal".into(),
@@ -165,15 +175,75 @@ impl TaskwarriorClient {
             state.insert(uuid.to_ascii_lowercase(), row);
             return Ok(UndoOutcome::Ready);
         }
+        let mut reported = None;
+        if let Restored::Changed(Some(failed)) = restored {
+            let after = self.read_back_after(&uuid, &failed)?;
+            match restoration_verdict(&inverse, &current, &after) {
+                WriteVerdict::Applied | WriteVerdict::AlreadyInPlace => reported = Some(failed),
+                WriteVerdict::NotApplied => return Err(failed.rejected()),
+                WriteVerdict::Unknown(why) => return Err(failed.uncertain(why)),
+            }
+        }
         // Keep only the substep that can still fail. Retrying a failed denotate
         // must never modify a now-inactive task a second time.
         effect
             .steps
             .retain(|step| matches!(step, UndoStep::Annotation { .. }));
-        if let Some(note) = inverse.annotation {
-            self.remove_note(&uuid, &note)?;
+        if let Some(note) = inverse.annotation
+            && let Some(failed) = self.remove_note(&uuid, &note)?
+        {
+            let after = self.read_back_after(&uuid, &failed)?;
+            if after.annotations.iter().any(|a| a.description == note) {
+                return Err(failed.rejected());
+            }
+            reported = Some(failed);
+        }
+        if let Some(failed) = reported {
+            warnings.push(format!(
+                "\"{}\" was reverted, but Taskwarrior reported an error ({})",
+                item.description,
+                failed.summary()
+            ));
         }
         Ok(UndoOutcome::Reverted)
+    }
+}
+
+/// What a restoring `modify` that exited non-zero did, from the task before (`before`) and
+/// after it.
+fn restoration_verdict(inverse: &Restoration, before: &TwTask, after: &TwTask) -> WriteVerdict {
+    let values = |task: &TwTask| -> Vec<Option<String>> {
+        inverse
+            .fields
+            .iter()
+            .map(|(field, _)| field.value(task))
+            .collect()
+    };
+    let tags = |task: &TwTask| -> Vec<bool> {
+        inverse
+            .tags
+            .iter()
+            .map(|(name, _)| task.tags.contains(name))
+            .collect()
+    };
+    let wanted: Vec<Option<String>> = inverse
+        .fields
+        .iter()
+        .map(|(field, value)| match field {
+            // Restored as cleaned text (see `Restoration`).
+            Field::Description => value
+                .as_deref()
+                .map(|text| clean_task_text(text).trim().to_owned()),
+            _ => value.clone(),
+        })
+        .collect();
+    let wanted_tags: Vec<bool> = inverse.tags.iter().map(|(_, add)| *add).collect();
+    if values(after) == wanted && tags(after) == wanted_tags {
+        WriteVerdict::Applied
+    } else if values(after) == values(before) && tags(after) == tags(before) {
+        WriteVerdict::NotApplied
+    } else {
+        WriteVerdict::Unknown("the task shows only part of the restored values")
     }
 }
 

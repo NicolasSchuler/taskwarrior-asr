@@ -7,7 +7,7 @@ mod process;
 mod queries;
 mod validation;
 mod writes;
-pub(crate) use writes::{Restoration, is_safe_restorable_project};
+pub(crate) use writes::{FailedExit, Restoration, Restored, is_safe_restorable_project};
 
 pub use crate::domain::{
     CommitOptions, CommittedKind, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate,

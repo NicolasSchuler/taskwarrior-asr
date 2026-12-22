@@ -718,14 +718,28 @@ fn undo_handles_unavailable_steps_quoted_notes_same_batch_moves_and_native_proje
 }
 
 // ---------------------------------------------------------------------------------------------
-// Control characters in task text (UX-2), and exit codes and signals in words (CQ-15, DX-30).
+// Writes Taskwarrior saved but then exited non-zero for (CQ-1), exit codes and signals in words
+// (CQ-15, DX-30) and control characters (UX-2).
 // ---------------------------------------------------------------------------------------------
+
+/// An `on-exit` hook that fails whenever the command changed a task, like a sync hook while
+/// offline. Taskwarrior has already saved the change when it runs.
+const FAILING_SYNC_HOOK: &str =
+    "#!/bin/sh\nif [ -n \"$(cat)\" ]; then echo \"sync failed: offline\"; exit 1; fi\nexit 0\n";
 
 fn annotate(target: &str, note: &str) -> StructuredItem {
     StructuredItem {
         kind: ItemKind::Annotate,
         target: Some(target.into()),
         ..todo(note)
+    }
+}
+
+fn target_item(kind: ItemKind, target: &str) -> StructuredItem {
+    StructuredItem {
+        kind,
+        target: Some(target.into()),
+        ..todo("")
     }
 }
 
@@ -745,6 +759,297 @@ fn notes(env: &IsolatedEnv, uuid: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn row(env: &IsolatedEnv, uuid: &str) -> serde_json::Value {
+    env.export()
+        .into_iter()
+        .find(|t| t["uuid"] == uuid)
+        .unwrap()
+}
+
+fn assert_saved_with_hook_warning(batch: &taskvoice::taskwarrior::UndoBatch) {
+    assert!(batch.undo_available(), "{batch:?}");
+    let warning = batch.items[0].warning.as_deref().unwrap_or_default();
+    assert!(
+        warning.contains("sync failed: offline") && warning.contains("exit code"),
+        "{warning}"
+    );
+    assert!(!warning.contains("Some("), "{warning}");
+}
+
+#[cfg(unix)]
+#[test]
+fn targeted_writes_saved_before_a_failing_hook_are_recorded_once_and_undone() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let opts = CommitOptions::default();
+    let uuid = seed(&env);
+    env.install_hook("on-exit.sync", FAILING_SYNC_HOOK);
+
+    let batch = tw
+        .commit_batch(&[annotate(&uuid, "Cite the 2019 survey")], &opts, state)
+        .unwrap();
+    assert_saved_with_hook_warning(&batch);
+    assert_eq!(notes(&env, &uuid), ["Cite the 2019 survey"]);
+
+    for item in [
+        update(&uuid, Priority::H),
+        target_item(ItemKind::Start, &uuid),
+        target_item(ItemKind::Stop, &uuid),
+    ] {
+        let batch = tw.commit_batch(&[item], &opts, state).unwrap();
+        assert_saved_with_hook_warning(&batch);
+    }
+    let snooze = DirectChange::Snooze {
+        wait: "2099-01-01".into(),
+    };
+    let batch = tw
+        .apply_recorded_change(&uuid, &snooze, &opts, state, "test")
+        .unwrap();
+    assert_saved_with_hook_warning(&batch);
+    let batch = tw
+        .commit_batch(
+            &[StructuredItem::complete(&uuid, Some("Wrapped up"))],
+            &opts,
+            state,
+        )
+        .unwrap();
+    assert_saved_with_hook_warning(&batch);
+    assert_eq!(
+        batch.items[0].undo.as_ref().unwrap().follow_up_notes,
+        [taskvoice::history::AnnotationOutcome::Applied]
+    );
+    let done = row(&env, &uuid);
+    assert_eq!(done["status"], "completed");
+    assert_eq!(notes(&env, &uuid), ["Cite the 2019 survey", "Wrapped up"]);
+
+    // Undo every change with the hook still failing: each reversal is saved too.
+    for _ in 0..6 {
+        let report = tw.undo_last_batch(state).unwrap().unwrap();
+        assert_eq!(report.reversals, [UndoOutcome::Reverted], "{report:?}");
+        let json = serde_json::to_value(&report).unwrap();
+        let warning = json["warnings"][0].as_str().unwrap_or_default();
+        assert!(warning.contains("sync failed: offline"), "{json}");
+    }
+    assert!(tw.undo_last_batch(state).unwrap().is_none());
+    let restored = row(&env, &uuid);
+    assert_eq!(restored["status"], "pending");
+    assert_eq!(restored["priority"], "L");
+    assert!(restored.get("wait").is_none() && restored.get("start").is_none());
+    assert!(notes(&env, &uuid).is_empty());
+
+    let batch = tw
+        .apply_recorded_change(&uuid, &DirectChange::Delete, &opts, state, "test")
+        .unwrap();
+    assert_saved_with_hook_warning(&batch);
+    tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(row(&env, &uuid)["status"], "pending");
+}
+
+#[cfg(unix)]
+#[test]
+fn creations_saved_before_a_failing_hook_are_recorded_with_their_notes() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    env.install_hook("on-exit.sync", FAILING_SYNC_HOOK);
+    let opts = CommitOptions {
+        raw_transcript: Some("remember to write the related work section".into()),
+        ..CommitOptions::default()
+    };
+    let batch = tw
+        .commit_batch(&[todo("Write related work")], &opts, state)
+        .unwrap();
+    assert_saved_with_hook_warning(&batch);
+    assert_eq!(
+        batch.items[0].undo.as_ref().unwrap().follow_up_notes,
+        [taskvoice::history::AnnotationOutcome::Applied]
+    );
+    let uuid = batch.items[0].uuid.clone().unwrap();
+    assert_eq!(env.export().len(), 1);
+    assert_eq!(notes(&env, &uuid).len(), 1);
+    let report = tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(report.reversals, [UndoOutcome::Reverted]);
+    assert_eq!(row(&env, &uuid)["status"], "deleted");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_a_hook_rejects_is_not_recorded_and_a_rewritten_one_records_real_values() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let opts = CommitOptions::default();
+    let uuid = seed(&env);
+    env.install_hook(
+        "on-modify.policy",
+        "#!/bin/sh\nread -r old\nread -r new\necho \"rejected by policy\"\nexit 1\n",
+    );
+    let err = tw
+        .commit_batch(&[update(&uuid, Priority::H)], &opts, state)
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskwarriorError::CommandFailed { .. }),
+        "{err}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("rejected by policy") && message.contains("exit code"),
+        "{message}"
+    );
+    assert!(!message.contains("Some("), "{message}");
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+    assert_eq!(row(&env, &uuid)["priority"], "L");
+    env.remove_hook("on-modify.policy");
+
+    // A hook that rewrites the value, then a failing on-exit hook: what Taskwarrior stored is
+    // recorded and undo restores the original.
+    env.install_hook(
+        "on-modify.shout",
+        "#!/bin/sh\nread -r old\nread -r new\necho \"$new\" | sed 's/\"description\":\"lower case\"/\"description\":\"LOWER CASE\"/'\n",
+    );
+    env.install_hook("on-exit.sync", FAILING_SYNC_HOOK);
+    let rename = StructuredItem {
+        kind: ItemKind::Update,
+        target: Some(uuid.clone()),
+        ..todo("lower case")
+    };
+    let batch = tw.commit_batch(&[rename], &opts, state).unwrap();
+    assert_saved_with_hook_warning(&batch);
+    assert_eq!(batch.items[0].description, "LOWER CASE");
+    assert_eq!(row(&env, &uuid)["description"], "LOWER CASE");
+    tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(row(&env, &uuid)["description"], "Seed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_no_op_write_with_a_failing_hook_records_nothing_to_revert() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let uuid = seed(&env);
+    // Fails every `modify`, even one that changes nothing.
+    env.install_hook(
+        "on-exit.policy",
+        "#!/bin/sh\ncat >/dev/null\nfor a in \"$@\"; do case \"$a\" in command:modify) echo \"policy check failed\"; exit 1;; esac; done\nexit 0\n",
+    );
+    let batch = tw
+        .commit_batch(
+            &[update(&uuid, Priority::L)],
+            &CommitOptions::default(),
+            state,
+        )
+        .unwrap();
+    assert!(!batch.undo_available(), "nothing changed: {batch:?}");
+    let warning = batch.items[0].warning.as_deref().unwrap_or_default();
+    assert!(warning.contains("policy check failed"), "{warning}");
+    assert_eq!(row(&env, &uuid)["priority"], "L");
+    // Changing a value under the same hook is saved and recorded.
+    let batch = tw
+        .commit_batch(
+            &[update(&uuid, Priority::M)],
+            &CommitOptions::default(),
+            state,
+        )
+        .unwrap();
+    assert!(batch.undo_available());
+    assert_eq!(row(&env, &uuid)["priority"], "M");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_write_that_cannot_be_read_back_stays_uncertain() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _) = isolated();
+    let state = &env.state_dir;
+    let uuid = seed(&env);
+    let tw = substitute(
+        &env,
+        r#"dir=$(dirname "$0")
+for arg in "$@"; do
+    if [ "$arg" = annotate ]; then task "$@"; touch "$dir/written"; echo "sync failed" >&2; exit 4; fi
+    if [ "$arg" = export ] && [ -e "$dir/written" ]; then echo "database locked" >&2; exit 1; fi
+done"#,
+    );
+    let err = tw
+        .commit_batch(
+            &[annotate(&uuid, "Once"), todo("Later")],
+            &CommitOptions::default(),
+            state,
+        )
+        .unwrap_err();
+    let TaskwarriorError::MutationUnknown {
+        committed_batch,
+        remaining,
+        reason,
+        ..
+    } = err
+    else {
+        panic!("{err}")
+    };
+    assert!(committed_batch.is_none());
+    assert_eq!(remaining.len(), 1);
+    assert!(reason.contains("exit code 4"), "{reason}");
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+    assert_eq!(notes(&env, &uuid), ["Once"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn someone_elses_change_during_a_failed_write_is_not_taken_for_it() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _) = isolated();
+    let state = &env.state_dir;
+    let uuid = seed(&env);
+    // Our annotation is refused, while another program completes the task.
+    let completes = substitute(
+        &env,
+        r#"for arg in "$@"; do
+    if [ "$arg" = annotate ]; then task "$1" "$2" rc.confirmation=no rc.verbose=nothing "$7" done; echo refused >&2; exit 4; fi
+done"#,
+    );
+    let err = completes
+        .commit_batch(&[annotate(&uuid, "Ours")], &CommitOptions::default(), state)
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskwarriorError::CommandFailed { .. }),
+        "{err}"
+    );
+    assert!(notes(&env, &uuid).is_empty());
+    env.task(&[&uuid, "modify", "status:pending"]);
+
+    // Our annotation is refused, while another program adds a different one: unknown, never
+    // recorded as ours (undo would remove the other program's note).
+    let annotates = substitute(
+        &env,
+        r#"for arg in "$@"; do
+    if [ "$arg" = annotate ]; then task "$1" "$2" rc.confirmation=no rc.verbose=nothing "$7" annotate -- Theirs; echo refused >&2; exit 4; fi
+done"#,
+    );
+    let err = annotates
+        .commit_batch(&[annotate(&uuid, "Ours")], &CommitOptions::default(), state)
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskwarriorError::MutationUnknown { .. }),
+        "{err}"
+    );
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+    assert_eq!(notes(&env, &uuid), ["Theirs"]);
+}
+
 fn run(env: &IsolatedEnv, args: &[&str]) -> (i32, String, String) {
     let out = env.cmd().args(args).output().unwrap();
     (
@@ -752,6 +1057,58 @@ fn run(env: &IsolatedEnv, args: &[&str]) -> (i32, String, String) {
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_captured_annotation_saved_before_a_failing_hook_is_not_queued_or_repeated() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    let env = IsolatedEnv::new("http://127.0.0.1:9", &format!("{}/v1", llm.uri()));
+    env.task(&["add", "project:paper.ablation", "--", "Write related work"]);
+    let uuid = env.export()[0]["uuid"].as_str().unwrap().to_owned();
+    let reply = serde_json::json!({ "items": [{
+        "kind": "annotate", "target": uuid, "description": "Cite the 2019 survey",
+        "project": null, "due": null, "priority": null, "tags": []
+    }]});
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{ "message": { "content": reply.to_string() } }]
+        })))
+        .mount(&llm)
+        .await;
+    env.install_hook("on-exit.sync", FAILING_SYNC_HOOK);
+
+    let (code, stdout, stderr) = run(
+        &env,
+        &[
+            "--yes",
+            "text",
+            "note on related work: cite the 2019 survey",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains("sync failed: offline"),
+        "{stdout}\n{stderr}"
+    );
+    let (_, listed, _) = run(&env, &["retry", "--list", "--json"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&listed).unwrap(),
+        serde_json::json!([])
+    );
+    let (code, preview, _) = run(&env, &["--json", "undo", "--dry-run"]);
+    assert_eq!(code, 0);
+    let preview: serde_json::Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(preview["batch"]["items"][0]["kind"], "annotate");
+    assert_eq!(preview["reversals"][0]["status"], "ready");
+    run(&env, &["--yes", "retry"]);
+    assert_eq!(notes(&env, &uuid), ["Cite the 2019 survey"]);
 }
 
 #[cfg(unix)]
@@ -875,4 +1232,53 @@ fn control_characters_never_reach_taskwarrior_and_old_ones_do_not_break_reads() 
     legacy.undo_last_batch(&env.state_dir).unwrap().unwrap();
     let restored = legacy.fetch_task(&old.uuid).unwrap().unwrap();
     assert_eq!(restored.description, "Legacy red task 😀");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refusal_printed_only_on_stdout_still_explains_itself() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let uuid = seed(&env);
+    // A refusal Taskwarrior explains only on stdout, for a change that would apply.
+    let refusing = substitute(
+        &env,
+        r#"for arg in "$@"; do
+    if [ "$arg" = modify ]; then echo "Modification refused by the wrapper."; exit 1; fi
+done"#,
+    );
+    let err = refusing
+        .commit_batch(
+            &[update(&uuid, Priority::H)],
+            &CommitOptions::default(),
+            state,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskwarriorError::CommandFailed { .. }),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .ends_with("(exit code 1): Modification refused by the wrapper."),
+        "{err}"
+    );
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+
+    // Taskwarrior's own stdout-only refusal: starting an active task. The task already is what
+    // was asked, so the change is recorded with nothing to revert, and the message is kept.
+    env.task(&[&uuid, "start"]);
+    let batch = tw
+        .commit_batch(
+            &[target_item(ItemKind::Start, &uuid)],
+            &CommitOptions::default(),
+            state,
+        )
+        .unwrap();
+    assert!(!batch.undo_available());
+    let warning = batch.items[0].warning.as_deref().unwrap();
+    assert!(warning.contains("already started"), "{warning}");
 }

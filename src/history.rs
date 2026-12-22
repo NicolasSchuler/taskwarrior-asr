@@ -300,13 +300,19 @@ pub struct UndoBatch {
     pub items: Vec<CommittedItem>,
 }
 /// The batch `undo` acts on, plus any damage noticed in `history.jsonl` along the way.
-/// Serializes as the batch's own fields with an extra `history_warnings` array when non-empty.
+/// Serializes as the batch's own fields with extra `history_warnings`, `warnings` and
+/// `reversals` arrays when non-empty.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct UndoBatchReport {
     #[serde(flatten)]
     pub batch: UndoBatch,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history_warnings: Vec<String>,
+    /// Reversals Taskwarrior saved but reported an error for (for example a failing `on-exit`
+    /// hook), one line each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// One outcome per item of `batch.items`, in the same order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reversals: Vec<UndoOutcome>,
 }
