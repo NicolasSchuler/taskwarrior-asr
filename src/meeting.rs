@@ -33,7 +33,9 @@ mod tests;
 mod transcription;
 
 use analysis::{SummaryOptions, SummaryRun};
-use live::{LiveRecordingResult, run_live_meeting_recording_loop, spawn_live_chunk_pipeline};
+use live::{
+    LiveRecordingResult, LiveScreen, run_live_meeting_recording_loop, spawn_live_chunk_pipeline,
+};
 pub use model::{
     AnalysisStatus, ChunkStatus, MeetingChunkRecord, MeetingListEntry, MeetingProgress,
     MeetingRecord, MeetingStatus, assemble_chunks_transcript, format_human_duration,
@@ -304,10 +306,12 @@ async fn run_meeting_capture_flow(
                 &mut renderer,
                 capture,
                 &mut level_rx,
-                &ctx,
-                &title_for_ui,
-                live_transcribe,
-                &progress_ui,
+                LiveScreen {
+                    ctx: &ctx,
+                    title: &title_for_ui,
+                    live_transcribe,
+                    progress: &progress_ui,
+                },
                 ui,
             )
         });

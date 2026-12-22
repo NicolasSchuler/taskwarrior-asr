@@ -1,6 +1,6 @@
 use super::analysis::has_prior_good_summary;
 use super::live::{
-    ConfirmDiscardKey, LiveProgress, confirm_discard_key, is_meeting_cancel_key,
+    ConfirmDiscardKey, LiveProgress, LiveScreen, confirm_discard_key, is_meeting_cancel_key,
     live_capture_warnings,
 };
 use super::notes::{slugify_title, write_meeting_markdown};
@@ -737,10 +737,12 @@ fn a_lost_microphone_ends_the_meeting_recording_and_keeps_what_was_recorded() {
         &mut renderer,
         capture,
         &mut levels,
-        &ctx,
-        "Sync",
-        true,
-        &progress,
+        LiveScreen {
+            ctx: &ctx,
+            title: "Sync",
+            live_transcribe: true,
+            progress: &progress,
+        },
         ui,
     )
     .unwrap();

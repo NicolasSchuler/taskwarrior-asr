@@ -104,7 +104,13 @@ pub fn run_today_flow(
         all: scope_project.is_none(),
         waiting: waiting_count,
     };
-    let session = views::interact(tasks, view, scope_project, &tw, state_dir, &view_opts, ui)?;
+    let writes = views::ViewWrites {
+        scope: scope_project,
+        tw: &tw,
+        state_dir,
+        opts: &view_opts,
+    };
+    let session = views::interact(tasks, view, writes, ui)?;
     if session.modified {
         sync_markdown_warn(&ctx, &tw, mode, ui);
     }
@@ -192,7 +198,13 @@ pub fn run_triage_flow(
     let view_opts = CommitOptions::for_existing(cfg, &ctx, scope_project);
     let view = View::Triage;
     let stale = stale.into_iter().map(|(_, t)| t).collect();
-    let session = views::interact(stale, view, scope_project, &tw, state_dir, &view_opts, ui)?;
+    let writes = views::ViewWrites {
+        scope: scope_project,
+        tw: &tw,
+        state_dir,
+        opts: &view_opts,
+    };
+    let session = views::interact(stale, view, writes, ui)?;
     if session.modified {
         sync_markdown_warn(&ctx, &tw, mode, ui);
     }

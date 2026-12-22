@@ -490,17 +490,28 @@ pub(super) fn confirm_discard_key(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What the live recording screen shows besides the waveform: the repository badge, the
+/// meeting title, and the live transcription progress when `live_transcribe` is on.
+pub(super) struct LiveScreen<'a> {
+    pub(super) ctx: &'a ResolvedContext,
+    pub(super) title: &'a str,
+    pub(super) live_transcribe: bool,
+    pub(super) progress: &'a Arc<Mutex<LiveProgress>>,
+}
+
 pub(super) fn run_live_meeting_recording_loop(
     renderer: &mut InlineRenderer,
     capture: ChunkedAudioCapture,
     level_rx: &mut mpsc::UnboundedReceiver<crate::audio::AudioLevel>,
-    ctx: &ResolvedContext,
-    title: &str,
-    live_transcribe: bool,
-    progress: &Arc<Mutex<LiveProgress>>,
+    screen: LiveScreen<'_>,
     ui: UiContext,
 ) -> anyhow::Result<LiveRecordingResult> {
+    let LiveScreen {
+        ctx,
+        title,
+        live_transcribe,
+        progress,
+    } = screen;
     let wave_width = responsive_waveform_width(ui.current_width());
     let mut meter = WaveformMeter::new(wave_width);
     let repo_badge = ctx.badge_label();

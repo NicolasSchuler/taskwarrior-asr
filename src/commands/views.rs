@@ -294,28 +294,25 @@ fn refreshed_index(tasks: &[TwTask], uuid: &str, previous: usize) -> usize {
         .unwrap_or_else(|| previous.min(tasks.len().saturating_sub(1)))
 }
 
+/// Where the actions taken in `today` / `triage` are written: the project the view is limited
+/// to (`None` for all projects), the Taskwarrior client, the state folder for undo history, and
+/// the commit options.
+pub(super) struct ViewWrites<'a> {
+    pub(super) scope: Option<&'a str>,
+    pub(super) tw: &'a TaskwarriorClient,
+    pub(super) state_dir: &'a Path,
+    pub(super) opts: &'a CommitOptions,
+}
+
 pub(super) fn interact(
     tasks: Vec<TwTask>,
     view: View,
-    scope: Option<&str>,
-    tw: &TaskwarriorClient,
-    state_dir: &Path,
-    opts: &CommitOptions,
+    writes: ViewWrites<'_>,
     ui: UiContext,
 ) -> anyhow::Result<Session> {
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
-    let result = interact_loop(
-        &mut renderer,
-        &mut guard,
-        tasks,
-        view,
-        scope,
-        tw,
-        state_dir,
-        opts,
-        ui,
-    );
+    let result = interact_loop(&mut renderer, &mut guard, tasks, view, writes, ui);
     let clear = renderer.clear();
     guard.restore();
     let session = result?;
@@ -323,18 +320,20 @@ pub(super) fn interact(
     Ok(session)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn interact_loop(
     renderer: &mut InlineRenderer,
     guard: &mut TerminalGuard,
     mut tasks: Vec<TwTask>,
     mut view: View,
-    scope: Option<&str>,
-    tw: &TaskwarriorClient,
-    state_dir: &Path,
-    opts: &CommitOptions,
+    writes: ViewWrites<'_>,
     ui: UiContext,
 ) -> anyhow::Result<Session> {
+    let ViewWrites {
+        scope,
+        tw,
+        state_dir,
+        opts,
+    } = writes;
     let mut session = Session::default();
     let mut selected = 0;
     let mut status = None;
