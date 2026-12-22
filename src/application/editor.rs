@@ -1,7 +1,7 @@
 //! Edit existing proposal formats and keep unsuccessful drafts private.
 
 use super::workspace::pin_review_targets;
-use crate::domain::{CommitOptions, StructuredItem};
+use crate::domain::{CommitOptions, ItemKind, StructuredItem};
 use crate::planning::plan_batch;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::TwTask;
@@ -84,9 +84,12 @@ pub(super) fn format_editable_draft(
     } else {
         ""
     };
+    let kinds = ItemKind::ALL
+        .map(|kind| format!("\"{}\"", kind.as_str()))
+        .join(" | ");
     let header = format!(
         "# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
-         # kind = \"todo\" | \"finding\" | \"complete\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n\
+         # kind = {kinds}\n\
          # priority = \"H\" | \"M\" | \"L\" | due = \"YYYY-MM-DD\" | wait = \"YYYY-MM-DD\" | project = \"\" (global)\n\
          {transcript_note}\n"
     );

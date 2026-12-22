@@ -42,7 +42,7 @@ Keep these concrete; do not wrap them in speculative traits or crates:
 - **Direct HTTP client:** Keep [asr](../src/asr.rs) and [llm](../src/llm.rs) on shared `reqwest` via [http](../src/http.rs) rather than a multi-SDK provider abstraction hierarchy.
 - **Subsystem-owned local files:** [state](../src/state.rs) provides private directories, atomic writes, and exclusive file locks (`File::lock`, which is `flock` on Linux and macOS, as in older versions, so old and new versions exclude each other during an upgrade); each owning module owns its own file format directly.
 - **Unix only:** process and signal primitives (PID probes, the hotkey worker's stop signal, detaching from the terminal) live in [process](../src/process.rs), which refuses to compile for non-Unix targets instead of shipping stubs without these safeguards.
-- **Closed domain operations:** Keep `Operation`, `ItemKind`, `CommittedKind`, `DirectChange`, and `PatchField` in [domain](../src/domain.rs) as closed enums, not trait objects.
+- **Closed domain operations:** Keep `Operation`, `ItemKind`, `CommittedKind`, `DirectChange`, and `PatchField` in [domain](../src/domain.rs) as closed enums, not trait objects. What an item kind means (its names, whether it creates a task or needs a target, which fields it uses) is answered once by `ItemKind`'s functions, which match every variant, so a new kind does not compile until it is classified there; the model prompts, the response schema, the validator and the editor draft take their kind lists from them. Call sites use those functions or match every variant, without a catch-all arm.
 
 ## Core invariants
 

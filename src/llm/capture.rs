@@ -23,7 +23,7 @@ impl LlmClient {
         let mut stats = RequestStats::default();
         let reply = self.complete_validated(
             ChatPrompt {
-                system: STATIC_STRUCTURING_SYSTEM_PROMPT,
+                system: &STATIC_STRUCTURING_SYSTEM_PROMPT,
                 user: &prompt.user,
                 temperature: STRUCTURING_TEMPERATURE,
                 shape: Some(ReplyShape::Capture),
