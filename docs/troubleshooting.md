@@ -64,7 +64,7 @@ hint: no config file was found at PATH, so taskvoice used its built-in endpoints
 ```
 
 1. Read the warning. It names the key it ignored, and usually suggests the setting you meant. `taskvoice doctor` shows all warnings in its Configuration row.
-2. Fix the name in the config file. [config.example.toml](../config.example.toml) lists every setting.
+2. Fix the name in the config file (`taskvoice config edit`). `taskvoice config example` lists every setting.
 3. If the name is right, check doctor's Configuration row for `overridden by`. A `TASKVOICE_*` environment variable may be overriding the file. See [Environment variables](configuration.md#environment-variables).
 
 ### The config file is rejected

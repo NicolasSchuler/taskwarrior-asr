@@ -1448,16 +1448,33 @@ impl ConfigDocument {
         *slot = toml_edit::Item::Value(new);
     }
 
+    /// Remove `setting`; a table left empty goes too, unless a comment sits on its header.
     fn remove_item(&mut self, setting: &str) -> bool {
-        match setting.split_once('.') {
-            Some((table, key)) => self
-                .doc
-                .get_mut(table)
-                .and_then(toml_edit::Item::as_table_like_mut)
-                .and_then(|table| table.remove(key))
-                .is_some(),
-            None => self.doc.remove(setting).is_some(),
+        let Some((table, key)) = setting.split_once('.') else {
+            return self.doc.remove(setting).is_some();
+        };
+        let removed = self
+            .doc
+            .get_mut(table)
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .and_then(|table| table.remove(key))
+            .is_some();
+        let left_empty = self
+            .doc
+            .get(table)
+            .and_then(toml_edit::Item::as_table)
+            .is_some_and(|t| {
+                let commented = t
+                    .decor()
+                    .prefix()
+                    .and_then(toml_edit::RawString::as_str)
+                    .is_some_and(|prefix| prefix.contains('#'));
+                t.is_empty() && !commented
+            });
+        if removed && left_empty {
+            self.doc.remove(table);
         }
+        removed
     }
 }
 
@@ -1680,7 +1697,7 @@ impl Config {
 /// `next` has another origin (scheme, host, port or credentials) than in `previous`, so a key is
 /// never sent to a server it was not saved for; the setup wizard and runtime URL overrides follow
 /// the same rule (see [`replace_provider_url`]). Returns the dotted names of the settings cleared.
-fn clear_keys_of_moved_servers(previous: &Config, next: &mut Config) -> Vec<String> {
+pub(crate) fn clear_keys_of_moved_servers(previous: &Config, next: &mut Config) -> Vec<String> {
     let mut cleared = Vec::new();
     for provider in ProviderSection::ALL {
         let (old_url, ..) = provider.endpoint(previous);

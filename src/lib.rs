@@ -74,6 +74,7 @@ mod prompt;
 mod recovery;
 pub(crate) use prompt::{poll_prompt_line, read_prompt_line};
 pub mod qa;
+mod settings;
 mod state;
 pub mod taskwarrior;
 mod text;
@@ -196,6 +197,11 @@ pub async fn run_with_start_and_notify(
         let ui = UiContext::detect(cli.plain, cli.json, false);
         let _signals = install_termination_watcher();
         return init::run_init(cli.config.as_deref(), ui.stdout_color);
+    }
+    // `taskvoice config` also runs before loading, so it can repair a file that does not load.
+    if let Some(Command::Config(args)) = &cli.command {
+        let ui = UiContext::detect(cli.plain, cli.json, false);
+        return settings::run_config_command(&args.action, &cli, ui);
     }
 
     let loaded = Config::load(cli.config.as_deref())?;
@@ -341,19 +347,22 @@ pub async fn run_with_start_and_notify(
                 server.run_stdio().await
             }
         }
-        Some(Command::Init) => unreachable!("handled before Config::load"),
+        Some(Command::Init | Command::Config(_)) => unreachable!("handled before Config::load"),
         Some(Command::Doctor(args)) => {
             // The repository's `.taskvoice.toml` warning joins the config warnings in the
             // configuration row (and is not printed on its own).
             let ctx = resolve_context(&cfg, &cwd, &state, cli.project.as_deref(), false, false);
             let mut config_warnings = loaded.warnings.clone();
             config_warnings.extend(ctx.config_warning);
+            let (skip_mic_env, skip_mic_warning) =
+                doctor_skip_mic_env(env::var(DOCTOR_SKIP_MIC_ENV).ok().as_deref());
+            config_warnings.extend(skip_mic_warning);
             let report = doctor::run_doctor_with_options(
                 &cfg,
                 ui,
                 cli.json,
                 DoctorOptions {
-                    skip_mic: args.skip_mic,
+                    skip_mic: args.skip_mic || skip_mic_env,
                     taskwarrior: None,
                     config_source: loaded.source.clone(),
                     config_warnings,
@@ -395,6 +404,28 @@ pub async fn run_with_start_and_notify(
 /// stderr output does harm: JSON output, `status --oneline` (a shell hook that runs on every
 /// directory change) and the hotkey worker, whose stderr goes nowhere and which writes them to
 /// its log instead; and except for `doctor`, which shows them in its configuration row.
+/// Skips the microphone check in `taskvoice doctor` like `--skip-mic`.
+const DOCTOR_SKIP_MIC_ENV: &str = "TASKVOICE_DOCTOR_SKIP_MIC";
+
+/// Whether `TASKVOICE_DOCTOR_SKIP_MIC` skips the microphone check, read like every other switch
+/// (unset or blank is `false`), with a warning naming the variable (not the value) when it is
+/// not a switch. Such a value still skips the check: whoever set the variable meant to keep the
+/// microphone closed.
+fn doctor_skip_mic_env(raw: Option<&str>) -> (bool, Option<String>) {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => (false, None),
+        Some(value) => match config::parse_switch(value) {
+            Some(skip) => (skip, None),
+            None => (
+                true,
+                Some(format!(
+                    "{DOCTOR_SKIP_MIC_ENV} is not true/false, yes/no, on/off or 1/0; the microphone check is skipped because it is set"
+                )),
+            ),
+        },
+    }
+}
+
 fn report_config_warnings(warnings: &[String], cli: &Cli, state_dir: &Path, ui: UiContext) {
     if warnings.is_empty() {
         return;
@@ -527,6 +558,26 @@ fn stopped_by_signal_error() -> anyhow::Error {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn the_doctor_microphone_switch_reads_like_every_other_switch() {
+        for on in ["true", "1", "yes", "ON", " True "] {
+            assert_eq!(doctor_skip_mic_env(Some(on)), (true, None), "{on}");
+        }
+        for off in ["false", "0", "no", "off"] {
+            assert_eq!(doctor_skip_mic_env(Some(off)), (false, None), "{off}");
+        }
+        assert_eq!(doctor_skip_mic_env(None), (false, None));
+        assert_eq!(doctor_skip_mic_env(Some("  ")), (false, None));
+        let (skip, warning) = doctor_skip_mic_env(Some("maybe-secret"));
+        let warning = warning.unwrap();
+        assert!(skip, "a set variable never opens the microphone");
+        assert!(
+            warning.starts_with("TASKVOICE_DOCTOR_SKIP_MIC is not"),
+            "{warning}"
+        );
+        assert!(!warning.contains("maybe-secret"), "{warning}");
+    }
 
     #[test]
     fn worker_log_config_warnings_never_repeat_pasted_keys() {

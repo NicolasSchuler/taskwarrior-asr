@@ -148,7 +148,7 @@ A successful `undo --json` returns `items` and `reversals` at the top level, or 
 | --- | --- |
 | 0 | Success. Also when you discard in the full-screen UI or answer no at the `Commit? [Y/n]` prompt, and when a recording is dropped as silent ("Nothing heard") |
 | 1 | Any error, including a refusal to commit without `--yes` and a failing `doctor` check. Also an interactive command stopped by SIGTERM or SIGHUP (see below) |
-| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `-i` on a command that does not use it (such as `ask` or `digest`), `--file` before a command other than `record` (`taskvoice --file memo.wav status`), or a `TASKVOICE_DOCTOR_SKIP_MIC` value other than `true` or `false` |
+| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `-i` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`). Also an empty `TASKVOICE_CONFIG` |
 
 ### Signals
 

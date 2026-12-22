@@ -84,7 +84,7 @@ model = "LLM_MODEL"
 - Replace `ASR_PORT` and `LLM_PORT` with the ports your servers listen on. Use the model names they serve for `ASR_MODEL` and `LLM_MODEL`.
 - If the local server needs no key, remove any old [credentials and environment overrides](configuration.md#api-keys) before sending a request.
 - Use `http://` for a server that does not use TLS.
-- Without a config file, taskvoice expects local servers at `http://127.0.0.1:8081/v1` (speech-to-text) and `http://127.0.0.1:8080/v1` (LLM). All defaults are in [config.example.toml](../config.example.toml).
+- Without a config file, taskvoice expects local servers at `http://127.0.0.1:8081/v1` (speech-to-text) and `http://127.0.0.1:8080/v1` (LLM). `taskvoice config example` prints all defaults.
 
 ## OpenAI
 

@@ -39,7 +39,7 @@ A meeting uses the [project](projects.md#how-the-project-is-chosen) you start it
 - If transcription fails or all the audio is silent, saved chunks stay on disk. `meeting reprocess` can retry a failed transcription when the audio is still there. A missing chunk or audio that could not be encoded or written cannot be recovered from the session.
 - A live recording stops by itself at `meeting.max_duration_secs` (`0` means no limit). WAV files passed with `--file` are checked against the same limit.
 
-The defaults are in [`config.example.toml`](../config.example.toml). [Configuration](configuration.md) explains how to change them.
+`taskvoice config example` prints the defaults. [Configuration](configuration.md) explains how to change them.
 
 </details>
 

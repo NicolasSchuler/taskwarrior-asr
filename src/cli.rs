@@ -90,6 +90,17 @@ Examples:
   taskvoice status --oneline --cooldown 60m   For a shell hook (`taskvoice install shell`)
   taskvoice status --json";
 
+const CONFIG_EXAMPLES: &str = "\
+Examples:
+  taskvoice config path                       Which file taskvoice reads
+  taskvoice config get llm.model              The value in effect (API keys are never shown)
+  taskvoice config set llm.base_url http://localhost:8080/v1
+  taskvoice config set vocabulary \"RoPE, FlashAttention-3\"
+  taskvoice config unset asr.timeout_secs     Back to the default
+  taskvoice config example > my-config.toml   Every setting, its default and a comment
+
+`set` and `unset` change only that setting and keep the file's comments.";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "taskvoice",
@@ -152,7 +163,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "PATH",
-        env = "TASKVOICE_CONFIG",
+        env = CONFIG_ENV,
         hide_env_values = true,
         help_heading = GLOBAL
     )]
@@ -191,6 +202,10 @@ pub enum Command {
     /// Check the config, Taskwarrior, microphone, saved captures, hotkey worker and
     /// integrations, and send a small test request to each server.
     Doctor(DoctorArgs),
+
+    /// Show or change settings in the config file, or print the example file.
+    #[command(after_help = CONFIG_EXAMPLES)]
+    Config(ConfigArgs),
 
     /// Record a capture from the microphone, review it and commit it to Taskwarrior (the
     /// default command).
@@ -629,9 +644,56 @@ pub struct UndoArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct DoctorArgs {
-    /// Skip the microphone check (useful in CI or on a machine without a microphone).
-    #[arg(long, env = "TASKVOICE_DOCTOR_SKIP_MIC", hide_env_values = true)]
+    /// Skip the microphone check (useful in CI or on a machine without a microphone). Setting
+    /// `TASKVOICE_DOCTOR_SKIP_MIC` to true, yes, on or 1 does the same.
+    #[arg(long)]
     pub skip_mic: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub action: ConfigCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Print the path of the config file taskvoice reads (`--config`, `TASKVOICE_CONFIG` or the
+    /// default), whether or not it exists yet.
+    Path,
+
+    /// Print the value in effect of a setting such as `llm.model`, environment overrides
+    /// included, or of every setting. API keys are never shown.
+    Get {
+        /// The setting, as `table.key` (for example `asr.timeout_secs`), or `vocabulary`.
+        #[arg(value_name = "SETTING")]
+        setting: Option<String>,
+    },
+
+    /// Change one setting in the config file, keeping its comments and other settings; creates
+    /// the file (readable only by you) when there is none.
+    Set {
+        /// The setting, as `table.key` (for example `llm.base_url`).
+        #[arg(value_name = "SETTING")]
+        setting: String,
+        /// The new value: text, a whole number, true/false, or comma-separated terms for
+        /// `vocabulary`.
+        #[arg(value_name = "VALUE", allow_hyphen_values = true)]
+        value: String,
+    },
+
+    /// Remove a setting from the config file, so its default applies again.
+    Unset {
+        /// The setting, as `table.key`.
+        #[arg(value_name = "SETTING")]
+        setting: String,
+    },
+
+    /// Open the config file in `$VISUAL` or `$EDITOR` (`vi` by default), then check it.
+    Edit,
+
+    /// Print the example config file: every setting with its default and a comment.
+    Example,
 }
 
 #[derive(Debug, Args)]
@@ -836,7 +898,9 @@ impl Cli {
         T: Into<OsString> + Clone,
     {
         let mut cmd = Self::command();
-        let matches = cmd.try_get_matches_from_mut(args)?;
+        let matches = cmd
+            .try_get_matches_from_mut(args)
+            .map_err(|err| explain_empty_config_env(err, &mut cmd))?;
         let cli = Self::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
         if let Some(problem) = cli.flag_problem(&matches) {
             // Show the usage of the (sub)command the problem was found in.
@@ -957,6 +1021,27 @@ impl Cli {
 
         None
     }
+}
+
+/// The environment variable that names the config file, like `--config`.
+pub const CONFIG_ENV: &str = "TASKVOICE_CONFIG";
+
+/// Clap reports an empty `TASKVOICE_CONFIG` as a missing value for `--config`, a flag the user
+/// never typed; say which variable is empty instead.
+fn explain_empty_config_env(err: clap::Error, cmd: &mut clap::Command) -> clap::Error {
+    let empty_env = std::env::var_os(CONFIG_ENV).is_some_and(|value| value.is_empty());
+    let about_config = err
+        .get(clap::error::ContextKind::InvalidArg)
+        .is_some_and(|arg| arg.to_string().starts_with("--config"));
+    if err.kind() == ErrorKind::InvalidValue && empty_env && about_config {
+        return cmd.error(
+            ErrorKind::InvalidValue,
+            format!(
+                "{CONFIG_ENV} is set but empty: unset it (`unset {CONFIG_ENV}`) to use the default config file, or set it to the path of a config file"
+            ),
+        );
+    }
+    err
 }
 
 /// The nested subcommand of `cmd` named by `names`, or the deepest one that exists.

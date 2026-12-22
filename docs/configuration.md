@@ -22,32 +22,37 @@ Command-line flags such as `--no-notify` or `--no-project` change a single run. 
 
 ## Create or edit the file
 
-For voice capture, the [setup wizard](getting-started.md#run-the-setup-wizard) writes a private file. It asks before rewriting an existing file because it drops comments and unfamiliar keys.
+For voice capture, the [setup wizard](getting-started.md#run-the-setup-wizard) writes a private file. Run again, it changes only the settings you answer differently and keeps the file's comments and other settings.
 
-To edit settings by hand, open the file above in your editor. If you don’t have one yet, you can start with an empty file for [text only](connect-servers.md#text-only-setup) or copy the example from the root of your clone.
+To change a single setting, use `taskvoice config`. It writes only that setting, keeps comments and keys taskvoice does not know, and creates the file (readable only by you) when there is none.
 
-1. Create the default config directory.
+```bash
+taskvoice config path                       # the file taskvoice reads
+taskvoice config set llm.base_url http://localhost:8080/v1
+taskvoice config get llm.base_url           # the value in effect
+taskvoice config unset llm.base_url         # back to the default
+taskvoice config edit                       # open it in $VISUAL or $EDITOR, then check it
+```
 
-   ```bash
-   mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/taskvoice"
-   ```
+- `config get` without a setting lists every setting in effect and marks those an environment variable sets. It never shows an API key, a key pasted into `api_key_env`, or a user name, password or query in a server address. Add `--json` for scripts.
+- `config set` checks the value as the file is checked and refuses one that would not load. `vocabulary` takes comma-separated terms (`"RoPE, FlashAttention-3"`).
+- Pointing a server at another scheme, host or port with `config set`, or returning it to the default address with `config unset`, removes the `api_key` and `api_key_env` saved for the old server, so its key is not sent elsewhere. The command names what it removed.
+- `config edit` keeps what you write. If you point a server at another address and leave its key in place, it warns that the key will now be sent there.
+- `config` works while the file does not load, so you can use it to fix the file.
 
-2. Copy the file. If prompted to overwrite an existing one, answer `n` to keep your settings.
+To start from the full example, with every setting, its default and a comment, print it into place. This replaces the file, so do it only when you have none yet.
 
-   ```bash
-   cp -i config.example.toml \
-     "${XDG_CONFIG_HOME:-$HOME/.config}/taskvoice/config.toml"
-   ```
+```bash
+mkdir -p "$(dirname "$(taskvoice config path)")"
+taskvoice config example > "$(taskvoice config path)"
+chmod 600 "$(taskvoice config path)"
+```
 
-3. Restrict access to your account before adding credentials.
-
-   ```bash
-   chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/taskvoice/config.toml"
-   ```
+For [text only](connect-servers.md#text-only-setup), an empty file or no file at all also works.
 
 ## All settings
 
-[config.example.toml](../config.example.toml) lists every setting with its default and a comment. You can omit any key to use its default. The table covers common changes.
+`taskvoice config example` prints every setting with its default and a comment (the same as [config.example.toml](../config.example.toml) in the repository). You can omit any key to use its default. The table covers common changes.
 
 | Setting | Change it to |
 | --- | --- |
@@ -141,10 +146,10 @@ Some variables have special behavior or control paths.
 | `TASKVOICE_VOCABULARY` | Comma-separated terms added to `vocabulary`. It does not replace the list, and terms already there (in any letter case) are skipped |
 | `TASKVOICE_ASR_API_KEY`, `TASKVOICE_LLM_API_KEY` | The key itself. It wins over `api_key_env` and `api_key`. See [API keys](#api-keys) |
 | `TASKVOICE_LLM_INSTRUCTIONS`, `TASKVOICE_INBOX_TAG`, `TASKVOICE_MEETING_DIR` | An empty value clears the setting. For every other config-setting variable, plus `TASKVOICE_STATE_DIR` and `TASKVOICE_TASK_BIN`, an empty value counts as not set |
-| `TASKVOICE_CONFIG` | Path of the config file, the same as `--config`. An empty value is rejected (exit code 2), and whitespace is treated as part of the path |
+| `TASKVOICE_CONFIG` | Path of the config file, the same as `--config`. An empty value is an error that names the variable (exit code 2): unset it to use the default file. Whitespace is treated as part of the path |
 | `TASKVOICE_STATE_DIR` | The state directory, where taskvoice keeps undo history, saved captures, meetings and logs. Default: `$XDG_STATE_HOME/taskvoice`, else `~/.local/state/taskvoice`. [Privacy and your data](privacy.md) lists what is inside |
 | `TASKVOICE_TASK_BIN` | Path of the Taskwarrior binary. Without it, taskvoice runs `task` from your `PATH`, then looks in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin` |
-| `TASKVOICE_DOCTOR_SKIP_MIC` | The same as `doctor --skip-mic`. It accepts only `true` or `false` (empty or other values exit with code 2) |
+| `TASKVOICE_DOCTOR_SKIP_MIC` | The same as `doctor --skip-mic` when it is a yes value (see [Accepted values](#accepted-values)). Empty counts as not set. Any other value also skips the microphone check, with a warning in the Configuration row |
 
 ### Accepted values
 
@@ -161,7 +166,7 @@ Some variables have special behavior or control paths.
 | --- | --- |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | Base folders for the config file, the state directory and, for `taskvoice install kitty --apply`, `kitty.conf` |
 | `NO_COLOR` | Turns off colors |
-| `VISUAL`, then `EDITOR` | The editor that <kbd>e</kbd> opens on the Review screen (`vi` when neither is set) |
+| `VISUAL`, then `EDITOR` | The editor that <kbd>e</kbd> opens on the Review screen and `taskvoice config edit` opens (`vi` when neither is set) |
 | `TASKRC`, `TASKDATA` | Read by Taskwarrior itself. taskvoice passes them through to `task`, so they select which Taskwarrior database it uses |
 | `KITTY_WINDOW_ID`, `TERM`, `TMUX` | Detecting Kitty. Inside tmux, notifications go through the system notifier instead of Kitty |
 
