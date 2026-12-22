@@ -8,7 +8,7 @@ use super::arguments::{
     AddTodo, GetMeeting, ListMeetings, ListTodos, LogFinding, MAX_LIST_LIMIT, NoArguments,
     ProjectContext, SearchFindings, SnoozeTodo, Status, Target, UpdateTodo, decode,
 };
-use super::transport::ProtocolVersion;
+use super::protocol::ProtocolVersion;
 use super::{DEFAULT_CONTEXT_FINDINGS, DEFAULT_CONTEXT_TODOS, TaskAction};
 
 /// Whether a tool only reads or also changes tasks.

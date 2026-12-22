@@ -1,5 +1,5 @@
-//! Stdio, bounded framing, JSON-RPC envelopes and MCP method dispatch.
-//! Only this layer writes protocol output. Tool errors stay in ordinary MCP results.
+//! Stdio, bounded framing, JSON-RPC envelopes and MCP method dispatch, per era (see
+//! `protocol`). Only this layer writes protocol output. Tool errors stay in ordinary MCP results.
 
 use std::path::PathBuf;
 
@@ -8,60 +8,19 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::McpServer;
+pub(super) use super::protocol::ProtocolVersion;
+use super::protocol::{Caching, Era, INVALID_PARAMS, Route, RpcError, decorate_modern, route};
 use super::tools::{self, TOOLS};
 
 const RESOURCE_CURRENT_URI: &str = "taskvoice://context/current";
 /// Prefix of the IDs of requests this server sends to the client (`roots/list`).
 const SERVER_REQUEST_PREFIX: &str = "taskvoice-roots-";
 
-/// An MCP protocol revision this server speaks. What a result may contain depends on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ProtocolVersion {
-    V2024_11_05,
-    V2025_03_26,
-    V2025_06_18,
-    V2025_11_25,
-}
-
-impl ProtocolVersion {
-    /// Newest first. A client asking for a version not listed here gets the newest.
-    pub(super) const SUPPORTED: [Self; 4] = [
-        Self::V2025_11_25,
-        Self::V2025_06_18,
-        Self::V2025_03_26,
-        Self::V2024_11_05,
-    ];
-
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::V2024_11_05 => "2024-11-05",
-            Self::V2025_03_26 => "2025-03-26",
-            Self::V2025_06_18 => "2025-06-18",
-            Self::V2025_11_25 => "2025-11-25",
-        }
-    }
-
-    fn negotiate(requested: Option<&str>) -> Self {
-        Self::SUPPORTED
-            .into_iter()
-            .find(|v| Some(v.as_str()) == requested)
-            .unwrap_or(Self::SUPPORTED[0])
-    }
-
-    /// Tool `annotations` (read-only, destructive and idempotent hints) exist from 2025-03-26.
-    pub(super) fn has_tool_annotations(self) -> bool {
-        self >= Self::V2025_03_26
-    }
-
-    /// `structuredContent`, `outputSchema` and a tool's top-level `title` exist from 2025-06-18.
-    pub(super) fn has_structured_content(self) -> bool {
-        self >= Self::V2025_06_18
-    }
-}
-
 /// What this connection has negotiated and learned from the client.
 #[derive(Debug, Default)]
 pub(super) struct Session {
+    /// Legacy or modern, decided by the first request other than `server/discover`.
+    pub era: Era,
     /// `None` until `initialize`; calls before it are answered as for the newest version.
     pub protocol: Option<ProtocolVersion>,
     /// The client declared the `roots` capability.
@@ -144,11 +103,11 @@ pub(super) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     }
 }
 
-// JSON-RPC 2.0 error codes, plus the MCP code for an unknown resource.
+// JSON-RPC 2.0 error codes, plus the legacy MCP code for an unknown resource (2026-07-28 uses
+// `INVALID_PARAMS` instead).
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
-const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 /// Longest accepted request line. Real MCP requests are a few KiB; anything longer is answered
@@ -265,15 +224,26 @@ impl JsonRpcResponse {
     }
 
     fn err(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self::from_error(id, RpcError::new(code, message))
+    }
+
+    fn from_error(id: Value, error: RpcError) -> Self {
         Self {
             jsonrpc: "2.0",
             id,
             result: None,
             error: Some(JsonRpcError {
-                code,
-                message: message.into(),
-                data: None,
+                code: error.code,
+                message: error.message,
+                data: error.data,
             }),
+        }
+    }
+
+    fn from_result(id: Value, result: Result<Value, RpcError>) -> Self {
+        match result {
+            Ok(result) => Self::ok(id, result),
+            Err(error) => Self::from_error(id, error),
         }
     }
 }
@@ -561,20 +531,80 @@ impl McpServer {
             return None;
         };
 
-        let resp = match method {
-            "initialize" => self.handle_initialize(id, &params),
+        let routed = {
+            let mut session = self.session();
+            let (routed, era) = route(session.era, method, &params);
+            session.era = era;
+            routed
+        };
+        Some(match routed {
+            Route::Legacy => self.answer_legacy(id, method, &params),
+            Route::Modern(version) => {
+                JsonRpcResponse::from_result(id, self.answer_modern(method, &params, version))
+            }
+            Route::Reject(error) => JsonRpcResponse::from_error(id, error),
+        })
+    }
+
+    /// A request on a legacy connection, answered exactly as before 2026-07-28 support.
+    fn answer_legacy(&self, id: Value, method: &str, params: &Value) -> JsonRpcResponse {
+        let version = self.session().protocol();
+        match method {
+            "initialize" => self.handle_initialize(id, params),
             "ping" => JsonRpcResponse::ok(id, json!({})),
-            "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": self.tool_definitions() })),
-            "tools/call" => self.handle_tool_call(id, &params),
+            "tools/list" => {
+                JsonRpcResponse::ok(id, json!({ "tools": self.tool_definitions(version) }))
+            }
+            "tools/call" => JsonRpcResponse::from_result(id, self.tool_call(params, version)),
             "resources/list" => {
                 JsonRpcResponse::ok(id, json!({ "resources": resource_definitions() }))
             }
-            "resources/read" => self.handle_resource_read(id, &params),
+            "resources/read" => {
+                JsonRpcResponse::from_result(id, self.resource_read(params, version))
+            }
+            other => method_not_found(id, other),
+        }
+    }
+
+    /// A 2026-07-28 request: stateless, so nothing from a session (negotiated version, roots)
+    /// applies. Every result gets `resultType`, the server's identity and caching hints.
+    fn answer_modern(
+        &self,
+        method: &str,
+        params: &Value,
+        version: ProtocolVersion,
+    ) -> Result<Value, RpcError> {
+        let (mut result, caching) = match method {
+            "server/discover" => (
+                json!({
+                    "supportedVersions": ProtocolVersion::MODERN.map(ProtocolVersion::as_str),
+                    "capabilities": version.capabilities(),
+                    "instructions": self.instructions(),
+                }),
+                // The instructions name a locked project.
+                Caching::Static {
+                    public: self.options.lock_project.is_none(),
+                },
+            ),
+            "tools/list" => (
+                json!({ "tools": self.tool_definitions(version) }),
+                Caching::Static { public: true },
+            ),
+            "tools/call" => (self.tool_call(params, version)?, Caching::None),
+            "resources/list" => (
+                json!({ "resources": resource_definitions() }),
+                Caching::Static { public: true },
+            ),
+            "resources/read" => (self.resource_read(params, version)?, Caching::Fresh),
             other => {
-                JsonRpcResponse::err(id, METHOD_NOT_FOUND, format!("Method not found: {other}"))
+                return Err(RpcError::new(
+                    METHOD_NOT_FOUND,
+                    format!("Method not found: {other}"),
+                ));
             }
         };
-        Some(resp)
+        decorate_modern(&mut result, caching);
+        Ok(result)
     }
 
     fn handle_initialize(&self, id: Value, params: &Value) -> JsonRpcResponse {
@@ -594,22 +624,15 @@ impl McpServer {
             id,
             json!({
                 "protocolVersion": negotiated.as_str(),
-                "capabilities": {
-                    "tools": {},
-                    "resources": {}
-                },
-                "serverInfo": {
-                    "name": "taskvoice",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
+                "capabilities": negotiated.capabilities(),
+                "serverInfo": super::protocol::server_info(),
                 "instructions": self.instructions(),
             }),
         )
     }
 
-    /// The `tools/list` entries for the negotiated version; `--read-only` lists only readers.
-    pub(super) fn tool_definitions(&self) -> Vec<Value> {
-        let version = self.session().protocol();
+    /// The `tools/list` entries for `version`; `--read-only` lists only readers.
+    pub(super) fn tool_definitions(&self, version: ProtocolVersion) -> Vec<Value> {
         TOOLS
             .iter()
             .filter(|tool| !(self.options.read_only && tool.writes()))
@@ -617,57 +640,66 @@ impl McpServer {
             .collect()
     }
 
-    fn handle_resource_read(&self, id: Value, params: &Value) -> JsonRpcResponse {
+    fn resource_read(&self, params: &Value, version: ProtocolVersion) -> Result<Value, RpcError> {
         let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
         if uri.is_empty() {
-            return JsonRpcResponse::err(id, INVALID_PARAMS, "Missing required field `uri`");
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "Missing required field `uri`",
+            ));
         }
         if uri != RESOURCE_CURRENT_URI {
-            return JsonRpcResponse::err(
-                id,
-                RESOURCE_NOT_FOUND,
-                format!("Resource not found: {uri}"),
-            );
+            return Err(resource_not_found(uri, version));
         }
 
         match self.current_context_markdown() {
-            Ok(md) => JsonRpcResponse::ok(
-                id,
-                json!({
-                    "contents": [{
-                        "uri": RESOURCE_CURRENT_URI,
-                        "mimeType": "text/markdown",
-                        "text": md
-                    }]
-                }),
-            ),
-            Err(e) => {
-                JsonRpcResponse::err(id, INTERNAL_ERROR, format!("Failed to read context: {e}"))
-            }
+            Ok(md) => Ok(json!({
+                "contents": [{
+                    "uri": RESOURCE_CURRENT_URI,
+                    "mimeType": "text/markdown",
+                    "text": md
+                }]
+            })),
+            Err(e) => Err(RpcError::new(
+                INTERNAL_ERROR,
+                format!("Failed to read context: {e}"),
+            )),
         }
     }
 
+    /// A `tools/call` answered at the session's version.
+    #[cfg(test)]
     pub(super) fn handle_tool_call(&self, id: Value, params: &Value) -> JsonRpcResponse {
+        let version = self.session().protocol();
+        JsonRpcResponse::from_result(id, self.tool_call(params, version))
+    }
+
+    fn tool_call(&self, params: &Value, version: ProtocolVersion) -> Result<Value, RpcError> {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return JsonRpcResponse::err(id, INVALID_PARAMS, "Missing required field `name`");
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "Missing required field `name`",
+            ));
         };
         let args = match params.get("arguments") {
             None => json!({}),
             Some(v @ Value::Object(_)) => v.clone(),
             Some(_) => {
-                return JsonRpcResponse::err(
-                    id,
+                return Err(RpcError::new(
                     INVALID_PARAMS,
                     "`arguments` must be a JSON object",
-                );
+                ));
             }
         };
 
         let Some(tool) = tools::find(name) else {
-            return JsonRpcResponse::err(id, INVALID_PARAMS, format!("Unknown tool: {name}"));
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                format!("Unknown tool: {name}"),
+            ));
         };
 
-        match self.call_tool(tool, args) {
+        Ok(match self.call_tool(tool, args) {
             Ok(payload) => {
                 // Compact JSON: the text block is what older clients hand to the model.
                 let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
@@ -675,19 +707,34 @@ impl McpServer {
                     "content": [{ "type": "text", "text": text }],
                     "isError": false
                 });
-                if self.session().protocol().has_structured_content() {
+                if version.has_structured_content() {
                     result["structuredContent"] = payload;
                 }
-                JsonRpcResponse::ok(id, result)
+                result
             }
-            Err(err_msg) => JsonRpcResponse::ok(
-                id,
-                json!({
-                    "content": [{ "type": "text", "text": err_msg }],
-                    "isError": true
-                }),
-            ),
+            Err(err_msg) => json!({
+                "content": [{ "type": "text", "text": err_msg }],
+                "isError": true
+            }),
+        })
+    }
+}
+
+fn method_not_found(id: Value, method: &str) -> JsonRpcResponse {
+    JsonRpcResponse::err(id, METHOD_NOT_FOUND, format!("Method not found: {method}"))
+}
+
+/// An unknown resource: `-32002` before 2026-07-28, `-32602` (with the URI) from it.
+pub(super) fn resource_not_found(uri: &str, version: ProtocolVersion) -> RpcError {
+    let message = format!("Resource not found: {uri}");
+    if version.is_modern() {
+        RpcError {
+            code: INVALID_PARAMS,
+            message,
+            data: Some(json!({ "uri": uri })),
         }
+    } else {
+        RpcError::new(RESOURCE_NOT_FOUND, message)
     }
 }
 

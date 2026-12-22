@@ -88,7 +88,13 @@ This shell command passes one JSON-RPC request to the server.
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | taskvoice mcp
 ```
 
-Look for a one-line response with `serverInfo.name` set to `taskvoice`, entries for `tools` and `resources` in `capabilities`, and `instructions` that tell the agent when to use the tools. The server accepts one JSON-RPC message per line, including batch requests. It speaks MCP versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, and answers a client asking for another version with 2025-11-25.
+Look for a one-line response with `serverInfo.name` set to `taskvoice`, entries for `tools` and `resources` in `capabilities`, and `instructions` that tell the agent when to use the tools. The server accepts one JSON-RPC message per line, including batch requests.
+
+It speaks MCP 2026-07-28 and the earlier versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05:
+
+- **2026-07-28** has no `initialize`. Each request names the version and the client's capabilities in `params._meta`, and a client may ask `server/discover` first. Results carry `resultType`, the server's name and version, and caching hints. A request for another version gets error `-32022` listing `2026-07-28`.
+- **Earlier versions** start with `initialize`. A client asking for a version the server does not know, including 2026-07-28, gets 2025-11-25.
+- A connection keeps the kind it starts with: `initialize` or a request without the 2026-07-28 `_meta` makes it an earlier-version connection, any other 2026-07-28 request a 2026-07-28 connection. A `server/discover` probe decides nothing, so a client can still fall back to `initialize`.
 
 </details>
 
@@ -151,7 +157,7 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 - **Project.** Each call uses the first of these that applies, and its result has a `scope` object saying which project was used (`project`), why (`source` and a readable `reason`) and from which folder (`directory`).
   1. The call's `cwd` (`cwd_argument`) or `project` (`project_argument`).
   2. The project from [`--lock-project`](#limit-what-an-agent-can-do) (`locked_project`), or `-p` when the server started (`startup_project`).
-  3. The client's project folder: the `CLAUDE_PROJECT_DIR` environment variable that Claude Code sets (`client_project_dir`), or else the first workspace root the client reports over MCP `roots` (`client_root`).
+  3. The client's project folder: the `CLAUDE_PROJECT_DIR` environment variable that Claude Code sets (`client_project_dir`), or else the first workspace root the client reports over MCP `roots` (`client_root`; MCP 2026-07-28 has no such request).
   4. The directory the server started in (`start_directory`).
   5. The last repository taskvoice ran in, when none of the folders above is a repository (`last_repository`). [How the project is chosen](projects.md#how-the-project-is-chosen) has the full rules.
 
@@ -162,7 +168,7 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 - **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (in global scope, with no active project, any task can be changed). For reads and new items, a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`. A [locked server](#limit-what-an-agent-can-do) refuses all of these.
 - **Dates.** Due and wait dates take the same forms as `taskvoice add`: `today`, `tomorrow`, `+3d`, `+2w`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. A due date without a time gets `behavior.default_due_time`, a wait date 09:00. A wait date in the past is accepted, but the result has a `wait_warning`, because it hides nothing. `since` and `until` in `search_findings` take `YYYY-MM-DD`, `today`, `yesterday` or a number of days back.
 - **Clearing a field.** In `update_todo`, an empty string (`""`) clears the project, due date, wait date or priority. In `add_todo` and `log_finding`, `project: ""` saves the item without a project.
-- **Errors.** A tool error has `isError: true` and a message the agent can act on. Malformed requests and unknown tool names receive a JSON-RPC error. Here is an example of a tool error.
+- **Errors.** A tool error has `isError: true` and a message the agent can act on. Malformed requests and unknown tool names receive a JSON-RPC error; an unknown resource is error `-32002` before MCP 2026-07-28 and `-32602` from it. Here is an example of a tool error.
 
   ```text
   invalid date `next week`: expected `today`, `tomorrow`, `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`

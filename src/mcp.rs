@@ -2,12 +2,14 @@
 //! exposing Taskwarrior tasks, findings and meeting sessions to coding agents as tools and one
 //! resource (`taskvoice://context/current`).
 //!
-//! `transport` owns JSON-RPC framing, protocol versions and the session. `tools` is the table of
-//! tools (schemas, hints, handlers), `arguments` decodes each call into typed inputs and `scope`
+//! `transport` owns JSON-RPC framing, dispatch and the session; `protocol` the MCP revisions,
+//! from the `initialize` era to 2026-07-28's per-request `_meta`. `tools` is the table of tools
+//! (schemas, hints, handlers), `arguments` decodes each call into typed inputs and `scope`
 //! decides which project a call works in. This module performs the operations. Writes go through
 //! the recorded commit path. The server never records audio or calls ASR or the LLM.
 
 mod arguments;
+mod protocol;
 mod scope;
 #[cfg(test)]
 mod tests;

@@ -382,3 +382,280 @@ fn pipelined_calls_are_answered_and_applied_in_request_order() {
         .collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
 }
+
+const LEGACY_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const MODERN: &str = "2026-07-28";
+
+/// The `_meta` a 2026-07-28 client sends with every request.
+fn modern_meta(version: &str) -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "script", "version": "0"},
+    })
+}
+
+/// A request; `meta` (unless null) goes into `params._meta`.
+fn rpc(id: Value, method: &str, params: Value, meta: &Value) -> Value {
+    let mut params = if params.is_null() { json!({}) } else { params };
+    if !meta.is_null() {
+        params["_meta"] = meta.clone();
+    }
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+/// Malformed input, unknown methods, cancellation and a ping, in that order. A notification
+/// gets no reply, so the ping's reply must be the next line.
+fn check_robustness(client: &mut Client, meta: &Value) {
+    client.send_raw("{\"jsonrpc\": \"2.0\", \"id\": 70, \"method\": ");
+    let parse = client.recv();
+    assert_eq!(parse["error"]["code"], -32700, "{parse}");
+    assert_eq!(parse["id"], Value::Null);
+    client.send_raw("[]");
+    assert_eq!(client.recv()["error"]["code"], -32600);
+    let unknown = client.request(rpc(json!(71), "no/such/method", Value::Null, meta));
+    assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+    let bad_id = client.request(json!({"jsonrpc": "2.0", "id": null, "method": "tools/list"}));
+    assert_eq!(bad_id["error"]["code"], -32600);
+
+    // A call and its cancellation sent together: calls are answered in order, so the call has
+    // finished when the cancellation arrives, which is then ignored (2026-07-28 cancellation:
+    // "Servers MAY ignore cancellation notifications if ... Processing has already completed").
+    let call = rpc(
+        json!(72),
+        "tools/call",
+        json!({"name": "list_todos", "arguments": {}}),
+        meta,
+    );
+    client.send_raw(&format!(
+        "{call}\n{}\n{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 72, "reason": "user"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "never-sent"}}),
+    ));
+    assert_eq!(client.recv()["id"], 72);
+    let list = client.request(rpc(json!(73), "tools/list", Value::Null, meta));
+    assert!(list["result"]["tools"].is_array(), "{list}");
+}
+
+/// FEAT-7: each legacy version behaves as before 2026-07-28 support: same handshake and
+/// fields, `-32002` for an unknown resource, `server/discover` unknown, no `resultType`.
+#[test]
+fn every_legacy_version_is_served_as_before_over_stdio() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    for version in LEGACY_VERSIONS {
+        let structured = version >= "2025-06-18";
+        let mut client = Client::mcp(&env, &[]);
+        let init = initialize(&mut client, version);
+        assert_eq!(init["protocolVersion"], version);
+        assert_eq!(init["serverInfo"]["name"], "taskvoice");
+        assert_eq!(init["capabilities"], json!({"tools": {}, "resources": {}}));
+        assert!(init.get("resultType").is_none());
+
+        let tools = client.request(rpc(json!(1), "tools/list", Value::Null, &Value::Null));
+        let tools = &tools["result"];
+        assert_eq!(tools["tools"].as_array().unwrap().len(), 13);
+        assert!(tools.get("resultType").is_none() && tools.get("ttlMs").is_none());
+        assert_eq!(tools["tools"][0].get("outputSchema").is_some(), structured);
+
+        let called = client.request(tool_call(2, "list_todos", json!({}), &Value::Null));
+        assert_eq!(
+            called["result"].get("structuredContent").is_some(),
+            structured
+        );
+        assert!(called["result"].get("resultType").is_none(), "{called}");
+        assert_eq!(payload(&called)["count"], 0);
+
+        let missing = client.request(rpc(
+            json!(3),
+            "resources/read",
+            json!({"uri": "taskvoice://nope"}),
+            &Value::Null,
+        ));
+        assert_eq!(missing["error"]["code"], -32002, "{missing}");
+        let read = client.request(rpc(
+            json!(4),
+            "resources/read",
+            json!({"uri": "taskvoice://context/current"}),
+            &Value::Null,
+        ));
+        assert_eq!(read["result"]["contents"][0]["mimeType"], "text/markdown");
+        assert!(read["result"].get("ttlMs").is_none());
+
+        // A modern request on a legacy connection is served the legacy way.
+        let discover = client.request(rpc(
+            json!(5),
+            "server/discover",
+            Value::Null,
+            &modern_meta(MODERN),
+        ));
+        assert_eq!(discover["error"]["code"], -32601, "{discover}");
+        let ping = client.request(rpc(json!(6), "ping", Value::Null, &modern_meta(MODERN)));
+        assert_eq!(ping["result"], json!({}));
+
+        check_robustness(&mut client, &Value::Null);
+        // End of input: the server exits cleanly and says nothing more.
+        client.finish_cleanly();
+    }
+}
+
+/// FEAT-7: a 2026-07-28 client discovers the server and calls it without `initialize`; every
+/// result carries `resultType` and the server's identity, lists and reads carry caching hints,
+/// and the modern error codes apply.
+#[test]
+fn the_2026_07_28_revision_is_served_per_request_over_stdio() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let meta = modern_meta(MODERN);
+    let mut client = Client::mcp(&env, &[]);
+
+    let unsupported = client.request(rpc(
+        json!("d0"),
+        "server/discover",
+        Value::Null,
+        &modern_meta("2099-01-01"),
+    ));
+    assert_eq!(unsupported["error"]["code"], -32022, "{unsupported}");
+    assert_eq!(
+        unsupported["error"]["data"],
+        json!({"supported": [MODERN], "requested": "2099-01-01"})
+    );
+    let legacy_claim = client.request(rpc(
+        json!("d1"),
+        "tools/list",
+        Value::Null,
+        &modern_meta("2025-11-25"),
+    ));
+    assert_eq!(legacy_claim["error"]["data"]["supported"], json!([MODERN]));
+
+    let discover = client.request(rpc(json!("d2"), "server/discover", Value::Null, &meta));
+    let found = &discover["result"];
+    assert_eq!(found["resultType"], "complete", "{discover}");
+    assert_eq!(found["supportedVersions"], json!([MODERN]));
+    assert_eq!(found["capabilities"], json!({"tools": {}, "resources": {}}));
+    assert!(found["instructions"].as_str().unwrap().contains("`cwd`"));
+    assert_eq!(
+        found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "taskvoice"
+    );
+    assert!(found["ttlMs"].as_u64().unwrap() > 0);
+    assert_eq!(found["cacheScope"], "public");
+
+    let tools = client.request(rpc(json!(1), "tools/list", Value::Null, &meta));
+    let tools = &tools["result"];
+    assert_eq!(tools["resultType"], "complete");
+    assert_eq!(tools["cacheScope"], "public");
+    let list = tools["tools"].as_array().unwrap();
+    assert_eq!(list.len(), 13);
+    assert!(
+        list.iter()
+            .all(|t| t["outputSchema"].is_object() && t["title"].is_string())
+    );
+
+    let added = client.request(tool_call(
+        2,
+        "add_todo",
+        json!({"description": "Modern task"}),
+        &meta,
+    ));
+    assert_eq!(added["result"]["resultType"], "complete", "{added}");
+    assert_eq!(
+        added["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "taskvoice"
+    );
+    assert!(added["result"].get("ttlMs").is_none());
+    assert_eq!(payload(&added)["item"]["description"], "Modern task");
+    let failed = client.request(tool_call(3, "add_todo", json!({"description": ""}), &meta));
+    assert_eq!(failed["result"]["isError"], true);
+    assert_eq!(failed["result"]["resultType"], "complete");
+    let unknown_tool = client.request(tool_call(4, "delete_everything", json!({}), &meta));
+    assert_eq!(unknown_tool["error"]["code"], -32602);
+
+    let read = client.request(rpc(
+        json!(5),
+        "resources/read",
+        json!({"uri": "taskvoice://context/current"}),
+        &meta,
+    ));
+    let read = &read["result"];
+    assert!(
+        read["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Modern task")
+    );
+    assert_eq!(
+        (read["ttlMs"].clone(), read["cacheScope"].clone()),
+        (json!(0), json!("private"))
+    );
+    let missing = client.request(rpc(
+        json!(6),
+        "resources/read",
+        json!({"uri": "taskvoice://nope"}),
+        &meta,
+    ));
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    assert_eq!(missing["error"]["data"]["uri"], "taskvoice://nope");
+    let listed = client.request(rpc(json!(7), "resources/list", Value::Null, &meta));
+    assert_eq!(
+        listed["result"]["resources"][0]["uri"],
+        "taskvoice://context/current"
+    );
+    assert!(listed["result"]["ttlMs"].is_u64());
+
+    // Removed in 2026-07-28, or needing the envelope.
+    for method in ["ping", "logging/setLevel", "initialize"] {
+        let gone = client.request(rpc(json!(method), method, Value::Null, &meta));
+        assert_eq!(gone["error"]["code"], -32601, "{method}: {gone}");
+    }
+    let bare = client.request(rpc(json!(8), "tools/list", Value::Null, &Value::Null));
+    assert_eq!(bare["error"]["code"], -32602, "{bare}");
+    let handshake = client.request(json!({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {"roots": {}}}}));
+    assert_eq!(handshake["error"]["code"], -32022, "{handshake}");
+    assert_eq!(handshake["error"]["data"]["requested"], "2025-11-25");
+    let no_capabilities = json!({"io.modelcontextprotocol/protocolVersion": MODERN});
+    let malformed = client.request(rpc(json!(10), "tools/list", Value::Null, &no_capabilities));
+    assert_eq!(malformed["error"]["code"], -32602);
+    // Legacy notifications ask nothing of a modern client: no `roots/list` is ever sent.
+    client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    client.send(&json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}));
+
+    check_robustness(&mut client, &meta);
+    client.finish_cleanly();
+}
+
+/// FEAT-7: a dual-era client may probe with `server/discover` and still fall back to
+/// `initialize`; the probe pins nothing.
+#[test]
+fn a_discovery_probe_leaves_the_legacy_handshake_open() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let mut client = Client::mcp(&env, &[]);
+    let probe = client.request(rpc(
+        json!(1),
+        "server/discover",
+        Value::Null,
+        &modern_meta(MODERN),
+    ));
+    assert_eq!(probe["result"]["supportedVersions"], json!([MODERN]));
+    let init = initialize(&mut client, "2025-06-18");
+    assert_eq!(init["protocolVersion"], "2025-06-18");
+    let called = client.request(tool_call(2, "list_todos", json!({}), &Value::Null));
+    assert!(called["result"].get("resultType").is_none());
+    assert!(called["result"]["structuredContent"].is_object());
+    client.finish_cleanly();
+
+    // `initialize` asking for the modern revision still negotiates the newest legacy one.
+    let mut client = Client::mcp(&env, &[]);
+    assert_eq!(
+        initialize(&mut client, MODERN)["protocolVersion"],
+        "2025-11-25"
+    );
+    client.finish_cleanly();
+}
