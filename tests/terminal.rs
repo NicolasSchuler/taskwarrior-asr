@@ -290,6 +290,29 @@ fn cancelling_after_an_invalid_edit_keeps_the_draft_and_original_queue_entry() {
     assert!(!env.state_dir.join("history.jsonl").exists());
 }
 
+/// UX-17: when the LLM is down, Review still offers the raw words as one task, explained in one
+/// line that fits an 80-column terminal, and the receipt says the task holds them word for word.
+#[test]
+fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
+    let notice = "LLM unreachable (127.0.0.1:9): kept your words as one task · [e] edit";
+    let screen = term.wait_until(notice);
+    assert!(!screen.contains("LLM structuring failed"), "{screen:?}");
+    assert!("  ⚠ ".chars().count() + notice.chars().count() <= 80);
+    term.master().write_all(b"\r").unwrap();
+    let receipt = term.wait_until("saved word for word");
+    assert!(!receipt.contains("fallback"), "{receipt:?}");
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
+    assert!(env.failed_captures().is_empty());
+}
+
 #[test]
 fn triage_promotes_the_selected_task_reports_the_action_and_allows_undo() {
     if !task_installed() {
@@ -434,6 +457,90 @@ fn shrinking_the_terminal_prevents_completing_a_hidden_task() {
     term.master().write_all(b"dq").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(env.export()[0]["status"], "pending");
+}
+
+/// An interactive capture asks once about the repository's text for models: a yes sends it, a no
+/// leaves it out and is remembered, so neither this nor later runs ask or warn again.
+#[test]
+fn interactive_capture_asks_once_about_the_repository_text() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    if !task_installed() {
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let llm = runtime.block_on(async {
+        let llm = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": r#"{"items":[{"kind":"todo","description":"Buy oat milk","project":null,"due":null,"priority":null,"tags":[]}]}"#}}]
+            })))
+            .mount(&llm)
+            .await;
+        llm
+    });
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let last_body = || {
+        let requests = runtime.block_on(llm.received_requests()).unwrap();
+        String::from_utf8_lossy(&requests.last().unwrap().body).into_owned()
+    };
+    let capture = |answer: Option<&[u8]>| {
+        let mut term =
+            Terminal::launch(
+                env.cmd()
+                    .args(["--plain", "--no-notify", "text", "buy oat milk"]),
+            );
+        if let Some(answer) = answer {
+            let frame = term.wait_until("[y/N]");
+            assert!(
+                frame.contains("Only tasks about the paper") && frame.contains("RoPE"),
+                "{frame}"
+            );
+            term.master().write_all(answer).unwrap();
+        }
+        let frame = term.wait_until("Commit?");
+        term.master().write_all(b"n\n").unwrap();
+        assert!(term.wait_exit().success());
+        frame
+    };
+
+    write(
+        env.repo.join(".taskvoice.toml"),
+        "vocabulary = [\"RoPE\"]\ninstructions = \"Only tasks about the paper\"\n",
+    )
+    .unwrap();
+    let frame = capture(Some(b"y\n"));
+    assert!(frame.contains("Approved"), "{frame}");
+    assert!(last_body().contains("Only tasks about the paper"));
+    let frame = capture(None);
+    assert!(!frame.contains("[y/N]"), "asked once: {frame}");
+
+    write(
+        env.repo.join(".taskvoice.toml"),
+        "vocabulary = [\"RoPE\"]\ninstructions = \"Only tasks about the paper, urgent\"\n",
+    )
+    .unwrap();
+    let mut term =
+        Terminal::launch(
+            env.cmd()
+                .args(["--plain", "--no-notify", "text", "buy oat milk"]),
+        );
+    let frame = term.wait_until("[y/N]");
+    assert!(frame.contains("changed since you last decided"), "{frame}");
+    term.master().write_all(b"n\n").unwrap();
+    let frame = term.wait_until("Commit?");
+    assert!(frame.contains("Declined"), "{frame}");
+    term.master().write_all(b"n\n").unwrap();
+    assert!(term.wait_exit().success());
+    assert!(!last_body().contains("urgent"));
+
+    let frame = capture(None);
+    assert!(
+        !frame.contains("[y/N]") && !frame.contains("Not sent"),
+        "declined stays quiet: {frame}"
+    );
+    assert!(!last_body().contains("urgent"));
 }
 
 /// How long an interactive screen may take to end after its terminal closes.

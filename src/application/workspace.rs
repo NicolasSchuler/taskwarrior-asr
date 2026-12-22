@@ -51,6 +51,8 @@ pub(crate) struct PrefetchedWorkspace {
     /// Set when Taskwarrior could not be read: what failed is missing from the snapshot, so the
     /// LLM cannot match a request to an existing task. Shown wherever the user sees the result.
     pub(crate) warning: Option<String>,
+    /// `warning` without Taskwarrior's own message, for `worker.log`.
+    pub(crate) log_warning: Option<String>,
 }
 
 /// The warning for the Taskwarrior reads (`what`, error) that failed while gathering the
@@ -58,11 +60,25 @@ pub(crate) struct PrefetchedWorkspace {
 pub(crate) fn workspace_warning(
     failures: &[(&str, taskwarrior::TaskwarriorError)],
 ) -> Option<String> {
+    describe_read_failures(failures, ToString::to_string)
+}
+
+/// [`workspace_warning`] with only the facts of the first error
+/// ([`taskwarrior::TaskwarriorError::log_summary`]).
+fn workspace_log_warning(failures: &[(&str, taskwarrior::TaskwarriorError)]) -> Option<String> {
+    describe_read_failures(failures, taskwarrior::TaskwarriorError::log_summary)
+}
+
+fn describe_read_failures(
+    failures: &[(&str, taskwarrior::TaskwarriorError)],
+    describe: impl Fn(&taskwarrior::TaskwarriorError) -> String,
+) -> Option<String> {
     let (_, first) = failures.first()?;
     let what: Vec<&str> = failures.iter().map(|(what, _)| *what).collect();
     Some(format!(
-        "could not read your Taskwarrior {} ({first}); this capture was handled without your existing tasks, so a request about one of them may not match it",
-        what.join(", ")
+        "could not read your Taskwarrior {} ({}); this capture was handled without your existing tasks, so a request about one of them may not match it",
+        what.join(", "),
+        describe(first)
     ))
 }
 
@@ -102,18 +118,9 @@ pub(super) fn export_open_tasks_and_findings(
 
 /// Fetch the Taskwarrior workspace (open tasks, recent findings, projects, tags) on the blocking
 /// pool, so it runs while the user records or ASR transcribes. Read failures become the
-/// snapshot's `warning`, never an error.
-pub(crate) fn spawn_workspace_prefetch(
-    tw: TaskwarriorClient,
-    ctx: ResolvedContext,
-    default_due_time: String,
-    include_findings: bool,
-) -> tokio::task::JoinHandle<PrefetchedWorkspace> {
-    spawn_workspace_prefetch_at(tw, ctx, default_due_time, Local::now(), include_findings)
-}
-
-/// Like [`spawn_workspace_prefetch`], but anchors the workspace snapshot's `now` clock
-/// (used by `meeting reprocess` so relative dates stay anchored to the original meeting date).
+/// snapshot's `warning`, never an error. `now` is the clock the model resolves "tomorrow"
+/// against: when the words were spoken ([`crate::capture_clock`]), or the meeting's start, so a
+/// retry or `meeting reprocess` keeps the original dates.
 pub(crate) fn spawn_workspace_prefetch_at(
     tw: TaskwarriorClient,
     ctx: ResolvedContext,
@@ -158,6 +165,7 @@ pub(crate) fn spawn_workspace_prefetch_at(
             elapsed_ms: t0.elapsed().as_millis() as u64,
             task_calls: tw.call_count(),
             warning: workspace_warning(&failures),
+            log_warning: workspace_log_warning(&failures),
         }
     })
 }

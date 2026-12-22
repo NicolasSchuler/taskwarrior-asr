@@ -97,6 +97,27 @@ Examples:
   taskvoice status --oneline --cooldown 60m   For a shell hook (`taskvoice install shell`)
   taskvoice status --json";
 
+const CONFIG_EXAMPLES: &str = "\
+Examples:
+  taskvoice config path                       Which file taskvoice reads
+  taskvoice config get llm.model              The value in effect (API keys are never shown)
+  taskvoice config set llm.base_url http://localhost:8080/v1
+  taskvoice config set vocabulary \"RoPE, FlashAttention-3\"
+  taskvoice config unset asr.timeout_secs     Back to the default
+  taskvoice config example > my-config.toml   Every setting, its default and a comment
+
+`set` and `unset` change only that setting and keep the file's comments.";
+
+const TRUST_EXAMPLES: &str = "\
+Examples:
+  taskvoice trust                    Show this repository's text for your models and approve it
+  taskvoice trust ~/src/paper        The same for another repository
+  taskvoice trust --list             Every decision, and whether the text changed since
+  taskvoice trust --revoke           Stop sending it; interactive captures ask again
+
+Only `instructions` and `vocabulary` need approval: they are sent to your models. `project`,
+`tags` and the other settings in `.taskvoice.toml` apply without it.";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "taskvoice",
@@ -115,6 +136,7 @@ pub struct Cli {
     // `toggle::capture_worker_command` (`src/toggle.rs`), or the worker silently ignores it.
     /// Never ask: commit proposed items without review, drop or delete without confirmation
     /// (`retry --drop`, `meeting delete`), and let `done` fail on an ambiguous match instead of prompting.
+    /// A capture leaves out repository text you have not approved; `trust --yes` approves it.
     #[arg(short = 'y', long, global = true, help_heading = GLOBAL)]
     pub yes: bool,
 
@@ -159,7 +181,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "PATH",
-        env = "TASKVOICE_CONFIG",
+        env = CONFIG_ENV,
         hide_env_values = true,
         help_heading = GLOBAL
     )]
@@ -177,6 +199,13 @@ pub struct Cli {
         help_heading = GLOBAL
     )]
     pub instructions: Option<String>,
+
+    /// When the LLM cannot structure a capture made with `--yes` or the hotkey (unreachable,
+    /// key rejected, timed out, or an unusable reply), save the words as one task anyway, as
+    /// earlier versions did. Without it such a capture is kept for `taskvoice retry` and
+    /// taskvoice exits with an error. For a meeting, finish with exit code 0 on a raw-only note.
+    #[arg(long, global = true, help_heading = GLOBAL)]
+    pub allow_fallback: bool,
 
     /// Transcribe an existing audio file (any format your ASR server accepts) instead of
     /// recording from the microphone. Only for bare `taskvoice` and `taskvoice record`.
@@ -196,8 +225,17 @@ pub enum Command {
     Init,
 
     /// Check the config, Taskwarrior, microphone, saved captures, hotkey worker and
-    /// integrations, and send a small test request to each server.
+    /// integrations, and send a small test request to each server. A server you have not set
+    /// up is marked as optional instead of failing; each problem ends with a next step.
     Doctor(DoctorArgs),
+
+    /// Show or change settings in the config file, or print the example file.
+    #[command(after_help = CONFIG_EXAMPLES)]
+    Config(ConfigArgs),
+
+    /// Approve, list or revoke the text a repository's `.taskvoice.toml` sends to your models.
+    #[command(after_help = TRUST_EXAMPLES)]
+    Trust(TrustArgs),
 
     /// Record a capture from the microphone, review it and commit it to Taskwarrior (the
     /// default command).
@@ -723,9 +761,80 @@ pub struct UndoArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct DoctorArgs {
-    /// Skip the microphone check (useful in CI or on a machine without a microphone).
-    #[arg(long, env = "TASKVOICE_DOCTOR_SKIP_MIC", hide_env_values = true)]
+    /// Skip the microphone check (useful in CI or on a machine without a microphone). Setting
+    /// `TASKVOICE_DOCTOR_SKIP_MIC` to true, yes, on or 1 does the same.
+    #[arg(long)]
     pub skip_mic: bool,
+
+    /// Skip the speech-to-text check: send nothing to that server.
+    #[arg(long)]
+    pub skip_asr: bool,
+
+    /// Skip the language-model check: send nothing to that server.
+    #[arg(long)]
+    pub skip_llm: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct TrustArgs {
+    /// The repository, a folder in it, or its `.taskvoice.toml`; defaults to the repository you
+    /// are in.
+    #[arg(value_name = "PATH", conflicts_with = "list")]
+    pub path: Option<PathBuf>,
+
+    /// List every approval and refusal, and whether the text changed since.
+    #[arg(long, conflicts_with = "revoke")]
+    pub list: bool,
+
+    /// Forget the decision: the text is no longer sent, and interactive captures ask again.
+    #[arg(long)]
+    pub revoke: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub action: ConfigCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Print the path of the config file taskvoice reads (`--config`, `TASKVOICE_CONFIG` or the
+    /// default), whether or not it exists yet.
+    Path,
+
+    /// Print the value in effect of a setting such as `llm.model`, environment overrides
+    /// included, or of every setting. API keys are never shown.
+    Get {
+        /// The setting, as `table.key` (for example `asr.timeout_secs`), or `vocabulary`.
+        #[arg(value_name = "SETTING")]
+        setting: Option<String>,
+    },
+
+    /// Change one setting in the config file, keeping its comments and other settings; creates
+    /// the file (readable only by you) when there is none.
+    Set {
+        /// The setting, as `table.key` (for example `llm.base_url`).
+        #[arg(value_name = "SETTING")]
+        setting: String,
+        /// The new value: text, a whole number, true/false, or comma-separated terms for
+        /// `vocabulary`.
+        #[arg(value_name = "VALUE", allow_hyphen_values = true)]
+        value: String,
+    },
+
+    /// Remove a setting from the config file, so its default applies again.
+    Unset {
+        /// The setting, as `table.key`.
+        #[arg(value_name = "SETTING")]
+        setting: String,
+    },
+
+    /// Open the config file in `$VISUAL` or `$EDITOR` (`vi` by default), then check it.
+    Edit,
+
+    /// Print the example config file: every setting with its default and a comment.
+    Example,
 }
 
 #[derive(Debug, Args)]
@@ -935,7 +1044,9 @@ impl Cli {
         T: Into<OsString> + Clone,
     {
         let mut cmd = Self::command();
-        let matches = cmd.try_get_matches_from_mut(args)?;
+        let matches = cmd
+            .try_get_matches_from_mut(args)
+            .map_err(|err| explain_empty_config_env(err, &mut cmd))?;
         let cli = Self::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
         if let Some(problem) = cli.flag_problem(&matches) {
             // Show the usage of the (sub)command the problem was found in.
@@ -950,6 +1061,25 @@ impl Cli {
             );
         }
         Ok(cli)
+    }
+
+    /// Whether the command runs the LLM pass that structures a capture or summarizes a meeting,
+    /// the only one `-i/--instructions` and `--allow-fallback` affect.
+    fn runs_model_pass(&self) -> bool {
+        match &self.command {
+            None
+            | Some(
+                Command::Record(_)
+                | Command::Text(_)
+                | Command::Toggle(_)
+                | Command::CaptureWorker(_),
+            ) => true,
+            Some(Command::Meeting(args)) => {
+                matches!(args.action, None | Some(MeetingCommand::Reprocess(_)))
+            }
+            Some(Command::Retry(args)) => !args.list && !args.drop,
+            Some(_) => false,
+        }
     }
 
     /// A flag that would be accepted and then silently ignored (or that contradicts another),
@@ -989,30 +1119,21 @@ impl Cli {
             }
         }
 
-        if self.instructions.is_some() {
-            let used = match &self.command {
-                None
-                | Some(
-                    Command::Record(_)
-                    | Command::Text(_)
-                    | Command::Toggle(_)
-                    | Command::CaptureWorker(_),
-                ) => true,
-                Some(Command::Meeting(args)) => {
-                    matches!(args.action, None | Some(MeetingCommand::Reprocess(_)))
-                }
-                Some(Command::Retry(args)) => !args.list && !args.drop,
-                Some(_) => false,
+        if !self.runs_model_pass() {
+            let shown = match &self.command {
+                Some(Command::Retry(args)) if args.list => "retry --list".to_string(),
+                Some(Command::Retry(_)) => "retry --drop".to_string(),
+                _ => command.clone(),
             };
-            if !used {
-                let shown = match &self.command {
-                    Some(Command::Retry(args)) if args.list => "retry --list".to_string(),
-                    Some(Command::Retry(_)) => "retry --drop".to_string(),
-                    _ => command.clone(),
-                };
-                return Some(format!(
-                    "`-i/--instructions` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `toggle`)"
-                ));
+            for (given, flag) in [
+                (self.instructions.is_some(), "`-i/--instructions`"),
+                (self.allow_fallback, "`--allow-fallback`"),
+            ] {
+                if given {
+                    return Some(format!(
+                        "{flag} has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `toggle`)"
+                    ));
+                }
             }
         }
 
@@ -1056,6 +1177,46 @@ impl Cli {
 
         None
     }
+}
+
+impl Cli {
+    /// Whether this command sends a repository's `.taskvoice.toml` text (`instructions`,
+    /// `vocabulary`) to a model, so its approval matters: captures, questions, retries, meetings
+    /// and the hotkey worker. `toggle` itself only starts and stops the worker.
+    pub(crate) fn sends_repository_text(&self) -> bool {
+        match &self.command {
+            None
+            | Some(
+                Command::Record(_) | Command::Text(_) | Command::Ask(_) | Command::CaptureWorker(_),
+            ) => true,
+            Some(Command::Meeting(args)) => {
+                matches!(args.action, None | Some(MeetingCommand::Reprocess(_)))
+            }
+            Some(Command::Retry(args)) => !args.list && !args.drop,
+            Some(_) => false,
+        }
+    }
+}
+
+/// The environment variable that names the config file, like `--config`.
+pub const CONFIG_ENV: &str = "TASKVOICE_CONFIG";
+
+/// Clap reports an empty `TASKVOICE_CONFIG` as a missing value for `--config`, a flag the user
+/// never typed; say which variable is empty instead.
+fn explain_empty_config_env(err: clap::Error, cmd: &mut clap::Command) -> clap::Error {
+    let empty_env = std::env::var_os(CONFIG_ENV).is_some_and(|value| value.is_empty());
+    let about_config = err
+        .get(clap::error::ContextKind::InvalidArg)
+        .is_some_and(|arg| arg.to_string().starts_with("--config"));
+    if err.kind() == ErrorKind::InvalidValue && empty_env && about_config {
+        return cmd.error(
+            ErrorKind::InvalidValue,
+            format!(
+                "{CONFIG_ENV} is set but empty: unset it (`unset {CONFIG_ENV}`) to use the default config file, or set it to the path of a config file"
+            ),
+        );
+    }
+    err
 }
 
 /// The nested subcommand of `cmd` named by `names`, or the deepest one that exists.

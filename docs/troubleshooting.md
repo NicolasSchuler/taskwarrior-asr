@@ -23,9 +23,12 @@ For voice setup, `doctor` checks the microphone locally and sends a short silent
 taskvoice doctor
 ```
 
-- A ✓ marks a pass, ⚠ a warning and ✗ a failure. Each failing row suggests a fix. Any failure sets the exit code to 1.
-- `taskvoice doctor --skip-mic` skips microphone access but still checks both servers. If you only type, [test the language model on its own](connect-servers.md#text-only-setup).
-- For scripts, [`--json`](scripting.md#json-output) reports each check. `TASKVOICE_DOCTOR_SKIP_MIC=true` also skips the microphone.
+- A ✓ marks a pass, ⚠ a warning, ✗ a failure and ○ a part that was not checked. Only failures set the exit code to 1.
+- A server you have not set up (no `[asr]` or `[llm]` settings and no `TASKVOICE_ASR_*` or `TASKVOICE_LLM_*` variable) is optional. `doctor` still tries its built-in local address, and marks it ○ "not set up" when nothing usable answers there. The microphone is checked only when voice capture is set up. So a typed-only or agent-only setup passes.
+- **Next steps** under the table lists what to do about each failure, then each warning, with the command to run where one does it. UPPERCASE words in a command, such as `ADDRESS`, stand for your own values.
+- `--skip-mic`, `--skip-asr` and `--skip-llm` leave the microphone or that server alone. `TASKVOICE_DOCTOR_SKIP_MIC=true` also skips the microphone.
+- The **Integrations** row reports Kitty overlay keys and the coding agents whose configuration registers taskvoice's MCP server: Claude Code, Codex, Gemini CLI, Antigravity, Cursor, VS Code and Claude Desktop. Nothing set up there is not a problem.
+- For scripts, [`--json`](scripting.md#json-output) reports each check, whether it belongs to your setup and its next steps.
 
 For other commands, look for `error:`, any `caused by:` lines and a `hint:` with a next step.
 
@@ -64,14 +67,14 @@ hint: no config file was found at PATH, so taskvoice used its built-in endpoints
 ```
 
 1. Read the warning. It names the key it ignored, and usually suggests the setting you meant. `taskvoice doctor` shows all warnings in its Configuration row.
-2. Fix the name in the config file. [config.example.toml](../config.example.toml) lists every setting.
+2. Fix the name in the config file (`taskvoice config edit`). `taskvoice config example` lists every setting.
 3. If the name is right, check doctor's Configuration row for `overridden by`. A `TASKVOICE_*` environment variable may be overriding the file. See [Environment variables](configuration.md#environment-variables).
 
 ### The config file is rejected
 
 Match the beginning of the message to the cause.
 
-- `failed to parse config file PATH: …` means the file contains invalid TOML.
+- `failed to parse config file PATH: …` means the file contains invalid TOML, or a value of the wrong type. The message names the line, the setting and what it must be, such as ``line 2, col 16: `asr.timeout_secs` must be a whole number``.
 - ``invalid `KEY` in PATH: expected …`` means a value has the wrong form (the raw value is omitted so secrets are not printed).
 - `failed to read config file PATH` means the file named by `--config` or `TASKVOICE_CONFIG` does not exist or cannot be read.
 
@@ -107,10 +110,10 @@ In the messages below, `URL` is the server origin (`scheme://host[:port]`, witho
 ### Cannot connect
 
 ```text
-could not connect to ASR server at `URL` (after N attempts): connection refused by HOST:PORT …
+could not connect to ASR server at `URL`: connection refused by HOST:PORT …
 ```
 
-The LLM version says `LLM server`. Other variants report a host name that cannot be resolved, or no connection in time.
+The LLM version says `LLM server`. Other variants report a host name that cannot be resolved, or no connection in time. A refused connection and a host name that cannot be resolved are reported at once. A connection that times out or breaks off is tried up to three times, and the message then ends in `(after N attempts)`.
 
 1. Check the host and port in `asr.base_url` or `llm.base_url`.
 2. For a local server, make sure it is running.
@@ -212,13 +215,17 @@ The recording stops and keeps what was captured so far. See [When something fail
 
 ### Every capture becomes one task with your raw words
 
-Check the warning in Review or the JSON `warnings` list. The receipt can also show `fallback`. This example came from a model that referred to a task outside the supplied list.
+Check the warning in Review. The receipt shows `saved word for word`. With `--yes`, such a capture is [kept for `taskvoice retry`](capture.md#when-the-llm-cannot-structure-a-capture) and the command fails, unless you pass `--allow-fallback`. The JSON `warnings` list, `caused by:` and the worker log give the full reason. This example came from a model that referred to a task outside the supplied list.
 
 ```text
-⚠ LLM structuring failed (LLM returned invalid JSON structure: item[2].target is not in workspace.open_tasks). Kept raw transcript as a todo.
+⚠ LLM reply was unusable: kept your words as one task · [e] edit
 ```
 
-1. Read the text in parentheses. For a connection or authentication problem, follow the [server checks](#servers). For an invalid reply, [edit or discard the proposed task](capture.md#when-the-llm-cannot-structure-a-capture) and check the model below.
+```text
+LLM structuring failed (LLM returned invalid JSON structure: item[2].target is not in workspace.open_tasks). Kept raw transcript as a todo.
+```
+
+1. For a connection or authentication problem (`LLM unreachable`, `LLM rejected the API key`), follow the [server checks](#servers) and the `hint:` line. For an unusable reply, [edit or discard the proposed task](capture.md#when-the-llm-cannot-structure-a-capture) and check the model below. Once it works, `taskvoice retry` picks up the captures that were kept.
 2. Run `taskvoice doctor`. The `LLM + JSON` row checks whether the model replies with JSON.
 3. With a reasoning model, set `llm.disable_thinking = true` or `llm.reasoning_effort = "none"` (see [Connect your servers](connect-servers.md)).
 4. Try a different `llm.model`.

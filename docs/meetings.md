@@ -39,7 +39,7 @@ A meeting uses the [project](projects.md#how-the-project-is-chosen) you start it
 - If transcription fails or all the audio is silent, saved chunks stay on disk. `meeting reprocess` can retry a failed transcription when the audio is still there. A missing chunk or audio that could not be encoded or written cannot be recovered from the session.
 - A live recording stops by itself at `meeting.max_duration_secs` (`0` means no limit). WAV files passed with `--file` are checked against the same limit.
 
-The defaults are in [`config.example.toml`](../config.example.toml). [Configuration](configuration.md) explains how to change them.
+`taskvoice config example` prints the defaults. [Configuration](configuration.md) explains how to change them.
 
 </details>
 
@@ -204,6 +204,8 @@ taskvoice meeting reprocess MEETING_ID
 ## From scripts
 
 `meeting` checks for a terminal after saving its summary. Without a terminal, or with `--json`, it exits with code 1 if proposals still need Review. A meeting without proposals can succeed. Use `--no-tasks` for notes alone, or `--yes` to apply changes without review.
+
+With `--yes`, a meeting whose summary fails exits with code 1 after saving its transcript and note, and the error names `taskvoice meeting reprocess ID`. Add `--allow-fallback` to accept the note without a summary and exit with code 0.
 
 For `meeting --json` and `meeting reprocess --json`, check `meeting.status`, `meeting.progress` and `committed_batch`. A successful command can return `committed_batch: null` when it made no task changes. See [Scripting](scripting.md#json-output).
 

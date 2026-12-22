@@ -191,6 +191,51 @@ pub fn sanitize_display_text(raw: &str) -> String {
     out
 }
 
+/// `raw` for a preview that must hide nothing, such as text the user approves for a model: every
+/// control or invisible character appears as a visible code (`\u{1b}`), where
+/// [`sanitize_display_text`] would drop it, terminal sequences with their contents included.
+/// Returns whether there were any. `raw` is one line; pass lines one by one.
+pub(crate) fn reveal_hidden_characters(raw: &str) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len());
+    let mut hidden = false;
+    for c in raw.chars() {
+        if c.is_control() || is_invisible(c) {
+            hidden = true;
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    (out, hidden)
+}
+
+/// Characters terminals draw as nothing or that reorder their neighbours: fillers, zero-width
+/// and direction controls, variation selectors other than the usual text and emoji ones, and
+/// tag characters.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// Query Kitty keyboard enhancement support at most once per process, and only inside Kitty,
 /// outside tmux, with stdout a terminal. crossterm (0.29) writes the `CSI ? u` query to
 /// `/dev/tty`, or to stdout when that cannot be opened, and waits up to two seconds for a reply

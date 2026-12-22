@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::meeting::{MeetingListEntry, MeetingRecord, format_human_duration};
 use crate::taskwarrior::{
     CommitOptions, CommittedItem, CommittedKind, ItemKind, Priority, StructuredItem, TwTask,
-    format_due_pill, plan_batch, preview_operation, short_id,
+    format_dated_due_pill, format_due_pill, plan_batch, preview_operation, short_id,
 };
 use crate::text::search::SearchQuery;
 use crate::ui::renderer::{SelectionFrame, strip_ansi};
@@ -861,7 +861,7 @@ fn build_metadata_pills(
     if matches!(item.kind, ItemKind::Todo | ItemKind::Update)
         && let Some(due) = item.due.as_deref()
     {
-        let pill = format_due_pill(due, now);
+        let pill = format_dated_due_pill(due, now);
         pills.push(style::cyan(
             color,
             &format!("due:{}", sanitize_display_text(&pill)),
@@ -870,7 +870,7 @@ fn build_metadata_pills(
     if matches!(item.kind, ItemKind::Todo | ItemKind::Update)
         && let Some(wait) = item.wait.as_deref()
     {
-        let pill = format_due_pill(wait, now);
+        let pill = format_dated_due_pill(wait, now);
         pills.push(style::amber(
             color,
             &format!("wait:{}", sanitize_display_text(&pill)),
@@ -1725,16 +1725,13 @@ pub fn render_doctor_frame(
 ) -> Vec<String> {
     let checks: Vec<_> = rows
         .iter()
-        .map(|row| crate::doctor::DoctorCheckResult {
-            name: row.label.clone(),
-            status: row.status,
-            detail: row.detail.clone(),
-        })
+        .map(|row| crate::doctor::DoctorCheckResult::new(&row.label, row.status, &row.detail))
         .collect();
     render_doctor_checks(&checks, tick, color, animations, width)
 }
 
-/// Live checks and the final checklist read the same typed rows as JSON.
+/// Live checks and the final checklist read the same typed rows as JSON. Each row shows its
+/// summary: the detail without the advice that `doctor` lists under "Next steps".
 pub(crate) fn render_doctor_checks(
     rows: &[crate::doctor::DoctorCheckResult],
     tick: usize,
@@ -1753,16 +1750,17 @@ pub(crate) fn render_doctor_checks(
             CheckStatus::Pass => style::green(color, "✓"),
             CheckStatus::Warn => style::amber(color, "⚠"),
             CheckStatus::Fail => style::red(color, "✗"),
+            CheckStatus::Skip => style::muted(color, "○"),
         };
         let label = format!("{:<18}", row.name);
         let paint = |text: &str| match row.status {
             CheckStatus::Fail => style::red(color, text),
             CheckStatus::Warn => style::amber(color, text),
-            CheckStatus::Pass => style::muted(color, text),
+            CheckStatus::Pass | CheckStatus::Skip => style::muted(color, text),
             _ => style::dim(color, text),
         };
         let detail_width = width.saturating_sub(DOCTOR_DETAIL_COLUMN).max(16);
-        let wrapped = wrap_words(&sanitize_display_text(&row.detail), detail_width);
+        let wrapped = wrap_words(&sanitize_display_text(&row.summary), detail_width);
         let mut wrapped = wrapped.iter();
         lines.push(format!(
             "  {icon} {}  {}",
@@ -1781,7 +1779,8 @@ pub(crate) fn render_doctor_checks(
 }
 
 /// Word-wrap `text` into lines of at most `width` columns. Runs of spaces between words become
-/// line breaks or single spaces; a word wider than `width` is split.
+/// line breaks or single spaces; a word wider than `width` is split, after its last `/` that
+/// fits when it has one (so a path breaks between directories), else where the line ends.
 pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
@@ -1816,6 +1815,11 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
                 }
                 taken += w;
                 split_at = idx + cluster.len();
+            }
+            if split_at < word.len()
+                && let Some(slash) = word[..split_at].rfind('/').filter(|&at| at > 0)
+            {
+                split_at = slash + 1;
             }
             lines.push(word[..split_at].to_string());
             word = &word[split_at..];
@@ -2256,6 +2260,40 @@ mod tests {
             false,
         );
         assert_eq!(review[0], "✓ Structure ▸ ● Review");
+    }
+
+    /// P4a: Review names the resolved day, so a capture retried days later shows which date
+    /// "tomorrow" became.
+    #[test]
+    fn review_cards_name_the_day_even_for_today_and_tomorrow() {
+        let items = vec![StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Submit the camera-ready".into(),
+            target: None,
+            project: None,
+            due: Some("2026-12-07T23:59:59".into()),
+            wait: Some("2026-12-06T09:00:00".into()),
+            priority: None,
+            tags: vec![],
+        }];
+        let now = chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 6, 10, 0, 0)
+            .single()
+            .unwrap();
+        let state = ReviewViewState::new(items.len(), false, false);
+        let frame = render_review_frame(
+            None,
+            &items,
+            &CommitOptions::default(),
+            None,
+            &state,
+            None,
+            now,
+            160,
+            false,
+        )
+        .join("\n");
+        assert!(frame.contains("due:Mon Dec 07 · tomorrow"), "{frame}");
+        assert!(frame.contains("wait:Sun Dec 06 09:00 · today"), "{frame}");
     }
 
     #[test]
@@ -3158,10 +3196,17 @@ mod tests {
         assert_eq!(wrap_words("", 10), vec![String::new()]);
         assert_eq!(wrap_words("one two three", 7), vec!["one two", "three"]);
         assert_eq!(wrap_words("one  two", 20), vec!["one two"]);
+        // A path wider than the line breaks after a `/`, never inside a directory name.
         assert_eq!(
             wrap_words("see /a/very/long/path/name now", 10),
-            vec!["see", "/a/very/lo", "ng/path/na", "me now"]
+            vec!["see", "/a/very/", "long/path/", "name now"]
         );
+        assert_eq!(
+            wrap_words("~/.config/taskvoice/config.toml", 12),
+            vec!["~/.config/", "taskvoice/", "config.toml"]
+        );
+        // A word without a separator is still split where the line ends.
+        assert_eq!(wrap_words("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(wrap_words("漢字漢字", 5), vec!["漢字", "漢字"]);
 
         let detail = "set TASKVOICE_ASR_API_KEY or `asr.api_key_env` in the config file, then run taskvoice doctor again";

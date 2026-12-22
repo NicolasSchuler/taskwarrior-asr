@@ -22,6 +22,8 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 | A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript, the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
 | `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models |
 
+Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
+
 Retrying saved `items` skips both providers. `init`, direct task commands, `triage`, `findings`, `status`, `context`, `undo`, `perf`, plain `digest`, listing or dropping retries, listing, showing or deleting meetings, `install` and the MCP server do not send requests to speech or language providers.
 
 ### Current limits
@@ -69,7 +71,7 @@ Server failure messages use the endpoint origin, status and a short error catego
 
 ## Notifications
 
-Notifications can show saved task descriptions. A meeting with only a summary can show the title and file path. Your system may keep a history of these messages.
+Notifications can show saved task descriptions. A meeting with only a summary can show the title and file path. When Taskwarrior refuses a change, or saves it but reports an error, the notification shows its message (or a hook's), which can name a task. Your spoken words are cut out of that message. Your system may keep a history of these messages.
 
 Use `--no-notify` for one run or set `behavior.notify = false` in [your config](configuration.md). See [when notifications appear](integrations.md#desktop-notifications).
 
@@ -88,12 +90,13 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `history.jsonl` | Undo history: each change and the earlier state of the tasks it touched | Trimmed automatically, oldest first |
 | `perf.jsonl` | Timings, counts, model names and project names, never transcripts or task text. Off with `behavior.record_metrics = false` | Trimmed automatically |
 | `last_repo` | Path and project of the last repository you used | Overwritten each time |
+| `repo_trust.json` | Your decisions about repositories' `.taskvoice.toml` text: the file's path, a SHA-256 digest of the text (not the text), approved or declined, and when | Never. `taskvoice trust --revoke` removes one |
 | `processing/` | Recordings and transcripts in progress, including captures with a `commit-started` marker | Removed after success or cancellation. The next retry picks up an interrupted recording only when no write could have started. Cleanup failures can leave a `.consumed` directory, which the next `taskvoice retry` deletes once the process that owned it has exited. |
 | `failed/` | Captures waiting for `taskvoice retry`: a recording, a transcript or unsaved items, with their project and any instructions given for that capture | Never. Kept until a successful retry or `taskvoice retry NAME --drop` |
 | `failed/*.committing` and `failed/*.uncertain` | Original saved input or details of an operation whose result needs checking | Retained for [manual reconciliation](undo-and-retry.md#if-a-write-might-have-succeeded), excluded from the retry queue |
 | `meeting_sessions/` | Meeting records: transcript, summary, bookmarks, and chunk audio while `meeting.keep_audio` is on, if any chunk failed, or if all chunks were silent | Never. Kept until `taskvoice meeting delete` |
 | `meetings/` | Meeting summaries in Markdown, including the transcript, when no other folder is configured | Never. `meeting delete --delete-markdown` removes a summary |
-| `worker.log` | What the hotkey worker did. Never transcripts, task text, instructions or keys | Trimmed automatically |
+| `worker.log` | What the hotkey worker did: steps, counts, exit codes and paths. Never transcripts, task text, instructions, keys or Taskwarrior's own messages | Trimmed automatically |
 | `tmp/` | Drafts from the Review screen's editor | Deleted after editing. A draft that failed to parse is kept and deleted automatically later |
 | `status_cooldown/` | Timestamps for `status --cooldown` | Never |
 | `capture.pid` | Exists only while a hotkey recording runs | Removed when the recording ends. A leftover one is removed by the next `toggle` |

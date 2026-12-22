@@ -39,6 +39,7 @@ pub(crate) async fn run_ask_flow(
         cwd,
         explicit_project,
         process_start,
+        captured_at,
         ..
     } = request;
     let CaptureOutput {
@@ -190,7 +191,9 @@ pub(crate) async fn run_ask_flow(
             }
             Err(err) => {
                 let saved = if from_mic {
-                    let origin = capture_origin(&ctx, cwd, None);
+                    let captured_at =
+                        captured_at.unwrap_or_else(|| chrono::Local::now().fixed_offset());
+                    let origin = capture_origin(&ctx, cwd, None, captured_at);
                     Some(save_failed_audio_with_meta(
                         state_dir,
                         &bytes,

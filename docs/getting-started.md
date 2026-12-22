@@ -195,7 +195,7 @@ Typed capture uses a language model to interpret a sentence. It skips speech-to-
 
 3. [Review the suggestions](#review-your-capture). If you see the whole sentence as one task with a warning, [check the model response](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
 
-> **`taskvoice doctor --skip-mic` still checks both servers.** A failed speech-to-text check does not prevent typed capture. Piped text needs `--yes`, which skips Review. See [running without a terminal](scripting.md#running-without-a-terminal).
+> **`taskvoice doctor` passes without speech-to-text.** With only `[llm]` set up, it marks the speech-to-text server and the microphone ○ as not set up instead of failing. Piped text needs `--yes`, which skips Review. See [running without a terminal](scripting.md#running-without-a-terminal).
 
 ## Run the setup wizard
 
@@ -223,7 +223,7 @@ The wizard writes a private [configuration file](configuration.md#the-config-fil
    taskvoice doctor
    ```
 
-2. Check any row marked ✗. Each one suggests a fix. A ⚠ marks a warning. [Troubleshooting](troubleshooting.md) covers common causes.
+2. Check any row marked ✗. **Next steps** under the table says what to do about each one, with the command to run. A ⚠ marks a warning, and ○ a part that was skipped or that you have not set up. [Troubleshooting](troubleshooting.md) covers common causes.
 
 The microphone check measures your input locally. The server checks send a short silent clip and a small test prompt. They make no task changes.
 
@@ -235,7 +235,7 @@ This excerpt from a run with `--skip-mic` omits the server address and shortens 
 ```text
 ✓ Configuration       …
 ✓ Taskwarrior         task 3.6.0 (ready) …
-⚠ Microphone          skipped (--skip-mic)
+○ Microphone          skipped (--skip-mic)
 ✓ ASR endpoint        transcribed …
 ✓ LLM + JSON          reachable & JSON-compliant …
 ✓ Captures to retry   none waiting

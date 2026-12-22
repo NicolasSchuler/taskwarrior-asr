@@ -442,6 +442,7 @@ async fn retry_list_preserves_on_unconfirmed_and_recovers_with_yes() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let failed_wav = save_failed_audio_with_meta(&env.state_dir, &wav_bytes, Some(&meta)).unwrap();
     assert!(failed_wav.exists());
@@ -956,14 +957,7 @@ async fn meeting_reprocess_preserves_audio_repo_summary_no_dupes_and_safe_delete
     // Create a second unrelated repo B to verify `reprocess` stays anchored to repo A.
     let repo_b = env._tmp.path().join("other-repo-b");
     fs::create_dir_all(&repo_b).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo_b)
-            .status()
-            .unwrap()
-            .success()
-    );
+    support::git::init(&repo_b);
     fs::write(
         repo_b.join(".taskvoice.toml"),
         "project = \"other.proj\"\nmeetings_dir = \".taskvoice/meetings\"\n",
@@ -1331,6 +1325,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let wav_a = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
     let wav_b = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
@@ -2254,6 +2249,7 @@ async fn retrying_a_failed_spoken_question_answers_it_and_never_creates_tasks() 
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let saved = save_failed_audio_with_meta(&env.state_dir, &wav, Some(&meta)).unwrap();
     let task_count = || {
@@ -2383,6 +2379,7 @@ fn retry_never_sees_a_capture_still_being_processed_but_recovers_one_whose_proce
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
 
     // This test process owns the capture: `retry --list` and `retry --drop` cannot touch it.
@@ -2526,6 +2523,7 @@ fn status_and_today_point_at_failed_captures_waiting_for_retry() {
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     save_failed_audio_with_meta(&env.state_dir, b"RIFFone", Some(&meta)).unwrap();
     save_failed_audio_with_meta(&env.state_dir, b"RIFFtwo", Some(&meta)).unwrap();
@@ -2821,7 +2819,14 @@ fn yes_json_includes_llm_fallback_warning() {
     let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
     let out = env
         .cmd()
-        .args(["text", "Fallback warning check", "--yes", "--json"])
+        // `--yes` alone keeps the capture for `retry` instead (decision D3).
+        .args([
+            "text",
+            "Fallback warning check",
+            "--yes",
+            "--json",
+            "--allow-fallback",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2857,6 +2862,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let saved = taskvoice::toggle::save_failed_transcript_with_meta(
         &env.state_dir,
@@ -2912,7 +2918,14 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
     .unwrap();
     let retry_no_proj = env
         .cmd()
-        .args(["retry", "--no-project", "--yes", "--json"])
+        // The LLM is unreachable: commit the raw words, as before decision D3.
+        .args([
+            "retry",
+            "--no-project",
+            "--yes",
+            "--json",
+            "--allow-fallback",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2935,6 +2948,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
         instructions: None,
         meeting_id: None,
         source_annotation: None,
+        captured_at: None,
     };
     let _saved_global = taskvoice::toggle::save_failed_transcript_with_meta(
         &env.state_dir,
@@ -2944,7 +2958,7 @@ fn retry_drop_without_name_requires_confirmation_and_retry_honors_project_scope(
     .unwrap();
     let retry_global = env
         .cmd()
-        .args(["retry", "--yes", "--json"])
+        .args(["retry", "--yes", "--json", "--allow-fallback"])
         .output()
         .unwrap();
     assert!(

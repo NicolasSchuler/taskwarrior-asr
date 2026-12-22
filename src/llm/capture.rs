@@ -5,7 +5,7 @@ use crate::domain::{ItemKind, StructuredItem};
 use super::prompt::{STATIC_STRUCTURING_SYSTEM_PROMPT, capture_prompt};
 use super::transport::RequestStats;
 use super::validation::parse_and_validate_items_opt;
-use super::{LlmClient, StructureOutcome, WorkspaceSnapshot};
+use super::{LlmClient, LlmError, StructureOutcome, WorkspaceSnapshot};
 
 /// Sampling temperature of the first structuring request.
 const STRUCTURING_TEMPERATURE: f32 = 0.1;
@@ -41,7 +41,29 @@ impl LlmClient {
                 items: vec![fallback_item(transcript, ctx.active_project.clone())],
                 warning: format!("LLM structuring failed ({err}). Kept raw transcript as a todo."),
                 usage: stats.usage,
+                error: err,
             },
+        }
+    }
+}
+
+impl LlmError {
+    /// What went wrong with the LLM, in one short line for people (it fits Review's warning line
+    /// on an 80-column terminal with a suffix): no URL path, key or provider text. The full error
+    /// stays available for `--json` and `caused by:`.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Unauthorized { .. } => "LLM rejected the API key".into(),
+            Self::NotFound { model, .. } => format!("LLM model `{model}` or endpoint not found"),
+            Self::Timeout { timeout_secs, .. } => {
+                format!("LLM did not answer within {timeout_secs}s")
+            }
+            Self::ConnectionFailed { url, .. } => {
+                let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+                format!("LLM unreachable ({host})")
+            }
+            Self::HttpStatus { status, .. } => format!("LLM server error (HTTP {status})"),
+            Self::InvalidSchema(_) => "LLM reply was unusable".into(),
         }
     }
 }

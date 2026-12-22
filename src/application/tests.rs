@@ -101,7 +101,12 @@ impl RecordingHarness {
         cfg.llm.base_url = format!("{}/v1", llm.uri());
         cfg.behavior.notify = false;
         let ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
-        let origin = capture_origin(&ctx, tmp.path(), Some("focus on deadlines"));
+        let origin = capture_origin(
+            &ctx,
+            tmp.path(),
+            Some("focus on deadlines"),
+            chrono::Local::now().fixed_offset(),
+        );
         let mut tw = TaskwarriorClient::default();
         tw.task_bin = tmp.path().join("no-such-task");
         Self {
@@ -136,10 +141,11 @@ impl RecordingHarness {
             &self.origin.failed_meta("processing"),
         )
         .unwrap();
-        let prefetch = spawn_workspace_prefetch(
+        let prefetch = spawn_workspace_prefetch_at(
             self.tw.clone(),
             self.ctx.clone(),
             self.cfg.behavior.default_due_time.clone(),
+            chrono::Local::now(),
             false,
         );
         let mut renderer = InlineRenderer::new(ui);
@@ -429,7 +435,18 @@ async fn committed_capture_leaves_nothing_behind() {
     let taskrc = harness.state().join("taskrc");
     let data = harness.state().join("taskdata");
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    // An empty hook directory: never run the developer's own Taskwarrior hooks.
+    let hooks = data.with_file_name("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(
+        &taskrc,
+        format!(
+            "data.location={}\nhooks.location={}\n",
+            data.display(),
+            hooks.display()
+        ),
+    )
+    .unwrap();
     harness.tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
 
     let outcome = harness
@@ -473,10 +490,11 @@ async fn workspace_prefetch_reports_a_taskwarrior_it_cannot_read() {
     let mut tw = TaskwarriorClient::default();
     tw.task_bin = tmp.path().join("no-such-task");
 
-    let automatic = spawn_workspace_prefetch(
+    let automatic = spawn_workspace_prefetch_at(
         tw.clone(),
         ctx.clone(),
         cfg.behavior.default_due_time.clone(),
+        chrono::Local::now(),
         false,
     )
     .await
@@ -489,9 +507,15 @@ async fn workspace_prefetch_reports_a_taskwarrior_it_cannot_read() {
             .unwrap()
             .starts_with("could not read your Taskwarrior open tasks, projects, tags")
     );
-    let prefetched = spawn_workspace_prefetch(tw, ctx, cfg.behavior.default_due_time.clone(), true)
-        .await
-        .unwrap();
+    let prefetched = spawn_workspace_prefetch_at(
+        tw,
+        ctx,
+        cfg.behavior.default_due_time.clone(),
+        chrono::Local::now(),
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(prefetched.task_calls, 4);
     assert!(prefetched.snapshot.open_tasks.is_empty());
     let warning = prefetched.warning.expect("the failure is kept");
@@ -1121,11 +1145,13 @@ fn capture_origin_keeps_only_this_captures_instructions() {
     let cfg = Config::default();
     let mut ctx = resolve_context(&cfg, tmp.path(), tmp.path(), Some("paper"), false, false);
     ctx.instructions = Some("merged config and repo instructions".into());
-    let origin = capture_origin(&ctx, tmp.path(), Some("  focus on deadlines  "));
+    let now = chrono::Local::now().fixed_offset();
+    let origin = capture_origin(&ctx, tmp.path(), Some("  focus on deadlines  "), now);
     assert_eq!(origin.instructions.as_deref(), Some("focus on deadlines"));
     assert_eq!(origin.project.as_deref(), Some("paper"));
+    assert_eq!(origin.captured_at, now);
     assert_eq!(
-        capture_origin(&ctx, tmp.path(), Some("  ")).instructions,
+        capture_origin(&ctx, tmp.path(), Some("  "), now).instructions,
         None
     );
 }

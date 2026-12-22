@@ -8,12 +8,18 @@
 //!
 //! It does not run Taskwarrior commands itself; task data comes through [`crate::taskwarrior::TaskwarriorClient`].
 //! Invariants: paths taken from `.taskvoice.toml` are confined to the repository root (no absolute
-//! paths, `..`, `.git/` or symlinked components, see [`resolve_safe_repo_path`]); `git` calls run
-//! under `GIT_METADATA_TIMEOUT`; a `-p` override for another project never writes that
-//! project's tasks into this repository's `sync_markdown` file.
+//! paths, `..`, `.git/` or symlinked components, see [`resolve_safe_repo_path`]); its
+//! `instructions` and `vocabulary` reach a model only once the user approved that exact text
+//! (see `trust`); `git` calls run under `GIT_METADATA_TIMEOUT`; a `-p` override for another
+//! project never writes that project's tasks into this repository's `sync_markdown` file.
 
 mod brief;
+mod trust;
 pub use brief::*;
+pub(crate) use trust::{
+    RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions, repo_trust, revoke,
+    take_withheld,
+};
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -23,11 +29,23 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, sanitize_toml_parse_error, unknown_keys, unknown_settings_warning};
+use crate::config::{
+    Config, TomlSchema, describe_toml_error, unknown_keys, unknown_settings_warning,
+};
 use crate::state::{
     ensure_private_dir, write_file_atomic_preserving_mode, write_private_file_atomic,
 };
 use crate::taskwarrior::{output_with_deadline, sanitize_project, sanitize_tag};
+
+/// The per-repository settings file at the root of a Git repository.
+pub(crate) const REPO_SETTINGS_FILE: &str = ".taskvoice.toml";
+
+/// Where `.taskvoice.toml` is documented, for its error messages.
+const REPO_SETTINGS_DOCS: &str = concat!(
+    "see ",
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/master/docs/projects.md#per-repository-settings"
+);
 
 /// Deadline for each `git rev-parse` metadata call. A repository on a hung network filesystem
 /// then degrades to "no git metadata" instead of freezing the CLI or MCP server.
@@ -45,7 +63,7 @@ pub struct RepoConfig {
     pub project: Option<String>,
     /// Tags added to every task captured in this repository; invalid tags are dropped.
     pub tags: Vec<String>,
-    /// Terms passed to ASR and the LLM in addition to the global `vocabulary`.
+    /// Terms passed to ASR and the LLM in addition to the global `vocabulary`, once approved.
     pub vocabulary: Vec<String>,
     /// Tag marking findings in this repository; overrides `behavior.finding_tag`.
     pub finding_tag: Option<String>,
@@ -53,7 +71,8 @@ pub struct RepoConfig {
     pub sync_markdown: Option<String>,
     /// Repository-relative directory for meeting notes; overrides `meeting.dir`.
     pub meetings_dir: Option<String>,
-    /// LLM instructions for this repository, added after the global `llm.instructions`.
+    /// LLM instructions for this repository, added after the global `llm.instructions`, once
+    /// approved.
     pub instructions: Option<String>,
 }
 
@@ -72,10 +91,15 @@ impl RepoConfig {
         }
     }
 
+    /// The keys `.taskvoice.toml` may hold, for warnings and parse errors.
+    fn schema() -> TomlSchema {
+        TomlSchema::new(&Self::all_fields_exemplar(), &[], REPO_SETTINGS_DOCS)
+    }
+
     /// Load `<repo_root>/.taskvoice.toml`. Returns the settings (`None` when the file is absent,
     /// unreadable or malformed) and a warning to show the user, if any.
     pub fn load_from_repo(repo_root: &Path) -> (Option<Self>, Option<String>) {
-        let path = repo_root.join(".taskvoice.toml");
+        let path = repo_root.join(REPO_SETTINGS_FILE);
         if !path.exists() {
             return (None, None);
         }
@@ -88,11 +112,12 @@ impl RepoConfig {
                 );
             }
         };
+        let schema = Self::schema();
         let parsed = toml::from_str::<toml::Table>(&raw)
             .and_then(|table| Ok((toml::from_str::<Self>(&raw)?, table)));
         match parsed {
             Ok((cfg, table)) => {
-                let unknown = unknown_keys(&table, &Self::all_fields_exemplar());
+                let unknown = unknown_keys(&table, &schema.table);
                 let warning =
                     (!unknown.is_empty()).then(|| unknown_settings_warning(&unknown, &path));
                 (Some(cfg), warning)
@@ -102,7 +127,7 @@ impl RepoConfig {
                 Some(format!(
                     "ignoring malformed {}: {}",
                     path.display(),
-                    sanitize_toml_parse_error(&raw, &e)
+                    describe_toml_error(&raw, &e, &schema)
                 )),
             ),
         }
@@ -151,10 +176,10 @@ pub struct ResolvedContext {
     pub repo_project_unresolved: bool,
     /// Valid tags from `.taskvoice.toml` `tags`.
     pub default_tags: Vec<String>,
-    /// Global and repository vocabulary, deduplicated case-insensitively.
+    /// Global and (approved) repository vocabulary, deduplicated case-insensitively.
     pub vocabulary: Vec<String>,
-    /// Global and repository LLM instructions joined by newlines; per-invocation instructions
-    /// are merged in by the caller.
+    /// Global and (approved) repository LLM instructions joined by newlines; per-invocation
+    /// instructions are merged in by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     pub finding_tag: String,
@@ -603,7 +628,16 @@ pub fn resolve_context(
         Some(root) => RepoConfig::load_from_repo(root),
         None => (None, None),
     };
-    let repo_cfg = repo_cfg_opt.unwrap_or_default();
+    let mut repo_cfg = repo_cfg_opt.unwrap_or_default();
+    // Text for the models is used only once the user approved it.
+    if let Some(root) = effective_root.as_deref()
+        && let Some(trust) = trust::trust_of(root, &repo_cfg, state_dir)
+        && trust.status != TrustStatus::Approved
+    {
+        repo_cfg.instructions = None;
+        repo_cfg.vocabulary.clear();
+        trust::record_withheld(trust);
+    }
 
     let repo_name = common_name.or_else(|| effective_root.as_deref().and_then(path_basename));
 

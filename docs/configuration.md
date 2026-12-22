@@ -10,7 +10,7 @@ Use this reference to find your settings, change how taskvoice works and check w
 | --- | --- |
 | `--config PATH` given, or `TASKVOICE_CONFIG` set | That file. It must already exist unless you’re running `taskvoice init` |
 | Otherwise | `$XDG_CONFIG_HOME/taskvoice/config.toml`, else `~/.config/taskvoice/config.toml` (on macOS too) |
-| No file at that path | Built-in defaults, which point at local servers. `taskvoice doctor` warns about this |
+| No file at that path | Built-in defaults, which point at local servers. `taskvoice doctor` warns about this, and about a file without `[asr]` or `[llm]` settings, unless `TASKVOICE_ASR_*` or `TASKVOICE_LLM_*` variables set a server up |
 
 If you’ve changed a setting and it seems to have no effect, check for overrides. Later entries win.
 
@@ -22,32 +22,37 @@ Command-line flags such as `--no-notify` or `--no-project` change a single run. 
 
 ## Create or edit the file
 
-For voice capture, the [setup wizard](getting-started.md#run-the-setup-wizard) writes a private file. It asks before rewriting an existing file because it drops comments and unfamiliar keys.
+For voice capture, the [setup wizard](getting-started.md#run-the-setup-wizard) writes a private file. Run again, it changes only the settings you answer differently and keeps the file's comments and other settings.
 
-To edit settings by hand, open the file above in your editor. If you don’t have one yet, you can start with an empty file for [text only](connect-servers.md#text-only-setup) or copy the example from the root of your clone.
+To change a single setting, use `taskvoice config`. It writes only that setting, keeps comments and keys taskvoice does not know, and creates the file (readable only by you) when there is none.
 
-1. Create the default config directory.
+```bash
+taskvoice config path                       # the file taskvoice reads
+taskvoice config set llm.base_url http://localhost:8080/v1
+taskvoice config get llm.base_url           # the value in effect
+taskvoice config unset llm.base_url         # back to the default
+taskvoice config edit                       # open it in $VISUAL or $EDITOR, then check it
+```
 
-   ```bash
-   mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/taskvoice"
-   ```
+- `config get` without a setting lists every setting in effect and marks those an environment variable sets. It never shows an API key, a key pasted into `api_key_env`, or a user name, password or query in a server address. Add `--json` for scripts.
+- `config set` checks the value as the file is checked and refuses one that would not load. `vocabulary` takes comma-separated terms (`"RoPE, FlashAttention-3"`).
+- Pointing a server at another scheme, host or port with `config set`, or returning it to the default address with `config unset`, removes the `api_key` and `api_key_env` saved for the old server, so its key is not sent elsewhere. The command names what it removed.
+- `config edit` keeps what you write. If you point a server at another address and leave its key in place, it warns that the key will now be sent there.
+- `config` works while the file does not load, so you can use it to fix the file.
 
-2. Copy the file. If prompted to overwrite an existing one, answer `n` to keep your settings.
+To start from the full example, with every setting, its default and a comment, print it into place. This replaces the file, so do it only when you have none yet.
 
-   ```bash
-   cp -i config.example.toml \
-     "${XDG_CONFIG_HOME:-$HOME/.config}/taskvoice/config.toml"
-   ```
+```bash
+mkdir -p "$(dirname "$(taskvoice config path)")"
+taskvoice config example > "$(taskvoice config path)"
+chmod 600 "$(taskvoice config path)"
+```
 
-3. Restrict access to your account before adding credentials.
-
-   ```bash
-   chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/taskvoice/config.toml"
-   ```
+For [text only](connect-servers.md#text-only-setup), an empty file or no file at all also works.
 
 ## All settings
 
-[config.example.toml](../config.example.toml) lists every setting with its default and a comment. You can omit any key to use its default. The table covers common changes.
+`taskvoice config example` prints every setting with its default and a comment (the same as [config.example.toml](../config.example.toml) in the repository). You can omit any key to use its default. The table covers common changes.
 
 | Setting | Change it to |
 | --- | --- |
@@ -73,9 +78,11 @@ A key taskvoice does not know is ignored, with a warning that names it. When the
 ⚠ key `asr.timeout_sec` (did you mean `asr.timeout_secs`?) in /home/you/.config/taskvoice/config.toml is not a taskvoice setting and is ignored
 ```
 
+- A server address without `http://` or `https://` (such as `localhost:8080`) is reported when the config loads, with the corrected address when it is safe to print (`http://localhost:8080`). Requests to that server fail until you fix it. Other commands keep working.
+- An `api_key_env` that is not a valid variable name (letters, digits and `_`, not starting with a digit) is reported and ignored. If it holds a pasted key, move it to `api_key`.
 - Warnings never show the values from your file or environment, and TOML parse errors (for both `config.toml` and `.taskvoice.toml`) never quote the file or echo invalid option values, so neither can leak a key.
-- Commands print warnings on stderr, except with `--json` and `status --oneline` (the hotkey worker writes them to its log). `taskvoice doctor` shows them all in its Configuration row, together with the file in use and the names of the `TASKVOICE_*` variables that are set.
-- Invalid TOML stops the command. The error gives the location and a diagnosis such as a duplicate key or a wrong value type. An invalid `behavior.default_due_time` names the field and the accepted time formats.
+- Commands print warnings on stderr, except with `--json` and `status --oneline` (the hotkey worker writes them to its log). `taskvoice doctor` shows them all in its Configuration row, together with the file in use and the names of the `TASKVOICE_*` variables that override a setting (not `TASKVOICE_CONFIG`, `TASKVOICE_STATE_DIR` or `TASKVOICE_DOCTOR_SKIP_MIC`, which choose files or checks).
+- Invalid TOML stops the command. The error gives the location and a diagnosis. A value of the wrong type names the setting and what it must be, for example ``line 2, col 16: `asr.timeout_secs` must be a whole number``. An invalid `behavior.default_due_time` names the field and the accepted time formats.
 
 ## API keys
 
@@ -102,7 +109,7 @@ api_key_env = "OPENAI_API_KEY"
 - In `taskvoice init`, type a variable name, paste a key, or type `none` to remove a saved key. Pressing <kbd>Enter</kbd> accepts the displayed default. If no default is shown, the file will have no key for that server.
 - In the wizard, changing the scheme, host or port clears the saved key and variable name for that server. Enter a credential again to use it there. Changing only the path or spelling out the default port keeps the same server. For an LLM without a key at the same base URL as speech-to-text, the wizard can offer the speech-to-text key as the default. It skips that offer when moving an existing LLM setup to another server.
 - A different server selected through `TASKVOICE_ASR_BASE_URL` or `TASKVOICE_LLM_BASE_URL` also ignores credentials saved for the original server. Explicit runtime key overrides still apply, even after choosing `none` in the wizard. Unset the matching `TASKVOICE_*_API_KEY` and `TASKVOICE_*_API_KEY_ENV` variables to disable those overrides.
-- An `api_key_env` value that is not a valid variable name is ignored. If the server then rejects the request, the error (also shown by `taskvoice doctor`) says the value looks like a pasted key.
+- An `api_key_env` value that is not a valid variable name is ignored, with a warning when the config loads. If the server then rejects the request, the error (also shown by `taskvoice doctor`) says the value looks like a pasted key.
 - Hotkey daemons do not read your shell's startup files, so the variable must also be set in the daemon's environment. See [Global hotkey](integrations.md#global-hotkey).
 
 ## Custom instructions
@@ -110,7 +117,7 @@ api_key_env = "OPENAI_API_KEY"
 Instructions steer the LLM pass that structures a capture or summarizes a meeting. They do not affect `ask` or `digest --summarize`. They come from three places, merged in this order with duplicates removed.
 
 1. `llm.instructions` in the config file, for every capture and meeting.
-2. `instructions` in a repository's `.taskvoice.toml`, for that repository. See [Per-repository settings](projects.md#per-repository-settings).
+2. `instructions` in a repository's `.taskvoice.toml`, for that repository, once you approve them. See [Approve text for your models](projects.md#approve-text-for-your-models).
 3. `-i TEXT` or `--instructions TEXT`, for one run.
 
 ```toml
@@ -139,10 +146,10 @@ Some variables have special behavior or control paths.
 | `TASKVOICE_VOCABULARY` | Comma-separated terms added to `vocabulary`. It does not replace the list, and terms already there (in any letter case) are skipped |
 | `TASKVOICE_ASR_API_KEY`, `TASKVOICE_LLM_API_KEY` | The key itself. It wins over `api_key_env` and `api_key`. See [API keys](#api-keys) |
 | `TASKVOICE_LLM_INSTRUCTIONS`, `TASKVOICE_INBOX_TAG`, `TASKVOICE_MEETING_DIR` | An empty value clears the setting. For every other config-setting variable, plus `TASKVOICE_STATE_DIR` and `TASKVOICE_TASK_BIN`, an empty value counts as not set |
-| `TASKVOICE_CONFIG` | Path of the config file, the same as `--config`. An empty value is rejected (exit code 2), and whitespace is treated as part of the path |
+| `TASKVOICE_CONFIG` | Path of the config file, the same as `--config`. An empty value is an error that names the variable (exit code 2): unset it to use the default file. Whitespace is treated as part of the path |
 | `TASKVOICE_STATE_DIR` | The state directory, where taskvoice keeps undo history, saved captures, meetings and logs. Default: `$XDG_STATE_HOME/taskvoice`, else `~/.local/state/taskvoice`. [Privacy and your data](privacy.md) lists what is inside |
 | `TASKVOICE_TASK_BIN` | Path of the Taskwarrior binary. Without it, taskvoice runs `task` from your `PATH`, then looks in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin` |
-| `TASKVOICE_DOCTOR_SKIP_MIC` | The same as `doctor --skip-mic`. It accepts only `true` or `false` (empty or other values exit with code 2) |
+| `TASKVOICE_DOCTOR_SKIP_MIC` | The same as `doctor --skip-mic` when it is a yes value (see [Accepted values](#accepted-values)). Empty counts as not set. Any other value also skips the microphone check, with a warning in the Configuration row |
 
 ### Accepted values
 
@@ -159,7 +166,7 @@ Some variables have special behavior or control paths.
 | --- | --- |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | Base folders for the config file, the state directory and, for `taskvoice install kitty --apply`, `kitty.conf` |
 | `NO_COLOR` | Turns off colors |
-| `VISUAL`, then `EDITOR` | The editor that <kbd>e</kbd> opens on the Review screen (`vi` when neither is set) |
+| `VISUAL`, then `EDITOR` | The editor that <kbd>e</kbd> opens on the Review screen and `taskvoice config edit` opens (`vi` when neither is set) |
 | `TASKRC`, `TASKDATA` | Read by Taskwarrior itself. taskvoice passes them through to `task`, so they select which Taskwarrior database it uses |
 | `KITTY_WINDOW_ID`, `TERM`, `TMUX` | Detecting Kitty. Inside tmux, notifications go through the system notifier instead of Kitty |
 
