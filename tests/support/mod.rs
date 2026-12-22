@@ -110,14 +110,19 @@ record_metrics = true
         )
         .unwrap();
 
-        Self {
+        let env = Self {
             _tmp: tmp,
             repo,
             state_dir,
             config_path,
             taskrc,
             taskdata,
-        }
+        };
+        // The repository's `.taskvoice.toml` text for models is approved, as after
+        // `taskvoice trust`; tests about approval revoke it first.
+        let trusted = env.cmd().args(["--yes", "trust"]).output().unwrap();
+        assert!(trusted.status.success(), "{trusted:?}");
+        env
     }
 
     pub fn cmd(&self) -> Command {

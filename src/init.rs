@@ -1,10 +1,11 @@
 //! `taskvoice init`: the interactive setup wizard that writes `config.toml`.
 //!
 //! It asks for the ASR and LLM endpoints, models and credentials, the ASR language hint, the
-//! microphone, the finding tag and, inside Kitty, the overlay exit mode, then saves the whole
-//! configuration through [`Config::save_to_file`] (owner-only `0600`). Saving rewrites the file
-//! from the answers, so an existing file's comments and unknown keys are lost; the wizard says so
-//! and asks before overwriting, and refuses to touch a file that does not parse. It does not
+//! microphone, the finding tag and, inside Kitty, the overlay exit mode, then saves the answers
+//! through [`ConfigDocument`] (owner-only `0600`): only settings whose value changed are written,
+//! so a new file holds just what differs from the defaults, and an existing file keeps its
+//! comments, order and unknown keys. It asks before changing an existing file and refuses to touch
+//! one that does not parse. It does not
 //! check the endpoints (that is `taskvoice doctor`). Questions and answers use stdin/stdout via
 //! [`Prompter`], so tests drive it with in-memory buffers.
 
@@ -13,8 +14,8 @@ use std::path::Path;
 
 use crate::audio::list_input_devices;
 use crate::config::{
-    Config, OverlayExit, default_config_path, is_valid_env_var_name, looks_like_literal_secret,
-    replace_provider_url,
+    ConfigDocument, OverlayExit, default_config_path, is_valid_env_var_name,
+    looks_like_literal_secret, replace_provider_url,
 };
 use crate::install;
 use crate::kitty;
@@ -66,21 +67,18 @@ pub fn run_init_with(
 ) -> anyhow::Result<()> {
     let color = p.color;
     let existing_file = config_path.exists();
-    let mut cfg = if existing_file {
-        match Config::load_from_file(config_path) {
-            Ok(existing) => existing,
-            Err(err) => {
-                // `{:#}` keeps the I/O cause, which `ConfigError` reports as its source.
-                let err = anyhow::Error::from(err);
-                anyhow::bail!(
-                    "{err:#}\nRefusing to overwrite malformed config automatically — fix the syntax error or move {} aside before running `taskvoice init`.",
-                    config_path.display()
-                );
-            }
+    let mut document = match ConfigDocument::open(config_path) {
+        Ok(document) => document,
+        Err(err) => {
+            // `{:#}` keeps the I/O cause, which `ConfigError` reports as its source.
+            let err = anyhow::Error::from(err);
+            anyhow::bail!(
+                "{err:#}\nRefusing to overwrite malformed config automatically — fix the syntax error or move {} aside before running `taskvoice init`.",
+                config_path.display()
+            );
         }
-    } else {
-        Config::default()
     };
+    let mut cfg = document.settings().clone();
 
     writeln!(
         p.out,
@@ -102,12 +100,12 @@ pub fn run_init_with(
             style::amber(
                 color,
                 &format!(
-                    "{} already exists. Saving rewrites it from your answers: its comments, key order and any keys taskvoice does not know are dropped.",
+                    "{} already exists. Saving changes only the settings you answer differently; its comments and other settings stay as they are.",
                     config_path.display()
                 )
             )
         )?;
-        if !p.confirm("   Rewrite it? [y/N]", false)? {
+        if !p.confirm("   Update it? [y/N]", false)? {
             writeln!(p.out, "No changes written.")?;
             return Ok(());
         }
@@ -223,13 +221,17 @@ pub fn run_init_with(
 
     let install_kitty = env.in_kitty
         && p.confirm(
-            "Append Kitty overlay keybindings (ctrl+shift+v / ctrl+shift+a) to ~/.config/kitty/kitty.conf? [y/N]",
+            &format!(
+                "Append Kitty overlay keybindings ({}, skipping any you already use) to ~/.config/kitty/kitty.conf? [y/N]",
+                install::kitty_keys()
+            ),
             false,
         )?;
     if crate::termination_requested() {
         return Err(aborted().into());
     }
-    cfg.save_to_file(config_path)?;
+    document.update(&cfg);
+    document.save()?;
     writeln!(
         p.out,
         "\n{} Saved {}",
@@ -642,6 +644,7 @@ fn read_hidden_line(out: &mut dyn Write) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use std::fs;
     use std::io::Cursor;
     use tempfile::TempDir;
@@ -908,12 +911,10 @@ mod tests {
             let (result, out) = run_scripted(&config, &environment(&tmp, false), answer);
             result.unwrap();
             assert!(
-                out.contains(
-                    "comments, key order and any keys taskvoice does not know are dropped"
-                ),
+                out.contains("its comments and other settings stay as they are"),
                 "{out}"
             );
-            assert!(out.contains("Rewrite it? [y/N]"), "{out}");
+            assert!(out.contains("Update it? [y/N]"), "{out}");
             assert!(out.contains("No changes written."), "{out}");
             assert!(!out.contains("1. Speech-to-Text"), "{out}");
             assert_eq!(fs::read_to_string(&config).unwrap(), original);
@@ -926,6 +927,24 @@ mod tests {
         assert!(
             out.contains("ASR base URL [http://10.0.0.5:8081/v1]"),
             "{out}"
+        );
+        // Only the answer that differs was written; the comments, the comment after the URL and
+        // the unknown table survive (DX-16).
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "# my endpoints\n[asr]\nbase_url = \"http://10.0.0.5:8081/v1\" # GPU box\napi_key = \"sk-pasted-test-key\"\n\n[custom]\nkept = true\n"
+        );
+    }
+
+    #[test]
+    fn a_first_run_writes_only_the_answers_that_differ_from_the_defaults() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.toml");
+        let (result, _) = run_scripted(&config, &environment(&tmp, false), DEFAULTS_SCRIPT);
+        result.unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "[asr]\napi_key = \"sk-pasted-test-key\"\n"
         );
     }
 

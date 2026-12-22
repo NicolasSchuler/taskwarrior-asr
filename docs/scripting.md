@@ -87,7 +87,7 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `today`, `triage`, `findings`, `status`, `digest`, `context` | The same information as the normal output |
 | `perf` | A `summary` and matching `records`, newest first. An empty selection has zero runs and an empty array |
 | `ask` | The question, its scope, the answer as Markdown, and counts |
-| `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its name, status (`pass`, `warn` or `fail`) and detail |
+| `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its `name`, `status` (`pass`, `warn`, `fail` or `skip`), `detail`, `required` (false for a server you have not set up, the microphone without voice capture, and the optional rows) and `next_steps`: one `{"text", "command"}` per problem, where `command` can be `null` |
 | `toggle` | Whether the press started or stopped a recording, and the worker's process ID |
 | `meeting`, `meeting reprocess` | The meeting (including the transcript), the Markdown path and `committed_batch`, which can be `null` even on success |
 | `meeting list`, `meeting show`, `meeting delete` | The list, a single meeting including its transcript, or the deletion result |
@@ -167,7 +167,7 @@ A `--yes` capture that the LLM could not structure also prints this document, wi
 | --- | --- |
 | 0 | Success. Also when you discard in the full-screen UI or answer no at the `Commit? [Y/n]` prompt, and when a recording is dropped as silent ("Nothing heard") |
 | 1 | Any error, including a refusal to commit without `--yes`, a `--yes` capture or meeting the LLM could not structure (without `--allow-fallback`) and a failing `doctor` check. Also an interactive command stopped by SIGTERM or SIGHUP (see below) |
-| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), `--file` before a command other than `record` (`taskvoice --file memo.wav status`), or a `TASKVOICE_DOCTOR_SKIP_MIC` value other than `true` or `false` |
+| 2 | Invalid flags or flag combinations, for example `-p` together with `--no-project`, `-i` or `--allow-fallback` on a command that does not use it (such as `ask` or `digest`), or `--file` before a command other than `record` (`taskvoice --file memo.wav status`). Also an empty `TASKVOICE_CONFIG` |
 
 ### Signals
 

@@ -110,3 +110,51 @@ fn malformed_config_diagnostics_do_not_repeat_values_in_either_output_stream() {
         }
     }
 }
+
+/// A key pasted into a setting meant for something else (`api_key_env`, `base_url`) is never
+/// shown: not by `config get`, `doctor` (text or JSON), a refused `config set`, or a failing
+/// capture. The worker log gets the same load warnings (see the unit test in `src/lib.rs`).
+#[test]
+fn keys_pasted_into_the_wrong_setting_never_reach_any_output() {
+    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1");
+    let file = "[asr]\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key_env = \"sk-pasted-secret\"\n\n[llm]\nbase_url = \"sk-pasted-secret\"\n";
+    let runs: &[&[&str]] = &[
+        &["config", "get"],
+        &["--json", "config", "get"],
+        &["config", "get", "asr.api_key_env"],
+        &["config", "get", "llm.base_url"],
+        &["--json", "config", "get", "llm.base_url"],
+        &["doctor", "--skip-mic"],
+        &["--json", "doctor", "--skip-mic"],
+        &["config", "set", "asr.api_key_env", "sk-pasted-secret"],
+        &["config", "set", "llm.base_url", "sk-pasted-secret"],
+        &["--yes", "text", "buy milk"],
+    ];
+    for args in runs {
+        std::fs::write(&env.config_path, file).unwrap();
+        let output = env
+            .cmd()
+            .env("TASKVOICE_DOCTOR_SKIP_MIC", "true")
+            .arg("--no-notify")
+            .args(*args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains("sk-pasted-secret") && !stderr.contains("sk-pasted-secret"),
+            "{args:?}\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        if args[..2] == ["config", "get"] && args.len() == 2 {
+            assert!(output.status.success(), "{stderr}");
+            assert!(
+                stdout.contains("asr.api_key_env = (set, hidden)"),
+                "{stdout}"
+            );
+            assert!(
+                stderr.contains("add http:// or https:// in front"),
+                "{stderr}"
+            );
+        }
+    }
+}

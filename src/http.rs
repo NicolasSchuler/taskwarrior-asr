@@ -197,10 +197,12 @@ pub enum ConnectFailure {
 }
 
 impl ConnectFailure {
-    /// Whether sending the request again can plausibly help. A failed TLS handshake fails the
-    /// same way every time.
+    /// Whether sending the request again can plausibly help: only a connection that timed out or
+    /// broke off. A refused connection (nothing listens there), a host name that does not
+    /// resolve and a failed TLS handshake fail the same way a moment later, so retrying them
+    /// would only delay the error.
     pub fn is_transient(self) -> bool {
-        !matches!(self, Self::Tls)
+        matches!(self, Self::TimedOut | Self::Other)
     }
 }
 
@@ -268,8 +270,8 @@ pub fn describe_connect_error(
     (ConnectFailure::Other, detail.to_string())
 }
 
-/// Whether a send error should be retried: connection failures other than TLS, and requests
-/// that broke off while being sent. Builder and redirect errors are final.
+/// Whether a send error should be retried: connections that timed out or broke off while the
+/// request was sent ([`ConnectFailure::is_transient`]). Builder and redirect errors are final.
 pub fn is_transient_send_error(err: &reqwest::Error, failure: ConnectFailure) -> bool {
     (err.is_connect() || err.is_request()) && failure.is_transient()
 }
@@ -689,7 +691,8 @@ pub(crate) mod tests {
             "{details}"
         );
         assert!(details.to_lowercase().contains("refused"), "{details}");
-        assert!(is_transient_send_error(&err, failure));
+        // Nothing listens there: sending again within a second would be refused the same way.
+        assert!(!is_transient_send_error(&err, failure));
 
         // A resolver that fails every lookup stands in for the system resolver, so the result
         // does not depend on its timing and no lookup or request leaves this machine.
@@ -709,6 +712,7 @@ pub(crate) mod tests {
         );
         assert!(!details.contains("no such host"));
         assert!(!details.contains("running?"), "{details}");
+        assert!(!is_transient_send_error(&err, failure));
 
         // `https://` against a plain-HTTP server fails the TLS handshake.
         let plain = wiremock::MockServer::start().await;

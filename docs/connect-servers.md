@@ -37,7 +37,7 @@ You can use one server for both roles or choose different providers. [Check what
 
 5. Look for a task with a due date in [Review](capture.md#the-review-screen). To leave without saving, press <kbd>Esc</kbd>, wait for the discard prompt and press <kbd>Esc</kbd> again. If taskvoice shows a warning and uses your original sentence, [check the model’s JSON](#reasoning-models-and-json).
 
-For voice capture, use the [setup wizard](getting-started.md#run-the-setup-wizard) with one of the configurations below. `taskvoice doctor --skip-mic` tests both endpoints even when you only use text.
+For voice capture, use the [setup wizard](getting-started.md#run-the-setup-wizard) with one of the configurations below. With only `[llm]` set up, `taskvoice doctor` checks the language model and marks speech-to-text as not set up, without failing.
 
 ## The tested setup
 
@@ -84,7 +84,7 @@ model = "LLM_MODEL"
 - Replace `ASR_PORT` and `LLM_PORT` with the ports your servers listen on. Use the model names they serve for `ASR_MODEL` and `LLM_MODEL`.
 - If the local server needs no key, remove any old [credentials and environment overrides](configuration.md#api-keys) before sending a request.
 - Use `http://` for a server that does not use TLS.
-- Without a config file, taskvoice expects local servers at `http://127.0.0.1:8081/v1` (speech-to-text) and `http://127.0.0.1:8080/v1` (LLM). All defaults are in [config.example.toml](../config.example.toml).
+- Without a config file, taskvoice expects local servers at `http://127.0.0.1:8081/v1` (speech-to-text) and `http://127.0.0.1:8080/v1` (LLM). `taskvoice config example` prints all defaults.
 
 ## OpenAI
 
@@ -197,6 +197,6 @@ Other settings have matching variables too. The naming rule is in [Environment v
 
 ## If doctor fails
 
-Each failing row says what to change. If the JSON check fails, see [Reasoning models and JSON](#reasoning-models-and-json). For connection, authentication (401 or 403), not found (404), timeout and TLS errors, follow the fixes in [Troubleshooting](troubleshooting.md).
+Each failing row has a next step under the table, with the command to run where one does it. If the JSON check fails, see [Reasoning models and JSON](#reasoning-models-and-json). For connection, authentication (401 or 403), not found (404), timeout and TLS errors, follow the fixes in [Troubleshooting](troubleshooting.md).
 
 Next: [Getting started](getting-started.md) · [Troubleshooting](troubleshooting.md) · [Configuration](configuration.md)
