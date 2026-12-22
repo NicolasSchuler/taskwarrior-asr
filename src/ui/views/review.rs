@@ -54,6 +54,8 @@ pub struct ReviewViewState {
     pub warning_hint: Option<String>,
     /// Clipboard text that will be attached to the new tasks (`--clipboard`).
     pub clipboard: Option<String>,
+    /// What the items were proposed from, when that is not the user's words.
+    pub proposed_from: Option<String>,
     /// The selected card's fields are open for editing.
     pub form: Option<FormView>,
     /// A change made in Review can be undone with `u`.
@@ -80,6 +82,7 @@ impl ReviewViewState {
             summary: None,
             warning_hint: None,
             clipboard: None,
+            proposed_from: None,
             form: None,
             can_undo: false,
             spelling_offered: false,
@@ -166,7 +169,7 @@ pub fn render_review_frame(
     .lines
 }
 
-/// The rows above the cards: the header, the transcript, clipboard text, and the status line (a
+/// The rows above the cards: the header, the transcript or other source, clipboard text, and the status line (a
 /// warning, or information when the flag says so; its rows are returned) with how to fix a
 /// warning.
 fn top_rows(
@@ -183,6 +186,11 @@ fn top_rows(
     if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
         let safe_raw = sanitize_display_text(raw.trim());
         lines.extend(quote_rows(&safe_raw, TRANSCRIPT_ROWS, width, color));
+    }
+    if let Some(source) = state.proposed_from.as_deref() {
+        let text = format!("Proposed from: {}", sanitize_display_text(source));
+        let runs = [Run::words(&text, style::muted).gap(0)];
+        lines.extend(flow("  ", &runs, 2, width, color));
     }
     if let Some(clipboard) = state.clipboard.as_deref() {
         let lead = format!("  {} ", style::cyan(color, "⧉ clipboard:"));

@@ -1492,12 +1492,28 @@ async fn a_harvested_session_waits_in_the_inbox_until_review_confirms_it() {
     let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
     let listed = String::from_utf8_lossy(&listed.stdout);
     assert!(
-        listed.contains("agent · 2 proposals") && listed.contains("From a Codex session"),
+        listed.contains("agent · 2 proposals") && listed.contains("Codex session"),
         "{listed}"
     );
+    let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
+    let frame = term.wait_until("Saves 2 items.");
+    assert!(
+        frame.contains("Proposed from: Codex session, 20"),
+        "{frame}"
+    );
+    assert!(!frame.contains("ranscript"), "{frame}");
+    term.master().write_all(b"\x03").unwrap();
+    term.wait_until("Kept in the inbox");
+    term.wait_exit();
     let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
     let frame = term.wait_until("Commit?");
     assert!(frame.contains("Report the BPE change upstream"), "{frame}");
+    assert!(
+        frame.contains("Proposed from: Codex session, 20"),
+        "{frame}"
+    );
+    // The session's words are not kept, so there is no transcript to quote or attach.
+    assert!(!frame.contains("ranscript"), "{frame}");
     term.master().write_all(b"y\n").unwrap();
     assert!(term.wait_exit().success());
     let tasks = env.export();
@@ -1508,12 +1524,10 @@ async fn a_harvested_session_waits_in_the_inbox_until_review_confirms_it() {
         .unwrap();
     assert_eq!(todo["description"], "Report the BPE change upstream");
     assert_eq!(todo["project"], "paper.ablation");
-    assert!(
-        todo["annotations"].as_array().is_some_and(|notes| notes
-            .iter()
-            .any(|note| note["description"] == "transcript: From a Codex session")),
-        "{todo}"
-    );
+    let notes = todo["annotations"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{todo}");
+    let note = notes[0]["description"].as_str().unwrap();
+    assert!(note.starts_with("source: Codex session, 20"), "{todo}");
 }
 
 /// Put an entry in the inbox as the hotkey would: `body` is the payload after `"v": 1`.

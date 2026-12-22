@@ -17,6 +17,7 @@ use crate::in_flight::promote_orphaned_captures;
 use crate::meeting::store::lock_session_for_drop;
 use crate::perf::RunMetrics;
 use crate::recovery;
+use crate::recovery::inbox::SOURCE_NOTE;
 use crate::recovery::store::{
     CaptureKind, FailedCapture, FailedCaptureMeta, FailedItemsPayload, RetryLockGuard,
     acquire_retry_lock, delete_failed_capture, failed_capture_preview, failed_dir,
@@ -113,7 +114,10 @@ pub(crate) fn run_saved_items_flow(
             ui,
             allow_rerecord: false,
             audio_stages: false,
-            extras: ReviewExtras::default(),
+            extras: ReviewExtras {
+                proposed_from: source_annotation.and_then(|note| note.strip_prefix(SOURCE_NOTE)),
+                ..ReviewExtras::default()
+            },
         },
     );
 

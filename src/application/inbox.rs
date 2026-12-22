@@ -24,8 +24,8 @@ use crate::capture_commit::CaptureOrigin;
 use crate::cli::InboxArgs;
 use crate::domain::{StructuredItem, TwTask};
 use crate::recovery::inbox::{
-    InboxPayload, InboxSource, TargetState, entry_name, list_entries, read_entry, save_entry,
-    stage_entry,
+    InboxPayload, InboxSource, SOURCE_NOTE, TargetState, entry_name, list_entries, read_entry,
+    save_entry, stage_entry,
 };
 use crate::recovery::store::{
     CaptureStage, FailedCaptureMeta, FailedItemsPayload, acquire_retry_lock, delete_failed_capture,
@@ -83,7 +83,12 @@ impl QueueRequest<'_> {
             targets,
             source_file: self.source_file,
         };
-        (payload, self.origin.failed_meta(CaptureStage::Inbox))
+        let mut meta = self.origin.failed_meta(CaptureStage::Inbox);
+        if payload.source == InboxSource::Agent {
+            let at = self.origin.captured_at.format("%Y-%m-%d %H:%M");
+            meta.source_annotation = Some(format!("{SOURCE_NOTE}{}, {at}", payload.transcript));
+        }
+        (payload, meta)
     }
 }
 
@@ -163,7 +168,8 @@ pub(crate) async fn run_inbox_flow(
             output,
             FailedItemsPayload {
                 items,
-                transcript: Some(payload.transcript),
+                // An agent's session left no words to quote, only its name.
+                transcript: (payload.source != InboxSource::Agent).then_some(payload.transcript),
             },
             source,
             meta.as_ref(),

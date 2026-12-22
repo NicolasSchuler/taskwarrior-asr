@@ -130,7 +130,7 @@ async fn a_session_end_queues_proposals_from_the_conversation_alone_for_review()
     });
     let payload: Value = serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
     assert_eq!(payload["source"], "agent");
-    assert_eq!(payload["transcript"], "From a Claude Code session");
+    assert_eq!(payload["transcript"], "Claude Code session");
     let kinds: Vec<&str> = payload["items"]
         .as_array()
         .unwrap()
