@@ -30,6 +30,7 @@
 
             nativeBuildInputs = [
               pkgs.cmake
+              pkgs.installShellFiles
               pkgs.makeWrapper
               pkgs.pkg-config
             ];
@@ -42,8 +43,17 @@
             # run `just check` or `CI=1 cargo test --locked` in `nix develop`.
             doCheck = false;
 
+            # Completions and man pages come from the built binary, so they match its flags.
             postInstall = ''
               install -Dm644 config.example.toml "$out/share/taskvoice/config.example.toml"
+            '' + pkgs.lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+              installShellCompletion --cmd taskvoice \
+                --bash <("$out/bin/taskvoice" completions bash) \
+                --zsh <("$out/bin/taskvoice" completions zsh) \
+                --fish <("$out/bin/taskvoice" completions fish)
+              "$out/bin/taskvoice" man --dir man
+              installManPage man/*.1
+            '' + ''
               wrapProgram "$out/bin/taskvoice" \
                 --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.taskwarrior3 ]}"
             '';

@@ -68,6 +68,7 @@ mod config;
 mod context;
 mod doctor;
 mod domain;
+mod generate;
 mod history;
 mod http;
 mod in_flight;
@@ -312,7 +313,13 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                 server.run_stdio().await
             }
         }
-        Some(Command::Init | Command::Config(_) | Command::Trust(_)) => {
+        Some(
+            Command::Init
+            | Command::Config(_)
+            | Command::Trust(_)
+            | Command::Completions(_)
+            | Command::Man(_),
+        ) => {
             unreachable!("runs before Config::load")
         }
         Some(Command::Doctor(args)) => {
@@ -382,7 +389,11 @@ fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
             settings::run_config_command(&args.action, cli.config.as_deref(), mode, ui)
         }
         Some(Command::Trust(args)) => settings::run_trust_command(args, mode, ui),
-        _ => unreachable!("only init, config and trust run before the config loads"),
+        // Generated from the CLI definition alone: no config, state or terminal needed (package
+        // builds run these in a sandbox).
+        Some(Command::Completions(args)) => generate::print_completions(args.shell),
+        Some(Command::Man(args)) => generate::run_man(args.dir.as_deref()),
+        _ => unreachable!("Command::policy sends no other command here"),
     };
     stopped_by_signal(result, signals)
 }

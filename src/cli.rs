@@ -311,6 +311,42 @@ pub enum Command {
     /// Print or install integrations for Kitty, your shell, global hotkeys or the Antigravity
     /// CLI.
     Install(InstallArgs),
+
+    /// Print the tab-completion script for a shell.
+    ///
+    /// Homebrew, the .deb and .rpm packages and Nix install it already.
+    #[command(after_help = COMPLETIONS_EXAMPLES)]
+    Completions(CompletionsArgs),
+
+    /// Print the taskvoice(1) man page, or write a page for every command with --dir.
+    #[command(after_help = MAN_EXAMPLES)]
+    Man(ManArgs),
+}
+
+const COMPLETIONS_EXAMPLES: &str = "\
+Examples:
+  taskvoice completions zsh > ~/.zfunc/_taskvoice     Then add ~/.zfunc to fpath before compinit
+  taskvoice completions bash > ~/.local/share/bash-completion/completions/taskvoice
+  taskvoice completions fish > ~/.config/fish/completions/taskvoice.fish";
+
+const MAN_EXAMPLES: &str = "\
+Examples:
+  taskvoice man --dir ~/.local/share/man/man1   Then `man taskvoice` or `man taskvoice-meeting`
+  taskvoice man > taskvoice.1";
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Shell to print the completion script for.
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
+}
+
+#[derive(Debug, Args)]
+pub struct ManArgs {
+    /// Write taskvoice.1 and one page per command (taskvoice-record.1, …) into this directory,
+    /// creating it, instead of printing taskvoice(1).
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
 }
 
 /// How a termination signal (SIGTERM, SIGHUP, SIGINT) is handled while a command runs.
@@ -409,7 +445,7 @@ impl Command {
                 signals: Signals::HandledByCommand,
                 ..before_config
             },
-            Self::Config(_) => before_config,
+            Self::Config(_) | Self::Completions(_) | Self::Man(_) => before_config,
             Self::Trust(_) => CommandPolicy {
                 signals: Signals::Stop,
                 ..before_config
