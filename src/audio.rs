@@ -56,8 +56,7 @@ pub enum AudioError {
     #[error("audio input device `{name}` not found (available: {available})")]
     DeviceNotFound { name: String, available: String },
 
-    /// The device's input configuration could not be read or uses an unsupported sample format;
-    /// also a WAV file longer than the meeting's `max_duration_secs`.
+    /// The device's input configuration could not be read or uses an unsupported sample format.
     #[error("failed to query microphone configuration: {0}")]
     ConfigError(String),
 
@@ -95,6 +94,12 @@ pub enum AudioError {
         limit_secs / 60
     )]
     TooLongToConvert { secs: u64, limit_secs: u64 },
+
+    /// A meeting's WAV file is longer than `meeting.max_duration_secs`, by its header.
+    #[error(
+        "the WAV file is {secs} seconds long, more than the {limit_secs} seconds `meeting.max_duration_secs` allows"
+    )]
+    LongerThanMeetingLimit { secs: u64, limit_secs: u64 },
 
     /// This build has no microphone support (built without the `microphone` feature).
     #[error("this taskvoice was built without microphone support")]

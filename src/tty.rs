@@ -105,6 +105,8 @@ pub(crate) fn note_poll_result(revents: libc::c_short) -> bool {
 #[cfg(unix)]
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once, OnceLock, PoisonError};
+    use std::time::Duration;
 
     /// Standard output is a pipe or socket whose reader has closed it: polling it for writing
     /// reports a hang-up (macOS) or an error (Linux).
@@ -118,8 +120,6 @@ mod imp {
         let ready = unsafe { libc::poll(&mut fd, 1, 0) };
         ready > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR) != 0
     }
-    use std::sync::{Mutex, Once, OnceLock, PoisonError};
-    use std::time::Duration;
 
     pub(super) static HUNG_UP: AtomicBool = AtomicBool::new(false);
     /// Serializes noticing a hang-up with handling it (see [`check_hangup`]).

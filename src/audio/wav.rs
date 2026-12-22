@@ -71,10 +71,10 @@ where
     if let Some(max_secs) = max_duration_secs.filter(|&s| s > 0) {
         let header_secs = (reader.duration() as f64) / (src_rate as f64);
         if header_secs > (max_secs as f64) + 1.0 {
-            return Err(AudioError::ConfigError(format!(
-                "WAV duration ({:.0}s) exceeds meeting max_duration_secs ({max_secs}s)",
-                header_secs
-            )));
+            return Err(AudioError::LongerThanMeetingLimit {
+                secs: header_secs.ceil() as u64,
+                limit_secs: max_secs,
+            });
         }
     }
 
@@ -890,7 +890,13 @@ mod tests {
 
         // Enforce max_duration_secs cap.
         let err = split_wav_file_into_chunks(&wav_path, 15, sr, Some(2), |_| Ok(())).unwrap_err();
-        assert!(matches!(err, AudioError::ConfigError(_)));
+        assert!(matches!(
+            err,
+            AudioError::LongerThanMeetingLimit {
+                secs: 4,
+                limit_secs: 2
+            }
+        ));
     }
 
     #[test]
