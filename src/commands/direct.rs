@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::bail;
 use chrono::Local;
+use serde_json::json;
 
 use super::{emit_context_warning, sync_markdown_warn};
 use crate::cli::{Cli, DoneArgs, QuickAddArgs, QuickNoteArgs, resolve_cli_date};
@@ -13,11 +14,11 @@ use crate::context::{ResolvedContext, resolve_context};
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::taskwarrior::{
     CommitOptions, DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TaskwarriorClient,
-    TwTask, UndoBatch, sanitize_tag, short_id, validate_task_identifier,
+    TwTask, UndoBatch, sanitize_tag, validate_task_identifier,
 };
 use crate::termination_requested;
-use crate::text::tokenize_lower;
-use crate::ui::views::render_permanent_receipt;
+use crate::text::search::{MatchStrength, SearchQuery, TaskMatch, rank_task_matches};
+use crate::ui::views::{highlight_matches, render_permanent_receipt};
 use crate::ui::{UiContext, sanitize_display_text, style};
 
 fn read_text_or_stdin(args_text: &[String], usage_hint: &str) -> anyhow::Result<String> {
@@ -219,83 +220,18 @@ pub fn run_done_flow(
     let target_ident = if let Some(id) = direct {
         id
     } else {
+        let query = SearchQuery::parse(&raw_query)?;
         let pending = tw.export_open_tasks(scope_project)?;
-        let matches = rank_local_task_matches(&pending, &raw_query);
+        let matches = rank_task_matches(&pending, &query);
         if matches.is_empty() {
             bail!(
                 "no open task matching `{raw_query}` in {}",
                 scope_project.unwrap_or("all projects")
             );
         }
-        if matches.len() == 1 || args.first {
-            matches[0].uuid.clone()
-        } else if ui.can_prompt && !cli.json && !cli.yes {
-            writeln!(
-                io::stderr().lock(),
-                "{} Multiple tasks match `{}`:",
-                style::cyan(ui.color, "?"),
-                sanitize_display_text(&raw_query)
-            )?;
-            for (idx, t) in matches.iter().take(8).enumerate() {
-                let id_str =
-                    t.id.map(|n| format!("#{n}"))
-                        .unwrap_or_else(|| format!("[{}]", short_id(&t.uuid)));
-                writeln!(
-                    io::stderr().lock(),
-                    "  [{}] {}  {}",
-                    idx + 1,
-                    style::cyan(ui.color, &id_str),
-                    sanitize_display_text(&t.description)
-                )?;
-            }
-            write!(
-                io::stderr().lock(),
-                "Select task number [1-{}] (or Enter to cancel): ",
-                matches.len().min(8)
-            )?;
-            io::stderr().flush()?;
-            let choice = crate::read_prompt_line()?;
-            let trimmed = choice.trim();
-            if trimmed.is_empty() {
-                writeln!(
-                    io::stderr().lock(),
-                    "{}",
-                    style::dim(ui.color, "Cancelled.")
-                )?;
-                return Ok(());
-            }
-            let num: usize = trimmed
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid selection `{trimmed}`"))?;
-            if num == 0 || num > matches.len().min(8) {
-                bail!("selection {num} out of range");
-            }
-            matches[num - 1].uuid.clone()
-        } else {
-            // `--yes` means "do not ask", not "guess": an ambiguous query never completes a task
-            // unless `--first` explicitly asks for the top match.
-            const SHOWN: usize = 8;
-            for t in matches.iter().take(SHOWN) {
-                let id_str =
-                    t.id.map(|n| format!("#{n}"))
-                        .unwrap_or_else(|| t.uuid.clone());
-                writeln!(
-                    io::stderr().lock(),
-                    "  {id_str}  {}",
-                    sanitize_display_text(&t.description)
-                )?;
-            }
-            if matches.len() > SHOWN {
-                writeln!(
-                    io::stderr().lock(),
-                    "  … and {} more",
-                    matches.len() - SHOWN
-                )?;
-            }
-            bail!(
-                "ambiguous query `{raw_query}` matched {} tasks; pass a task ID, or --first to complete the top match",
-                matches.len()
-            );
+        match choose_keyword_target(&matches, &query, &raw_query, args, cli, ui)? {
+            Some(uuid) => uuid,
+            None => return Ok(()),
         }
     };
 
@@ -315,88 +251,286 @@ pub fn run_done_flow(
     finish_change(&batch, &ctx, &tw, cli, ui, notify_enabled, true)
 }
 
-/// Tasks matching `query`, best first: 10 points when the description contains the whole query
-/// and 3 per query token found in the description or tags, ties broken by higher urgency. Tasks
-/// that score nothing are left out.
-pub fn rank_local_task_matches<'a>(tasks: &'a [TwTask], query: &str) -> Vec<&'a TwTask> {
-    let q_lower = query.trim().to_ascii_lowercase();
-    let q_tokens = tokenize_lower(&q_lower);
-    let mut scored: Vec<(usize, &'a TwTask)> = tasks
-        .iter()
-        .filter_map(|t| {
-            let desc_lower = t.description.to_ascii_lowercase();
-            let mut score = 0usize;
-            if desc_lower.contains(&q_lower) {
-                score += 10;
-            }
-            let hay = format!("{} {}", desc_lower, t.tags.join(" ").to_ascii_lowercase());
-            for tok in &q_tokens {
-                if hay.contains(tok.as_str()) {
-                    score += 3;
-                }
-            }
-            (score > 0).then_some((score, t))
-        })
-        .collect();
+/// Most candidates listed or offered for selection.
+const SHOWN_CANDIDATES: usize = 8;
 
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| {
-            b.1.urgency
-                .unwrap_or(0.0)
-                .total_cmp(&a.1.urgency.unwrap_or(0.0))
-        })
-    });
-    scored.into_iter().map(|(_, t)| t).collect()
+/// Pick the task a keyword query completes, or `None` when the person cancelled. One strong
+/// match is completed; several are offered (or `--first` takes the top one). Weak matches, where
+/// some distinctive words are missing, are only ever completed after the person confirms; with
+/// `--yes`, `--json`, `--first` or no terminal they are reported and nothing is completed.
+fn choose_keyword_target(
+    matches: &[TaskMatch<'_>],
+    query: &SearchQuery,
+    raw_query: &str,
+    args: &DoneArgs,
+    cli: &Cli,
+    ui: UiContext,
+) -> anyhow::Result<Option<String>> {
+    let can_ask = ui.can_prompt && !cli.json && !cli.yes;
+    let strong = matches
+        .iter()
+        .take_while(|m| m.strength == MatchStrength::Strong)
+        .count();
+    if strong == 1 || (strong > 1 && args.first) {
+        return Ok(Some(matches[0].task.uuid.clone()));
+    }
+    if strong > 1 {
+        let strong = &matches[..strong];
+        if can_ask {
+            writeln!(
+                io::stderr().lock(),
+                "{} Multiple tasks match `{}`:",
+                style::cyan(ui.color, "?"),
+                sanitize_display_text(raw_query)
+            )?;
+            return select_candidate(strong, query, ui);
+        }
+        // `--yes` means "do not ask", not "guess": an ambiguous query never completes a task
+        // unless `--first` explicitly asks for the top match.
+        list_candidates(strong, query, ui)?;
+        bail!(
+            "ambiguous query `{raw_query}` matched {} tasks; pass a task ID, or --first to complete the top match",
+            strong.len()
+        );
+    }
+
+    if can_ask && !args.first {
+        writeln!(
+            io::stderr().lock(),
+            "{} No open task contains every word of `{}`. Closest {}:",
+            style::cyan(ui.color, "?"),
+            sanitize_display_text(raw_query),
+            if matches.len() == 1 {
+                "match"
+            } else {
+                "matches"
+            }
+        )?;
+        return select_candidate(matches, query, ui);
+    }
+
+    if cli.json {
+        let candidates: Vec<_> = matches
+            .iter()
+            .take(SHOWN_CANDIDATES)
+            .map(|m| {
+                json!({
+                    "id": m.task.id.filter(|&n| n > 0),
+                    "uuid": m.task.uuid,
+                    "description": m.task.description,
+                    "project": m.task.project,
+                    "due": m.task.due_iso(),
+                    "matched": m.matched,
+                    "missing": m.missing,
+                })
+            })
+            .collect();
+        let report = json!({
+            "completed": false,
+            "reason": "weak_match",
+            "query": raw_query,
+            "candidates": candidates,
+        });
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&report)?
+        )?;
+    } else {
+        list_candidates(matches, query, ui)?;
+    }
+    let closest = &matches[0];
+    let target = closest
+        .task
+        .id
+        .filter(|&n| n > 0)
+        .map_or_else(|| closest.task.uuid.clone(), |n| n.to_string());
+    bail!(
+        "no open task contains every word of `{raw_query}`, so nothing was completed; the closest is {} \"{}\" (missing: {}). To complete it, run `taskvoice done {target}`",
+        task_label(closest.task),
+        closest.task.description,
+        closest.missing.join(", ")
+    )
+}
+
+/// `#ID`, or the full UUID of a task without a working-set ID.
+fn task_label(task: &TwTask) -> String {
+    task.id
+        .filter(|&n| n > 0)
+        .map_or_else(|| task.uuid.clone(), |n| format!("#{n}"))
+}
+
+/// List up to [`SHOWN_CANDIDATES`] candidates on stderr, without numbers.
+fn list_candidates(
+    matches: &[TaskMatch<'_>],
+    query: &SearchQuery,
+    ui: UiContext,
+) -> io::Result<()> {
+    let mut err = io::stderr().lock();
+    for m in matches.iter().take(SHOWN_CANDIDATES) {
+        for line in render_done_candidate(None, m, query, ui.color) {
+            writeln!(err, "{line}")?;
+        }
+    }
+    if matches.len() > SHOWN_CANDIDATES {
+        writeln!(err, "  … and {} more", matches.len() - SHOWN_CANDIDATES)?;
+    }
+    Ok(())
+}
+
+/// Offer `matches` on stderr and read the choice: `y` for a single candidate, a number for
+/// several. Enter on its own cancels.
+fn select_candidate(
+    matches: &[TaskMatch<'_>],
+    query: &SearchQuery,
+    ui: UiContext,
+) -> anyhow::Result<Option<String>> {
+    let shown = matches.len().min(SHOWN_CANDIDATES);
+    let single = shown == 1;
+    {
+        let mut err = io::stderr().lock();
+        for (idx, m) in matches.iter().take(shown).enumerate() {
+            let number = (!single).then_some(idx + 1);
+            for line in render_done_candidate(number, m, query, ui.color) {
+                writeln!(err, "{line}")?;
+            }
+        }
+        if single {
+            write!(err, "Complete it? [y/N] ")?;
+        } else {
+            write!(err, "Select task number [1-{shown}] (or Enter to cancel): ")?;
+        }
+        err.flush()?;
+    }
+    let choice = crate::read_prompt_line()?;
+    let trimmed = choice.trim();
+    let picked = if single {
+        matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes").then_some(0)
+    } else if trimmed.is_empty() {
+        None
+    } else {
+        let num: usize = trimmed
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid selection `{trimmed}`"))?;
+        if num == 0 || num > shown {
+            bail!("selection {num} out of range");
+        }
+        Some(num - 1)
+    };
+    match picked {
+        Some(i) => Ok(Some(matches[i].task.uuid.clone())),
+        None => {
+            writeln!(
+                io::stderr().lock(),
+                "{}",
+                style::dim(ui.color, "Cancelled.")
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+/// The lines describing one `done` candidate: optional selection number, ID, description with
+/// the query's words highlighted, project and due date. A weak match gets a second line naming
+/// the words found and missing.
+fn render_done_candidate(
+    number: Option<usize>,
+    candidate: &TaskMatch<'_>,
+    query: &SearchQuery,
+    color: bool,
+) -> Vec<String> {
+    let task = candidate.task;
+    let mut head = String::from("  ");
+    if let Some(n) = number {
+        head.push_str(&format!("[{n}] "));
+    }
+    head.push_str(&style::cyan(color, &task_label(task)));
+    head.push_str("  ");
+    head.push_str(&highlight_matches(
+        color,
+        &sanitize_display_text(&task.description),
+        Some(query),
+        |_, text| text.to_string(),
+    ));
+    let mut meta = Vec::new();
+    if let Some(project) = &task.project {
+        meta.push(sanitize_display_text(project));
+    }
+    if let Some(due) = task.due_iso() {
+        meta.push(format!("due {}", due.get(..10).unwrap_or(&due)));
+    }
+    if !meta.is_empty() {
+        head.push_str(&style::dim(color, &format!("  · {}", meta.join(" · "))));
+    }
+    let mut lines = vec![head];
+    if candidate.strength == MatchStrength::Weak {
+        let indent = if number.is_some() { "      " } else { "    " };
+        lines.push(format!(
+            "{indent}{}",
+            style::dim(
+                color,
+                &format!(
+                    "matched: {} · missing: {}",
+                    sanitize_display_text(&candidate.matched.join(", ")),
+                    sanitize_display_text(&candidate.missing.join(", "))
+                )
+            )
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::search::rank_task_matches;
+
+    fn task(id: u64, description: &str, project: Option<&str>, due: Option<&str>) -> TwTask {
+        serde_json::from_value(json!({
+            "id": id,
+            "uuid": format!("00000000-0000-4000-8000-{id:012}"),
+            "description": description,
+            "status": "pending",
+            "project": project,
+            "due": due,
+        }))
+        .unwrap()
+    }
 
     #[test]
-    fn local_task_matcher_ranks_exact_and_token_matches() {
-        let tasks = vec![
-            TwTask {
-                id: Some(1),
-                uuid: "11111111-1111-4111-8111-111111111111".into(),
-                description: "Refactor parser".into(),
-                status: "pending".into(),
-                project: None,
-                due: None,
-                wait: None,
-                scheduled: None,
-                start: None,
-                entry: None,
-                end: None,
-                modified: None,
-                priority: None,
-                tags: vec![],
-                annotations: vec![],
-                depends: vec![],
-                urgency: Some(1.0),
-            },
-            TwTask {
-                id: Some(2),
-                uuid: "22222222-2222-4222-8222-222222222222".into(),
-                description: "Benchmark RoPE kernels".into(),
-                status: "pending".into(),
-                project: None,
-                due: None,
-                wait: None,
-                scheduled: None,
-                start: None,
-                entry: None,
-                end: None,
-                modified: None,
-                priority: Some("H".into()),
-                tags: vec!["perf".into()],
-                annotations: vec![],
-                depends: vec![],
-                urgency: Some(5.0),
-            },
-        ];
-        let matched = rank_local_task_matches(&tasks, "rope");
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].id, Some(2));
+    fn done_candidates_show_id_project_due_and_the_words_found_and_missing() {
+        let tasks = vec![task(
+            3,
+            "Send manuscript",
+            Some("paper"),
+            Some("20991224T120000Z"),
+        )];
+        let query = SearchQuery::parse("send invoice").unwrap();
+        let matches = rank_task_matches(&tasks, &query);
+        assert_eq!(matches[0].strength, MatchStrength::Weak);
+
+        let plain = render_done_candidate(Some(1), &matches[0], &query, false);
+        assert_eq!(
+            plain[0],
+            "  [1] #3  Send manuscript  · paper · due 2099-12-24"
+        );
+        assert_eq!(plain[1], "      matched: send · missing: invoice");
+        let listed = render_done_candidate(None, &matches[0], &query, false);
+        assert_eq!(listed[0], "  #3  Send manuscript  · paper · due 2099-12-24");
+        assert_eq!(listed[1], "    matched: send · missing: invoice");
+
+        let styled = render_done_candidate(None, &matches[0], &query, true);
+        let highlighted = format!("{} manuscript", style::paint(true, "1;4", "Send"));
+        assert!(styled[0].contains(&highlighted), "{styled:?}");
+        assert_eq!(crate::text::strip_ansi(&styled[0]), listed[0]);
+
+        // A strong match needs no explanation line; a task without project or due shows neither.
+        let strong = vec![task(4, "Send the invoice", None, None)];
+        let matches = rank_task_matches(&strong, &query);
+        assert_eq!(matches[0].strength, MatchStrength::Strong);
+        assert_eq!(
+            render_done_candidate(None, &matches[0], &query, false),
+            ["  #4  Send the invoice"]
+        );
     }
 }

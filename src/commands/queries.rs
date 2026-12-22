@@ -19,13 +19,15 @@ use crate::cli::{
     TriageArgs, lookback_cutoff,
 };
 use crate::config::Config;
-use crate::context::{build_project_brief, render_brief_markdown, resolve_context};
+use crate::context::{
+    ResolvedContext, build_project_brief, render_brief_markdown, resolve_context,
+};
 use crate::llm::LlmClient;
 use crate::perf::{load_perf_records, render_perf_report, select_perf_records, summarize_selected};
 use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient, sanitize_tag, short_id};
-use crate::text::search::SearchQuery;
+use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
 use crate::ui::views::{render_digest_markdown, render_findings_table, render_today_frame};
 use crate::ui::{UiContext, sanitize_display_text, style};
 use views::View;
@@ -201,22 +203,18 @@ pub fn run_findings_flow(
     emit_context_warning(&ctx, cli, ui);
     let scope_label = scope_project.unwrap_or("all projects");
 
+    // The same search and filters as the MCP `search_findings` tool. A query without words is
+    // an error, never "everything".
+    let query = if args.query.is_empty() {
+        None
+    } else {
+        Some(SearchQuery::parse(&args.query.join(" "))?)
+    };
+    let filter = findings_filter(args, &ctx)?;
+
     let tw = TaskwarriorClient::default();
     let mut findings = tw.export_tasks(scope_project, Some("completed"), Some(&ctx.finding_tag))?;
-
-    if let Some(ref extra_tag) = args.tag {
-        let Some(clean_tag) = sanitize_tag(extra_tag) else {
-            bail!("invalid tag `{extra_tag}`");
-        };
-        findings.retain(|f| f.tags.iter().any(|t| t.eq_ignore_ascii_case(&clean_tag)));
-    }
-
-    // The same search as the MCP `search_findings` tool. A query without words is an error,
-    // never "everything".
-    if !args.query.is_empty() {
-        let query = SearchQuery::parse(&args.query.join(" "))?;
-        findings.retain(|f| query.matches_task(f));
-    }
+    findings.retain(|f| filter.matches(f) && query.as_ref().is_none_or(|q| q.matches_task(f)));
 
     findings.sort_by(|a, b| {
         let ta = a.end.as_deref().or(a.entry.as_deref()).unwrap_or("");
@@ -241,11 +239,44 @@ pub fn run_findings_flow(
                 &ctx.finding_tag,
                 scope_project.is_none(),
                 args.verbose,
+                query.as_ref(),
                 ui.stdout_color
             )
         )?;
     }
     Ok(())
+}
+
+/// The `--tag`, `--since`, `--until` and `--branch` filters of `findings`. A bare `--branch`
+/// means the branch the repository is on now.
+fn findings_filter(args: &FindingsArgs, ctx: &ResolvedContext) -> anyhow::Result<FindingFilter> {
+    let tags = args
+        .tag
+        .iter()
+        .map(|raw| sanitize_tag(raw).ok_or_else(|| anyhow::anyhow!("invalid tag `{raw}`")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if let (Some(since), Some(until)) = (args.since, args.until)
+        && since > until
+    {
+        bail!("--since {since} is after --until {until}, so no finding could match");
+    }
+    let branch = match args.branch.as_deref().map(str::trim) {
+        None => None,
+        Some("") => {
+            let current = ctx.git_ref.as_deref().and_then(branch_of_git_ref);
+            let Some(current) = current else {
+                bail!("`--branch` without a name needs a Git branch here; pass `--branch=NAME`");
+            };
+            Some(current.to_string())
+        }
+        Some(name) => Some(name.to_string()),
+    };
+    Ok(FindingFilter {
+        tags,
+        since: args.since,
+        until: args.until,
+        branch,
+    })
 }
 
 pub fn run_status_flow(

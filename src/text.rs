@@ -1,7 +1,5 @@
 //! Local keyword matching for queries, review hints and selecting context for a prompt.
 
-// TODO(1d): drop once the findings filters and `done` matching use every item.
-#[allow(dead_code)]
 pub mod search;
 
 use std::collections::HashSet;

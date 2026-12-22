@@ -245,11 +245,17 @@ fn logged_date(task: &TwTask) -> Option<NaiveDate> {
 
 /// Branch names from `git: <branch>@<sha>` (or `git: <branch>`) annotations.
 fn finding_branches(task: &TwTask) -> impl Iterator<Item = &str> {
-    task.annotations.iter().filter_map(|a| {
-        let reference = a.description.strip_prefix("git: ")?.trim();
-        let branch = reference.rsplit_once('@').map_or(reference, |(b, _)| b);
-        (!branch.is_empty()).then_some(branch)
-    })
+    task.annotations
+        .iter()
+        .filter_map(|a| branch_of_git_ref(a.description.strip_prefix("git: ")?))
+}
+
+/// The branch part of a `branch@short-sha` reference (or the whole reference when it has no
+/// `@`), as written into finding annotations.
+pub fn branch_of_git_ref(reference: &str) -> Option<&str> {
+    let reference = reference.trim();
+    let branch = reference.rsplit_once('@').map_or(reference, |(b, _)| b);
+    (!branch.is_empty()).then_some(branch)
 }
 
 /// The accepted forms of a date bound, for `findings --since` / `--until` and the MCP
