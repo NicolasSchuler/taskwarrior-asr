@@ -15,7 +15,7 @@ use crate::application::{CaptureOutput, CaptureRequest};
 use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShareArgs, MeetingShowArgs};
 use crate::config::{display_path, home_dir};
 use crate::context::resolve_context;
-use crate::state::write_file_atomic_preserving_mode;
+use crate::state::{Links, open_regular, write_file_atomic_preserving_mode};
 use crate::ui::views::render_markdown_answer;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -248,9 +248,9 @@ fn check_share_target(record: &MeetingRecord, target: &Path) -> anyhow::Result<(
         .and_then(|p| p.canonicalize().ok())
         .is_some_and(|p| p == canonical);
     let mut head = String::new();
-    fs::File::open(target)
-        .and_then(|f| f.take(64 * 1024).read_to_string(&mut head))
-        .ok();
+    if let Ok((file, _)) = open_regular(target, Links::Refuse) {
+        let _ = file.take(64 * 1024).read_to_string(&mut head);
+    }
     if own_note || is_own_note(&head) {
         bail!(
             "refusing to replace a meeting's own note with a shareable copy; choose another file"

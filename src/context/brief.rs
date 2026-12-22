@@ -1,11 +1,14 @@
 //! Project-level task queries, Markdown rendering and optional repository mirror.
 use super::ResolvedContext;
 use crate::domain::{IssueLink, TwTask};
-use crate::state::{Durability, FileAccess, write_file_atomic_with};
+use crate::state::{
+    Durability, FileAccess, Links, RegularFileError, open_regular, write_file_atomic_with,
+};
 use crate::taskwarrior::{TaskwarriorClient, retry_alone, short_id};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,6 +330,9 @@ const BRIEF_HEADING_PREFIX: &str = "# taskvoice context (";
 /// The heading 0.1.1 wrote, still recognized so existing mirrors are updated.
 const LEGACY_BRIEF_HEADING_PREFIX: &str = "# Taskvoice Context (";
 
+/// How much of an existing `sync_markdown` file is read to find taskvoice's heading.
+const SYNC_MARKDOWN_HEAD_BYTES: u64 = 64 * 1024;
+
 /// Most findings written to the `sync_markdown` mirror.
 const SYNC_MARKDOWN_FINDINGS_LIMIT: usize = 25;
 
@@ -378,34 +384,48 @@ pub fn sync_markdown_if_configured(
         let safe_target = super::resolve_safe_sync_markdown(&canon_root, rel_str)
             .map_err(|reason| anyhow::anyhow!("refusing to write sync_markdown: {reason}"))?;
 
-        match fs::symlink_metadata(&safe_target) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    anyhow::bail!(
-                        "refusing to write sync_markdown through symlink {}",
-                        safe_target.display()
-                    );
-                }
-                if meta.is_file() {
-                    let existing = fs::read_to_string(&safe_target).map_err(|e| {
+        // Only the start of the file is read: the heading decides, and the repository may hold
+        // something large, a pipe or a device at this path.
+        match open_regular(&safe_target, Links::Refuse) {
+            Ok((file, _)) => {
+                let mut head = Vec::new();
+                (&file)
+                    .take(SYNC_MARKDOWN_HEAD_BYTES)
+                    .read_to_end(&mut head)
+                    .map_err(|e| {
                         anyhow::anyhow!(
                             "refusing to overwrite {}: could not verify taskvoice header ({e})",
                             safe_target.display()
                         )
                     })?;
-                    let trimmed = existing.trim_start();
-                    let ours = trimmed.starts_with(BRIEF_HEADING_PREFIX)
-                        || trimmed.starts_with(LEGACY_BRIEF_HEADING_PREFIX);
-                    if !trimmed.is_empty() && !ours {
-                        anyhow::bail!(
-                            "refusing to overwrite non-taskvoice file {} (delete or point sync_markdown at a dedicated .md file)",
-                            safe_target.display()
-                        );
+                // The limit may cut a character in two; anything else that is not UTF-8 is not ours.
+                let head = match std::str::from_utf8(&head) {
+                    Ok(text) => text,
+                    Err(e) if e.error_len().is_none() => {
+                        std::str::from_utf8(&head[..e.valid_up_to()]).unwrap_or_default()
                     }
+                    Err(_) => anyhow::bail!(
+                        "refusing to overwrite {}: could not verify taskvoice header (it is not UTF-8 text)",
+                        safe_target.display()
+                    ),
+                };
+                let trimmed = head.trim_start();
+                let ours = trimmed.starts_with(BRIEF_HEADING_PREFIX)
+                    || trimmed.starts_with(LEGACY_BRIEF_HEADING_PREFIX);
+                let empty = trimmed.is_empty() && file.metadata()?.len() < SYNC_MARKDOWN_HEAD_BYTES;
+                if !empty && !ours {
+                    anyhow::bail!(
+                        "refusing to overwrite non-taskvoice file {} (delete or point sync_markdown at a dedicated .md file)",
+                        safe_target.display()
+                    );
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+            Err(RegularFileError::NotFound) => {}
+            Err(RegularFileError::SymbolicLink) => anyhow::bail!(
+                "refusing to write sync_markdown through symlink {}",
+                safe_target.display()
+            ),
+            Err(why) => anyhow::bail!("refusing to overwrite {}: it {why}", safe_target.display()),
         }
 
         if let Some(rel_parent) = rel.parent() {

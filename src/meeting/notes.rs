@@ -8,13 +8,21 @@ use super::store::{
 use crate::config::{Config, home_dir};
 use crate::context::{ResolvedContext, resolve_safe_repo_path};
 use crate::domain::{CommittedKind, ItemKind, StructuredItem};
-use crate::state::{ensure_private_dir, write_file_atomic_preserving_mode};
+use crate::state::{
+    Links, RegularFileError, ensure_private_dir, open_regular, read_regular,
+    write_file_atomic_preserving_mode,
+};
 use crate::ui::{count_noun, sanitize_display_text};
 use anyhow::{Context, bail};
 use chrono::Local;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+
+/// The largest meeting note that is read back to replace one of its sections: far above the
+/// summary and full transcript of a day of meetings, and a bound on what a file that a repository
+/// put at a note's path can make taskvoice read.
+const MAX_NOTE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Resolve the user-facing directory where Markdown meeting notes should be written.
 /// Priority:
@@ -518,15 +526,18 @@ fn owned_note_exists(record: &MeetingRecord, path: &Path) -> anyhow::Result<bool
     if !path.try_exists()? {
         return Ok(false);
     }
-    if !fs::symlink_metadata(path)?.is_file() {
-        bail!(
+    let file = match open_regular(path, Links::Refuse) {
+        Ok((file, _)) => file,
+        Err(RegularFileError::NotFound) => return Ok(false),
+        Err(RegularFileError::Io(err)) => return Err(err.into()),
+        Err(_) => bail!(
             "refusing to modify a non-file meeting note {}",
             path.display()
-        );
-    }
+        ),
+    };
 
     // Only inspect the generated header. An ID in a transcript is not evidence of ownership.
-    let header = BufReader::new(fs::File::open(path)?.take(64 * 1024));
+    let header = BufReader::new(file.take(64 * 1024));
     let identity = format!(" · ID: {}_", record.id);
     let meta = header.lines().nth(2).transpose()?;
     if !meta.is_some_and(|line| line.starts_with("_Date: ") && line.ends_with(&identity)) {
@@ -735,8 +746,10 @@ fn splice_note(
     if !owned_note_exists(record, path)? {
         bail!("the note of meeting `{id}` no longer exists");
     }
-    let note =
-        fs::read_to_string(path).with_context(|| format!("could not read the note of `{id}`"))?;
+    let note = read_regular(path, Links::Refuse, MAX_NOTE_BYTES)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| Ok(String::from_utf8(bytes)?))
+        .with_context(|| format!("could not read the note of `{id}`"))?;
     let rendered = render_section(record, edit.section, NoteView::own(true));
     let updated = splice_section(&note, id, edit.section, &rendered, edit.had_content)
         .map_err(|why| anyhow::anyhow!("the note of meeting `{id}` is left as it is: {why}"))?;

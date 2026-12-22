@@ -38,11 +38,18 @@ use crate::config::{
 };
 use crate::domain::{sanitize_project, sanitize_tag};
 use crate::spellings;
-use crate::state::{Durability, FileAccess, ensure_private_dir, write_file_atomic_with};
+use crate::state::{
+    Durability, FileAccess, Links, RegularFileError, ensure_private_dir, read_regular,
+    write_file_atomic_with,
+};
 use crate::taskwarrior::output_with_deadline;
 
 /// The per-repository settings file at the root of a Git repository.
 pub(crate) const REPO_SETTINGS_FILE: &str = ".taskvoice.toml";
+
+/// The most of `.taskvoice.toml` that is read; a larger file is ignored with a warning. A file
+/// of settings written by hand stays far below it.
+pub(crate) const MAX_REPO_SETTINGS_BYTES: u64 = 64 * 1024;
 
 /// Where `.taskvoice.toml` is documented, for its error messages.
 const REPO_SETTINGS_DOCS: &str = concat!(
@@ -109,19 +116,34 @@ impl RepoConfig {
 
     /// Load `<repo_root>/.taskvoice.toml`. Returns the settings (`None` when the file is absent,
     /// unreadable or malformed) and a warning to show the user, if any.
+    ///
+    /// A cloned repository decides what this path is, so it is read only as a regular file of at
+    /// most [`MAX_REPO_SETTINGS_BYTES`], through one handle that follows no symbolic link and
+    /// never waits on a pipe or device ([`read_regular`]). Anything else is ignored with a
+    /// warning, as a file that does not parse is.
     pub fn load_from_repo(repo_root: &Path) -> (Option<Self>, Option<String>) {
         let path = repo_root.join(REPO_SETTINGS_FILE);
-        if !path.exists() {
-            return (None, None);
-        }
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) => {
+        let raw = match read_regular(&path, Links::Refuse, MAX_REPO_SETTINGS_BYTES) {
+            Ok(bytes) => bytes,
+            Err(RegularFileError::NotFound) => return (None, None),
+            Err(why) => {
+                let hint = match why {
+                    RegularFileError::SymbolicLink | RegularFileError::NotRegular => {
+                        "; taskvoice reads only a regular file there"
+                    }
+                    _ => "",
+                };
                 return (
                     None,
-                    Some(format!("could not read {}: {e}", path.display())),
+                    Some(format!("ignoring {}: it {why}{hint}", path.display())),
                 );
             }
+        };
+        let Ok(raw) = String::from_utf8(raw) else {
+            return (
+                None,
+                Some(format!("ignoring {}: it is not UTF-8 text", path.display())),
+            );
         };
         let schema = Self::schema();
         let parsed = toml::from_str::<toml::Table>(&raw)

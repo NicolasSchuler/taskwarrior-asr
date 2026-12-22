@@ -539,3 +539,89 @@ vocabulary = ["Ro\u200bPE", "naïve café 👩‍🔬"]
     assert!(shown.contains("Kurz halten: größer, 日本語"), "{shown}");
     assert!(!shown.contains("hidden characters"), "{shown}");
 }
+
+/// The project `add` gave its new task `description`, and what it printed on stderr.
+fn add_in_repository(env: &IsolatedEnv, description: &str) -> (Option<String>, String) {
+    let out = env
+        .cmd()
+        .args(["--no-notify", "add", description])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let project = env
+        .export()
+        .into_iter()
+        .find(|task| task["description"] == description)
+        .unwrap_or_else(|| panic!("{description} was not saved"))["project"]
+        .as_str()
+        .map(ToOwned::to_owned);
+    (project, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// `.taskvoice.toml` is read only as a regular file of at most 64 KiB, through one handle that
+/// neither follows a symbolic link nor waits on a pipe or device. Anything else is one warning
+/// and counts as absent, and no command hangs or fills memory on it.
+#[test]
+fn a_repository_settings_file_that_is_not_a_small_regular_file_is_ignored_with_a_warning() {
+    if !task_installed() {
+        return;
+    }
+    let env = env();
+    let settings = env.repo.join(".taskvoice.toml");
+    let derived = Some("paper-ablation".to_owned());
+
+    // A link to a file outside the repository: never followed.
+    let elsewhere = env._tmp.path().join("elsewhere.toml");
+    fs::write(&elsewhere, "project = \"from.link\"\n").unwrap();
+    fs::remove_file(&settings).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &settings).unwrap();
+    let (project, stderr) = add_in_repository(&env, "Through a link");
+    assert_eq!(project, derived, "{stderr}");
+    assert_eq!(stderr.matches(".taskvoice.toml").count(), 1, "{stderr}");
+    assert!(stderr.contains("symbolic link"), "{stderr}");
+
+    // Larger than 64 KiB, even though it is valid TOML.
+    fs::remove_file(&settings).unwrap();
+    let padding = format!("# {}\n", "x".repeat(1024)).repeat(64);
+    fs::write(&settings, format!("project = \"big\"\n{padding}")).unwrap();
+    let (project, stderr) = add_in_repository(&env, "Too large");
+    assert_eq!(project, derived, "{stderr}");
+    assert!(stderr.contains("larger than 64 KiB"), "{stderr}");
+
+    // A named pipe nobody writes to: no command waits for it.
+    fs::remove_file(&settings).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&settings)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    for args in [
+        &["status", "--oneline"][..],
+        &["--no-notify", "add", "Pipe"][..],
+    ] {
+        let mut child = env
+            .cmd()
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = support::wait::wait_for_exit("taskvoice next to a named pipe", &mut child);
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert!(status.success(), "{args:?}: {stderr}");
+        if args[0] != "status" {
+            assert!(stderr.contains("not a regular file"), "{stderr}");
+        }
+    }
+    let (project, _) = add_in_repository(&env, "Pipe again");
+    assert_eq!(project, derived);
+
+    // A plain file of the right size still applies.
+    fs::remove_file(&settings).unwrap();
+    fs::write(&settings, "project = \"small\"\n").unwrap();
+    let (project, stderr) = add_in_repository(&env, "Small file");
+    assert_eq!(project.as_deref(), Some("small"), "{stderr}");
+    assert!(!stderr.contains(".taskvoice.toml"), "{stderr}");
+}

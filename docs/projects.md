@@ -126,7 +126,7 @@ What the file can do without approval: choose the project (`project`), add tags 
 - `add --global` and `note --global` skip repository tags, Git annotations and Markdown sync. Creating an explicitly global item over MCP also skips sync. Code references you name with `note --ref` are still saved.
 - taskvoice only overwrites a Markdown brief it generated. It refuses to replace other files, including unreadable or non-UTF-8 files.
 - In `meetings_dir`, taskvoice writes each new summary under a new name and only rewrites summaries it wrote.
-- taskvoice warns and ignores unknown keys and rejected paths. If the TOML is invalid, it ignores the whole file.
+- taskvoice warns and ignores unknown keys and rejected paths. If the TOML is invalid, it ignores the whole file. It also warns and ignores the file when `.taskvoice.toml` is a symbolic link, a pipe or a device instead of a regular file, or far larger than a settings file needs to be.
 - taskvoice reports one problem at a time, so fix it and run again. `taskvoice doctor` shows it too.
 
 Next: [Daily commands](daily-use.md) · [Hotkey, terminals and shell](integrations.md) · [Configuration](configuration.md)

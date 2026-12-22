@@ -480,6 +480,62 @@ fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
     assert_eq!(fs::read(&target).unwrap(), original);
 }
 
+/// A pipe, or a file far larger than any brief's heading, where the mirror goes is never read
+/// whole or waited on: only the start of a regular file decides whether it is taskvoice's own.
+#[test]
+fn sync_markdown_reads_only_the_start_of_a_regular_file() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let stub_task = tmp.path().join("task");
+    fs::write(&stub_task, "#!/bin/sh\necho '[]'\n").unwrap();
+    fs::set_permissions(&stub_task, fs::Permissions::from_mode(0o755)).unwrap();
+    let tw = TaskwarriorClient::with_isolated_store(
+        &stub_task,
+        &tmp.path().join("taskrc"),
+        &tmp.path().join("taskdata"),
+    );
+    let ctx_for = |target: &Path| ResolvedContext {
+        project: Some("demo".into()),
+        repo_root: Some(repo.clone()),
+        repo_name: Some("repo".into()),
+        repo_default_project: Some("demo".into()),
+        repo_project_unresolved: false,
+        git_ref: Default::default(),
+        default_tags: Vec::new(),
+        vocabulary: Vec::new(),
+        finding_tag: "finding".into(),
+        sync_markdown: Some(target.to_path_buf()),
+        meetings_dir: None,
+        instructions: None,
+        language: None,
+        source: ContextSource::GitRepo,
+        config_warning: None,
+    };
+
+    let pipe = repo.join("PIPE.md");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `mkfifo` only reads the NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let err = sync_markdown_if_configured(&ctx_for(&pipe), &tw).unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    assert!(fs::symlink_metadata(&pipe).unwrap().file_type().is_fifo());
+
+    // Our own heading followed by far more than is read: still recognized and replaced.
+    let ours = repo.join("TASKS.md");
+    fs::write(
+        &ours,
+        format!(
+            "# taskvoice context (demo)\n{}",
+            "- [ ] old\n".repeat(20_000)
+        ),
+    )
+    .unwrap();
+    sync_markdown_if_configured(&ctx_for(&ours), &tw).unwrap();
+    assert!(fs::read_to_string(&ours).unwrap().len() < 1000);
+}
+
 #[test]
 fn nested_repo_subdirectory_resolves_its_own_common_dir_not_a_parent_repo() {
     let tmp = TempDir::new().unwrap();
