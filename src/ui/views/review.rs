@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Local};
 
+use super::RenderEnv;
 use super::capture::{PipelineStage, render_header};
 use super::hints::{
     ESSENTIAL, HINT_INDENT, KeyHint, REVIEW_DISCARD_NOTICE, first_fitting, fit_key_hints,
@@ -164,8 +165,7 @@ pub fn review_visible_cards(rows: usize) -> usize {
 /// The Review frame: one card per proposed item (kind badge, metadata pills, related-task hint,
 /// skipped state), the optional `[d]` preview of the `task` commands a commit would run, a window
 /// of at most `state.max_visible_cards` cards around the selection, and a key-hint bar that fits
-/// `width` columns.
-#[allow(clippy::too_many_arguments)]
+/// `env.width` columns.
 #[cfg(test)]
 pub fn render_review_frame(
     transcript: Option<&str>,
@@ -174,9 +174,7 @@ pub fn render_review_frame(
     repo_badge: Option<&str>,
     state: &ReviewViewState,
     warning: Option<&str>,
-    now: DateTime<Local>,
-    width: usize,
-    color: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
     render_review_selection(
         transcript,
@@ -185,15 +183,12 @@ pub fn render_review_frame(
         repo_badge,
         state,
         warning,
-        now,
-        width,
-        color,
+        env,
     )
     .lines
 }
 
 /// The Review frame with explicit card boundaries for the interactive renderer.
-#[allow(clippy::too_many_arguments)]
 pub fn render_review_selection(
     transcript: Option<&str>,
     items: &[StructuredItem],
@@ -201,10 +196,11 @@ pub fn render_review_selection(
     repo_badge: Option<&str>,
     state: &ReviewViewState,
     warning: Option<&str>,
-    now: DateTime<Local>,
-    width: usize,
-    color: bool,
+    env: RenderEnv,
 ) -> SelectionFrame {
+    let RenderEnv {
+        now, width, color, ..
+    } = env;
     let mut lines = Vec::new();
     lines.push(render_header(
         PipelineStage::Review,

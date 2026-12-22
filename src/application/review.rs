@@ -18,10 +18,10 @@ use crate::ui::input::{
 };
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    ReviewViewState, render_review_selection, resolve_review_targets, review_visible_cards,
+    RenderEnv, ReviewViewState, render_review_selection, resolve_review_targets,
+    review_visible_cards,
 };
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
-use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -245,9 +245,7 @@ pub(crate) fn review_items_interactive(
             repo_badge.as_deref(),
             &view_state,
             banner,
-            Local::now(),
-            cols,
-            ui.color,
+            RenderEnv::new(ui, cols),
         );
         renderer.render_selection(&frame)?;
 

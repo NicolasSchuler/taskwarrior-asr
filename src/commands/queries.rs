@@ -27,7 +27,10 @@ use crate::recovery::store::count_failed_captures;
 use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, sanitize_tag, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
-use crate::ui::views::{render_digest_markdown, render_findings_table, render_today_frame};
+use crate::ui::views::{
+    DigestReport, RenderEnv, TodayView, render_digest_markdown, render_findings_table,
+    render_today_frame,
+};
 use crate::ui::{sanitize_display_text, style};
 use views::View;
 
@@ -71,16 +74,19 @@ pub fn run_today_flow(
     // the interactive view.
     if !ui.interactive_lists || tasks.is_empty() {
         let mut lines = render_today_frame(
-            &tasks,
-            waiting_count,
-            scope_label,
-            None,
-            scope_project.is_none(),
-            None,
-            Local::now(),
-            tasks.len(),
-            ui.width,
-            ui.stdout_color,
+            &TodayView {
+                tasks: &tasks,
+                waiting_count,
+                scope: scope_label,
+                selected: None,
+                show_project: scope_project.is_none(),
+                status: None,
+                viewport_rows: tasks.len(),
+            },
+            RenderEnv {
+                color: ui.stdout_color,
+                ..RenderEnv::new(ui, ui.width)
+            },
         );
         // Drop the trailing blank line and key-hint bar: without the interactive view no key
         // does anything.
@@ -533,17 +539,17 @@ pub async fn run_digest_flow(
         writeln!(
             io::stdout().lock(),
             "{}",
-            render_digest_markdown(
-                &completed,
-                &findings,
+            render_digest_markdown(&DigestReport {
+                completed: &completed,
+                findings: &findings,
                 active_count,
                 ready_count,
                 stale_count,
-                scope_label,
-                args.since,
-                &ctx.finding_tag,
-                summary.as_deref()
-            )
+                scope: scope_label,
+                since_days: args.since,
+                finding_tag: &ctx.finding_tag,
+                summary: summary.as_deref(),
+            })
         )?;
         if let Some(warning) = &summary_warning {
             let _ = writeln!(

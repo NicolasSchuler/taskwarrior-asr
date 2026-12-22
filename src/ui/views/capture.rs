@@ -10,6 +10,7 @@ use super::hints::{
     first_fitting, fit_key_hints,
 };
 use super::text::{format_mm_ss_t, spinner_glyph, truncate_chars};
+use super::{Progress, RenderEnv};
 use crate::domain::CommittedKind;
 use crate::history::CommittedItem;
 use crate::taskwarrior::{format_due_pill, short_id};
@@ -89,19 +90,32 @@ pub fn responsive_waveform_width(term_cols: usize) -> usize {
     term_cols.saturating_sub(38).clamp(12, 36)
 }
 
+/// What the recording frame shows besides the meter.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordingStatus<'a> {
+    pub elapsed: Duration,
+    pub paused: bool,
+    /// The microphone stream reported a problem.
+    pub stream_warning: Option<&'a str>,
+    /// The first cancel key was pressed: the key hints ask whether to discard the recording.
+    pub confirm_discard: bool,
+}
+
 /// Recording frame with live waveform, VU meter, timer, quiet-mic warning, and key hints (or,
-/// after a first cancel key, the notice asking for a second press). Fits `width` columns.
-#[allow(clippy::too_many_arguments)]
+/// after a first cancel key, the notice asking for a second press). Fits `env.width` columns.
 pub fn render_recording_frame(
     meter: &WaveformMeter,
-    elapsed: Duration,
-    paused: bool,
+    status: &RecordingStatus<'_>,
     repo_badge: Option<&str>,
-    stream_warning: Option<&str>,
-    confirm_discard: bool,
-    width: usize,
-    color: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
+    let RecordingStatus {
+        elapsed,
+        paused,
+        stream_warning,
+        confirm_discard,
+    } = *status;
+    let RenderEnv { width, color, .. } = env;
     let header = render_header(PipelineStage::Recording, repo_badge, color, paused, true);
     let bars = meter.render_bars(color, paused);
     let vu = meter.render_vu(color, paused);
@@ -147,33 +161,33 @@ pub fn render_recording_frame(
 
 /// Transcription progress frame (`⠋ Transcribing · whisper-large-v3 · 0.4s`).
 pub fn render_transcribing_frame(
-    tick: usize,
-    model: &str,
-    elapsed: Duration,
+    progress: Progress<'_>,
     repo_badge: Option<&str>,
-    color: bool,
-    animations: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
+    let RenderEnv {
+        color, animations, ..
+    } = env;
     let header = render_header(PipelineStage::Transcribing, repo_badge, color, false, true);
-    let spin = style::cyan_bold(color, spinner_glyph(tick, animations));
-    let secs = format!("{:.1}s", elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(model);
+    let spin = style::cyan_bold(color, spinner_glyph(progress.tick, animations));
+    let secs = format!("{:.1}s", progress.elapsed.as_secs_f64());
+    let safe_model = sanitize_display_text(progress.model);
     let detail = style::muted(color, &format!("Transcribing · {safe_model} · {secs}"));
     vec![header, format!("  {spin} {detail}")]
 }
 
 /// Structuring progress frame: the transcript (first 120 characters, dimmed) above the spinner.
-#[allow(clippy::too_many_arguments)]
+/// `audio_stages` shows the recording and transcription stages in the header.
 pub fn render_structuring_frame(
-    tick: usize,
+    progress: Progress<'_>,
     transcript: &str,
-    model: &str,
-    elapsed: Duration,
     repo_badge: Option<&str>,
-    color: bool,
-    animations: bool,
     audio_stages: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
+    let RenderEnv {
+        color, animations, ..
+    } = env;
     let header = render_header(
         PipelineStage::Structuring,
         repo_badge,
@@ -185,9 +199,9 @@ pub fn render_structuring_frame(
     let quoted = format!("“{}”", truncate_chars(&safe_raw, 120));
     let transcript_line = format!("  {}", style::dim(color, &quoted));
 
-    let spin = style::cyan_bold(color, spinner_glyph(tick, animations));
-    let secs = format!("{:.1}s", elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(model);
+    let spin = style::cyan_bold(color, spinner_glyph(progress.tick, animations));
+    let secs = format!("{:.1}s", progress.elapsed.as_secs_f64());
+    let safe_model = sanitize_display_text(progress.model);
     let detail = style::muted(color, &format!("Structuring · {safe_model} · {secs}"));
     vec![header, transcript_line, format!("  {spin} {detail}")]
 }

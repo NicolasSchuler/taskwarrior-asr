@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::Local;
 
 use super::model::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
-use crate::ui::views::{spinner_glyph, truncate_chars};
+use crate::ui::views::{Progress, RenderEnv, spinner_glyph, truncate_chars};
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -195,21 +195,20 @@ pub fn render_meeting_recording_frame(
 }
 
 /// Chunked transcription progress frame for `taskvoice meeting`.
-#[allow(clippy::too_many_arguments)]
 pub fn render_meeting_transcribing_frame(
-    tick: usize,
+    progress: Progress<'_>,
     completed_chunks: usize,
     total_chunks: usize,
-    model: &str,
-    elapsed: Duration,
     repo_badge: Option<&str>,
-    color: bool,
-    animations: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
+    let RenderEnv {
+        color, animations, ..
+    } = env;
     let header = render_meeting_header(1, repo_badge, color, false);
-    let spin = style::cyan_bold(color, spinner_glyph(tick, animations));
-    let secs = format!("{:.1}s", elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(model);
+    let spin = style::cyan_bold(color, spinner_glyph(progress.tick, animations));
+    let secs = format!("{:.1}s", progress.elapsed.as_secs_f64());
+    let safe_model = sanitize_display_text(progress.model);
     let detail = style::muted(
         color,
         &format!(
@@ -223,18 +222,18 @@ pub fn render_meeting_transcribing_frame(
 
 /// Meeting LLM summarization spinner frame.
 pub fn render_meeting_summarizing_frame(
-    tick: usize,
+    progress: Progress<'_>,
     word_count: usize,
-    model: &str,
-    elapsed: Duration,
     repo_badge: Option<&str>,
-    color: bool,
-    animations: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
+    let RenderEnv {
+        color, animations, ..
+    } = env;
     let header = render_meeting_header(2, repo_badge, color, false);
-    let spin = style::cyan_bold(color, spinner_glyph(tick, animations));
-    let secs = format!("{:.1}s", elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(model);
+    let spin = style::cyan_bold(color, spinner_glyph(progress.tick, animations));
+    let secs = format!("{:.1}s", progress.elapsed.as_secs_f64());
+    let safe_model = sanitize_display_text(progress.model);
     let detail = style::muted(
         color,
         &format!("Summarizing meeting ({word_count} words) · {safe_model} · {secs}"),

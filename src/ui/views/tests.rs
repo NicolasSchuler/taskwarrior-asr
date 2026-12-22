@@ -19,11 +19,29 @@ use crate::ui::waveform::WaveformMeter;
 
 #[test]
 fn typed_input_header_shows_only_the_stages_that_happen() {
-    let typed =
-        render_structuring_frame(0, "fix bug", "m", Duration::ZERO, None, false, false, false);
+    let typed = render_structuring_frame(
+        Progress {
+            tick: 0,
+            model: "m",
+            elapsed: Duration::ZERO,
+        },
+        "fix bug",
+        None,
+        false,
+        RenderEnv::plain(80),
+    );
     assert_eq!(typed[0], "● Structure ▸ Commit");
-    let spoken =
-        render_structuring_frame(0, "fix bug", "m", Duration::ZERO, None, false, false, true);
+    let spoken = render_structuring_frame(
+        Progress {
+            tick: 0,
+            model: "m",
+            elapsed: Duration::ZERO,
+        },
+        "fix bug",
+        None,
+        true,
+        RenderEnv::plain(80),
+    );
     assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
 
     let mut state = ReviewViewState::new(0, false, false);
@@ -35,9 +53,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         None,
         &state,
         None,
-        Local::now(),
-        160,
-        false,
+        RenderEnv::plain(160),
     );
     assert_eq!(review[0], "✓ Structure ▸ ● Review");
 }
@@ -67,9 +83,12 @@ fn review_cards_name_the_day_even_for_today_and_tomorrow() {
         None,
         &state,
         None,
-        now,
-        160,
-        false,
+        RenderEnv {
+            now,
+            width: 160,
+            color: false,
+            animations: false,
+        },
     )
     .join("\n");
     assert!(frame.contains("due:Mon Dec 07 · tomorrow"), "{frame}");
@@ -131,9 +150,7 @@ fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
         Some("my-paper"),
         &state,
         None,
-        Local::now(),
-        160,
-        false,
+        RenderEnv::plain(160),
     )
     .join("\n");
     assert!(plain_closed.contains("+ TODO"));
@@ -160,9 +177,7 @@ fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
         Some("my-paper"),
         &state,
         None,
-        Local::now(),
-        160,
-        false,
+        RenderEnv::plain(160),
     )
     .join("\n");
     assert!(plain_open.contains("$ task add project:my-paper"));
@@ -297,16 +312,16 @@ fn findings_table_today_triage_digest_and_doctor_views_render_cleanly() {
     assert_eq!(strip_ansi(&styled), plain);
 
     let today = render_today_frame(
-        &sample,
-        2,
-        "paper",
-        Some(0),
-        false,
-        None,
-        Local::now(),
-        12,
-        160,
-        false,
+        &TodayView {
+            tasks: &sample,
+            waiting_count: 2,
+            scope: "paper",
+            selected: Some(0),
+            show_project: false,
+            status: None,
+            viewport_rows: 12,
+        },
+        RenderEnv::plain(160),
     )
     .join("\n");
     assert!(today.contains("◆ taskvoice today"));
@@ -314,21 +329,21 @@ fn findings_table_today_triage_digest_and_doctor_views_render_cleanly() {
     assert!(today.contains("#7"));
 
     let triage =
-        render_triage_frame(&sample[0], 0, 3, "paper", None, Local::now(), 160, false).join("\n");
+        render_triage_frame(&sample[0], 0, 3, "paper", None, RenderEnv::plain(160)).join("\n");
     assert!(triage.contains("taskvoice triage"));
     assert!(triage.contains("1/3"));
 
-    let digest = render_digest_markdown(
-        &sample,
-        &sample,
-        1,
-        3,
-        1,
-        "paper",
-        7,
-        "finding",
-        Some("Good progress on ablation runs."),
-    );
+    let digest = render_digest_markdown(&DigestReport {
+        completed: &sample,
+        findings: &sample,
+        active_count: 1,
+        ready_count: 3,
+        stale_count: 1,
+        scope: "paper",
+        since_days: 7,
+        finding_tag: "finding",
+        summary: Some("Good progress on ablation runs."),
+    });
     assert!(digest.contains("# Digest — paper (last 7d)"));
     assert!(digest.contains("Good progress on ablation runs."));
     assert!(digest.contains("git: main@abc1234"));
@@ -378,16 +393,16 @@ fn today_plain_renders_15_rows_review_resets_skip_and_digest_sanitizes_summary()
 
     // The plain render (`selected: None`) does not panic on more than 12 tasks and shows all 15.
     let plain = render_today_frame(
-        &tasks,
-        1,
-        "paper",
-        None,
-        false,
-        None,
-        Local::now(),
-        12,
-        80,
-        false,
+        &TodayView {
+            tasks: &tasks,
+            waiting_count: 1,
+            scope: "paper",
+            selected: None,
+            show_project: false,
+            status: None,
+            viewport_rows: 12,
+        },
+        RenderEnv::plain(80),
     )
     .join("\n");
     for n in 1..=15 {
@@ -404,17 +419,17 @@ fn today_plain_renders_15_rows_review_resets_skip_and_digest_sanitizes_summary()
     assert_eq!(rv.skipped, vec![false, false, false]);
 
     // `render_digest_markdown` strips ANSI control escapes from LLM summary while keeping newlines.
-    let digest = render_digest_markdown(
-        &[],
-        &[],
-        0,
-        0,
-        0,
-        "paper",
-        7,
-        "finding",
-        Some("- \x1b[31mRed bullet\x1b[0m\n- Second bullet"),
-    );
+    let digest = render_digest_markdown(&DigestReport {
+        completed: &[],
+        findings: &[],
+        active_count: 0,
+        ready_count: 0,
+        stale_count: 0,
+        scope: "paper",
+        since_days: 7,
+        finding_tag: "finding",
+        summary: Some("- \x1b[31mRed bullet\x1b[0m\n- Second bullet"),
+    });
     assert!(!digest.contains('\x1b'));
     assert!(digest.contains("- Red bullet\n- Second bullet"));
 }
@@ -480,16 +495,21 @@ fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
     for selected in [15, 14, 8, 0] {
         let task = &tasks[selected];
         let today = render_today_selection(
-            &tasks,
-            0,
-            "paper",
-            Some(selected),
-            true,
-            Some(&question),
-            Local::now(),
-            today_viewport_rows(24),
-            80,
-            true,
+            &TodayView {
+                tasks: &tasks,
+                waiting_count: 0,
+                scope: "paper",
+                selected: Some(selected),
+                show_project: true,
+                status: Some(&question),
+                viewport_rows: today_viewport_rows(24),
+            },
+            RenderEnv {
+                now: Local::now(),
+                width: 80,
+                color: true,
+                animations: false,
+            },
         );
         let triage = render_triage_selection(
             task,
@@ -497,9 +517,12 @@ fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
             tasks.len(),
             "paper",
             Some(&question),
-            Local::now(),
-            80,
-            true,
+            RenderEnv {
+                now: Local::now(),
+                width: 80,
+                color: true,
+                animations: false,
+            },
         );
         for size in [(80, 24), (40, 8), (24, 6), (50, 20)] {
             let expected = format!("Target {} ", selected + 1);
@@ -542,9 +565,12 @@ fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_command
             Some("repo"),
             state,
             Some("warning"),
-            Local::now(),
-            80,
-            true,
+            RenderEnv {
+                now: Local::now(),
+                width: 80,
+                color: true,
+                animations: false,
+            },
         )
     };
     let frame = render(&state, &items);
@@ -592,13 +618,14 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
             "recording",
             last(render_recording_frame(
                 &meter,
-                Duration::from_secs(3),
-                paused,
+                &RecordingStatus {
+                    elapsed: Duration::from_secs(3),
+                    paused,
+                    stream_warning: None,
+                    confirm_discard: false,
+                },
                 Some("paper"),
-                None,
-                false,
-                width,
-                false,
+                RenderEnv::plain(width),
             )),
             vec!["Enter send", "Esc/q cancel"],
         ));
@@ -616,9 +643,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
                 None,
                 &state,
                 None,
-                Local::now(),
-                width,
-                false,
+                RenderEnv::plain(width),
             )),
             vec!["[Enter] commit", "[Esc/q] cancel"],
         ));
@@ -627,16 +652,16 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
     bars.push((
         "today",
         last(render_today_frame(
-            &tasks,
-            0,
-            "paper",
-            Some(0),
-            false,
-            None,
-            Local::now(),
-            12,
-            width,
-            false,
+            &TodayView {
+                tasks: &tasks,
+                waiting_count: 0,
+                scope: "paper",
+                selected: Some(0),
+                show_project: false,
+                status: None,
+                viewport_rows: 12,
+            },
+            RenderEnv::plain(width),
         )),
         vec!["[d] done", "[q] quit"],
     ));
@@ -648,9 +673,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
             3,
             "paper",
             None,
-            Local::now(),
-            width,
-            false,
+            RenderEnv::plain(width),
         )),
         vec!["[d] done", "[k] keep", "[q] quit"],
     ));
@@ -727,13 +750,14 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
     for width in [40, 60, 80, 120] {
         let recording = render_recording_frame(
             &meter,
-            Duration::from_secs(30),
-            false,
+            &RecordingStatus {
+                elapsed: Duration::from_secs(30),
+                paused: false,
+                stream_warning: None,
+                confirm_discard: true,
+            },
             None,
-            None,
-            true,
-            width,
-            false,
+            RenderEnv::plain(width),
         );
         let notice = recording.last().unwrap();
         assert!(
@@ -752,9 +776,7 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
             None,
             &state,
             None,
-            Local::now(),
-            width,
-            false,
+            RenderEnv::plain(width),
         );
         let notice = review.last().unwrap();
         assert!(
@@ -766,13 +788,14 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
     }
     let wide = render_recording_frame(
         &meter,
-        Duration::from_secs(30),
-        false,
+        &RecordingStatus {
+            elapsed: Duration::from_secs(30),
+            paused: false,
+            stream_warning: None,
+            confirm_discard: true,
+        },
         None,
-        None,
-        true,
-        120,
-        false,
+        RenderEnv::plain(120),
     );
     assert_eq!(
         wide.last().unwrap(),
@@ -824,16 +847,16 @@ fn layout_follows_the_terminal_size() {
     let tasks: Vec<TwTask> = (1..=60).map(stale_task).collect();
     for rows in [10, 24, 50] {
         let frame = render_today_frame(
-            &tasks,
-            0,
-            "paper",
-            Some(0),
-            false,
-            Some(&StatusMessage::information("✓ completed Task number 0")),
-            Local::now(),
-            today_viewport_rows(rows),
-            80,
-            false,
+            &TodayView {
+                tasks: &tasks,
+                waiting_count: 0,
+                scope: "paper",
+                selected: Some(0),
+                show_project: false,
+                status: Some(&StatusMessage::information("✓ completed Task number 0")),
+                viewport_rows: today_viewport_rows(rows),
+            },
+            RenderEnv::plain(80),
         );
         let shown = frame
             .iter()
@@ -1033,9 +1056,7 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
         None,
         &state,
         None,
-        Local::now(),
-        100,
-        false,
+        RenderEnv::plain(100),
     );
     let joined = frame.join("\n");
 

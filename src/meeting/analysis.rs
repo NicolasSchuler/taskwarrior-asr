@@ -23,7 +23,7 @@ use crate::perf::{RunMetrics, record_perf};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::render_permanent_receipt;
+use crate::ui::views::{Progress, RenderEnv, render_permanent_receipt};
 use crate::ui::{TerminalGuard, style};
 use anyhow::Context;
 use chrono::{Local, Utc};
@@ -116,13 +116,10 @@ impl SummaryRun<'_> {
         let mut tick = 0usize;
 
         let initial = render_meeting_summarizing_frame(
-            0,
+            Progress::start(&cfg.llm.model),
             word_count,
-            &cfg.llm.model,
-            Duration::ZERO,
             repo_badge.as_deref(),
-            ui.color,
-            ui.animations,
+            RenderEnv::current(ui),
         );
         let _ = renderer.render(&initial);
 
@@ -181,15 +178,7 @@ impl SummaryRun<'_> {
                     }
                     if ui.animations {
                         tick = tick.wrapping_add(1);
-                        let frame = render_meeting_summarizing_frame(
-                            tick,
-                            word_count,
-                            &cfg.llm.model,
-                            started.elapsed(),
-                            repo_badge.as_deref(),
-                            ui.color,
-                            true,
-                        );
+                        let frame = render_meeting_summarizing_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, word_count, repo_badge.as_deref(), RenderEnv::current(ui));
                         let _ = renderer.render(&frame);
                     }
                 }

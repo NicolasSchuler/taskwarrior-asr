@@ -19,7 +19,8 @@ use crate::tty;
 use crate::ui::input::{drain_pending_key_events, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    Severity, StatusMessage, render_today_selection, render_triage_selection, today_viewport_rows,
+    RenderEnv, Severity, StatusMessage, TodayView, render_today_selection, render_triage_selection,
+    today_viewport_rows,
 };
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style};
 
@@ -344,16 +345,16 @@ fn interact_loop(
         let (cols, rows) = ui.current_size();
         let frame = match view {
             View::Today { waiting, all } => render_today_selection(
-                &tasks,
-                waiting,
-                label,
-                Some(selected),
-                all,
-                status.as_ref(),
-                Local::now(),
-                today_viewport_rows(rows),
-                cols,
-                ui.color,
+                &TodayView {
+                    tasks: &tasks,
+                    waiting_count: waiting,
+                    scope: label,
+                    selected: Some(selected),
+                    show_project: all,
+                    status: status.as_ref(),
+                    viewport_rows: today_viewport_rows(rows),
+                },
+                RenderEnv::new(ui, cols),
             ),
             View::Triage if selected == tasks.len() => break,
             View::Triage => render_triage_selection(
@@ -362,9 +363,7 @@ fn interact_loop(
                 tasks.len(),
                 label,
                 status.as_ref(),
-                Local::now(),
-                cols,
-                ui.color,
+                RenderEnv::new(ui, cols),
             ),
         };
         renderer.render_selection(&frame)?;

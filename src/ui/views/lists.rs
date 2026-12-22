@@ -1,8 +1,7 @@
 //! The task lists: the `findings` table, the interactive `today` and `triage` views with their
 //! status line, and the `digest` report.
 
-use chrono::{DateTime, Local};
-
+use super::RenderEnv;
 use super::hints::{ESSENTIAL, KeyHint, fit_key_hints};
 use super::text::{highlight_matches, plain, viewport_window};
 use crate::taskwarrior::{TwTask, format_due_pill, short_id};
@@ -148,50 +147,40 @@ pub fn render_status_line(msg: &StatusMessage, color: bool) -> String {
     format!("  {styled}")
 }
 
+/// What the Today view lists: the ready tasks in their order, how many more are waiting, the
+/// scope label, the selected row (none for the static list), whether rows name their project,
+/// the status line, and how many task rows fit.
+#[derive(Debug, Clone, Copy)]
+pub struct TodayView<'a> {
+    pub tasks: &'a [TwTask],
+    pub waiting_count: usize,
+    pub scope: &'a str,
+    pub selected: Option<usize>,
+    pub show_project: bool,
+    pub status: Option<&'a StatusMessage>,
+    pub viewport_rows: usize,
+}
+
 /// The daily focus view for `taskvoice today` / `taskvoice focus`. With a selection it
-/// shows at most `viewport_rows` tasks around it and a key-hint bar fitting `width` columns.
-#[allow(clippy::too_many_arguments)]
-pub fn render_today_frame(
-    tasks: &[TwTask],
-    waiting_count: usize,
-    scope: &str,
-    selected: Option<usize>,
-    show_project: bool,
-    status_msg: Option<&StatusMessage>,
-    now: DateTime<Local>,
-    viewport_rows: usize,
-    width: usize,
-    color: bool,
-) -> Vec<String> {
-    render_today_selection(
+/// shows at most `viewport_rows` tasks around it and a key-hint bar fitting `env.width` columns.
+pub fn render_today_frame(view: &TodayView<'_>, env: RenderEnv) -> Vec<String> {
+    render_today_selection(view, env).lines
+}
+
+/// The Today frame with explicit card boundaries for the interactive renderer.
+pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> SelectionFrame {
+    let TodayView {
         tasks,
         waiting_count,
         scope,
         selected,
         show_project,
-        status_msg,
-        now,
+        status: status_msg,
         viewport_rows,
-        width,
-        color,
-    )
-    .lines
-}
-
-/// The Today frame with explicit card boundaries for the interactive renderer.
-#[allow(clippy::too_many_arguments)]
-pub fn render_today_selection(
-    tasks: &[TwTask],
-    waiting_count: usize,
-    scope: &str,
-    selected: Option<usize>,
-    show_project: bool,
-    status_msg: Option<&StatusMessage>,
-    now: DateTime<Local>,
-    viewport_rows: usize,
-    width: usize,
-    color: bool,
-) -> SelectionFrame {
+    } = *view;
+    let RenderEnv {
+        now, width, color, ..
+    } = env;
     let mut lines = Vec::new();
     let safe_scope = sanitize_display_text(scope);
     let active_count = tasks.iter().filter(|t| t.is_active()).count();
@@ -340,9 +329,8 @@ pub fn render_today_selection(
     }
 }
 
-/// The one-task-at-a-time view for `taskvoice triage`, with a key-hint bar
-/// fitting `width` columns.
-#[allow(clippy::too_many_arguments)]
+/// The one-task-at-a-time view for `taskvoice triage` (task `index` of `total`), with a
+/// key-hint bar fitting `env.width` columns.
 #[cfg(test)]
 pub fn render_triage_frame(
     task: &TwTask,
@@ -350,25 +338,23 @@ pub fn render_triage_frame(
     total: usize,
     scope: &str,
     status_msg: Option<&StatusMessage>,
-    now: DateTime<Local>,
-    width: usize,
-    color: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
-    render_triage_selection(task, index, total, scope, status_msg, now, width, color).lines
+    render_triage_selection(task, index, total, scope, status_msg, env).lines
 }
 
 /// The Triage frame with explicit card boundaries for the interactive renderer.
-#[allow(clippy::too_many_arguments)]
 pub fn render_triage_selection(
     task: &TwTask,
     index: usize,
     total: usize,
     scope: &str,
     status_msg: Option<&StatusMessage>,
-    now: DateTime<Local>,
-    width: usize,
-    color: bool,
+    env: RenderEnv,
 ) -> SelectionFrame {
+    let RenderEnv {
+        now, width, color, ..
+    } = env;
     let mut lines = Vec::new();
     let safe_scope = sanitize_display_text(scope);
     lines.push(format!(
@@ -461,20 +447,34 @@ pub fn render_triage_selection(
     }
 }
 
-/// Render the `taskvoice digest` report in Markdown: what was completed and found in the last
-/// `since_days` days, the open-task counts, and the LLM `summary` when there is one.
-#[allow(clippy::too_many_arguments)]
-pub fn render_digest_markdown(
-    completed: &[TwTask],
-    findings: &[TwTask],
-    active_count: usize,
-    ready_count: usize,
-    stale_count: usize,
-    scope: &str,
-    since_days: u64,
-    finding_tag: &str,
-    summary: Option<&str>,
-) -> String {
+/// What the `taskvoice digest` report covers: the tasks completed and the findings logged in
+/// the last `since_days` days, the open-task counts, and the LLM `summary` when there is one.
+#[derive(Debug, Clone, Copy)]
+pub struct DigestReport<'a> {
+    pub completed: &'a [TwTask],
+    pub findings: &'a [TwTask],
+    pub active_count: usize,
+    pub ready_count: usize,
+    pub stale_count: usize,
+    pub scope: &'a str,
+    pub since_days: u64,
+    pub finding_tag: &'a str,
+    pub summary: Option<&'a str>,
+}
+
+/// Render the `taskvoice digest` report in Markdown.
+pub fn render_digest_markdown(report: &DigestReport<'_>) -> String {
+    let DigestReport {
+        completed,
+        findings,
+        active_count,
+        ready_count,
+        stale_count,
+        scope,
+        since_days,
+        finding_tag,
+        summary,
+    } = *report;
     let safe_scope = sanitize_display_text(scope);
     let mut out = Vec::new();
     out.push(format!("# Digest — {safe_scope} (last {since_days}d)"));

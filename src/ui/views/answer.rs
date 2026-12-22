@@ -1,20 +1,24 @@
 //! `taskvoice ask`: the thinking spinner and the lightly styled Markdown answer.
 
-use std::time::Duration;
-
 use super::text::{spinner_glyph, truncate_chars};
+use super::{Progress, RenderEnv};
 use crate::ui::{sanitize_display_text, style};
 
 /// Render the `taskvoice ask` thinking spinner.
 pub fn render_thinking_frame(
-    tick: usize,
+    progress: Progress<'_>,
     question: &str,
-    model: &str,
-    elapsed: Duration,
     scope: &str,
-    color: bool,
-    animations: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
+    let Progress {
+        tick,
+        model,
+        elapsed,
+    } = progress;
+    let RenderEnv {
+        color, animations, ..
+    } = env;
     let spin = style::cyan_bold(color, spinner_glyph(tick, animations));
     let secs = format!("{:.1}s", elapsed.as_secs_f64());
     let safe_q = sanitize_display_text(question);

@@ -77,6 +77,7 @@ use crate::state::ensure_private_dir;
 use crate::taskwarrior::{TaskwarriorClient, sanitize_project};
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
+use crate::ui::views::{Progress, RenderEnv};
 use crate::ui::{TerminalGuard, style};
 use presentation::render_meeting_transcribing_frame;
 
@@ -342,14 +343,15 @@ async fn run_meeting_capture_flow(
                                 tick = tick.wrapping_add(1);
                             }
                             let frame = render_meeting_transcribing_frame(
-                                tick,
+                                Progress {
+                                    tick,
+                                    model: asr.model(),
+                                    elapsed: drain_t0.elapsed(),
+                                },
                                 p.chunks_transcribed + p.chunks_silent,
                                 p.chunks_saved.max(1),
-                                asr.model(),
-                                drain_t0.elapsed(),
                                 ctx.badge_label().as_deref(),
-                                ui.color,
-                                ui.animations,
+                                RenderEnv::current(ui),
                             );
                             let _ = renderer.render(&frame);
                             false
