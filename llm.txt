@@ -4,7 +4,7 @@
 
 Taskwarrior stores the tasks. A finding is a searchable note stored as a completed task tagged `+finding` by default. It stays out of the open task list. A capture is one voice or text input. Review is the screen for checking proposals before saving them.
 
-Start with `taskvoice today --plain` or `taskvoice context` in the intended repository. The latter prints ready tasks and recent findings. The Git repository normally selects the default project. A proposal can name its own project, even with `-p` or `--no-project`. Outside a repository, CLI listings can include all projects. Taskwarrior's active context filter is ignored.
+Start with `taskvoice today --plain` or `taskvoice context` in the intended repository. The latter prints ready tasks and recent findings. The Git repository normally selects the default project. A proposal can name its own project, even with `-p` or `--no-project`. Outside a repository, CLI listings can include all projects. Taskwarrior's active context filter is ignored. A repository's `.taskvoice.toml` instructions and vocabulary reach the models only after the user approves them with `taskvoice trust`.
 
 `taskvoice mcp` starts the MCP server. Use `get_project_context` with an explicit `cwd` for a repository. A supplied `cwd` bypasses a pinned project default. Clients can request other projects. Check scope and prefer UUIDs for existing tasks. Consult `tools/list` for current tool arguments and `taskvoice COMMAND --help` for CLI flags.
 

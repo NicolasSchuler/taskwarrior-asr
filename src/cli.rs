@@ -101,6 +101,16 @@ Examples:
 
 `set` and `unset` change only that setting and keep the file's comments.";
 
+const TRUST_EXAMPLES: &str = "\
+Examples:
+  taskvoice trust                    Show this repository's text for your models and approve it
+  taskvoice trust ~/src/paper        The same for another repository
+  taskvoice trust --list             Every decision, and whether the text changed since
+  taskvoice trust --revoke           Stop sending it; interactive captures ask again
+
+Only `instructions` and `vocabulary` need approval: they are sent to your models. `project`,
+`tags` and the other settings in `.taskvoice.toml` apply without it.";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "taskvoice",
@@ -119,6 +129,7 @@ pub struct Cli {
     // `toggle::capture_worker_command` (`src/toggle.rs`), or the worker silently ignores it.
     /// Never ask: commit proposed items without review, drop or delete without confirmation
     /// (`retry --drop`, `meeting delete`), and let `done` fail on an ambiguous match instead of prompting.
+    /// A capture leaves out repository text you have not approved; `trust --yes` approves it.
     #[arg(short = 'y', long, global = true, help_heading = GLOBAL)]
     pub yes: bool,
 
@@ -206,6 +217,10 @@ pub enum Command {
     /// Show or change settings in the config file, or print the example file.
     #[command(after_help = CONFIG_EXAMPLES)]
     Config(ConfigArgs),
+
+    /// Approve, list or revoke the text a repository's `.taskvoice.toml` sends to your models.
+    #[command(after_help = TRUST_EXAMPLES)]
+    Trust(TrustArgs),
 
     /// Record a capture from the microphone, review it and commit it to Taskwarrior (the
     /// default command).
@@ -650,6 +665,22 @@ pub struct DoctorArgs {
     pub skip_mic: bool,
 }
 
+#[derive(Debug, Args, Default)]
+pub struct TrustArgs {
+    /// The repository, a folder in it, or its `.taskvoice.toml`; defaults to the repository you
+    /// are in.
+    #[arg(value_name = "PATH", conflicts_with = "list")]
+    pub path: Option<PathBuf>,
+
+    /// List every approval and refusal, and whether the text changed since.
+    #[arg(long, conflicts_with = "revoke")]
+    pub list: bool,
+
+    /// Forget the decision: the text is no longer sent, and interactive captures ask again.
+    #[arg(long)]
+    pub revoke: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct ConfigArgs {
     #[command(subcommand)]
@@ -1020,6 +1051,25 @@ impl Cli {
         }
 
         None
+    }
+}
+
+impl Cli {
+    /// Whether this command sends a repository's `.taskvoice.toml` text (`instructions`,
+    /// `vocabulary`) to a model, so its approval matters: captures, questions, retries, meetings
+    /// and the hotkey worker. `toggle` itself only starts and stops the worker.
+    pub(crate) fn sends_repository_text(&self) -> bool {
+        match &self.command {
+            None
+            | Some(
+                Command::Record(_) | Command::Text(_) | Command::Ask(_) | Command::CaptureWorker(_),
+            ) => true,
+            Some(Command::Meeting(args)) => {
+                matches!(args.action, None | Some(MeetingCommand::Reprocess(_)))
+            }
+            Some(Command::Retry(args)) => !args.list && !args.drop,
+            Some(_) => false,
+        }
     }
 }
 

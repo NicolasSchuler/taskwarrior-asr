@@ -1,26 +1,36 @@
-//! `taskvoice config`: show and change settings in the config file without the setup wizard.
+//! The settings commands: `taskvoice config` and `taskvoice trust`, plus the approval prompt and
+//! notice for repository text that captures use.
 //!
-//! `set`, `unset` and `edit` write through [`ConfigDocument`], so they change only the settings
-//! involved and keep the file's comments, order and unknown keys; a new file is created with
-//! owner-only permissions. `get` shows the values in effect (environment overrides included) and
-//! never prints an API key, a key pasted into `api_key_env`, or credentials in an address. These
-//! commands run before the configuration is loaded, so they also work while the file is broken.
+//! `config set`, `unset` and `edit` write through [`ConfigDocument`], so they change only the
+//! settings involved and keep the file's comments, order and unknown keys; a new file is created
+//! with owner-only permissions. `config get` shows the values in effect (environment overrides
+//! included) and never prints an API key, a key pasted into `api_key_env`, or credentials in an
+//! address. `config` and `trust` run before the configuration is loaded, so they also work while
+//! the file is broken.
+//!
+//! `trust` records the user's decision about a repository's `.taskvoice.toml` text for models
+//! (see [`crate::context`]); [`confirm_repository_text`] asks for it before an interactive
+//! capture, and [`report_withheld_repository_text`] says once per run what was left out.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 use anyhow::{Context, bail};
 use serde_json::json;
 
-use crate::cli::{Cli, ConfigCommand};
+use crate::cli::{Cli, Command, ConfigCommand, TrustArgs};
 use crate::config::{
     CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
     check_setting_name, clear_keys_of_moved_servers, default_config_path, display_path,
-    looks_like_literal_secret, setting_env_var,
+    looks_like_literal_secret, setting_env_var, state_dir,
 };
-use crate::split_editor_command;
+use crate::context::{
+    REPO_SETTINGS_FILE, RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions,
+    detect_git_root, repo_trust, revoke, take_withheld,
+};
 use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::{ConfirmationRequired, split_editor_command, worker_log};
 
 /// Run `taskvoice config <action>` on the file named by `--config` / `TASKVOICE_CONFIG`, else
 /// the default config file.
@@ -332,4 +342,370 @@ fn edit_config_file(path: &Path, ui: UiContext) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Run `taskvoice trust`.
+pub fn run_trust_command(args: &TrustArgs, cli: &Cli, ui: UiContext) -> anyhow::Result<()> {
+    let state = state_dir()?;
+    if args.list {
+        return list_decisions(&state, cli, ui);
+    }
+    let start = match &args.path {
+        Some(path) => path.clone(),
+        None => std::env::current_dir().context("could not read the current folder")?,
+    };
+    let root = repository_root(&start)?;
+    let mut out = io::stdout().lock();
+    if args.revoke {
+        let file = root.join(REPO_SETTINGS_FILE);
+        let file = file.canonicalize().unwrap_or(file);
+        let removed = revoke(&state, &file)?;
+        if cli.json {
+            writeln!(out, "{}", json!({"file": file, "revoked": removed}))?;
+        } else if removed {
+            writeln!(
+                out,
+                "{} Revoked: captures leave out the text from {}, and interactive ones ask again",
+                style::green(ui.stdout_color, "✓"),
+                display_path(&file)
+            )?;
+        } else {
+            writeln!(
+                out,
+                "There was no decision about {}; nothing changed",
+                display_path(&file)
+            )?;
+        }
+        return Ok(());
+    }
+    let Some(trust) = repo_trust(&root, &state).map_err(anyhow::Error::msg)? else {
+        let file = root.join(REPO_SETTINGS_FILE);
+        if cli.json {
+            writeln!(
+                out,
+                "{}",
+                json!({"file": file, "status": "nothing_to_approve"})
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{} has no instructions or vocabulary: nothing to approve",
+                display_path(&file)
+            )?;
+        }
+        return Ok(());
+    };
+    acknowledge(&trust.file);
+    if trust.status == TrustStatus::Approved {
+        if cli.json {
+            writeln!(out, "{}", trust_json(&trust, Some(TrustDecision::Approved)))?;
+        } else {
+            writeln!(
+                out,
+                "{} The text from {} is already approved; `taskvoice trust --revoke` withdraws it",
+                style::green(ui.stdout_color, "✓"),
+                display_path(&trust.file)
+            )?;
+        }
+        return Ok(());
+    }
+    let decision = if cli.yes {
+        if !cli.json {
+            write!(out, "{}", describe_repository_text(&trust, ui))?;
+        }
+        Some(TrustDecision::Approved)
+    } else if ui.can_prompt && !cli.json {
+        ask_to_send(&trust, ui, &mut out)?
+    } else {
+        return Err(ConfirmationRequired(format!(
+            "approving the text from {} needs a terminal to show it and ask, or --yes to approve it without asking",
+            display_path(&trust.file)
+        ))
+        .into());
+    };
+    if let Some(decision) = decision {
+        decide(&state, &trust, decision)?;
+    }
+    if cli.json {
+        writeln!(out, "{}", trust_json(&trust, decision))?;
+    } else {
+        writeln!(out, "{}", decision_receipt(&trust, decision, ui))?;
+    }
+    Ok(())
+}
+
+/// The repository `start` is in (or the folder holding `start` when it names a file): its Git
+/// root, else the folder itself when it holds a `.taskvoice.toml`.
+fn repository_root(start: &Path) -> anyhow::Result<PathBuf> {
+    let dir = if start.is_dir() {
+        start
+    } else {
+        start
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    };
+    if !dir.is_dir() {
+        bail!("{} does not exist", display_path(start));
+    }
+    if let Some(root) = detect_git_root(dir) {
+        return Ok(root);
+    }
+    if dir.join(REPO_SETTINGS_FILE).is_file() {
+        return Ok(dir.to_path_buf());
+    }
+    bail!(
+        "{} is not in a Git repository; give the folder of the repository whose {REPO_SETTINGS_FILE} you mean",
+        display_path(dir)
+    )
+}
+
+fn trust_json(trust: &RepoTrust, decision: Option<TrustDecision>) -> serde_json::Value {
+    json!({
+        "file": trust.file,
+        "decision": decision,
+        "instructions": trust.text.instructions,
+        "vocabulary": trust.text.vocabulary,
+    })
+}
+
+fn list_decisions(state: &Path, cli: &Cli, ui: UiContext) -> anyhow::Result<()> {
+    let rows: Vec<_> = decisions(state)
+        .into_iter()
+        .map(|entry| {
+            let now = entry.path.parent().map(|root| repo_trust(root, state));
+            let current = match now {
+                Some(Ok(Some(trust))) if trust.text.digest() == entry.sha256 => "unchanged",
+                Some(Ok(Some(_))) => "changed",
+                Some(Ok(None)) if entry.path.is_file() => "no_text",
+                Some(Err(_)) => "unreadable",
+                _ => "missing",
+            };
+            (entry, current)
+        })
+        .collect();
+    let mut out = io::stdout().lock();
+    if cli.json {
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|(entry, current)| {
+                json!({
+                    "file": entry.path,
+                    "decision": entry.decision,
+                    "decided_at": entry.decided_at,
+                    "current": current,
+                })
+            })
+            .collect();
+        writeln!(out, "{}", serde_json::to_string_pretty(&shown)?)?;
+        return Ok(());
+    }
+    if rows.is_empty() {
+        writeln!(
+            out,
+            "No decisions yet. Captures ask (or tell you) when a repository's {REPO_SETTINGS_FILE} has text for your models."
+        )?;
+        return Ok(());
+    }
+    for (entry, current) in &rows {
+        let decision = match entry.decision {
+            TrustDecision::Approved => style::green(ui.stdout_color, "approved"),
+            TrustDecision::Declined => style::amber(ui.stdout_color, "declined"),
+        };
+        let note = match *current {
+            "unchanged" => "",
+            "changed" => "  (text changed since: not used until you decide again)",
+            "no_text" => "  (no instructions or vocabulary any more)",
+            "unreadable" => "  (the file does not load)",
+            _ => "  (file is gone)",
+        };
+        writeln!(
+            out,
+            "{decision}  {}  {}{note}",
+            entry.decided_at.format("%Y-%m-%d"),
+            sanitize_display_text(&display_path(&entry.path))
+        )?;
+    }
+    Ok(())
+}
+
+/// The text `trust` would send, as the user approves it: every line, sanitized.
+fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
+    let file = sanitize_display_text(&display_path(&trust.file));
+    let mut text = match trust.status {
+        TrustStatus::Changed => format!(
+            "The text in {file} for your models changed since you last decided on it. It is now:\n"
+        ),
+        _ => format!("{file} adds this text to what taskvoice sends to your models:\n"),
+    };
+    if let Some(instructions) = &trust.text.instructions {
+        text.push_str("  instructions, for the language model:\n");
+        for line in instructions.lines() {
+            text.push_str(&format!(
+                "    {} {}\n",
+                style::dim(ui.color, "│"),
+                sanitize_display_text(line)
+            ));
+        }
+    }
+    if !trust.text.vocabulary.is_empty() {
+        let terms: Vec<String> = trust
+            .text
+            .vocabulary
+            .iter()
+            .map(|term| sanitize_display_text(term))
+            .collect();
+        text.push_str("  vocabulary, for speech-to-text and the language model:\n");
+        text.push_str(&format!("    {}\n", terms.join(", ")));
+    }
+    text.push_str(
+        "A repository's text can steer how your captures become tasks: approve it only if you trust the repository.\n",
+    );
+    text
+}
+
+/// Show the text and ask; `None` when the prompt ended without an answer (end of input or a
+/// termination signal). Anything but yes declines.
+fn ask_to_send(
+    trust: &RepoTrust,
+    ui: UiContext,
+    out: &mut dyn Write,
+) -> anyhow::Result<Option<TrustDecision>> {
+    write!(
+        out,
+        "{}Send it with captures in this repository? [y/N] ",
+        describe_repository_text(trust, ui)
+    )?;
+    out.flush()?;
+    let answer = crate::prompt::read_prompt_line()?;
+    if answer.is_empty() {
+        writeln!(out)?;
+        return Ok(None);
+    }
+    Ok(Some(
+        if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            TrustDecision::Approved
+        } else {
+            TrustDecision::Declined
+        },
+    ))
+}
+
+fn decision_receipt(trust: &RepoTrust, decision: Option<TrustDecision>, ui: UiContext) -> String {
+    let repo = shell_arg(&trust.repo_root);
+    match decision {
+        Some(TrustDecision::Approved) => format!(
+            "{} Approved: captures in this repository send this text; `taskvoice trust --revoke {repo}` withdraws it",
+            style::green(ui.color, "✓")
+        ),
+        Some(TrustDecision::Declined) => format!(
+            "Declined: captures in this repository leave this text out without asking again; `taskvoice trust {repo}` approves it later"
+        ),
+        None => "Not decided: this text is left out".to_string(),
+    }
+}
+
+/// `path` as one shell word for a command line to copy: `~/…` when that needs no quoting, else
+/// the full path in single quotes.
+fn shell_arg(path: &Path) -> String {
+    let shown = display_path(path);
+    let plain = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-~+@%,:=".contains(c))
+    };
+    if plain(&shown) {
+        return shown;
+    }
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+/// Ask about the repository text before an interactive capture in the current repository starts,
+/// once per text: approve sends it from now on, decline leaves it out without asking again, and
+/// no answer leaves it out of this run only. Non-interactive runs never ask; they get the notice
+/// from [`report_withheld_repository_text`]. Retries and reprocessed meetings run in the
+/// repository they were captured in, so they are reported, not asked about.
+pub(crate) fn confirm_repository_text(
+    cfg: &Config,
+    cli: &Cli,
+    cwd: &Path,
+    state: &Path,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let asks = match &cli.command {
+        None | Some(Command::Record(_) | Command::Text(_) | Command::Ask(_)) => true,
+        Some(Command::Meeting(args)) => args.action.is_none(),
+        _ => false,
+    };
+    if !asks || !cfg.behavior.auto_detect_repo || !ui.can_prompt || cli.yes || cli.json {
+        return Ok(());
+    }
+    // Most folders have no settings file at all: skip the `git` call for them.
+    if !cwd
+        .ancestors()
+        .any(|dir| dir.join(REPO_SETTINGS_FILE).is_file())
+    {
+        return Ok(());
+    }
+    let Some(root) = detect_git_root(cwd) else {
+        return Ok(());
+    };
+    // A file that does not load is reported by the capture itself.
+    let Ok(Some(trust)) = repo_trust(&root, state) else {
+        return Ok(());
+    };
+    if !matches!(trust.status, TrustStatus::Undecided | TrustStatus::Changed) {
+        return Ok(());
+    }
+    acknowledge(&trust.file);
+    let mut err = io::stderr().lock();
+    let decision = ask_to_send(&trust, ui, &mut err)?;
+    if let Some(decision) = decision {
+        decide(state, &trust, decision)?;
+    }
+    writeln!(err, "{}", decision_receipt(&trust, decision, ui))?;
+    Ok(())
+}
+
+/// The notice for text left out because it is not approved, naming the command that approves it.
+pub(crate) fn withheld_notice(trust: &RepoTrust) -> String {
+    let file = display_path(&trust.file);
+    let reason = match trust.status {
+        TrustStatus::Changed => "which changed since you last decided on it",
+        _ => "which you have not approved",
+    };
+    format!(
+        "Not sent to your models: the {} from {file}, {reason}. To review and approve it, run `taskvoice trust {}`",
+        trust.text.parts(),
+        shell_arg(&trust.repo_root)
+    )
+}
+
+/// Say once what this run left out: on stderr (also with `--json`, whose stdout stays clean),
+/// or in the worker log for the hotkey worker.
+pub(crate) fn report_withheld_repository_text(cli: &Cli, state: &Path, ui: UiContext) {
+    let withheld = take_withheld();
+    if withheld.is_empty() {
+        return;
+    }
+    if matches!(cli.command, Some(Command::CaptureWorker(_))) {
+        let log = worker_log::WorkerLog::new(state);
+        for trust in &withheld {
+            log.info(&withheld_notice(trust));
+        }
+        return;
+    }
+    let eol = if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut err = io::stderr().lock();
+    for trust in &withheld {
+        let _ = write!(
+            err,
+            "{} {}{eol}",
+            style::amber(ui.color, "⚠"),
+            sanitize_display_text(&withheld_notice(trust))
+        );
+    }
 }

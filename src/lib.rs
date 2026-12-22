@@ -198,10 +198,20 @@ pub async fn run_with_start_and_notify(
         let _signals = install_termination_watcher();
         return init::run_init(cli.config.as_deref(), ui.stdout_color);
     }
-    // `taskvoice config` also runs before loading, so it can repair a file that does not load.
+    // `taskvoice config` also runs before loading, so it can repair a file that does not load;
+    // `taskvoice trust` does not depend on the config either.
     if let Some(Command::Config(args)) = &cli.command {
         let ui = UiContext::detect(cli.plain, cli.json, false);
         return settings::run_config_command(&args.action, &cli, ui);
+    }
+    if let Some(Command::Trust(args)) = &cli.command {
+        let ui = UiContext::detect(cli.plain, cli.json, false);
+        let _signals = install_termination_watcher();
+        let result = settings::run_trust_command(args, &cli, ui);
+        return match termination_signal() {
+            Some(signal) if result.is_ok() => bail!("stopped by {signal}"),
+            _ => result,
+        };
     }
 
     let loaded = Config::load(cli.config.as_deref())?;
@@ -221,6 +231,10 @@ pub async fn run_with_start_and_notify(
     } else {
         None
     };
+    settings::confirm_repository_text(&cfg, &cli, &cwd, &state, ui)?;
+    if termination_requested() {
+        return Err(stopped_by_signal_error());
+    }
 
     let request = CaptureRequest {
         cfg: &cfg,
@@ -340,20 +354,27 @@ pub async fn run_with_start_and_notify(
         }
         Some(Command::Mcp) => {
             let tw = TaskwarriorClient::default();
-            let server = McpServer::new(cfg, state, cwd, cli.project.clone(), tw);
+            let server = McpServer::new(cfg, state.clone(), cwd, cli.project.clone(), tw);
             if let Some(rx) = sigterm_rx {
                 server.run_stdio_with_shutdown(rx).await
             } else {
                 server.run_stdio().await
             }
         }
-        Some(Command::Init | Command::Config(_)) => unreachable!("handled before Config::load"),
+        Some(Command::Init | Command::Config(_) | Command::Trust(_)) => {
+            unreachable!("handled before Config::load")
+        }
         Some(Command::Doctor(args)) => {
             // The repository's `.taskvoice.toml` warning joins the config warnings in the
             // configuration row (and is not printed on its own).
             let ctx = resolve_context(&cfg, &cwd, &state, cli.project.as_deref(), false, false);
             let mut config_warnings = loaded.warnings.clone();
             config_warnings.extend(ctx.config_warning);
+            config_warnings.extend(
+                context::take_withheld()
+                    .iter()
+                    .map(settings::withheld_notice),
+            );
             let (skip_mic_env, skip_mic_warning) =
                 doctor_skip_mic_env(env::var(DOCTOR_SKIP_MIC_ENV).ok().as_deref());
             config_warnings.extend(skip_mic_warning);
@@ -385,6 +406,10 @@ pub async fn run_with_start_and_notify(
         }
     };
 
+    if cli.sends_repository_text() {
+        settings::report_withheld_repository_text(&cli, &state, ui);
+    }
+
     // A command stopped by a signal did not finish what it was asked to do. `mcp` is the
     // exception (SIGTERM is normal shutdown), and commands that already completed their work and
     // delivered output are not turned into failures if a signal arrives during overlay pause.
@@ -400,10 +425,6 @@ pub async fn run_with_start_and_notify(
     }
 }
 
-/// Show the warnings from loading the config once per invocation, on stderr, except where
-/// stderr output does harm: JSON output, `status --oneline` (a shell hook that runs on every
-/// directory change) and the hotkey worker, whose stderr goes nowhere and which writes them to
-/// its log instead; and except for `doctor`, which shows them in its configuration row.
 /// Skips the microphone check in `taskvoice doctor` like `--skip-mic`.
 const DOCTOR_SKIP_MIC_ENV: &str = "TASKVOICE_DOCTOR_SKIP_MIC";
 
@@ -426,6 +447,10 @@ fn doctor_skip_mic_env(raw: Option<&str>) -> (bool, Option<String>) {
     }
 }
 
+/// Show the warnings from loading the config once per invocation, on stderr, except where
+/// stderr output does harm: JSON output, `status --oneline` (a shell hook that runs on every
+/// directory change) and the hotkey worker, whose stderr goes nowhere and which writes them to
+/// its log instead; and except for `doctor`, which shows them in its configuration row.
 fn report_config_warnings(warnings: &[String], cli: &Cli, state_dir: &Path, ui: UiContext) {
     if warnings.is_empty() {
         return;

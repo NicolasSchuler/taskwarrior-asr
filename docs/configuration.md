@@ -117,7 +117,7 @@ api_key_env = "OPENAI_API_KEY"
 Instructions steer the LLM pass that structures a capture or summarizes a meeting. They do not affect `ask` or `digest --summarize`. They come from three places, merged in this order with duplicates removed.
 
 1. `llm.instructions` in the config file, for every capture and meeting.
-2. `instructions` in a repository's `.taskvoice.toml`, for that repository. See [Per-repository settings](projects.md#per-repository-settings).
+2. `instructions` in a repository's `.taskvoice.toml`, for that repository, once you approve them. See [Approve text for your models](projects.md#approve-text-for-your-models).
 3. `-i TEXT` or `--instructions TEXT`, for one run.
 
 ```toml

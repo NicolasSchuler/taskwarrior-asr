@@ -349,3 +349,87 @@ fn shrinking_the_terminal_prevents_completing_a_hidden_task() {
     assert!(term.wait_exit().success());
     assert_eq!(env.export()[0]["status"], "pending");
 }
+
+/// An interactive capture asks once about the repository's text for models: a yes sends it, a no
+/// leaves it out and is remembered, so neither this nor later runs ask or warn again.
+#[test]
+fn interactive_capture_asks_once_about_the_repository_text() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    if !task_installed() {
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let llm = runtime.block_on(async {
+        let llm = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": r#"{"items":[{"kind":"todo","description":"Buy oat milk","project":null,"due":null,"priority":null,"tags":[]}]}"#}}]
+            })))
+            .mount(&llm)
+            .await;
+        llm
+    });
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let last_body = || {
+        let requests = runtime.block_on(llm.received_requests()).unwrap();
+        String::from_utf8_lossy(&requests.last().unwrap().body).into_owned()
+    };
+    let capture = |answer: Option<&[u8]>| {
+        let mut term =
+            Terminal::launch(
+                env.cmd()
+                    .args(["--plain", "--no-notify", "text", "buy oat milk"]),
+            );
+        if let Some(answer) = answer {
+            let frame = term.wait_until("[y/N]");
+            assert!(
+                frame.contains("Only tasks about the paper") && frame.contains("RoPE"),
+                "{frame}"
+            );
+            term.master().write_all(answer).unwrap();
+        }
+        let frame = term.wait_until("Commit?");
+        term.master().write_all(b"n\n").unwrap();
+        assert!(term.wait_exit().success());
+        frame
+    };
+
+    write(
+        env.repo.join(".taskvoice.toml"),
+        "vocabulary = [\"RoPE\"]\ninstructions = \"Only tasks about the paper\"\n",
+    )
+    .unwrap();
+    let frame = capture(Some(b"y\n"));
+    assert!(frame.contains("Approved"), "{frame}");
+    assert!(last_body().contains("Only tasks about the paper"));
+    let frame = capture(None);
+    assert!(!frame.contains("[y/N]"), "asked once: {frame}");
+
+    write(
+        env.repo.join(".taskvoice.toml"),
+        "vocabulary = [\"RoPE\"]\ninstructions = \"Only tasks about the paper, urgent\"\n",
+    )
+    .unwrap();
+    let mut term =
+        Terminal::launch(
+            env.cmd()
+                .args(["--plain", "--no-notify", "text", "buy oat milk"]),
+        );
+    let frame = term.wait_until("[y/N]");
+    assert!(frame.contains("changed since you last decided"), "{frame}");
+    term.master().write_all(b"n\n").unwrap();
+    let frame = term.wait_until("Commit?");
+    assert!(frame.contains("Declined"), "{frame}");
+    term.master().write_all(b"n\n").unwrap();
+    assert!(term.wait_exit().success());
+    assert!(!last_body().contains("urgent"));
+
+    let frame = capture(None);
+    assert!(
+        !frame.contains("[y/N]") && !frame.contains("Not sent"),
+        "declined stays quiet: {frame}"
+    );
+    assert!(!last_body().contains("urgent"));
+}
