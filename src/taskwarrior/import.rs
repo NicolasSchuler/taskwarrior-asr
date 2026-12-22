@@ -12,10 +12,10 @@
 //! converted to UTC here as Taskwarrior would; and the notes, one second apart so they keep
 //! their order. Taskwarrior 2.6 and 3.x still apply their other defaults (`default.due`, UDA
 //! defaults) and run `on-add` hooks for an import, which reads the JSON from standard input.
-use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 
-use crate::domain::{Creation, InputError, Operation, TW_UTC_FORMAT, parse_tw_utc};
+use crate::domain::{Creation, InputError, Operation, TW_UTC_FORMAT, tw_utc};
 
 /// One new task, ready for `task import`.
 pub(crate) struct ImportedCreation {
@@ -109,26 +109,15 @@ fn insert_fields(task: &mut Map<String, Value>, creation: &Creation, now: DateTi
     }
 }
 
-/// A planned due or wait date as Taskwarrior stores it: local `YYYY-MM-DDTHH:MM:SS` (what
-/// `due:` would read in the local time zone), UTC `YYYY-MM-DDTHH:MM:SSZ`, or already compact.
 fn import_date(raw: &str) -> Result<String, InputError> {
-    let utc = parse_tw_utc(raw).or_else(|| match raw.strip_suffix('Z') {
-        Some(utc) => NaiveDateTime::parse_from_str(utc, "%Y-%m-%dT%H:%M:%S")
-            .ok()
-            .map(|naive| Utc.from_utc_datetime(&naive)),
-        None => NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S")
-            .ok()
-            .and_then(|naive| Local.from_local_datetime(&naive).earliest())
-            .map(|local| local.with_timezone(&Utc)),
-    });
-    utc.map(|date| date.format(TW_UTC_FORMAT).to_string())
-        .ok_or_else(|| InputError::InvalidDue { raw: raw.into() })
+    tw_utc(raw).ok_or_else(|| InputError::InvalidDue { raw: raw.into() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::Priority;
+    use chrono::TimeZone;
 
     fn creation(annotations: &[&str]) -> Creation {
         Creation {
@@ -195,20 +184,5 @@ mod tests {
         }
         // Every import gets its own UUID.
         assert_ne!(ImportedCreation::new(&op, now).unwrap().uuid, import.uuid);
-    }
-
-    #[test]
-    fn local_dates_become_the_utc_time_taskwarrior_would_store() {
-        let local = Local
-            .from_local_datetime(
-                &NaiveDateTime::parse_from_str("2027-06-23T23:59:59", "%Y-%m-%dT%H:%M:%S").unwrap(),
-            )
-            .earliest()
-            .unwrap()
-            .with_timezone(&Utc)
-            .format(TW_UTC_FORMAT)
-            .to_string();
-        assert_eq!(import_date("2027-06-23T23:59:59").unwrap(), local);
-        assert!(import_date("tomorrow").is_err());
     }
 }
