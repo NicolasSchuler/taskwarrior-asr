@@ -1,0 +1,16 @@
+{
+  "name": "taskvoice",
+  "displayName": "taskvoice",
+  "description": "Taskwarrior tasks and findings for the repository you are in, through the taskvoice MCP server. Needs the taskvoice command on your PATH.",
+  "author": {
+    "name": "taskvoice contributors"
+  },
+  "homepage": "https://github.com/NicolasSchuler/taskwarrior-asr",
+  "repository": "https://github.com/NicolasSchuler/taskwarrior-asr",
+  "license": "MIT",
+  "keywords": [
+    "taskwarrior",
+    "tasks",
+    "mcp"
+  ]
+}

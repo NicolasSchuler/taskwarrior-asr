@@ -778,6 +778,37 @@ mod tests {
         );
     }
 
+    /// The Claude Code plugin in `plugins/taskvoice` runs the same server, brief and agent
+    /// guidance that `install claude` prints.
+    #[test]
+    fn the_claude_code_plugin_matches_what_install_claude_prints() {
+        let mcp: Value =
+            serde_json::from_str(include_str!("../../plugins/taskvoice/.mcp.json")).unwrap();
+        assert_eq!(mcp["mcpServers"]["taskvoice"], stdio_entry("taskvoice"));
+        let hooks: Value =
+            serde_json::from_str(include_str!("../../plugins/taskvoice/hooks/hooks.json")).unwrap();
+        assert_eq!(
+            hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            SESSION_BRIEF
+        );
+        let skill = include_str!("../../plugins/taskvoice/skills/taskvoice/SKILL.md");
+        assert!(skill.starts_with("---\nname: taskvoice\ndescription: "));
+        assert!(
+            skill.ends_with(&format!("{AGENTS_MD_SNIPPET}\n")),
+            "{skill}"
+        );
+        let manifest: Value = serde_json::from_str(include_str!(
+            "../../plugins/taskvoice/.claude-plugin/plugin.json"
+        ))
+        .unwrap();
+        let marketplace: Value =
+            serde_json::from_str(include_str!("../../.claude-plugin/marketplace.json")).unwrap();
+        assert_eq!(manifest["name"], "taskvoice");
+        assert_eq!(marketplace["name"], "taskvoice");
+        assert_eq!(marketplace["plugins"][0]["name"], manifest["name"]);
+        assert_eq!(marketplace["plugins"][0]["source"], "./plugins/taskvoice");
+    }
+
     #[test]
     fn claude_code_extras_come_from_the_tool_table() {
         let tmp = tempfile::TempDir::new().unwrap();
