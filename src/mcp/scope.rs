@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::McpServer;
-use crate::context::{ContextSource, ResolvedContext, resolve_context};
+use crate::config::Config;
+use crate::context::{ContextSource, ResolvedContext, detect_git_metadata, resolve_context_using};
 use crate::taskwarrior::{project_matches_scope, sanitize_project};
 
 /// Where the project of a call came from.
@@ -148,7 +149,7 @@ impl McpServer {
         };
 
         if let Some(dir) = cwd {
-            let ctx = resolve_context(&self.config, dir, &self.state_dir, named, false, false);
+            let ctx = self.context(&self.config, dir, named, false);
             let source = if named.is_some() {
                 ScopeSource::ProjectArgument
             } else {
@@ -164,7 +165,7 @@ impl McpServer {
         let (dir, dir_source) = self.client_or_start_dir();
         if !matches!(project, ProjectArg::Omitted) {
             // An explicit project (or explicit "no project") never falls back to `last_repo`.
-            let ctx = resolve_context(&self.config, &dir, &self.state_dir, named, false, false);
+            let ctx = self.context(&self.config, &dir, named, false);
             return Ok(Scope {
                 ctx,
                 source: ScopeSource::ProjectArgument,
@@ -172,21 +173,14 @@ impl McpServer {
             });
         }
         if let Some(startup) = self.default_project.as_deref() {
-            let ctx = resolve_context(
-                &self.config,
-                &dir,
-                &self.state_dir,
-                Some(startup),
-                false,
-                false,
-            );
+            let ctx = self.context(&self.config, &dir, Some(startup), false);
             return Ok(Scope {
                 ctx,
                 source: ScopeSource::StartupProject,
                 directory: None,
             });
         }
-        let ctx = resolve_context(&self.config, &dir, &self.state_dir, None, true, false);
+        let ctx = self.context(&self.config, &dir, None, true);
         let source = if ctx.source == ContextSource::LastRepo {
             ScopeSource::LastRepository
         } else {
@@ -230,7 +224,7 @@ impl McpServer {
             Some(dir) => dir.to_path_buf(),
             None => self.client_or_start_dir().0,
         };
-        let ctx = resolve_context(&self.config, &dir, &self.state_dir, named, false, false);
+        let ctx = self.context(&self.config, &dir, named, false);
         let inside = ctx.repo_root.is_some()
             && project_matches_scope(ctx.repo_default_project.as_deref(), lock);
         if inside {
@@ -246,19 +240,32 @@ impl McpServer {
         }
         let mut no_repo = self.config.clone();
         no_repo.behavior.auto_detect_repo = false;
-        let ctx = resolve_context(
-            &no_repo,
-            &dir,
-            &self.state_dir,
-            Some(named.unwrap_or(lock)),
-            false,
-            false,
-        );
+        let ctx = self.context(&no_repo, &dir, Some(named.unwrap_or(lock)), false);
         Ok(Scope {
             ctx,
             source,
             directory: None,
         })
+    }
+
+    /// The context of `dir`, with Git metadata remembered between calls (PERF-16). Never
+    /// records `last_repo`: only captures do.
+    fn context(
+        &self,
+        config: &Config,
+        dir: &Path,
+        project: Option<&str>,
+        last_repo_fallback: bool,
+    ) -> ResolvedContext {
+        resolve_context_using(
+            |d| self.git.metadata(d, detect_git_metadata),
+            config,
+            dir,
+            &self.state_dir,
+            project,
+            last_repo_fallback,
+            false,
+        )
     }
 
     /// The client's project folder, then its first root, then the start directory.

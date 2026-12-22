@@ -1,13 +1,19 @@
 //! The stdio MCP server (`taskvoice mcp`): JSON-RPC 2.0 over newline-delimited stdin/stdout,
-//! exposing Taskwarrior tasks, findings and meeting sessions to coding agents as tools and one
-//! resource (`taskvoice://context/current`).
+//! exposing Taskwarrior tasks, findings and meeting sessions to coding agents as tools, prompts
+//! and resources.
 //!
-//! `transport` owns JSON-RPC framing, protocol versions and the session. `tools` is the table of
-//! tools (schemas, hints, handlers), `arguments` decodes each call into typed inputs and `scope`
-//! decides which project a call works in. This module performs the operations. Writes go through
-//! the recorded commit path. The server never records audio or calls ASR or the LLM.
+//! `transport` owns JSON-RPC framing, dispatch and the session; `protocol` the MCP revisions,
+//! from the `initialize` era to 2026-07-28's per-request `_meta`. `tools`, `prompts` and
+//! `resources` are tables (one row per tool, prompt or resource template), `completion`
+//! completes their arguments, `arguments` decodes each tool call into typed inputs and `scope`
+//! decides which project a request works in. This module performs the operations. Writes go
+//! through the recorded commit path. The server never records audio or calls ASR or the LLM.
 
 mod arguments;
+mod completion;
+mod prompts;
+mod protocol;
+mod resources;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -23,7 +29,7 @@ use serde_json::{Value, json};
 use crate::cli::resolve_cli_date;
 use crate::config::Config;
 use crate::context::{
-    BriefFinding, BriefTask, ProjectBrief, ResolvedContext, build_project_brief,
+    BriefFinding, BriefTask, GitCache, ProjectBrief, ResolvedContext, build_project_brief,
     render_brief_markdown, sync_markdown_if_configured,
 };
 use crate::domain::{CommitOptions, DirectChange, ItemKind, StructuredItem, TaskUpdate};
@@ -88,6 +94,8 @@ pub struct McpServer {
     pub tw: TaskwarriorClient,
     options: McpOptions,
     session: Mutex<Session>,
+    /// Git metadata per directory, so calls in the same repository do not run `git` again.
+    git: GitCache,
 }
 
 impl McpServer {
@@ -108,6 +116,7 @@ impl McpServer {
             tw,
             options: McpOptions::default(),
             session: Mutex::new(Session::default()),
+            git: GitCache::default(),
         }
     }
 
@@ -171,17 +180,36 @@ impl McpServer {
             args.cwd.as_deref(),
             ProjectArg::from_filter(args.project.as_deref()),
         )?;
+        let findings = args
+            .include_findings
+            .unwrap_or(true)
+            .then(|| args.findings_limit.unwrap_or(DEFAULT_CONTEXT_FINDINGS));
+        let brief = self.scope_brief(
+            &scope,
+            args.limit.unwrap_or(DEFAULT_CONTEXT_TODOS),
+            findings,
+        )?;
+        Ok((brief, scope))
+    }
+
+    /// The brief of `scope`: the `todos` most urgent open tasks and, unless `findings` is
+    /// `None`, that many recent findings.
+    fn scope_brief(
+        &self,
+        scope: &Scope,
+        todos: usize,
+        findings: Option<usize>,
+    ) -> Result<ProjectBrief, String> {
         let query = scope.ctx.query_scope(false).map_err(|e| e.to_string())?;
-        let brief = build_project_brief(
+        build_project_brief(
             &self.tw,
             query.project(),
             &scope.ctx.finding_tag,
-            args.include_findings.unwrap_or(true),
-            args.findings_limit.unwrap_or(DEFAULT_CONTEXT_FINDINGS),
-            Some(args.limit.unwrap_or(DEFAULT_CONTEXT_TODOS)),
+            findings.is_some(),
+            findings.unwrap_or(0),
+            Some(todos),
         )
-        .map_err(|e| format!("Failed to read Taskwarrior context: {e}"))?;
-        Ok((brief, scope))
+        .map_err(|e| format!("Failed to read Taskwarrior context: {e}"))
     }
 
     fn current_context_markdown(&self) -> Result<String, String> {
@@ -257,13 +285,39 @@ impl McpServer {
     }
 
     fn tool_search_findings(&self, args: SearchFindings) -> Result<Value, String> {
+        let (scope, mut matched) = self.matching_findings(&args)?;
+        let ctx = &scope.ctx;
+        let scope_project = ctx
+            .query_scope(args.all_projects)
+            .map_err(|e| e.to_string())?
+            .project();
+        let total_count = matched.len();
+        matched.truncate(args.limit.unwrap_or(DEFAULT_LIST_LIMIT));
+
+        Ok(json!({
+            "project": scope_project,
+            "finding_tag": ctx.finding_tag,
+            "query": args.query,
+            "scope": scope.describe(args.all_projects),
+            "total_count": total_count,
+            "count": matched.len(),
+            "has_more": total_count > matched.len(),
+            "findings": matched
+        }))
+    }
+
+    /// Every finding `args` asks for (ignoring `limit`), newest first, and where they were
+    /// searched.
+    fn matching_findings(
+        &self,
+        args: &SearchFindings,
+    ) -> Result<(Scope, Vec<BriefFinding>), String> {
         self.refuse_when_locked(args.all_projects, "all_projects")?;
-        let limit = args.limit.unwrap_or(DEFAULT_LIST_LIMIT);
         let query = parse_query(args.query.as_deref())?;
         let today = Local::now().date_naive();
         let bound = |raw: Option<&str>| raw.map(|r| parse_date_bound(r, today)).transpose();
         let filter = FindingFilter {
-            tags: args.tags,
+            tags: args.tags.clone(),
             since: bound(args.since.as_deref())?,
             until: bound(args.until.as_deref())?,
             branch: args
@@ -289,25 +343,12 @@ impl McpServer {
             .map_err(|e| format!("Failed to search findings: {e}"))?;
         tasks.sort_by(|a, b| b.completed_at().cmp(a.completed_at()));
 
-        let mut matched: Vec<BriefFinding> = tasks
+        let matched = tasks
             .iter()
             .filter(|t| filter.matches(t) && query.as_ref().is_none_or(|q| q.matches_task(t)))
             .map(BriefFinding::from)
             .collect();
-
-        let total_count = matched.len();
-        matched.truncate(limit);
-
-        Ok(json!({
-            "project": scope_project,
-            "finding_tag": ctx.finding_tag,
-            "query": args.query,
-            "scope": scope.describe(args.all_projects),
-            "total_count": total_count,
-            "count": matched.len(),
-            "has_more": total_count > matched.len(),
-            "findings": matched
-        }))
+        Ok((scope, matched))
     }
 
     fn tool_add_todo(&self, args: AddTodo) -> Result<Value, String> {

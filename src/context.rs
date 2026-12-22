@@ -14,8 +14,10 @@
 //! project never writes that project's tasks into this repository's `sync_markdown` file.
 
 mod brief;
+mod git_cache;
 mod trust;
 pub use brief::*;
+pub(crate) use git_cache::GitCache;
 pub(crate) use trust::{
     RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions, repo_trust, revoke,
     take_withheld,
@@ -593,8 +595,30 @@ pub fn resolve_context(
     use_last_repo_fallback: bool,
     persist_last_repo: bool,
 ) -> ResolvedContext {
+    resolve_context_using(
+        detect_git_metadata,
+        cfg,
+        cwd,
+        state_dir,
+        explicit_project,
+        use_last_repo_fallback,
+        persist_last_repo,
+    )
+}
+
+/// [`resolve_context`] with the Git metadata from `git` instead of [`detect_git_metadata`]
+/// (the MCP server passes a [`GitCache`] lookup).
+pub(crate) fn resolve_context_using(
+    git: impl Fn(&Path) -> Option<GitMetadata>,
+    cfg: &Config,
+    cwd: &Path,
+    state_dir: &Path,
+    explicit_project: Option<&str>,
+    use_last_repo_fallback: bool,
+    persist_last_repo: bool,
+) -> ResolvedContext {
     let git_meta = if cfg.behavior.auto_detect_repo {
-        detect_git_metadata(cwd)
+        git(cwd)
     } else {
         None
     };
@@ -611,7 +635,7 @@ pub fn resolve_context(
         None if cfg.behavior.auto_detect_repo && use_last_repo_fallback => {
             match read_last_repo(state_dir) {
                 Some(last) => {
-                    let meta = detect_git_metadata(&last.repo_root);
+                    let meta = git(&last.repo_root);
                     let common = meta.as_ref().and_then(|m| m.common_repo_name.clone());
                     let gref = meta.and_then(|m| m.branch_sha);
                     (Some(last.repo_root), true, last.project, gref, common)
