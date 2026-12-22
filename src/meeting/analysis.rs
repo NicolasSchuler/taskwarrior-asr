@@ -24,7 +24,7 @@ use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{Progress, RenderEnv, render_permanent_receipt};
-use crate::ui::{TerminalGuard, style};
+use crate::ui::{TerminalGuard, count_noun, style};
 use anyhow::Context;
 use chrono::{Local, Utc};
 use serde_json::json;
@@ -342,10 +342,14 @@ impl SummaryRun<'_> {
             let note = style::dim(
                 ui.color,
                 &format!(
-                    "  Skipped Taskwarrior commit ({} task(s) already committed for this meeting; pass `--recommit` to re-run).",
-                    record
-                        .committed_task_count
-                        .max(record.committed_uuids.len())
+                    "  Skipped Taskwarrior commit ({} already committed for this meeting; pass `--recommit` to re-run).",
+                    count_noun(
+                        record
+                            .committed_task_count
+                            .max(record.committed_uuids.len()),
+                        "task",
+                        "tasks"
+                    )
                 ),
             );
             guard.without_raw_mode(|| eprintln!("{note}"));

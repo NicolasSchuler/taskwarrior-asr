@@ -394,6 +394,7 @@ fn termination_at_plain_review_preserves_the_saved_capture() {
     )
     .unwrap();
     let mut term = Terminal::launch(env.cmd().args(["--plain", "retry"]));
+    term.wait_until("Proposed 1 item:");
     term.wait_until("Commit?");
     // SAFETY: signal only our unreaped child.
     assert_eq!(

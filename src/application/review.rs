@@ -21,7 +21,7 @@ use crate::ui::views::{
     CardView, RenderEnv, ReviewTargetInfo, ReviewViewState, render_review_selection,
     review_visible_cards,
 };
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
+use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style, usable_size};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -263,8 +263,8 @@ pub(crate) fn review_items_interactive(
             );
         }
         return Err(ConfirmationRequired(format!(
-            "refusing to commit {} item(s) without confirmation in non-interactive mode (pass --yes to commit automatically)",
-            items.len()
+            "refusing to commit {} without confirmation in non-interactive mode (pass --yes to commit automatically)",
+            count_noun(items.len(), "item", "items")
         ))
         .into());
     }
@@ -635,7 +635,7 @@ fn confirm_plain_commit(
     let items = plan.items();
     let commit_opts = plan.options();
     let resolved_targets = resolve_review_targets(items, open_tasks);
-    eprintln!("Proposed {} item(s):", items.len());
+    eprintln!("Proposed {}:", count_noun(items.len(), "item", "items"));
     for (idx, item) in items.iter().enumerate() {
         let proj = match item.project.as_deref() {
             Some("") => "global",

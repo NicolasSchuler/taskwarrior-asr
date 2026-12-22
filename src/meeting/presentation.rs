@@ -135,7 +135,10 @@ pub fn render_meeting_recording_frame(
         stats.push("⚠ chunk writes fell behind (audio kept)".to_string());
     }
     if st.bookmark_count > 0 {
-        stats.push(format!("★ {} bookmark(s)", st.bookmark_count));
+        stats.push(format!(
+            "★ {}",
+            count_noun(st.bookmark_count, "bookmark", "bookmarks")
+        ));
     }
     lines.push(format!("  {}", style::muted(color, &stats.join(" · "))));
 
@@ -363,8 +366,9 @@ pub fn render_meetings_table(
             _ => style::dim(color, entry.status.label()),
         };
         let task_info = format!(
-            "{} task(s) · {}w",
-            entry.extracted_item_count, entry.word_count
+            "{} · {}",
+            count_noun(entry.extracted_item_count, "task", "tasks"),
+            count_noun(entry.word_count, "word", "words")
         );
         lines.push(format!(
             "  {}  {}  {:>7}{proj_col}  {}  {}  {}",
@@ -423,7 +427,8 @@ mod tests {
         assert!(frame.contains("01:01:05"));
         assert!(frame.contains("chunks: 2/3 (transcribing…)"));
         assert!(frame.contains("412 words"));
-        assert!(frame.contains("★ 1 bookmark(s)"));
+        assert!(frame.contains("★ 1 bookmark"));
+        assert!(!frame.contains("bookmark(s)"), "{frame}");
         assert!(frame.contains("RoPE ablation"));
 
         let now = chrono::Utc::now();
@@ -470,5 +475,6 @@ mod tests {
         assert!(!table.contains("1 sessions"), "{table}");
         assert!(table.contains("20261206-120000-abc123"));
         assert!(table.contains("Weekly Research Sync"));
+        assert!(table.contains("0 tasks · 2 words"), "{table}");
     }
 }
