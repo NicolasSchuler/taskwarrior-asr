@@ -83,7 +83,16 @@ impl AudioLength {
     }
 
     /// How the deadline was derived, for the timeout message.
-    fn deadline_basis(self) -> String {
+    fn deadline_basis(self, audio_ahead_secs: f64) -> String {
+        let basis = self.own_deadline_basis();
+        if audio_ahead_secs > 0.0 {
+            format!("{basis}, also for the {audio_ahead_secs:.0}s of audio sent just before it")
+        } else {
+            basis
+        }
+    }
+
+    fn own_deadline_basis(self) -> String {
         match self {
             Self::Exact { secs } => format!(
                 "allowed for a {secs:.0}s recording: asr.timeout_secs plus {ASR_SECS_PER_AUDIO_SEC}s per second of audio"
@@ -104,9 +113,25 @@ impl AudioLength {
 /// loading; each second of audio adds [`ASR_SECS_PER_AUDIO_SEC`] seconds, at most
 /// [`ASR_MAX_AUDIO_ALLOWANCE`] in total. Audio of unknown length gets just the minimum.
 pub fn asr_request_deadline(minimum: Duration, audio: AudioLength) -> Duration {
-    let allowance_secs =
-        (audio.secs() * ASR_SECS_PER_AUDIO_SEC).clamp(0.0, ASR_MAX_AUDIO_ALLOWANCE.as_secs_f64());
-    minimum.saturating_add(Duration::from_secs_f64(allowance_secs))
+    minimum.saturating_add(audio_allowance(audio.secs()))
+}
+
+/// What `secs` of audio add to a deadline.
+fn audio_allowance(secs: f64) -> Duration {
+    let secs = (secs * ASR_SECS_PER_AUDIO_SEC).clamp(0.0, ASR_MAX_AUDIO_ALLOWANCE.as_secs_f64());
+    Duration::from_secs_f64(secs)
+}
+
+/// How one meeting chunk is transcribed ([`AsrClient::transcribe_chunk`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChunkOptions<'a> {
+    pub prompt: Option<&'a str>,
+    /// How to ask the server to tell speakers apart.
+    pub speakers: SpeakerLabels,
+    /// Seconds of audio in the requests still in flight when this one is sent. A server that
+    /// works through requests one at a time takes those first, so their time is added to the
+    /// deadline.
+    pub audio_ahead_secs: f64,
 }
 
 /// Why a transcription request or reachability check failed.
@@ -358,23 +383,32 @@ impl AsrClient {
         filename: &str,
         prompt: Option<&str>,
     ) -> Result<String, AsrError> {
-        self.transcribe_chunk(audio_bytes, filename, prompt, SpeakerLabels::Off)
+        let options = ChunkOptions {
+            prompt,
+            ..ChunkOptions::default()
+        };
+        self.transcribe_chunk(audio_bytes, filename, options)
             .await
             .map(|transcript| transcript.text)
     }
 
-    /// [`Self::transcribe_with_prompt`], asking the server to tell speakers apart as `speakers`
-    /// says, and keeping the speaker segments it returns (asked or not). `diarized_json` leaves
+    /// [`Self::transcribe_with_prompt`], asking the server to tell speakers apart as `options`
+    /// say, and keeping the speaker segments it returns (asked or not). `diarized_json` leaves
     /// the prompt out, since that model refuses one. `asr.command` returns text only.
     pub async fn transcribe_chunk(
         &self,
         audio_bytes: Vec<u8>,
         filename: &str,
-        prompt: Option<&str>,
-        speakers: SpeakerLabels,
+        options: ChunkOptions<'_>,
     ) -> Result<ChunkTranscript, AsrError> {
+        let ChunkOptions {
+            prompt,
+            speakers,
+            audio_ahead_secs,
+        } = options;
         let audio = AudioLength::of(&audio_bytes);
-        let deadline = asr_request_deadline(self.min_deadline, audio);
+        let deadline = asr_request_deadline(self.min_deadline, audio)
+            .saturating_add(audio_allowance(audio_ahead_secs));
         if self.uses_command() {
             return command::transcribe(&self.config.command, &audio_bytes, filename, deadline)
                 .await
@@ -439,7 +473,14 @@ impl AsrClient {
             },
         )
         .await
-        .map_err(|err| self.request_error(err, &url, deadline, Some(audio)))?;
+        .map_err(|err| {
+            self.request_error(
+                err,
+                &url,
+                deadline,
+                Some(audio.deadline_basis(audio_ahead_secs)),
+            )
+        })?;
         let mut transcript = parse_asr_body(&response.text, &response.content_type)?;
         transcript.text = transcript.text.trim().to_owned();
         if transcript.text.is_empty() {
@@ -454,16 +495,14 @@ impl AsrClient {
         err: RequestError,
         url: &str,
         deadline: Duration,
-        audio: Option<AudioLength>,
+        basis: Option<String>,
     ) -> AsrError {
         let url = diagnostic_origin(url);
         match err {
             RequestError::Timeout => AsrError::Timeout {
                 url,
                 timeout_secs: deadline.as_secs_f64().ceil() as u64,
-                basis: audio
-                    .map(AudioLength::deadline_basis)
-                    .unwrap_or_else(|| "the reachability probe waits 5s".into()),
+                basis: basis.unwrap_or_else(|| "the reachability probe waits 5s".into()),
             },
             RequestError::Connection {
                 failure,
@@ -705,8 +744,11 @@ mod tests {
             client.transcribe_chunk(
                 b"RIFF".to_vec(),
                 "c.wav",
-                Some("Domain vocabulary: RoPE"),
-                speakers,
+                ChunkOptions {
+                    prompt: Some("Domain vocabulary: RoPE"),
+                    speakers,
+                    ..ChunkOptions::default()
+                },
             )
         };
         let off = ask(SpeakerLabels::Off).await.unwrap();
@@ -991,6 +1033,22 @@ mod tests {
         );
         // A timeout uses up the deadline, so it is not retried.
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // A chunk sent while ten seconds of audio are still at the server may wait for them.
+        let behind = ChunkOptions {
+            audio_ahead_secs: 10.0,
+            ..ChunkOptions::default()
+        };
+        let waited = client
+            .transcribe_chunk(silent_wav(0.1), "chunk.wav", behind)
+            .await
+            .unwrap();
+        assert_eq!(waited.text, "slow but fine");
+        assert!(
+            AudioLength::Exact { secs: 5.0 }
+                .deadline_basis(10.0)
+                .ends_with("per second of audio, also for the 10s of audio sent just before it")
+        );
     }
 
     #[tokio::test]

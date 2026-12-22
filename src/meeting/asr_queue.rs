@@ -37,7 +37,7 @@ use tokio::task::JoinSet;
 use super::speakers::{label_segments, segment_lines};
 use super::store::is_safe_single_component;
 use super::{ChunkStatus, MeetingChunkRecord};
-use crate::asr::{AsrClient, ChunkTranscript};
+use crate::asr::{AsrClient, ChunkOptions, ChunkTranscript};
 use crate::config::{Config, SpeakerLabels};
 
 /// The most requests `meeting.asr_concurrency` can put in flight at once.
@@ -191,6 +191,28 @@ impl Schedule {
     pub(super) fn in_flight(&self) -> usize {
         self.in_flight
     }
+
+    /// Positions of the chunks in flight.
+    fn sent(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.turns.len()).filter(|&pos| self.turns[pos] == Turn::Sent)
+    }
+}
+
+/// Bytes per second of the chunks taskvoice writes: 16 kHz, mono, 16 bit.
+const CHUNK_BYTES_PER_SEC: f64 = 32_000.0;
+
+/// Seconds of audio in `chunk`: from its offsets, else (a chunk rebuilt from the file found on
+/// disk has none) from the size of its file.
+fn chunk_audio_secs(chunk: &MeetingChunkRecord, chunks_dir: &std::path::Path) -> f64 {
+    let secs = chunk.end_secs - chunk.start_secs;
+    if secs > 0.0 {
+        return secs;
+    }
+    chunk
+        .audio_filename
+        .as_deref()
+        .and_then(|name| fs::symlink_metadata(chunks_dir.join(name)).ok())
+        .map_or(0.0, |meta| meta.len() as f64 / CHUNK_BYTES_PER_SEC)
 }
 
 /// One chunk's answer.
@@ -243,6 +265,12 @@ impl ChunkRunner {
                 attendees,
                 self.schedule.tail(chunks, pos),
             );
+            // A server that takes requests one at a time gets to this one after those in flight.
+            let audio_ahead_secs = self
+                .schedule
+                .sent()
+                .map(|sent| chunk_audio_secs(&chunks[sent], &self.chunks_dir))
+                .sum();
             self.schedule.mark_sent(pos);
             let chunk = &chunks[pos];
             let index = chunk.index;
@@ -254,10 +282,17 @@ impl ChunkRunner {
             self.tasks.spawn(async move {
                 let started = Instant::now();
                 let result = match read_chunk(path).await {
-                    Ok(bytes) => client
-                        .transcribe_chunk(bytes, &name, prompt.as_deref(), speakers)
-                        .await
-                        .map_err(|err| err.to_string()),
+                    Ok(bytes) => {
+                        let options = ChunkOptions {
+                            prompt: prompt.as_deref(),
+                            speakers,
+                            audio_ahead_secs,
+                        };
+                        client
+                            .transcribe_chunk(bytes, &name, options)
+                            .await
+                            .map_err(|err| err.to_string())
+                    }
                     Err(why) => Err(format!("{why} {name}")),
                 };
                 Reply {
@@ -529,5 +564,61 @@ mod tests {
         assert_eq!(chunks[0].status, ChunkStatus::Failed);
         assert_eq!(chunks[1].error.as_deref(), Some("invalid chunk filename"));
         assert_eq!(schedule.next(&chunks, false), Some(2));
+    }
+
+    /// A server that works through requests one at a time reaches the second only after the
+    /// first, so the second gets the first one's time as well: a server slower than real time
+    /// must not time out just because two chunks are sent at once.
+    #[tokio::test]
+    async fn a_chunk_sent_behind_another_gets_that_ones_time_too() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "words"}))
+                    .set_delay(Duration::from_millis(800)),
+            )
+            .mount(&server)
+            .await;
+        let client = AsrClient::new(crate::config::AsrConfig {
+            base_url: format!("{}/v1", server.uri()),
+            ..crate::config::AsrConfig::default()
+        })
+        .unwrap()
+        .with_test_timing(crate::http::tests::FAST_RETRIES, Duration::from_millis(300));
+        let dir = tempfile::tempdir().unwrap();
+        // Bytes of unknown length get the 300 ms minimum alone, less than the server takes.
+        let mut chunks = pending(4);
+        for chunk in &chunks {
+            let name = chunk.audio_filename.as_deref().unwrap();
+            fs::write(dir.path().join(name), b"RIFF\0\0\0\0WAVEjunk").unwrap();
+        }
+        let asr = ChunkAsr {
+            client: &client,
+            parallel: 2,
+            speakers: SpeakerLabels::Off,
+        };
+        let mut runner = ChunkRunner::new(asr, dir.path().to_path_buf(), &[]);
+        runner.send_ready(&mut chunks, &[], false);
+        assert_eq!(runner.schedule.sent().collect::<Vec<_>>(), [0, 2]);
+        for _ in 0..2 {
+            let reply = runner.next_reply().await;
+            runner.apply(&mut chunks, reply);
+        }
+        let error = chunks[0].error.as_deref().unwrap();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(chunks[2].transcript.as_deref(), Some("words"));
+
+        // Without offsets the file's size tells the length.
+        fs::write(dir.path().join("sized.wav"), vec![0u8; 64_000]).unwrap();
+        let rebuilt = MeetingChunkRecord {
+            start_secs: 0.0,
+            end_secs: 0.0,
+            audio_filename: Some("sized.wav".into()),
+            ..chunks[1].clone()
+        };
+        assert_eq!(chunk_audio_secs(&rebuilt, dir.path()), 2.0);
     }
 }
