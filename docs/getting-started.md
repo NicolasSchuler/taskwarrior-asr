@@ -2,7 +2,7 @@
 
 Install taskvoice on macOS or Linux, check which project it sees and choose how to capture your first task.
 
-[Install](#install-taskvoice) · [Try it without AI](#check-your-project) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Connect an agent](coding-agents.md)
+[Install](#install-taskvoice) · [Take the tour](#take-the-tour) · [Try it without AI](#check-your-project) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Connect an agent](coding-agents.md)
 
 ## Before you begin
 
@@ -145,6 +145,18 @@ If you installed taskvoice with Homebrew, `.deb`, `.rpm`, or Nix, or if `task` a
    ```bash
    taskvoice --version
    ```
+
+## Take the tour
+
+See Review, the receipt and undo before you set anything up. The tour needs no speech or language server and no `~/.taskrc`.
+
+```bash
+taskvoice try
+```
+
+- It shows the words you might have said and what taskvoice proposes for them, in the same Review as a real capture. Enter saves the proposals to two practice tasks, and the tour then offers to undo the change.
+- Your own tasks, settings and `TASKVOICE_*` variables are never read or changed, and nothing is sent anywhere. The practice tasks live in a folder in the system's temporary directory, which is deleted when the tour ends, also after Ctrl+C or a closed terminal. If the tour is killed before it can delete the folder, the next `taskvoice try` deletes it.
+- It needs a terminal and [Taskwarrior](#install-taskwarrior).
 
 ## Check your project
 

@@ -209,3 +209,45 @@ fn a_missing_task_and_an_undo_conflict_are_named_by_their_number() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("is already done"), "{stderr}");
 }
+
+/// FEAT-33: without a terminal `try` refuses, after deleting the practice folder a killed `try`
+/// left behind; its hidden tour refuses to run outside a practice folder, so it can never add
+/// practice tasks to the user's own list.
+#[test]
+fn try_needs_a_terminal_and_its_tour_never_runs_on_the_users_tasks() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut exited = std::process::Command::new("true").spawn().unwrap();
+    exited.wait().unwrap();
+    let abandoned = temp.path().join(format!("taskvoice-try-{}-0", exited.id()));
+    std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join(".taskvoice-try"), "").unwrap();
+
+    let out = env
+        .cmd()
+        .env("TMPDIR", temp.path())
+        .arg("try")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("needs a terminal"), "{stderr}");
+    assert!(!abandoned.exists());
+
+    let out = env
+        .cmd()
+        .args(["_try-tour", "--dir"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("run `taskvoice try`"), "{stderr}");
+    assert!(env.export().is_empty());
+}

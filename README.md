@@ -74,6 +74,7 @@ Look for the project name in brackets. An empty list is fine.
 
 ## Choose how to start
 
+- [Take the tour](docs/getting-started.md#take-the-tour) with `taskvoice try`: Review, the receipt and undo on practice tasks, with no server and without touching your own tasks.
 - [Manage tasks directly](docs/daily-use.md#quick-commands-no-ai-needed) with `taskvoice add` and `taskvoice note`. Both save immediately and need no model.
 - [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. Your language model proposes changes for Review.
 - [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. Connect speech-to-text and a language model first: `taskvoice init` lists servers running on this computer and common providers, and tests the connection before saving. You can also [summarize meetings](docs/meetings.md).

@@ -2155,3 +2155,103 @@ fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
 }
+
+/// The practice folders `taskvoice try` has in `temp`.
+fn practice_folders(temp: &std::path::Path) -> usize {
+    std::fs::read_dir(temp)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("taskvoice-try-")
+        })
+        .count()
+}
+
+/// FEAT-33: `taskvoice try` opens the normal Review on practice tasks, saves, undoes, and leaves
+/// nothing behind: no practice folder, and the user's own tasks and state are unchanged.
+#[test]
+fn try_tours_review_and_undo_on_practice_tasks_and_leaves_nothing_behind() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    env.task(&["add", "My own task"]);
+    let before = env.export();
+    let temp = tempfile::TempDir::new().unwrap();
+
+    let mut term = Terminal::launch(env.cmd().env("TMPDIR", temp.path()).arg("try"));
+    term.wait_until_all(&[
+        "Your own tasks and settings stay untouched",
+        "Fix the tokenizer test",
+        "Saves 3 items",
+    ]);
+    assert_eq!(practice_folders(temp.path()), 1);
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("Undo this one now?");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until_all(&["Reverted 3 changes", "That was the tour"]);
+    assert!(term.wait_exit().success());
+
+    assert_eq!(practice_folders(temp.path()), 0);
+    assert_eq!(env.export(), before);
+    assert!(!env.state_dir.join("history.jsonl").exists());
+}
+
+/// FEAT-33: Ctrl+C in Review, or a closed terminal (with or without SIGHUP, or with the shell
+/// that owns it), ends the tour, and its practice folder goes with it.
+#[test]
+fn try_ends_on_ctrl_c_or_a_closed_terminal_without_leaving_its_practice_folder() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    env.task(&["add", "My own task"]);
+    let before = env.export();
+    let temp = tempfile::TempDir::new().unwrap();
+    let command = || {
+        let mut cmd = env.cmd();
+        cmd.env("TMPDIR", temp.path()).arg("try");
+        cmd
+    };
+
+    let mut term = Terminal::launch(&mut command());
+    term.wait_until("Saves 3 items");
+    term.master().write_all(b"\x03").unwrap();
+    term.wait_until("That was the tour");
+    assert!(term.wait_exit().success());
+    assert_eq!(practice_folders(temp.path()), 0);
+
+    for controlling in [true, false] {
+        let mut term = Terminal::launch_with(&mut command(), controlling);
+        term.wait_until("Saves 3 items");
+        term.hang_up();
+        let status = term
+            .exit_within(HANG_UP_EXIT)
+            .expect("`try` ends when its terminal closes");
+        assert_eq!(status.code(), Some(1), "controlling: {controlling}");
+        assert_eq!(practice_folders(temp.path()), 0);
+    }
+
+    let (mut term, ended) = Terminal::launch_in_shell(&command());
+    term.wait_until("Saves 3 items");
+    term.hang_up();
+    let mut fd = libc::pollfd {
+        fd: ended.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll references a single live pollfd for the call.
+    let ready = unsafe { libc::poll(&mut fd, 1, HANG_UP_EXIT.as_millis() as i32) };
+    assert_eq!(
+        ready, 1,
+        "`try` kept running after its terminal and shell were gone"
+    );
+    assert_eq!(practice_folders(temp.path()), 0);
+    assert_eq!(env.export(), before);
+}

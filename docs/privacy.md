@@ -8,6 +8,8 @@ Before sharing a recording, repository or project brief, check where the data go
 
 To keep a workflow independent of speech and language providers, use [direct commands](daily-use.md#quick-commands-no-ai-needed) such as `add`, `note`, `done` and `today`. `taskvoice context` also works locally. What you do with its output matters.
 
+[`taskvoice try`](getting-started.md#take-the-tour) sends nothing. It works on practice tasks in a folder of its own in the system's temporary directory, never reads your config, tasks or `TASKVOICE_*` settings, and deletes the folder when the tour ends.
+
 For captures, taskvoice connects to the [servers you configure](connect-servers.md). It blocks cross-host redirects and has no built-in telemetry or update check. Local endpoints can still forward requests, so check the provider’s settings and retention policy. Taskwarrior sync, [coding agents](#coding-agents) and notifications are separate ways data can travel.
 
 > **Project scope matters.** A capture can send project and tag names from your whole Taskwarrior database. With no active project, it can also include open tasks across projects. Check [project selection](projects.md#how-the-project-is-chosen) before capturing.

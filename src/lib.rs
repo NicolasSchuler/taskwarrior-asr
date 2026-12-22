@@ -389,6 +389,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Import(args)) => {
             application::import::run_import_flow(request, output, args).await
         }
+        Some(Command::TryTour(args)) => commands::tour::run_tour(request, output, &args.dir),
         Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
         Some(Command::Pause(args)) => commands::run_pause_flow(request, output, args),
         Some(Command::Resume(args)) => commands::run_resume_flow(request, output, args),
@@ -413,7 +414,8 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
             | Command::Config(_)
             | Command::Trust(_)
             | Command::Completions(_)
-            | Command::Man(_),
+            | Command::Man(_)
+            | Command::Try,
         ) => {
             unreachable!("runs before Config::load")
         }
@@ -481,9 +483,15 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     )
 }
 
-/// Whether `err` comes from writing results to a standard output nobody reads any more (the end
-/// of `| head -1`). The binary prints no message for it: there is nobody to tell.
-pub fn stdout_closed(err: &anyhow::Error) -> bool {
+/// Whether the binary ends with `err` without a message: it comes from writing results to a
+/// standard output nobody reads any more (the end of `| head -1`), where there is nobody to tell,
+/// or it is the end of a `taskvoice try` tour, which already said why it ended.
+pub fn ends_quietly(err: &anyhow::Error) -> bool {
+    stdout_closed(err) || err.is::<commands::tour::TourEnded>()
+}
+
+/// Whether `err` comes from writing results to a standard output nobody reads any more.
+fn stdout_closed(err: &anyhow::Error) -> bool {
     tty::is_closed_stdout(err)
 }
 
@@ -517,6 +525,8 @@ async fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
         // builds run these in a sandbox).
         Some(Command::Completions(args)) => generate::print_completions(args.shell),
         Some(Command::Man(args)) => generate::run_man(args.dir.as_deref()),
+        // Its tour loads the practice config in a process of its own.
+        Some(Command::Try) => commands::tour::run_try(cli.plain).await,
         _ => unreachable!("Command::policy sends no other command here"),
     };
     stopped_by_signal(output_no_longer_read(result, signals), signals)

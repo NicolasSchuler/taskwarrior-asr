@@ -33,8 +33,9 @@ async fn main() -> ExitCode {
 
     match taskvoice::run(cli, &mut notify_enabled).await {
         Ok(()) => ExitCode::SUCCESS,
-        // Nobody reads the output any more (`| head -1`), so a message helps no one.
-        Err(err) if taskvoice::stdout_closed(&err) => ExitCode::FAILURE,
+        // Nobody reads the output any more (`| head -1`), or the tour of `try` said why it
+        // ended: a message helps no one.
+        Err(err) if taskvoice::ends_quietly(&err) => ExitCode::FAILURE,
         Err(err) => {
             let safe_err = sanitize_display_text(&err.to_string());
             eprintln!("{} {safe_err}", style::red(use_color, "error:"));

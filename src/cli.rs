@@ -376,6 +376,14 @@ pub enum Command {
     /// Print or install integrations for terminals, your shell, global hotkeys or coding agents.
     Install(InstallArgs),
 
+    /// Take a short tour of Review, the receipt and undo on practice tasks. Needs no server, and
+    /// your own tasks and settings are not touched.
+    Try,
+
+    /// Internal: the tour `taskvoice try` runs in its practice folder.
+    #[command(name = "_try-tour", hide = true)]
+    TryTour(TryTourArgs),
+
     /// Print the tab-completion script for a shell.
     ///
     /// Homebrew, the .deb and .rpm packages and Nix install it already.
@@ -407,6 +415,13 @@ const MAN_EXAMPLES: &str = "\
 Examples:
   taskvoice man --dir ~/.local/share/man/man1   Then `man taskvoice` or `man taskvoice-meeting`
   taskvoice man > taskvoice.1";
+
+#[derive(Debug, Args)]
+pub struct TryTourArgs {
+    /// The practice folder `taskvoice try` made; the tour refuses to run anywhere else.
+    #[arg(long, value_name = "DIR")]
+    pub dir: PathBuf,
+}
 
 #[derive(Debug, Args)]
 pub struct CompletionsArgs {
@@ -524,6 +539,12 @@ impl Command {
                 signals: Signals::Stop,
                 ..before_config
             },
+            // Waits for its tour and removes the practice folder however the tour ended.
+            Self::Try => CommandPolicy {
+                signals: Signals::HandledByCommand,
+                ..before_config
+            },
+            Self::TryTour(_) => CommandPolicy::WATCHED,
             Self::Record(_) | Self::Text(_) => CommandPolicy::CAPTURE,
             Self::Meeting(args) => match args.action {
                 None => CommandPolicy::CAPTURE,
@@ -2307,17 +2328,14 @@ mod tests {
         let err = Cli::try_parse_validated_from(args(&["tody"]))
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("a similar subcommand exists: 'today'"),
-            "{err}"
-        );
+        assert!(err.contains("'today'"), "{err}");
     }
 
     #[test]
-    fn no_command_or_alias_is_hidden_except_the_internal_worker() {
+    fn no_command_or_alias_is_hidden_except_the_internal_ones() {
         fn check(cmd: &clap::Command) {
             for sub in cmd.get_subcommands() {
-                if sub.get_name() == "_capture-worker" {
+                if ["_capture-worker", "_try-tour"].contains(&sub.get_name()) {
                     assert!(sub.is_hide_set());
                     continue;
                 }

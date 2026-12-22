@@ -40,7 +40,7 @@ use std::time::Instant;
 /// Reopen saved items in Review and commit what is confirmed: a retried `.items.json`, or an
 /// inbox entry the model already structured. `source` names the claimed file; `notice` is shown
 /// above the items (an inbox entry's changed targets).
-pub(super) fn run_saved_items_flow(
+pub(crate) fn run_saved_items_flow(
     request: CaptureRequest<'_>,
     output: CaptureOutput,
     saved: FailedItemsPayload,
