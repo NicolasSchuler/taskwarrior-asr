@@ -1370,6 +1370,25 @@ fn completed_since_matches_filtering_the_full_export_in_rust() {
     );
 }
 
+/// Asked with `rc.confirmation=no`, Taskwarrior 2.x creates a missing configuration file without
+/// asking, where 3.x refuses. The readiness check must see the missing file on both and leave
+/// creating it to the user (DX-9).
+#[test]
+fn the_readiness_check_reports_a_missing_configuration_file_without_creating_it() {
+    if !task_available_for_tests(
+        "the_readiness_check_reports_a_missing_configuration_file_without_creating_it",
+    ) {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let taskrc = tmp.path().join("missing-taskrc");
+    let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &tmp.path().join("data"));
+    let err = tw.check_ready().unwrap_err();
+    assert!(TaskwarriorClient::lacks_rc_file(&err), "{err}");
+    assert!(!taskrc.exists(), "the check created the configuration file");
+    assert_eq!(tw.call_count(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn hung_task_binary_times_out_within_the_deadline() {

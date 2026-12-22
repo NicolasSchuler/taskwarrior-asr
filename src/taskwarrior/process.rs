@@ -439,13 +439,23 @@ impl TaskwarriorClient {
     }
 
     /// Check whether Taskwarrior can execute a read query (verifies `.taskrc` / data store).
+    ///
+    /// Unlike every other call, without `rc.confirmation=no`: with it, Taskwarrior 2.x creates a
+    /// missing configuration file without asking, where 3.x refuses ([`Self::lacks_rc_file`]).
+    /// Without it, 2.x asks, reads no answer from the empty standard input and refuses too.
     pub(crate) fn check_ready(&self) -> Result<(), TaskwarriorError> {
-        let args = vec![
-            "rc.verbose=nothing".to_string(),
-            "rc.gc=0".to_string(),
-            "_version".to_string(),
-        ];
-        let out = self.run_raw(&args)?;
+        self.call_counter.fetch_add(1, Ordering::Relaxed);
+        let mut cmd = Command::new(&self.task_bin);
+        cmd.args(&self.extra_rc)
+            .args([
+                "rc.bulk=0",
+                "rc.context=none",
+                "rc.verbose=nothing",
+                "rc.gc=0",
+                "_version",
+            ])
+            .env("LC_ALL", "C");
+        let out = self.run_with_deadline(&mut cmd, false, None)?;
         if !out.status.success() {
             return Err(TaskwarriorError::from_failed_output(&out));
         }
