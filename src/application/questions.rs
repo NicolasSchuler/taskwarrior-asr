@@ -51,6 +51,13 @@ pub(crate) async fn run_ask_flow(
         ui,
         notify_enabled,
     } = output;
+    // A spoken question stops with Enter: without a terminal to press it on, the microphone
+    // would record until the time limit. Refused before anything opens.
+    if args.question.is_empty() && args.file.is_none() && !ui.can_prompt {
+        anyhow::bail!(
+            "no question given, and no terminal to record a spoken one on: give it as text, `taskvoice ask \"what is due this week?\"`, or as a recording with `--file`"
+        );
+    }
     let mut metrics = RunMetrics::new("ask");
     metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());

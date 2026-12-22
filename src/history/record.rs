@@ -17,7 +17,8 @@ use crate::domain::{
 };
 use crate::planning::plan_batch;
 use crate::taskwarrior::{
-    ExportedTask, FailedExit, TaskwarriorClient, TaskwarriorError as Error, project_matches_scope,
+    ExportedTask, FailedExit, TaskwarriorClient, TaskwarriorError as Error, UnavailableTarget,
+    project_matches_scope,
 };
 
 /// Where a recorded direct change is written: its commit options, the state folder that holds
@@ -221,10 +222,11 @@ impl TaskwarriorClient {
         scope: Option<&str>,
         moved_project: Option<&Option<String>>,
     ) -> Result<TwTask, Error> {
-        let task = task.ok_or_else(|| Error::CommandFailed {
-            code: Some(1),
-            stderr: format!("task `{target}` not found"),
-        })?;
+        let unavailable = |reason| Error::TargetUnavailable {
+            target: target.to_owned(),
+            reason,
+        };
+        let task = task.ok_or_else(|| unavailable(UnavailableTarget::Missing))?;
         if Uuid::parse_str(&task.uuid).is_err() {
             return Err(InputError::InvalidIdentifier { raw: task.uuid }.into());
         }
@@ -232,11 +234,19 @@ impl TaskwarriorClient {
             Some(expected) => task.project == *expected,
             None => scope.is_none_or(|scope| project_matches_scope(task.project.as_deref(), scope)),
         };
-        if !matches!(task.status.as_str(), "pending" | "waiting") || !scope_ok {
-            return Err(Error::CommandFailed {
-                code: Some(1),
-                stderr: format!("task `{target}` is no longer open in the selected scope"),
-            });
+        if !matches!(task.status.as_str(), "pending" | "waiting") {
+            return Err(unavailable(UnavailableTarget::Closed {
+                status: task.status,
+            }));
+        }
+        if !scope_ok {
+            return Err(unavailable(UnavailableTarget::OutsideProject {
+                project: task.project,
+                expected: match moved_project {
+                    Some(expected) => expected.clone(),
+                    None => scope.map(str::to_owned),
+                },
+            }));
         }
         Ok(task)
     }
@@ -276,9 +286,9 @@ impl TaskwarriorClient {
             };
             if let Some(task) = prior {
                 if closed.contains(&task.uuid) {
-                    return Err(Error::CommandFailed {
-                        code: Some(1),
-                        stderr: "a later item targets a task closed earlier in this batch".into(),
+                    return Err(Error::TargetUnavailable {
+                        target: operation.target().unwrap_or(&task.uuid).to_owned(),
+                        reason: UnavailableTarget::ClosedEarlierInBatch,
                     });
                 }
                 if matches!(

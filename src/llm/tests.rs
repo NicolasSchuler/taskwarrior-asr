@@ -63,12 +63,16 @@ fn validation_rejects_bad_due_or_empty_items() {
         )
         .is_err()
     );
+    let err = parse_and_validate_items(
+        r#"{"items": [{"kind":"done","description":"Missing target"}]}"#,
+        "23:59:59",
+    )
+    .unwrap_err()
+    .to_string();
+    // The kind as the prompt names it, not Rust's `Complete`.
     assert!(
-        parse_and_validate_items(
-            r#"{"items": [{"kind":"done","description":"Missing target"}]}"#,
-            "23:59:59"
-        )
-        .is_err()
+        err.ends_with("item[0].target is required for `done`"),
+        "{err}"
     );
 }
 

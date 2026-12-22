@@ -126,7 +126,7 @@ fn start_input_stream(
         SampleFormat::I32 => for_sample!(i32, |s| (s as f32) / (i32::MAX as f32)),
         other => {
             return Err(AudioError::ConfigError(format!(
-                "unsupported sample format: {other:?}"
+                "unsupported sample format: {other}"
             )));
         }
     };

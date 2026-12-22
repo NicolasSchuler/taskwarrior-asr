@@ -323,7 +323,7 @@ impl CaptureCommitFailure {
                 path.display()
             )),
             SavedRemainder::SaveFailed(err) => line.push_str(&format!(
-                "; could NOT be saved for `taskvoice retry` ({:?})",
+                "; could NOT be saved for `taskvoice retry` ({})",
                 err.kind()
             )),
             SavedRemainder::NotRequested => {}

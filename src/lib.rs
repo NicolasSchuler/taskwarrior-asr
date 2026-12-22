@@ -120,7 +120,7 @@ pub use crate::http::ConnectFailure;
 pub use crate::llm::LlmError;
 pub use crate::notify::send_notification;
 pub use crate::state::format::NewerFormat;
-pub use crate::taskwarrior::TaskwarriorError;
+pub use crate::taskwarrior::{TaskwarriorError, UnavailableTarget};
 pub use crate::ui::overlay::handle_overlay_error;
 pub use crate::ui::{sanitize_display_text, style};
 
@@ -451,7 +451,29 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     if policy.sends_repository_text {
         settings::report_withheld_repository_text(policy.detached, &state, ui);
     }
-    stopped_by_signal(result, policy.signals)
+    stopped_by_signal(
+        output_no_longer_read(result, policy.signals),
+        policy.signals,
+    )
+}
+
+/// Whether `err` comes from writing results to a standard output nobody reads any more (the end
+/// of `| head -1`). The binary prints no message for it: there is nobody to tell.
+pub fn stdout_closed(err: &anyhow::Error) -> bool {
+    tty::is_closed_stdout(err)
+}
+
+/// A command that only prints (no capture, write or screen in progress, [`Signals::Default`]),
+/// or one that already delivered its work, succeeded even when the reader of its output left
+/// early, as `taskvoice completions zsh | head -1` does. Any other command keeps the error
+/// (exit code 1, printed without a message), since part of its work may not have happened.
+fn output_no_longer_read(result: anyhow::Result<()>, signals: Signals) -> anyhow::Result<()> {
+    match result {
+        Err(err) if stdout_closed(&err) && (signals == Signals::Default || work_completed()) => {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// `init`, `config` and `trust` run before the config loads: `init` must start with a missing
@@ -473,7 +495,7 @@ async fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
         Some(Command::Man(args)) => generate::run_man(args.dir.as_deref()),
         _ => unreachable!("Command::policy sends no other command here"),
     };
-    stopped_by_signal(result, signals)
+    stopped_by_signal(output_no_longer_read(result, signals), signals)
 }
 
 /// A command stopped by a signal did not finish what it was asked to do, unless it handles the

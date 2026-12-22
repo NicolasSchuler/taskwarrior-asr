@@ -257,6 +257,7 @@ impl Restoration {
                 _ => {
                     return Err(Error::Conflict {
                         uuid: uuid.to_owned(),
+                        id: None,
                         reason: format!(
                             "Cannot safely restore the recorded {} value",
                             field.label()

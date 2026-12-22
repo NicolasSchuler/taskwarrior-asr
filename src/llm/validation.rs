@@ -568,7 +568,10 @@ fn validate_raw_items(
         // from another project or one renumbered since the snapshot cannot hit the wrong task.
         let target = if kind.targets_existing() {
             let raw_t = target.ok_or_else(|| {
-                LlmError::InvalidSchema(format!("item[{idx}].target is required for `{kind:?}`"))
+                LlmError::InvalidSchema(format!(
+                    "item[{idx}].target is required for `{}`",
+                    kind.prompt_name()
+                ))
             })?;
             if let Some(tasks) = open_tasks {
                 let uuid = tasks.resolve(&raw_t).ok_or_else(|| {

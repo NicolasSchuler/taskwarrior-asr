@@ -13,7 +13,7 @@ pub(crate) use writes::{FailedExit, Restoration, Restored, is_safe_restorable_pr
 
 pub(crate) use arguments::operation_command;
 pub use arguments::{BuiltItemCommand, preview_operation};
-pub use error::TaskwarriorError;
+pub use error::{TaskwarriorError, UnavailableTarget};
 pub use export::*;
 pub use fields::*;
 pub use process::*;

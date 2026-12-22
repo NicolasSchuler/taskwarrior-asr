@@ -34,6 +34,15 @@ pub enum TaskwarriorError {
     #[error("taskwarrior command failed ({}): {stderr}", describe_exit_code(*.code))]
     CommandFailed { code: Option<i32>, stderr: String },
 
+    /// A change names a task it cannot apply to, found before anything was written: no task has
+    /// that ID or UUID, or the task is no longer open in the project the change is limited to.
+    #[error("{}", describe_unavailable_target(.target, .reason))]
+    TargetUnavailable {
+        /// The ID or UUID as the change gave it.
+        target: String,
+        reason: UnavailableTarget,
+    },
+
     /// `task` was stopped by a signal before it reported a result (reads only; an interrupted
     /// write is [`Self::UnknownWrite`]).
     #[error("taskwarrior command was stopped by signal {signal}: {stderr}")]
@@ -79,8 +88,14 @@ pub enum TaskwarriorError {
     )]
     UnknownWrite { reason: String },
 
-    #[error("undo conflict for task {uuid}: {reason}")]
-    Conflict { uuid: String, reason: String },
+    /// Undo cannot revert a change to this task as recorded. Shown with the task's number when
+    /// it has one (`id`, an open task's working number), else its UUID.
+    #[error("undo conflict for task {}: {reason}", conflict_task_label(.uuid, *.id))]
+    Conflict {
+        uuid: String,
+        id: Option<u64>,
+        reason: String,
+    },
 
     #[error(
         "undo stopped before every item was reverted: {reason}{}",
@@ -115,6 +130,68 @@ pub enum TaskwarriorError {
     #[error("undo history cannot be used by this version of taskvoice")]
     NewerHistory(#[source] crate::state::format::NewerFormat),
 }
+/// Why the task a change names cannot take it ([`TaskwarriorError::TargetUnavailable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnavailableTarget {
+    /// No task has this ID or UUID.
+    Missing,
+    /// The task exists but is no longer open: its Taskwarrior status (`completed`, `deleted`).
+    Closed { status: String },
+    /// The task is open, but in another project than the one the change is limited to.
+    OutsideProject {
+        /// The task's project.
+        project: Option<String>,
+        /// The project the change is limited to.
+        expected: Option<String>,
+    },
+    /// An earlier item of the same batch completes or deletes it.
+    ClosedEarlierInBatch,
+}
+
+/// `#12` for an open task's number, the UUID otherwise.
+fn conflict_task_label(uuid: &str, id: Option<u64>) -> String {
+    match id.filter(|&id| id > 0) {
+        Some(id) => format!("#{id}"),
+        None => uuid.to_owned(),
+    }
+}
+
+/// `#12` for a task number, the UUID in backticks otherwise.
+pub(crate) fn task_reference(target: &str) -> String {
+    if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
+        format!("#{target}")
+    } else {
+        format!("`{target}`")
+    }
+}
+
+fn describe_unavailable_target(target: &str, reason: &UnavailableTarget) -> String {
+    let task = task_reference(target);
+    let project = |name: &Option<String>| match name {
+        Some(name) => format!("project `{name}`"),
+        None => "no project".to_string(),
+    };
+    match reason {
+        UnavailableTarget::Missing => format!("no task {task}"),
+        UnavailableTarget::Closed { status } => match status.as_str() {
+            "completed" => format!("task {task} is already done"),
+            "deleted" => format!("task {task} was deleted"),
+            other => format!("task {task} is not open (status `{other}`)"),
+        },
+        UnavailableTarget::OutsideProject {
+            project: actual,
+            expected,
+        } => format!(
+            "task {task} has {}, not {}",
+            project(actual),
+            project(expected)
+        ),
+        UnavailableTarget::ClosedEarlierInBatch => {
+            format!("task {task} is completed or deleted by an earlier item of this change")
+        }
+    }
+}
+
 fn format_history_warnings(warnings: &[String]) -> String {
     warnings.iter().map(|w| format!(" ({w})")).collect()
 }
@@ -163,6 +240,19 @@ impl TaskwarriorError {
                 "Taskwarrior write outcome unknown".to_owned()
             }
             Self::Conflict { uuid, .. } => format!("undo conflict for task {uuid}"),
+            // Task numbers, UUIDs and fixed text; the project names are left out.
+            Self::TargetUnavailable { target, reason } => {
+                let task = task_reference(target);
+                match reason {
+                    UnavailableTarget::Missing => format!("no task {task}"),
+                    UnavailableTarget::Closed { .. } | UnavailableTarget::ClosedEarlierInBatch => {
+                        format!("task {task} is not open")
+                    }
+                    UnavailableTarget::OutsideProject { .. } => {
+                        format!("task {task} is outside the selected project")
+                    }
+                }
+            }
             Self::UndoIncomplete { .. } => "undo stopped before every item was reverted".to_owned(),
             Self::ParseExport(err) => format!(
                 "failed to parse taskwarrior export JSON (line {}, column {})",

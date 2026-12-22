@@ -111,6 +111,9 @@ impl TaskwarriorClient {
         };
         let mut failure = None;
         let mut conflicts = 0;
+        // The task numbers conflicts reported, so an earlier change to the same task names it
+        // the same way.
+        let mut numbers: HashMap<String, u64> = HashMap::new();
         for original in report.batch.items.iter().rev() {
             let mut item = original.clone();
             let normalized_uuid = item.uuid.as_deref().map(canonical_uuid_key);
@@ -121,6 +124,9 @@ impl TaskwarriorClient {
                 Some(&conflict) => Err((
                     Error::Conflict {
                         uuid: item.uuid.clone().unwrap(),
+                        id: normalized_uuid
+                            .as_deref()
+                            .and_then(|uuid| numbers.get(uuid).copied()),
                         reason: "A later change to this task must be undone first".into(),
                     },
                     conflict,
@@ -139,6 +145,11 @@ impl TaskwarriorClient {
             let outcome = match result {
                 Ok(outcome) => outcome,
                 Err((err, conflict)) => {
+                    if let (Error::Conflict { id: Some(id), .. }, Some(uuid)) =
+                        (&err, normalized_uuid.as_ref())
+                    {
+                        numbers.insert(uuid.clone(), *id);
+                    }
                     blocked.extend(normalized_uuid.map(|uuid| (uuid, conflict)));
                     let reason = err.to_string();
                     if conflict && request.skip_conflicts {
@@ -214,6 +225,7 @@ impl TaskwarriorClient {
             Some(row) => row.clone(),
             None => self.fetch_export(&uuid)?.ok_or_else(|| Error::Conflict {
                 uuid: uuid.clone(),
+                id: None,
                 reason: "Task missing or purged".into(),
             })?,
         };
@@ -226,12 +238,26 @@ impl TaskwarriorClient {
             {
                 return Err(Error::Conflict {
                     uuid,
+                    id: row.task.id,
                     reason: "Task has additional native attributes. Refusing to delete it".into(),
                 });
             }
             check_step(step, &mut row.task, &mut inverse)?;
         }
-        let restored = self.restore_fields(&uuid, &inverse, simulation.is_some())?;
+        let restored = self
+            .restore_fields(&uuid, &inverse, simulation.is_some())
+            .map_err(|err| match err {
+                Error::Conflict {
+                    uuid,
+                    id: None,
+                    reason,
+                } => Error::Conflict {
+                    uuid,
+                    id: current.id,
+                    reason,
+                },
+                other => other,
+            })?;
         if matches!(restored, Restored::Nothing) && inverse.annotation.is_none() {
             if effect.steps.contains(&UndoStep::Unavailable) {
                 return Ok(UndoOutcome::Skipped {
@@ -337,6 +363,7 @@ fn canonical_uuid_key(raw: &str) -> String {
 fn check_step(step: &UndoStep, task: &mut TwTask, inverse: &mut Restoration) -> Result<(), Error> {
     let conflict = |reason: &str| Error::Conflict {
         uuid: task.uuid.clone(),
+        id: task.id,
         reason: reason.to_owned(),
     };
     match step {

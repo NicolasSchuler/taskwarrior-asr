@@ -73,6 +73,7 @@ error: refusing to structure the text: there is no terminal to review on (stdin 
 - Errors, warnings, progress and the interactive screens go to stderr, so redirecting stdout captures only the results. A capture stays interactive with its stdout redirected.
 - An error prints as an `error:` line, then any number of `caused by:` lines, then at most one `hint:` line, and the command exits with code 1. A usage error (a wrong flag) prints the command's usage instead and exits with code 2.
 - With `--json`, taskvoice leaves its progress output and most warnings off stderr. Errors still go there.
+- When the reader of stdout stops early, as `head` does in `taskvoice findings | head -3`, taskvoice prints no error. A command that only prints (`findings`, `status`, `context`, `completions`, ...) exits with code 0. One that changes tasks or holds a screen exits with code 1; if a change was already saved, it says so on stderr, because the receipt was its only record (see [Signals](#signals)).
 - Under `--overlay`, an error also sends a notification and keeps the Kitty overlay open until you press a key ([Hotkey, terminals and shell](integrations.md)).
 
 ## JSON output
