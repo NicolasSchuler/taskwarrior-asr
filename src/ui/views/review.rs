@@ -11,7 +11,7 @@ use super::hints::{
 use super::text::{truncate_chars, viewport_window};
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
 use crate::planning::plan_batch;
-use crate::taskwarrior::{TwTask, format_dated_due_pill, preview_operation};
+use crate::taskwarrior::{format_dated_due_pill, preview_operation};
 use crate::ui::renderer::SelectionFrame;
 use crate::ui::{sanitize_display_text, style};
 
@@ -22,63 +22,6 @@ use crate::ui::{sanitize_display_text, style};
 pub struct ReviewTargetInfo {
     pub id: Option<u64>,
     pub description: String,
-}
-
-/// Look up the existing task each mutation item targets against `open_tasks` (matching by numeric
-/// working ID, exact UUID, or unique ≥4-char UUID prefix).
-pub fn resolve_review_targets(
-    items: &[StructuredItem],
-    open_tasks: &[TwTask],
-) -> Vec<Option<ReviewTargetInfo>> {
-    items
-        .iter()
-        .map(|item| {
-            if !matches!(
-                item.kind,
-                ItemKind::Complete
-                    | ItemKind::Update
-                    | ItemKind::Annotate
-                    | ItemKind::Start
-                    | ItemKind::Stop
-            ) {
-                return None;
-            }
-            let target = item.target.as_deref()?.trim();
-            if target.is_empty() {
-                return None;
-            }
-            let matched = if let Some(num_str) = target.strip_prefix('#').or(Some(target))
-                && !num_str.is_empty()
-                && num_str.chars().all(|c| c.is_ascii_digit())
-            {
-                let id = num_str.parse::<u64>().ok().filter(|&v| v > 0)?;
-                open_tasks.iter().find(|t| t.id == Some(id))
-            } else if let Some(exact) = open_tasks
-                .iter()
-                .find(|t| t.uuid.eq_ignore_ascii_case(target))
-            {
-                Some(exact)
-            } else if target.len() >= 4 && target.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-            {
-                let lower = target.to_ascii_lowercase();
-                let mut matches = open_tasks
-                    .iter()
-                    .filter(|t| t.uuid.to_ascii_lowercase().starts_with(&lower));
-                let first = matches.next();
-                if matches.next().is_none() {
-                    first
-                } else {
-                    None
-                }
-            } else {
-                None
-            }?;
-            Some(ReviewTargetInfo {
-                id: matched.id.filter(|&v| v > 0),
-                description: matched.description.clone(),
-            })
-        })
-        .collect()
 }
 
 /// Interactive per-card selection/skip state during the Review stage.

@@ -34,7 +34,7 @@ pub use lists::{
     today_viewport_rows,
 };
 pub use review::{
-    ReviewViewState, render_review_selection, resolve_review_targets, review_visible_cards,
+    ReviewTargetInfo, ReviewViewState, render_review_selection, review_visible_cards,
 };
 #[cfg(test)]
 pub(crate) use text::display_width;

@@ -6,6 +6,7 @@ use crate::domain::StructuredItem;
 use crate::llm::WorkspaceSnapshot;
 use crate::taskwarrior;
 use crate::taskwarrior::{TaskwarriorClient, TwTask, validate_task_identifier};
+use crate::ui::views::ReviewTargetInfo;
 use crate::ui::{UiContext, sanitize_display_text, style};
 use chrono::{DateTime, Local};
 use std::io::{self, Write};
@@ -185,16 +186,48 @@ pub(super) fn pin_review_targets(
             continue;
         }
         let target = validate_task_identifier(item.target.as_deref().unwrap_or_default())?;
-        let id = target.parse::<u64>().ok();
-        let task = open_tasks
-            .iter()
-            .find(|task| (id.is_some() && task.id == id) || task.uuid.eq_ignore_ascii_case(&target))
-            .ok_or_else(|| {
-                anyhow::anyhow!("target {target} is not an open task in the reviewed workspace")
-            })?;
+        let task = find_open_task(&target, open_tasks).ok_or_else(|| {
+            anyhow::anyhow!("target {target} is not an open task in the reviewed workspace")
+        })?;
         item.target = Some(task.uuid.clone());
     }
     Ok(())
+}
+
+/// The open task a validated identifier (see [`validate_task_identifier`]) names: by working
+/// ID, or by UUID.
+fn find_open_task<'a>(target: &str, open_tasks: &'a [TwTask]) -> Option<&'a TwTask> {
+    let id = target.parse::<u64>().ok();
+    open_tasks
+        .iter()
+        .find(|task| (id.is_some() && task.id == id) || task.uuid.eq_ignore_ascii_case(target))
+}
+
+/// The open task an item acts on, when its target is one a commit accepts.
+fn review_target<'a>(item: &StructuredItem, open_tasks: &'a [TwTask]) -> Option<&'a TwTask> {
+    if item.kind.creates_task() {
+        return None;
+    }
+    let target = validate_task_identifier(item.target.as_deref().unwrap_or_default()).ok()?;
+    find_open_task(&target, open_tasks)
+}
+
+/// The number and title Review shows for the existing task each item acts on: `None` for new
+/// tasks and for targets a commit would refuse (not a working ID or full UUID, or not open in
+/// `open_tasks`), matched exactly like [`pin_review_targets`].
+pub(super) fn resolve_review_targets(
+    items: &[StructuredItem],
+    open_tasks: &[TwTask],
+) -> Vec<Option<ReviewTargetInfo>> {
+    items
+        .iter()
+        .map(|item| {
+            review_target(item, open_tasks).map(|task| ReviewTargetInfo {
+                id: task.id.filter(|&id| id > 0),
+                description: task.description.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Pin every resolvable working ID to its UUID without failing the whole batch, returning
@@ -209,16 +242,7 @@ pub(super) fn pin_resolvable_targets(
         if item.kind.creates_task() {
             continue;
         }
-        let Ok(target) = validate_task_identifier(item.target.as_deref().unwrap_or_default())
-        else {
-            unresolved.push(idx);
-            continue;
-        };
-        let id = target.parse::<u64>().ok();
-        if let Some(task) = open_tasks
-            .iter()
-            .find(|task| (id.is_some() && task.id == id) || task.uuid.eq_ignore_ascii_case(&target))
-        {
+        if let Some(task) = review_target(item, open_tasks) {
             item.target = Some(task.uuid.clone());
         } else {
             unresolved.push(idx);

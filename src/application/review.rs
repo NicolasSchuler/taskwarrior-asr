@@ -1,7 +1,7 @@
 //! Present, edit and confirm operations against a stable workspace snapshot.
 
 use super::editor::edit_items_in_editor;
-use super::workspace::{pin_resolvable_targets, pin_review_targets};
+use super::workspace::{pin_resolvable_targets, pin_review_targets, resolve_review_targets};
 use crate::application::ConfirmationRequired;
 use crate::application::OutputMode;
 use crate::capture_commit::CaptureReview;
@@ -17,10 +17,7 @@ use crate::ui::input::{
     DiscardKey, LastCancelKey, discard_key, drain_pending_key_events, is_discard_key,
 };
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{
-    RenderEnv, ReviewViewState, render_review_selection, resolve_review_targets,
-    review_visible_cards,
-};
+use crate::ui::views::{RenderEnv, ReviewViewState, render_review_selection, review_visible_cards};
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;

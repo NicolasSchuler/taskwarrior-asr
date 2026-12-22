@@ -1184,6 +1184,68 @@ fn edited_working_id_is_pinned_before_confirmation() {
     assert!(pin_review_targets(&mut items, &[other]).is_err());
 }
 
+/// Review shows a target's number and title only when the commit would accept the target: a
+/// working ID or a full UUID of an open task, matched like `pin_review_targets` does. A UUID
+/// prefix is not a target Taskwarrior writes accept, so Review does not dress it up as one.
+#[test]
+fn review_targets_resolve_exactly_like_the_commit_pins_them() {
+    let open: Vec<TwTask> = serde_json::from_value(json!([
+        {"uuid":"8045d1d7-aaaa-4bbb-8ccc-dddddddddddd", "id":3, "status":"pending", "description":"Fix the tokenizer test"},
+        {"uuid":"99990000-1111-4222-8333-444444444444", "status":"waiting", "description":"Waiting benchmark"}
+    ]))
+    .unwrap();
+    let item = |kind: ItemKind, target: Option<&str>| StructuredItem {
+        kind,
+        description: String::new(),
+        target: target.map(str::to_string),
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: vec![],
+    };
+    let mut items = vec![
+        item(ItemKind::Complete, Some("3")),
+        item(ItemKind::Start, Some("#3")),
+        item(
+            ItemKind::Annotate,
+            Some("99990000-1111-4222-8333-444444444444"),
+        ),
+        item(
+            ItemKind::Update,
+            Some("8045D1D7-AAAA-4BBB-8CCC-DDDDDDDDDDDD"),
+        ),
+        item(ItemKind::Stop, Some("8045d1d7")),
+        item(ItemKind::Complete, Some("0")),
+        item(
+            ItemKind::Complete,
+            Some("deadbeef-0000-4000-8000-000000000000"),
+        ),
+        item(ItemKind::Todo, Some("3")),
+    ];
+    let shown: Vec<_> = resolve_review_targets(&items, &open)
+        .into_iter()
+        .map(|info| info.map(|info| (info.id, info.description)))
+        .collect();
+    let tokenizer = Some((Some(3), "Fix the tokenizer test".to_string()));
+    assert_eq!(
+        shown,
+        vec![
+            tokenizer.clone(),
+            tokenizer.clone(),
+            Some((None, "Waiting benchmark".to_string())),
+            tokenizer,
+            None,
+            None,
+            None,
+            None,
+        ]
+    );
+    // The same items the commit would refuse are the ones Review flags.
+    let unresolved = pin_resolvable_targets(&mut items, &open);
+    assert_eq!(unresolved, vec![4, 5, 6]);
+}
+
 #[test]
 fn editor_parser_accepts_toml_json_wait_and_action_kinds() {
     let toml_doc = r#"

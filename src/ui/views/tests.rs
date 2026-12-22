@@ -958,7 +958,7 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
         StructuredItem {
             kind: ItemKind::Start,
             description: String::new(),
-            target: Some("8045d1d7".into()),
+            target: Some("8045d1d7-aaaa-bbbb-cccc-dddddddddddd".into()),
             project: None,
             due: None,
             wait: None,
@@ -998,7 +998,20 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
     ];
 
     let mut state = ReviewViewState::new(items.len(), false, false);
-    state.target_tasks = resolve_review_targets(&items, &open_tasks);
+    // What application::workspace::resolve_review_targets finds for these items.
+    let info = |task: &TwTask| {
+        Some(ReviewTargetInfo {
+            id: task.id,
+            description: task.description.clone(),
+        })
+    };
+    state.target_tasks = vec![
+        info(&open_tasks[0]),
+        info(&open_tasks[0]),
+        info(&open_tasks[0]),
+        info(&open_tasks[1]),
+        None,
+    ];
     let opts = CommitOptions::default();
     let frame = render_review_frame(
         None,
@@ -1019,7 +1032,7 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
     assert!(joined.contains("↳ note: Fixed on main"), "{joined}");
     assert!(!joined.contains("[8045d1d7]"), "{joined}");
 
-    // Prefix-resolved Start shows #3 + existing description (not "(start active timer)").
+    // A resolved Start shows #3 + existing description (not "(start active timer)").
     assert!(
         joined.contains("▶ START    #3 Fix the tokenizer test"),
         "{joined}"
