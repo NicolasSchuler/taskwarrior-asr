@@ -23,6 +23,8 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::domain::parse_time_of_day;
+
 mod pass_through;
 
 use pass_through::{PassThrough, parse_field_value, pass_through_warnings};
@@ -2068,14 +2070,6 @@ fn read_env<T>(
 
 fn parse_u64(raw: &str) -> Option<u64> {
     raw.parse().ok()
-}
-
-/// A time of day written `HH:MM` or `HH:MM:SS` (24-hour clock), as `behavior.default_due_time`.
-pub fn parse_time_of_day(raw: &str) -> Option<chrono::NaiveTime> {
-    let trimmed = raw.trim();
-    chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S")
-        .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M"))
-        .ok()
 }
 
 /// The settings a TOML file may hold, as a table with every setting populated (see

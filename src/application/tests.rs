@@ -5,14 +5,14 @@ use crate::capture_commit::CaptureOrigin;
 use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
-use crate::domain::{ItemKind, Priority, StructuredItem};
+use crate::domain::{ItemKind, Priority, StructuredItem, TwTask};
 use crate::in_flight::InFlightCapture;
 use crate::perf::RunMetrics;
 use crate::providers::{Providers, WarmUp};
 use crate::recovery::store::CaptureStage;
 use crate::recovery::store::{FailedCapture, list_failed_captures, read_failed_meta};
 use crate::shutdown::TEST_TERMINATION_REQUESTED;
-use crate::taskwarrior::{TaskwarriorClient, TwTask};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::{TerminalGuard, UiContext};
 use crate::{

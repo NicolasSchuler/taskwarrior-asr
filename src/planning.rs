@@ -1,11 +1,8 @@
 //! Translate wire-format items once into the operations seen by Review and the executor.
 use crate::domain::{
-    CommitOptions, Creation, DirectChange, ItemKind, Operation, PatchField, StructuredItem,
-    TaskPatch, TaskUpdate,
-};
-use crate::taskwarrior::{
-    DEFAULT_WAIT_TIME, TaskwarriorError as Error, clean_task_text, normalize_due, sanitize_project,
-    sanitize_tag, validate_task_identifier,
+    CommitOptions, Creation, DEFAULT_WAIT_TIME, DirectChange, InputError as Error, ItemKind,
+    Operation, PatchField, StructuredItem, TaskPatch, TaskUpdate, clean_task_text, normalize_due,
+    sanitize_project, sanitize_tag, validate_task_identifier,
 };
 
 #[derive(Debug, Clone)]
@@ -187,14 +184,19 @@ fn plan_one(item: &mut StructuredItem, opts: &CommitOptions) -> Result<Operation
         ItemKind::Start => Ok(Operation::Start { target }),
         ItemKind::Stop => Ok(Operation::Stop { target }),
         ItemKind::Update => {
+            // The wire format's empty string ("clear the project") becomes `PatchField::Clear`
+            // here, the one place an item turns into a patch.
             let update = TaskUpdate {
-                description: nonempty(Some(&item.description)),
-                project: item.project.clone(),
-                due: item.due.clone(),
-                wait: item.wait.clone(),
-                priority: item.priority.map(Some),
-                add_tags: item.tags.clone(),
-                ..Default::default()
+                patch: TaskPatch {
+                    description: nonempty(Some(&item.description)),
+                    project: PatchField::from_input(item.project.clone()),
+                    due: PatchField::from_input(item.due.clone()),
+                    wait: PatchField::from_input(item.wait.clone()),
+                    priority: item.priority.map_or(PatchField::Unchanged, PatchField::Set),
+                    add_tags: item.tags.clone(),
+                    remove_tags: Vec::new(),
+                },
+                note: None,
             };
             let op = plan_update(target, &update, &opts.default_due_time)?;
             if let Operation::Update { patch, .. } = &op {
@@ -224,12 +226,28 @@ fn nonempty(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn date_patch(raw: Option<&str>, default: &str) -> Result<PatchField<String>, Error> {
-    match raw {
-        None => Ok(PatchField::Unchanged),
-        Some(value) if value.trim().is_empty() => Ok(PatchField::Clear),
-        Some(value) => Ok(PatchField::Set(normalize_due(value, default)?)),
-    }
+/// A requested project change, checked: a name is sanitized, and one with nothing usable left
+/// is an error.
+fn project_patch(requested: &PatchField<String>) -> Result<PatchField<String>, Error> {
+    Ok(match requested {
+        PatchField::Unchanged => PatchField::Unchanged,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(raw) => {
+            PatchField::Set(sanitize_project(raw).ok_or_else(|| Error::InvalidFilter {
+                field: "project",
+                raw: raw.clone(),
+            })?)
+        }
+    })
+}
+
+/// A requested due or wait change, checked: a date gets `default` as its time of day.
+fn date_patch(requested: &PatchField<String>, default: &str) -> Result<PatchField<String>, Error> {
+    Ok(match requested {
+        PatchField::Unchanged => PatchField::Unchanged,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(raw) => PatchField::Set(normalize_due(raw, default)?),
+    })
 }
 
 fn patch_tags(raw: &[String], field: &'static str) -> Result<Vec<String>, Error> {
@@ -251,28 +269,21 @@ pub(crate) fn plan_update(
     update: &TaskUpdate,
     default: &str,
 ) -> Result<Operation, Error> {
-    let description = update
+    let requested = &update.patch;
+    let description = requested
         .description
         .as_deref()
         .map(normalize_text)
         .transpose()?;
-    let annotate = update.annotate.as_deref().map(normalize_text).transpose()?;
+    let note = update.note.as_deref().map(normalize_text).transpose()?;
     let patch = TaskPatch {
         description: nonempty(description.as_deref()),
-        project: match normalize_project(update.project.as_deref())? {
-            None => PatchField::Unchanged,
-            Some(name) if name.is_empty() => PatchField::Clear,
-            Some(name) => PatchField::Set(name),
-        },
-        due: date_patch(update.due.as_deref(), default)?,
-        wait: date_patch(update.wait.as_deref(), DEFAULT_WAIT_TIME)?,
-        priority: match update.priority {
-            None => PatchField::Unchanged,
-            Some(None) => PatchField::Clear,
-            Some(Some(value)) => PatchField::Set(value),
-        },
-        add_tags: patch_tags(&update.add_tags, "add_tags")?,
-        remove_tags: patch_tags(&update.remove_tags, "remove_tags")?,
+        project: project_patch(&requested.project)?,
+        due: date_patch(&requested.due, default)?,
+        wait: date_patch(&requested.wait, DEFAULT_WAIT_TIME)?,
+        priority: requested.priority.clone(),
+        add_tags: patch_tags(&requested.add_tags, "add_tags")?,
+        remove_tags: patch_tags(&requested.remove_tags, "remove_tags")?,
     };
     if let Some(tag) = patch
         .add_tags
@@ -284,7 +295,7 @@ pub(crate) fn plan_update(
             raw: tag.clone(),
         });
     }
-    let note = nonempty(annotate.as_deref());
+    let note = nonempty(note.as_deref());
     // An annotation with no accompanying field change is itself the primary write.
     if patch.is_empty() {
         return match note {

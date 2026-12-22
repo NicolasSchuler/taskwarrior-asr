@@ -130,7 +130,8 @@ pub mod testing {
     pub use crate::capture_commit::{CaptureOrigin, commit_capture};
     pub use crate::config::Config;
     pub use crate::domain::{
-        CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate,
+        CommitOptions, DirectChange, ItemKind, PatchField, Priority, StructuredItem, TaskPatch,
+        TaskUpdate,
     };
     pub use crate::history::{
         AnnotationOutcome, UndoBatch, UndoBatchReport, UndoOutcome, history_path,

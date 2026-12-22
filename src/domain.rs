@@ -1,6 +1,20 @@
-//! Operations and values shared by capture, Review, commands, MCP and history.
+//! Operations and values shared by capture, Review, commands, MCP and history: item kinds,
+//! structured items and planned operations, the exported task (`TwTask`), and the rules that
+//! put task identifiers, projects, tags, text and dates into canonical form.
 
 use serde::{Deserialize, Serialize};
+
+mod task;
+mod values;
+
+pub use task::{TW_UTC_FORMAT, TwAnnotation, TwTask, parse_tw_utc, tw_timestamp_to_local_iso};
+#[cfg(test)]
+pub(crate) use values::normalize_due_in_tz;
+pub use values::{
+    DEFAULT_WAIT_TIME, InputError, clean_task_text, normalize_due, parse_time_of_day,
+    sanitize_project, sanitize_tag, validate_task_identifier,
+};
+
 /// What a structured item does. Parsed from LLM output, `$EDITOR` drafts, MCP input and
 /// `failed/*.items.json`, and serialized in lowercase (`"todo"`, `"finding"`, ...). `"done"` is
 /// accepted as an alias of `complete`.
@@ -228,11 +242,11 @@ pub struct StructuredItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     /// `YYYY-MM-DD` (gets `behavior.default_due_time`) or a local / RFC 3339 datetime; see
-    /// [`crate::taskwarrior::normalize_due`]. Used by `Todo` and `Update`.
+    /// [`crate::domain::normalize_due`]. Used by `Todo` and `Update`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     /// Taskwarrior `wait:`, which hides the task until then. Same forms as `due`; a date-only
-    /// value gets [`crate::taskwarrior::DEFAULT_WAIT_TIME`]. Used by `Todo` and `Update`.
+    /// value gets [`crate::domain::DEFAULT_WAIT_TIME`]. Used by `Todo` and `Update`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,35 +294,42 @@ impl Default for CommitOptions {
     }
 }
 
-/// Changes to an existing task. `None` leaves a field alone. For `project`, `due` and `wait`,
-/// `Some("")` clears the field; `priority: Some(None)` clears the priority. A blank
-/// `description` or `annotate` counts as unset.
+/// Changes to an existing task as a caller asked for them: field changes whose values planning
+/// has yet to check and put in canonical form (`plan_update`), and an optional note. A blank
+/// `description` or `note` counts as unset.
+///
+/// The command line, MCP and the wire format write "clear this field" as an empty string; they
+/// convert it once with [`PatchField::from_input`], so planning sees only [`PatchField::Clear`].
 #[derive(Debug, Clone, Default)]
 pub struct TaskUpdate {
-    pub description: Option<String>,
-    pub project: Option<String>,
-    pub due: Option<String>,
-    pub wait: Option<String>,
-    pub priority: Option<Option<Priority>>,
-    pub add_tags: Vec<String>,
-    pub remove_tags: Vec<String>,
+    pub patch: TaskPatch,
     /// A note is optional after a field change. With no fields it is the primary
     /// operation, so a failed annotation rejects the change.
-    pub annotate: Option<String>,
+    pub note: Option<String>,
 }
 
 impl TaskUpdate {
+    /// Whether this would change nothing: no field changes and no note.
     pub fn is_empty(&self) -> bool {
-        self.description
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-            && self.project.is_none()
-            && self.due.is_none()
-            && self.wait.is_none()
-            && self.priority.is_none()
-            && self.add_tags.is_empty()
-            && self.remove_tags.is_empty()
-            && self.annotate.as_deref().is_none_or(|s| s.trim().is_empty())
+        let blank = |text: &Option<String>| text.as_deref().is_none_or(|s| s.trim().is_empty());
+        // Every field by name, so a new one cannot be forgotten here.
+        let TaskPatch {
+            description,
+            project,
+            due,
+            wait,
+            priority,
+            add_tags,
+            remove_tags,
+        } = &self.patch;
+        blank(description)
+            && !project.changed()
+            && !due.changed()
+            && !wait.changed()
+            && !priority.changed()
+            && add_tags.is_empty()
+            && remove_tags.is_empty()
+            && blank(&self.note)
     }
 }
 
@@ -328,7 +349,8 @@ impl StructuredItem {
     }
 }
 
-/// A validated patch distinguishes an omitted field from an explicit reset.
+/// One field of a patch: left alone, cleared, or set. This is the only way taskvoice writes
+/// "clear this field" past the edges that read user input.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PatchField<T> {
     #[default]
@@ -343,6 +365,9 @@ impl<T> PatchField<T> {
     }
 }
 
+/// Field changes to an existing task. In a [`TaskUpdate`] the values are as the caller gave them;
+/// in an [`Operation::Update`] planning has checked them and put them in canonical form
+/// (sanitized project and tags, normalized dates, a non-blank description).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskPatch {
     pub description: Option<String>,
@@ -489,6 +514,17 @@ impl Field {
 }
 
 impl PatchField<String> {
+    /// A field change as the command line, MCP and the wire format write it: absent leaves the
+    /// field alone, an empty or blank string clears it, anything else sets it.
+    pub fn from_input(raw: Option<String>) -> Self {
+        match raw {
+            None => Self::Unchanged,
+            Some(value) if value.trim().is_empty() => Self::Clear,
+            Some(value) => Self::Set(value),
+        }
+    }
+
+    /// The inverse of [`Self::from_input`].
     pub(crate) fn as_input(&self) -> Option<String> {
         match self {
             Self::Set(value) => Some(value.clone()),

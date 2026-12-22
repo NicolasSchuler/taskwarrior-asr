@@ -1,7 +1,8 @@
 //! Project-level task queries, Markdown rendering and optional repository mirror.
 use super::ResolvedContext;
+use crate::domain::TwTask;
 use crate::state::write_file_atomic_preserving_mode;
-use crate::taskwarrior::{TaskwarriorClient, TwTask, short_id};
+use crate::taskwarrior::{TaskwarriorClient, short_id};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;

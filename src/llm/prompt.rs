@@ -7,8 +7,7 @@ use chrono::Duration as ChronoDuration;
 use serde_json::{Value, json};
 
 use super::{LlmClient, MeetingAnalysisContext, WorkspaceSnapshot};
-use crate::domain::ItemKind;
-use crate::taskwarrior::TwTask;
+use crate::domain::{ItemKind, TwTask};
 use crate::text::rank_relevant_tasks;
 
 /// System prompt for structuring. It is identical on every call, so servers that cache prompt

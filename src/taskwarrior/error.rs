@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
 
-use crate::domain::StructuredItem;
+use crate::domain::{InputError, StructuredItem};
 use crate::history::{UndoBatch, UndoBatchReport};
 
 #[derive(Debug, Error)]
@@ -39,28 +39,10 @@ pub enum TaskwarriorError {
     #[error("taskwarrior command was stopped by signal {signal}: {stderr}")]
     Signaled { signal: i32, stderr: String },
 
-    /// A due or wait value is not one of the accepted forms, or names a local time skipped by a
-    /// daylight-saving change. Raised before anything is written.
-    #[error("invalid due/wait date `{raw}`: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS")]
-    InvalidDue { raw: String },
-
-    #[error("invalid task identifier `{raw}`: expected a positive task ID or UUID")]
-    InvalidIdentifier { raw: String },
-
-    /// A project, tag or status argument is empty after sanitizing or not an accepted value;
-    /// `field` names the parameter (`project`, `tag`, `status`, `tags`, `add_tags`, ...).
-    #[error("invalid filter `{field}` value `{raw}`")]
-    InvalidFilter { field: &'static str, raw: String },
-
-    /// An update or annotation would change nothing (no field set, or empty annotation text).
-    #[error("no update fields supplied for task `{id}`")]
-    NoOpUpdate { id: String },
-
-    #[error("a todo or finding needs a non-empty description")]
-    EmptyDescription,
-
-    #[error("task descriptions and annotations cannot contain a NUL character")]
-    InvalidText,
+    /// A date, identifier, project, tag or text that cannot be used, or a change that would do
+    /// nothing; raised before anything is written, with the same message.
+    #[error(transparent)]
+    Input(#[from] InputError),
 
     #[error(
         "partial batch failure after committing {} item(s): {reason}",
@@ -170,9 +152,7 @@ impl TaskwarriorError {
             Self::Signaled { signal, .. } => {
                 format!("taskwarrior command was stopped by signal {signal}")
             }
-            Self::InvalidDue { .. } => "invalid due/wait date".to_owned(),
-            Self::InvalidIdentifier { .. } => "invalid task identifier".to_owned(),
-            Self::InvalidFilter { field, .. } => format!("invalid filter `{field}` value"),
+            Self::Input(err) => err.log_summary(),
             Self::PartialBatch {
                 committed_batch, ..
             } => format!(
@@ -183,7 +163,6 @@ impl TaskwarriorError {
                 "Taskwarrior write outcome unknown".to_owned()
             }
             Self::Conflict { uuid, .. } => format!("undo conflict for task {uuid}"),
-            Self::NoOpUpdate { .. } => "no update fields supplied".to_owned(),
             Self::UndoIncomplete { .. } => "undo stopped before every item was reverted".to_owned(),
             Self::ParseExport(err) => format!(
                 "failed to parse taskwarrior export JSON (line {}, column {})",
@@ -195,8 +174,6 @@ impl TaskwarriorError {
             | Self::NotFound { .. }
             | Self::Spawn { .. }
             | Self::TimedOut { .. }
-            | Self::EmptyDescription
-            | Self::InvalidText
             | Self::Io(_) => self.to_string(),
             // A path and two version numbers.
             Self::NewerHistory(newer) => format!("{self}: {newer}"),
