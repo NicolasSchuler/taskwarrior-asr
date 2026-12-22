@@ -397,20 +397,32 @@ impl ProviderSection {
         } else {
             String::new()
         };
-        let fix = match suggestion {
-            Some(url) => format!("did you mean `{url}`?"),
-            None => "it must start with http:// or https:// and name a host".to_string(),
-        };
         Some(format!(
-            "`{section}.base_url`{source} is not an http:// or https:// address ({fix}); requests to that server fail until it is fixed"
+            "`{section}.base_url`{source} is not an http:// or https:// address ({}); requests to that server fail until it is fixed",
+            base_url_advice(base_url, suggestion.as_deref())
         ))
     }
 }
 
+/// What to do about a `base_url` that [`check_base_url`] rejected, never repeating more of it
+/// than the suggestion holds.
+fn base_url_advice(raw: &str, suggestion: Option<&str>) -> String {
+    match suggestion {
+        Some(url) => format!("did you mean `{url}`?"),
+        None if raw.contains("://") => {
+            "it must start with http:// or https:// and name a host".to_string()
+        }
+        None => "add http:// or https:// in front of the address".to_string(),
+    }
+}
+
 /// `Ok` when `raw` is an `http://` or `https://` URL with a host. Otherwise `Err` with the
-/// corrected address when one is obvious and safe to print (a bare `host[:port][/path]` without
-/// credentials or a query, given `http://` for local and private addresses and `https://`
-/// otherwise), else `Err(None)`.
+/// corrected address when it is obvious and safe to print, else `Err(None)`.
+///
+/// A suggestion is made only for a bare `host[:port][/path]` whose host is `localhost`, an IP
+/// address or a dotted host name, and it holds only the scheme, host and port (`/…` stands for a
+/// path left out), so a key pasted into the setting is never repeated. Local and private
+/// addresses get `http://`, others `https://`.
 pub fn check_base_url(raw: &str) -> Result<(), Option<String>> {
     let trimmed = raw.trim();
     let valid = |candidate: &str| {
@@ -420,28 +432,63 @@ pub fn check_base_url(raw: &str) -> Result<(), Option<String>> {
     if valid(trimmed) {
         return Ok(());
     }
-    let printable = !trimmed.is_empty()
-        && !trimmed.contains("://")
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-._:/[]%~".contains(c));
-    if !printable {
+    if trimmed.contains("://") || trimmed.contains(['@', '?', '#']) {
         return Err(None);
     }
-    let authority = trimmed.split('/').next().unwrap_or_default();
-    let host = match authority.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
-        None => authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, _port)| host),
+    let (authority, path) = match trimmed.split_once('/') {
+        Some((authority, path)) => (authority, !path.is_empty()),
+        None => (trimmed, false),
     };
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((host, rest)) => (host, rest.strip_prefix(':')),
+            None => return Err(None),
+        },
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let host_ok = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || is_dotted_host_name(host);
+    let port_ok = port.is_none_or(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+    if !host_ok || !port_ok {
+        return Err(None);
+    }
     let scheme = if is_private_host(host) {
         "http"
     } else {
         "https"
     };
-    let candidate = format!("{scheme}://{trimmed}");
-    Err(valid(&candidate).then_some(candidate))
+    let candidate = format!("{scheme}://{authority}");
+    if !valid(&candidate) {
+        return Err(None);
+    }
+    Err(Some(if path {
+        format!("{candidate}/…")
+    } else {
+        candidate
+    }))
+}
+
+/// A DNS host name with at least two labels and an alphabetic top-level label (`gpu.lan`,
+/// `api.example.com`), which pasted keys and tokens practically never are.
+fn is_dotted_host_name(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let Some(top) = labels.last() else {
+        return false;
+    };
+    labels.len() >= 2
+        && host.len() <= 253
+        && (2..=24).contains(&top.len())
+        && top.chars().all(|c| c.is_ascii_alphabetic())
+        && labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
 }
 
 /// Whether `host` is this machine or a private network address, where servers usually speak
@@ -831,6 +878,19 @@ pub fn home_dir() -> Result<PathBuf, ConfigError> {
     BaseDirs::new()
         .map(|b| b.home_dir().to_path_buf())
         .ok_or(ConfigError::NoHomeDir)
+}
+
+/// `path` for display, with the home directory shortened to `~`.
+pub fn display_path(path: &Path) -> String {
+    display_path_from(path, home_dir().ok().as_deref())
+}
+
+fn display_path_from(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 impl Config {
@@ -1323,13 +1383,21 @@ impl ConfigDocument {
         self.settings = next.clone();
     }
 
-    /// Remove `setting` from the file, so its default applies. Returns whether the file set it.
-    pub fn unset(&mut self, setting: &str) -> Result<bool, ConfigError> {
-        let removed = self.remove_item(setting);
-        if removed {
-            self.settings = Config::parse_file_contents(&self.doc.to_string(), &self.path)?.config;
+    /// Remove `setting` from the file, so its default applies. `None` when the file did not set
+    /// it; otherwise the key settings that were removed with it: when a server's address returns
+    /// to a default on another origin, its saved `api_key` and `api_key_env` go too, as with
+    /// [`Config::set_setting`].
+    pub fn unset(&mut self, setting: &str) -> Result<Option<Vec<String>>, ConfigError> {
+        if !self.remove_item(setting) {
+            return Ok(None);
         }
-        Ok(removed)
+        let mut next = Config::parse_file_contents(&self.doc.to_string(), &self.path)?.config;
+        let cleared = clear_keys_of_moved_servers(&self.settings, &mut next);
+        for name in &cleared {
+            self.remove_item(name);
+        }
+        self.settings = next;
+        Ok(Some(cleared))
     }
 
     /// The file's text as it would be saved.
@@ -1489,7 +1557,13 @@ impl Config {
             return Some(SettingDisplay::Hidden);
         }
         Some(SettingDisplay::Value(match value {
-            toml::Value::String(s) if setting.ends_with("base_url") => mask_url_credentials(s),
+            // A key pasted where a variable name belongs stays hidden.
+            toml::Value::String(s)
+                if setting.ends_with(".api_key_env") && looks_like_literal_secret(s) =>
+            {
+                return Some(SettingDisplay::Hidden);
+            }
+            toml::Value::String(s) if setting.ends_with(".base_url") => display_base_url(s),
             toml::Value::String(s) => s.clone(),
             other => other.to_string(),
         }))
@@ -1562,14 +1636,10 @@ impl Config {
             }
             "asr.base_url" | "llm.base_url" => {
                 if let Err(suggestion) = check_base_url(trimmed) {
-                    return Err(match suggestion {
-                        Some(url) => format!(
-                            "`{setting}` must be an http:// or https:// address: did you mean `{url}`?"
-                        ),
-                        None => format!(
-                            "`{setting}` must be an http:// or https:// address with a host"
-                        ),
-                    });
+                    return Err(format!(
+                        "`{setting}` must be an http:// or https:// address with a host: {}",
+                        base_url_advice(trimmed, suggestion.as_deref())
+                    ));
                 }
             }
             "asr.api_key_env" | "llm.api_key_env" if !is_valid_env_var_name(trimmed) => {
@@ -1600,43 +1670,44 @@ impl Config {
             .map_err(|_| expected())?;
         next.normalize();
 
-        let mut cleared = Vec::new();
-        for provider in ProviderSection::ALL {
-            if setting != format!("{}.base_url", provider.key()) {
-                continue;
-            }
-            let (old_url, ..) = provider.endpoint(self);
-            let (url, key, env_name) = match provider {
-                ProviderSection::Asr => (
-                    &mut next.asr.base_url,
-                    &mut next.asr.api_key,
-                    &mut next.asr.api_key_env,
-                ),
-                ProviderSection::Llm => (
-                    &mut next.llm.base_url,
-                    &mut next.llm.api_key,
-                    &mut next.llm.api_key_env,
-                ),
-            };
-            let had = [
-                (key.is_some(), format!("{}.api_key", provider.key())),
-                (
-                    env_name.is_some(),
-                    format!("{}.api_key_env", provider.key()),
-                ),
-            ];
-            let new_url = std::mem::replace(url, old_url.to_string());
-            if replace_provider_url(url, new_url, key, env_name) {
-                cleared.extend(
-                    had.into_iter()
-                        .filter(|(set, _)| *set)
-                        .map(|(_, name)| name),
-                );
-            }
-        }
+        let cleared = clear_keys_of_moved_servers(self, &mut next);
         *self = next;
         Ok(cleared)
     }
+}
+
+/// Clear the saved key settings (`api_key`, `api_key_env`) of every server whose address in
+/// `next` has another origin (scheme, host, port or credentials) than in `previous`, so a key is
+/// never sent to a server it was not saved for; the setup wizard and runtime URL overrides follow
+/// the same rule (see [`replace_provider_url`]). Returns the dotted names of the settings cleared.
+fn clear_keys_of_moved_servers(previous: &Config, next: &mut Config) -> Vec<String> {
+    let mut cleared = Vec::new();
+    for provider in ProviderSection::ALL {
+        let (old_url, ..) = provider.endpoint(previous);
+        let (url, key, env_name) = match provider {
+            ProviderSection::Asr => (
+                &next.asr.base_url,
+                &mut next.asr.api_key,
+                &mut next.asr.api_key_env,
+            ),
+            ProviderSection::Llm => (
+                &next.llm.base_url,
+                &mut next.llm.api_key,
+                &mut next.llm.api_key_env,
+            ),
+        };
+        if old_url == url.as_str() || same_provider_origin(old_url, url) {
+            continue;
+        }
+        let section = provider.key();
+        if key.take().is_some() {
+            cleared.push(format!("{section}.api_key"));
+        }
+        if env_name.take().is_some() {
+            cleared.push(format!("{section}.api_key_env"));
+        }
+    }
+    cleared
 }
 
 /// "unknown setting `x`", with the closest real setting when one is near.
@@ -1660,20 +1731,35 @@ pub fn check_setting_name(setting: &str) -> Result<(), String> {
     }
 }
 
-/// `url` with any password in it replaced by `***` and any query string dropped.
-fn mask_url_credentials(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(mut parsed) => {
-            if parsed.password().is_some() {
-                let _ = parsed.set_password(Some("***"));
-            }
-            if parsed.query().is_some() {
-                parsed.set_query(Some("***"));
-            }
-            parsed.to_string()
-        }
-        Err(_) => url.to_string(),
+/// What `taskvoice config get` shows for a server address that is not an `http://` or
+/// `https://` URL with a host: it could be a pasted key, so it is never repeated.
+pub const UNREADABLE_ADDRESS: &str = "(hidden: not an http:// or https:// address)";
+
+/// A server address for display: user name, password, query and fragment replaced by `***`,
+/// scheme, host, port and path kept. An address that does not parse as `http://` or `https://`
+/// with a host shows as [`UNREADABLE_ADDRESS`]. (Diagnostics use
+/// [`crate::http::diagnostic_origin`], which also drops the path; `config get` keeps the path
+/// because it is part of the setting the user asked to see.)
+fn display_base_url(url: &str) -> String {
+    let Some(mut parsed) = reqwest::Url::parse(url.trim())
+        .ok()
+        .filter(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some())
+    else {
+        return UNREADABLE_ADDRESS.to_string();
+    };
+    if !parsed.username().is_empty() {
+        let _ = parsed.set_username("***");
     }
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("***"));
+    }
+    if parsed.query().is_some() {
+        parsed.set_query(Some("***"));
+    }
+    if parsed.fragment().is_some() {
+        parsed.set_fragment(Some("***"));
+    }
+    parsed.to_string()
 }
 
 /// The example configuration shipped with taskvoice: every setting with its default and a
@@ -2560,19 +2646,28 @@ mod tests {
     fn server_addresses_without_a_scheme_are_reported_with_the_corrected_address() {
         assert_eq!(check_base_url("http://127.0.0.1:8080/v1"), Ok(()));
         assert_eq!(check_base_url("https://api.example.com/v1"), Ok(()));
+        // Only the scheme and host are suggested, so nothing else the value holds is repeated.
         for (raw, suggestion) in [
             ("localhost:8080", Some("http://localhost:8080")),
-            ("127.0.0.1:8081/v1", Some("http://127.0.0.1:8081/v1")),
-            ("192.168.1.20:8080/v1", Some("http://192.168.1.20:8080/v1")),
+            ("127.0.0.1:8081/v1", Some("http://127.0.0.1:8081/…")),
+            ("192.168.1.20:8080/v1", Some("http://192.168.1.20:8080/…")),
             ("[::1]:8080", Some("http://[::1]:8080")),
+            ("gpu-box.local:8080/v1", Some("http://gpu-box.local:8080/…")),
+            ("api.example.com/v1", Some("https://api.example.com/…")),
             (
-                "gpu-box.local:8080/v1",
-                Some("http://gpu-box.local:8080/v1"),
+                "api.example.com/v1/tok-secret",
+                Some("https://api.example.com/…"),
             ),
-            ("api.example.com/v1", Some("https://api.example.com/v1")),
             ("ftp://files.example.com", None),
             ("user:secret@host.example", None),
             ("host.example/v1?token=secret", None),
+            ("sk-pasted-secret", None),
+            ("gpu-box:8080", None),
+            ("sk-abc.secret123", None),
+            (
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+                None,
+            ),
             ("", None),
         ] {
             assert_eq!(
@@ -2599,10 +2694,18 @@ mod tests {
         let loaded = Config::load_with_env(Some(&path), env).unwrap();
         let all = loaded.warnings.join("\n");
         assert!(
-            all.contains("`asr.base_url` (from TASKVOICE_ASR_BASE_URL) is not an http:// or https:// address (it must start with http:// or https:// and name a host)"),
+            all.contains("`asr.base_url` (from TASKVOICE_ASR_BASE_URL) is not an http:// or https:// address (add http:// or https:// in front of the address)"),
             "{all}"
         );
         assert!(!all.contains("pw-secret"), "{all}");
+
+        fs::write(&path, "[llm]\nbase_url = \"ftp://files.example\"\n").unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        let all = loaded.warnings.join("\n");
+        assert!(
+            all.contains("(it must start with http:// or https:// and name a host)"),
+            "{all}"
+        );
 
         fs::write(&path, "").unwrap();
         let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
@@ -2779,8 +2882,8 @@ mod tests {
 
         // Unset removes the key and returns to the default.
         let mut doc = ConfigDocument::open(&path).unwrap();
-        assert!(doc.unset("llm.model").unwrap());
-        assert!(!doc.unset("llm.model").unwrap());
+        assert_eq!(doc.unset("llm.model").unwrap(), Some(Vec::new()));
+        assert_eq!(doc.unset("llm.model").unwrap(), None);
         doc.save().unwrap();
         let loaded = Config::load_from_file(&path).unwrap();
         assert_eq!(loaded.llm.model, LlmConfig::default().model);
@@ -2948,6 +3051,132 @@ mod tests {
             !shown.contains("secret") && !shown.contains("sk-shown-never"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn displayed_addresses_hide_user_names_and_addresses_that_do_not_parse() {
+        let mut cfg = Config::default();
+        cfg.llm.base_url = "https://tok-secret@llm.example/v1#frag-secret".into();
+        let Some(SettingDisplay::Value(url)) = cfg.display_setting("llm.base_url") else {
+            panic!()
+        };
+        assert!(!url.contains("secret"), "{url}");
+        assert!(url.contains("llm.example/v1"), "{url}");
+
+        for unreadable in [
+            "sk-pasted-secret",
+            "ftp://user:pw-secret@files.example",
+            "mailto:secret@example.com",
+        ] {
+            cfg.llm.base_url = unreadable.into();
+            assert_eq!(
+                cfg.display_setting("llm.base_url"),
+                Some(SettingDisplay::Value(UNREADABLE_ADDRESS.into())),
+                "{unreadable}"
+            );
+        }
+    }
+
+    #[test]
+    fn pasted_keys_are_never_displayed_or_repeated_in_load_warnings() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[asr]\napi_key_env = \"sk-pasted-secret\"\n[llm]\nbase_url = \"sk-pasted-secret\"\napi_key_env = \"deadbeefcafe0123\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        let warnings = loaded.warnings.join("\n");
+        assert!(
+            warnings.contains(
+                "`llm.base_url` is not an http:// or https:// address (add http:// or https:// in front of the address)"
+            ),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("`asr.api_key_env` is not a valid environment variable name"),
+            "{warnings}"
+        );
+        for setting in ["asr.api_key_env", "llm.api_key_env"] {
+            assert_eq!(
+                loaded.config.display_setting(setting),
+                Some(SettingDisplay::Hidden),
+                "{setting}"
+            );
+        }
+        let shown = format!("{:?}\n{warnings}", loaded.config.display_settings());
+        assert!(
+            !shown.contains("sk-pasted-secret") && !shown.contains("deadbeef"),
+            "{shown}"
+        );
+
+        // A variable name is not a secret and stays visible.
+        let mut cfg = Config::default();
+        cfg.asr.api_key_env = Some("MY_ASR_KEY".into());
+        assert_eq!(
+            cfg.display_setting("asr.api_key_env"),
+            Some(SettingDisplay::Value("MY_ASR_KEY".into()))
+        );
+    }
+
+    #[test]
+    fn displayed_paths_shorten_the_home_directory() {
+        let home = Path::new("/home/ada");
+        for (path, shown) in [
+            (
+                "/home/ada/.config/taskvoice/config.toml",
+                "~/.config/taskvoice/config.toml",
+            ),
+            ("/home/ada", "~"),
+            ("/home/adam/x", "/home/adam/x"),
+            ("/etc/taskvoice.toml", "/etc/taskvoice.toml"),
+        ] {
+            assert_eq!(display_path_from(Path::new(path), Some(home)), shown);
+        }
+        assert_eq!(display_path_from(Path::new("/a"), None), "/a");
+    }
+
+    #[test]
+    fn unsetting_a_server_address_clears_the_keys_saved_for_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[asr]\napi_key = \"sk-asr\"\n\n[llm]\nbase_url = \"https://other.example/v1\" # hosted\napi_key = \"sk-old\"\napi_key_env = \"OLD_KEY\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let mut document = ConfigDocument::open(&path).unwrap();
+        assert_eq!(
+            document.unset("llm.base_url").unwrap(),
+            Some(vec![
+                "llm.api_key".to_string(),
+                "llm.api_key_env".to_string()
+            ])
+        );
+        assert_eq!(
+            document.render(),
+            "[asr]\napi_key = \"sk-asr\"\n\n[llm]\nmodel = \"m\"\n"
+        );
+        let settings = document.settings();
+        assert!(settings.llm.api_key.is_none() && settings.llm.api_key_env.is_none());
+        assert_eq!(settings.llm.base_url, LlmConfig::default().base_url);
+        assert_eq!(settings.asr.api_key.as_deref(), Some("sk-asr"));
+
+        // Back to the default origin with only another path: the key stays.
+        let default_origin = reqwest::Url::parse(&AsrConfig::default().base_url)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        fs::write(
+            &path,
+            format!("[asr]\nbase_url = \"{default_origin}/other\"\napi_key = \"sk-asr\"\n"),
+        )
+        .unwrap();
+        let mut document = ConfigDocument::open(&path).unwrap();
+        assert_eq!(document.unset("asr.base_url").unwrap(), Some(Vec::new()));
+        assert_eq!(document.render(), "[asr]\napi_key = \"sk-asr\"\n");
+        assert_eq!(document.unset("asr.base_url").unwrap(), None);
     }
 
     #[test]

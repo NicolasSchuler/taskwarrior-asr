@@ -522,3 +522,32 @@ fn stopped_by_signal_error() -> anyhow::Error {
         termination_signal().unwrap_or("a termination signal")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn worker_log_config_warnings_never_repeat_pasted_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[asr]\napi_key_env = \"sk-pasted-secret\"\n[llm]\nbase_url = \"sk-pasted-secret\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_with_env(Some(&path), |_| None).unwrap();
+        let cli = Cli::try_parse_from(["taskvoice", "_capture-worker"]).unwrap();
+        report_config_warnings(
+            &loaded.warnings,
+            &cli,
+            dir.path(),
+            UiContext::detect(true, false, false),
+        );
+        let log = std::fs::read_to_string(worker_log::worker_log_path(dir.path())).unwrap();
+        assert!(log.contains("config warning: `llm.base_url`"), "{log}");
+        assert!(log.contains("config warning: `asr.api_key_env`"), "{log}");
+        assert!(!log.contains("sk-pasted-secret"), "{log}");
+    }
+}
