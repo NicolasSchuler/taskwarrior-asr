@@ -8,7 +8,7 @@
 //! file or one it includes already maps `taskvoice --overlay`, and a key the user mapped is left
 //! alone and named), and `agy` runs `agy mcp add`. `shell` and `hotkey` only print text. Older
 //! versions suggested Kitty's own paste and background-opacity keys; those mappings are pointed
-//! out ([`old_kitty_key_advice`]) but never rewritten.
+//! out (by `doctor` and by `install kitty --apply`) but never rewritten.
 //! The shell snippet's state-directory lookup (`TASKVOICE_STATE_DIR`, then
 //! `$XDG_STATE_HOME/taskvoice`, then `~/.local/state/taskvoice`) must stay in step with
 //! [`crate::config::state_dir`], since it writes the `last_repo` file that project detection
@@ -27,7 +27,7 @@ use crate::config::{display_path, home_dir};
 mod kitty_conf;
 pub(crate) use kitty_conf::{KittyMapping, read_mappings as read_kitty_mappings};
 
-/// The overlay mappings `taskvoice install kitty` suggests, as [`KITTY_BINDINGS`] lines.
+/// The overlay mappings `taskvoice install kitty` suggests, one `map` line per key.
 pub const KITTY_SNIPPET: &str = "\
 # taskvoice overlays: capture, capture without the repository's project, and ask
 map ctrl+shift+d launch --type=overlay --cwd=current taskvoice --overlay
@@ -269,7 +269,8 @@ pub struct IntegrationStatus {
     pub kitty_conf_configured: bool,
     /// Antigravity (`agy`) is among [`IntegrationStatus::agents`].
     pub agy_mcp_configured: bool,
-    /// [`old_kitty_key_advice`] for the user's `kitty.conf`.
+    /// How to move overlay keys in the user's `kitty.conf` off Kitty's own paste and
+    /// background-opacity keys, one line per mapping; `None` when no mapping takes them.
     pub kitty_key_advice: Option<String>,
     /// The coding agents whose configuration registers taskvoice's MCP server, in a fixed order
     /// (`Claude Code`, `Codex`, `Gemini CLI`, `Antigravity`, `Cursor`, `VS Code`,
