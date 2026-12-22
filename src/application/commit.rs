@@ -9,9 +9,10 @@ use crate::capture_commit::{
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, StructuredItem};
+use crate::history::UndoBatch;
 use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
-use crate::meeting::store::lock_session;
+use crate::meeting::store::{SessionLock, lock_session};
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::presentation::receipt_badge;
@@ -143,11 +144,6 @@ pub(super) fn commit_and_finalize(
         tw,
         source,
     } = execution;
-    let CaptureOutput {
-        mode,
-        ui,
-        notify_enabled,
-    } = output;
     let ReviewedCapture {
         items,
         review,
@@ -157,68 +153,18 @@ pub(super) fn commit_and_finalize(
         source_annotation,
         warnings: capture_warnings,
     } = reviewed;
-    if termination_requested() {
-        let _ = renderer.clear();
-        return Err(preserve_in_flight(
-            in_flight,
-            CaptureStage::Interrupted,
-            None,
-            stopped_by_signal_error(),
-        ));
-    }
+    let had_in_flight = in_flight.is_some();
+    let (session, original) = match begin_commit(execution, in_flight) {
+        Ok(started) => started,
+        Err(err) => {
+            let _ = renderer.clear();
+            return Err(err);
+        }
+    };
     let commit_opts = CommitOptions::for_capture(cfg, ctx, review, annotation_transcript)
         .with_source_annotation(source_annotation.map(ToString::to_string));
     let transcript_to_save =
         fallback_transcript.map(|original| annotation_transcript.unwrap_or(original));
-
-    // The global retry lock is already held for saved items. Take a meeting
-    // lock only after Review, before entering the Taskwarrior journal.
-    let session = match origin
-        .meeting_id
-        .as_deref()
-        .map(|id| lock_session(state_dir, id))
-        .transpose()
-    {
-        Ok(session) => session,
-        Err(err) => {
-            let _ = renderer.clear();
-            return Err(preserve_in_flight(
-                in_flight,
-                CaptureStage::Commit,
-                None,
-                err,
-            ));
-        }
-    };
-    if let Some(recording) = &in_flight
-        && let Err(err) = recording.begin_commit()
-    {
-        let _ = renderer.clear();
-        return Err(preserve_in_flight(
-            in_flight,
-            CaptureStage::Commit,
-            None,
-            err.into(),
-        ));
-    }
-    let claim = match source {
-        CaptureSource::Retry(path) => match recovery::RetryClaim::begin(path) {
-            Ok(claim) => Some(claim),
-            Err(err) => {
-                if let Some(ref recording) = in_flight {
-                    recording.clear_commit_marker();
-                }
-                let _ = renderer.clear();
-                return Err(preserve_in_flight(
-                    in_flight,
-                    CaptureStage::Commit,
-                    None,
-                    err.into(),
-                ));
-            }
-        },
-        _ => None,
-    };
     tw.reset_call_count();
     let commit_t0 = Instant::now();
     let committed = commit_capture(
@@ -233,18 +179,12 @@ pub(super) fn commit_and_finalize(
 
     // Retire the input before any fallible presentation. On uncertainty or unsaved partial
     // success, keep it out of the retry queue for manual reconciliation.
-    let had_in_flight = in_flight.is_some();
-    let original = match claim {
-        Some(claim) => Original::Claimed(claim),
-        None => Original::InFlight(in_flight),
-    };
     let AfterCommit {
         fate,
         mut warnings,
         pending_retry,
         uncertain,
     } = resolve_after_commit(committed.as_ref(), original);
-
     if let Some(session) = session {
         let items = match &committed {
             Ok(batch) => batch.items.as_slice(),
@@ -256,58 +196,206 @@ pub(super) fn commit_and_finalize(
             ));
         }
     }
+    metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
 
-    let batch = match committed {
-        Ok(b) => b,
+    match committed {
+        Ok(batch) => {
+            let receipt = Delivery {
+                batch: &batch,
+                capture_warnings,
+                warnings,
+            };
+            deliver_receipt(renderer, execution, output, receipt, metrics)
+        }
         Err(failure) => {
-            let outcome = if failure.committed.is_some() {
-                "commit_partial_error"
-            } else {
-                "commit_error"
-            };
             let _ = renderer.clear();
-            // What was saved gets its normal receipt (or the one `--json` document) before the
-            // error says what failed and where the rest went.
-            print_failure_receipt(&failure, ctx, mode, ui, capture_warnings, &warnings);
-            if !failure.committed_items().is_empty() {
-                sync_markdown_warn(ctx, tw, mode, ui);
-            }
-            let failure = anyhow::Error::from(failure);
-            let failure = match fate {
-                OriginalFate::Requeued(Some(saved)) => {
-                    let what = match saved {
-                        FailedCapture::Transcript(_) => "transcript",
-                        _ => "audio",
-                    };
-                    failure.context(safety_copy_note(
-                        what,
-                        &Ok(saved.path().to_path_buf()),
-                        RECOVER_WITH_RETRY,
-                    ))
-                }
-                OriginalFate::NotRequeued(err) if had_in_flight => {
-                    failure.context(safety_copy_note("recording", &Err(err), RECOVER_WITH_RETRY))
-                }
-                _ => failure,
+            let failed = FailedCommit {
+                failure,
+                fate,
+                had_in_flight,
+                capture_warnings,
+                warnings,
             };
-            for warning in warnings {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "{} {warning}",
-                    style::amber(ui.color, "⚠")
-                );
-            }
-            metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
-            metrics.task_calls += tw.call_count();
-            record_perf(
-                state_dir,
-                cfg.behavior.record_metrics,
-                &metrics.into_record(outcome),
-            );
-            return Err(failure);
+            Err(report_commit_failure(execution, output, failed, metrics))
+        }
+    }
+}
+
+/// Everything that must hold before the first Taskwarrior write: no stop signal yet, the
+/// meeting's session locked (the global retry lock is already held for saved items), the
+/// recording's write-started marker set, and a capture retried from the queue claimed. On failure
+/// the recording is kept in `failed/` and the error says where.
+fn begin_commit<'a>(
+    execution: CaptureExecution<'a>,
+    in_flight: Option<InFlightCapture>,
+) -> anyhow::Result<(Option<SessionLock>, Original<'a>)> {
+    if termination_requested() {
+        return Err(preserve_in_flight(
+            in_flight,
+            CaptureStage::Interrupted,
+            None,
+            stopped_by_signal_error(),
+        ));
+    }
+    // A meeting lock is taken only after Review, before entering the Taskwarrior journal.
+    let session = match execution
+        .origin
+        .meeting_id
+        .as_deref()
+        .map(|id| lock_session(execution.state_dir, id))
+        .transpose()
+    {
+        Ok(session) => session,
+        Err(err) => {
+            return Err(preserve_in_flight(
+                in_flight,
+                CaptureStage::Commit,
+                None,
+                err,
+            ));
         }
     };
-    metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
+    if let Some(recording) = &in_flight
+        && let Err(err) = recording.begin_commit()
+    {
+        return Err(preserve_in_flight(
+            in_flight,
+            CaptureStage::Commit,
+            None,
+            err.into(),
+        ));
+    }
+    let original = match execution.source {
+        CaptureSource::Retry(path) => match recovery::RetryClaim::begin(path) {
+            Ok(claim) => Original::Claimed(claim),
+            Err(err) => {
+                if let Some(ref recording) = in_flight {
+                    recording.clear_commit_marker();
+                }
+                return Err(preserve_in_flight(
+                    in_flight,
+                    CaptureStage::Commit,
+                    None,
+                    err.into(),
+                ));
+            }
+        },
+        _ => Original::InFlight(in_flight),
+    };
+    Ok((session, original))
+}
+
+/// A commit that failed, with what became of the capture's own copy.
+struct FailedCommit<'a> {
+    failure: CaptureCommitFailure,
+    fate: OriginalFate,
+    had_in_flight: bool,
+    capture_warnings: &'a [String],
+    warnings: Vec<String>,
+}
+
+/// Print what was saved and the warnings, sync the brief when something was saved, record the
+/// run, and return the error to exit with, noting where the recording went.
+fn report_commit_failure(
+    execution: CaptureExecution<'_>,
+    output: CaptureOutput,
+    failed: FailedCommit<'_>,
+    mut metrics: RunMetrics,
+) -> anyhow::Error {
+    let CaptureExecution {
+        cfg,
+        ctx,
+        state_dir,
+        tw,
+        ..
+    } = execution;
+    let CaptureOutput { mode, ui, .. } = output;
+    let FailedCommit {
+        failure,
+        fate,
+        had_in_flight,
+        capture_warnings,
+        warnings,
+    } = failed;
+    let outcome = if failure.committed.is_some() {
+        "commit_partial_error"
+    } else {
+        "commit_error"
+    };
+    // What was saved gets its normal receipt (or the one `--json` document) before the error says
+    // what failed and where the rest went.
+    print_failure_receipt(&failure, ctx, mode, ui, capture_warnings, &warnings);
+    if !failure.committed_items().is_empty() {
+        sync_markdown_warn(ctx, tw, mode, ui);
+    }
+    let failure = anyhow::Error::from(failure);
+    let failure = match fate {
+        OriginalFate::Requeued(Some(saved)) => {
+            let what = match saved {
+                FailedCapture::Transcript(_) => "transcript",
+                _ => "audio",
+            };
+            failure.context(safety_copy_note(
+                what,
+                &Ok(saved.path().to_path_buf()),
+                RECOVER_WITH_RETRY,
+            ))
+        }
+        OriginalFate::NotRequeued(err) if had_in_flight => {
+            failure.context(safety_copy_note("recording", &Err(err), RECOVER_WITH_RETRY))
+        }
+        _ => failure,
+    };
+    for warning in warnings {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{} {warning}",
+            style::amber(ui.color, "⚠")
+        );
+    }
+    metrics.task_calls += tw.call_count();
+    record_perf(
+        state_dir,
+        cfg.behavior.record_metrics,
+        &metrics.into_record(outcome),
+    );
+    failure
+}
+
+/// A committed batch and the warnings to show with its receipt.
+struct Delivery<'a> {
+    batch: &'a UndoBatch,
+    /// Shown in Review or on stderr already; repeated in the `--json` output.
+    capture_warnings: &'a [String],
+    warnings: Vec<String>,
+}
+
+/// Print the receipt (or the `--json` document) and the warnings, notify, sync the brief, record
+/// the run, and handle the overlay's exit.
+fn deliver_receipt(
+    renderer: &mut InlineRenderer,
+    execution: CaptureExecution<'_>,
+    output: CaptureOutput,
+    delivery: Delivery<'_>,
+    mut metrics: RunMetrics,
+) -> anyhow::Result<()> {
+    let CaptureExecution {
+        cfg,
+        ctx,
+        state_dir,
+        tw,
+        ..
+    } = execution;
+    let CaptureOutput {
+        mode,
+        ui,
+        notify_enabled,
+    } = output;
+    let Delivery {
+        batch,
+        capture_warnings,
+        mut warnings,
+    } = delivery;
     metrics.items = batch.items.len();
 
     // The perf badge (which reads `perf.jsonl`) is computed before the frame is cleared, so the
@@ -333,7 +421,7 @@ pub(super) fn commit_and_finalize(
             ui.stdout_color,
         )
     };
-    let delivery = writeln!(io::stdout().lock(), "{receipt}");
+    let delivered = writeln!(io::stdout().lock(), "{receipt}");
     for warning in warnings {
         let _ = writeln!(
             io::stderr().lock(),
@@ -351,13 +439,13 @@ pub(super) fn commit_and_finalize(
     metrics.ms.sync_md = Some(sync_t0.elapsed().as_millis() as u64);
     metrics.task_calls += tw.call_count();
 
-    let final_record = metrics.into_record(if delivery.is_ok() {
+    let final_record = metrics.into_record(if delivered.is_ok() {
         "ok"
     } else {
         "receipt_error"
     });
     record_perf(state_dir, cfg.behavior.record_metrics, &final_record);
-    delivery.map_err(|error|anyhow::anyhow!(
+    delivered.map_err(|error|anyhow::anyhow!(
         "Taskwarrior change applied. Receipt could not be written ({error}). Do not repeat the change."
     ))?;
     crate::shutdown::mark_work_completed();
