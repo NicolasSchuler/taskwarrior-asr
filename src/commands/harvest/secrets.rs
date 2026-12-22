@@ -12,15 +12,15 @@
 //!   inside a longer word, `environ["DB_PASSWORD"] = x`, `?api_key=…&token=…`, `--password x`,
 //!   `**Password:** x`, and `\"token\":\"x\"` in quoted JSON. A name names a secret when one of
 //!   its parts (split at `_`, `-`, `.`, camelCase and after a run of capitals, or only at `_`, `-`
-//!   and `.` with the name in lower case) ends in a word of
-//!   [`SECRET_ENDINGS`] (`PGPASSWORD_FILE`, `SECRET_KEY_BASE`, `clientSecret`) or in `key`
-//!   (`sshkey`, `SSHKey`, but not the [`KEY_WORDS`] such as `hotkey`), when a part after the first
-//!   is one of [`SECRET_LATER_PARTS`] (`DB_PASS`, `OPENAI_API_KEY`, `primary_key`), or, in a URL
-//!   query, when a part is one of [`SECRET_QUERY_NAMES`] (`?key=…`). A quoted value goes whole, up
-//!   to its closing quote even on a later line. An unquoted one goes to the end of the line when
-//!   a space follows the `:` or `=`, and otherwise to the next space (see [`word_end`]). A trailing `\` carries a value onto the next line. A value left empty, or
-//!   YAML's `|` or `>`, takes the following lines indented deeper than the name, or the fenced
-//!   code block that follows.
+//!   and `.` with the name in lower case) ends in a word of [`SECRET_ENDINGS`] (`PGPASSWORD_FILE`,
+//!   `SECRET_KEY_BASE`, `clientSecret`) or in `key` (`sshkey`, `SSHKey`, but not the [`KEY_WORDS`]
+//!   such as `hotkey`), when a part after the first is one of [`SECRET_LATER_PARTS`] (`DB_PASS`,
+//!   `OPENAI_API_KEY`, `primary_key`), or, in a URL query, when a part is one of
+//!   [`SECRET_QUERY_NAMES`] (`?key=…`). A quoted value goes whole, up to its closing quote even on
+//!   a later line. An unquoted one goes to the end of the line when a space follows the `:` or
+//!   `=`, and otherwise to the next space (see [`word_end`]). A trailing `\` carries a value onto
+//!   the next line. A value left empty, or YAML's `|` or `>`, takes the following lines indented
+//!   deeper than the name, or the fenced code block that follows.
 //! - `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` headers to the end of the
 //!   line, or of the quoted string they stand in, whatever the scheme; the token after
 //!   `Bearer`; `user:password` after curl's `-u` or `--user`.
@@ -199,16 +199,19 @@ fn url_user_info(text: &str, found: &mut Vec<Range<usize>>) {
             .find(|c: char| c.is_whitespace() || stops.contains(c))
             .map_or(text.len(), |n| start + n)
     };
+    // The end and the last `@` of the run without spaces and quotes looked at last. URLs that
+    // follow each other in one run share them, so a long run is searched once.
+    let (mut stop, mut last_at) = (0, None);
     for (scheme_end, _) in text.match_indices("://") {
         let start = scheme_end + 3;
-        if !text[start..end_from(start, "/?#\"'`<>")].contains([':', '@']) {
-            continue;
+        if start >= stop {
+            stop = end_from(start, "\"'`<>");
+            last_at = text[start..stop].rfind('@').map(|at| start + at);
         }
-        if let Some(at) = text[start..end_from(start, "\"'`<>")]
-            .rfind('@')
-            .filter(|&at| at > 0)
+        if let Some(at) = last_at.filter(|&at| at > start)
+            && text[start..end_from(start, "/?#\"'`<>")].contains([':', '@'])
         {
-            found.push(start..start + at);
+            found.push(start..at);
         }
     }
 }
