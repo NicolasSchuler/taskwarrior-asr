@@ -15,7 +15,8 @@ use crate::domain::{
     CommitOptions, CommittedKind, DirectChange, Operation, PatchField, StructuredItem,
 };
 use crate::taskwarrior::{
-    FailedExit, TaskwarriorClient, TaskwarriorError as Error, TwTask, project_matches_scope,
+    ExportedTask, FailedExit, TaskwarriorClient, TaskwarriorError as Error, TwTask,
+    project_matches_scope,
 };
 
 /// Pause before reading a task back a second time after a failed read.
@@ -471,7 +472,26 @@ impl TaskwarriorClient {
         if uuids.is_empty() {
             return;
         }
-        let rows = self.fetch_by_uuids(&uuids).unwrap_or_default();
+        let rows = self.fetch_by_uuids(&uuids).or_else(|_| {
+            std::thread::sleep(READ_BACK_PAUSE);
+            self.fetch_by_uuids(&uuids)
+        });
+        let rows: HashMap<String, ExportedTask> = match rows {
+            Ok(rows) => rows,
+            Err(err) => {
+                // Not the same as a missing task: the task is probably there, but unverified.
+                let message = format!(
+                    "Could not verify the created task: reading it back from Taskwarrior failed twice ({}). Undo is unavailable",
+                    crate::taskwarrior::clean_task_text(&err.to_string())
+                );
+                for item in items.iter_mut().filter(is_create) {
+                    if item.uuid.is_some() {
+                        item.unavailable(&message);
+                    }
+                }
+                return;
+            }
+        };
         for item in items.iter_mut().filter(is_create) {
             let Some(uuid) = &item.uuid else { continue };
             if let Some(row) = rows.get(&uuid.to_ascii_lowercase()) {
@@ -486,7 +506,7 @@ impl TaskwarriorClient {
                 });
             } else {
                 item.unavailable(
-                    "Could not verify the created task or look up its ID. Undo is unavailable",
+                    "Could not verify the created task: Taskwarrior did not list it afterwards. Undo is unavailable",
                 );
             }
         }

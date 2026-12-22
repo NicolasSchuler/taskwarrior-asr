@@ -719,7 +719,7 @@ fn undo_handles_unavailable_steps_quoted_notes_same_batch_moves_and_native_proje
 
 // ---------------------------------------------------------------------------------------------
 // Writes Taskwarrior saved but then exited non-zero for (CQ-1), exit codes and signals in words
-// (CQ-15, DX-30) and control characters (UX-2).
+// (CQ-15, DX-30), control characters (UX-2) and the read-back after creating tasks (CQ-21).
 // ---------------------------------------------------------------------------------------------
 
 /// An `on-exit` hook that fails whenever the command changed a task, like a sync hook while
@@ -1232,6 +1232,58 @@ fn control_characters_never_reach_taskwarrior_and_old_ones_do_not_break_reads() 
     legacy.undo_last_batch(&env.state_dir).unwrap().unwrap();
     let restored = legacy.fetch_task(&old.uuid).unwrap().unwrap();
     assert_eq!(restored.description, "Legacy red task 😀");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_lookup_after_creating_tasks_is_retried_once_and_its_failure_named() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _) = isolated();
+    let state = &env.state_dir;
+    // The first export after a creation fails, the second succeeds.
+    let flaky = substitute(
+        &env,
+        r#"dir=$(dirname "$0")
+for arg in "$@"; do
+    if [ "$arg" = add ]; then rm -f "$dir/failed-once"; task "$@"; s=$?; touch "$dir/added"; exit $s; fi
+    if [ "$arg" = export ] && [ -e "$dir/added" ] && [ ! -e "$dir/failed-once" ]; then touch "$dir/failed-once"; echo busy >&2; exit 1; fi
+done"#,
+    );
+    let batch = flaky
+        .commit_batch(&[todo("Recorded once")], &CommitOptions::default(), state)
+        .unwrap();
+    assert!(batch.undo_available(), "{batch:?}");
+    assert_eq!(flaky.call_count(), 3, "one write and two lookups");
+
+    let broken = substitute(
+        &env,
+        r#"for arg in "$@"; do
+    if [ "$arg" = export ]; then echo "database is locked" >&2; exit 1; fi
+done"#,
+    );
+    let batch = broken
+        .commit_batch(&[todo("Unverified")], &CommitOptions::default(), state)
+        .unwrap();
+    assert!(!batch.undo_available());
+    let warning = batch.items[0].warning.as_deref().unwrap();
+    assert!(
+        warning.contains("reading it back") && warning.contains("database is locked"),
+        "{warning}"
+    );
+    let silent = substitute(
+        &env,
+        r#"for arg in "$@"; do
+    if [ "$arg" = export ]; then echo "[]"; exit 0; fi
+done"#,
+    );
+    let batch = silent
+        .commit_batch(&[todo("Not listed")], &CommitOptions::default(), state)
+        .unwrap();
+    let missing = batch.items[0].warning.as_deref().unwrap();
+    assert!(missing.contains("did not list it"), "{missing}");
+    assert_ne!(missing, warning);
 }
 
 #[cfg(unix)]
