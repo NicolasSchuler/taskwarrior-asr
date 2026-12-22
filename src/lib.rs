@@ -175,6 +175,8 @@ use std::path::{Path, PathBuf};
 /// Run the command `cli` describes. `notify_out` receives whether notifications are enabled
 /// (config and `--no-notify`), so the caller can notify about an error the same way.
 pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
+    // Before the config loads: `toggle --stop` compares it with a `--start` still starting.
+    let pressed_at = chrono::Utc::now();
     shutdown::begin_run();
     let policy = cli.policy();
     if policy.before_config {
@@ -242,18 +244,25 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Done(args)) => commands::run_done_flow(request, output, args),
         Some(Command::Toggle(args)) => {
             let effective_cwd = args.cwd.as_deref().unwrap_or(&cwd);
-            let outcome = toggle::run_toggle(
-                &cfg,
-                &state,
-                effective_cwd,
-                cli.project.as_deref(),
-                toggle::WorkerCapture {
+            let intent = match (args.start, args.stop) {
+                (true, _) => toggle::ToggleIntent::Start,
+                (_, true) => toggle::ToggleIntent::Stop,
+                _ => toggle::ToggleIntent::Toggle,
+            };
+            let outcome = toggle::run_toggle(toggle::ToggleRequest {
+                cfg: &cfg,
+                state_dir: &state,
+                cwd: effective_cwd,
+                explicit_project: cli.project.as_deref(),
+                capture: toggle::WorkerCapture {
                     instructions: cli.instructions.as_deref(),
                     allow_fallback: cli.allow_fallback,
                 },
-                cli.config.as_deref(),
+                config_path: cli.config.as_deref(),
                 notify_enabled,
-            )?;
+                intent,
+                pressed_at,
+            })?;
             if cli.json {
                 writeln!(
                     io::stdout().lock(),
@@ -261,12 +270,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                     serde_json::to_string_pretty(&outcome)?
                 )?;
             } else {
-                writeln!(
-                    io::stdout().lock(),
-                    "taskvoice toggle: {} (pid {})",
-                    outcome.action,
-                    outcome.pid
-                )?;
+                writeln!(io::stdout().lock(), "{}", outcome.summary())?;
             }
             Ok(())
         }

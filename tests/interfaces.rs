@@ -115,6 +115,30 @@ fn invalid_numeric_targets_do_not_fall_back_to_description_search() {
     assert!(task.get("annotations").is_none());
 }
 
+/// FEAT-14: a key-up with nothing recording succeeds and does nothing; `--start` and `--stop`
+/// together are a usage error. (A `--start` here would open the microphone, so it is tested
+/// against a stand-in worker in the unit tests.)
+#[test]
+fn toggle_stop_without_a_recording_does_nothing() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let out = env.cmd().args(["toggle", "--stop"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "taskvoice toggle: not recording"
+    );
+    let json = json_result(&env, &["toggle", "--stop"]);
+    assert_eq!(json["action"], "not_recording");
+    assert_eq!(json["pid"], Value::Null);
+    assert!(!env.state_dir.join("capture.pid").exists());
+    let both = env
+        .cmd()
+        .args(["toggle", "--start", "--stop"])
+        .output()
+        .unwrap();
+    assert_eq!(both.status.code(), Some(2), "{both:?}");
+}
+
 /// FEAT-19: `status` reports the hotkey recording a live worker published in `capture.lock`,
 /// and nothing once the record is cleared or its process is gone.
 #[test]

@@ -781,6 +781,17 @@ pub struct ToggleArgs {
     /// Override working directory recorded in PID metadata.
     #[arg(long, hide = true)]
     pub cwd: Option<PathBuf>,
+
+    /// Start recording unless a recording runs already (for push-to-talk: bind it to the key
+    /// going down). Repeating it does nothing.
+    #[arg(long, conflicts_with = "stop")]
+    pub start: bool,
+
+    /// Stop the recording if one runs, and save it (bind it to the key going up). Without a
+    /// recording it does nothing, and a `--start` pressed before it but still starting is
+    /// cancelled.
+    #[arg(long)]
+    pub stop: bool,
 }
 
 #[derive(Debug, Args)]

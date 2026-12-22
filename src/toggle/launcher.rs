@@ -6,7 +6,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use serde::Serialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use super::{
     CapturePidRecord, PidState, WORKER_INSTRUCTIONS_ENV, WorkerCapture, default_lock_file,
@@ -33,80 +34,134 @@ pub(super) const MIC_READY_WAIT: Duration = Duration::from_millis(1200);
 /// What one `toggle` press did; printed as JSON with `--json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToggleOutcome {
-    /// `started` or `stopped`.
+    /// `started` or `stopped`; with `--start` also `already_recording`, with `--stop` (or a
+    /// `--start` that a `--stop` overtook) also `not_recording`.
     pub action: String,
-    /// The worker started or signalled.
-    pub pid: u32,
+    /// The worker started, signalled or already recording; `null` for `not_recording`.
+    pub pid: Option<u32>,
     /// PID of a dead worker whose leftover `capture.pid` this press removed.
     pub recovered_stale_pid: Option<u32>,
     pub project: Option<String>,
+}
+
+impl ToggleOutcome {
+    fn not_recording() -> Self {
+        Self {
+            action: "not_recording".to_string(),
+            pid: None,
+            recovered_stale_pid: None,
+            project: None,
+        }
+    }
+
+    /// The line `toggle` prints without `--json`.
+    pub fn summary(&self) -> String {
+        let action = self.action.replace('_', " ");
+        match self.pid {
+            Some(pid) => format!("taskvoice toggle: {action} (pid {pid})"),
+            None => format!("taskvoice toggle: {action}"),
+        }
+    }
+}
+
+/// What a press asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToggleIntent {
+    /// Plain `toggle`: stop a recording, or start one.
+    #[default]
+    Toggle,
+    /// `toggle --start` (push-to-talk key down): start unless a recording runs.
+    Start,
+    /// `toggle --stop` (key up): stop a recording if one runs.
+    Stop,
+}
+
+/// One `toggle` press.
+#[derive(Debug, Clone, Copy)]
+pub struct ToggleRequest<'a> {
+    pub cfg: &'a Config,
+    pub state_dir: &'a Path,
+    pub cwd: &'a Path,
+    pub explicit_project: Option<&'a str>,
+    pub capture: WorkerCapture<'a>,
+    /// `--config`, forwarded to the worker.
+    pub config_path: Option<&'a Path>,
+    pub notify_enabled: bool,
+    pub intent: ToggleIntent,
+    /// When this press began, as early as the caller can tell: a `--start` that began before a
+    /// `--stop` which found nothing to stop was overtaken by it, and starts nothing.
+    pub pressed_at: DateTime<Utc>,
 }
 
 pub(super) fn toggle_mutex_file(state_dir: &Path) -> PathBuf {
     state_dir.join("toggle.lock")
 }
 
+/// What `toggle.lock` holds between presses: when a `--stop` last found nothing to stop.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PressRecord {
+    #[serde(default)]
+    unmatched_stop_at: Option<DateTime<Utc>>,
+}
+
+impl PressRecord {
+    /// The record in `toggle.lock`; an empty or unreadable one is no record.
+    fn read(state_dir: &Path) -> Self {
+        fs::read(toggle_mutex_file(state_dir))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default()
+    }
+}
+
 /// Execute `taskvoice toggle`: serialize concurrent hotkey presses on `toggle.lock`, then either
-/// stop the running worker or spawn `_capture-worker`. A PID is signalled only while some worker
-/// holds `capture.lock`, so a dead worker's PID reused by another process is not signalled.
+/// stop the running worker or spawn `_capture-worker`, as `request.intent` allows. A PID is
+/// signalled only while some worker holds `capture.lock`, so a dead worker's PID reused by
+/// another process is not signalled.
 ///
-/// Whenever a worker holds `capture.lock`, the press stops it: the worker publishes its PID right
-/// after taking the lock, before it opens the microphone, so a press during a slow microphone
-/// start waits for that PID instead of starting a second worker.
-pub fn run_toggle(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
-    explicit_project: Option<&str>,
-    capture: WorkerCapture<'_>,
-    config_path: Option<&Path>,
-    notify_enabled: bool,
-) -> anyhow::Result<ToggleOutcome> {
-    let _toggle_guard = acquire_blocking_lock(&toggle_mutex_file(state_dir))?;
+/// Whenever a worker holds `capture.lock`, a press that may stop stops it: the worker publishes
+/// its PID right after taking the lock, before it opens the microphone, so a press during a slow
+/// microphone start waits for that PID instead of starting a second worker. `--start` and
+/// `--stop` are idempotent: a repeated key-down finds the recording and leaves it alone, and a
+/// key-up that finds nothing notes it in `toggle.lock`, so a key-down that it overtook (pressed
+/// earlier, but slower to get the lock) starts nothing.
+pub fn run_toggle(request: ToggleRequest<'_>) -> anyhow::Result<ToggleOutcome> {
+    let ToggleRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        capture,
+        config_path,
+        notify_enabled,
+        intent,
+        pressed_at,
+    } = request;
+    let toggle_guard = acquire_blocking_lock(&toggle_mutex_file(state_dir))?;
     let pid_file = default_pid_file(state_dir);
     let lock_file = default_lock_file(state_dir);
     let mut recovered_stale_pid = None;
 
-    // A worker is active if and only if it holds `capture.lock`; a PID file without the lock is
-    // stale even when some process now has that PID. Prefer the payload stored inside
-    // `capture.lock` itself so a stale `capture.pid` from an earlier killed worker cannot be
-    // mistaken for a newly started lock holder.
-    let lock_held = is_capture_lock_held(&lock_file);
-    let active_rec = if lock_held {
-        inspect_lock_payload(&lock_file, process_is_alive).or_else(|| {
-            match inspect_pid_file(&pid_file, process_is_alive) {
-                PidState::Running(rec) => Some(rec),
-                _ => None,
-            }
-        })
-    } else {
-        None
-    };
-    if let Some(rec) = active_rec {
-        match stop_worker_or_esrch(rec, notify_enabled)? {
-            Some(outcome) => return Ok(outcome),
-            None if !is_capture_lock_held(&lock_file) => {
-                // Worker exited cleanly just before SIGTERM arrived: start a new capture below.
-            }
-            None => {}
-        }
+    if let Some(outcome) = existing_recording(&pid_file, &lock_file, intent, notify_enabled)? {
+        return Ok(outcome);
     }
-    if is_capture_lock_held(&lock_file) {
-        if let Some(rec) = wait_for_published_pid(&pid_file, &lock_file, PID_PUBLICATION_WAIT)
-            && let Some(outcome) = stop_worker_or_esrch(rec, notify_enabled)?
+    match intent {
+        ToggleIntent::Stop => {
+            let record = PressRecord {
+                unmatched_stop_at: Some(Utc::now()),
+            };
+            // Best effort: without the note, an overtaken `--start` records until the next press.
+            let _ = toggle_guard.write_payload(&serde_json::to_vec(&record)?);
+            return Ok(ToggleOutcome::not_recording());
+        }
+        ToggleIntent::Start
+            if PressRecord::read(state_dir)
+                .unmatched_stop_at
+                .is_some_and(|stop| stop >= pressed_at) =>
         {
-            return Ok(outcome);
+            return Ok(ToggleOutcome::not_recording());
         }
-        if is_capture_lock_held(&lock_file) {
-            anyhow::bail!(
-                "a capture worker holds {} but published no PID in {} within {}s, so it cannot be stopped from here; see {}",
-                lock_file.display(),
-                pid_file.display(),
-                PID_PUBLICATION_WAIT.as_secs(),
-                worker_log_path(state_dir).display()
-            );
-        }
-        // The holder finished meanwhile: this press starts a new capture.
+        ToggleIntent::Start | ToggleIntent::Toggle => {}
     }
     if lock_file.exists()
         && let Ok(Some(stale_lock)) = try_acquire_exclusive_lock(&lock_file)
@@ -157,10 +212,71 @@ pub fn run_toggle(
 
     Ok(ToggleOutcome {
         action: "started".to_string(),
-        pid: child_pid,
+        pid: Some(child_pid),
         recovered_stale_pid,
         project: ctx.project,
     })
+}
+
+/// The press's outcome when a worker holds `capture.lock`: stopped (or, for `--start`, left
+/// alone as `already_recording`). `None` when no worker records, including one that exited as
+/// the press arrived. An error when a holder never publishes a PID it could be stopped by.
+fn existing_recording(
+    pid_file: &Path,
+    lock_file: &Path,
+    intent: ToggleIntent,
+    notify_enabled: bool,
+) -> anyhow::Result<Option<ToggleOutcome>> {
+    let act = |rec: CapturePidRecord| -> anyhow::Result<Option<ToggleOutcome>> {
+        if intent == ToggleIntent::Start {
+            return Ok(Some(ToggleOutcome {
+                action: "already_recording".to_string(),
+                pid: Some(rec.pid),
+                recovered_stale_pid: None,
+                project: rec.project,
+            }));
+        }
+        stop_worker_or_esrch(rec, notify_enabled)
+    };
+    // A worker is active if and only if it holds `capture.lock`; a PID file without the lock is
+    // stale even when some process now has that PID. Prefer the payload stored inside
+    // `capture.lock` itself so a stale `capture.pid` from an earlier killed worker cannot be
+    // mistaken for a newly started lock holder.
+    let active_rec = if is_capture_lock_held(lock_file) {
+        inspect_lock_payload(lock_file, process_is_alive).or_else(|| {
+            match inspect_pid_file(pid_file, process_is_alive) {
+                PidState::Running(rec) => Some(rec),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
+    if let Some(rec) = active_rec
+        && let Some(outcome) = act(rec)?
+    {
+        return Ok(Some(outcome));
+    }
+    // Otherwise the worker exited cleanly just before SIGTERM arrived, or has not published yet.
+    if is_capture_lock_held(lock_file) {
+        if let Some(rec) = wait_for_published_pid(pid_file, lock_file, PID_PUBLICATION_WAIT)
+            && let Some(outcome) = act(rec)?
+        {
+            return Ok(Some(outcome));
+        }
+        if is_capture_lock_held(lock_file) {
+            let state_dir = lock_file.parent().unwrap_or(Path::new("."));
+            anyhow::bail!(
+                "a capture worker holds {} but published no PID in {} within {}s, so it cannot be stopped from here; see {}",
+                lock_file.display(),
+                pid_file.display(),
+                PID_PUBLICATION_WAIT.as_secs(),
+                worker_log_path(state_dir).display()
+            );
+        }
+        // The holder finished meanwhile: this press may start a new capture.
+    }
+    Ok(None)
 }
 
 /// Keep ownership until this child is identified as the lock holder. A child
@@ -245,7 +361,7 @@ pub(super) fn stop_worker_or_esrch(
             );
             Ok(Some(ToggleOutcome {
                 action: "stopped".to_string(),
-                pid: rec.pid,
+                pid: Some(rec.pid),
                 recovered_stale_pid: None,
                 project: rec.project,
             }))

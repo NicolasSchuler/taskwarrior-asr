@@ -17,7 +17,7 @@ use crate::recovery::store::*;
 use crate::state::try_acquire_exclusive_lock;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::worker_log::{WorkerLog, worker_log_path};
-use chrono::Local;
+use chrono::{Local, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -257,6 +257,22 @@ fn pid_record(pid: u32) -> CapturePidRecord {
         project: Some("paper".into()),
         cwd: PathBuf::from("/tmp"),
         mic_open: false,
+    }
+}
+
+/// A press of kind `intent` now, in `state`, with the default config and no notifications.
+fn press(state: &Path, intent: ToggleIntent) -> ToggleRequest<'_> {
+    static CONFIG: std::sync::LazyLock<Config> = std::sync::LazyLock::new(Config::default);
+    ToggleRequest {
+        cfg: &CONFIG,
+        state_dir: state,
+        cwd: state,
+        explicit_project: None,
+        capture: WorkerCapture::default(),
+        config_path: None,
+        notify_enabled: false,
+        intent,
+        pressed_at: Utc::now(),
     }
 }
 
@@ -543,22 +559,78 @@ fn a_second_toggle_stops_a_worker_that_claimed_the_slot_before_its_microphone_op
     .unwrap()
     .expect("the slot is free");
 
-    let outcome = run_toggle(
-        &Config::default(),
-        state,
-        state,
-        None,
-        WorkerCapture::default(),
-        None,
-        false,
-    )
-    .unwrap();
+    let outcome = run_toggle(press(state, ToggleIntent::Toggle)).unwrap();
     assert_eq!(outcome.action, "stopped");
-    assert_eq!(outcome.pid, worker.id());
+    assert_eq!(outcome.pid, Some(worker.id()));
     assert_stopped_by_sigterm(&mut worker);
     drop(slot);
     assert!(!default_pid_file(state).exists());
     assert!(!is_capture_lock_held(&default_lock_file(state)));
+}
+
+/// FEAT-14: a repeated key-down (`--start`) leaves the recording alone; the key-up (`--stop`)
+/// stops it.
+#[cfg(unix)]
+#[test]
+fn push_to_talk_start_repeats_harmlessly_and_stop_stops_the_recording() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut worker = spawn_stand_in_worker();
+    let slot = claim_capture_slot(
+        &default_lock_file(state),
+        &default_pid_file(state),
+        &pid_record(worker.id()),
+    )
+    .unwrap()
+    .expect("the slot is free");
+
+    for _ in 0..3 {
+        let outcome = run_toggle(press(state, ToggleIntent::Start)).unwrap();
+        assert_eq!(outcome.action, "already_recording");
+        assert_eq!(outcome.pid, Some(worker.id()));
+        assert_eq!(outcome.project.as_deref(), Some("paper"));
+        assert!(
+            worker.try_wait().unwrap().is_none(),
+            "--start signalled the worker"
+        );
+    }
+    let outcome = run_toggle(press(state, ToggleIntent::Stop)).unwrap();
+    assert_eq!(outcome.action, "stopped");
+    assert_eq!(outcome.pid, Some(worker.id()));
+    assert_stopped_by_sigterm(&mut worker);
+    drop(slot);
+}
+
+/// FEAT-14: a key-up with nothing recording does nothing, again and again, and a key-down that
+/// was pressed before it but reached the lock after it starts nothing. A key-down pressed later
+/// starts a worker as usual.
+#[cfg(unix)]
+#[test]
+fn a_stop_without_a_recording_does_nothing_and_cancels_the_start_it_overtook() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let overtaken = ToggleRequest {
+        pressed_at: Utc::now() - chrono::Duration::milliseconds(50),
+        ..press(state, ToggleIntent::Start)
+    };
+    for _ in 0..2 {
+        let outcome = run_toggle(press(state, ToggleIntent::Stop)).unwrap();
+        assert_eq!(outcome.action, "not_recording");
+        assert_eq!(outcome.pid, None);
+        assert_eq!(outcome.summary(), "taskvoice toggle: not recording");
+    }
+    let outcome = run_toggle(overtaken).unwrap();
+    assert_eq!(outcome.action, "not_recording");
+    assert!(!default_pid_file(state).exists());
+    assert!(!is_capture_lock_held(&default_lock_file(state)));
+
+    // A later key-down starts a worker: here this test binary, which refuses the worker's
+    // arguments and exits at once, so the start fails instead of recording.
+    let err = run_toggle(press(state, ToggleIntent::Start)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("background capture worker"),
+        "{err:#}"
+    );
 }
 
 #[cfg(unix)]
@@ -580,19 +652,10 @@ fn a_toggle_while_the_lock_is_held_waits_for_the_pid_instead_of_starting_a_worke
         })
     };
 
-    let outcome = run_toggle(
-        &Config::default(),
-        &state,
-        &state,
-        None,
-        WorkerCapture::default(),
-        None,
-        false,
-    )
-    .unwrap();
+    let outcome = run_toggle(press(&state, ToggleIntent::Toggle)).unwrap();
     publisher.join().unwrap();
     assert_eq!(outcome.action, "stopped");
-    assert_eq!(outcome.pid, worker.id());
+    assert_eq!(outcome.pid, Some(worker.id()));
     assert_stopped_by_sigterm(&mut worker);
     drop(lock);
 }
@@ -605,17 +668,9 @@ fn a_toggle_while_the_lock_is_held_without_a_pid_is_an_error_not_a_second_worker
     let _lock = try_acquire_exclusive_lock(&default_lock_file(state))
         .unwrap()
         .unwrap();
-    let err = run_toggle(
-        &Config::default(),
-        state,
-        state,
-        None,
-        WorkerCapture::default(),
-        None,
-        false,
-    )
-    .unwrap_err()
-    .to_string();
+    let err = run_toggle(press(state, ToggleIntent::Toggle))
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("published no PID"), "{err}");
     assert!(err.contains("worker.log"), "{err}");
 }

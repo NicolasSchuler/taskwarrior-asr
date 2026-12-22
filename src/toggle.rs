@@ -17,7 +17,8 @@
 //!   a PID the OS reused after a worker died is not signalled.
 //! - `capture.pid`: the worker's [`CapturePidRecord`], written by the lock holder right after it
 //!   takes the lock and removed by it (while still holding the lock) when recording ends.
-//! - `toggle.lock`: serializes concurrent presses.
+//! - `toggle.lock`: serializes concurrent presses, and holds when a `--stop` last found nothing
+//!   to stop (so a `--start` it overtook starts nothing).
 //!
 //! This module does not decide what is committed: that goes through
 //! [`crate::capture_commit::commit_capture`] like every other flow.
@@ -28,7 +29,7 @@ mod pipeline;
 mod tests;
 mod worker;
 
-pub use launcher::run_toggle;
+pub use launcher::{ToggleIntent, ToggleRequest, run_toggle};
 pub use worker::{WorkerRun, run_capture_worker};
 
 use std::fs;

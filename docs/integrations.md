@@ -44,6 +44,21 @@ Choose how to start a capture from your keyboard and where to see the result.
 
 If a hotkey capture fails, [check for a saved capture](undo-and-retry.md#when-something-fails) before repeating it. `taskvoice doctor` shows the last error the hotkey worker logged.
 
+### Hold to talk
+
+For push-to-talk, bind `taskvoice toggle --start` to the key going down and `taskvoice toggle --stop` to it going up. Both are safe to repeat: `--start` leaves a running recording alone (`already_recording`), and `--stop` without a recording does nothing (`not_recording`). If the key-up arrives before the key-down's `--start` got going, that `--start` records nothing.
+
+Hammerspoon and Karabiner-Elements can run a command when a key is released. For example in Hammerspoon (with taskvoice's absolute path, as `taskvoice install hotkey` prints it):
+
+```lua
+local tv = "/opt/homebrew/bin/taskvoice"
+hs.hotkey.bind({"ctrl", "alt", "cmd"}, "V",
+  function() hs.task.new(tv, nil, {"toggle", "--start"}):start() end,
+  function() hs.task.new(tv, nil, {"toggle", "--stop"}):start() end)
+```
+
+In Karabiner-Elements, put the `--start` command in `to` and the `--stop` command in `to_after_key_up`. The project has not tried these with the real tools.
+
 ### Show the recording in a status bar
 
 `taskvoice status --json` has a `recording` object: `{"active": false}`, or while a hotkey recording runs `active`, its `project`, `since` (when it started) and `mic_open`. `status --oneline` starts with `● recording` then.
