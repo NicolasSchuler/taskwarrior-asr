@@ -84,6 +84,12 @@ Examples:
   taskvoice retry <NAME> --yes       Retry one capture (file name or prefix) without review
   taskvoice retry <NAME> --drop      Discard one";
 
+const MCP_EXAMPLES: &str = "\
+Examples:
+  claude mcp add taskvoice -- taskvoice mcp
+  taskvoice mcp --read-only
+  taskvoice mcp --lock-project paper";
+
 const STATUS_EXAMPLES: &str = "\
 Examples:
   taskvoice status
@@ -261,7 +267,8 @@ pub enum Command {
     Context(ContextArgs),
 
     /// Run the MCP server that lets coding agents read and update your tasks and findings.
-    Mcp,
+    #[command(after_help = MCP_EXAMPLES)]
+    Mcp(McpArgs),
 
     /// Print or install integrations for Kitty, your shell, global hotkeys or the Antigravity
     /// CLI.
@@ -508,6 +515,20 @@ pub struct DoneArgs {
     /// (`--yes` alone refuses an ambiguous query).
     #[arg(long)]
     pub first: bool,
+}
+
+/// Limits for `taskvoice mcp`, enforced on every call (not only by hiding tools).
+#[derive(Debug, Args, Default)]
+pub struct McpArgs {
+    /// Offer only the tools that read: listing, searching and meeting notes. Calls to tools that
+    /// change tasks are refused.
+    #[arg(long)]
+    pub read_only: bool,
+
+    /// Confine every call to this project and its subprojects: other projects, `all_projects`,
+    /// `any_project`, and `cwd` or `project` arguments that point elsewhere are refused.
+    #[arg(long, value_name = "PROJECT", value_parser = parse_project)]
+    pub lock_project: Option<String>,
 }
 
 #[derive(Debug, Args, Default)]

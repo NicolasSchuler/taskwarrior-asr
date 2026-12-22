@@ -290,58 +290,11 @@ fn perf_uses_one_window_for_counts_records_and_chart() {
     }
 }
 
-/// Run one `taskvoice mcp` session: `initialize` at `version`, then `calls` as `tools/call`
-/// requests. Returns each call's payload (`structuredContent`, or the parsed text block when
-/// the version has none) and whether it was a tool error.
+/// One `taskvoice mcp` session in the repository; see [`support::mcp_calls`].
 fn mcp_calls(env: &IsolatedEnv, version: &str, calls: &[(&str, Value)]) -> Vec<(Value, bool)> {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let mut child = env
-        .cmd()
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":version,"capabilities":{}}});
-        writeln!(stdin, "{init}").unwrap();
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
-        )
-        .unwrap();
-        for (i, (name, args)) in calls.iter().enumerate() {
-            let call = json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}});
-            writeln!(stdin, "{call}").unwrap();
-        }
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let lines: Vec<Value> = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), calls.len() + 1, "{lines:?}");
-    lines[1..]
-        .iter()
-        .map(|line| {
-            let result = &line["result"];
-            let is_error = result["isError"] == true;
-            let payload = match result.get("structuredContent") {
-                Some(structured) => structured.clone(),
-                None => {
-                    let text = result["content"][0]["text"].as_str().unwrap_or_default();
-                    serde_json::from_str(text).unwrap_or_else(|_| json!(text))
-                }
-            };
-            (payload, is_error)
-        })
-        .collect()
+    let mut command = env.cmd();
+    command.arg("mcp");
+    support::mcp_calls(command, version, calls)
 }
 
 fn descriptions(list: &Value) -> Vec<String> {
@@ -576,4 +529,97 @@ fn commit_options_are_built_only_by_named_constructors() {
         "build CommitOptions with a constructor from capture_commit.rs:\n{}",
         offenders.join("\n")
     );
+}
+
+/// CQ-10: a Markdown brief that cannot be written is reported, not hidden behind `null`.
+#[test]
+fn mcp_reports_a_markdown_brief_it_could_not_update() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mirror = env.repo.join(".taskvoice/TASKS.md");
+    fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+    fs::write(&mirror, "# My own notes\n").unwrap();
+    let results = mcp_calls(
+        &env,
+        "2025-06-18",
+        &[
+            ("add_todo", json!({"description": "Saved anyway"})),
+            ("complete_todo", json!({"id_or_uuid": 1})),
+        ],
+    );
+    for (payload, is_error) in &results {
+        assert!(!is_error, "{payload}");
+        assert!(payload["synced_markdown"].is_null(), "{payload}");
+        let warning = payload["sync_warning"].as_str().unwrap_or_default();
+        assert!(
+            warning.contains("could not be updated") && warning.contains("non-taskvoice"),
+            "{payload}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&mirror).unwrap(), "# My own notes\n");
+    assert_eq!(env.export()[0]["status"], "completed");
+
+    // With the file gone, the brief is written and no warning is returned.
+    fs::remove_file(&mirror).unwrap();
+    let results = mcp_calls(
+        &env,
+        "2025-06-18",
+        &[("add_todo", json!({"description": "Next"}))],
+    );
+    assert!(
+        results[0].0.get("sync_warning").is_none(),
+        "{:?}",
+        results[0]
+    );
+    assert!(results[0].0["synced_markdown"].as_str().is_some());
+    assert!(
+        fs::read_to_string(&mirror)
+            .unwrap()
+            .starts_with("# taskvoice context (")
+    );
+}
+
+/// PERF-2: the project context stays small however many tasks are open.
+#[test]
+fn mcp_project_context_is_capped_and_compact() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let tasks: Vec<Value> = (0..134)
+        .map(|i| {
+            json!({
+                "uuid": format!("00000000-0000-4000-8000-{i:012}"), "status": "pending",
+                "description": format!("Synthetic task number {i} for measuring the brief"),
+                "project": "paper.ablation", "entry": "20261201T100000Z", "tags": ["x"],
+            })
+        })
+        .collect();
+    env.import_tasks(&tasks);
+    use std::io::Write;
+    let mut child = env
+        .cmd()
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"get_project_context","arguments":{{}}}}}}"#).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let line = String::from_utf8(out.stdout).unwrap();
+    let response = line.lines().nth(1).unwrap();
+    // 0.1.1 answered with 108 KB here (Markdown, pretty and compact JSON of all 134 tasks).
+    assert!(response.len() < 20_000, "{} bytes", response.len());
+    let result: Value = serde_json::from_str(response).unwrap();
+    let context = &result["result"]["structuredContent"];
+    assert_eq!(context["todo_count"], 134);
+    assert_eq!(context["todos"].as_array().unwrap().len(), 30);
+    assert_eq!(context["has_more_todos"], true);
+    assert!(context.get("markdown").is_none());
 }

@@ -165,12 +165,19 @@ impl SearchQuery {
         self.terms.iter().all(|term| term.is_in(text))
     }
 
-    /// Whether every term is found in the task's description, project, one of its tags or one
-    /// of its annotations. A term must lie within one field; fields are never joined.
-    pub fn matches_task(&self, task: &TwTask) -> bool {
+    /// Whether every term is found in at least one of `fields`. A term must lie within one
+    /// field; fields are never joined, so a phrase cannot span two of them.
+    pub fn matches_fields(&self, fields: &[&str]) -> bool {
         self.terms
             .iter()
-            .all(|term| searchable_fields(task).any(|field| term.is_in(field)))
+            .all(|term| fields.iter().any(|field| term.is_in(field)))
+    }
+
+    /// Whether every term is found in the task's description, project, one of its tags or one
+    /// of its annotations.
+    pub fn matches_task(&self, task: &TwTask) -> bool {
+        let fields: Vec<&str> = searchable_fields(task).collect();
+        self.matches_fields(&fields)
     }
 
     /// Byte ranges of `text` to highlight: every occurrence of every term, sorted and merged.

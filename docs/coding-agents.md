@@ -2,7 +2,7 @@
 
 Give a coding agent a project brief, or connect it over the Model Context Protocol (MCP) to read and update Taskwarrior.
 
-[Connect](#connect-your-agent) · [Check access](#check-the-connection) · [Tools](#tools) · [Project scope](#how-tool-calls-behave) · [Use a brief instead](#agents-without-mcp)
+[Connect](#connect-your-agent) · [Check access](#check-the-connection) · [Tools](#tools) · [Limit access](#limit-what-an-agent-can-do) · [Project scope](#how-tool-calls-behave) · [Use a brief instead](#agents-without-mcp)
 
 ## Try it without any speech or LLM server
 
@@ -14,7 +14,7 @@ taskvoice context
 
 Check the heading, ready tasks and recent findings. You can [share a smaller brief](#agents-without-mcp) without connecting anything. Both the brief and the MCP server work without `taskvoice init`, a microphone or a model server in taskvoice.
 
-> **Before connecting**, check your client’s tool permissions. Agents can see returned data, including annotations and requested meeting transcripts. A cloud agent may send it to its provider. Write tools change Taskwarrior directly, without Review. Choosing a default project still allows requests for other projects. See [agent privacy](privacy.md#coding-agents).
+> **Before connecting**, check your client’s tool permissions. Agents can see returned data, including annotations and requested meeting transcripts. A cloud agent may send it to its provider. Write tools change Taskwarrior directly, without Review. Choosing a default project still allows requests for other projects unless you [lock the server to one project](#limit-what-an-agent-can-do). See [agent privacy](privacy.md#coding-agents).
 
 ## Connect your agent
 
@@ -65,7 +65,7 @@ Set the command to `taskvoice` and give it one argument, `mcp`. If your client u
 }
 ```
 
-If a desktop client cannot find `taskvoice` on its `PATH`, use the absolute path printed by `command -v taskvoice`. To set a default project such as `paper`, use `"args": ["-p", "paper", "mcp"]`.
+If a desktop client cannot find `taskvoice` on its `PATH`, use the absolute path printed by `command -v taskvoice`. To set a default project such as `paper`, use `"args": ["-p", "paper", "mcp"]`. To [limit what the agent can do](#limit-what-an-agent-can-do), add `--read-only` or `--lock-project paper` after `mcp`.
 
 ## Check the connection
 
@@ -88,24 +88,28 @@ This shell command passes one JSON-RPC request to the server.
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | taskvoice mcp
 ```
 
-Look for a one-line response with `serverInfo.name` set to `taskvoice` and entries for `tools` and `resources` in `capabilities`. The server accepts one JSON-RPC message per line, including batch requests.
+Look for a one-line response with `serverInfo.name` set to `taskvoice`, entries for `tools` and `resources` in `capabilities`, and `instructions` that tell the agent when to use the tools. The server accepts one JSON-RPC message per line, including batch requests. It speaks MCP versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, and answers a client asking for another version with 2025-11-25.
 
 </details>
 
 ## Tools
 
-Your MCP client shows each tool's full argument schema, which comes from the server's `tools/list` reply. The tables say what each tool is for.
+Your MCP client shows each tool's full argument schema, which comes from the server's `tools/list` reply. The tables say what each tool is for. Clients that support MCP 2025-03-26 or newer also get a title for each tool and hints: the six read tools are marked read-only, and the write tools say whether they only add (`add_todo`, `log_finding`) or change existing values. Clients on 2025-06-18 or newer also get each result's schema and the result as structured data.
 
 ### Read project data
 
 | Tool | What it returns |
 | --- | --- |
-| `get_project_context` | The project's open tasks that are ready now, and its recent findings, as data and as a Markdown brief |
-| `list_todos` | Tasks filtered by status (pending, completed or all) and tag. Findings are left out unless the tag filter is the finding tag |
-| `search_findings` | Findings (matched using the active project's `finding_tag`) that contain every keyword you give (in the description, project, tags or annotations), newest first, in one project or all |
+| `get_project_context` | The project's 30 most urgent open tasks that are ready now (`limit` changes it) and its 10 newest findings (`findings_limit`). `todo_count` and `finding_count` count everything; `has_more_todos` and `has_more_findings` say when more exist |
+| `list_todos` | Tasks filtered by status (pending, completed or all), tag and `query` (words in the text, as in `search_findings`). Findings are left out unless the tag filter is the finding tag |
+| `search_findings` | Findings (matched using the active project's `finding_tag`) that contain every word of `query`, newest first, in one project or all. Filter with `tags`, `since`, `until` and `branch`, as with [`taskvoice findings`](daily-use.md#search-findings) |
 | `list_projects_summary` | Every project that has open or waiting tasks, with its counts of open, active, overdue, waiting and stale tasks |
-| `list_meetings` | Recorded meetings with date, duration and attendees, optionally searched by keyword |
-| `get_meeting` | One meeting's summary, decisions, open questions, bookmarks and tasks. The full transcript only when asked for |
+| `list_meetings` | Recorded meetings with date, duration and attendees, optionally searched by words |
+| `get_meeting` | One meeting's summary, decisions, open questions, bookmarks and tasks, as data and as Markdown. The full transcript only when asked for, in its own field |
+
+`list_todos`, `search_findings` and `list_meetings` return at most 50, 50 and 20 entries unless `limit` says otherwise (up to 500). Each returns `total_count`, `count` and `has_more`.
+
+A search is exact and ignores letter case. Every word must appear in the description, project, a tag or an annotation, so `LR`, `C++`, `lr=1e-2` and `--flag` work. A word of one or two characters must stand alone. Put a phrase in double quotes. A `query` with no words is an error rather than a list of everything.
 
 ### Change Taskwarrior
 
@@ -123,24 +127,44 @@ A successful write returns `undo_available`. When it is false, check the warning
 
 ## The context resource
 
-The server also offers one resource, `taskvoice://context/current`. It is the same kind of Markdown brief as `taskvoice context` (open tasks and recent findings) for the server's default project.
+The server also offers one resource, `taskvoice://context/current`. It is the same kind of Markdown brief as `taskvoice context`, for the project a call without `cwd` would use, limited like `get_project_context` (30 tasks, 10 findings, with a line saying how many tasks were left out).
+
+## Limit what an agent can do
+
+Start the server with one or both of these options. They are enforced on every call, not only by hiding tools.
+
+```bash
+claude mcp add taskvoice -- taskvoice mcp --read-only --lock-project paper
+```
+
+- `--read-only` lists only the six read tools. A call to a write tool is refused, and nothing changes.
+- `--lock-project paper` confines every call to `paper` and its subprojects (such as `paper.figures`). A `project` or `cwd` argument for another project, `all_projects: true`, `any_project: true`, an ID or UUID of a task in another project, moving a task out of `paper` and saving without a project are all refused. `list_projects_summary` shows only `paper`. Starting it with `-p` for a different project is an error.
+
+The server's `instructions` tell the agent about both limits.
 
 ## How tool calls behave
 
-- **Project.** Without a directory or project argument, a call can use a pinned project, the server’s starting repository or the last repository used. [How the project is chosen](projects.md#how-the-project-is-chosen) has the full order.
-- **Arguments.** Use the fields and types in `tools/list`. Unknown fields, `null`, unsupported enum values and limits outside the published range fail before a write. Omit optional fields to use their defaults.
+- **Project.** Each call uses the first of these that applies, and its result has a `scope` object saying which project was used (`project`), why (`source` and a readable `reason`) and from which folder (`directory`).
+  1. The call's `cwd` (`cwd_argument`) or `project` (`project_argument`).
+  2. The project from [`--lock-project`](#limit-what-an-agent-can-do) (`locked_project`), or `-p` when the server started (`startup_project`).
+  3. The client's project folder: the `CLAUDE_PROJECT_DIR` environment variable that Claude Code sets (`client_project_dir`), or else the first workspace root the client reports over MCP `roots` (`client_root`).
+  4. The directory the server started in (`start_directory`).
+  5. The last repository taskvoice ran in, when none of the folders above is a repository (`last_repository`). [How the project is chosen](projects.md#how-the-project-is-chosen) has the full rules.
+
+  Passing `cwd` set to the workspace root is still the most reliable; the server's `instructions` ask agents to do so.
+- **Arguments.** Use the fields and types in `tools/list`. Unknown fields, `null`, unsupported enum values and limits outside the published range fail before a write. Omit optional fields to use their defaults. `id_or_uuid` accepts a number or a string; prefer the UUID, because numeric IDs change. Priorities accept any letter case (`h`, `M`) and the words `high`, `medium` and `low`.
 - **Choosing a repository or project.** Every tool except `list_projects_summary` accepts `cwd`, a folder inside a repository. The other read tools, `add_todo` and `log_finding` also accept `project`. In `update_todo`, `project` sets the task's new project instead. `complete_todo`, `start_todo`, `stop_todo` and `snooze_todo` do not accept `project` (pass `cwd` or `any_project: true`).
 - **Unresolved scope.** An explicit `cwd` must be an existing directory and bypasses the server’s `-p` default. If a repository name cannot supply a project, scoped operations fail. Set `project` in `.taskvoice.toml`, omit `cwd` to use a pinned project, or request access across projects where supported.
-- **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (in global scope, with no active project, any task can be changed). For reads and new items, a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`.
-- **Dates.** Use `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. Words such as `tomorrow` or `+3d` work on the command line but are refused here. A due date without a time gets `behavior.default_due_time`.
+- **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (in global scope, with no active project, any task can be changed). For reads and new items, a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`. A [locked server](#limit-what-an-agent-can-do) refuses all of these.
+- **Dates.** Due and wait dates take the same forms as `taskvoice add`: `today`, `tomorrow`, `+3d`, `+2w`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. A due date without a time gets `behavior.default_due_time`, a wait date 09:00. A wait date in the past is accepted, but the result has a `wait_warning`, because it hides nothing. `since` and `until` in `search_findings` take `YYYY-MM-DD`, `today`, `yesterday` or a number of days back.
 - **Clearing a field.** In `update_todo`, an empty string (`""`) clears the project, due date, wait date or priority. In `add_todo` and `log_finding`, `project: ""` saves the item without a project.
 - **Errors.** A tool error has `isError: true` and a message the agent can act on. Malformed requests and unknown tool names receive a JSON-RPC error. Here is an example of a tool error.
 
   ```text
-  invalid due/wait date `tomorrow`: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS
+  invalid date `next week`: expected `today`, `tomorrow`, `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`
   ```
 
-- **Repository files.** [Markdown sync](projects.md#file-and-path-rules) requires a matching repository project. Explicitly global additions skip it. A `null` value for `synced_markdown` can mean sync was off, skipped or failed. Check the write receipt before taking further action.
+- **Repository files.** [Markdown sync](projects.md#file-and-path-rules) requires a matching repository project. Explicitly global additions skip it. `synced_markdown` is the path written, or `null` when sync is off or skipped. When writing the file fails, the change is still saved and the result has a `sync_warning` saying why.
 - **No inbox tag.** `behavior.inbox_tag` is never added to tasks or findings created through MCP.
 
 ## Agents without MCP
@@ -156,17 +180,17 @@ taskvoice context
 
 
 ```text
-# Taskvoice Context (paper)
+# taskvoice context (paper)
 _Generated: 2026-12-10 22:04 +01:00_
 
-## Open TODOs (5)
+## Open tasks (5)
 - [ ] #5 Fix the flaky tokenizer test (uuid:992f6fc8 · due:2026-12-11)
 - [ ] #1 Fix the tokenizer test (uuid:bc86feea)
 - [ ] #2 Write the related-work section (uuid:933bbc54)
 - [ ] #3 Rerun the baseline on the new data split (uuid:cf124635)
 - [ ] #4 Email the co-authors about the deadline (uuid:4ff4ab43)
 
-## Recent Findings (+finding, 1)
+## Recent findings (+finding, 1)
 - [2026-12-10] lr 1e-2 diverged on fp16
   - git: master@7df6a74
 ```

@@ -1,4 +1,5 @@
-use super::arguments::tool_definitions;
+use super::tools::{self, TOOLS};
+use super::transport::ProtocolVersion;
 use super::transport::{MAX_REQUEST_LINE_BYTES, RequestLine, read_request_line_blocking};
 use super::*;
 use crate::context::write_last_repo;
@@ -9,8 +10,18 @@ use tokio::io::BufReader;
 
 impl McpServer {
     fn invoke(&self, name: &str, args: Value) -> Result<Value, String> {
-        self.call_tool(name, args).expect("known tool name")
+        self.call_tool(tools::find(name).expect("known tool name"), args)
     }
+}
+
+/// `tools/list` entries as the newest protocol version sees them.
+fn tool_definitions() -> Value {
+    json!(
+        TOOLS
+            .iter()
+            .map(|t| t.definition(ProtocolVersion::SUPPORTED[0]))
+            .collect::<Vec<_>>()
+    )
 }
 
 async fn exchange_raw(server: &McpServer, lines: &[&str]) -> Vec<Value> {
@@ -73,7 +84,7 @@ async fn mcp_lifecycle_every_tool_batch_and_sync_markdown() {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": { "protocolVersion": "2025-03-26" }
+                "params": { "protocolVersion": "2025-06-18" }
             }),
             json!({
                 "jsonrpc": "2.0",
@@ -206,7 +217,7 @@ async fn mcp_lifecycle_every_tool_batch_and_sync_markdown() {
     .await;
 
     assert_eq!(responses.len(), 14);
-    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
         13
@@ -238,7 +249,7 @@ async fn mcp_lifecycle_every_tool_batch_and_sync_markdown() {
     let resource_md = responses[11]["result"]["contents"][0]["text"]
         .as_str()
         .unwrap();
-    assert!(resource_md.contains("# Taskvoice Context (mcp.proj)"));
+    assert!(resource_md.contains("# taskvoice context (mcp.proj)"));
     assert!(
         responses[12]["result"]["structuredContent"]["uuid"]
             .as_str()
@@ -255,7 +266,7 @@ async fn mcp_lifecycle_every_tool_batch_and_sync_markdown() {
     );
 
     let mirror = fs::read_to_string(repo.join(".taskvoice/TASKS.md")).unwrap();
-    assert!(mirror.contains("_No open TODOs._"));
+    assert!(mirror.contains("_No open tasks._"));
     assert!(mirror.contains("Cosine warmup already tested"));
 }
 
@@ -1061,4 +1072,459 @@ fn mcp_explicit_cwd_overrides_default_project_and_explicit_global_skips_last_rep
         .filter_map(|t| t["uuid"].as_str())
         .collect();
     assert!(!listed_uuids.contains(&global_uuid));
+}
+
+/// A value for each published property name, valid for its schema. A new property must be
+/// added here, so the published schema and the decoder cannot drift apart (ARCH-22).
+fn sample_values(property: &str, schema: &Value) -> Vec<Value> {
+    if let Some(values) = schema["enum"].as_array() {
+        return values.clone();
+    }
+    match property {
+        "id_or_uuid" => vec![json!("1"), json!(1), json!("a1b2c3d4")],
+        "due" | "wait" => vec![json!("2099-01-01"), json!("tomorrow"), json!("+2w")],
+        "since" | "until" => vec![json!("2026-12-01"), json!("7"), json!("yesterday")],
+        "limit" | "findings_limit" => vec![json!(1), json!(MAX_LIST_LIMIT_FOR_TESTS)],
+        "tags" | "add_tags" | "remove_tags" => vec![json!(["exp", "lr"])],
+        "cwd" => vec![json!(".")],
+        "query" => vec![json!("LR \"small split\"")],
+        "description" | "project" | "tag" | "branch" | "annotate" | "id" => {
+            vec![json!("paper")]
+        }
+        "include_findings" | "all_projects" | "any_project" | "include_transcript" => {
+            vec![json!(true), json!(false)]
+        }
+        other => panic!("no sample value for published property `{other}`"),
+    }
+}
+
+const MAX_LIST_LIMIT_FOR_TESTS: usize = 500;
+
+#[test]
+fn every_published_property_and_value_decodes() {
+    for tool in TOOLS {
+        let schema = (tool.input_schema)();
+        assert_eq!(schema["type"], "object", "{}", tool.name);
+        assert_eq!(schema["additionalProperties"], false, "{}", tool.name);
+        let properties = schema["properties"].as_object().unwrap();
+        let mut base = json!({});
+        for field in schema["required"].as_array().into_iter().flatten() {
+            let key = field.as_str().unwrap();
+            assert!(properties.contains_key(key), "{}: {key}", tool.name);
+            base[key] = sample_values(key, &properties[key])[0].clone();
+        }
+        assert!((tool.check)(base.clone()).is_ok(), "{}: {base}", tool.name);
+        for (key, property) in properties {
+            assert!(
+                property["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty()),
+                "{}: `{key}` needs a description",
+                tool.name
+            );
+            for value in sample_values(key, property) {
+                let mut args = base.clone();
+                args[key] = value.clone();
+                let decoded = (tool.check)(args.clone());
+                assert!(decoded.is_ok(), "{}: {args} -> {decoded:?}", tool.name);
+            }
+        }
+        let output = (tool.output_schema)();
+        assert_eq!(output["type"], "object", "{}", tool.name);
+    }
+}
+
+#[test]
+fn the_tool_table_drives_names_hints_and_the_client_allowlist() {
+    let mut names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), TOOLS.len(), "tool names must be unique");
+    for tool in TOOLS {
+        assert!(
+            tool.name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "{}",
+            tool.name
+        );
+        assert!(!tool.title.is_empty() && !tool.title.contains("todo"));
+        assert!(
+            !tool.description.contains("TODO") && !tool.description.contains("Safely"),
+            "{}: {}",
+            tool.name,
+            tool.description
+        );
+        if tool.auto_approve {
+            assert!(!tool.writes(), "{} cannot be auto-approved", tool.name);
+        }
+    }
+    // The Antigravity allowlist printed by `taskvoice install agy` lists exactly the tools the
+    // table marks as safe to approve without asking.
+    let listed: Vec<&str> = crate::install::AGY_ALLOWLIST_SNIPPET
+        .split("mcp(taskvoice/")
+        .skip(1)
+        .map(|rest| rest.split(')').next().unwrap())
+        .collect();
+    assert_eq!(listed, auto_approved_tool_names().collect::<Vec<_>>());
+}
+
+async fn initialize(server: &McpServer, version: &str, extra: &[Value]) -> Vec<Value> {
+    let mut requests = vec![
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":version,"capabilities":{}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_projects_summary","arguments":{}}}),
+    ];
+    requests.extend_from_slice(extra);
+    exchange(server, &requests).await
+}
+
+#[tokio::test]
+async fn each_protocol_version_gets_only_the_fields_it_defines() {
+    if !crate::taskwarrior::task_available_for_tests("protocol_versions") {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let server = isolated_server(&tmp, Some("alpha"));
+    for (requested, negotiated, annotations, structured) in [
+        ("2024-11-05", "2024-11-05", false, false),
+        ("2025-03-26", "2025-03-26", true, false),
+        ("2025-06-18", "2025-06-18", true, true),
+        ("2025-11-25", "2025-11-25", true, true),
+        ("2099-01-01", "2025-11-25", true, true),
+    ] {
+        let responses = initialize(&server, requested, &[]).await;
+        let init = &responses[0]["result"];
+        assert_eq!(init["protocolVersion"], negotiated);
+        let instructions = init["instructions"].as_str().unwrap();
+        assert!(instructions.contains("`cwd`") && instructions.contains("undo"));
+
+        let tools = responses[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), TOOLS.len());
+        for tool in tools {
+            assert_eq!(
+                tool.get("annotations").is_some(),
+                annotations,
+                "{requested}"
+            );
+            assert_eq!(
+                tool.get("outputSchema").is_some(),
+                structured,
+                "{requested}"
+            );
+            assert_eq!(tool.get("title").is_some(), structured, "{requested}");
+        }
+        let complete = tools.iter().find(|t| t["name"] == "complete_todo").unwrap();
+        let read = tools
+            .iter()
+            .find(|t| t["name"] == "search_findings")
+            .unwrap();
+        if annotations {
+            assert_eq!(complete["annotations"]["readOnlyHint"], false);
+            assert_eq!(complete["annotations"]["idempotentHint"], true);
+            assert_eq!(read["annotations"]["readOnlyHint"], true);
+            assert_eq!(read["annotations"]["title"], "Search findings");
+        }
+
+        let call = &responses[2]["result"];
+        assert_eq!(
+            call.get("structuredContent").is_some(),
+            structured,
+            "{requested}"
+        );
+        let text = call["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains('\n'), "compact JSON: {text}");
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["count"], 0);
+    }
+}
+
+/// Just enough JSON Schema to check results against the published `outputSchema`s.
+fn conforms(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
+    if let Some(kind) = schema.get("type") {
+        let kinds: Vec<&str> = match kind {
+            Value::String(k) => vec![k.as_str()],
+            Value::Array(ks) => ks.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        let ok = kinds.iter().any(|k| match *k {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => false,
+        });
+        if !ok {
+            return Err(format!("{path}: {value} is not {kinds:?}"));
+        }
+    }
+    if let Some(min) = schema.get("minimum").and_then(Value::as_i64)
+        && value.as_i64().is_some_and(|v| v < min)
+    {
+        return Err(format!("{path}: {value} < {min}"));
+    }
+    for field in schema["required"].as_array().into_iter().flatten() {
+        let key = field.as_str().unwrap();
+        if value.get(key).is_none() {
+            return Err(format!("{path}: missing `{key}`"));
+        }
+    }
+    if let (Some(props), Some(object)) = (schema["properties"].as_object(), value.as_object()) {
+        for (key, sub) in props {
+            if let Some(v) = object.get(key) {
+                conforms(v, sub, &format!("{path}.{key}"))?;
+            }
+        }
+    }
+    if let (Some(items), Some(array)) = (schema.get("items"), value.as_array()) {
+        for (i, v) in array.iter().enumerate() {
+            conforms(v, items, &format!("{path}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_structured_result_conforms_to_its_output_schema() {
+    if !crate::taskwarrior::task_available_for_tests("output_schemas") {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let server = isolated_server(&tmp, Some("alpha"));
+    let todo = add_in_project(&server, "Tune LR warmup", "alpha");
+    let calls = [
+        ("get_project_context", json!({})),
+        ("list_todos", json!({"query": "LR"})),
+        (
+            "log_finding",
+            json!({"description": "LR 0.1 diverges", "tags": ["opt"]}),
+        ),
+        (
+            "search_findings",
+            json!({"query": "LR", "tags": ["opt"], "since": "7"}),
+        ),
+        ("search_findings", json!({"all_projects": true})),
+        (
+            "add_todo",
+            json!({"description": "Second", "priority": "l", "wait": "2020-01-01"}),
+        ),
+        (
+            "update_todo",
+            json!({"id_or_uuid": todo.uuid, "annotate": "note"}),
+        ),
+        ("start_todo", json!({"id_or_uuid": todo.uuid})),
+        ("stop_todo", json!({"id_or_uuid": todo.uuid})),
+        (
+            "snooze_todo",
+            json!({"id_or_uuid": todo.uuid, "wait": "2020-01-01"}),
+        ),
+        ("complete_todo", json!({"id_or_uuid": todo.uuid})),
+        ("list_projects_summary", json!({})),
+        ("list_meetings", json!({})),
+    ];
+    for (name, args) in calls {
+        let result = server
+            .invoke(name, args.clone())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let schema = (tools::find(name).unwrap().output_schema)();
+        conforms(&result, &schema, name).unwrap_or_else(|e| panic!("{e}\n{result}"));
+    }
+}
+
+#[test]
+fn agents_get_capped_context_searches_and_friendly_arguments() {
+    if !crate::taskwarrior::task_available_for_tests("capped_context") {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let server = isolated_server(&tmp, Some("alpha"));
+    let tasks: Vec<Value> = (0..40)
+        .map(|i| {
+            json!({
+                "uuid": format!("00000000-0000-4000-8000-{i:012}"), "status": "pending",
+                "description": format!("Synthetic task {i}"), "project": "alpha",
+                "entry": "20261201T100000Z",
+            })
+        })
+        .collect();
+    let file = tmp.path().join("seed.json");
+    fs::write(&file, serde_json::to_vec(&tasks).unwrap()).unwrap();
+    assert!(
+        Command::new("task")
+            .env("TASKRC", tmp.path().join("taskrc"))
+            .env("TASKDATA", tmp.path().join("tw-data"))
+            .args(["rc.verbose=nothing", "import", file.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // PERF-2: a capped list with a total count and a "more" marker, without a Markdown copy.
+    let context = server.invoke("get_project_context", json!({})).unwrap();
+    assert_eq!(context["todo_count"], 40);
+    assert_eq!(context["todos"].as_array().unwrap().len(), 30);
+    assert_eq!(context["has_more_todos"], true);
+    assert_eq!(context["has_more_findings"], false);
+    assert!(context.get("markdown").is_none());
+    let small = server
+        .invoke("get_project_context", json!({"limit": 5}))
+        .unwrap();
+    assert_eq!(small["todos"].as_array().unwrap().len(), 5);
+    let all = server
+        .invoke("get_project_context", json!({"limit": 500}))
+        .unwrap();
+    assert_eq!(all["has_more_todos"], false);
+    let resource = server.current_context_markdown().unwrap();
+    assert!(resource.contains("## Open tasks (40)"), "{resource}");
+    assert!(resource.contains("_10 more open tasks not shown._"));
+
+    // FEAT-9: text search over open tasks with the findings search rules.
+    let found = server
+        .invoke("list_todos", json!({"query": "task 7"}))
+        .unwrap();
+    assert_eq!(found["total_count"], 1, "{found}");
+    assert_eq!(found["todos"][0]["description"], "Synthetic task 7");
+    let page = server.invoke("list_todos", json!({"limit": 10})).unwrap();
+    assert_eq!(
+        (page["count"].clone(), page["has_more"].clone()),
+        (json!(10), json!(true))
+    );
+    assert!(server.invoke("list_todos", json!({"query": " "})).is_err());
+
+    // DX-14: integer IDs, any-case priorities, CLI date forms and a warning for a past wait.
+    let id = found["todos"][0]["id"].as_u64().unwrap();
+    let updated = server
+        .invoke(
+            "update_todo",
+            json!({"id_or_uuid": id, "priority": "h", "due": "tomorrow"}),
+        )
+        .unwrap();
+    assert!(updated.get("wait_warning").is_none());
+    let task = server
+        .tw
+        .fetch_task("00000000-0000-4000-8000-000000000007")
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.priority.as_deref(), Some("H"));
+    assert!(task.due.is_some());
+    let snoozed = server
+        .invoke(
+            "snooze_todo",
+            json!({"id_or_uuid": id, "wait": "2020-01-02"}),
+        )
+        .unwrap();
+    assert!(
+        snoozed["wait_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("in the past")),
+        "{snoozed}"
+    );
+    let future = server
+        .invoke("snooze_todo", json!({"id_or_uuid": id, "wait": "+2w"}))
+        .unwrap();
+    assert!(future.get("wait_warning").is_none(), "{future}");
+}
+
+#[tokio::test]
+async fn client_project_folder_and_roots_pick_the_project_and_say_why() {
+    if !crate::taskwarrior::task_available_for_tests("client_project_folder") {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let make_repo = |name: &str, project: &str| {
+        let repo = tmp.path().join(name);
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            repo.join(".taskvoice.toml"),
+            format!("project = \"{project}\"\n"),
+        )
+        .unwrap();
+        repo
+    };
+    let env_repo = make_repo("from-env", "envproj");
+    let root_repo = make_repo("from-root", "rootproj");
+
+    // CLAUDE_PROJECT_DIR comes first.
+    let server = isolated_server(&tmp, None)
+        .with_options(McpOptions {
+            client_project_dir: Some(env_repo.clone()),
+            ..McpOptions::default()
+        })
+        .unwrap();
+    let added = server
+        .invoke("add_todo", json!({"description": "From the client folder"}))
+        .unwrap();
+    assert_eq!(added["item"]["project"], "envproj");
+    assert_eq!(added["scope"]["source"], "client_project_dir");
+    assert!(
+        added["scope"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("CLAUDE_PROJECT_DIR")
+    );
+    // An explicit `cwd` still wins.
+    let explicit = server
+        .invoke("list_todos", json!({"cwd": root_repo.to_str().unwrap()}))
+        .unwrap();
+    assert_eq!(explicit["scope"]["source"], "cwd_argument");
+    assert_eq!(explicit["project"], "rootproj");
+
+    // Without it, the first root the client lists is used once the client has answered.
+    let server = isolated_server(&tmp, None);
+    let root_uri = format!("file://{}", root_repo.to_str().unwrap().replace(' ', "%20"));
+    let responses = exchange(
+        &server,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true}}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":"taskvoice-roots-1","result":{"roots":[{"uri": root_uri, "name":"root"}]}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_todos","arguments":{}}}),
+        ],
+    )
+    .await;
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    assert_eq!(responses[1]["method"], "roots/list");
+    assert_eq!(responses[1]["id"], "taskvoice-roots-1");
+    let listed = &responses[2]["result"]["structuredContent"];
+    assert_eq!(listed["project"], "rootproj", "{listed}");
+    assert_eq!(listed["scope"]["source"], "client_root");
+
+    // Without roots support nothing is requested, and the start directory applies.
+    let server = isolated_server(&tmp, None);
+    let responses = initialize(
+        &server,
+        "2025-11-25",
+        &[json!({"jsonrpc":"2.0","method":"notifications/initialized"})],
+    )
+    .await;
+    assert!(
+        responses.iter().all(|r| r.get("method").is_none()),
+        "{responses:?}"
+    );
+}
+
+#[test]
+fn file_uris_decode_to_paths() {
+    use super::transport::file_uri_to_path;
+    assert_eq!(
+        file_uri_to_path("file:///Users/me/My%20Repo"),
+        Some(std::path::PathBuf::from("/Users/me/My Repo"))
+    );
+    assert_eq!(
+        file_uri_to_path("file://localhost/tmp/x"),
+        Some(std::path::PathBuf::from("/tmp/x"))
+    );
+    assert_eq!(file_uri_to_path("https://example.com/x"), None);
+    assert_eq!(file_uri_to_path("file://server/share"), None);
 }

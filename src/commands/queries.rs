@@ -552,6 +552,7 @@ pub fn run_context_flow(
         &ctx.finding_tag,
         !args.no_findings,
         args.findings_limit,
+        None,
     )?;
 
     if cli.json || args.format == ContextFormat::Json {

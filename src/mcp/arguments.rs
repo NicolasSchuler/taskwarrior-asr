@@ -1,13 +1,12 @@
-//! Typed inputs for the MCP tools, their names and their published schemas.
-//! Decode the entire argument object before resolving a workspace or touching Taskwarrior.
+//! Typed inputs for the MCP tools. Decode the entire argument object before resolving a
+//! workspace or touching Taskwarrior. The published schemas live beside each tool in `tools`.
 
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{McpServer, TaskAction};
 use crate::taskwarrior::{Priority, sanitize_tag};
 
-const MAX_LIST_LIMIT: usize = 500;
+pub(super) const MAX_LIST_LIMIT: usize = 500;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,9 +14,13 @@ pub(super) struct ProjectContext {
     pub cwd: Option<String>,
     pub project: Option<String>,
     pub include_findings: Option<bool>,
+    #[serde(default, deserialize_with = "limit")]
+    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "limit")]
+    pub findings_limit: Option<usize>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Status {
     #[default]
@@ -27,7 +30,9 @@ pub(super) enum Status {
 }
 
 impl Status {
-    pub fn as_str(&self) -> &'static str {
+    pub const ALL: [Self; 3] = [Self::Pending, Self::Completed, Self::All];
+
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Completed => "completed",
@@ -44,14 +49,31 @@ pub(super) struct ListTodos {
     #[serde(default)]
     pub status: Status,
     pub tag: Option<String>,
+    pub query: Option<String>,
     #[serde(default, deserialize_with = "limit")]
     pub limit: Option<usize>,
 }
 
-/// Findings and meetings share these filters but have different default limits.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Search {
+pub(super) struct SearchFindings {
+    pub cwd: Option<String>,
+    pub project: Option<String>,
+    #[serde(default)]
+    pub all_projects: bool,
+    pub query: Option<String>,
+    #[serde(default, deserialize_with = "tags")]
+    pub tags: Vec<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub branch: Option<String>,
+    #[serde(default, deserialize_with = "limit")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ListMeetings {
     pub cwd: Option<String>,
     pub project: Option<String>,
     #[serde(default)]
@@ -82,6 +104,7 @@ pub(super) struct AddTodo {
     pub description: String,
     pub due: Option<String>,
     pub wait: Option<String>,
+    #[serde(default, deserialize_with = "priority")]
     pub priority: Option<Priority>,
     #[serde(default, deserialize_with = "tags")]
     pub tags: Vec<String>,
@@ -101,7 +124,7 @@ pub(super) struct LogFinding {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UpdateTodo {
-    #[serde(deserialize_with = "required_text")]
+    #[serde(deserialize_with = "id_or_uuid")]
     pub id_or_uuid: String,
     pub cwd: Option<String>,
     #[serde(default)]
@@ -122,7 +145,7 @@ pub(super) struct UpdateTodo {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
-    #[serde(deserialize_with = "required_text")]
+    #[serde(deserialize_with = "id_or_uuid")]
     pub id_or_uuid: String,
     pub cwd: Option<String>,
     #[serde(default)]
@@ -132,7 +155,7 @@ pub(super) struct Target {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SnoozeTodo {
-    #[serde(deserialize_with = "required_text")]
+    #[serde(deserialize_with = "id_or_uuid")]
     pub id_or_uuid: String,
     pub cwd: Option<String>,
     #[serde(default)]
@@ -143,7 +166,7 @@ pub(super) struct SnoozeTodo {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NoArguments {}
+pub(super) struct NoArguments {}
 
 fn required_text<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
     let value = String::deserialize(input)?;
@@ -151,6 +174,23 @@ fn required_text<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error
         return Err(serde::de::Error::custom("required text cannot be empty"));
     }
     Ok(value.trim().to_owned())
+}
+
+/// A task's numeric ID (as a JSON number or a string) or its UUID.
+fn id_or_uuid<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Number(u64),
+        Text(String),
+    }
+    let raw = Raw::deserialize(input)
+        .map_err(|_| serde::de::Error::custom("expected a task ID (number or string) or a UUID"))?;
+    match raw {
+        Raw::Number(id) => Ok(id.to_string()),
+        Raw::Text(text) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
+        Raw::Text(_) => Err(serde::de::Error::custom("required text cannot be empty")),
+    }
 }
 
 fn limit<'de, D: Deserializer<'de>>(input: D) -> Result<Option<usize>, D::Error> {
@@ -174,6 +214,16 @@ fn tags<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
         .collect()
 }
 
+/// `H`, `M` or `L` in any letter case, or the words the CLI accepts (`high`, `medium`, `low`).
+fn parse_priority<E: serde::de::Error>(raw: &str) -> Result<Priority, E> {
+    Priority::parse_loose(raw)
+        .ok_or_else(|| E::custom(format!("invalid priority `{raw}` (expected H, M or L)")))
+}
+
+fn priority<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Priority>, D::Error> {
+    parse_priority(&String::deserialize(input)?).map(Some)
+}
+
 fn priority_change<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<Option<Option<Priority>>, D::Error> {
@@ -181,11 +231,10 @@ fn priority_change<'de, D: Deserializer<'de>>(
     if value.is_empty() {
         return Ok(Some(None));
     }
-    let priority = Priority::deserialize(Value::String(value)).map_err(serde::de::Error::custom)?;
-    Ok(Some(Some(priority)))
+    parse_priority(&value).map(|p| Some(Some(p)))
 }
 
-fn decode<T: DeserializeOwned>(args: Value) -> Result<T, String> {
+pub(super) fn decode<T: DeserializeOwned>(args: Value) -> Result<T, String> {
     let fields = args.as_object().ok_or("arguments must be a JSON object")?;
     // Option<T> normally accepts null and unit enums accept {"H": null}. Neither
     // form is published. Omission and explicit clearing must stay distinct.
@@ -198,244 +247,10 @@ fn decode<T: DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|error| error.to_string())
 }
 
-impl McpServer {
-    /// Unknown names are protocol errors. A known tool with invalid input is a tool error.
-    pub(super) fn call_tool(&self, name: &str, args: Value) -> Option<Result<Value, String>> {
-        Some(match name {
-            "get_project_context" => decode(args).and_then(|a| self.tool_get_project_context(a)),
-            "list_todos" => decode(args).and_then(|a| self.tool_list_todos(a)),
-            "search_findings" => decode(args).and_then(|a| self.tool_search_findings(a)),
-            "add_todo" => decode(args).and_then(|a| self.tool_add_todo(a)),
-            "log_finding" => decode(args).and_then(|a| self.tool_log_finding(a)),
-            "update_todo" => decode(args).and_then(|a| self.tool_update_todo(a)),
-            "complete_todo" => decode(args).and_then(|a| self.task_action(a, TaskAction::Complete)),
-            "start_todo" => decode(args).and_then(|a| self.task_action(a, TaskAction::Start)),
-            "stop_todo" => decode(args).and_then(|a| self.task_action(a, TaskAction::Stop)),
-            "snooze_todo" => decode(args).and_then(|a| self.tool_snooze_todo(a)),
-            "list_projects_summary" => {
-                decode::<NoArguments>(args).and_then(|_| self.tool_list_projects_summary())
-            }
-            "list_meetings" => decode(args).and_then(|a| self.tool_list_meetings(a)),
-            "get_meeting" => decode(args).and_then(|a| self.tool_get_meeting(a)),
-            _ => return None,
-        })
-    }
-}
-
-pub(super) fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "get_project_context",
-            "description": "Returns a compact, structured summary of ready open TODOs (ID, UUID, description, due/wait/start dates, priority, tags) and recent logged findings for the resolved Git repository (or last active repo / global scope if none).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "cwd": { "type": "string", "description": "Optional working directory inside a Git repo." },
-                    "project": { "type": "string", "description": "Optional explicit Taskwarrior project override." },
-                    "include_findings": { "type": "boolean", "description": "Include recent logged findings (default true)." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "list_todos",
-            "description": "List Taskwarrior TODOs filtered by project, status, and optional tag (excludes logged findings unless explicitly requested via tag).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "cwd": { "type": "string", "description": "Optional working directory for repo auto-detection." },
-                    "project": { "type": "string", "description": "Optional explicit Taskwarrior project override." },
-                    "status": {
-                        "type": "string",
-                        "enum": ["pending", "completed", "all"],
-                        "description": "Task status filter (default: pending)."
-                    },
-                    "tag": { "type": "string", "description": "Optional tag filter (without leading +)." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT, "description": "Maximum number of TODOs to return (default 50)." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "search_findings",
-            "description": "Search logged experimental findings / dead-end notes so previously tested approaches are not repeated.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Optional space-separated keywords to match (case-insensitive)." },
-                    "cwd": { "type": "string", "description": "Optional working directory for repo auto-detection." },
-                    "project": { "type": "string", "description": "Optional explicit Taskwarrior project override." },
-                    "all_projects": { "type": "boolean", "description": "Search across all projects instead of the active repo." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT, "description": "Maximum number of findings to return (default 50)." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "add_todo",
-            "description": "Safely create a new Taskwarrior TODO with automatic project scoping and ISO-8601 due/wait normalization.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["description"],
-                "properties": {
-                    "description": { "type": "string", "description": "Concise task description." },
-                    "cwd": { "type": "string", "description": "Optional working directory for repo auto-detection." },
-                    "project": { "type": "string", "description": "Optional explicit project override (empty string = global)." },
-                    "due": { "type": "string", "description": "Optional ISO date (YYYY-MM-DD) or datetime (YYYY-MM-DDTHH:MM:SS)." },
-                    "wait": { "type": "string", "description": "Optional ISO wait/deferral date (hides task until ready)." },
-                    "priority": { "type": "string", "enum": ["H", "M", "L"], "description": "Optional Taskwarrior priority." },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional lowercase tags."
-                    }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "log_finding",
-            "description": "Log a timestamped finding / experimental observation or dead end into Taskwarrior (auto-attaches git branch@sha when enabled).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["description"],
-                "properties": {
-                    "description": { "type": "string", "description": "Finding or observation to record." },
-                    "cwd": { "type": "string", "description": "Optional working directory for repo auto-detection." },
-                    "project": { "type": "string", "description": "Optional explicit project override (empty string = global)." },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional additional lowercase tags."
-                    }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "update_todo",
-            "description": "Update an existing Taskwarrior TODO's description, project, due/wait dates, priority, tags, or append an annotation.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id_or_uuid"],
-                "properties": {
-                    "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID (e.g. \"42\") or UUID." },
-                    "description": { "type": "string", "description": "Optional new description." },
-                    "project": { "type": "string", "description": "Optional new project (empty string clears)." },
-                    "due": { "type": "string", "description": "Optional ISO due date/datetime (empty string clears)." },
-                    "wait": { "type": "string", "description": "Optional ISO wait/deferral date/datetime (empty string clears)." },
-                    "priority": { "type": "string", "enum": ["H", "M", "L", ""], "description": "Optional new priority (empty string clears)." },
-                    "add_tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags to add." },
-                    "remove_tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags to remove." },
-                    "annotate": { "type": "string", "description": "Optional annotation note to attach to the task." },
-                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
-                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "complete_todo",
-            "description": "Mark an existing Taskwarrior TODO as completed by numeric ID or UUID.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id_or_uuid"],
-                "properties": {
-                    "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID (e.g. \"42\") or UUID." },
-                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
-                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "start_todo",
-            "description": "Mark an existing Taskwarrior TODO as actively being worked on (`task start`).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id_or_uuid"],
-                "properties": {
-                    "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID or UUID." },
-                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
-                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "stop_todo",
-            "description": "Stop active tracking on an existing Taskwarrior TODO (`task stop`).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id_or_uuid"],
-                "properties": {
-                    "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID or UUID." },
-                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
-                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "snooze_todo",
-            "description": "Defer/snooze an existing Taskwarrior TODO until a future ISO date (`wait:`), hiding it from ready lists until then.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id_or_uuid", "wait"],
-                "properties": {
-                    "id_or_uuid": { "type": "string", "description": "Taskwarrior numeric ID or UUID." },
-                    "wait": { "type": "string", "description": "ISO date (YYYY-MM-DD) or datetime (YYYY-MM-DDTHH:MM:SS) to defer until." },
-                    "any_project": { "type": "boolean", "description": "Allow changing a task outside the active project (default false)." },
-                    "cwd": { "type": "string", "description": "Optional working directory; selects the project the task must belong to and the sync_markdown mirror to refresh." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "list_projects_summary",
-            "description": "List all Taskwarrior projects with open, active, overdue, waiting, and stale task counts for cross-project orientation.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "list_meetings",
-            "description": "List recorded meeting summaries with ID, date, duration, attendees, decision count, and Markdown path (scoped to the active repo unless all_projects is true).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Optional space-separated keywords to search titles, attendees, decisions, summaries, and transcripts." },
-                    "cwd": { "type": "string", "description": "Optional working directory for repo auto-detection." },
-                    "project": { "type": "string", "description": "Optional explicit Taskwarrior project override." },
-                    "all_projects": { "type": "boolean", "description": "List meetings across all projects instead of only the active repo." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT, "description": "Maximum number of meetings to return (default 20)." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "get_meeting",
-            "description": "Retrieve a recorded meeting's structured summary, key decisions, discussion topics, open questions, bookmarks, extracted tasks, rendered Markdown, and optionally full transcript (scoped to the active repo unless all_projects is true).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "Meeting ID, unique ID prefix, or \"latest\" (default: \"latest\")." },
-                    "cwd": { "type": "string", "description": "Optional working directory for repo auto-detection." },
-                    "project": { "type": "string", "description": "Optional explicit Taskwarrior project override." },
-                    "all_projects": { "type": "boolean", "description": "Allow retrieving meetings across all projects instead of only the active repo." },
-                    "include_transcript": { "type": "boolean", "description": "Include the full meeting transcript (default false)." }
-                },
-                "additionalProperties": false
-            }
-        }
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn list_limits_and_enum_forms_match_the_schema() {
@@ -449,7 +264,8 @@ mod tests {
         ] {
             let args = json!({"limit": limit});
             assert!(decode::<ListTodos>(args.clone()).is_err());
-            assert!(decode::<Search>(args).is_err());
+            assert!(decode::<SearchFindings>(args.clone()).is_err());
+            assert!(decode::<ProjectContext>(args).is_err());
         }
         for limit in [1, MAX_LIST_LIMIT] {
             let args = json!({"limit": limit});
@@ -457,15 +273,35 @@ mod tests {
                 decode::<ListTodos>(args.clone()).unwrap().limit,
                 Some(limit)
             );
-            assert_eq!(decode::<Search>(args).unwrap().limit, Some(limit));
+            assert_eq!(decode::<ListMeetings>(args).unwrap().limit, Some(limit));
         }
         let default = decode::<ListTodos>(json!({})).unwrap();
         assert_eq!(default.status.as_str(), "pending");
         assert_eq!(default.limit, None);
-        for value in [json!("high"), json!(""), json!(null), json!({"H": null})] {
+        for value in [json!("highest"), json!(""), json!(null), json!({"H": null})] {
             assert!(decode::<AddTodo>(json!({"description": "x", "priority": value})).is_err());
         }
         assert!(decode::<Target>(json!({"id_or_uuid":"7", "any_project":null})).is_err());
+    }
+
+    #[test]
+    fn ids_may_be_numbers_and_priorities_any_case() {
+        for (value, expected) in [
+            (json!(7), "7"),
+            (json!("7"), "7"),
+            (json!(" #7 "), "#7"),
+            (json!("a1b2c3d4"), "a1b2c3d4"),
+        ] {
+            let target: Target = decode(json!({ "id_or_uuid": value })).unwrap();
+            assert_eq!(target.id_or_uuid, expected);
+        }
+        for bad in [json!(-1), json!(1.5), json!(""), json!(true), json!([1])] {
+            assert!(decode::<Target>(json!({ "id_or_uuid": bad })).is_err());
+        }
+        for (raw, expected) in [("h", Priority::H), ("M", Priority::M), ("low", Priority::L)] {
+            let add: AddTodo = decode(json!({"description": "x", "priority": raw})).unwrap();
+            assert_eq!(add.priority, Some(expected));
+        }
     }
 
     #[test]
@@ -474,11 +310,12 @@ mod tests {
             (json!({}), None),
             (json!({"priority": ""}), Some(None)),
             (json!({"priority": "H"}), Some(Some(Priority::H))),
+            (json!({"priority": "l"}), Some(Some(Priority::L))),
         ] {
             let mut args = fields;
-            args["id_or_uuid"] = json!("2");
+            args["id_or_uuid"] = json!(2);
             assert_eq!(decode::<UpdateTodo>(args).unwrap().priority, expected);
         }
-        assert!(decode::<UpdateTodo>(json!({"id_or_uuid":"2", "priority":"high"})).is_err());
+        assert!(decode::<UpdateTodo>(json!({"id_or_uuid":"2", "priority":"urgent"})).is_err());
     }
 }

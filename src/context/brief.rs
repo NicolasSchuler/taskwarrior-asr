@@ -12,7 +12,13 @@ pub struct ProjectBrief {
     pub generated_at: DateTime<Local>,
     pub project: Option<String>,
     pub finding_tag: String,
+    /// All ready open tasks; `todos` may hold only the most urgent of them.
+    #[serde(default)]
+    pub todo_count: usize,
     pub todos: Vec<BriefTask>,
+    /// All findings within [`RECENT_FINDINGS_WINDOW_DAYS`]; `findings` may hold only the newest.
+    #[serde(default)]
+    pub finding_count: usize,
     pub findings: Vec<BriefFinding>,
 }
 
@@ -102,14 +108,16 @@ pub fn recent_findings_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
     now - chrono::Duration::days(RECENT_FINDINGS_WINDOW_DAYS)
 }
 
-/// Open (non-waiting) todos of `project`, most urgent first, and up to `findings_limit` findings
-/// completed within [`RECENT_FINDINGS_WINDOW_DAYS`], newest first.
+/// Open (non-waiting) tasks of `project`, most urgent first (at most `todo_limit` when given),
+/// and up to `findings_limit` findings completed within [`RECENT_FINDINGS_WINDOW_DAYS`], newest
+/// first. The counts cover everything, so callers can say how much was left out.
 pub fn build_project_brief(
     tw: &TaskwarriorClient,
     project: Option<&str>,
     finding_tag: &str,
     include_findings: bool,
     findings_limit: usize,
+    todo_limit: Option<usize>,
 ) -> anyhow::Result<ProjectBrief> {
     let mut todos = tw.export_tasks(project, Some("pending"), None)?;
     // Exclude waiting tasks from the active open TODO list.
@@ -121,24 +129,32 @@ pub fn build_project_brief(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let findings = if include_findings {
+    let todo_count = todos.len();
+    if let Some(limit) = todo_limit {
+        todos.truncate(limit);
+    }
+
+    let (finding_count, findings) = if include_findings {
         // Newest first, within the recent-findings window.
         let mut logged = tw.export_completed_since(
             project,
             Some(finding_tag),
             recent_findings_cutoff(Utc::now()),
         )?;
+        let count = logged.len();
         logged.truncate(findings_limit);
-        logged.iter().map(BriefFinding::from).collect()
+        (count, logged.iter().map(BriefFinding::from).collect())
     } else {
-        Vec::new()
+        (0, Vec::new())
     };
 
     Ok(ProjectBrief {
         generated_at: Local::now(),
         project: project.map(ToString::to_string),
         finding_tag: finding_tag.to_string(),
+        todo_count,
         todos: todos.iter().map(BriefTask::from).collect(),
+        finding_count,
         findings,
     })
 }
@@ -167,15 +183,16 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
     let mut out = String::new();
     let scope = sanitize_plain_text(brief.project.as_deref().unwrap_or("all projects"));
     let finding_tag = sanitize_plain_text(&brief.finding_tag);
-    out.push_str(&format!("# Taskvoice Context ({scope})\n"));
+    out.push_str(&format!("{BRIEF_HEADING_PREFIX}{scope})\n"));
     out.push_str(&format!(
         "_Generated: {}_\n\n",
         brief.generated_at.format("%Y-%m-%d %H:%M %Z")
     ));
 
-    out.push_str(&format!("## Open TODOs ({})\n", brief.todos.len()));
+    let todo_count = brief.todo_count.max(brief.todos.len());
+    out.push_str(&format!("## Open tasks ({todo_count})\n"));
     if brief.todos.is_empty() {
-        out.push_str("_No open TODOs._\n");
+        out.push_str("_No open tasks._\n");
     } else {
         for task in &brief.todos {
             let id_prefix = task.id.map(|id| format!("#{id} ")).unwrap_or_default();
@@ -208,13 +225,20 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
                 out.push_str(&format!("  - {}\n", sanitize_plain_text(note)));
             }
         }
+        let hidden = todo_count - brief.todos.len();
+        if hidden > 0 {
+            out.push_str(&format!(
+                "_{hidden} more open {} not shown._\n",
+                if hidden == 1 { "task" } else { "tasks" }
+            ));
+        }
     }
 
     if !brief.findings.is_empty() {
         out.push_str(&format!(
-            "\n## Recent Findings (+{}, {})\n",
+            "\n## Recent findings (+{}, {})\n",
             finding_tag,
-            brief.findings.len()
+            brief.finding_count.max(brief.findings.len())
         ));
         for finding in &brief.findings {
             let clean_date = finding
@@ -250,6 +274,12 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
     out
 }
 
+/// The first line of every brief starts with this, which also marks a mirror file as
+/// taskvoice's own (see [`sync_markdown_if_configured`]).
+const BRIEF_HEADING_PREFIX: &str = "# taskvoice context (";
+/// The heading 0.1.1 wrote, still recognized so existing mirrors are updated.
+const LEGACY_BRIEF_HEADING_PREFIX: &str = "# Taskvoice Context (";
+
 /// Most findings written to the `sync_markdown` mirror.
 const SYNC_MARKDOWN_FINDINGS_LIMIT: usize = 25;
 
@@ -276,6 +306,7 @@ pub fn sync_markdown_if_configured(
         &ctx.finding_tag,
         true,
         SYNC_MARKDOWN_FINDINGS_LIMIT,
+        None,
     )?;
     let markdown = render_brief_markdown(&brief);
 
@@ -316,7 +347,9 @@ pub fn sync_markdown_if_configured(
                         )
                     })?;
                     let trimmed = existing.trim_start();
-                    if !trimmed.is_empty() && !trimmed.starts_with("# Taskvoice Context (") {
+                    let ours = trimmed.starts_with(BRIEF_HEADING_PREFIX)
+                        || trimmed.starts_with(LEGACY_BRIEF_HEADING_PREFIX);
+                    if !trimmed.is_empty() && !ours {
                         anyhow::bail!(
                             "refusing to overwrite non-taskvoice file {} (delete or point sync_markdown at a dedicated .md file)",
                             safe_target.display()
