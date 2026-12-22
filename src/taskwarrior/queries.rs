@@ -371,11 +371,21 @@ impl TaskwarriorClient {
     /// [`Self::fetch_by_uuids`], letting Taskwarrior collect garbage first as its next report
     /// would (the user's `gc` setting applies): after tasks were closed, the working IDs are then
     /// the ones `task list` shows next, not numbers that change with the next report.
+    /// Taskwarrior 2.6 moves a reopened task back among the open ones in that read but numbers it
+    /// only in the next, so an open task without a number is read once more.
     pub(crate) fn fetch_by_uuids_settled(
         &self,
         uuids: &[String],
     ) -> Result<HashMap<String, ExportedTask>, TaskwarriorError> {
-        self.export_uuids(uuids, true)
+        let rows = self.export_uuids(uuids, true)?;
+        let unnumbered = |row: &ExportedTask| {
+            matches!(row.task.status.as_str(), "pending" | "waiting") && row.task.number().is_none()
+        };
+        if rows.values().any(unnumbered) {
+            // The first read is good but for the number.
+            return Ok(self.export_uuids(uuids, true).unwrap_or(rows));
+        }
+        Ok(rows)
     }
 
     fn export_uuids(

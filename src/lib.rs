@@ -637,6 +637,8 @@ async fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
         Some(Command::Harvest(args)) => commands::harvest::run_harvest(cli, args.agent),
         _ => unreachable!("Command::policy sends no other command here"),
     };
+    // The caller prints the error next: not to a terminal that closed meanwhile.
+    tty::notice_hangup();
     stopped_by_signal(output_no_longer_read(result, signals), signals)
 }
 
