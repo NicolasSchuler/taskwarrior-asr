@@ -154,8 +154,73 @@ pub struct GitMetadata {
     pub toplevel: PathBuf,
     /// Main repository name derived from `--git-common-dir` so worktrees share one project.
     pub common_repo_name: Option<String>,
-    /// Short provenance string like `main@a1b2c3d` (None in an unborn repo with no commits).
-    pub branch_sha: Option<String>,
+    /// The branch, and the commit once asked for (see [`GitRef`]).
+    #[serde(skip)]
+    pub git_ref: GitRef,
+}
+
+/// The Git reference a finding is annotated with: `branch@short-sha`, or either part alone (a
+/// detached `HEAD` has no branch, an unborn branch no commit). The branch comes with the
+/// repository lookup; the short SHA takes one more `git rev-parse`, so it runs only when
+/// [`Self::resolve`] is first called (when a finding is written), and then once for all clones.
+#[derive(Debug, Clone, Default)]
+pub struct GitRef {
+    branch: Option<String>,
+    /// The repository whose `HEAD` to abbreviate; `None` without a commit to name.
+    root: Option<PathBuf>,
+    sha: std::sync::Arc<std::sync::OnceLock<Option<String>>>,
+}
+
+impl GitRef {
+    /// The checked-out branch; `None` for a detached `HEAD` or outside a repository.
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    /// `branch@short-sha` (or either part alone), running `git rev-parse --short HEAD` the first
+    /// time it is needed.
+    pub fn resolve(&self) -> Option<String> {
+        let sha = self
+            .sha
+            .get_or_init(|| self.root.as_deref().and_then(short_head_sha))
+            .as_deref();
+        match (self.branch.as_deref(), sha) {
+            (Some(branch), Some(sha)) => Some(format!("{branch}@{sha}")),
+            (None, Some(sha)) => Some(sha.to_owned()),
+            (Some(branch), None) => Some(branch.to_owned()),
+            (None, None) => None,
+        }
+    }
+
+    /// A reference already resolved to `branch@sha` (or either part alone), for tests.
+    #[cfg(test)]
+    pub(crate) fn known(reference: &str) -> Self {
+        let (branch, sha) = match reference.rsplit_once('@') {
+            Some((branch, sha)) => (Some(branch.to_owned()), Some(sha.to_owned())),
+            None => (None, Some(reference.to_owned())),
+        };
+        Self {
+            branch,
+            root: None,
+            sha: std::sync::Arc::new(std::sync::OnceLock::from(sha)),
+        }
+    }
+}
+
+/// The abbreviated commit `HEAD` names in the repository at `root`, if it has one.
+fn short_head_sha(root: &Path) -> Option<String> {
+    output_with_deadline(
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--short", "HEAD"])
+            .env("LC_ALL", "C"),
+        GIT_METADATA_TIMEOUT,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty())
 }
 
 /// The context one command runs in; produced by [`resolve_context`].
@@ -188,8 +253,9 @@ pub struct ResolvedContext {
     pub sync_markdown: Option<PathBuf>,
     /// Absolute `meetings_dir` path, already confined to the repository.
     pub meetings_dir: Option<PathBuf>,
-    /// `branch@short-sha` (or either part alone) of the repository, for finding annotations.
-    pub git_ref: Option<String>,
+    /// The repository's branch and (on demand) commit, for finding annotations.
+    #[serde(skip)]
+    pub git_ref: GitRef,
     /// First problem found while resolving (bad `.taskvoice.toml`, rejected path, unusable
     /// repository name), for the caller to show.
     pub config_warning: Option<String>,
@@ -249,8 +315,9 @@ pub struct LastRepoRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Detect the Git root, the common repository name shared by all worktrees, and `branch@short-sha`.
-/// Runs `git rev-parse` twice (once for root, common dir and branch, once for the short SHA).
+/// Detect the Git root, the common repository name shared by all worktrees, and the branch.
+/// Runs `git rev-parse` once (twice in a repository without a commit); the short SHA is read
+/// only when a finding needs it ([`GitRef::resolve`]).
 pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
     let output = output_with_deadline(
         Command::new("git")
@@ -295,7 +362,7 @@ pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
         return Some(GitMetadata {
             toplevel,
             common_repo_name,
-            branch_sha: None,
+            git_ref: GitRef::default(),
         });
     }
 
@@ -310,33 +377,22 @@ pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
         .get(1)
         .and_then(|c| resolve_common_repo_name(cwd, &toplevel, c))
         .or_else(|| path_basename(&toplevel));
-    let branch = lines.get(2).copied().filter(|b| !b.is_empty());
-
-    // Short SHA when HEAD resolves to a commit; absent in an unborn repository.
-    let sha = output_with_deadline(
-        Command::new("git")
-            .arg("-C")
-            .arg(&toplevel)
-            .args(["rev-parse", "--short", "HEAD"])
-            .env("LC_ALL", "C"),
-        GIT_METADATA_TIMEOUT,
-    )
-    .ok()
-    .filter(|o| o.status.success())
-    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    .filter(|s| !s.is_empty());
-
-    let branch_sha = match (branch, sha) {
-        (Some(b), Some(s)) if b != "HEAD" => Some(format!("{b}@{s}")),
-        (_, Some(s)) => Some(s),
-        (Some(b), None) if b != "HEAD" => Some(b.to_string()),
-        _ => None,
+    // `HEAD` itself for a detached `HEAD`.
+    let branch = lines
+        .get(2)
+        .copied()
+        .filter(|b| !b.is_empty() && *b != "HEAD");
+    // `--abbrev-ref HEAD` succeeded, so `HEAD` names a commit.
+    let git_ref = GitRef {
+        branch: branch.map(str::to_owned),
+        root: Some(toplevel.clone()),
+        sha: Default::default(),
     };
 
     Some(GitMetadata {
         toplevel,
         common_repo_name,
-        branch_sha,
+        git_ref,
     })
 }
 
@@ -630,7 +686,7 @@ pub(crate) fn resolve_context_using(
             Some(meta.toplevel),
             false,
             None,
-            meta.branch_sha,
+            meta.git_ref,
             meta.common_repo_name,
         ),
         None if cfg.behavior.auto_detect_repo && use_last_repo_fallback => {
@@ -638,13 +694,13 @@ pub(crate) fn resolve_context_using(
                 Some(last) => {
                     let meta = git(&last.repo_root);
                     let common = meta.as_ref().and_then(|m| m.common_repo_name.clone());
-                    let gref = meta.and_then(|m| m.branch_sha);
+                    let gref = meta.map(|m| m.git_ref).unwrap_or_default();
                     (Some(last.repo_root), true, last.project, gref, common)
                 }
-                None => (None, false, None, None, None),
+                None => (None, false, None, GitRef::default(), None),
             }
         }
-        None => (None, false, None, None, None),
+        None => (None, false, None, GitRef::default(), None),
     };
 
     let (repo_cfg_opt, mut warning) = match effective_root.as_deref() {

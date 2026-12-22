@@ -3,6 +3,7 @@
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::bail;
@@ -289,7 +290,13 @@ fn findings_filter(args: &FindingsArgs, ctx: &ResolvedContext) -> anyhow::Result
     let branch = match args.branch.as_deref().map(str::trim) {
         None => None,
         Some("") => {
-            let current = ctx.git_ref.as_deref().and_then(branch_of_git_ref);
+            // A detached `HEAD` matches findings annotated with its bare commit, as written.
+            let reference = ctx
+                .git_ref
+                .branch()
+                .map(str::to_owned)
+                .or_else(|| ctx.git_ref.resolve());
+            let current = reference.as_deref().and_then(branch_of_git_ref);
             let Some(current) = current else {
                 bail!("`--branch` without a name needs a Git branch here; pass `--branch=NAME`");
             };
@@ -318,7 +325,23 @@ pub fn run_status_flow(
         ..
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
-    let cooldown_secs = args.cooldown.unwrap_or(0);
+    let cooldown = args
+        .cooldown
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs);
+
+    // Fast path for shell chpwd hooks: within the cooldown, this folder (with the same `-p` and
+    // `--no-project`) stays quiet without running `git` or `task` at all.
+    let stamps_dir = state_dir.join("status_cooldown");
+    let folder_stamp = cooldown.map(|_| {
+        let key = (cwd, explicit_project, cfg.behavior.auto_detect_repo);
+        stamps_dir.join(format!("dir-{:016x}.stamp", stamp_key(key)))
+    });
+    if let (Some(window), Some(path)) = (cooldown, &folder_stamp)
+        && stamp_is_fresh(path, window)
+    {
+        return Ok(());
+    }
 
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(false)?.project();
@@ -327,25 +350,18 @@ pub fn run_status_flow(
     }
     let scope_label = scope_project.unwrap_or("global");
 
-    // Fast path for shell chpwd hooks: skip spawning `task` entirely while within cooldown window.
-    let stamp_path = if cooldown_secs > 0 {
-        let dir = state_dir.join("status_cooldown");
-        // Include the complete optional scope even on case-insensitive filesystems.
-        // A compiler change can invalidate this short-lived cache harmlessly.
-        let mut key = DefaultHasher::new();
-        scope_project.hash(&mut key);
-        let path = dir.join(format!("scope-{:016x}.stamp", key.finish()));
-        if let Ok(meta) = fs::metadata(&path)
-            && let Ok(mtime) = meta.modified()
-            && let Ok(elapsed) = SystemTime::now().duration_since(mtime)
-            && elapsed < Duration::from_secs(cooldown_secs)
-        {
-            return Ok(());
+    // Another folder of the same scope showed the status within the cooldown: skip `task`.
+    // The key includes the complete optional scope even on case-insensitive filesystems.
+    let scope_stamp =
+        cooldown.map(|_| stamps_dir.join(format!("scope-{:016x}.stamp", stamp_key(scope_project))));
+    if let (Some(window), Some(path)) = (cooldown, &scope_stamp)
+        && stamp_is_fresh(path, window)
+    {
+        if let Some(folder) = &folder_stamp {
+            write_stamp(folder, &stamps_dir);
         }
-        Some(path)
-    } else {
-        None
-    };
+        return Ok(());
+    }
 
     let tw = TaskwarriorClient::default();
     let now = Utc::now();
@@ -369,11 +385,8 @@ pub fn run_status_flow(
         }
     }
 
-    if let Some(ref path) = stamp_path {
-        if let Some(parent) = path.parent() {
-            let _ = ensure_private_dir(parent);
-        }
-        let _ = fs::write(path, Utc::now().to_rfc3339());
+    for path in [&scope_stamp, &folder_stamp].into_iter().flatten() {
+        write_stamp(path, &stamps_dir);
     }
 
     if mode.json {
@@ -394,7 +407,7 @@ pub fn run_status_flow(
     }
 
     if args.oneline {
-        if cooldown_secs > 0 && active == 0 && overdue == 0 && ready == 0 && failed_captures == 0 {
+        if cooldown.is_some() && active == 0 && overdue == 0 && ready == 0 && failed_captures == 0 {
             return Ok(());
         }
         let mut parts = Vec::new();
@@ -445,6 +458,45 @@ pub fn run_status_flow(
         )?;
     }
     Ok(())
+}
+
+/// The file name key of a `status --cooldown` stamp. A compiler change can invalidate these
+/// short-lived stamps harmlessly.
+fn stamp_key(key: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn stamp_is_fresh(path: &Path, window: Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .is_some_and(|elapsed| elapsed < window)
+}
+
+/// Folder stamps not touched for this long are removed when a stamp is written, so visiting
+/// many folders does not leave a file for each of them forever. A longer cooldown then only
+/// loses the fast path: the scope stamp still applies.
+const FOLDER_STAMP_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn write_stamp(path: &Path, dir: &Path) {
+    let _ = ensure_private_dir(dir);
+    let _ = fs::write(path, Utc::now().to_rfc3339());
+    if path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("dir-"))
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let stale = entry.file_name().to_string_lossy().starts_with("dir-")
+                && !stamp_is_fresh(&entry.path(), FOLDER_STAMP_KEEP);
+            if stale {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 pub async fn run_digest_flow(

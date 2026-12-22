@@ -222,7 +222,7 @@ impl SubprocessLog {
 impl IsolatedEnv {
     /// Put logging stand-ins for `programs` (such as `git`, `task` or `tput`) first on the `PATH`
     /// of `cmd`. Each call appends the program's name and arguments to the returned log, then
-    /// runs the real program found on the current `PATH`.
+    /// runs the real program found on the current `PATH`. Starts a new, empty log.
     #[cfg(unix)]
     pub fn log_subprocesses(&self, cmd: &mut Command, programs: &[&str]) -> SubprocessLog {
         use std::os::unix::fs::PermissionsExt;
@@ -250,7 +250,9 @@ impl IsolatedEnv {
         }
         let path = format!("{}:{}", shims.display(), std::env::var("PATH").unwrap());
         cmd.env("PATH", path);
-        SubprocessLog { path: log }
+        let log = SubprocessLog { path: log };
+        log.clear();
+        log
     }
 }
 

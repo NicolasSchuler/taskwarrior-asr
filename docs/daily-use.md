@@ -154,7 +154,7 @@ Use `status` to count active, overdue, ready, stale and waiting tasks and check 
 taskvoice status
 ```
 
-For [shell prompts and directory changes](integrations.md), `--oneline` keeps it short. Adding `--cooldown 60m` suppresses repeats for that project for an hour. Together these options also suppress output when nothing is active, overdue, ready or awaiting retry. Cooldowns accept seconds (`30s`), minutes (`60m` or `60`) or hours (`2h`).
+For [shell prompts and directory changes](integrations.md), `--oneline` keeps it short. Adding `--cooldown 60m` suppresses repeats for that project for an hour; a repeat in the same folder returns without running `git` or `task` at all. Together these options also suppress output when nothing is active, overdue, ready or awaiting retry. Cooldowns accept seconds (`30s`), minutes (`60m` or `60`) or hours (`2h`).
 
 To get a Markdown report of completed tasks, findings and counts for the past week, use the default lookback of seven days.
 

@@ -45,7 +45,7 @@
 //!   records and Markdown notes ([`meeting`]).
 //! - `perf.jsonl` / `perf.lock`: timing records ([`perf`]).
 //! - `last_repo`: the last repository a capture ran in ([`context`]).
-//! - `status_cooldown/`: per-project stamps for `status --cooldown` ([`commands`]).
+//! - `status_cooldown/`: per-project and per-folder stamps for `status --cooldown` ([`commands`]).
 //! - `tmp/`: `$EDITOR` drafts from Review, deleted after use, or after a week when kept because
 //!   they did not parse (application editor).
 //!

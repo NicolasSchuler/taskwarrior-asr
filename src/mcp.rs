@@ -401,7 +401,7 @@ impl McpServer {
         let explicit_global = matches!(project, ProjectArg::Global);
         let scope = self.resolve_scope(cwd, project)?;
         let ctx = &scope.ctx;
-        let opts = CommitOptions::for_direct(&self.config, ctx, explicit_global);
+        let opts = CommitOptions::for_direct(&self.config, ctx, item.kind, explicit_global);
         let action = if is_finding {
             "log finding"
         } else {

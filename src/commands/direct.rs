@@ -93,7 +93,7 @@ fn create_item(
     let finding = item.kind == ItemKind::Finding;
     let explicit_global = item.project.as_deref() == Some("");
     let source = if finding { "note" } else { "add" };
-    let opts = CommitOptions::for_direct(cfg, ctx, explicit_global);
+    let opts = CommitOptions::for_direct(cfg, ctx, item.kind, explicit_global);
     let tw = TaskwarriorClient::default();
     if termination_requested() {
         return Ok(());
