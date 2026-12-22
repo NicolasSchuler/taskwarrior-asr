@@ -437,6 +437,16 @@ fn check_robustness(client: &mut Client, meta: &Value) {
     assert!(list["result"]["tools"].is_array(), "{list}");
 }
 
+/// The server capabilities announced at `version`: prompts (FEAT-10) at every version, the
+/// `completions` capability from 2025-03-26, which defined it.
+fn capabilities(version: &str) -> Value {
+    let mut capabilities = json!({"tools": {}, "resources": {}, "prompts": {}});
+    if version >= "2025-03-26" {
+        capabilities["completions"] = json!({});
+    }
+    capabilities
+}
+
 /// FEAT-7: each legacy version behaves as before 2026-07-28 support: same handshake and
 /// fields, `-32002` for an unknown resource, `server/discover` unknown, no `resultType`.
 #[test]
@@ -451,7 +461,7 @@ fn every_legacy_version_is_served_as_before_over_stdio() {
         let init = initialize(&mut client, version);
         assert_eq!(init["protocolVersion"], version);
         assert_eq!(init["serverInfo"]["name"], "taskvoice");
-        assert_eq!(init["capabilities"], json!({"tools": {}, "resources": {}}));
+        assert_eq!(init["capabilities"], capabilities(version));
         assert!(init.get("resultType").is_none());
 
         let tools = client.request(rpc(json!(1), "tools/list", Value::Null, &Value::Null));
@@ -536,7 +546,7 @@ fn the_2026_07_28_revision_is_served_per_request_over_stdio() {
     let found = &discover["result"];
     assert_eq!(found["resultType"], "complete", "{discover}");
     assert_eq!(found["supportedVersions"], json!([MODERN]));
-    assert_eq!(found["capabilities"], json!({"tools": {}, "resources": {}}));
+    assert_eq!(found["capabilities"], capabilities(MODERN));
     assert!(found["instructions"].as_str().unwrap().contains("`cwd`"));
     assert_eq!(
         found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
@@ -658,4 +668,607 @@ fn a_discovery_probe_leaves_the_legacy_handshake_open() {
         "2025-11-25"
     );
     client.finish_cleanly();
+}
+
+// --- FEAT-10: prompts, resource templates and completion ---
+
+const OWN: &str = "paper.ablation";
+const OWN_UUID: &str = "00000000-0000-4000-8000-000000000001";
+const OWN_FINDING_UUID: &str = "00000000-0000-4000-8000-000000000002";
+const FOREIGN_UUID: &str = "00000000-0000-4000-8000-0000000000a2";
+const FOREIGN_FINDING_UUID: &str = "00000000-0000-4000-8000-0000000000a3";
+const LOOSE_UUID: &str = "00000000-0000-4000-8000-0000000000a4";
+const MISSING_UUID: &str = "00000000-0000-4000-8000-0000000000ff";
+const OWN_MEETING: &str = "20261130-100000-123456";
+const FOREIGN_MEETING: &str = "20261201-100000-abcdef";
+const MISSING_MEETING: &str = "20261203-100000-fedcba";
+/// Text that exists only outside `paper.ablation`: in `paper.ablation2` (which shares its
+/// prefix), in a task without a project, in another project's meeting and in another
+/// repository's name and settings.
+const FOREIGN_MARKERS: &[&str] = &[
+    "paper.ablation2",
+    "zanzibar",
+    "quokka",
+    "wombat",
+    "marmot",
+    "narwhal",
+    "okapi",
+    FOREIGN_UUID,
+    FOREIGN_FINDING_UUID,
+    LOOSE_UUID,
+    FOREIGN_MEETING,
+];
+const PROMPT_NAMES: [&str; 3] = ["resume-work", "plan-next", "log-dead-end"];
+const TEMPLATE_URIS: [&str; 3] = [
+    "taskvoice://task/{uuid}",
+    "taskvoice://findings{?q}",
+    "taskvoice://meeting/{id}",
+];
+
+/// Tasks, findings and meetings in `paper.ablation` and outside it, plus another repository
+/// with its own project and settings. Returns that repository.
+fn seed_world(env: &IsolatedEnv) -> std::path::PathBuf {
+    // Recent, so that findings fall within the brief's window whenever the test runs.
+    let now = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let task = |uuid: &str, text: &str, project: Option<&str>, status: &str, tags: &[&str]| {
+        let mut task = json!({
+            "uuid": uuid, "status": status, "description": text, "tags": tags, "entry": now,
+        });
+        if let Some(project) = project {
+            task["project"] = json!(project);
+        }
+        if status == "completed" {
+            task["end"] = json!(now);
+        }
+        task
+    };
+    let mut own = task(
+        OWN_UUID,
+        "Own resumable task",
+        Some(OWN),
+        "pending",
+        &["own"],
+    );
+    own["annotations"] = json!([{"entry": now, "description": "Own note on the task"}]);
+    own["priority"] = json!("H");
+    let mut foreign = task(
+        FOREIGN_UUID,
+        "Zanzibar task",
+        Some("paper.ablation2"),
+        "pending",
+        &["quokka"],
+    );
+    foreign["priority"] = json!("H");
+    env.import_tasks(&[
+        own,
+        task(
+            OWN_FINDING_UUID,
+            "Own cache finding",
+            Some(OWN),
+            "completed",
+            &["finding"],
+        ),
+        foreign,
+        task(
+            FOREIGN_FINDING_UUID,
+            "Zanzibar cache finding",
+            Some("paper.ablation2"),
+            "completed",
+            &["finding", "quokka"],
+        ),
+        task(LOOSE_UUID, "Okapi loose task", None, "pending", &[]),
+    ]);
+    let meeting = |id: &str, title: &str, project: &str, transcript: &str| {
+        let dir = env.state_dir.join("meeting_sessions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = json!({
+            "id": id, "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-01T10:00:00Z",
+            "title": title, "project": project, "attendees": ["Ada"], "source": "transcript",
+            "status": "transcribed", "transcript": transcript,
+        });
+        std::fs::write(dir.join("session.json"), record.to_string()).unwrap();
+    };
+    meeting(OWN_MEETING, "Own sync", OWN, "Own private words");
+    meeting(
+        FOREIGN_MEETING,
+        "Wombat standup",
+        "paper.ablation2",
+        "Wombat words",
+    );
+    let foreign_repo = env.repo.parent().unwrap().join("marmot-repo");
+    std::fs::create_dir_all(&foreign_repo).unwrap();
+    git::init(&foreign_repo);
+    std::fs::write(
+        foreign_repo.join(".taskvoice.toml"),
+        "project = \"paper.ablation2\"\ntags = [\"quokka\"]\nfinding_tag = \"narwhal\"\n",
+    )
+    .unwrap();
+    foreign_repo
+}
+
+/// A request at `version`: `_meta` for the modern revision, none for legacy ones.
+fn versioned(id: Value, method: &str, params: Value, version: &str) -> Value {
+    let meta = if version == MODERN {
+        modern_meta(MODERN)
+    } else {
+        Value::Null
+    };
+    rpc(id, method, params, &meta)
+}
+
+/// Open a session at `version`: `initialize` for a legacy one, `server/discover` for the
+/// modern one. Returns the announced capabilities.
+fn open(client: &mut Client, version: &str) -> Value {
+    if version == MODERN {
+        let found = client.request(versioned(
+            json!("open"),
+            "server/discover",
+            Value::Null,
+            MODERN,
+        ));
+        found["result"]["capabilities"].clone()
+    } else {
+        initialize(client, version)["capabilities"].clone()
+    }
+}
+
+fn get_prompt(name: &str, arguments: Value) -> (&'static str, Value) {
+    ("prompts/get", json!({"name": name, "arguments": arguments}))
+}
+
+fn read(uri: &str) -> (&'static str, Value) {
+    ("resources/read", json!({"uri": uri}))
+}
+
+fn complete(reference: Value, name: &str, value: &str) -> (&'static str, Value) {
+    (
+        "completion/complete",
+        json!({"ref": reference, "argument": {"name": name, "value": value}}),
+    )
+}
+
+fn prompt_ref(name: &str) -> Value {
+    json!({"type": "ref/prompt", "name": name})
+}
+
+fn template_ref(uri: &str) -> Value {
+    json!({"type": "ref/resource", "uri": uri})
+}
+
+/// The text of a prompt's single user message.
+fn prompt_text(reply: &Value) -> String {
+    let messages = reply["result"]["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(messages.len(), 1, "{reply}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"]["type"], "text");
+    messages[0]["content"]["text"].as_str().unwrap().to_string()
+}
+
+fn resource_text(reply: &Value) -> String {
+    let contents = &reply["result"]["contents"][0];
+    assert_eq!(contents["mimeType"], "text/markdown", "{reply}");
+    contents["text"].as_str().unwrap().to_string()
+}
+
+fn completion_values(reply: &Value) -> Vec<String> {
+    let completion = &reply["result"]["completion"];
+    let values: Vec<String> = completion["values"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(completion["total"], values.len(), "{reply}");
+    assert_eq!(completion["hasMore"], false, "{reply}");
+    values
+}
+
+/// FEAT-10: every version lists and serves the prompts, resource templates and completions it
+/// defines (`title` from 2025-06-18; caching hints and the modern not-found code at 2026-07-28),
+/// with the project of the folder the server started in.
+#[test]
+fn prompts_templates_and_completions_are_served_at_every_version() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    seed_world(&env);
+    for version in LEGACY_VERSIONS.into_iter().chain([MODERN]) {
+        let modern = version == MODERN;
+        let titled = version >= "2025-06-18";
+        let not_found = if modern { -32602 } else { -32002 };
+        let mut client = Client::mcp(&env, &[]);
+        assert_eq!(
+            open(&mut client, version),
+            capabilities(version),
+            "{version}"
+        );
+        let mut ask = |(method, params): (&str, Value)| {
+            client.next_id += 1;
+            let reply = client.request(versioned(json!(client.next_id), method, params, version));
+            if modern && reply.get("result").is_some() {
+                assert_eq!(reply["result"]["resultType"], "complete", "{reply}");
+            }
+            reply
+        };
+
+        let listed = ask(("prompts/list", Value::Null));
+        let prompts = listed["result"]["prompts"].as_array().unwrap();
+        let names: Vec<&str> = prompts
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, PROMPT_NAMES, "{version}");
+        for prompt in prompts {
+            assert_eq!(prompt.get("title").is_some(), titled, "{version}: {prompt}");
+            for argument in prompt["arguments"].as_array().unwrap() {
+                assert_eq!(argument.get("title").is_some(), titled, "{argument}");
+                assert_eq!(argument["required"], argument["name"] == "what");
+            }
+        }
+        if modern {
+            assert_eq!(listed["result"]["cacheScope"], "public");
+            assert!(listed["result"]["ttlMs"].as_u64().unwrap() > 0);
+        }
+
+        let resume = prompt_text(&ask(get_prompt("resume-work", json!({}))));
+        for expected in [
+            "project `paper.ablation`",
+            "Own resumable task",
+            "Own cache finding",
+            "Own note on the task",
+            "search_findings",
+        ] {
+            assert!(
+                resume.contains(expected),
+                "{version}: {expected} in {resume}"
+            );
+        }
+        assert!(!resume.to_lowercase().contains("zanzibar"), "{resume}");
+        let plan = prompt_text(&ask(get_prompt(
+            "plan-next",
+            json!({"project": OWN, "focus": "the cache"}),
+        )));
+        assert!(plan.contains("focusing on: the cache") && plan.contains("start_todo"));
+        let dead_end = prompt_text(&ask(get_prompt(
+            "log-dead-end",
+            json!({"what": "A larger batch ran out of memory", "project": ""}),
+        )));
+        assert!(dead_end.contains("A larger batch ran out of memory"));
+        assert!(dead_end.contains("log_finding") && !dead_end.contains("`project`"));
+        for bad in [
+            get_prompt("no-such-prompt", json!({})),
+            get_prompt("log-dead-end", json!({})),
+            get_prompt("log-dead-end", json!({"what": "  "})),
+            get_prompt("log-dead-end", json!({"what": 5})),
+            get_prompt("resume-work", json!({"colour": "red"})),
+            get_prompt("resume-work", json!({"project": "!!"})),
+            get_prompt("resume-work", json!([])),
+            ("prompts/get", json!({})),
+        ] {
+            let reply = ask(bad.clone());
+            assert_eq!(
+                reply["error"]["code"], -32602,
+                "{version}: {bad:?} -> {reply}"
+            );
+        }
+
+        let templates = ask(("resources/templates/list", Value::Null));
+        let listed = templates["result"]["resourceTemplates"].as_array().unwrap();
+        let uris: Vec<&str> = listed
+            .iter()
+            .map(|t| t["uriTemplate"].as_str().unwrap())
+            .collect();
+        assert_eq!(uris, TEMPLATE_URIS, "{version}");
+        assert!(
+            listed
+                .iter()
+                .all(|t| t["mimeType"] == "text/markdown" && t.get("title").is_some() == titled)
+        );
+        if modern {
+            assert_eq!(templates["result"]["cacheScope"], "public");
+        }
+
+        let task = resource_text(&ask(read(&format!("taskvoice://task/{OWN_UUID}"))));
+        for expected in [
+            "# Own resumable task",
+            "- Status: pending",
+            "- Project: paper.ablation",
+            "- Priority: H",
+            "- Tags: #own",
+            "Own note on the task",
+            OWN_UUID,
+        ] {
+            assert!(task.contains(expected), "{version}: {expected} in {task}");
+        }
+        let findings = resource_text(&ask(read("taskvoice://findings")));
+        assert!(findings.contains("Own cache finding"), "{findings}");
+        assert!(!findings.to_lowercase().contains("zanzibar"), "{findings}");
+        let searched = resource_text(&ask(read("taskvoice://findings?q=cache%20finding")));
+        assert!(
+            searched.contains("matching \"cache finding\"")
+                && searched.contains("Own cache finding")
+        );
+        let nothing = resource_text(&ask(read("taskvoice://findings?q=unheard+of")));
+        assert!(nothing.contains("_No findings._"), "{nothing}");
+        let meeting = resource_text(&ask(read("taskvoice://meeting/latest")));
+        assert!(
+            meeting.contains("# Own sync") && meeting.contains(OWN_MEETING),
+            "{meeting}"
+        );
+        assert!(
+            !meeting.contains("Own private words"),
+            "no transcript: {meeting}"
+        );
+        assert_eq!(
+            resource_text(&ask(read(&format!("taskvoice://meeting/{OWN_MEETING}")))),
+            meeting
+        );
+        for missing in [
+            format!("taskvoice://task/{MISSING_UUID}"),
+            "taskvoice://task/1".into(),
+            "taskvoice://task/".into(),
+            format!("taskvoice://meeting/{MISSING_MEETING}"),
+            "taskvoice://meeting/a%2F..".into(),
+            "taskvoice://findings?since=1".into(),
+        ] {
+            let reply = ask(read(&missing));
+            assert_eq!(
+                reply["error"]["code"], not_found,
+                "{version}: {missing} -> {reply}"
+            );
+        }
+
+        assert_eq!(
+            completion_values(&ask(complete(prompt_ref("plan-next"), "project", "PAPER"))),
+            ["paper.ablation", "paper.ablation2"]
+        );
+        assert_eq!(
+            completion_values(&ask(complete(
+                prompt_ref("resume-work"),
+                "project",
+                "ablation2"
+            ))),
+            ["paper.ablation2"]
+        );
+        let tasks = template_ref(TEMPLATE_URIS[0]);
+        assert_eq!(
+            completion_values(&ask(complete(tasks.clone(), "uuid", ""))),
+            [OWN_UUID]
+        );
+        assert_eq!(
+            completion_values(&ask(complete(tasks.clone(), "uuid", "resumable"))),
+            [OWN_UUID]
+        );
+        assert!(completion_values(&ask(complete(tasks, "uuid", "ffff"))).is_empty());
+        assert_eq!(
+            completion_values(&ask(complete(template_ref(TEMPLATE_URIS[2]), "id", ""))),
+            ["latest", OWN_MEETING]
+        );
+        for unused in [
+            complete(template_ref(TEMPLATE_URIS[1]), "q", "cache"),
+            complete(prompt_ref("plan-next"), "focus", "x"),
+            complete(template_ref("taskvoice://context/current"), "x", ""),
+        ] {
+            assert!(completion_values(&ask(unused)).is_empty());
+        }
+        for bad in [
+            complete(prompt_ref("no-such-prompt"), "project", ""),
+            complete(template_ref("taskvoice://nope/{x}"), "x", ""),
+            complete(json!({"type": "ref/tool", "name": "x"}), "x", ""),
+            (
+                "completion/complete",
+                json!({"ref": prompt_ref("plan-next")}),
+            ),
+        ] {
+            let reply = ask(bad.clone());
+            assert_eq!(
+                reply["error"]["code"], -32602,
+                "{version}: {bad:?} -> {reply}"
+            );
+        }
+        client.finish_cleanly();
+    }
+}
+
+/// FEAT-10 under `--lock-project`: no prompt, resource, template or completion uses or reveals
+/// anything outside the project, whichever folder the server starts in or the client names;
+/// a task or meeting outside reads exactly like a missing one, and nothing is written.
+#[test]
+fn a_locked_server_keeps_prompts_resources_and_completions_inside_its_project() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let foreign_repo = seed_world(&env);
+    let before = env.export();
+    let projects = [
+        None,
+        Some(OWN),
+        Some("paper.ablation.sub"),
+        Some("paper.ablation2"),
+        Some("other"),
+    ];
+    let mut requests = vec![
+        ("prompts/list", Value::Null),
+        ("resources/templates/list", Value::Null),
+    ];
+    for project in projects {
+        let mut arguments = json!({});
+        if let Some(project) = project {
+            arguments["project"] = json!(project);
+        }
+        requests.push(get_prompt("resume-work", arguments.clone()));
+        let mut focused = arguments.clone();
+        focused["focus"] = json!("cache");
+        requests.push(get_prompt("plan-next", focused));
+        arguments["what"] = json!("Tried the shared cache");
+        requests.push(get_prompt("log-dead-end", arguments));
+    }
+    for uri in [
+        format!("taskvoice://task/{OWN_UUID}"),
+        format!("taskvoice://task/{FOREIGN_UUID}"),
+        format!("taskvoice://task/{MISSING_UUID}"),
+        format!("taskvoice://task/{LOOSE_UUID}"),
+        format!("taskvoice://task/{FOREIGN_FINDING_UUID}"),
+        "taskvoice://findings".into(),
+        "taskvoice://findings?q=cache".into(),
+        "taskvoice://findings?q=zanzibar".into(),
+        "taskvoice://context/current".into(),
+        "taskvoice://meeting/latest".into(),
+        format!("taskvoice://meeting/{FOREIGN_MEETING}"),
+        format!("taskvoice://meeting/{MISSING_MEETING}"),
+        format!("taskvoice://meeting/{}", &FOREIGN_MEETING[..17]),
+    ] {
+        requests.push(read(&uri));
+    }
+    for typed in ["", "paper", "zan", "OKAPI", "("] {
+        for prompt in PROMPT_NAMES {
+            requests.push(complete(prompt_ref(prompt), "project", typed));
+        }
+    }
+    for typed in [
+        "",
+        "0000",
+        "00000000-0000-4000-8000-0000000000a",
+        "zanzibar",
+        "task",
+    ] {
+        requests.push(complete(template_ref(TEMPLATE_URIS[0]), "uuid", typed));
+    }
+    for typed in ["", "2026", "20261201", "wombat", "latest"] {
+        requests.push(complete(template_ref(TEMPLATE_URIS[2]), "id", typed));
+    }
+
+    // Started in its own repository, in the other repository, and with the client's project
+    // folder in the other repository; legacy and modern.
+    let sessions: [(&Path, Option<&Path>, &str); 4] = [
+        (&env.repo, None, "2025-11-25"),
+        (&env.repo, None, MODERN),
+        (&foreign_repo, None, "2024-11-05"),
+        (&env.repo, Some(&foreign_repo), MODERN),
+    ];
+    for (start, client_dir, version) in sessions {
+        let mut command = env.cmd();
+        command
+            .args(["mcp", "--lock-project", OWN])
+            .current_dir(start);
+        if let Some(dir) = client_dir {
+            command.env("CLAUDE_PROJECT_DIR", dir);
+        }
+        let mut client = Client::start(command);
+        open(&mut client, version);
+        let mut replies = Vec::new();
+        for (i, (method, params)) in requests.iter().enumerate() {
+            let request = versioned(json!(i), method, params.clone(), version);
+            let reply = client.request(request.clone());
+            let asked = request.to_string().to_lowercase();
+            let answered = reply.to_string().to_lowercase();
+            for marker in FOREIGN_MARKERS {
+                assert!(
+                    asked.contains(marker) || !answered.contains(marker),
+                    "`{marker}` leaked ({version}, started in {})\nrequest: {request}\nreply: {reply}",
+                    start.display()
+                );
+            }
+            replies.push(reply);
+        }
+        let reply_to = |method: &str, needle: &str| -> &Value {
+            let i = requests
+                .iter()
+                .position(|(m, p)| *m == method && p.to_string().contains(needle))
+                .unwrap_or_else(|| panic!("{method} {needle}"));
+            &replies[i]
+        };
+        let error_of = |reply: &Value, id: &str| -> String {
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("an error: {reply}"))
+                .replace(id, "<id>")
+        };
+        // Outside the lock reads exactly like missing.
+        assert_eq!(
+            error_of(reply_to("resources/read", FOREIGN_UUID), FOREIGN_UUID),
+            error_of(reply_to("resources/read", MISSING_UUID), MISSING_UUID)
+        );
+        assert_eq!(
+            reply_to("resources/read", FOREIGN_UUID)["error"]["code"],
+            reply_to("resources/read", MISSING_UUID)["error"]["code"]
+        );
+        assert_eq!(
+            error_of(reply_to("resources/read", FOREIGN_MEETING), FOREIGN_MEETING),
+            error_of(reply_to("resources/read", MISSING_MEETING), MISSING_MEETING)
+        );
+        // A project outside the lock is refused the same way whether it exists or not.
+        let refused = |project: &str| {
+            let i = requests
+                .iter()
+                .position(|(m, p)| *m == "prompts/get" && p["arguments"]["project"] == project)
+                .unwrap();
+            assert_eq!(replies[i]["error"]["code"], -32602, "{}", replies[i]);
+            error_of(&replies[i], project)
+        };
+        assert_eq!(refused("paper.ablation2"), refused("other"));
+        // The own project is fully served.
+        let resume = prompt_text(&replies[2]);
+        assert!(
+            resume.contains("project `paper.ablation`") && resume.contains("Own resumable task"),
+            "{resume}"
+        );
+        assert!(resource_text(reply_to("resources/read", OWN_UUID)).contains("Own resumable task"));
+        assert!(resource_text(reply_to("resources/read", "meeting/latest")).contains("Own sync"));
+        let projects = completion_values(reply_to("completion/complete", "\"value\":\"paper\""));
+        assert_eq!(projects, [OWN]);
+        client.finish_cleanly();
+    }
+    assert_eq!(
+        env.export(),
+        before,
+        "reading prompts and resources writes nothing"
+    );
+    assert!(!env.state_dir.join("last_repo").exists());
+}
+
+/// FEAT-10 with `--read-only`: the prompt that asks to log a finding is neither listed nor
+/// served nor completed, and planning asks for suggestions instead of changes.
+#[test]
+fn a_read_only_server_offers_no_prompt_that_changes_tasks() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    seed_world(&env);
+    for version in ["2024-11-05", MODERN] {
+        let mut client = Client::mcp(&env, &["--read-only"]);
+        open(&mut client, version);
+        let listed = client.request(versioned(json!(1), "prompts/list", Value::Null, version));
+        let names: Vec<&str> = listed["result"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["resume-work", "plan-next"]);
+        let (method, params) = get_prompt("log-dead-end", json!({"what": "x"}));
+        let refused = client.request(versioned(json!(2), method, params, version));
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+        let (method, params) = complete(prompt_ref("log-dead-end"), "project", "");
+        let completion = client.request(versioned(json!(3), method, params, version));
+        assert_eq!(completion["error"]["code"], -32602, "{completion}");
+        let (method, params) = get_prompt("plan-next", json!({}));
+        let plan = prompt_text(&client.request(versioned(json!(4), method, params, version)));
+        assert!(
+            plan.contains("read-only") && !plan.contains("start_todo"),
+            "{plan}"
+        );
+        client.finish_cleanly();
+    }
 }

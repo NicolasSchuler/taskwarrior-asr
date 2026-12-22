@@ -10,9 +10,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use super::McpServer;
 pub(super) use super::protocol::ProtocolVersion;
 use super::protocol::{Caching, Era, INVALID_PARAMS, Route, RpcError, decorate_modern, route};
+use super::resources::{resource_definitions, template_definitions};
 use super::tools::{self, TOOLS};
 
-const RESOURCE_CURRENT_URI: &str = "taskvoice://context/current";
 /// Prefix of the IDs of requests this server sends to the client (`roots/list`).
 const SERVER_REQUEST_PREFIX: &str = "taskvoice-roots-";
 
@@ -103,13 +103,10 @@ pub(super) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     }
 }
 
-// JSON-RPC 2.0 error codes, plus the legacy MCP code for an unknown resource (2026-07-28 uses
-// `INVALID_PARAMS` instead).
+// JSON-RPC 2.0 error codes.
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
-const INTERNAL_ERROR: i64 = -32603;
-const RESOURCE_NOT_FOUND: i64 = -32002;
 /// Longest accepted request line. Real MCP requests are a few KiB; anything longer is answered
 /// with a parse error and skipped instead of being buffered without bound.
 pub(super) const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
@@ -562,6 +559,15 @@ impl McpServer {
             "resources/read" => {
                 JsonRpcResponse::from_result(id, self.resource_read(params, version))
             }
+            "resources/templates/list" => JsonRpcResponse::ok(
+                id,
+                json!({ "resourceTemplates": template_definitions(version) }),
+            ),
+            "prompts/list" => {
+                JsonRpcResponse::ok(id, json!({ "prompts": self.prompt_definitions(version) }))
+            }
+            "prompts/get" => JsonRpcResponse::from_result(id, self.prompt_get(params)),
+            "completion/complete" => JsonRpcResponse::from_result(id, self.complete(params)),
             other => method_not_found(id, other),
         }
     }
@@ -596,6 +602,16 @@ impl McpServer {
                 Caching::Static { public: true },
             ),
             "resources/read" => (self.resource_read(params, version)?, Caching::Fresh),
+            "resources/templates/list" => (
+                json!({ "resourceTemplates": template_definitions(version) }),
+                Caching::Static { public: true },
+            ),
+            "prompts/list" => (
+                json!({ "prompts": self.prompt_definitions(version) }),
+                Caching::Static { public: true },
+            ),
+            "prompts/get" => (self.prompt_get(params)?, Caching::None),
+            "completion/complete" => (self.complete(params)?, Caching::None),
             other => {
                 return Err(RpcError::new(
                     METHOD_NOT_FOUND,
@@ -638,33 +654,6 @@ impl McpServer {
             .filter(|tool| !(self.options.read_only && tool.writes()))
             .map(|tool| tool.definition(version))
             .collect()
-    }
-
-    fn resource_read(&self, params: &Value, version: ProtocolVersion) -> Result<Value, RpcError> {
-        let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-        if uri.is_empty() {
-            return Err(RpcError::new(
-                INVALID_PARAMS,
-                "Missing required field `uri`",
-            ));
-        }
-        if uri != RESOURCE_CURRENT_URI {
-            return Err(resource_not_found(uri, version));
-        }
-
-        match self.current_context_markdown() {
-            Ok(md) => Ok(json!({
-                "contents": [{
-                    "uri": RESOURCE_CURRENT_URI,
-                    "mimeType": "text/markdown",
-                    "text": md
-                }]
-            })),
-            Err(e) => Err(RpcError::new(
-                INTERNAL_ERROR,
-                format!("Failed to read context: {e}"),
-            )),
-        }
     }
 
     /// A `tools/call` answered at the session's version.
@@ -724,20 +713,6 @@ fn method_not_found(id: Value, method: &str) -> JsonRpcResponse {
     JsonRpcResponse::err(id, METHOD_NOT_FOUND, format!("Method not found: {method}"))
 }
 
-/// An unknown resource: `-32002` before 2026-07-28, `-32602` (with the URI) from it.
-pub(super) fn resource_not_found(uri: &str, version: ProtocolVersion) -> RpcError {
-    let message = format!("Resource not found: {uri}");
-    if version.is_modern() {
-        RpcError {
-            code: INVALID_PARAMS,
-            message,
-            data: Some(json!({ "uri": uri })),
-        }
-    } else {
-        RpcError::new(RESOURCE_NOT_FOUND, message)
-    }
-}
-
 async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     payload: &T,
@@ -747,15 +722,4 @@ async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
-}
-
-fn resource_definitions() -> Value {
-    json!([
-        {
-            "uri": RESOURCE_CURRENT_URI,
-            "name": "Current project context",
-            "description": "Markdown brief of the most urgent open tasks and recent findings of the current project.",
-            "mimeType": "text/markdown"
-        }
-    ])
 }

@@ -54,7 +54,7 @@ pub(super) struct ListTodos {
     pub limit: Option<usize>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SearchFindings {
     pub cwd: Option<String>,
@@ -83,7 +83,7 @@ pub(super) struct ListMeetings {
     pub limit: Option<usize>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GetMeeting {
     pub cwd: Option<String>,

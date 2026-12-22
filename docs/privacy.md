@@ -38,7 +38,7 @@ These limits can change between versions.
 
 ## Coding agents
 
-`taskvoice mcp` communicates with the client that launched it over standard input and output. It never records audio or contacts your model servers. A connected client sees everything its tool calls return and may send this information to a cloud provider.
+`taskvoice mcp` communicates with the client that launched it over standard input and output. It never records audio or contacts your model servers. A connected client sees everything its tool calls, prompts, resources and completions return and may send this information to a cloud provider.
 
 - task descriptions, projects, tags, dates and priorities
 - annotations, including `transcript:` annotations with your raw words and `git:` annotations with branch and commit

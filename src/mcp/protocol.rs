@@ -18,6 +18,8 @@ const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
 /// JSON-RPC: the parameters are not acceptable.
 pub(super) const INVALID_PARAMS: i64 = -32602;
+/// JSON-RPC: the server failed, for example because Taskwarrior did.
+pub(super) const INTERNAL_ERROR: i64 = -32603;
 /// 2026-07-28: the request names a revision this server does not serve per request.
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
@@ -73,15 +75,26 @@ impl ProtocolVersion {
         self >= Self::V2025_03_26
     }
 
-    /// `structuredContent`, `outputSchema` and the top-level `title` of tools, prompts,
-    /// arguments and resource templates exist from 2025-06-18.
+    /// `structuredContent`, `outputSchema` and the top-level `title` of tools exist from
+    /// 2025-06-18.
     pub(super) fn has_structured_content(self) -> bool {
         self >= Self::V2025_06_18
     }
 
-    /// The server capabilities this revision defines.
+    /// `title` of prompts, their arguments and resource templates exists from 2025-06-18.
+    pub(super) fn has_titles(self) -> bool {
+        self >= Self::V2025_06_18
+    }
+
+    /// The server capabilities this revision defines. Every revision has prompts, resource
+    /// templates and `completion/complete`; the `completions` capability that announces the
+    /// last exists from 2025-03-26.
     pub(super) fn capabilities(self) -> Value {
-        json!({ "tools": {}, "resources": {} })
+        let mut capabilities = json!({ "tools": {}, "resources": {}, "prompts": {} });
+        if self >= Self::V2025_03_26 {
+            capabilities["completions"] = json!({});
+        }
+        capabilities
     }
 }
 
