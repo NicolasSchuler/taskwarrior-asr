@@ -15,6 +15,7 @@ use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, WarmUp};
 use crate::qa;
+use crate::qa::presentation::AnswerLines;
 use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
@@ -252,30 +253,41 @@ pub(crate) async fn run_ask_flow(
         finding_tag: &ctx.finding_tag,
         context_chars: cfg.ask.context_budget(),
     };
-    let mut fut = Box::pin(qa::run_qa_timed(&tw, llm, &qa_request, &mut metrics.ms));
+    // On a terminal the answer is shown line by line as it arrives; `--json`, `--plain` and
+    // piped output get it whole, as before.
+    let streaming = ui.interactive_lists && !mode.json;
+    let (sender, mut pieces) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut lines = AnswerLines::new(&scope_label, ui.stdout_color);
+    let mut fut = Box::pin(qa::run_qa_timed(
+        &tw,
+        llm,
+        &qa_request,
+        streaming.then_some(&sender),
+        &mut metrics.ms,
+    ));
     let mut interval = tokio::time::interval(Duration::from_millis(80));
     interval.tick().await;
 
-    let answer = loop {
+    let result = loop {
         tokio::select! {
-            res = &mut fut => match res {
-                Ok(ans) => break ans,
-                Err(err) => {
-                    let _ = renderer.clear();
-                    guard.restore();
-                    return Err(err);
-                }
-            },
+            res = &mut fut => break res,
+            Some(piece) = pieces.recv() => show_answer_piece(&mut lines, &mut renderer, &piece)?,
             _ = interval.tick() => {
                 if poll_cancel_key(ui) {
+                    drop(fut);
+                    let shown = lines.started();
+                    if shown {
+                        print_raw_lines(&lines.finish())?;
+                    }
                     renderer.clear()?;
                     guard.restore();
                     if !mode.json {
-                        eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                        let note = if shown { "Stopped." } else { "Cancelled." };
+                        eprintln!("{}", style::dim(ui.color, note));
                     }
                     return Ok(FlowOutcome::Cancelled);
                 }
-                if ui.animations {
+                if ui.animations && !lines.started() {
                     tick = tick.wrapping_add(1);
                     let frame = render_thinking_frame(
                         tick,
@@ -292,6 +304,22 @@ pub(crate) async fn run_ask_flow(
         }
     };
     drop(fut);
+    // Pieces sent just before the answer was complete, then its last line.
+    while let Ok(piece) = pieces.try_recv() {
+        show_answer_piece(&mut lines, &mut renderer, &piece)?;
+    }
+    let lines_shown = lines.started();
+    if lines_shown {
+        print_raw_lines(&lines.finish())?;
+    }
+    let answer = match result {
+        Ok(answer) => answer,
+        Err(err) => {
+            let _ = renderer.clear();
+            guard.restore();
+            return Err(err);
+        }
+    };
     metrics.task_calls = tw.call_count();
     metrics.prompt_tokens = answer.usage.as_ref().and_then(|u| u.prompt_tokens);
     metrics.completion_tokens = answer.usage.as_ref().and_then(|u| u.completion_tokens);
@@ -305,7 +333,7 @@ pub(crate) async fn run_ask_flow(
             "{}",
             serde_json::to_string_pretty(&answer)?
         )?;
-    } else {
+    } else if !lines_shown {
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -331,4 +359,32 @@ pub(crate) async fn run_ask_flow(
         mode.plain || mode.json,
     );
     Ok(FlowOutcome::Committed)
+}
+
+/// Show the lines of a streamed answer that `piece` completes, clearing the spinner before the
+/// first one.
+fn show_answer_piece(
+    lines: &mut AnswerLines,
+    renderer: &mut InlineRenderer,
+    piece: &str,
+) -> io::Result<()> {
+    let was_shown = lines.started();
+    let ready = lines.push(piece);
+    if !was_shown && lines.started() {
+        renderer.clear()?;
+    }
+    print_raw_lines(&ready)
+}
+
+/// Print `lines` to stdout while the terminal is in raw mode, where a line break does not return
+/// the cursor to the first column.
+fn print_raw_lines(lines: &[String]) -> io::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut out = io::stdout().lock();
+    for line in lines {
+        write!(out, "{line}\r\n")?;
+    }
+    out.flush()
 }

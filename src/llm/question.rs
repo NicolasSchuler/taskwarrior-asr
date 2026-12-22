@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Local};
 
+use super::stream::ThinkFilter;
 use super::transport::ChatPrompt;
 use super::{LlmClient, LlmError, TokenUsage, strip_think_blocks};
 
@@ -42,19 +43,57 @@ impl AnswerPrompt<'_> {
 
 impl LlmClient {
     /// Answer a conversational question (`taskvoice ask`) given a compact JSON snapshot of tasks.
+    /// The answer has its reasoning blocks removed and is trimmed.
     pub async fn answer_question(
         &self,
         prompt: AnswerPrompt<'_>,
     ) -> Result<(String, TokenUsage), LlmError> {
+        self.answer(prompt, None).await
+    }
+
+    /// [`Self::answer_question`], streamed: `on_visible` gets the answer's text as it arrives,
+    /// with reasoning blocks already removed (also when a tag is split between pieces). Its
+    /// pieces joined are the returned answer before trimming. A server that does not stream
+    /// gives one piece.
+    pub async fn answer_question_streaming(
+        &self,
+        prompt: AnswerPrompt<'_>,
+        on_visible: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(String, TokenUsage), LlmError> {
+        self.answer(prompt, Some(on_visible)).await
+    }
+
+    async fn answer(
+        &self,
+        prompt: AnswerPrompt<'_>,
+        on_visible: Option<&mut (dyn FnMut(&str) + Send)>,
+    ) -> Result<(String, TokenUsage), LlmError> {
         let user_msg = prompt.user_message();
-        let (reply, usage) = self
-            .complete(ChatPrompt {
-                system: ANSWER_SYSTEM_PROMPT,
-                user: &user_msg,
-                temperature: ANSWER_TEMPERATURE,
-                shape: None,
-            })
-            .await?;
+        let chat = ChatPrompt {
+            system: ANSWER_SYSTEM_PROMPT,
+            user: &user_msg,
+            temperature: ANSWER_TEMPERATURE,
+            shape: None,
+        };
+        let (reply, usage) = match on_visible {
+            None => self.complete(chat).await?,
+            Some(on_visible) => {
+                let mut filter = ThinkFilter::default();
+                let result = self
+                    .complete_streaming(chat, &mut |piece| {
+                        let visible = filter.push(piece);
+                        if !visible.is_empty() {
+                            on_visible(&visible);
+                        }
+                    })
+                    .await;
+                let rest = filter.finish();
+                if !rest.is_empty() {
+                    on_visible(&rest);
+                }
+                result?
+            }
+        };
         let visible = strip_think_blocks(&reply);
         let answer = visible.trim();
         if answer.is_empty() {

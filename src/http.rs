@@ -351,6 +351,8 @@ pub(crate) enum RequestError {
         attempts: u32,
     },
     Invalid(&'static str),
+    /// The connection broke while a streamed body was arriving.
+    Interrupted,
 }
 
 // Bound both a declared response length and a streamed response without Content-Length.
@@ -392,77 +394,160 @@ pub(crate) async fn request(
     build: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
 ) -> Result<ResponseBody, RequestError> {
     send_with_retries(retry, deadline, |attempts, remaining| {
-        let builder = build();
+        let sent = send_checked(url, local_server, api_key, attempts, remaining, build());
         async move {
-            let Ok(mut req) = builder else {
-                return Attempt::Finished(Err(RequestError::Invalid(
-                    "could not construct request",
-                )));
-            };
-            if let Some(key) = api_key {
-                req = req.bearer_auth(key);
-            }
-            let response = match req.timeout(remaining).send().await {
-                Ok(response) => response,
-                Err(err) if err.is_timeout() && !err.is_connect() => {
-                    return Attempt::Finished(Err(RequestError::Timeout));
+            match sent.await {
+                Attempt::Finished(Ok(response)) => {
+                    let content_type = content_type(&response);
+                    Attempt::Finished(
+                        read_text(response, MAX_RESPONSE_BYTES)
+                            .await
+                            .map(|text| ResponseBody { text, content_type }),
+                    )
                 }
-                Err(err) => {
-                    let (failure, details) = describe_connect_error(&err, url, local_server);
-                    let error = RequestError::Connection {
-                        failure,
-                        details,
-                        attempts,
-                    };
-                    return if is_transient_send_error(&err, failure) {
-                        Attempt::Transient {
-                            error,
-                            retry_after: None,
-                        }
-                    } else {
-                        Attempt::Finished(Err(error))
-                    };
-                }
-            };
-
-            let status = response.status();
-            if !status.is_success() {
-                let retry_after = retry_after(response.headers(), SystemTime::now());
-                // Only doctor needs to distinguish a rejected model from a bad request.
-                // Preserve the status if its optional diagnostic body is oversized or broken.
-                let body = if matches!(status.as_u16(), 400 | 422) {
-                    read_text(response, MAX_ERROR_BYTES)
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let error = RequestError::Status {
-                    status: status.as_u16(),
-                    diagnostic: error_body_category(&body).to_string(),
-                    attempts,
-                };
-                return if is_transient_status(status) {
+                Attempt::Finished(Err(error)) => Attempt::Finished(Err(error)),
+                Attempt::Transient { error, retry_after } => {
                     Attempt::Transient { error, retry_after }
-                } else {
-                    Attempt::Finished(Err(error))
-                };
+                }
             }
-
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            Attempt::Finished(
-                read_text(response, MAX_RESPONSE_BYTES)
-                    .await
-                    .map(|text| ResponseBody { text, content_type }),
-            )
         }
     })
     .await
+}
+
+/// A successful response whose body arrives piece by piece, such as a streamed chat answer; see
+/// [`open_stream`]. The request's deadline still covers the whole body.
+pub(crate) struct StreamingBody {
+    response: reqwest::Response,
+    /// The response's `Content-Type`, lowercased.
+    pub content_type: String,
+    received: usize,
+}
+
+impl StreamingBody {
+    /// The next piece of the body, `None` at its end. A broken connection is
+    /// [`RequestError::Interrupted`], the deadline [`RequestError::Timeout`], and more than
+    /// [`MAX_RESPONSE_BYTES`] in total is refused.
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, RequestError> {
+        let chunk = self.response.chunk().await.map_err(|err| {
+            if err.is_timeout() {
+                RequestError::Timeout
+            } else {
+                RequestError::Interrupted
+            }
+        })?;
+        let Some(chunk) = chunk else {
+            return Ok(None);
+        };
+        if chunk.len() > MAX_RESPONSE_BYTES - self.received {
+            return Err(RequestError::Invalid(
+                "provider response exceeds the size limit",
+            ));
+        }
+        self.received += chunk.len();
+        Ok(Some(chunk.to_vec()))
+    }
+
+    /// The rest of the body as text, for a server that answered all at once.
+    pub(crate) async fn into_text(self) -> Result<String, RequestError> {
+        read_text(self.response, MAX_RESPONSE_BYTES - self.received).await
+    }
+}
+
+/// Like [`request`], but return as soon as a successful response has started, so its body can be
+/// read as it arrives. Failures before that are retried as in [`request`]; nothing is retried
+/// once the body has started.
+pub(crate) async fn open_stream(
+    url: &str,
+    local_server: &str,
+    api_key: Option<&str>,
+    retry: RetryPolicy,
+    deadline: Duration,
+    build: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
+) -> Result<StreamingBody, RequestError> {
+    let response = send_with_retries(retry, deadline, |attempts, remaining| {
+        send_checked(url, local_server, api_key, attempts, remaining, build())
+    })
+    .await?;
+    Ok(StreamingBody {
+        content_type: content_type(&response),
+        response,
+        received: 0,
+    })
+}
+
+fn content_type(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Send one attempt of a request and classify the outcome: a successful status finishes with the
+/// response (its body unread); failures are final or transient as described on [`request`].
+async fn send_checked(
+    url: &str,
+    local_server: &str,
+    api_key: Option<&str>,
+    attempts: u32,
+    remaining: Duration,
+    builder: Result<reqwest::RequestBuilder, reqwest::Error>,
+) -> Attempt<reqwest::Response, RequestError> {
+    let Ok(mut req) = builder else {
+        return Attempt::Finished(Err(RequestError::Invalid("could not construct request")));
+    };
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let response = match req.timeout(remaining).send().await {
+        Ok(response) => response,
+        Err(err) if err.is_timeout() && !err.is_connect() => {
+            return Attempt::Finished(Err(RequestError::Timeout));
+        }
+        Err(err) => {
+            let (failure, details) = describe_connect_error(&err, url, local_server);
+            let error = RequestError::Connection {
+                failure,
+                details,
+                attempts,
+            };
+            return if is_transient_send_error(&err, failure) {
+                Attempt::Transient {
+                    error,
+                    retry_after: None,
+                }
+            } else {
+                Attempt::Finished(Err(error))
+            };
+        }
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = retry_after(response.headers(), SystemTime::now());
+        // Only doctor needs to distinguish a rejected model from a bad request.
+        // Preserve the status if its optional diagnostic body is oversized or broken.
+        let body = if matches!(status.as_u16(), 400 | 422) {
+            read_text(response, MAX_ERROR_BYTES)
+                .await
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let error = RequestError::Status {
+            status: status.as_u16(),
+            diagnostic: error_body_category(&body).to_string(),
+            attempts,
+        };
+        return if is_transient_status(status) {
+            Attempt::Transient { error, retry_after }
+        } else {
+            Attempt::Finished(Err(error))
+        };
+    }
+    Attempt::Finished(Ok(response))
 }
 
 /// " (after N attempts)" for an error message when a request was sent more than once.

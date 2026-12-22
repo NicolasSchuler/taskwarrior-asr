@@ -67,6 +67,7 @@ impl LlmError {
                 format!("LLM unreachable ({host})")
             }
             Self::HttpStatus { status, .. } => format!("LLM server error (HTTP {status})"),
+            Self::Interrupted { .. } => "LLM stopped before the answer was complete".into(),
             Self::InvalidSchema(_) => "LLM reply was unusable".into(),
         }
     }

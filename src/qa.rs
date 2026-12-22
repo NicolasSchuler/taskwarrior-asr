@@ -10,9 +10,12 @@
 //! context changes little between questions and servers that cache prompt prefixes can reuse it.
 //! The payload tells the model how many tasks were left out.
 
+pub(crate) mod presentation;
+
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde::Serialize;
 use std::time::Instant;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::llm::{AnswerPrompt, LlmClient, TokenUsage};
 use crate::taskwarrior::{TaskwarriorClient, TwTask, parse_tw_utc};
@@ -133,19 +136,29 @@ pub(crate) async fn prepare_question(
     })
 }
 
-/// Have the LLM answer `prepared`.
+/// Have the LLM answer `prepared`. With `stream_to`, the server is asked to stream the answer
+/// and its visible text goes there as it arrives (see [`LlmClient::answer_question_streaming`]).
 pub(crate) async fn answer_question(
     llm: &LlmClient,
     prepared: &PreparedQuestion,
+    stream_to: Option<&UnboundedSender<String>>,
 ) -> anyhow::Result<QaAnswer> {
-    let (answer_markdown, usage) = llm
-        .answer_question(AnswerPrompt {
-            question: &prepared.question,
-            context_json: &prepared.context_json,
-            scope_label: &prepared.payload.scope,
-            now: Local::now(),
-        })
-        .await?;
+    let prompt = AnswerPrompt {
+        question: &prepared.question,
+        context_json: &prepared.context_json,
+        scope_label: &prepared.payload.scope,
+        now: Local::now(),
+    };
+    let (answer_markdown, usage) = match stream_to {
+        None => llm.answer_question(prompt).await?,
+        Some(sender) => {
+            llm.answer_question_streaming(prompt, &mut |text| {
+                // The receiver is gone only once the command stopped listening.
+                let _ = sender.send(text.to_string());
+            })
+            .await?
+        }
+    };
     let payload = &prepared.payload;
     Ok(QaAnswer {
         question: prepared.question.clone(),
@@ -165,13 +178,14 @@ pub(crate) async fn run_qa_timed(
     tw: &TaskwarriorClient,
     llm: &LlmClient,
     request: &QaRequest<'_>,
+    stream_to: Option<&UnboundedSender<String>>,
     timings: &mut crate::perf::StageTimingsMs,
 ) -> anyhow::Result<QaAnswer> {
     let started = Instant::now();
     let prepared = prepare_question(tw, request).await?;
     timings.snapshot = Some(started.elapsed().as_millis() as u64);
     let started = Instant::now();
-    let answer = answer_question(llm, &prepared).await?;
+    let answer = answer_question(llm, &prepared, stream_to).await?;
     timings.llm = Some(started.elapsed().as_millis() as u64);
     Ok(answer)
 }
@@ -604,6 +618,7 @@ mod tests {
                 finding_tag: "finding",
                 context_chars: 16_000,
             },
+            None,
             &mut Default::default(),
         )
         .await

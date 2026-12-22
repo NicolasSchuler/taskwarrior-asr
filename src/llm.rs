@@ -9,6 +9,7 @@ mod meeting;
 mod prompt;
 mod question;
 mod schema;
+mod stream;
 mod transport;
 mod validation;
 
@@ -72,6 +73,11 @@ pub enum LlmError {
         body: String,
         attempts: u32,
     },
+
+    /// A streamed answer stopped before its end: the connection broke, or the server reported an
+    /// error in the stream. What arrived before was already shown.
+    #[error("the LLM server at `{url}` stopped before the answer was complete")]
+    Interrupted { url: String },
 
     /// The reply was unusable: unreadable body, malformed envelope, empty content, no JSON
     /// found, or JSON that fails validation. The message names the field but never quotes

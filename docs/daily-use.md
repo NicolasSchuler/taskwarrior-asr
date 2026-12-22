@@ -142,7 +142,9 @@ The branch comes from the `git:` annotation that `note` adds inside a repository
 taskvoice ask "What format did the editor ask for?"
 ```
 
-taskvoice sends up to 16,000 characters of task data (about 4,000 tokens; change it with `ask.context_chars` in [your config](configuration.md#all-settings)): the five most urgent open tasks, then the tasks and findings that share words with the question, then the rest by urgency and date while there is room. The answer says when nothing matched among what was sent. It renders the answer in the terminal or prints Markdown when piped. Check important details against the original findings.
+taskvoice sends up to 16,000 characters of task data (about 4,000 tokens; change it with `ask.context_chars` in [your config](configuration.md#all-settings)): the five most urgent open tasks, then the tasks and findings that share words with the question, then the rest by urgency and date while there is room. The answer says when nothing matched among what was sent. Check important details against the original findings.
+
+In a terminal the answer appears line by line as your model writes it, and <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> stops it. A server that does not stream shows it all at once. Reasoning a model writes inside `<think>` tags is never shown. Piped, with `--plain` or with `--json`, taskvoice prints the whole answer once it is complete: Markdown, plain text or JSON. If the connection breaks while the answer arrives, the part already shown stays and the command ends with an error.
 
 To speak your question, run `taskvoice ask` and press <kbd>Enter</kbd> to stop recording. To use a file, pass `--file` followed by its path. If microphone transcription fails, [check for a saved question](undo-and-retry.md#retry-a-saved-capture).
 

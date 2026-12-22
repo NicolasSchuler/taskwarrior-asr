@@ -1040,39 +1040,47 @@ pub fn render_markdown_answer(markdown: &str, scope: &str, color: bool) -> Strin
             .to_string();
     }
 
+    let mut out = vec![render_answer_header(scope), String::new()];
+    out.extend(markdown.lines().map(|line| render_answer_line(line, true)));
+    out.join("\n")
+}
+
+/// The first line of a coloured `taskvoice ask` answer: `◆ taskvoice ask [scope]`.
+pub fn render_answer_header(scope: &str) -> String {
     let safe_scope = sanitize_display_text(scope);
-    let mut out = Vec::new();
-    out.push(format!(
+    format!(
         "{} {}",
         style::cyan_bold(true, "◆ taskvoice ask"),
         style::purple(true, &format!("[{safe_scope}]"))
-    ));
-    out.push(String::new());
+    )
+}
 
-    for line in markdown.lines() {
-        let clean = sanitize_display_text(line);
-        let trimmed = clean.trim_end();
-        if let Some(h) = trimmed.strip_prefix("### ") {
-            out.push(style::cyan_bold(true, h));
-        } else if let Some(h) = trimmed.strip_prefix("## ") {
-            out.push(style::cyan_bold(true, h));
-        } else if let Some(h) = trimmed.strip_prefix("# ") {
-            out.push(style::white_bold(true, h));
-        } else if let Some(bullet) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            out.push(format!(
-                "  {} {}",
-                style::green(true, "•"),
-                highlight_inline_tokens(bullet)
-            ));
-        } else {
-            out.push(highlight_inline_tokens(trimmed));
-        }
+/// One line of a `taskvoice ask` answer, sanitized, and lightly styled when `color` is set, so
+/// an answer can be shown line by line as it arrives.
+pub fn render_answer_line(line: &str, color: bool) -> String {
+    let clean = sanitize_display_text(line);
+    let trimmed = clean.trim_end();
+    if !color {
+        return trimmed.to_string();
     }
-
-    out.join("\n")
+    if let Some(h) = trimmed.strip_prefix("### ") {
+        style::cyan_bold(true, h)
+    } else if let Some(h) = trimmed.strip_prefix("## ") {
+        style::cyan_bold(true, h)
+    } else if let Some(h) = trimmed.strip_prefix("# ") {
+        style::white_bold(true, h)
+    } else if let Some(bullet) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        format!(
+            "  {} {}",
+            style::green(true, "•"),
+            highlight_inline_tokens(bullet)
+        )
+    } else {
+        highlight_inline_tokens(trimmed)
+    }
 }
 
 /// Style matched inline code (`` `...` ``), bold (`**...**`), and task IDs (`#42`)
