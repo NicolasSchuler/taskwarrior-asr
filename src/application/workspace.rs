@@ -2,7 +2,7 @@
 
 use crate::application::OutputMode;
 use crate::context::{ResolvedContext, recent_findings_cutoff, sync_markdown_if_configured};
-use crate::domain::{ItemKind, StructuredItem};
+use crate::domain::StructuredItem;
 use crate::llm::WorkspaceSnapshot;
 use crate::taskwarrior;
 use crate::taskwarrior::{TaskwarriorClient, TwTask, validate_task_identifier};
@@ -181,7 +181,7 @@ pub(super) fn pin_review_targets(
     open_tasks: &[TwTask],
 ) -> anyhow::Result<()> {
     for item in items {
-        if matches!(item.kind, ItemKind::Todo | ItemKind::Finding) {
+        if item.kind.creates_task() {
             continue;
         }
         let target = validate_task_identifier(item.target.as_deref().unwrap_or_default())?;
@@ -206,7 +206,7 @@ pub(super) fn pin_resolvable_targets(
 ) -> Vec<usize> {
     let mut unresolved = Vec::new();
     for (idx, item) in items.iter_mut().enumerate() {
-        if matches!(item.kind, ItemKind::Todo | ItemKind::Finding) {
+        if item.kind.creates_task() {
             continue;
         }
         let Ok(target) = validate_task_identifier(item.target.as_deref().unwrap_or_default())

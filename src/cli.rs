@@ -16,6 +16,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use crate::domain::Priority;
+use crate::install::{InstallTarget, ShellKind, print_only_note};
 use crate::taskwarrior::{TaskwarriorError, normalize_due, sanitize_project, sanitize_tag};
 use crate::text::search::parse_date_bound;
 
@@ -308,9 +309,44 @@ pub enum Command {
     #[command(after_help = MCP_EXAMPLES)]
     Mcp(McpArgs),
 
-    /// Print or install integrations for Kitty, your shell, global hotkeys or the Antigravity
-    /// CLI.
+    /// Print or install integrations for terminals, your shell, global hotkeys or coding agents.
     Install(InstallArgs),
+
+    /// Print the tab-completion script for a shell.
+    ///
+    /// Homebrew, the .deb and .rpm packages and Nix install it already.
+    #[command(after_help = COMPLETIONS_EXAMPLES)]
+    Completions(CompletionsArgs),
+
+    /// Print the taskvoice(1) man page, or write a page for every command with --dir.
+    #[command(after_help = MAN_EXAMPLES)]
+    Man(ManArgs),
+}
+
+const COMPLETIONS_EXAMPLES: &str = "\
+Examples:
+  taskvoice completions zsh > ~/.zfunc/_taskvoice     Then add ~/.zfunc to fpath before compinit
+  taskvoice completions bash > ~/.local/share/bash-completion/completions/taskvoice
+  taskvoice completions fish > ~/.config/fish/completions/taskvoice.fish";
+
+const MAN_EXAMPLES: &str = "\
+Examples:
+  taskvoice man --dir ~/.local/share/man/man1   Then `man taskvoice` or `man taskvoice-meeting`
+  taskvoice man > taskvoice.1";
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Shell to print the completion script for.
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
+}
+
+#[derive(Debug, Args)]
+pub struct ManArgs {
+    /// Write taskvoice.1 and one page per command (taskvoice-record.1, …) into this directory,
+    /// creating it, instead of printing taskvoice(1).
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
 }
 
 /// How a termination signal (SIGTERM, SIGHUP, SIGINT) is handled while a command runs.
@@ -409,7 +445,7 @@ impl Command {
                 signals: Signals::HandledByCommand,
                 ..before_config
             },
-            Self::Config(_) => before_config,
+            Self::Config(_) | Self::Completions(_) | Self::Man(_) => before_config,
             Self::Trust(_) => CommandPolicy {
                 signals: Signals::Stop,
                 ..before_config
@@ -889,6 +925,10 @@ pub struct DoctorArgs {
     /// Skip the language-model check: send nothing to that server.
     #[arg(long)]
     pub skip_llm: bool,
+
+    /// Also send a test notification the way captures do, and say which notifier took it.
+    #[arg(long)]
+    pub notify: bool,
 }
 
 #[derive(Debug, Args, Default)]
@@ -984,18 +1024,17 @@ pub struct InstallArgs {
     #[arg(value_enum)]
     pub target: InstallTarget,
 
-    /// Apply changes directly: append to kitty.conf (`kitty`) or run `agy mcp add` (`agy`).
-    /// `shell` and `hotkey` only print a snippet.
+    /// Make the change instead of printing it: append free keys to kitty.conf (`kitty`), run the
+    /// agent's own `mcp add` command (`claude`, `codex`, `gemini`, `agy`) or add one entry to its
+    /// JSON settings, keeping the rest and a backup (`cursor`, `vscode`, `claude-desktop`). The
+    /// other targets only print text.
     #[arg(long)]
     pub apply: bool,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum InstallTarget {
-    Kitty,
-    Shell,
-    Hotkey,
-    Agy,
+    /// With `install shell`: print a hook for this shell that is active once loaded, e.g.
+    /// `eval "$(taskvoice install shell --shell zsh)"` in ~/.zshrc.
+    #[arg(long, value_enum, value_name = "SHELL")]
+    pub shell: Option<ShellKind>,
 }
 
 /// The date forms `--due` / `--wait` accept, for error messages.
@@ -1133,19 +1172,6 @@ fn parse_project(raw: &str) -> Result<String, String> {
     sanitize_project(raw).ok_or_else(|| "expected a valid Taskwarrior project name".to_string())
 }
 
-/// Why `--apply` cannot be used with `target`, for targets that only print a snippet.
-pub fn print_only_note(target: InstallTarget) -> Option<&'static str> {
-    match target {
-        InstallTarget::Shell => Some(
-            "`install shell` only prints a snippet, so there is nothing to `--apply`: run `taskvoice install shell` and paste its output into ~/.zshrc or ~/.bashrc",
-        ),
-        InstallTarget::Hotkey => Some(
-            "`install hotkey` only prints examples, so there is nothing to `--apply`: run `taskvoice install hotkey` and copy the binding for your tool into its config (~/.skhdrc, ~/.hammerspoon/init.lua, hyprland.conf or the Sway/i3 config)",
-        ),
-        InstallTarget::Kitty | InstallTarget::Agy => None,
-    }
-}
-
 impl Cli {
     /// Parse the process arguments like [`Parser::parse`], and also reject flag combinations
     /// that clap cannot express (see `Cli::flag_problem`) with a usage error.
@@ -1265,11 +1291,15 @@ impl Cli {
             }
         }
 
-        if let Some(Command::Install(args)) = &self.command
-            && args.apply
-            && let Some(note) = print_only_note(args.target)
-        {
-            return Some(note.to_string());
+        if let Some(Command::Install(args)) = &self.command {
+            if args.apply
+                && let Some(note) = print_only_note(args.target)
+            {
+                return Some(note.to_string());
+            }
+            if args.shell.is_some() && args.target != InstallTarget::Shell {
+                return Some("`--shell` only applies to `taskvoice install shell`".to_string());
+            }
         }
 
         None

@@ -73,6 +73,59 @@ pub fn send_notification(enabled: bool, title: &str, body: &str) {
     }
 }
 
+/// The notifier that took a notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notifier {
+    /// Kitty's own notifications (OSC 99).
+    Kitty,
+    /// `osascript`, which macOS lists as Script Editor in its notification settings.
+    Osascript,
+    /// `notify-send`.
+    NotifySend,
+}
+
+/// Send one notification the way captures do and wait for the notifier's answer, for
+/// `doctor --notify`. `Err` says why none could be sent. Whether it was shown cannot be known:
+/// the system may still hide it.
+pub fn send_test_notification(title: &str, body: &str) -> Result<Notifier, String> {
+    let id = format!("tv-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    if kitty::send_osc99_notification(&id, title, body) {
+        return Ok(Notifier::Kitty);
+    }
+    let (notifier, program, args): (Notifier, &str, Vec<String>) = if cfg!(target_os = "macos") {
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            escape_applescript(body),
+            escape_applescript(title)
+        );
+        (Notifier::Osascript, "osascript", vec!["-e".into(), script])
+    } else if cfg!(target_os = "linux") {
+        (
+            Notifier::NotifySend,
+            "notify-send",
+            vec![
+                "--app-name=taskvoice".into(),
+                "--".into(),
+                title.into(),
+                escape_pango_markup(body),
+            ],
+        )
+    } else {
+        return Err("this system has no notifier taskvoice can use".into());
+    };
+    match Command::new(program)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(notifier),
+        Ok(status) => Err(format!("`{program}` failed ({status})")),
+        Err(err) => Err(format!("could not run `{program}` ({err})")),
+    }
+}
+
 /// Title and one-line body summarizing a batch of committed items: the first
 /// `MAX_NOTIFIED_ITEMS` with a kind marker and task ID, then a count of the rest.
 pub fn summarize_committed_items(
@@ -215,14 +268,12 @@ fn truncate_notification_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn escape_applescript(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace(['\n', '\r'], " ")
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn escape_pango_markup(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")

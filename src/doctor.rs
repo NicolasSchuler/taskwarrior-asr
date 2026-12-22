@@ -50,6 +50,11 @@ pub const LLM_ROW: &str = "LLM + JSON";
 pub const RETRY_ROW: &str = "Captures to retry";
 pub const WORKER_ROW: &str = "Hotkey worker";
 pub const INTEGRATIONS_ROW: &str = "Integrations";
+pub const NOTIFICATIONS_ROW: &str = "Notifications";
+
+/// Sends a test notification and names the notifier that took it (see
+/// [`crate::notify::send_test_notification`]); injected so tests send nothing.
+pub type NotificationSender = fn(&str, &str) -> Result<crate::notify::Notifier, String>;
 
 /// Length and sample rate of the silent clip the ASR check sends for transcription.
 const ASR_PROBE_SECS: u32 = 1;
@@ -90,6 +95,8 @@ pub struct DoctorOptions {
     /// Which integrations are set up (see [`crate::install::detect_integrations`]).
     pub integrations: IntegrationStatus,
     pub state_dir: PathBuf,
+    /// With `--notify`: how to send the test notification. `None` leaves the row out.
+    pub notify: Option<NotificationSender>,
 }
 
 /// The state of a diagnostic check. Only final statuses appear in a completed report.
@@ -348,6 +355,9 @@ pub async fn run_doctor_with_options(
     let retry_row = new_row(&mut rows, RETRY_ROW);
     let worker_row = new_row(&mut rows, WORKER_ROW);
     let integrations_row = new_row(&mut rows, INTEGRATIONS_ROW);
+    let notify_row = opts
+        .notify
+        .map(|send| (new_row(&mut rows, NOTIFICATIONS_ROW), send));
 
     let mut guard = if !json_output && ui.is_tty {
         Some(TerminalGuard::enter(ui)?)
@@ -486,6 +496,9 @@ pub async fn run_doctor_with_options(
         integrations_check(&opts.integrations),
         false,
     );
+    if let Some((row, send)) = notify_row {
+        set_row(&mut rows[row], notification_check(send), false);
+    }
 
     cleanup_doctor(&mut renderer, &mut guard);
 
@@ -503,6 +516,41 @@ pub async fn run_doctor_with_options(
     }
 
     Ok(report)
+}
+
+/// `doctor --notify`: send a notification the way captures do. Passing means a notifier took
+/// it; only the user can see whether it appeared.
+fn notification_check(send: NotificationSender) -> Verdict {
+    use crate::notify::Notifier;
+    match send(
+        "taskvoice doctor",
+        "Test notification: captures notify you like this.",
+    ) {
+        Ok(Notifier::Kitty) => Verdict::new(
+            CheckStatus::Pass,
+            "sent through Kitty — if none appeared, check Kitty's notification permission in your system settings",
+        ),
+        Ok(Notifier::Osascript) => Verdict::new(
+            CheckStatus::Pass,
+            "sent through osascript — if none appeared, allow notifications for Script Editor in System Settings → Notifications",
+        ),
+        Ok(Notifier::NotifySend) => Verdict::new(
+            CheckStatus::Pass,
+            "sent through notify-send — if none appeared, check that a notification daemon is running",
+        ),
+        Err(problem) => Verdict::new(
+            CheckStatus::Warn,
+            format!("no notification sent: {problem}"),
+        )
+        .fix(
+            if cfg!(target_os = "linux") {
+                "install notify-send (libnotify) to get capture notifications"
+            } else {
+                "capture results are still printed and kept in `taskvoice status`"
+            },
+            None,
+        ),
+    }
 }
 
 /// The "Next steps" block under the table: what to do about each failure, then each warning,
@@ -721,6 +769,30 @@ fn microphone_verdict(probe: &MicProbe, macos: bool) -> Verdict {
             probe.peak_rms, probe.ticks
         ),
     )
+}
+
+/// What one server's test request found, for `taskvoice init`.
+#[derive(Debug, Clone)]
+pub(crate) struct ServerTest {
+    pub passed: bool,
+    pub summary: String,
+    /// What to change, when the test failed.
+    pub next_step: Option<String>,
+}
+
+/// Send `section`'s server in `cfg` the same test request this checklist sends: one second of
+/// silence for speech-to-text, a one-line prompt for the language model. Neither carries text
+/// of the user's.
+pub(crate) async fn test_server(cfg: &Config, section: ProviderSection) -> ServerTest {
+    let verdict = match section {
+        ProviderSection::Asr => check_asr_server(cfg.asr.clone()).await,
+        ProviderSection::Llm => check_llm_server(cfg.llm.clone()).await,
+    };
+    ServerTest {
+        passed: verdict.status == CheckStatus::Pass,
+        next_step: verdict.steps.first().map(|step| step.text.clone()),
+        summary: verdict.summary,
+    }
 }
 
 /// A server check that did not pass for a server nobody configured becomes "not set up": it
@@ -1255,7 +1327,55 @@ mod tests {
             },
             integrations: IntegrationStatus::default(),
             state_dir: state_dir.to_path_buf(),
+            notify: None,
         }
+    }
+
+    /// DX-32: `--notify` adds a row that sends one notification through the injected sender
+    /// and names the notifier; without it nothing is sent and the row is absent.
+    #[tokio::test]
+    async fn notify_row_appears_only_when_asked_and_names_the_notifier() {
+        use crate::notify::Notifier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENT: AtomicUsize = AtomicUsize::new(0);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = Config::default();
+        let run = |notify: Option<NotificationSender>| {
+            let mut opts = options(
+                tmp.path(),
+                TaskwarriorClient::with_isolated_store(
+                    tmp.path().join("no-such-task"),
+                    &tmp.path().join("taskrc"),
+                    &tmp.path().join("data"),
+                ),
+            );
+            opts.skip_asr = true;
+            opts.skip_llm = true;
+            opts.notify = notify;
+            run_doctor_with_options(&cfg, UiContext::plain_for_tests(80), true, opts)
+        };
+        let report = run(None).await.unwrap();
+        assert!(report.checks.iter().all(|c| c.name != NOTIFICATIONS_ROW));
+
+        let report = run(Some(|title, body| {
+            assert_eq!(title, "taskvoice doctor");
+            assert!(body.starts_with("Test notification"));
+            SENT.fetch_add(1, Ordering::SeqCst);
+            Ok(Notifier::Osascript)
+        }))
+        .await
+        .unwrap();
+        assert_eq!(SENT.load(Ordering::SeqCst), 1);
+        assert_eq!(status(&report, NOTIFICATIONS_ROW), CheckStatus::Pass);
+        assert!(detail(&report, NOTIFICATIONS_ROW).contains("Script Editor"));
+
+        let report = run(Some(|_, _| {
+            Err("could not run `notify-send` (not found)".into())
+        }))
+        .await
+        .unwrap();
+        assert_eq!(status(&report, NOTIFICATIONS_ROW), CheckStatus::Warn);
+        assert!(detail(&report, NOTIFICATIONS_ROW).contains("no notification sent"));
     }
 
     fn row<'a>(report: &'a DoctorReport, name: &str) -> &'a DoctorCheckResult {

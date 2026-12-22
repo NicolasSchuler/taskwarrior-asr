@@ -68,6 +68,7 @@ mod config;
 mod context;
 mod doctor;
 mod domain;
+mod generate;
 mod history;
 mod http;
 mod in_flight;
@@ -174,7 +175,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     shutdown::begin_run();
     let policy = cli.policy();
     if policy.before_config {
-        return run_before_config(&cli, policy.signals);
+        return run_before_config(&cli, policy.signals).await;
     }
 
     let loaded = Config::load(cli.config.as_deref())?;
@@ -312,7 +313,13 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                 server.run_stdio().await
             }
         }
-        Some(Command::Init | Command::Config(_) | Command::Trust(_)) => {
+        Some(
+            Command::Init
+            | Command::Config(_)
+            | Command::Trust(_)
+            | Command::Completions(_)
+            | Command::Man(_),
+        ) => {
             unreachable!("runs before Config::load")
         }
         Some(Command::Doctor(args)) => {
@@ -344,6 +351,9 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                     configured: loaded.configured,
                     integrations: install::detect_integrations(),
                     state_dir: state.clone(),
+                    notify: args
+                        .notify
+                        .then_some(notify::send_test_notification as doctor::NotificationSender),
                 },
             )
             .await?;
@@ -355,7 +365,8 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
             }
         }
         Some(Command::Install(args)) => {
-            let output = install::run_install(args.target, args.apply)?;
+            let read_tools: Vec<&str> = mcp::auto_approved_tool_names().collect();
+            let output = install::run_install(args.target, args.apply, args.shell, &read_tools)?;
             write!(io::stdout().lock(), "{output}")?;
             Ok(())
         }
@@ -372,17 +383,21 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
 /// `init`, `config` and `trust` run before the config loads: `init` must start with a missing
 /// or broken `--config`, `config` can repair a file that does not load, and `trust` does not
 /// depend on it.
-fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
+async fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
     let ui = UiContext::detect(cli.plain, cli.json, false);
     let mode = OutputMode::of(cli);
     let _signals = signals.watched().then(install_termination_watcher);
     let result = match &cli.command {
-        Some(Command::Init) => init::run_init(cli.config.as_deref(), ui.stdout_color),
+        Some(Command::Init) => init::run_init(cli.config.as_deref(), ui.stdout_color).await,
         Some(Command::Config(args)) => {
             settings::run_config_command(&args.action, cli.config.as_deref(), mode, ui)
         }
         Some(Command::Trust(args)) => settings::run_trust_command(args, mode, ui),
-        _ => unreachable!("only init, config and trust run before the config loads"),
+        // Generated from the CLI definition alone: no config, state or terminal needed (package
+        // builds run these in a sandbox).
+        Some(Command::Completions(args)) => generate::print_completions(args.shell),
+        Some(Command::Man(args)) => generate::run_man(args.dir.as_deref()),
+        _ => unreachable!("Command::policy sends no other command here"),
     };
     stopped_by_signal(result, signals)
 }

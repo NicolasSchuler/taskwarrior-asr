@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "taskvoice": {
+      "command": "taskvoice",
+      "args": ["mcp"]
+    }
+  }
+}

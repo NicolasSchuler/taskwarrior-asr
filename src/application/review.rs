@@ -64,7 +64,7 @@ pub fn compute_related_hints(
     let queries: Vec<_> = items
         .iter()
         .enumerate()
-        .filter(|(_, item)| matches!(item.kind, ItemKind::Todo | ItemKind::Finding))
+        .filter(|(_, item)| item.kind.creates_task())
         .filter_map(|(index, item)| {
             let tokens: HashSet<_> = tokenize_lower(&item.description).into_iter().collect();
             (tokens.len() >= 2).then_some((index, tokens))
@@ -344,7 +344,11 @@ pub(crate) fn review_items_interactive(
                             item.kind = ItemKind::Todo;
                             inline_notice = None;
                         }
-                        _ => {
+                        ItemKind::Complete
+                        | ItemKind::Update
+                        | ItemKind::Annotate
+                        | ItemKind::Start
+                        | ItemKind::Stop => {
                             inline_notice =
                                 Some("Use [e] edit to change action-type items.".to_string());
                         }
@@ -353,7 +357,7 @@ pub(crate) fn review_items_interactive(
             }
             ReviewKey::ToggleGlobal => {
                 if let Some(item) = items.get_mut(view_state.selected)
-                    && matches!(item.kind, ItemKind::Todo | ItemKind::Finding)
+                    && item.kind.creates_task()
                 {
                     if item.project.as_deref() == Some("") {
                         item.project = None;
@@ -365,7 +369,7 @@ pub(crate) fn review_items_interactive(
             }
             ReviewKey::CyclePriority => {
                 if let Some(item) = items.get_mut(view_state.selected)
-                    && matches!(item.kind, ItemKind::Todo | ItemKind::Update)
+                    && item.kind.accepts_schedule()
                 {
                     item.priority = match item.priority {
                         None => Some(Priority::H),
@@ -515,7 +519,11 @@ fn effective_review_commit_opts(
             ItemKind::Todo | ItemKind::Finding => {
                 scopes.push(crate::planning::resolve_item_project(item, &opts));
             }
-            _ => {
+            ItemKind::Complete
+            | ItemKind::Update
+            | ItemKind::Annotate
+            | ItemKind::Start
+            | ItemKind::Stop => {
                 if let Some(target) = item.target.as_deref()
                     && let Some(task) = open_tasks.iter().find(|t| {
                         t.uuid.eq_ignore_ascii_case(target)
@@ -603,15 +611,15 @@ fn confirm_plain_commit(
                 .unwrap_or_default();
             let existing = sanitize_display_text(info.description.trim());
             let proposed = sanitize_display_text(item.description.trim());
-            match item.kind {
-                ItemKind::Complete | ItemKind::Annotate if !proposed.is_empty() => {
-                    format!("{id_label}{existing} (note: {proposed})")
+            let change = match item.kind {
+                ItemKind::Complete | ItemKind::Annotate => {
+                    (!proposed.is_empty()).then(|| format!(" (note: {proposed})"))
                 }
-                ItemKind::Update if !proposed.is_empty() && proposed != existing => {
-                    format!("{id_label}{existing} -> {proposed}")
-                }
-                _ => format!("{id_label}{existing}"),
-            }
+                ItemKind::Update => (!proposed.is_empty() && proposed != existing)
+                    .then(|| format!(" -> {proposed}")),
+                ItemKind::Todo | ItemKind::Finding | ItemKind::Start | ItemKind::Stop => None,
+            };
+            format!("{id_label}{existing}{}", change.unwrap_or_default())
         } else {
             sanitize_display_text(&item.description)
         };

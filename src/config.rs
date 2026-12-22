@@ -1438,7 +1438,6 @@ impl ConfigDocument {
     }
 
     /// Whether the file itself sets `setting` (a dotted key such as `llm.model`).
-    #[cfg(test)]
     pub fn contains(&self, setting: &str) -> bool {
         let mut parts = setting.split('.');
         let Some(first) = parts.next() else {

@@ -1240,6 +1240,11 @@ fn editable_draft_includes_and_roundtrips_raw_transcript() {
     .unwrap();
     assert!(rendered.contains("transcript = \"Remember to run the final eval by Saturday\""));
     assert!(rendered.contains("[[items]]"));
+    // The kind list is built from `ItemKind`; it reads as it did when it was written by hand.
+    assert!(rendered.starts_with(
+        "# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
+         # kind = \"todo\" | \"finding\" | \"complete\" | \"update\" | \"annotate\" | \"start\" | \"stop\"\n"
+    ));
 
     let parsed = parse_edited_document(&rendered, "23:59:59").unwrap();
     assert_eq!(
