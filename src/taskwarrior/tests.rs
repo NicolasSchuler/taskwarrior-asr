@@ -345,7 +345,7 @@ fn real_taskwarrior_exact_project_isolation_annotations_and_undo_if_installed() 
     let data = tmp.path().join("data");
     let state = tmp.path().join("state");
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
 
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
 
@@ -583,11 +583,7 @@ fn precommit_validation_global_project_mixed_transcript_and_real_undo() {
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&state).unwrap();
     // Set default.project=work in taskrc to prove `--global` overrides it.
-    fs::write(
-        &taskrc,
-        format!("data.location={}\ndefault.project=work\n", data.display()),
-    )
-    .unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "default.project=work\n");
 
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
 
@@ -786,11 +782,7 @@ fn global_assignment_overrides_native_default_for_both_creates() {
     }
     let tmp = TempDir::new().unwrap();
     let (tw, rc, data, state) = isolated_store(&tmp);
-    fs::write(
-        rc,
-        format!("data.location={}\ndefault.project=work\n", data.display()),
-    )
-    .unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&rc, &data, "default.project=work\n");
     let finding = StructuredItem {
         kind: ItemKind::Finding,
         ..todo("A global finding")
@@ -876,13 +868,25 @@ fn empty_batch(batch_id: &str) -> UndoBatch {
     }
 }
 
+/// A test store whose configuration leaves `hooks.location` at its default would run the hooks
+/// in the developer's `~/.task/hooks`: the client refuses it before any `task` runs.
+#[test]
+#[should_panic(expected = "must set hooks.location to an empty directory")]
+fn a_test_store_without_its_own_hook_directory_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let taskrc = tmp.path().join("taskrc");
+    let data = tmp.path().join("data");
+    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+}
+
 /// Fresh Taskwarrior store under a temp dir: `(client, taskrc, data_dir, state_dir)`.
 fn isolated_store(tmp: &TempDir) -> (TaskwarriorClient, PathBuf, PathBuf, PathBuf) {
     let taskrc = tmp.path().join("taskrc");
     let data = tmp.path().join("data");
     let state = tmp.path().join("state");
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
     (tw, taskrc, data, state)
 }

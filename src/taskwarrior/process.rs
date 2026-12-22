@@ -275,11 +275,30 @@ impl Default for TaskwarriorClient {
 }
 
 impl TaskwarriorClient {
+    /// A client for a throwaway store, for tests: `taskrc` and `data_dir` replace the user's.
+    ///
+    /// Panics when `taskrc` exists but sets no `hooks.location` naming an existing directory:
+    /// Taskwarrior would run the hooks in the user's own `~/.task/hooks` against the throwaway
+    /// store. A `taskrc` that does not exist yet is not checked; Taskwarrior 3 refuses to run
+    /// without one, while 2.x creates it, without hooks, when a command passes
+    /// `rc.confirmation=no`.
     pub fn with_isolated_store(
         task_bin: impl Into<PathBuf>,
         taskrc: &Path,
         data_dir: &Path,
     ) -> Self {
+        if let Ok(settings) = std::fs::read_to_string(taskrc) {
+            let hooks = settings
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("hooks.location="))
+                .next_back();
+            assert!(
+                hooks.is_some_and(|dir| Path::new(dir.trim()).is_dir()),
+                "{} must set hooks.location to an empty directory, so the user's own \
+                 Taskwarrior hooks never run against a test store",
+                taskrc.display()
+            );
+        }
         Self {
             task_bin: task_bin.into(),
             extra_rc: vec![
