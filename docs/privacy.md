@@ -84,6 +84,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 - **Annotations** are stored with the task.
   - `transcript: …` can hold your words on new tasks and findings. Skipping a proposal suppresses the unedited transcript. See [transcript annotations](capture.md#transcript-annotations) for the other exceptions and how to switch them off.
   - `git: BRANCH@COMMIT` can mark findings logged inside a Git repository. `taskvoice note --global` skips it. Turn off `behavior.attach_git_context` to disable Git annotations.
+  - `ref: PATH:LINE@COMMIT` marks a finding with code you named (`note --ref`, `log_finding.refs`). Only the path relative to the repository, the lines and the commit are stored, never the file's contents. Without `behavior.attach_git_context` the commit is left out.
   - `meeting: TITLE (FILE)` marks tasks from a meeting.
 - **The config file** holds your server addresses, models, vocabulary and possibly API keys. `taskvoice init` writes it readable only by you. See [Configuration](configuration.md).
 - **The state directory** defaults to `$XDG_STATE_HOME/taskvoice` or `~/.local/state/taskvoice`. `TASKVOICE_STATE_DIR` overrides both.

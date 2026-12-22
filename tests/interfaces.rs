@@ -778,3 +778,125 @@ fn done_never_completes_a_weak_match_without_asking() {
         "completed"
     );
 }
+
+/// FEAT-22: `note --ref` and MCP `log_finding.refs` save `ref: PATH:LINE@COMMIT` notes that
+/// plain Taskwarrior shows as they are; a reference out of the repository, to nothing, or
+/// carrying escape sequences is refused before anything is written.
+#[test]
+fn findings_carry_checked_code_references_from_the_cli_and_mcp() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    fs::create_dir_all(env.repo.join("src/llm")).unwrap();
+    fs::write(env.repo.join("src/llm/client.rs"), "fn call() {}\n").unwrap();
+    fs::write(
+        env._tmp.path().join("outside.txt"),
+        "not in the repository\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(env._tmp.path().join("outside.txt"), env.repo.join("escape"))
+        .unwrap();
+    let head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&env.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let head = head.trim();
+    let notes_of = |description: &str| -> Vec<String> {
+        env.export()
+            .into_iter()
+            .find(|task| task["description"] == description)
+            .unwrap_or_else(|| panic!("{description} was not saved"))["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note["description"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // From a subfolder: `client.rs` is found there, `README.md` from the repository root.
+    let out = env
+        .cmd()
+        .current_dir(env.repo.join("src/llm"))
+        .args([
+            "note",
+            "Retries hide the rate limit",
+            "--ref",
+            "client.rs:1-3",
+            "--ref",
+            "README.md",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        notes_of("Retries hide the rate limit"),
+        [
+            format!("git: main@{head}"),
+            format!("ref: src/llm/client.rs:1-3@{head}"),
+            format!("ref: README.md@{head}"),
+        ]
+    );
+    let shown = env.task(&["rc.color=off", "information"]);
+    assert!(
+        String::from_utf8_lossy(&shown.stdout)
+            .contains(&format!("ref: src/llm/client.rs:1-3@{head}")),
+        "{shown:?}"
+    );
+
+    let cwd = env.repo.join("src").to_str().unwrap().to_owned();
+    let results = mcp_calls(
+        &env,
+        "2025-11-25",
+        &[
+            (
+                "log_finding",
+                json!({"description": "The client keeps one connection", "cwd": cwd, "refs": ["llm/client.rs:1"]}),
+            ),
+            (
+                "log_finding",
+                json!({"description": "Refused by its reference", "cwd": cwd, "refs": ["../../outside.txt"]}),
+            ),
+        ],
+    );
+    assert!(!results[0].1, "{:?}", results[0]);
+    assert_eq!(
+        notes_of("The client keeps one connection"),
+        [
+            format!("git: main@{head}"),
+            format!("ref: src/llm/client.rs:1@{head}"),
+        ]
+    );
+    assert!(results[1].1, "{:?}", results[1]);
+    assert!(
+        results[1].0.to_string().contains("outside the repository"),
+        "{:?}",
+        results[1]
+    );
+
+    let before = env.export().len();
+    for (bad, message) in [
+        ("../outside.txt", "outside the repository"),
+        ("escape", "outside the repository"),
+        ("src/gone.rs", "names nothing that exists"),
+        ("src/llm/client.rs:0", "line numbers"),
+        ("src/llm:3", "names a folder"),
+        ("src/llm/client.rs\u{1b}[2J", "control or invisible"),
+    ] {
+        let out = env
+            .cmd()
+            .args(["note", "Refused by its reference", "--ref", bad])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{bad:?}: {out:?}");
+        assert!(stderr.contains(message), "{bad:?}: {stderr}");
+        assert!(!stderr.contains('\u{1b}'), "{bad:?}: {stderr}");
+    }
+    assert_eq!(env.export().len(), before, "nothing refused was saved");
+}

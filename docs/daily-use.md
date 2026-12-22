@@ -36,6 +36,14 @@ The receipt says `logged`. This **finding** is stored as a completed task tagged
 
 Inside a repository, `note` adds a `git: BRANCH@COMMIT` annotation by default. A [global note](projects.md#turn-it-off) skips this annotation. To change the tag or switch off the Git annotation, see `behavior.finding_tag` and `behavior.attach_git_context` in [the settings reference](configuration.md#all-settings).
 
+To point a finding to the code it is about, add `--ref` with a file or folder in the repository, optionally with a line or range. Paths are looked up from the current folder, then from the repository root. Repeat `--ref` for up to 10 references.
+
+```bash
+taskvoice note "Retries hide the rate limit" --ref src/llm/client.rs:40-52
+```
+
+Each reference becomes an annotation such as `ref: src/llm/client.rs:40-52@3f2c1ab`, which `task information` shows as it is. The commit is left out when `behavior.attach_git_context` is off. A path outside the repository (also through a symbolic link), a path that does not exist, and text with control characters are refused, and nothing is saved.
+
 Both `note` and `add` accept `-t` and `--global`. To pass text through a pipe, omit the text argument.
 
 ### Complete a task with `done`

@@ -73,6 +73,7 @@ impl CommitOptions {
                 .flatten(),
             source_annotation: None,
             git_ref: None,
+            code_refs: Vec::new(),
             extra_tag: match review {
                 CaptureReview::Confirmed => None,
                 CaptureReview::Unreviewed => cfg.behavior.inbox_tag.clone(),
@@ -105,6 +106,15 @@ impl CommitOptions {
             Self::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
         } else {
             Self::from_context(cfg, ctx, CaptureReview::Confirmed, None)
+        }
+    }
+
+    /// These options with `refs` (checked `ref:` annotations from `context::code_ref`) for the
+    /// finding they create (`note --ref`, MCP `log_finding.refs`).
+    pub(crate) fn with_code_refs(self, refs: Vec<String>) -> Self {
+        Self {
+            code_refs: refs,
+            ..self
         }
     }
 

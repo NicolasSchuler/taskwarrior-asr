@@ -707,6 +707,12 @@ pub struct QuickNoteArgs {
     /// Log as a global finding (no project) even when inside a Git repository.
     #[arg(long)]
     pub global: bool,
+
+    /// Code the finding is about: a file or folder in the repository, relative to the current
+    /// folder or the repository root, optionally with a line or range (`src/x.rs:42`,
+    /// `src/x.rs:40-52`). Saved as a `ref: PATH:LINE@COMMIT` annotation (repeatable, up to 10).
+    #[arg(long = "ref", value_name = "PATH[:LINE[-END]]")]
+    pub refs: Vec<String>,
 }
 
 #[derive(Debug, Args, Default)]

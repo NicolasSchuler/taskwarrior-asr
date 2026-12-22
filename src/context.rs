@@ -14,6 +14,7 @@
 //! project never writes that project's tasks into this repository's `sync_markdown` file.
 
 mod brief;
+pub(crate) mod code_ref;
 mod git_cache;
 mod trust;
 pub use brief::*;
@@ -180,16 +181,20 @@ impl GitRef {
     /// `branch@short-sha` (or either part alone), running `git rev-parse --short HEAD` the first
     /// time it is needed.
     pub fn resolve(&self) -> Option<String> {
-        let sha = self
-            .sha
-            .get_or_init(|| self.root.as_deref().and_then(short_head_sha))
-            .as_deref();
-        match (self.branch.as_deref(), sha) {
+        match (self.branch.as_deref(), self.commit()) {
             (Some(branch), Some(sha)) => Some(format!("{branch}@{sha}")),
             (None, Some(sha)) => Some(sha.to_owned()),
             (Some(branch), None) => Some(branch.to_owned()),
             (None, None) => None,
         }
+    }
+
+    /// The abbreviated commit `HEAD` names, running `git rev-parse --short HEAD` the first time
+    /// it is needed; `None` outside a repository or before its first commit.
+    pub fn commit(&self) -> Option<&str> {
+        self.sha
+            .get_or_init(|| self.root.as_deref().and_then(short_head_sha))
+            .as_deref()
     }
 
     /// A reference already resolved to `branch@sha` (or either part alone), for tests.

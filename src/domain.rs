@@ -275,6 +275,9 @@ pub struct CommitOptions {
     pub source_annotation: Option<String>,
     /// Optional `branch@short-sha` attached to logged findings (`git: <ref>`).
     pub git_ref: Option<String>,
+    /// Code references attached to logged findings, already checked and rendered
+    /// (`ref: PATH:LINE@COMMIT`, by `context::code_ref`).
+    pub code_refs: Vec<String>,
     /// Optional extra tag (e.g. `inbox`) applied to unreviewed captures when configured.
     pub extra_tag: Option<String>,
 }
@@ -289,6 +292,7 @@ impl Default for CommitOptions {
             raw_transcript: None,
             source_annotation: None,
             git_ref: None,
+            code_refs: Vec::new(),
             extra_tag: None,
         }
     }

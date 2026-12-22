@@ -11,6 +11,7 @@ use crate::application::workspace::{emit_context_warning, sync_markdown_warn};
 use crate::application::{CaptureOutput, CaptureRequest, OutputMode};
 use crate::cli::{DoneArgs, QuickAddArgs, QuickNoteArgs, resolve_cli_date};
 use crate::config::Config;
+use crate::context::code_ref::code_ref_annotations;
 use crate::context::{ResolvedContext, resolve_context};
 use crate::domain::{
     CommitOptions, DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, TwTask, sanitize_tag,
@@ -81,19 +82,25 @@ fn validated_tags(tags: &[String]) -> anyhow::Result<Vec<String>> {
         .collect()
 }
 
+/// Create `item`, a finding with the checked `code_refs` annotations.
 fn create_item(
     item: StructuredItem,
+    code_refs: Vec<String>,
     cfg: &Config,
     state_dir: &Path,
     ctx: &ResolvedContext,
-    mode: OutputMode,
-    ui: UiContext,
-    notify_enabled: bool,
+    output: CaptureOutput,
 ) -> anyhow::Result<()> {
+    let CaptureOutput {
+        mode,
+        ui,
+        notify_enabled,
+    } = output;
     let finding = item.kind == ItemKind::Finding;
     let explicit_global = item.project.as_deref() == Some("");
     let source = if finding { "note" } else { "add" };
-    let opts = CommitOptions::for_direct(cfg, ctx, item.kind, explicit_global);
+    let opts =
+        CommitOptions::for_direct(cfg, ctx, item.kind, explicit_global).with_code_refs(code_refs);
     let tw = TaskwarriorClient::default();
     if termination_requested() {
         return Ok(());
@@ -114,11 +121,7 @@ pub fn run_quick_add_flow(
         explicit_project,
         ..
     } = request;
-    let CaptureOutput {
-        mode,
-        ui,
-        notify_enabled,
-    } = output;
+    let CaptureOutput { mode, ui, .. } = output;
     let text = read_text_or_stdin(
         &args.text,
         "provide task text (e.g. `taskvoice add \"Run ablation\" --due tomorrow --priority H`)",
@@ -152,7 +155,7 @@ pub fn run_quick_add_flow(
         tags: validated_tags(&args.tags)?,
     };
 
-    create_item(item, cfg, state_dir, &ctx, mode, ui, notify_enabled)
+    create_item(item, Vec::new(), cfg, state_dir, &ctx, output)
 }
 
 pub fn run_quick_note_flow(
@@ -167,17 +170,14 @@ pub fn run_quick_note_flow(
         explicit_project,
         ..
     } = request;
-    let CaptureOutput {
-        mode,
-        ui,
-        notify_enabled,
-    } = output;
+    let CaptureOutput { mode, ui, .. } = output;
     let text = read_text_or_stdin(
         &args.text,
         "provide finding/note text (e.g. `taskvoice note \"AdamW lr=1e-2 diverged on fp16\" -t opt`)",
     )?;
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
     emit_context_warning(&ctx, mode, ui);
+    let code_refs = code_ref_annotations(&args.refs, cwd, &ctx, cfg.behavior.attach_git_context)?;
 
     let item = StructuredItem {
         kind: ItemKind::Finding,
@@ -190,7 +190,7 @@ pub fn run_quick_note_flow(
         tags: validated_tags(&args.tags)?,
     };
 
-    create_item(item, cfg, state_dir, &ctx, mode, ui, notify_enabled)
+    create_item(item, code_refs, cfg, state_dir, &ctx, output)
 }
 
 pub fn run_done_flow(
