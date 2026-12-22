@@ -244,6 +244,9 @@ fn audio_hint(err: &AudioError) -> Option<String> {
         AudioError::ConfigError(_) | AudioError::StreamError(_) | AudioError::MicrophoneLost(_) => Some(
             "no microphone could be used: check that one is connected and that this terminal may use it (macOS: System Settings › Privacy & Security › Microphone), or pass `--file <audio.wav>` / use `taskvoice text`".to_string(),
         ),
+        AudioError::LongerThanMeetingLimit { .. } => Some(
+            "allow longer recordings with `taskvoice config set meeting.max_duration_secs SECONDS` (0 for no limit)".to_string(),
+        ),
         AudioError::DeviceNotFound { .. } => Some(
             "fix `audio.device` (`taskvoice config set audio.device NAME`, or `unset` it for the system default); `taskvoice doctor` shows the microphone it finds".to_string(),
         ),

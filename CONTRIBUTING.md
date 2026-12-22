@@ -2,9 +2,7 @@
 
 If you’re changing taskvoice, use this guide to build it, try it without touching your real tasks and [check the docs](#documentation).
 
-The [architecture guide](docs/architecture.md) traces a command through the application and explains who owns each file. The [implementation plan](docs/architecture-plan.md) covers the migration order and regression checks.
-
-The [performance and test plan](docs/performance-and-test-plan.md) covers query costs, regression cases, and how to measure improvements.
+The [architecture guide](docs/architecture.md) traces a command through the application and explains who owns each file. Material for contributors that is not part of the user guides lives in [docs/contributing/](docs/contributing/): the [performance measurements](docs/contributing/performance-and-test-plan.md) (how to time a change, and what earlier changes gained) and the [completed architecture migration plan](docs/contributing/architecture-plan.md). The [roadmap](docs/roadmap.md) lists ideas that are not built yet.
 
 ## Build and test
 
@@ -101,7 +99,7 @@ The same Markdown files serve readers on GitHub and in a searchable [mdBook](htt
 
 4. Open `http://127.0.0.1:3000/`. Check the changed pages at desktop and phone widths, in light and dark themes. Press <kbd>/</kbd> to search. Rebuild after edits and refresh the browser. Stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd>.
 
-[The link preprocessor](scripts/book_links.py) adjusts links for each format. The [build script](scripts/check-docs.sh) packages the Markdown chapters under `docs/` alongside the HTML and copies [llm.txt](llm.txt) to `llms.txt`. Both guide files are checked as Markdown. Checks run offline, so verify changed external destinations separately. Files under `target/` are generated locally. Pushing documentation changes to `master` publishes the site to GitHub Pages via [the Pages workflow](.github/workflows/pages.yml).
+[The link preprocessor](scripts/book_links.py) adjusts links for each format. The [build script](scripts/check-docs.sh) packages the Markdown chapters under `docs/` alongside the HTML and copies [llms.txt](llms.txt) next to them. Both guide files are checked as Markdown. Checks run offline, so verify changed external destinations separately. Files under `target/` are generated locally. Pushing documentation changes to `master` publishes the site at <https://nicolasschuler.github.io/taskwarrior-asr/> via [the Pages workflow](.github/workflows/pages.yml).
 
 ### Where to put changes
 
@@ -111,7 +109,7 @@ Give each kind of fact one home.
 | --- | --- |
 | What taskvoice is, install and quick start | [README.md](README.md), a short landing page |
 | How to do something, how it works, reference | One page in [docs/](docs/README.md). `docs/README.md` is the index |
-| Product orientation and links for language models | [llm.txt](llm.txt). Keep it short and point to the guides for procedures |
+| Product orientation and links for language models | [llms.txt](llms.txt) (the old name `llm.txt` stays as a pointer). Keep it short and point to the guides for procedures |
 | Every setting and its default | [config.example.toml](config.example.toml). A test checks it against the built-in defaults and that it names every setting |
 | A command's flags and examples | `taskvoice COMMAND --help`, from `src/cli.rs` |
 | MCP tool arguments | The server's `tools/list` reply, from the tool table in `src/mcp/tools.rs` |
@@ -124,6 +122,8 @@ Give each kind of fact one home.
 - Describe behavior, not tuning constants: no seconds, counts, sizes, retry numbers or protocol codes, unless users type them or they are configurable defaults. The "Current limits" section of `docs/privacy.md` is the one exception.
 - Point to `taskvoice COMMAND --help`, `taskvoice install TARGET` and the MCP `tools/list` reply instead of copying flags, snippets or schemas.
 - Write procedures as numbered steps with one action each, and start optional steps with "Optional:". Commands must run as pasted, with UPPER_CASE placeholders that the text explains. Keep input and output in separate code blocks, and use real output from a sandbox run or label it "Example output".
+- Write the product name as `taskvoice`, in lowercase, also at the start of a sentence and in headings.
+- Put a picture where the reader needs it, with alt text that tells the same story and text around it that makes sense without it. [Re-recording the documentation pictures](#re-recording-the-documentation-pictures) explains how they are made.
 - Use the glossary terms in `docs/README.md` (capture, task, finding, project, Review), American spelling, sentence-case headings and `<kbd>` for keys. Do not hard-wrap prose.
 - Link between pages with relative `.md` links, and to files at the repository root with `../`. Do not use mdBook preprocessor syntax such as `{{#include}}`, because GitHub shows it as plain text.
 
@@ -134,6 +134,7 @@ Document a user-visible change in the same commit. For changes to setup or the f
 Tagged releases (`vX.Y.Z`) are built and published by [the release workflow](.github/workflows/release.yml).
 
 1. Bump `version` in [Cargo.toml](Cargo.toml) and both `version` fields in [server.json](server.json), update `Cargo.lock` if needed, and run `just check`. A test fails while the versions differ.
+   Rename the "Unreleased" heading of [CHANGELOG.md](CHANGELOG.md) to the version and its date, and start a new empty "Unreleased" section. The release notes GitHub generates list pull requests; the changelog says what users notice.
 2. Commit the version bump on `master`, then verify the packaged crate archive with `cargo package --locked`.
 3. Create an annotated tag matching `Cargo.toml` (for example `git tag -a v0.1.0 -m "v0.1.0"`) and push both the commit and tag.
 4. The release workflow verifies the tag, lints, tests, and crate archive, builds `.tar.gz` binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`; built in an AlmaLinux 8 container by [scripts/build-linux-release.sh](scripts/build-linux-release.sh), and rejected by [scripts/check_glibc.py](scripts/check_glibc.py) if they need a newer glibc than the `libc6` version the `.deb` declares in `Cargo.toml`), generates shell completions and man pages from the built binary with [scripts/release-assets.sh](scripts/release-assets.sh) and ships them in every archive and package, builds `.deb` and `.rpm` packages on Linux, signs and notarizes the macOS binaries when [switched on](#sign-and-notarize-the-macos-binaries), generates `SHA256SUMS`, attests build provenance, and publishes the GitHub Release.
@@ -204,43 +205,51 @@ To switch signing off again, delete the variable or set it to `false`.
 
 Repeat steps 3 to 5 after each later release.
 
-## Re-recording the README demo
+<a name="re-recording-the-readme-demo"></a>
 
-The example shows one new task, one finding and one completion. The current [demo](docs/assets/demo.gif) uses the real taskvoice UI and Taskwarrior in a sandbox, with simulated model responses. The stills in `docs/assets/` show the same project. Keep the text equivalents in the guides useful on their own.
+## Re-recording the documentation pictures
 
-1. Install [asciinema](https://asciinema.org/) and [agg](https://github.com/asciinema/agg). In a fresh shell, follow [Trying changes safely](#trying-changes-safely) to build your binary and enter the sandbox.
-2. Point both endpoints at test servers with synthetic responses and no personal credentials. The sandbox alone still uses your usual servers. Keep real recordings, tasks, secrets and names out of the recording.
-3. Add the open task that the capture will complete.
+The pictures in `docs/assets/` show taskvoice in a terminal 78 columns wide. [demo/record-docs.sh](demo/record-docs.sh) makes all of them again. It never opens a microphone and uses no real servers:
 
-   ```bash
-   taskvoice add "Prepare figures"
-   ```
+- **Live:** the real taskvoice and Taskwarrior in a [sandbox](#trying-changes-safely) per picture, driven by keystrokes in tmux and recorded with asciinema. [demo/mock-server.py](demo/mock-server.py) stands in for the speech-to-text server and the language model on `127.0.0.1` and returns fixed answers, and captures read a synthetic WAV file.
+- **Simulated:** the microphone and meeting screens cannot be recorded without a microphone. Test-only code (`src/ui/views/doc_frames.rs` and `src/meeting/doc_frames.rs`) draws them with taskvoice's own view functions from made-up sound levels, words and summary. Say so wherever such a picture appears.
 
-4. Put a short synthetic WAV named `memo.wav` in the temporary `paper` repository. Use the [README](README.md) sentence for the transcription and its three suggestions for the model response.
-5. Start recording with the sandbox’s plain prompt. Its shell exits after one command so the recording ends on the receipt.
+| Picture | Shows | Made | Used in |
+| --- | --- | --- | --- |
+| `hero.gif` | A voice memo, Review with a due date changed by <kbd>Tab</kbd>, the receipt and `task list` | Live | README, [Capture](docs/capture.md) |
+| `recording.gif` | The recording screen, transcribing and structuring | Simulated | [Getting started](docs/getting-started.md#make-your-first-capture) |
+| `review.gif` | <kbd>Tab</kbd> edit, <kbd>u</kbd> undo, <kbd>Space</kbd> skip, commit | Live | [Capture](docs/capture.md#the-review-screen) |
+| `inbox.png` | `import` and `inbox --list` | Live | [Capture](docs/capture.md#review-captures-later-the-inbox) |
+| `today.gif` | Details, start, done and undo in Today | Live | [Tasks and findings](docs/daily-use.md#pick-what-to-work-on) |
+| `triage.png` | A Triage card after raising a priority | Live | [Tasks and findings](docs/daily-use.md#revisit-neglected-tasks) |
+| `ask.png` | An answer with its sources | Live, cut before the last line | [Tasks and findings](docs/daily-use.md#check-the-sources-of-an-answer) |
+| `undo.png` | `undo --dry-run`, then `undo` | Live | [Undo and retry](docs/undo-and-retry.md#preview-and-undo) |
+| `meeting.gif` | The end of a meeting recording, then the summary card | Simulated | [Meetings](docs/meetings.md#record-a-meeting-live) |
 
-   ```bash
-   asciinema rec -f asciicast-v2 --window-size 78x19 \
-     --command "bash --rcfile $TASKVOICE_SANDBOX/demo.bashrc" \
-     "$TASKVOICE_SANDBOX/demo.cast"
-   ```
+To make them again:
 
-6. Run the capture inside the recording.
-
-   ```bash
-   taskvoice record --file memo.wav
-   ```
-
-7. Leave all three cards visible long enough to read. Press <kbd>p</kbd> to raise the draft’s priority, then <kbd>Enter</kbd> to save. Check the receipt.
-8. Inspect the plain-text `.cast` for personal information and render it in the sandbox. On Linux, substitute a font such as DejaVu Sans Mono for Menlo.
+1. Install [asciinema](https://asciinema.org/) 3, [agg](https://github.com/asciinema/agg), tmux, ffmpeg and Python 3, and build a release binary.
 
    ```bash
-   agg --font-family Menlo --font-size 25 --line-height 1.28 \
-     --theme github-dark --last-frame-duration 3.2 \
-     "$TASKVOICE_SANDBOX/demo.cast" "$TASKVOICE_SANDBOX/demo.gif"
+   cargo build --release --locked
    ```
 
-9. Check legibility at 760 pixels wide, file size and timing. Copy only the reviewed GIF to `docs/assets/demo.gif`. If the example changed, update the README, image descriptions and corresponding guide screenshots together.
-10. Close the sandbox shell.
+2. Record every picture, or name some, such as `hero today`. The script also runs `cargo test` once for the simulated ones. On Linux, set `AGG_FONT` to a monospace font you have, such as `"DejaVu Sans Mono"`.
+
+   ```bash
+   demo/record-docs.sh target/doc-pictures
+   ```
+
+3. Look at each picture. For a GIF, look at frames, for example one every two seconds on one sheet:
+
+   ```bash
+   ffmpeg -i target/doc-pictures/today.gif \
+     -vf "fps=1/2,scale=600:-1,tile=2x5" -frames:v 1 target/doc-pictures/today-sheet.png
+   ```
+
+   Check that the text is readable at 760 pixels wide, that nothing is cut off, and that only the made-up example data appears: no real names, paths, hosts or keys. Keep each GIF below about 300 KB.
+4. Copy the pictures you checked to `docs/assets/`. If what a picture shows changed, update its alt text and the sentence beside it in the same commit: both should tell the same story as the picture, so the page makes sense without it.
+
+The script writes only under the output folder, starts one stand-in server and one tmux server, and stops both when it ends.
 
 Next: [docs/README.md](docs/README.md) · [config.example.toml](config.example.toml)

@@ -530,6 +530,9 @@ fn describe_error(cause: &(dyn std::error::Error + 'static)) -> Option<String> {
                 AudioError::TooLongToConvert { .. } => {
                     "the audio file is too long to convert for speech-to-text"
                 }
+                AudioError::LongerThanMeetingLimit { .. } => {
+                    "the audio file is longer than `meeting.max_duration_secs` allows"
+                }
                 AudioError::EmptyCapture => "no audio samples were captured",
                 AudioError::MicrophoneLost(_) => {
                     "the microphone stopped working before any audio was recorded"

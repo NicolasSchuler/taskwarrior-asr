@@ -88,7 +88,7 @@ impl Skipped {
             Self::NotARegularFile => "not a regular file (a pipe, socket or device)".into(),
             Self::Unconvertible(reason) => reason.clone(),
             Self::TooLarge(len) => format!(
-                "{} MiB, larger than the {} MiB import takes; transcribe it with `taskvoice record --file`",
+                "{} MiB, larger than the {} MiB import takes; transcribe it with `taskvoice meeting --file`, which sends a WAV file in pieces",
                 len.div_ceil(1024 * 1024),
                 MAX_IMPORT_BYTES / (1024 * 1024)
             ),

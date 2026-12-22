@@ -1,4 +1,4 @@
-# Throwaway taskvoice environment for recording the README demo or trying commands safely.
+# Throwaway taskvoice environment for recording the documentation pictures or trying commands safely.
 #
 #   source demo/sandbox.sh
 #
@@ -7,9 +7,10 @@
 # real tasks, meeting notes and taskvoice state are never touched (except `install … --apply`,
 # which still writes to your terminal or agent configuration). Your normal config file (servers
 # and keys) is still used. Notifications and latency metrics are off, findings use the default
-# `finding` tag, and the prompt is a plain `$ `. For recordings, `$TASKVOICE_SANDBOX/demo.bashrc`
-# starts a bash with that prompt that exits right after its first command, so the recording ends
-# on taskvoice's receipt (see CONTRIBUTING.md). Close the shell when you are done.
+# `finding` tag, and the prompt is a plain `$ `. To record one command by hand,
+# `$TASKVOICE_SANDBOX/demo.bashrc` starts a bash with that prompt that exits right after its first
+# command, so the recording ends on taskvoice's receipt; demo/record-docs.sh makes the pictures in
+# docs/assets/ (see CONTRIBUTING.md). Close the shell when you are done.
 
 _sandbox_tmp="${TMPDIR:-/tmp}"
 _sandbox_tmp="${_sandbox_tmp%/}"

@@ -1,200 +1,78 @@
 # Getting started
 
-Install taskvoice on macOS or Linux, check which project it sees and choose how to capture your first task.
+Install taskvoice on macOS or Linux, take a tour on practice tasks, add a first task without any model server, then choose whether to type or speak your captures.
 
-[Install](#install-taskvoice) · [Take the tour](#take-the-tour) · [Try it without AI](#check-your-project) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Connect an agent](coding-agents.md)
+[Quick start](#quick-start) · [Tour](#take-the-tour) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Other ways to install](#other-ways-to-install) · [Connect an agent](coding-agents.md)
 
-## Before you begin
+<a name="install-taskvoice"></a>
+<a name="check-your-project"></a>
+<a name="save-a-task-directly"></a>
 
-You need Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x (installed automatically by Homebrew, `.deb`/`.rpm` packages, and Nix). Building from source also requires [Rust](https://rustup.rs) 1.89 or newer, as listed in [Cargo.toml](../Cargo.toml). We test on macOS and Ubuntu. taskvoice runs on macOS and Linux only: a build for another system, such as Windows, stops with a compile error.
+## Quick start
 
-You can list tasks, save notes and use the MCP server without configuring a model or microphone.
+You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x. Homebrew installs Taskwarrior for you. None of these steps needs a microphone or a model server.
 
-## Install taskvoice
-
-Choose an installation method for your system.
-
-### Homebrew (macOS and Linux)
-
-1. Install taskvoice and Taskwarrior together.
+1. Install taskvoice and Taskwarrior. For packages, Cargo, Nix or a build from source, see [Other ways to install](#other-ways-to-install).
 
    ```bash
    brew install NicolasSchuler/tap/taskvoice
    ```
 
-2. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`.
+2. <a name="take-the-tour"></a>Take the tour. It shows Review, the receipt and undo on two practice tasks, in a terminal, before you set anything up.
+
+   ```bash
+   taskvoice try
+   ```
+
+   Press <kbd>Enter</kbd> to save what it proposes, then <kbd>Enter</kbd> again to undo it. The tour never reads or changes your own tasks, settings or `TASKVOICE_*` variables, and sends nothing anywhere. Its practice tasks live in a folder in the system's temporary directory, deleted when the tour ends, also after <kbd>Ctrl</kbd>+<kbd>C</kbd> or a closed terminal; if the tour is killed first, the next `taskvoice try` deletes it.
+
+3. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`. Until that file exists, neither Taskwarrior nor taskvoice can save anything.
 
    ```bash
    task
    ```
 
-3. Check that taskvoice prints a version number, then [check your project](#check-your-project).
+4. Go to a Git repository you work on. Replace `REPOSITORY` with its folder. taskvoice files tasks under the repository's name as the Taskwarrior project.
 
    ```bash
-   taskvoice --version
+   cd REPOSITORY
    ```
 
-### Prebuilt binaries, `.deb` and `.rpm`
-
-Download the archive or package for your platform from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases) and verify it against `SHA256SUMS`. The Linux archives and packages need glibc 2.28 or newer, which Debian 10, Ubuntu 20.04, RHEL 8 and later releases have. Replace `VERSION` with the release number (for example `0.1.0`) and `ARCH` with your package architecture (`amd64` or `arm64` for `.deb`; `x86_64` or `aarch64` for `.rpm`).
-
-- **Debian or Ubuntu (`.deb`):** `sudo apt install ./taskvoice_VERSION-1_ARCH.deb` (installs Taskwarrior and ALSA libraries automatically).
-- **Fedora, RHEL or openSUSE (`.rpm`):** `sudo dnf install ./taskvoice-VERSION-1.ARCH.rpm` (or `sudo zypper install ./taskvoice-VERSION-1.ARCH.rpm` on openSUSE).
-- **Tarballs (`.tar.gz`):** extract `taskvoice` onto your `PATH` and [install Taskwarrior](#install-taskwarrior) if needed.
-
-Optional: check that a file was built by this repository's release workflow. This needs the [GitHub CLI](https://cli.github.com/). Replace `FILE` with the name of the archive or package you downloaded.
-
-```bash
-gh attestation verify FILE --repo NicolasSchuler/taskwarrior-asr
-```
-
-#### macOS blocks the downloaded binary
-
-The macOS binaries aren't notarized by Apple. If a browser downloaded the tarball, macOS refuses to run `taskvoice` and says it can't verify the developer. Homebrew and Cargo installs aren't affected.
-
-1. Check the archive against `SHA256SUMS`, and optionally with `gh attestation verify` as above.
-2. In the folder you extracted, remove the quarantine flag from the binary.
+5. Add a task. `add` saves it at once, without a model.
 
    ```bash
-   xattr -d com.apple.quarantine taskvoice
+   taskvoice add "Send the draft" --due tomorrow
    ```
 
-### Cargo or `cargo-binstall`
+   In the demo repository `paper`, the receipt reads:
 
-Install [Taskwarrior](#install-taskwarrior) first. On Linux, compiling from source also needs the C/ALSA headers from [Build taskvoice](#build-taskvoice); `cargo-binstall` downloads the prebuilt release binary instead.
-
-```bash
-cargo install --locked taskvoice
-```
-
-Or with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
-
-```bash
-cargo binstall taskvoice
-```
-
-### Nix
-
-Try taskvoice without installing:
-
-```bash
-nix run github:NicolasSchuler/taskwarrior-asr -- --version
-```
-
-Or add taskvoice (with Taskwarrior included) to your profile:
-
-```bash
-nix profile install github:NicolasSchuler/taskwarrior-asr#taskvoice
-```
-
-## Install Taskwarrior
-
-If you installed taskvoice with Homebrew, `.deb`, `.rpm`, or Nix, or if `task` already works in your terminal, skip ahead to [Check your project](#check-your-project) or [Build taskvoice](#build-taskvoice).
-
-1. Install Taskwarrior with the command for your system.
-
-   **macOS with Homebrew**
-
-   ```bash
-   brew install task
+   ```text
+   ✓ #5  Send the draft  proj:paper  due:Tomorrow
+     undo: taskvoice undo
    ```
 
-   **Debian or Ubuntu**
-
-   ```bash
-   sudo apt install taskwarrior
-   ```
-
-2. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`.
-
-   ```bash
-   task
-   ```
-
-## Build taskvoice
-
-1. On Linux, install a C compiler, `cmake`, `pkg-config` and the ALSA headers. On Debian or Ubuntu, use the following command.
-
-   ```bash
-   sudo apt install build-essential \
-     cmake pkg-config libasound2-dev
-   ```
-
-2. Clone the repository.
-
-   ```bash
-   git clone https://github.com/NicolasSchuler/taskwarrior-asr.git
-   ```
-
-3. Enter the clone.
-
-   ```bash
-   cd taskwarrior-asr
-   ```
-
-4. Install the binary. Cargo puts `taskvoice` in `~/.cargo/bin`, which rustup adds to your `PATH`.
-
-   ```bash
-   cargo install --locked --path .
-   ```
-
-   Optional: on a machine without a microphone, such as a server that only runs the MCP server, add `--no-default-features`. That build needs no ALSA headers; it reads audio files and typed text, and reports that recording is unavailable.
-
-5. Check that the command prints a version number.
-
-   ```bash
-   taskvoice --version
-   ```
-
-## Take the tour
-
-See Review, the receipt and undo before you set anything up. The tour needs no speech or language server and no `~/.taskrc`.
-
-```bash
-taskvoice try
-```
-
-- It shows the words you might have said and what taskvoice proposes for them, in the same Review as a real capture. Enter saves the proposals to two practice tasks, and the tour then offers to undo the change.
-- Your own tasks, settings and `TASKVOICE_*` variables are never read or changed, and nothing is sent anywhere. The practice tasks live in a folder in the system's temporary directory, which is deleted when the tour ends, also after Ctrl+C or a closed terminal. If the tour is killed before it can delete the folder, the next `taskvoice try` deletes it.
-- It needs a terminal and [Taskwarrior](#install-taskwarrior).
-
-## Check your project
-
-1. Open a terminal in a Git repository you work on. If you stay in the clone from the installation step, taskvoice will select the `taskwarrior-asr` project.
-
-2. List the tasks you can work on now. This command makes no task changes.
+6. List the tasks you can work on now. The heading names the project in brackets, such as `[paper] · 5 ready`, and the new task is in the list. Outside Git the list covers all projects.
 
    ```bash
    taskvoice today --plain
    ```
 
-   Look for your project in brackets. For example, in the demo repository you’ll see this heading.
-
-   ```text
-   ◆ taskvoice today [paper] · 4 ready
-   ```
-
-   `0 ready` is fine. You may have no open tasks in this project, or they may all be waiting. Outside Git, the list covers all projects. You can [choose a project](projects.md#how-the-project-is-chosen) with `-p PROJECT`, replacing `PROJECT` with its Taskwarrior name.
-
-## Choose a first task
-
-| Goal | Start here |
-| --- | --- |
-| Save a task exactly as you type it | [Direct commands](#save-a-task-directly) |
-| Let a language model propose tasks from text | [Typed capture](#no-microphone) |
-| Dictate tasks and notes | [Voice setup](#run-the-setup-wizard) |
-| Let a coding agent see your tasks | [Connect an agent](coding-agents.md#connect-your-agent) |
-
-### Save a task directly
-
-1. Pick a task you want to keep. `add` writes to Taskwarrior immediately, so replace the example text as needed.
+7. Optional: take the task back. `taskvoice undo` reverts the newest change taskvoice recorded, in any project, without asking ([Undo and retry](undo-and-retry.md#preview-and-undo)).
 
    ```bash
-   taskvoice add "Send the draft" \
-     --due tomorrow
+   taskvoice undo
    ```
 
-2. [Check the result](#see-the-result). You can also [save a finding](daily-use.md#quick-commands-no-ai-needed) with `taskvoice note`. Both commands work without `taskvoice init`.
+`taskvoice note "TEXT"` saves a [finding](daily-use.md#save-a-note), a searchable note that stays out of your open tasks. To pick another project, add `-p PROJECT` ([How the project is chosen](projects.md#how-the-project-is-chosen)).
+
+## Choose what comes next
+
+| I want to… | What I need | Start here |
+| --- | --- | --- |
+| Turn a typed sentence into proposed tasks | A language model | [No microphone?](#no-microphone) |
+| Speak and review a capture | A microphone, speech-to-text and a language model | [Run the setup wizard](#run-the-setup-wizard) |
+| Let a coding agent read and change my tasks | An MCP client | [Connect your agent](coding-agents.md#connect-your-agent) |
+| Plan my day and find saved notes | Nothing more | [Tasks and findings](daily-use.md) |
 
 ## No microphone?
 
@@ -274,6 +152,10 @@ This excerpt from a run with `--skip-mic` omits the server address and shortens 
 3. Say something like “Email the reviewers by Friday. The editor needs a PDF.”
 4. Press <kbd>Enter</kbd> to stop recording and send the audio for transcription. The language model proposes changes based on the transcript and your task context.
 
+![taskvoice in the paper repository: the recording screen shows a moving waveform, a level meter, a timer and the keys Enter send, Space pause and Esc/q cancel. After about five seconds it moves on to Transcribing with whisper-large-v3, then shows the transcript, Send the draft tomorrow. The editor needs a PDF. I finished the figures., above Structuring with qwen3-8b.](assets/recording.gif)
+
+The recording shows these steps with simulated microphone input. The steps at the top move from `REC` to `Transcribe` and `Structure`, with the repository on the right, and Review opens next.
+
 ### Review your capture
 
 1. Check the task, due date and project on each card. A finding is a note you can look up later.
@@ -312,7 +194,7 @@ Check the receipt for the task ID, project and any warnings. This example output
 
 ## Undo it
 
-1. Preview the newest recorded batch **across all projects**.
+1. Preview what undo would reverse: the newest recorded change in any project.
 
    ```bash
    taskvoice undo --dry-run
@@ -324,11 +206,129 @@ Check the receipt for the task ID, project and any warnings. This example output
    taskvoice undo
    ```
 
-If you discarded the capture or the receipt says undo is unavailable, the preview may show an earlier change. See [Undo and retry](undo-and-retry.md) before proceeding.
+If you discarded the capture or the receipt says undo is unavailable, the preview may show an earlier change. See [Preview and undo](undo-and-retry.md#preview-and-undo) before proceeding.
+
+## Other ways to install
+
+taskvoice runs on macOS and Linux only: a build for another system, such as Windows, stops with a compile error. The project tests on macOS and Ubuntu.
+
+### Prebuilt binaries, `.deb` and `.rpm`
+
+Download the archive or package for your platform from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases) and verify it against `SHA256SUMS`. The Linux archives and packages need glibc 2.28 or newer, which Debian 10, Ubuntu 20.04, RHEL 8 and later releases have. Replace `VERSION` with the release number (for example `0.1.0`) and `ARCH` with your package architecture (`amd64` or `arm64` for `.deb`; `x86_64` or `aarch64` for `.rpm`).
+
+- **Debian or Ubuntu (`.deb`):** `sudo apt install ./taskvoice_VERSION-1_ARCH.deb` (installs Taskwarrior and ALSA libraries automatically).
+- **Fedora, RHEL or openSUSE (`.rpm`):** `sudo dnf install ./taskvoice-VERSION-1.ARCH.rpm` (or `sudo zypper install ./taskvoice-VERSION-1.ARCH.rpm` on openSUSE).
+- **Tarballs (`.tar.gz`):** extract `taskvoice` onto your `PATH` and [install Taskwarrior](#install-taskwarrior) if needed.
+
+Optional: check that a file was built by this repository's release workflow. This needs the [GitHub CLI](https://cli.github.com/). Replace `FILE` with the name of the archive or package you downloaded.
+
+```bash
+gh attestation verify FILE --repo NicolasSchuler/taskwarrior-asr
+```
+
+#### macOS blocks the downloaded binary
+
+The macOS binaries aren't notarized by Apple. If a browser downloaded the tarball, macOS refuses to run `taskvoice` and says it can't verify the developer. Homebrew and Cargo installs aren't affected.
+
+1. Check the archive against `SHA256SUMS`, and optionally with `gh attestation verify` as above.
+2. In the folder you extracted, remove the quarantine flag from the binary.
+
+   ```bash
+   xattr -d com.apple.quarantine taskvoice
+   ```
+
+### Cargo or `cargo-binstall`
+
+Install [Taskwarrior](#install-taskwarrior) first. On Linux, compiling from source also needs the C/ALSA headers from [Build taskvoice](#build-taskvoice); `cargo-binstall` downloads the prebuilt release binary instead.
+
+```bash
+cargo install --locked taskvoice
+```
+
+Or with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
+
+```bash
+cargo binstall taskvoice
+```
+
+### Nix
+
+Try taskvoice without installing:
+
+```bash
+nix run github:NicolasSchuler/taskwarrior-asr -- --version
+```
+
+Or add taskvoice (with Taskwarrior included) to your profile:
+
+```bash
+nix profile install github:NicolasSchuler/taskwarrior-asr#taskvoice
+```
+
+### Install Taskwarrior
+
+Homebrew, the `.deb` and `.rpm` packages and Nix install Taskwarrior with taskvoice. For the other methods, skip this if `task` already works in your terminal.
+
+1. Install Taskwarrior with the command for your system.
+
+   **macOS with Homebrew**
+
+   ```bash
+   brew install task
+   ```
+
+   **Debian or Ubuntu**
+
+   ```bash
+   sudo apt install taskwarrior
+   ```
+
+2. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`.
+
+   ```bash
+   task
+   ```
+
+### Build taskvoice
+
+Building needs [Rust](https://rustup.rs) 1.89 or newer, as listed in [Cargo.toml](../Cargo.toml).
+
+1. On Linux, install a C compiler, `cmake`, `pkg-config` and the ALSA headers. On Debian or Ubuntu, use the following command.
+
+   ```bash
+   sudo apt install build-essential \
+     cmake pkg-config libasound2-dev
+   ```
+
+2. Clone the repository.
+
+   ```bash
+   git clone https://github.com/NicolasSchuler/taskwarrior-asr.git
+   ```
+
+3. Enter the clone.
+
+   ```bash
+   cd taskwarrior-asr
+   ```
+
+4. Install the binary. Cargo puts `taskvoice` in `~/.cargo/bin`, which rustup adds to your `PATH`.
+
+   ```bash
+   cargo install --locked --path .
+   ```
+
+   Optional: on a machine without a microphone, such as a server that only runs the MCP server, add `--no-default-features`. That build needs no ALSA headers; it reads audio files and typed text, and reports that recording is unavailable.
+
+5. Check that the command prints a version number.
+
+   ```bash
+   taskvoice --version
+   ```
 
 ## Update
 
-Your settings, tasks and saved captures carry over between versions.
+Your settings, tasks and saved captures carry over between versions. Read [what changed](../CHANGELOG.md) first: some keys and defaults are different from 0.1.1.
 
 - **Homebrew:** `brew upgrade NicolasSchuler/tap/taskvoice`
 - **Cargo:** `cargo install --locked taskvoice` (or `cargo binstall taskvoice`)
