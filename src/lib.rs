@@ -145,7 +145,7 @@ pub mod testing {
 
 use application::{CaptureOutput, CaptureRequest};
 
-use crate::cli::Command;
+use crate::cli::{Command, CommandPolicy, Signals};
 use crate::config::{Config, state_dir};
 use crate::context::resolve_context;
 use crate::doctor::DoctorOptions;
@@ -170,27 +170,9 @@ use std::path::{Path, PathBuf};
 /// (config and `--no-notify`), so the caller can notify about an error the same way.
 pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     shutdown::begin_run();
-    // Handle `taskvoice init` BEFORE strict `Config::load` so a broken/missing `--config`
-    // never prevents the onboarding wizard from launching.
-    if matches!(cli.command, Some(Command::Init)) {
-        let ui = UiContext::detect(cli.plain, cli.json, false);
-        let _signals = install_termination_watcher();
-        return init::run_init(cli.config.as_deref(), ui.stdout_color);
-    }
-    // `taskvoice config` also runs before loading, so it can repair a file that does not load;
-    // `taskvoice trust` does not depend on the config either.
-    if let Some(Command::Config(args)) = &cli.command {
-        let ui = UiContext::detect(cli.plain, cli.json, false);
-        return settings::run_config_command(&args.action, &cli, ui);
-    }
-    if let Some(Command::Trust(args)) = &cli.command {
-        let ui = UiContext::detect(cli.plain, cli.json, false);
-        let _signals = install_termination_watcher();
-        let result = settings::run_trust_command(args, &cli, ui);
-        return match termination_signal() {
-            Some(signal) if result.is_ok() => bail!("stopped by {signal}"),
-            _ => result,
-        };
+    let policy = cli.policy();
+    if policy.before_config {
+        return run_before_config(&cli, policy.signals);
     }
 
     let loaded = Config::load(cli.config.as_deref())?;
@@ -205,11 +187,8 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     let notify_enabled = cfg.behavior.notify && !cli.no_notify;
     *notify_out = notify_enabled;
 
-    let sigterm_rx = if installs_termination_watcher(cli.command.as_ref()) {
-        Some(install_termination_watcher())
-    } else {
-        None
-    };
+    let sigterm_rx =
+        installs_termination_watcher(cli.command.as_ref()).then(install_termination_watcher);
     settings::confirm_repository_text(&cfg, &cli, &cwd, &state, ui)?;
     if termination_requested() {
         return Err(stopped_by_signal_error());
@@ -345,7 +324,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
             }
         }
         Some(Command::Init | Command::Config(_) | Command::Trust(_)) => {
-            unreachable!("handled before Config::load")
+            unreachable!("runs before Config::load")
         }
         Some(Command::Doctor(args)) => {
             // The repository's `.taskvoice.toml` warning and the notice about its unapproved
@@ -395,19 +374,37 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
 
     // The caller prints the error next: not to a terminal that closed meanwhile.
     tty::notice_hangup();
-    if cli.sends_repository_text() {
+    if policy.sends_repository_text {
         settings::report_withheld_repository_text(&cli, &state, ui);
     }
+    stopped_by_signal(result, policy.signals)
+}
 
-    // A command stopped by a signal did not finish what it was asked to do. `mcp` is the
-    // exception (SIGTERM is normal shutdown), and commands that already completed their work and
-    // delivered output are not turned into failures if a signal arrives during overlay pause.
+/// `init`, `config` and `trust` run before the config loads: `init` must start with a missing
+/// or broken `--config`, `config` can repair a file that does not load, and `trust` does not
+/// depend on it.
+fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
+    let ui = UiContext::detect(cli.plain, cli.json, false);
+    let _signals = signals.watched().then(install_termination_watcher);
+    let result = match &cli.command {
+        Some(Command::Init) => init::run_init(cli.config.as_deref(), ui.stdout_color),
+        Some(Command::Config(args)) => settings::run_config_command(&args.action, cli, ui),
+        Some(Command::Trust(args)) => settings::run_trust_command(args, cli, ui),
+        _ => unreachable!("only init, config and trust run before the config loads"),
+    };
+    stopped_by_signal(result, signals)
+}
+
+/// A command stopped by a signal did not finish what it was asked to do, unless it handles the
+/// signal itself (`init`) or the signal is its normal shutdown (`mcp`). Commands that already
+/// completed their work and delivered output are not turned into failures if a signal arrives
+/// during the overlay pause.
+fn stopped_by_signal(result: anyhow::Result<()>, signals: Signals) -> anyhow::Result<()> {
+    if signals == Signals::HandledByCommand {
+        return result;
+    }
     match termination_signal() {
-        Some(signal)
-            if result.is_ok()
-                && !work_completed()
-                && !matches!(cli.command, Some(Command::Mcp(_))) =>
-        {
+        Some(signal) if signals == Signals::Stop && result.is_ok() && !work_completed() => {
             bail!("stopped by {signal}")
         }
         _ => result,
@@ -474,38 +471,19 @@ enum ConfigWarningDestination {
 }
 
 fn config_warning_destination(cli: &Cli) -> ConfigWarningDestination {
-    match &cli.command {
-        Some(Command::CaptureWorker(_)) => ConfigWarningDestination::WorkerLog,
-        Some(Command::Status(args)) if args.oneline => ConfigWarningDestination::NotPrinted,
-        Some(Command::Doctor(_)) => ConfigWarningDestination::NotPrinted,
-        _ if cli.json => ConfigWarningDestination::NotPrinted,
-        _ => ConfigWarningDestination::Stderr,
+    let policy = cli.policy();
+    if policy.detached {
+        ConfigWarningDestination::WorkerLog
+    } else if !policy.prints_config_warnings || cli.json {
+        ConfigWarningDestination::NotPrinted
+    } else {
+        ConfigWarningDestination::Stderr
     }
 }
 
-/// Whether `command` gets the SIGTERM/SIGHUP watcher: every command that puts the terminal in raw
-/// mode or holds a capture, plus the stdio MCP server, so a signal ends them through their normal
-/// exit path (terminal restored, capture preserved) instead of killing the process. The hotkey
-/// worker installs its own handlers. Direct writes also need a chance to persist the receipt.
+/// Whether `command` gets the SIGTERM/SIGHUP watcher, see [`Signals`].
 fn installs_termination_watcher(command: Option<&Command>) -> bool {
-    matches!(
-        command,
-        None | Some(
-            Command::Record(_)
-                | Command::Text(_)
-                | Command::Retry(_)
-                | Command::Meeting(_)
-                | Command::Ask(_)
-                | Command::Add(_)
-                | Command::Note(_)
-                | Command::Undo(_)
-                | Command::Done(_)
-                | Command::Today(_)
-                | Command::Triage(_)
-                | Command::Doctor(_)
-                | Command::Mcp(_)
-        )
-    )
+    CommandPolicy::of(command).signals.watched()
 }
 
 #[cfg(test)]

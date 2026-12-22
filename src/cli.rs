@@ -313,6 +313,159 @@ pub enum Command {
     Install(InstallArgs),
 }
 
+/// How a termination signal (SIGTERM, SIGHUP, SIGINT) is handled while a command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signals {
+    /// No watcher: the signal's default action ends the process. Commands that neither put the
+    /// terminal in raw mode nor hold a capture or a write; the hotkey worker installs its own.
+    Default,
+    /// Watched, so the command ends through its normal exit path (terminal restored, capture
+    /// preserved, receipt saved); a success after the signal becomes `stopped by <signal>`
+    /// unless the command had already delivered its work.
+    Stop,
+    /// Watched; the command checks for the signal itself and its own result stands (`init`).
+    HandledByCommand,
+    /// Watched; SIGTERM is the normal way to stop it, not a failure (`mcp`).
+    Shutdown,
+}
+
+impl Signals {
+    /// Whether the command gets the termination watcher.
+    pub(crate) fn watched(self) -> bool {
+        self != Self::Default
+    }
+}
+
+/// What the composition root (`crate::run`) does around one command. [`Command::policy`] is the
+/// one table of these, so a new command decides every row there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommandPolicy {
+    /// Runs before the config loads, so it works with a config that does not load (`init`,
+    /// `config`, `trust`).
+    pub(crate) before_config: bool,
+    pub(crate) signals: Signals,
+    /// Runs the LLM pass that structures a capture or summarizes a meeting, the only one
+    /// `-i/--instructions` and `--allow-fallback` affect.
+    pub(crate) runs_model_pass: bool,
+    /// Sends a repository's `.taskvoice.toml` text (`instructions`, `vocabulary`) to a model, so
+    /// its approval matters and withheld text is reported afterwards.
+    pub(crate) sends_repository_text: bool,
+    /// Asks, before it starts, whether to send a repository's new or changed text.
+    pub(crate) asks_about_repository_text: bool,
+    /// Runs without a terminal (the hotkey worker): notices go to the worker log.
+    pub(crate) detached: bool,
+    /// Prints the warnings from loading the config on stderr (unless `--json`). Not for
+    /// `status --oneline`, a shell hook that runs on every directory change, or `doctor`, which
+    /// shows them in its configuration row.
+    pub(crate) prints_config_warnings: bool,
+}
+
+impl CommandPolicy {
+    /// Reads, prints or installs something: no signal watcher, no model.
+    const PLAIN: Self = Self {
+        before_config: false,
+        signals: Signals::Default,
+        runs_model_pass: false,
+        sends_repository_text: false,
+        asks_about_repository_text: false,
+        detached: false,
+        prints_config_warnings: true,
+    };
+    /// Holds the terminal or writes tasks, without a model.
+    const WATCHED: Self = Self {
+        signals: Signals::Stop,
+        ..Self::PLAIN
+    };
+    /// Records or reads a capture and structures it with the model in the foreground.
+    const CAPTURE: Self = Self {
+        signals: Signals::Stop,
+        runs_model_pass: true,
+        sends_repository_text: true,
+        asks_about_repository_text: true,
+        ..Self::PLAIN
+    };
+    /// Runs the model on a capture or meeting saved earlier, without asking about the
+    /// repository's text first.
+    const REPROCESS: Self = Self {
+        asks_about_repository_text: false,
+        ..Self::CAPTURE
+    };
+
+    /// The policy for `command`; `None` (bare `taskvoice`) records like `record`.
+    pub(crate) fn of(command: Option<&Command>) -> Self {
+        command.map_or(Self::CAPTURE, Command::policy)
+    }
+}
+
+impl Command {
+    /// What `crate::run` does around this command. Exhaustive on purpose: no `_` arm.
+    pub(crate) fn policy(&self) -> CommandPolicy {
+        let before_config = CommandPolicy {
+            before_config: true,
+            ..CommandPolicy::PLAIN
+        };
+        match self {
+            Self::Init => CommandPolicy {
+                signals: Signals::HandledByCommand,
+                ..before_config
+            },
+            Self::Config(_) => before_config,
+            Self::Trust(_) => CommandPolicy {
+                signals: Signals::Stop,
+                ..before_config
+            },
+            Self::Record(_) | Self::Text(_) => CommandPolicy::CAPTURE,
+            Self::Meeting(args) => match args.action {
+                None => CommandPolicy::CAPTURE,
+                Some(MeetingCommand::Reprocess(_)) => CommandPolicy::REPROCESS,
+                Some(
+                    MeetingCommand::List(_) | MeetingCommand::Show(_) | MeetingCommand::Delete(_),
+                ) => CommandPolicy::WATCHED,
+            },
+            Self::Retry(args) if args.list || args.drop => CommandPolicy::WATCHED,
+            Self::Retry(_) => CommandPolicy::REPROCESS,
+            Self::Ask(_) => CommandPolicy {
+                runs_model_pass: false,
+                ..CommandPolicy::CAPTURE
+            },
+            Self::Add(_)
+            | Self::Note(_)
+            | Self::Done(_)
+            | Self::Undo(_)
+            | Self::Today(_)
+            | Self::Triage(_) => CommandPolicy::WATCHED,
+            // `toggle` only starts and stops the worker; the worker sends the text.
+            Self::Toggle(_) => CommandPolicy {
+                runs_model_pass: true,
+                ..CommandPolicy::PLAIN
+            },
+            Self::CaptureWorker(_) => CommandPolicy {
+                signals: Signals::Default,
+                asks_about_repository_text: false,
+                detached: true,
+                ..CommandPolicy::CAPTURE
+            },
+            Self::Status(args) => CommandPolicy {
+                prints_config_warnings: !args.oneline,
+                ..CommandPolicy::PLAIN
+            },
+            Self::Doctor(_) => CommandPolicy {
+                prints_config_warnings: false,
+                ..CommandPolicy::WATCHED
+            },
+            Self::Mcp(_) => CommandPolicy {
+                signals: Signals::Shutdown,
+                ..CommandPolicy::PLAIN
+            },
+            Self::Findings(_)
+            | Self::Digest(_)
+            | Self::Perf(_)
+            | Self::Context(_)
+            | Self::Install(_) => CommandPolicy::PLAIN,
+        }
+    }
+}
+
 #[derive(Debug, Args, Default)]
 pub struct RecordArgs {
     /// Transcribe an existing audio file (any format your ASR server accepts) instead of
@@ -1026,25 +1179,6 @@ impl Cli {
         Ok(cli)
     }
 
-    /// Whether the command runs the LLM pass that structures a capture or summarizes a meeting,
-    /// the only one `-i/--instructions` and `--allow-fallback` affect.
-    fn runs_model_pass(&self) -> bool {
-        match &self.command {
-            None
-            | Some(
-                Command::Record(_)
-                | Command::Text(_)
-                | Command::Toggle(_)
-                | Command::CaptureWorker(_),
-            ) => true,
-            Some(Command::Meeting(args)) => {
-                matches!(args.action, None | Some(MeetingCommand::Reprocess(_)))
-            }
-            Some(Command::Retry(args)) => !args.list && !args.drop,
-            Some(_) => false,
-        }
-    }
-
     /// A flag that would be accepted and then silently ignored (or that contradicts another),
     /// described for the user, or `None`. Covers what clap's own `conflicts_with` cannot
     /// express: flags of the top-level command or of `meeting` combined with a subcommand, and
@@ -1082,7 +1216,7 @@ impl Cli {
             }
         }
 
-        if !self.runs_model_pass() {
+        if !self.policy().runs_model_pass {
             let shown = match &self.command {
                 Some(Command::Retry(args)) if args.list => "retry --list".to_string(),
                 Some(Command::Retry(_)) => "retry --drop".to_string(),
@@ -1143,21 +1277,9 @@ impl Cli {
 }
 
 impl Cli {
-    /// Whether this command sends a repository's `.taskvoice.toml` text (`instructions`,
-    /// `vocabulary`) to a model, so its approval matters: captures, questions, retries, meetings
-    /// and the hotkey worker. `toggle` itself only starts and stops the worker.
-    pub(crate) fn sends_repository_text(&self) -> bool {
-        match &self.command {
-            None
-            | Some(
-                Command::Record(_) | Command::Text(_) | Command::Ask(_) | Command::CaptureWorker(_),
-            ) => true,
-            Some(Command::Meeting(args)) => {
-                matches!(args.action, None | Some(MeetingCommand::Reprocess(_)))
-            }
-            Some(Command::Retry(args)) => !args.list && !args.drop,
-            Some(_) => false,
-        }
+    /// The policy of the command given, see [`Command::policy`].
+    pub(crate) fn policy(&self) -> CommandPolicy {
+        CommandPolicy::of(self.command.as_ref())
     }
 }
 

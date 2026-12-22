@@ -21,7 +21,7 @@ use serde_json::json;
 
 use crate::application::ConfirmationRequired;
 use crate::application::editor::split_editor_command;
-use crate::cli::{Cli, Command, ConfigCommand, TrustArgs};
+use crate::cli::{Cli, ConfigCommand, TrustArgs};
 use crate::config::{
     CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
     check_setting_name, clear_keys_of_moved_servers, default_config_path, display_path,
@@ -646,12 +646,12 @@ pub(crate) fn confirm_repository_text(
     state: &Path,
     ui: UiContext,
 ) -> anyhow::Result<()> {
-    let asks = match &cli.command {
-        None | Some(Command::Record(_) | Command::Text(_) | Command::Ask(_)) => true,
-        Some(Command::Meeting(args)) => args.action.is_none(),
-        _ => false,
-    };
-    if !asks || !cfg.behavior.auto_detect_repo || !ui.can_prompt || cli.yes || cli.json {
+    if !cli.policy().asks_about_repository_text
+        || !cfg.behavior.auto_detect_repo
+        || !ui.can_prompt
+        || cli.yes
+        || cli.json
+    {
         return Ok(());
     }
     // Most folders have no settings file at all: skip the `git` call for them.
@@ -702,7 +702,7 @@ pub(crate) fn report_withheld_repository_text(cli: &Cli, state: &Path, ui: UiCon
     if withheld.is_empty() {
         return;
     }
-    if matches!(cli.command, Some(Command::CaptureWorker(_))) {
+    if cli.policy().detached {
         let log = worker_log::WorkerLog::new(state);
         for trust in &withheld {
             log.info(&withheld_notice(trust));
