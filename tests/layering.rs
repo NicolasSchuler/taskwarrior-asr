@@ -39,17 +39,10 @@ const ALLOWED_CYCLES: &[(&[&str], &str)] = &[
          splitting the error would change what callers match on",
     ),
     (
-        &[
-            "application",
-            "doctor",
-            "meeting",
-            "perf::presentation",
-            "settings",
-            "ui",
-        ],
-        "ui/views.rs renders doctor rows (ui -> doctor; package 2f moves them next to their \
-         owner, ARCH-4); application locks meeting sessions when it commits or drops a meeting's \
-         items; doctor quotes paths with settings::shell_arg",
+        &["application", "meeting"],
+        "meeting runs its Review, workspace prefetch and commit through application, and \
+         application locks a meeting's session when it commits or drops that meeting's items \
+         (application::commit, application::retry)",
     ),
 ];
 

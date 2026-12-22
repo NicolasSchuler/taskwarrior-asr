@@ -5,7 +5,8 @@
 //!
 //! Functions here only build lines of text from their arguments; they do not read input, run
 //! Taskwarrior or write to a stream, which is what keeps them unit-testable. Every piece of text
-//! that came from speech, the LLM or Taskwarrior is passed through [`sanitize_display_text`]
+//! that came from speech, the LLM or Taskwarrior is passed through
+//! [`sanitize_display_text`](crate::ui::sanitize_display_text)
 //! before it is placed in a line, and interactive frames are laid out to fit the `width` they
 //! are given so the [`InlineRenderer`](crate::ui::renderer::InlineRenderer) row accounting stays
 //! correct.
@@ -35,13 +36,15 @@ pub use lists::{
 pub use review::{
     ReviewViewState, render_review_selection, resolve_review_targets, review_visible_cards,
 };
+#[cfg(test)]
+pub(crate) use text::display_width;
 pub(crate) use text::{highlight_matches, spinner_glyph, truncate_chars, wrap_words};
 
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
 
-use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::ui::UiContext;
 
 /// What a frame is drawn for: the time that relative dates (`due:Tomorrow`, `3d stale`) count
 /// from, the columns the frame must fit, and whether it may use colour and animations. Build one
@@ -100,84 +103,4 @@ impl<'a> Progress<'a> {
             elapsed: Duration::ZERO,
         }
     }
-}
-
-// Keep the view names available for callers while Doctor owns the data and its wire format.
-pub use crate::doctor::CheckStatus;
-
-/// Original public input format for `render_doctor_frame`.
-#[derive(Debug, Clone)]
-#[cfg(test)]
-pub struct DoctorRow {
-    pub label: String,
-    pub status: CheckStatus,
-    pub detail: String,
-}
-
-/// Columns before a doctor row's detail: indent, icon, space, 18-column label, two spaces.
-const DOCTOR_DETAIL_COLUMN: usize = 24;
-
-/// Render the animated `taskvoice doctor` checklist frame. Details longer than the space left in
-/// `width` columns wrap at word boundaries, continuing under the detail column.
-#[cfg(test)]
-pub fn render_doctor_frame(
-    rows: &[DoctorRow],
-    tick: usize,
-    color: bool,
-    animations: bool,
-    width: usize,
-) -> Vec<String> {
-    let checks: Vec<_> = rows
-        .iter()
-        .map(|row| crate::doctor::DoctorCheckResult::new(&row.label, row.status, &row.detail))
-        .collect();
-    render_doctor_checks(&checks, tick, color, animations, width)
-}
-
-/// Live checks and the final checklist read the same typed rows as JSON. Each row shows its
-/// summary: the detail without the advice that `doctor` lists under "Next steps".
-pub(crate) fn render_doctor_checks(
-    rows: &[crate::doctor::DoctorCheckResult],
-    tick: usize,
-    color: bool,
-    animations: bool,
-    width: usize,
-) -> Vec<String> {
-    let mut lines = Vec::with_capacity(rows.len() + 2);
-    lines.push(style::cyan_bold(color, "◆ taskvoice doctor"));
-    lines.push(String::new());
-
-    for row in rows {
-        let icon = match row.status {
-            CheckStatus::Pending => style::dim(color, "○"),
-            CheckStatus::Running => style::cyan_bold(color, spinner_glyph(tick, animations)),
-            CheckStatus::Pass => style::green(color, "✓"),
-            CheckStatus::Warn => style::amber(color, "⚠"),
-            CheckStatus::Fail => style::red(color, "✗"),
-            CheckStatus::Skip => style::muted(color, "○"),
-        };
-        let label = format!("{:<18}", row.name);
-        let paint = |text: &str| match row.status {
-            CheckStatus::Fail => style::red(color, text),
-            CheckStatus::Warn => style::amber(color, text),
-            CheckStatus::Pass | CheckStatus::Skip => style::muted(color, text),
-            _ => style::dim(color, text),
-        };
-        let detail_width = width.saturating_sub(DOCTOR_DETAIL_COLUMN).max(16);
-        let wrapped = wrap_words(&sanitize_display_text(&row.summary), detail_width);
-        let mut wrapped = wrapped.iter();
-        lines.push(format!(
-            "  {icon} {}  {}",
-            style::white_bold(color, &label),
-            paint(wrapped.next().map(String::as_str).unwrap_or_default())
-        ));
-        for continuation in wrapped {
-            lines.push(format!(
-                "{}{}",
-                " ".repeat(DOCTOR_DETAIL_COLUMN),
-                paint(continuation)
-            ));
-        }
-    }
-    lines
 }

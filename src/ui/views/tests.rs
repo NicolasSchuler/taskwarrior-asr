@@ -15,6 +15,7 @@ use crate::taskwarrior::{TwAnnotation, TwTask};
 use crate::text::search::SearchQuery;
 use crate::text::strip_ansi;
 use crate::ui::renderer::SelectionFrame;
+use crate::ui::style;
 use crate::ui::waveform::WaveformMeter;
 
 #[test]
@@ -256,7 +257,7 @@ fn markdown_answer_handles_unmatched_delimiters_safely() {
 }
 
 #[test]
-fn findings_table_today_triage_digest_and_doctor_views_render_cleanly() {
+fn findings_table_today_triage_and_digest_views_render_cleanly() {
     assert_eq!(
         render_findings_table(&[], "my-repo", "note", false, false, None, false),
         "No logged +note entries found in my-repo."
@@ -347,21 +348,6 @@ fn findings_table_today_triage_digest_and_doctor_views_render_cleanly() {
     assert!(digest.contains("# Digest — paper (last 7d)"));
     assert!(digest.contains("Good progress on ablation runs."));
     assert!(digest.contains("git: main@abc1234"));
-
-    let doc = render_doctor_frame(
-        &[DoctorRow {
-            label: "ASR endpoint".into(),
-            status: CheckStatus::Running,
-            detail: "probing…".into(),
-        }],
-        0,
-        false,
-        false,
-        80,
-    )
-    .join("\n");
-    assert!(doc.contains("taskvoice doctor"));
-    assert!(doc.contains("ASR endpoint"));
 
     assert_eq!(responsive_waveform_width(50), 12);
     assert_eq!(responsive_waveform_width(120), 36);
@@ -907,7 +893,7 @@ fn status_line_severity_shows_without_colour() {
 }
 
 #[test]
-fn doctor_details_wrap_at_words_under_the_detail_column() {
+fn wrap_words_breaks_between_words_and_after_slashes() {
     assert_eq!(wrap_words("", 10), vec![String::new()]);
     assert_eq!(wrap_words("one two three", 7), vec!["one two", "three"]);
     assert_eq!(wrap_words("one  two", 20), vec!["one two"]);
@@ -923,41 +909,6 @@ fn doctor_details_wrap_at_words_under_the_detail_column() {
     // A word without a separator is still split where the line ends.
     assert_eq!(wrap_words("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
     assert_eq!(wrap_words("漢字漢字", 5), vec!["漢字", "漢字"]);
-
-    let detail = "set TASKVOICE_ASR_API_KEY or `asr.api_key_env` in the config file, then run taskvoice doctor again";
-    let frame = render_doctor_frame(
-        &[DoctorRow {
-            label: "ASR endpoint".into(),
-            status: CheckStatus::Fail,
-            detail: detail.into(),
-        }],
-        0,
-        false,
-        false,
-        60,
-    );
-    let rows = &frame[2..];
-    assert!(rows.len() > 1, "{frame:?}");
-    assert!(rows[0].starts_with("  ✗ ASR endpoint"), "{}", rows[0]);
-    for row in rows {
-        assert!(display_width(row) <= 60, "{row:?}");
-    }
-    for continuation in &rows[1..] {
-        assert!(continuation.starts_with(&" ".repeat(DOCTOR_DETAIL_COLUMN)));
-        assert!(!continuation[DOCTOR_DETAIL_COLUMN..].starts_with(' '));
-    }
-    let rejoined: Vec<&str> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            if i == 0 {
-                &r[DOCTOR_DETAIL_COLUMN + 2..]
-            } else {
-                r.trim()
-            }
-        })
-        .collect();
-    assert_eq!(rejoined.join(" "), detail);
 }
 
 #[test]
