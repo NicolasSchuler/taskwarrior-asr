@@ -83,6 +83,8 @@ taskvoice record -i "only deadlines"
 
 It is added after your standing instructions from the config file and the repository. [Custom instructions](configuration.md#custom-instructions) explains how they combine and lists every command that accepts `-i`.
 
+Descriptions stay in the language you spoke or typed. To write a repository's tasks in one language whatever you speak, set [`language`](projects.md#per-repository-settings) in its `.taskvoice.toml`, or ask for it in your instructions.
+
 ## The Review screen
 
 Review shows the transcript at the top, one card per proposed item, and the keys at the bottom. Read each card’s label to see what will change.

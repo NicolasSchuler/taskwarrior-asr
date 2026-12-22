@@ -98,6 +98,9 @@ pub struct WorkspaceSnapshot {
     pub existing_tags: Vec<String>,
     pub open_tasks: Vec<TwTask>,
     pub custom_instructions: Option<String>,
+    /// The language descriptions should be written in (`language` in `.taskvoice.toml`), sent as
+    /// `workspace.language`; `None` keeps them in the language of the input.
+    pub language: Option<String>,
 }
 
 impl Default for WorkspaceSnapshot {
@@ -113,6 +116,7 @@ impl Default for WorkspaceSnapshot {
             existing_tags: Vec::new(),
             open_tasks: Vec::new(),
             custom_instructions: None,
+            language: None,
         }
     }
 }

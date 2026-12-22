@@ -98,7 +98,8 @@ fn sha256_hex(text: &str) -> String {
 /// The system prompts fill in their kind lists from `ItemKind`. For today's kinds the result is
 /// byte for byte the text that was written out by hand before (these are the SHA-256 digests of
 /// that text), so servers that cache the prompt prefix and the model see no change. Changing a
-/// prompt on purpose means updating its digest here.
+/// prompt on purpose means updating its digest here: the current digests include the rule that
+/// keeps descriptions in the language of the input (FEAT-25).
 #[test]
 fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
@@ -116,11 +117,11 @@ fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     }
     assert_eq!(
         sha256_hex(&STATIC_STRUCTURING_SYSTEM_PROMPT),
-        "be18c07a82ce6ad2ad99bd6e79f638dcdc7f4e6665c0e3dad8c32fe873a0e46e"
+        "48b76fc86b7762b916244b1b39098824cf90d424e6dedf62cf70890ab6cf5d76"
     );
     assert_eq!(
         sha256_hex(&STATIC_MEETING_SYSTEM_PROMPT),
-        "1345095dd89f77d1870374f4700e9de6b7340a0993e82aa1a677d09e34dd9ac9"
+        "23ede0df4f07456cb92a4349db01d917458318a8d8dca51166cdd1665bca988a"
     );
 }
 
@@ -1241,6 +1242,33 @@ fn custom_instructions_included_in_structuring_and_meeting_prompts_only_when_set
             "Custom instructions:\nFocus on GPU memory regressions\n\nMeeting transcript:"
         )
     );
+}
+
+/// Descriptions stay in the language of the input; a repository's `language` names another one
+/// and reaches the model only as `workspace.language`.
+#[test]
+fn the_language_rule_is_static_and_the_repository_language_is_data() {
+    use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
+    assert!(STATIC_STRUCTURING_SYSTEM_PROMPT.contains(
+        "Write each description in the language of the utterance; do not translate it unless \
+         workspace.language or the custom instructions name another language."
+    ));
+    assert!(STATIC_MEETING_SYSTEM_PROMPT.contains("in the language of the transcript"));
+
+    let plain = LlmClient::build_structuring_user_prompt("Folien vorbereiten", &Default::default());
+    assert!(!plain.contains("\"language\""), "{plain}");
+    let german = WorkspaceSnapshot {
+        language: Some("de".into()),
+        ..Default::default()
+    };
+    let prompt = LlmClient::build_structuring_user_prompt("prepare the slides", &german);
+    assert!(prompt.contains("\"language\":\"de\""), "{prompt}");
+    let meeting = LlmClient::build_meeting_user_prompt(
+        "Alice: let's ship",
+        &MeetingAnalysisContext::default(),
+        &german,
+    );
+    assert!(meeting.contains("\"language\":\"de\""), "{meeting}");
 }
 
 #[test]

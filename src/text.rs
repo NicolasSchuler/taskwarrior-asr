@@ -33,7 +33,9 @@ pub fn rank_relevant_tasks<'a>(
     scored.into_iter().take(limit).map(|(_, _, t)| t).collect()
 }
 
-/// Distinct words in first-seen order, with ASCII case folded and short or common tokens skipped.
+/// Distinct words in first-seen order, lowercased (Unicode-aware, so `Über` and `über` are the
+/// same word), with words shorter than three characters and common words skipped: the English
+/// list below plus [`MULTILINGUAL_FUNCTION_WORDS`].
 pub fn tokenize_lower(text: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "with", "that", "this", "from", "have", "into", "about", "need",
@@ -41,13 +43,44 @@ pub fn tokenize_lower(text: &str) -> Vec<String> {
     ];
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let folded = text.to_ascii_lowercase();
+    let folded = text.to_lowercase();
     for word in folded.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
-        if word.len() >= 3 && !STOP.contains(&word) && seen.insert(word) {
+        if word.chars().nth(2).is_some()
+            && !STOP.contains(&word)
+            && !is_function_word(word)
+            && seen.insert(word)
+        {
             out.push(word.to_owned());
         }
     }
     out
+}
+
+/// German, French and Spanish articles, pronouns, prepositions, conjunctions and auxiliaries,
+/// lowercase. Like the English stop words they say nothing about which task is meant, so keyword
+/// ranking and `done` ignore them (a query made only of such words still uses them).
+const MULTILINGUAL_FUNCTION_WORDS: &[&str] = &[
+    // German
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines",
+    "und", "oder", "aber", "mit", "für", "von", "auf", "aus", "bei", "nach", "noch", "nicht",
+    "ist", "sind", "war", "wird", "werden", "wurde", "dass", "wie", "was", "wenn", "dann", "auch",
+    "nur", "schon", "sich", "sie", "ich", "wir", "ihr", "zum", "zur", "über", "unter", "haben",
+    "hat", "hatte", "kann", "muss", "soll", "sollte", "diese", "dieser", "dieses", "mehr", "im",
+    "am", "zu", "um", "es", "er", "an", "in", // French
+    "le", "la", "les", "un", "une", "des", "du", "au", "aux", "et", "ou", "mais", "pour", "avec",
+    "dans", "sur", "par", "pas", "que", "qui", "quoi", "ce", "cette", "ces", "son", "sa", "ses",
+    "nous", "vous", "ils", "elle", "elles", "est", "sont", "être", "avoir", "fait", "faire",
+    "plus", "très", "aussi", "comme", "entre", "sans", "sous", "leur", "de", "en",
+    // Spanish
+    "el", "los", "las", "una", "unos", "unas", "del", "por", "para", "con", "sin", "qué", "como",
+    "pero", "más", "este", "esta", "esto", "estos", "estas", "ese", "esa", "está", "están", "ser",
+    "hay", "sobre", "cuando", "donde", "también", "muy", "todo", "todos", "hacer", "tiene", "lo",
+    "se", "y", "o",
+];
+
+/// Whether `folded` (already lowercase) is one of [`MULTILINGUAL_FUNCTION_WORDS`].
+pub(crate) fn is_function_word(folded: &str) -> bool {
+    MULTILINGUAL_FUNCTION_WORDS.contains(&folded)
 }
 
 /// Strip ANSI CSI and OSC escape sequences so display width calculations are exact.
@@ -89,6 +122,43 @@ pub fn strip_ansi(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn german_french_and_spanish_words_are_lowercased_and_function_words_skipped() {
+        assert_eq!(
+            tokenize_lower("Überprüfe die Ergebnisse für das ÜBERSETZUNGSMODELL"),
+            ["überprüfe", "ergebnisse", "übersetzungsmodell"]
+        );
+        assert_eq!(
+            tokenize_lower("Vérifier les RÉSULTATS avec le tokenizer"),
+            ["vérifier", "résultats", "tokenizer"]
+        );
+        assert_eq!(
+            tokenize_lower("Revisar los resultados para el modelo también"),
+            ["revisar", "resultados", "modelo"]
+        );
+        // Three characters, not three bytes: `äh` is two.
+        assert_eq!(tokenize_lower("äh GPU"), ["gpu"]);
+    }
+
+    #[test]
+    fn related_tasks_match_across_letter_case_outside_ascii() {
+        let tasks: Vec<TwTask> = ["Fix the build", "ÜBERSETZUNG prüfen"]
+            .iter()
+            .enumerate()
+            .map(|(index, description)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": index + 1,
+                    "uuid": format!("00000000-0000-4000-8000-{index:012}"),
+                    "description": description,
+                    "status": "pending",
+                }))
+                .unwrap()
+            })
+            .collect();
+        let ranked = rank_relevant_tasks(&tasks, "die Übersetzung", 1);
+        assert_eq!(ranked[0].description, "ÜBERSETZUNG prüfen");
+    }
 
     #[test]
     fn tokens_preserve_order_and_distinct_hyphenated_names() {

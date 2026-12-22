@@ -320,8 +320,9 @@ pub struct TaskMatch<'a> {
     score: f64,
 }
 
-/// Words too common to tell tasks apart. They neither select nor reject a task, unless the
-/// query has nothing else.
+/// English words too common to tell tasks apart (German, French and Spanish ones are in
+/// `super::is_function_word`). They neither select nor reject a task, unless the query has
+/// nothing else.
 const COMMON_WORDS: &[&str] = &[
     "a", "an", "and", "at", "for", "from", "in", "into", "is", "it", "my", "of", "on", "or", "our",
     "the", "this", "that", "to", "with",
@@ -335,7 +336,10 @@ pub fn rank_task_matches<'a>(tasks: &'a [TwTask], query: &SearchQuery) -> Vec<Ta
     let mut distinctive: Vec<&Term> = query
         .terms
         .iter()
-        .filter(|t| !COMMON_WORDS.contains(&t.text.to_lowercase().as_str()))
+        .filter(|t| {
+            let folded = t.text.to_lowercase();
+            !COMMON_WORDS.contains(&folded.as_str()) && !super::is_function_word(&folded)
+        })
         .collect();
     if distinctive.is_empty() {
         distinctive = query.terms.iter().collect();
@@ -594,6 +598,16 @@ mod tests {
         let ranked = rank_task_matches(&tasks, &q("the rope"));
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].task.id, Some(3));
+        assert_eq!(ranked[0].strength, MatchStrength::Strong);
+
+        // So do German, French and Spanish ones: `die` is in neither task here.
+        let german = vec![
+            task(7, "Folien für das Treffen"),
+            task(8, "Rechnung senden"),
+        ];
+        let ranked = rank_task_matches(&german, &q("die Rechnung"));
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].task.id, Some(8));
         assert_eq!(ranked[0].strength, MatchStrength::Strong);
 
         // An exact phrase outranks the same words apart.

@@ -74,6 +74,12 @@ pub struct RepoConfig {
     /// LLM instructions for this repository, added after the global `llm.instructions`, once
     /// approved.
     pub instructions: Option<String>,
+    /// Language tag (`en`, `de`, `pt-BR`) that task descriptions and meeting notes captured in
+    /// this repository are written in, whatever language was spoken or typed. Unset keeps them
+    /// in the language of the input. Applies without approval, like `project` and `tags`: it must
+    /// be a language tag ([`language_tag`]), so it cannot carry instructions; anything else is
+    /// ignored with a warning.
+    pub language: Option<String>,
 }
 
 impl RepoConfig {
@@ -88,6 +94,7 @@ impl RepoConfig {
             sync_markdown: Some("TASKS.md".into()),
             meetings_dir: Some("meetings".into()),
             instructions: Some("only deadlines".into()),
+            language: Some("en".into()),
         }
     }
 
@@ -182,6 +189,9 @@ pub struct ResolvedContext {
     /// instructions are merged in by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The repository's `language`, when it is a valid language tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     pub finding_tag: String,
     /// Absolute `sync_markdown` path, already confined to the repository.
     pub sync_markdown: Option<PathBuf>,
@@ -414,6 +424,29 @@ pub fn read_last_repo(state_dir: &Path) -> Option<LastRepoRecord> {
         });
     }
     None
+}
+
+/// `raw` as a language tag in the shape of BCP 47 (a primary language of two or three letters,
+/// then up to three subtags of two to eight letters or digits, separated by `-` or `_`), or
+/// `None`. The primary language is lowercased; nothing else changes. Keeping the shape this
+/// narrow is what lets `.taskvoice.toml`'s `language` reach the model without approval.
+pub(crate) fn language_tag(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let mut parts = raw.split(['-', '_']);
+    let primary = parts.next()?;
+    let primary_ok =
+        (2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_alphabetic());
+    let mut subtags = 0;
+    for part in parts {
+        subtags += 1;
+        if subtags > 3
+            || !(2..=8).contains(&part.len())
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+    }
+    primary_ok.then(|| format!("{}{}", primary.to_ascii_lowercase(), &raw[primary.len()..]))
 }
 
 /// Merge and deduplicate global + per-repo technical vocabulary terms (case-insensitive dedupe,
@@ -675,6 +708,20 @@ pub(crate) fn resolve_context_using(
         repo_cfg.instructions.as_deref(),
     ]);
 
+    let language = repo_cfg
+        .language
+        .as_deref()
+        .filter(|raw| !raw.trim().is_empty())
+        .and_then(|raw| {
+            let tag = language_tag(raw);
+            if tag.is_none() && warning.is_none() {
+                warning = Some(format!(
+                    "ignoring `language` in {REPO_SETTINGS_FILE}: expected a language tag such as `en`, `de` or `pt-BR`"
+                ));
+            }
+            tag
+        });
+
     let finding_tag = repo_cfg
         .finding_tag
         .as_deref()
@@ -762,6 +809,7 @@ pub(crate) fn resolve_context_using(
         default_tags,
         vocabulary,
         instructions,
+        language,
         finding_tag,
         sync_markdown,
         meetings_dir,

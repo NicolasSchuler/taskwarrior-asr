@@ -262,18 +262,18 @@ fn match_score(task: &TwTask, query_tokens: &[String]) -> usize {
     if query_tokens.is_empty() {
         return 0;
     }
-    let mut hay = task.description.to_ascii_lowercase();
+    let mut hay = task.description.to_lowercase();
     if let Some(project) = &task.project {
         hay.push(' ');
-        hay.push_str(&project.to_ascii_lowercase());
+        hay.push_str(&project.to_lowercase());
     }
     for tag in &task.tags {
         hay.push(' ');
-        hay.push_str(&tag.to_ascii_lowercase());
+        hay.push_str(&tag.to_lowercase());
     }
     for ann in &task.annotations {
         hay.push(' ');
-        hay.push_str(&ann.description.to_ascii_lowercase());
+        hay.push_str(&ann.description.to_lowercase());
     }
     query_tokens
         .iter()
