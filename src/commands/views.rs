@@ -687,57 +687,41 @@ impl Screen<'_> {
         renderer.render_selection(&frame)
     }
 
-    /// The `?` overlay: every key this screen takes.
+    /// The `?` overlay: every key this screen takes, in words short enough to fit a small
+    /// terminal.
     fn help(&self, width: usize) -> Vec<String> {
         let triage = self.view.is_triage();
         let moves = if triage {
             vec![
-                ("Enter or n", "Keep the task as it is and show the next one"),
-                ("↓ or j", "Show the next task (keeps this one)"),
-                ("↑ or k", "Go back to the previous task"),
+                ("Enter, n", "Keep it, show the next"),
+                ("↓ or j", "Next task"),
+                ("↑ or k", "Previous task"),
             ]
         } else {
             vec![
-                ("↑/↓ or k/j", "Select a task"),
-                ("Enter", "Show or hide its notes and details"),
+                ("↑/↓ k/j", "Select a task"),
+                ("Enter", "Show or hide details"),
             ]
         };
         let start = if self.writes.single_active {
-            "Start or stop it; starting stops the other active tasks"
+            "Start (stops the others) or stop"
         } else {
-            "Start or stop it"
+            "Start or stop"
         };
         let change = vec![
-            ("d", "Complete it"),
+            ("d", "Done"),
             ("s", start),
-            ("w", "Hide it for 7 days (an active task is stopped)"),
-            ("W", "Hide it for 30 days"),
-            ("p", "Cycle the priority: high, medium, low, none"),
-            ("a", "Add a note (Enter saves, Esc cancels)"),
-            ("e", "Change its title (Enter saves, Esc cancels)"),
-            ("x", "Delete it: y confirms, any other key keeps it"),
+            ("w", "Wait 7 days (stops it)"),
+            ("W", "Wait 30 days"),
+            ("p", "Priority: H, M, L, none"),
+            ("a", "Add a note"),
+            ("e", "Edit the title"),
+            ("x", "Delete (y confirms)"),
         ];
-        let leave = vec![
-            ("u", "Undo this screen's last change, then the one before"),
-            ("Esc or q", "Leave"),
-        ];
+        let leave = vec![("u", "Undo this screen's last change"), ("Esc, q", "Leave")];
         let groups = [
-            HelpGroup::new(
-                if triage {
-                    "Go through the tasks"
-                } else {
-                    "Move"
-                },
-                moves,
-            ),
-            HelpGroup::new(
-                if triage {
-                    "Change this task"
-                } else {
-                    "Change the selected task"
-                },
-                change,
-            ),
+            HelpGroup::new("Move", moves),
+            HelpGroup::new("Change the task", change),
             HelpGroup::new("Undo or leave", leave),
         ];
         let title = if triage { "Triage" } else { "Today" };
