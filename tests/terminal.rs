@@ -394,8 +394,8 @@ fn termination_at_plain_review_preserves_the_saved_capture() {
     )
     .unwrap();
     let mut term = Terminal::launch(env.cmd().args(["--plain", "retry"]));
-    term.wait_until("Proposed 1 item:");
-    term.wait_until("Commit?");
+    let frame = term.wait_until("Commit?");
+    assert!(frame.contains("Proposed 1 item:"), "{frame}");
     // SAFETY: signal only our unreaped child.
     assert_eq!(
         unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) },
