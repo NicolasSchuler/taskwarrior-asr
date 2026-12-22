@@ -313,7 +313,7 @@ fn is_ctrl_c(key: &KeyEvent) -> bool {
         && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
-/// The keys of both screens (D1): `↑/↓` or `k/j` move, `g`/`G` or Home/End go to the first and
+/// The keys of both screens: `↑/↓` or `k/j` move, `g`/`G` or Home/End go to the first and
 /// last task, Enter is the main action (details in
 /// Today, keep in Triage, where `n` keeps too), `Esc`/`q` leave, `?` help, `u` undo, `d` done,
 /// `a` note, `e` edit, `p` priority, `s` start/stop, `w`/`W` wait 7 or 30 days and `x` delete

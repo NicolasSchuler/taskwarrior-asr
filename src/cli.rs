@@ -1874,7 +1874,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
 ];
 
 /// Every global option, by argument ID. A command's help lists only those its entry in
-/// [`GLOBALS_SHOWN`] names; the others are still accepted where they were (D9), only not listed.
+/// [`GLOBALS_SHOWN`] names; the others are still accepted where they were, only not listed.
 const GLOBAL_OPTIONS: &[&str] = &[
     "yes",
     "plain",
