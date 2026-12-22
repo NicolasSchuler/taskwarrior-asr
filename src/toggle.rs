@@ -298,7 +298,13 @@ pub fn run_toggle(
     if lock_file.exists()
         && let Ok(Some(stale_lock)) = try_acquire_exclusive_lock(&lock_file)
     {
-        stale_lock.clear_payload();
+        // A record left in a free lock could be taken for the next worker's before it publishes.
+        stale_lock.clear_payload().with_context(|| {
+            format!(
+                "could not clear the stale capture record in {}",
+                lock_file.display()
+            )
+        })?;
     }
     if let PidState::Stale(stale) = inspect_pid_file(&pid_file, |_| false) {
         recovered_stale_pid = Some(stale.pid);
@@ -405,7 +411,9 @@ fn wait_for_startup(
         .wait()
         .with_context(|| format!("could not reap worker {pid}"))?;
     if let Some(slot) = try_acquire_exclusive_lock(&lock_file)? {
-        slot.clear_payload();
+        // The startup error is what this press reports; a record left in the free lock is
+        // cleared by the next press before it starts a worker.
+        let _ = slot.clear_payload();
         remove_pid_file_if_matches(&pid_file, pid);
     }
     Err(error)
@@ -540,24 +548,48 @@ pub(crate) fn capture_worker_command(
 /// can stop it. Dropping it removes the PID file (while it is still this worker's) and then
 /// releases the lock, so a successor's PID file is never removed.
 pub(crate) struct CaptureSlot {
+    lock_path: PathBuf,
     pid_path: PathBuf,
     pid: u32,
-    _lock: LockGuard,
+    released: bool,
+    lock: LockGuard,
 }
 
 impl CaptureSlot {
-    /// Rewrite the published record (project resolved, microphone open).
-    pub(crate) fn update(&self, rec: &CapturePidRecord) -> std::io::Result<()> {
+    /// Rewrite the published record (project resolved, microphone open) in `capture.lock` and the
+    /// PID file. Both are attempted; the first failure is returned.
+    pub(crate) fn update(&self, rec: &CapturePidRecord) -> anyhow::Result<()> {
         let payload = serde_json::to_vec_pretty(rec)?;
-        let _ = self._lock.write_payload(&payload);
-        write_pid_file(&self.pid_path, rec)
+        let in_lock = self
+            .lock
+            .write_payload(&payload)
+            .with_context(|| format!("could not update {}", self.lock_path.display()));
+        let in_pid_file = write_pid_file(&self.pid_path, rec)
+            .with_context(|| format!("could not update {}", self.pid_path.display()));
+        in_lock.and(in_pid_file)
+    }
+
+    /// Give the slot up as dropping it does, reporting a record that could not be cleared from
+    /// `capture.lock`. The lock is released either way, and the next `toggle` clears such a
+    /// record before it starts a worker.
+    pub(crate) fn release(mut self) -> std::io::Result<()> {
+        self.unpublish()
+    }
+
+    fn unpublish(&mut self) -> std::io::Result<()> {
+        if std::mem::replace(&mut self.released, true) {
+            return Ok(());
+        }
+        let cleared = self.lock.clear_payload();
+        remove_pid_file_if_matches(&self.pid_path, self.pid);
+        cleared
     }
 }
 
 impl Drop for CaptureSlot {
     fn drop(&mut self) {
-        self._lock.clear_payload();
-        remove_pid_file_if_matches(&self.pid_path, self.pid);
+        // Only early exits get here unreleased, with nowhere to report; see `release`.
+        let _ = self.unpublish();
     }
 }
 
@@ -582,7 +614,8 @@ pub(crate) fn claim_capture_slot(
         )
     })?;
     if let Err(err) = write_pid_file(pid_path, rec) {
-        lock.clear_payload();
+        // The PID file error is the one to report; the next `toggle` clears a record left behind.
+        let _ = lock.clear_payload();
         return Err(err).with_context(|| {
             format!(
                 "could not publish the worker PID in {}, so `taskvoice toggle` could not stop the recording",
@@ -591,9 +624,11 @@ pub(crate) fn claim_capture_slot(
         });
     }
     Ok(Some(CaptureSlot {
+        lock_path: lock_path.to_path_buf(),
         pid_path: pid_path.to_path_buf(),
         pid: rec.pid,
-        _lock: lock,
+        released: false,
+        lock,
     }))
 }
 
@@ -771,10 +806,7 @@ async fn run_capture_worker_with(
     record.mic_open = true;
     if let Err(err) = slot.update(&record) {
         // The PID itself is already published, so the worker can still be stopped.
-        log.error(&format!(
-            "could not update the PID file {} ({err}); `toggle` may report the start late",
-            pid_path.display()
-        ));
+        log.error(&format!("{err:#}; `toggle` may report the start late"));
     }
 
     // Record until a stop signal, the length cap, or a lost microphone stream.
@@ -799,7 +831,12 @@ async fn run_capture_worker_with(
 
     // The PID file is removed while `capture.lock` is still held, then the lock is released, so
     // this exiting worker cannot unlink a successor's PID file.
-    drop(slot);
+    if let Err(err) = slot.release() {
+        log.error(&format!(
+            "could not clear the capture record in {} ({err}); the next `toggle` clears it",
+            lock_path.display()
+        ));
+    }
 
     let enc_t0 = Instant::now();
     let encoded = tokio::task::spawn_blocking(move || raw_audio.into_wav_result())
@@ -1785,6 +1822,46 @@ mod tests {
                 .is_none()
         );
         drop(slot);
+        assert!(!pid_path.exists());
+        assert!(!is_capture_lock_held(&lock_path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_record_that_cannot_be_rewritten_or_cleared_is_reported() {
+        let tmp = TempDir::new().unwrap();
+        let lock_path = default_lock_file(tmp.path());
+        let pid_path = default_pid_file(tmp.path());
+        let mut rec = pid_record(std::process::id());
+        drop(claim_capture_slot(&lock_path, &pid_path, &rec).unwrap());
+        // The lock is really held, but through a descriptor that cannot write its record.
+        let lock = crate::state::try_lock_read_only_for_tests(&lock_path)
+            .unwrap()
+            .unwrap();
+        write_pid_file(&pid_path, &rec).unwrap();
+        let slot = CaptureSlot {
+            lock_path: lock_path.clone(),
+            pid_path: pid_path.clone(),
+            pid: rec.pid,
+            released: false,
+            lock,
+        };
+
+        rec.mic_open = true;
+        let err = slot
+            .update(&rec)
+            .expect_err("the lock record was not written");
+        assert!(
+            format!("{err:#}").contains(&lock_path.display().to_string()),
+            "{err:#}"
+        );
+        // The PID file is still updated.
+        let PidState::Running(published) = inspect_pid_file(&pid_path, |_| true) else {
+            panic!("the PID file must stay published");
+        };
+        assert!(published.mic_open);
+
+        assert!(slot.release().is_err(), "the lock record was not cleared");
         assert!(!pid_path.exists());
         assert!(!is_capture_lock_held(&lock_path));
     }
