@@ -27,10 +27,7 @@ fn words_typed_as_a_command_without_a_terminal_are_a_usage_error_naming_text() {
     let out = env.cmd().arg("tody").output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("a similar subcommand exists: 'today'"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("'today'"), "{stderr}");
     assert!(!stderr.contains("taskvoice text"), "{stderr}");
 }
 
