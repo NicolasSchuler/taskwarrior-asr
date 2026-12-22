@@ -313,6 +313,23 @@ fn has_io_error(err: &reqwest::Error, matches: impl Fn(std::io::ErrorKind) -> bo
     false
 }
 
+/// `base_url`, a server's configured address such as `https://host/v1`, joined with an endpoint
+/// path such as `chat/completions`. A query in the address stays after the path
+/// (`https://host/openai?api-version=1` gives `https://host/openai/chat/completions?api-version=1`),
+/// and a fragment, which is never sent, goes. An address without either is joined as text.
+pub(crate) fn endpoint_url(base_url: &str, endpoint: &str) -> String {
+    let joined = |base: &str| format!("{}/{endpoint}", base.trim_end_matches('/'));
+    match reqwest::Url::parse(base_url) {
+        Ok(mut url) if url.query().is_some() || url.fragment().is_some() => {
+            let path = joined(url.path());
+            url.set_path(&path);
+            url.set_fragment(None);
+            url.into()
+        }
+        _ => joined(base_url),
+    }
+}
+
 /// Keep credentials, deployment paths and query parameters out of diagnostics.
 pub(crate) fn diagnostic_origin(url: &str) -> String {
     reqwest::Url::parse(url)
@@ -487,6 +504,23 @@ fn content_type(response: &reqwest::Response) -> String {
         .to_ascii_lowercase()
 }
 
+/// `req` with `key` as its one `Authorization`. reqwest turns a user name and password in the
+/// URL into Basic authentication when the request is built, and `bearer_auth` would add the key
+/// as a second header, which a server may ignore for the first: the configured key wins. A key
+/// that is not a valid header value goes through `bearer_auth`, which fails the request as
+/// before.
+fn with_bearer_key(req: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
+    match reqwest::header::HeaderValue::try_from(format!("Bearer {key}")) {
+        Ok(mut value) => {
+            value.set_sensitive(true);
+            let mut headers = HeaderMap::new();
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+            req.headers(headers)
+        }
+        Err(_) => req.bearer_auth(key),
+    }
+}
+
 /// Send one attempt of a request and classify the outcome: a successful status finishes with the
 /// response (its body unread); failures are final or transient as described on [`request`].
 async fn send_checked(
@@ -501,7 +535,7 @@ async fn send_checked(
         return Attempt::Finished(Err(RequestError::Invalid("could not construct request")));
     };
     if let Some(key) = api_key {
-        req = req.bearer_auth(key);
+        req = with_bearer_key(req, key);
     }
     let response = match req.timeout(remaining).send().await {
         Ok(response) => response,
@@ -573,6 +607,23 @@ pub(crate) mod tests {
         retry_after_cap: Duration::from_secs(2),
         min_time_for_retry: Duration::from_millis(50),
     };
+
+    #[test]
+    fn an_endpoint_goes_after_the_path_and_before_the_query() {
+        for (base, joined) in [
+            ("http://h:1/v1", "http://h:1/v1/models"),
+            ("http://h:1/v1/", "http://h:1/v1/models"),
+            (
+                "https://h/openai?api-version=1",
+                "https://h/openai/models?api-version=1",
+            ),
+            ("https://h/v1/?a=1&b=2#part", "https://h/v1/models?a=1&b=2"),
+            ("https://h?a=1", "https://h/models?a=1"),
+            ("https://u:p@h/v1", "https://u:p@h/v1/models"),
+        ] {
+            assert_eq!(endpoint_url(base, "models"), joined, "{base}");
+        }
+    }
 
     /// A port on this machine that refuses connections (see `tests/support/net.rs`).
     pub(crate) fn closed_local_port_url() -> String {

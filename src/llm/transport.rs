@@ -197,14 +197,11 @@ impl LlmClient {
     /// `GET {base_url}/models`, used only to open a connection early (see
     /// [`crate::providers::Providers::warm_up`]).
     pub(crate) fn models_url(&self) -> String {
-        format!("{}/models", self.config.base_url.trim_end_matches('/'))
+        crate::http::endpoint_url(&self.config.base_url, "models")
     }
 
     pub fn chat_url(&self) -> String {
-        format!(
-            "{}/chat/completions",
-            self.config.base_url.trim_end_matches('/')
-        )
+        crate::http::endpoint_url(&self.config.base_url, "chat/completions")
     }
 
     fn request_error(&self, err: RequestError, url: &str, deadline: Duration) -> LlmError {
@@ -231,7 +228,7 @@ impl LlmClient {
             },
             RequestError::Status { status: 404, .. } => LlmError::NotFound {
                 url,
-                model: self.config.model.clone(),
+                model: crate::config::shown_model(&self.config.model).to_string(),
             },
             RequestError::Status {
                 status,
@@ -576,7 +573,7 @@ impl LlmClient {
         if val.get("ok") == Some(&serde_json::Value::Bool(true)) {
             Ok(format!(
                 "reachable & JSON-compliant ({})",
-                self.config.model
+                crate::config::shown_model(&self.config.model)
             ))
         } else {
             Err(LlmError::InvalidSchema(
@@ -629,7 +626,7 @@ impl LlmClient {
 
     /// `POST {base_url}/embeddings`.
     fn embeddings_url(&self) -> String {
-        format!("{}/embeddings", self.config.base_url.trim_end_matches('/'))
+        crate::http::endpoint_url(&self.config.base_url, "embeddings")
     }
 
     /// One vector per input, in order, from `model` on the configured server
@@ -685,7 +682,7 @@ impl LlmClient {
         .map_err(|err| match self.request_error(err, &url, deadline) {
             LlmError::NotFound { url, .. } => LlmError::NotFound {
                 url,
-                model: model.to_string(),
+                model: crate::config::shown_model(model).to_string(),
             },
             other => other,
         })?;

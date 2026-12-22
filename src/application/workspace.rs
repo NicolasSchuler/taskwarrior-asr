@@ -30,6 +30,7 @@ pub fn emit_context_warning(ctx: &ResolvedContext, mode: OutputMode, ui: UiConte
     }
 }
 
+/// Refresh the repository's Markdown brief after a change, warning on stderr when it fails.
 pub fn sync_markdown_warn(
     ctx: &ResolvedContext,
     tw: &TaskwarriorClient,

@@ -410,7 +410,7 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
                 entry
             })
             .collect();
-        writeln!(out, "{}", serde_json::to_string_pretty(&entries)?)?;
+        writeln!(out, "{}", crate::text::to_json_pretty(&entries)?)?;
         return Ok(());
     }
     if captures.is_empty() {
@@ -577,7 +577,7 @@ fn drop_saved_capture(
         writeln!(
             out,
             "{}",
-            serde_json::to_string_pretty(&json!({
+            crate::text::to_json_pretty(&json!({
                 "dropped": capture.path(),
                 "kind": capture.kind_label(),
             }))?

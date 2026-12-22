@@ -40,8 +40,12 @@ struct Term {
 }
 
 impl Term {
+    /// `text` cleaned like the task text it is compared with ([`searchable_fields`]).
     fn new(text: &str) -> Option<Self> {
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = clean_task_text(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if text.is_empty() {
             return None;
         }

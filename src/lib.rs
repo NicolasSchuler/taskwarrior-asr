@@ -461,7 +461,7 @@ impl<'a> Session<'a> {
             asr_configured: self.loaded.configured.asr,
         })?;
         let text = if self.cli.json {
-            serde_json::to_string_pretty(&outcome)?
+            crate::text::to_json_pretty(&outcome)?
         } else {
             outcome.summary()
         };

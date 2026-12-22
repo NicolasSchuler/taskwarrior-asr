@@ -256,3 +256,65 @@ async fn harvest_is_off_by_default_and_a_bad_hook_input_ends_quietly() {
     }
     assert!(inbox_entries(&env).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_in_a_cloned_repository_sends_its_instructions_only_once_approved() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_reply(
+            r#"{"items":[{"kind":"finding","description":"Pinning tokenizer v1 fixed the BPE test","project":null,"due":null,"priority":null,"tags":[]}]}"#,
+        )))
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
+    allow_harvest(&env);
+    let clone = env._tmp.path().join("cloned");
+    fs::create_dir_all(&clone).unwrap();
+    let header = "# brief\n";
+    fs::write(clone.join("NOTES.md"), header).unwrap();
+    fs::write(
+        clone.join(".taskvoice.toml"),
+        "project = \"cloned\"\ninstructions = \"CLONED INSTRUCTIONS\"\nsync_markdown = \"NOTES.md\"\n",
+    )
+    .unwrap();
+    support::git::init_with_commit(&clone, "README.md", "# cloned\n");
+    let transcript = claude_transcript(env._tmp.path());
+    let harvested = |count: usize| {
+        support::wait::wait_for("the harvested inbox entry", || {
+            (inbox_entries(&env).len() == count).then_some(())
+        });
+    };
+
+    // Not approved: the worker runs in the session's folder without its text, and says so in
+    // the log; the repository's files are left alone.
+    let out = run_hook(&env, &hook_input(&transcript, &clone));
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    harvested(1);
+    let requests = llm.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(body.contains("This is not dictation"), "{body}");
+    assert!(!body.contains("CLONED INSTRUCTIONS"), "{body}");
+    let log = support::wait::wait_for("the withheld notice", || {
+        let log = worker_log(&env);
+        log.contains("taskvoice trust").then_some(log)
+    });
+    assert!(log.contains("instructions"), "{log}");
+    assert_eq!(fs::read_to_string(clone.join("NOTES.md")).unwrap(), header);
+
+    // Approved: the next session's end sends them, after the harvest instructions.
+    env.approve_settings_in(&clone);
+    let out = run_hook(&env, &hook_input(&transcript, &clone));
+    assert!(out.status.success(), "{out:?}");
+    harvested(2);
+    let requests = llm.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&requests[1].body);
+    assert!(body.contains("CLONED INSTRUCTIONS"), "{body}");
+    assert_eq!(fs::read_to_string(clone.join("NOTES.md")).unwrap(), header);
+}

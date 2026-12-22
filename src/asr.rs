@@ -262,14 +262,11 @@ impl AsrClient {
     }
 
     pub fn transcriptions_url(&self) -> String {
-        format!(
-            "{}/audio/transcriptions",
-            self.config.base_url.trim_end_matches('/')
-        )
+        crate::http::endpoint_url(&self.config.base_url, "audio/transcriptions")
     }
 
     pub(crate) fn models_url(&self) -> String {
-        format!("{}/models", self.config.base_url.trim_end_matches('/'))
+        crate::http::endpoint_url(&self.config.base_url, "models")
     }
 
     pub(crate) fn model(&self) -> &str {
@@ -521,7 +518,7 @@ impl AsrClient {
             },
             RequestError::Status { status: 404, .. } => AsrError::NotFound {
                 url,
-                model: self.config.model.clone(),
+                model: crate::config::shown_model(&self.config.model).to_string(),
             },
             RequestError::Status {
                 status,

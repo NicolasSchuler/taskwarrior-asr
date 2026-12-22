@@ -70,6 +70,27 @@ pub(crate) fn detach_from_terminal(cmd: &mut std::process::Command) {
     }
 }
 
+/// Whether `name` is one of taskvoice's own variables (`TASKVOICE_*`). Keys can be set that way
+/// (`TASKVOICE_LLM_API_KEY`), and the hotkey worker's carry a capture's instructions, so none of
+/// them goes to a program taskvoice runs ([`without_taskvoice_variables`]).
+pub(crate) fn is_taskvoice_variable(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"TASKVOICE_")
+}
+
+/// Leave every `TASKVOICE_*` variable of taskvoice's environment out of the one `cmd` inherits:
+/// for the programs taskvoice runs for the user (Taskwarrior and so its hooks, `asr.command`, the
+/// editor, the clipboard program). Variables set on `cmd` afterwards are passed as usual.
+pub(crate) fn without_taskvoice_variables(
+    cmd: &mut std::process::Command,
+) -> &mut std::process::Command {
+    for (name, _) in std::env::vars_os() {
+        if is_taskvoice_variable(&name) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
+}
+
 /// Ends a child's whole process group with `SIGKILL` when dropped, unless [`disarm`] was called:
 /// a command that times out, is cancelled or misbehaves is ended together with the processes it
 /// started. The child must have been spawned as the leader of its own group

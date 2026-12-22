@@ -108,11 +108,14 @@ meetings_dir = ".taskvoice/meetings"
         ..Default::default()
     };
 
-    // Until approved, the repository's vocabulary stays out; everything else applies.
+    // Until approved, the repository's vocabulary, brief and meeting folder stay out; everything
+    // else applies.
     let ctx = resolve_context(&cfg, &nested, &state, None, false, false);
     assert_eq!(ctx.project.as_deref(), Some("paper.icml26"));
     assert_eq!(ctx.default_tags, vec!["research", "gpu"]);
     assert_eq!(ctx.vocabulary, vec!["Taskwarrior", "flashattention"]);
+    assert_eq!((&ctx.sync_markdown, &ctx.meetings_dir), (&None, &None));
+    assert!(ctx.sync_markdown_unapproved);
     let trust = repo_trust(&repo, &state).unwrap().unwrap();
     decide(&state, &trust, TrustDecision::Approved).unwrap();
 
@@ -341,8 +344,18 @@ fn sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project() {
     .unwrap();
     let cfg = Config::default();
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+    let approve = || {
+        let trust = repo_trust(&repo, &state).unwrap().unwrap();
+        decide(&state, &trust, TrustDecision::Approved).unwrap();
+    };
 
+    // Until the repository's settings are approved, the brief is not written at all.
     let ctx = resolve_context(&cfg, &repo, &state, None, false, false);
+    assert!(ctx.sync_markdown.is_none() && ctx.sync_markdown_unapproved);
+    assert!(sync_markdown_if_configured(&ctx, &tw).unwrap().is_none());
+    approve();
+    let ctx = resolve_context(&cfg, &repo, &state, None, false, false);
+    assert!(!ctx.sync_markdown_unapproved);
     let err = sync_markdown_if_configured(&ctx, &tw).unwrap_err();
     assert!(
         err.to_string().contains("refusing to overwrite"),
@@ -359,6 +372,7 @@ fn sync_markdown_guards_git_dir_non_md_handwritten_files_and_cross_project() {
         "project = \"guard.proj\"\nsync_markdown = \".taskvoice/TASKS.md\"\n",
     )
     .unwrap();
+    approve();
     let cross_ctx = resolve_context(&cfg, &repo, &state, Some("other.proj"), false, false);
     assert_eq!(
         cross_ctx.repo_default_project.as_deref(),
@@ -460,6 +474,7 @@ fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
         sync_markdown: Some(target.clone()),
+        sync_markdown_unapproved: false,
         meetings_dir: None,
         instructions: None,
         language: None,
@@ -478,6 +493,63 @@ fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
         "unexpected error: {msg}"
     );
     assert_eq!(fs::read(&target).unwrap(), original);
+}
+
+/// A pipe, or a file far larger than any brief's heading, where the mirror goes is never read
+/// whole or waited on: only the start of a regular file decides whether it is taskvoice's own.
+#[test]
+fn sync_markdown_reads_only_the_start_of_a_regular_file() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let stub_task = tmp.path().join("task");
+    fs::write(&stub_task, "#!/bin/sh\necho '[]'\n").unwrap();
+    fs::set_permissions(&stub_task, fs::Permissions::from_mode(0o755)).unwrap();
+    let tw = TaskwarriorClient::with_isolated_store(
+        &stub_task,
+        &tmp.path().join("taskrc"),
+        &tmp.path().join("taskdata"),
+    );
+    let ctx_for = |target: &Path| ResolvedContext {
+        project: Some("demo".into()),
+        repo_root: Some(repo.clone()),
+        repo_name: Some("repo".into()),
+        repo_default_project: Some("demo".into()),
+        repo_project_unresolved: false,
+        git_ref: Default::default(),
+        default_tags: Vec::new(),
+        vocabulary: Vec::new(),
+        finding_tag: "finding".into(),
+        sync_markdown: Some(target.to_path_buf()),
+        sync_markdown_unapproved: false,
+        meetings_dir: None,
+        instructions: None,
+        language: None,
+        source: ContextSource::GitRepo,
+        config_warning: None,
+    };
+
+    let pipe = repo.join("PIPE.md");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `mkfifo` only reads the NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let err = sync_markdown_if_configured(&ctx_for(&pipe), &tw).unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+    assert!(fs::symlink_metadata(&pipe).unwrap().file_type().is_fifo());
+
+    // Our own heading followed by far more than is read: still recognized and replaced.
+    let ours = repo.join("TASKS.md");
+    fs::write(
+        &ours,
+        format!(
+            "# taskvoice context (demo)\n{}",
+            "- [ ] old\n".repeat(20_000)
+        ),
+    )
+    .unwrap();
+    sync_markdown_if_configured(&ctx_for(&ours), &tw).unwrap();
+    assert!(fs::read_to_string(&ours).unwrap().len() < 1000);
 }
 
 #[test]
@@ -520,6 +592,7 @@ fn sync_markdown_rejects_swapped_intermediate_symlink_without_creating_dirs_outs
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
         sync_markdown: Some(repo.join("docs/sub/TASKS.md")),
+        sync_markdown_unapproved: false,
         meetings_dir: None,
         instructions: None,
         language: None,
@@ -579,7 +652,7 @@ fn repository_text_for_models_is_used_only_as_approved() {
     assert_eq!(withheld_here(), Vec::<TrustStatus>::new(), "said once");
 
     let trust = repo_trust(&repo, &state).unwrap().unwrap();
-    assert_eq!(trust.text.parts(), "instructions and vocabulary");
+    assert_eq!(trust.settings.names(), "instructions and vocabulary");
     decide(&state, &trust, TrustDecision::Approved).unwrap();
     assert_eq!(
         used(&resolve_context(&cfg, &repo, &state, None, false, false)),
@@ -614,7 +687,7 @@ fn repository_text_for_models_is_used_only_as_approved() {
     assert_eq!(ctx.vocabulary, vec!["Taskwarrior"]);
     let trust = repo_trust(&repo, &state).unwrap().unwrap();
     assert_eq!(trust.status, TrustStatus::Changed);
-    assert_eq!(trust.text.parts(), "vocabulary");
+    assert_eq!(trust.settings.names(), "vocabulary");
 
     // Declined text stays out without being reported again.
     decide(&state, &trust, TrustDecision::Declined).unwrap();
@@ -663,4 +736,38 @@ fn last_repo_is_rewritten_only_when_the_repository_or_project_changes() {
         read_last_repo(&state).unwrap().project.as_deref(),
         Some("paper.figures")
     );
+}
+
+/// The approval digest covers each setting on its own: text moved from one setting or term to
+/// another changes it, and control characters, which are neither shown nor sent, do not count.
+#[test]
+fn the_approval_digest_keeps_settings_apart_and_ignores_control_characters() {
+    let text = |instructions: Option<&str>, vocabulary: &[&str]| {
+        trust::RepoApproval::of(
+            &RepoConfig {
+                instructions: instructions.map(ToOwned::to_owned),
+                vocabulary: vocabulary.iter().map(|t| (*t).to_owned()).collect(),
+                ..RepoConfig::default()
+            },
+            None,
+        )
+    };
+    let split = text(Some("Only tasks"), &["MARKER"]).unwrap();
+    let joined = text(Some("Only tasks\0MARKER"), &[]).unwrap();
+    assert_eq!(joined.instructions.as_deref(), Some("Only tasksMARKER"));
+    assert_ne!(split.digest(), joined.digest());
+    assert_ne!(
+        text(None, &["a", "b"]).unwrap().digest(),
+        text(None, &["a\0b"]).unwrap().digest()
+    );
+    let escaped = text(Some("Be\u{1b}[2J brief\r\n\tok\u{9b}"), &["Ro\u{7}PE\nx"]).unwrap();
+    assert_eq!(escaped.instructions.as_deref(), Some("Be[2J brief\n\tok"));
+    assert_eq!(escaped.vocabulary, ["RoPE x"]);
+    assert_eq!(
+        escaped.digest(),
+        text(Some("Be[2J brief\n\tok"), &["RoPE x"])
+            .unwrap()
+            .digest()
+    );
+    assert!(text(Some("\0\u{1b}"), &["\u{7}"]).is_none());
 }

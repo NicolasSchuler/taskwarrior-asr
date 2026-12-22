@@ -47,7 +47,9 @@ pub fn run_spellings_flow(
                 writeln!(
                     out,
                     "{}",
-                    json!({"enabled": enabled, "project": here, "spellings": entries})
+                    crate::text::to_json(
+                        &json!({"enabled": enabled, "project": here, "spellings": entries})
+                    )?
                 )?;
             } else {
                 for line in render_list(&all, here, enabled, color) {
@@ -63,7 +65,11 @@ pub fn run_spellings_flow(
             let project = if *global { None } else { here };
             let stored = spellings::remember(state_dir, spelling, heard.as_deref(), project)?;
             if mode.json {
-                writeln!(out, "{}", json!({"remembered": stored, "enabled": enabled}))?;
+                writeln!(
+                    out,
+                    "{}",
+                    crate::text::to_json(&json!({"remembered": stored, "enabled": enabled}))?
+                )?;
             } else {
                 writeln!(
                     out,
@@ -87,7 +93,9 @@ pub fn run_spellings_flow(
                 writeln!(
                     out,
                     "{}",
-                    json!({"spelling": spelling, "project": project, "removed": removed})
+                    crate::text::to_json(
+                        &json!({"spelling": spelling, "project": project, "removed": removed})
+                    )?
                 )?;
             } else if removed > 0 {
                 writeln!(

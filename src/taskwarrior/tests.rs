@@ -1750,13 +1750,18 @@ fn control_characters_are_cleaned_and_printable_text_survives() {
         ("\u{1b}hello after Esc", "hello after Esc"),
         ("unterminated \u{1b}[31", "unterminated "),
         ("lone \u{1b}", "lone "),
+        (
+            "bidi \u{202e}reversed\u{202c} and \u{2067}isolated\u{2069}\u{200f}",
+            "bidi reversed and isolated",
+        ),
+        ("line\u{2028}and\u{2029} paragraph", "line and paragraph"),
     ];
     for (raw, clean) in cases {
         assert_eq!(clean_task_text(raw), clean, "{raw:?}");
     }
     for printable in [
         "emoji 😀 and e\u{301} and 研究 and Büro",
-        "zero\u{200d}width joiner and \u{202e} bidi stay for display code",
+        "zero\u{200d}width joiner and variation selector \u{2764}\u{fe0f} stay",
         "",
     ] {
         assert!(matches!(

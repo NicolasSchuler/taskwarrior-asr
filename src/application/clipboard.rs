@@ -103,7 +103,7 @@ fn run(commands: &[(String, &'static [&'static str])]) -> Result<Vec<u8>, Clipbo
         "wl-paste, xclip and xsel"
     };
     for (program, args) in commands {
-        let spawned = Command::new(program)
+        let spawned = crate::process::without_taskvoice_variables(&mut Command::new(program))
             .args(*args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

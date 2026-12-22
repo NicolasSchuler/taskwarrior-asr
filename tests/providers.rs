@@ -748,3 +748,137 @@ fn the_command_setting_needs_a_file_argument() {
             .contains("command")
     );
 }
+
+/// A `base_url` with a query, as some hosted deployments need (`?api-version=…`), keeps it after
+/// the endpoint's path: the chat request goes to `/v1/chat/completions?api-version=…`, not to
+/// `/v1` with the path inside the query.
+#[tokio::test]
+async fn a_query_in_the_base_url_stays_after_the_endpoint_path() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    mock_structuring(&llm, ONE_TODO).await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1?api-version=2026-01", llm.uri()),
+    );
+    let doc = text_capture(&env);
+    let requests = llm.received_requests().await.unwrap();
+    let paths: Vec<String> = requests
+        .iter()
+        .map(|r| format!("{}?{}", r.url.path(), r.url.query().unwrap_or_default()))
+        .collect();
+    assert_eq!(paths, ["/v1/chat/completions?api-version=2026-01"], "{doc}");
+    assert_eq!(doc["items"][0]["description"], "Benchmark RoPE", "{doc}");
+}
+
+/// The configured key is the one key a request carries, also when the `base_url` holds a user
+/// name and password; without a configured key, those still reach the server as Basic
+/// authentication.
+#[tokio::test]
+async fn a_configured_key_wins_over_credentials_in_the_base_url() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    mock_structuring(&llm, ONE_TODO).await;
+    let with_user = llm.uri().replacen("http://", "http://user:SECRETPW@", 1);
+    let env = IsolatedEnv::new(&support::net::unreachable_url(), &format!("{with_user}/v1"));
+    let authorization = |request: &Request| -> Vec<String> {
+        request
+            .headers
+            .get_all("authorization")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    };
+
+    text_capture(&env);
+    let basic = received(&llm, "/v1/chat/completions").await;
+    assert_eq!(authorization(&basic[0]), ["Basic dXNlcjpTRUNSRVRQVw=="]);
+
+    let file = fs::read_to_string(&env.config_path).unwrap();
+    fs::write(
+        &env.config_path,
+        file.replacen(
+            "model = \"qwen3\"",
+            "model = \"qwen3\"\napi_key = \"sk-configured\"",
+            1,
+        ),
+    )
+    .unwrap();
+    text_capture(&env);
+    let requests = received(&llm, "/v1/chat/completions").await;
+    assert_eq!(
+        authorization(requests.last().unwrap()),
+        ["Bearer sk-configured"]
+    );
+}
+
+/// The programs taskvoice runs for you get none of its `TASKVOICE_*` variables, where keys and a
+/// capture's instructions can be set: Taskwarrior (and so its hooks), `asr.command`, the
+/// clipboard program and the editor.
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_taskvoice_runs_get_none_of_its_variables() {
+    use std::os::unix::fs::PermissionsExt;
+    if !task_installed() {
+        return;
+    }
+    let (asr, llm, env) = servers().await;
+    mock_transcript(&asr, "from the server").await;
+    mock_structuring(&llm, ONE_TODO).await;
+    let seen = env._tmp.path().join("seen-variables");
+    let real_task = std::process::Command::new("sh")
+        .args(["-c", "command -v task"])
+        .output()
+        .unwrap();
+    let real_task = String::from_utf8(real_task.stdout).unwrap();
+    let program = |name: &str, then: &str| {
+        let path = env._tmp.path().join(name);
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho '{name} ran' >> '{seen}'\nenv | grep '^TASKVOICE_' | sed 's/^/{name} /' >> '{seen}'\n{then}\n",
+                seen = seen.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let task = program("task", &format!("exec '{}' \"$@\"", real_task.trim()));
+    let asr_command = program("fake-asr", "echo 'Benchmark RoPE'");
+    let clipboard = program("clipboard", "echo 'pasted text'");
+    let editor = program("editor", "exit 0");
+    let argv = json!([asr_command, "{file}"]).to_string();
+    config(&env, &["set", "asr.command", &argv]);
+    let wav = env.repo.join("memo.wav");
+    fs::write(&wav, tone_wav(16_000, 1, 1.0)).unwrap();
+
+    let wav = wav.to_str().unwrap();
+    let runs: [&[&str]; 4] = [
+        &["add", "Buy milk"],
+        &["--file", wav, "--yes", "--json"],
+        &["--clipboard", "text", "--dry-run", "Benchmark RoPE"],
+        &["config", "edit"],
+    ];
+    for args in runs {
+        let out = env
+            .cmd()
+            .env("TASKVOICE_TASK_BIN", &task)
+            .env("TASKVOICE_CLIPBOARD_COMMAND", &clipboard)
+            .env("TASKVOICE_LLM_API_KEY", "sk-from-the-environment")
+            .env("VISUAL", &editor)
+            .arg("--no-notify")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    let seen = fs::read_to_string(&seen).unwrap();
+    for name in ["task", "fake-asr", "clipboard", "editor"] {
+        assert!(seen.contains(&format!("{name} ran")), "{seen}");
+    }
+    assert!(!seen.contains("TASKVOICE_"), "{seen}");
+}

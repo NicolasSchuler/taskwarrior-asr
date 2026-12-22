@@ -17,10 +17,13 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::GitMetadata;
+use crate::state::{Links, read_regular};
 
 /// The longest an entry is trusted, for what the fingerprint cannot see (Git configuration such
 /// as `safe.directory`, or a repository moved and replaced in place).
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(60);
+/// The most of a Git file (`HEAD`, a `.git` file, `commondir`) that is read: each holds one line.
+const MAX_GIT_FILE_BYTES: u64 = 64 * 1024;
 /// Directories remembered at once; the cache starts over when it is full.
 const MAX_ENTRIES: usize = 64;
 /// Environment variables that change how Git finds the repository; with any of them set, every
@@ -161,7 +164,7 @@ fn fingerprint(dir: &Path, meta: Option<&GitMetadata>) -> Option<Fingerprint> {
     if let Some(top) = &top {
         let git_dir = git_dir(top)?;
         let head_path = git_dir.join("HEAD");
-        let content = fs::read_to_string(&head_path).ok()?;
+        let content = read_git_file(&head_path)?;
         stamps.push(stamp(&head_path));
         let common = common_dir(&git_dir)?;
         if let Some(name) = content.trim().strip_prefix("ref:") {
@@ -197,7 +200,7 @@ fn git_dir(top: &Path) -> Option<PathBuf> {
     if meta.is_dir() {
         return Some(dot_git);
     }
-    let content = fs::read_to_string(&dot_git).ok()?;
+    let content = read_git_file(&dot_git)?;
     let target = content.trim().strip_prefix("gitdir:")?.trim();
     let path = Path::new(target);
     Some(if path.is_absolute() {
@@ -209,8 +212,11 @@ fn git_dir(top: &Path) -> Option<PathBuf> {
 
 /// Where a worktree's shared refs live (`commondir`), or the Git directory itself.
 fn common_dir(git_dir: &Path) -> Option<PathBuf> {
-    match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(content) => {
+    let path = git_dir.join("commondir");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(git_dir.to_path_buf()),
+        _ => {
+            let content = read_git_file(&path)?;
             let path = Path::new(content.trim());
             Some(if path.is_absolute() {
                 path.to_path_buf()
@@ -218,9 +224,14 @@ fn common_dir(git_dir: &Path) -> Option<PathBuf> {
                 git_dir.join(path)
             })
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(git_dir.to_path_buf()),
-        Err(_) => None,
     }
+}
+
+/// A small Git file as text, read only if it is a regular file (a repository may hold a link to
+/// a device or a pipe where Git keeps one); `None` otherwise, so Git runs again.
+fn read_git_file(path: &Path) -> Option<String> {
+    let bytes = read_regular(path, Links::Follow, MAX_GIT_FILE_BYTES).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// A ref name from `HEAD` as a relative path, or `None` for anything unexpected.

@@ -11,6 +11,7 @@ mod values;
 pub use links::IssueLink;
 pub(crate) use task::tw_utc;
 pub use task::{TW_UTC_FORMAT, TwAnnotation, TwTask, parse_tw_utc, tw_timestamp_to_local_iso};
+pub(crate) use values::is_bidi_control;
 #[cfg(test)]
 pub(crate) use values::normalize_due_in_tz;
 pub use values::{

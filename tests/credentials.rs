@@ -179,3 +179,132 @@ fn keys_pasted_into_the_wrong_setting_never_reach_any_output() {
         }
     }
 }
+
+/// A key typed where a model's name or a setting's name belongs is treated as a key: `config
+/// get`, `doctor` (text and JSON), a refused `config set|get|unset` and a failing capture never
+/// repeat it. `config set llm.api_key -` takes a key from standard input, off the command line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_typed_into_a_model_or_a_setting_name_is_never_repeated() {
+    use std::io::Write;
+    use std::process::Stdio;
+    // Assembled so that secret scanners don't take the fixtures for real keys.
+    let llm_model = concat!("sk", "-proj-MODELKEY0123456789abcdefXYZ");
+    let asr_model = concat!("gsk", "_aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
+    let in_name = concat!("sk", "-proj-NAMEKEY0123456789abcdefXYZ");
+    let from_stdin = concat!("sk", "-proj-STDINKEY0123456789abcdefXY");
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let base = format!("{}/v1", server.uri());
+    let env = IsolatedEnv::new(&base, &base);
+    let file = format!(
+        "[asr]\nbase_url = \"{base}\"\nmodel = \"{asr_model}\"\n\n[llm]\nbase_url = \"{base}\"\nmodel = \"{llm_model}\"\n"
+    );
+    std::fs::write(&env.config_path, &file).unwrap();
+    let typed = format!("llm.api_key={in_name}");
+    let runs: Vec<Vec<&str>> = vec![
+        vec!["config", "get"],
+        vec!["--json", "config", "get"],
+        vec!["config", "get", "llm.model"],
+        vec!["--json", "config", "get", "asr.model"],
+        vec!["doctor", "--skip-mic"],
+        vec!["--json", "doctor", "--skip-mic"],
+        vec!["--yes", "text", "buy milk"],
+        vec!["config", "set", &typed, "x"],
+        vec!["config", "set", &typed],
+        vec!["config", "get", &typed],
+        vec!["config", "unset", &typed],
+    ];
+    for args in &runs {
+        let output = env
+            .cmd()
+            .env("TASKVOICE_DOCTOR_SKIP_MIC", "true")
+            .arg("--no-notify")
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for secret in [llm_model, asr_model, in_name] {
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "{args:?}\nstdout: {stdout}\nstderr: {stderr}"
+            );
+        }
+        if args[..] == ["config", "get", "llm.model"] {
+            assert_eq!(stdout, "(set, hidden)\n");
+            assert!(
+                stderr.contains("`llm.model` looks like an API key")
+                    && stderr.contains("`asr.model` looks like an API key"),
+                "{stderr}"
+            );
+        }
+        if args[..] == ["config", "set", &typed, "x"] {
+            assert!(!output.status.success());
+            assert!(
+                stderr.contains("`llm.api_key=…` is not a setting name")
+                    && stderr.contains("taskvoice config set llm.api_key -"),
+                "{stderr}"
+            );
+        }
+    }
+    // `-` with such a name fails at once, whatever standard input holds.
+    for input in [format!("{in_name}\n"), format!("{in_name}\nsecond line\n")] {
+        for name in [typed.as_str(), "llm.modle"] {
+            let mut child = env
+                .cmd()
+                .args(["config", "set", name, "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // The command may exit before it reads anything.
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{name}: {stderr}");
+            assert!(
+                stderr.contains("is not a setting name")
+                    || stderr.contains("is not a taskvoice setting"),
+                "{stderr}"
+            );
+            assert!(
+                !stdout.contains(in_name) && !stderr.contains(in_name),
+                "{name}\nstdout: {stdout}\nstderr: {stderr}"
+            );
+            assert!(!stderr.contains("Value for"), "{stderr}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), file);
+    for stored in ["perf.jsonl", "worker.log"] {
+        let text = std::fs::read_to_string(env.state_dir.join(stored)).unwrap_or_default();
+        for secret in [llm_model, asr_model, in_name] {
+            assert!(!text.contains(secret), "{stored}: {text}");
+        }
+    }
+
+    // `-` reads the value from standard input and repeats it nowhere.
+    let mut child = env
+        .cmd()
+        .args(["config", "set", "llm.api_key", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{from_stdin}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!shown.contains(from_stdin), "{shown}");
+    let saved = Config::load_from_file(&env.config_path).unwrap();
+    assert_eq!(saved.llm.api_key.as_deref(), Some(from_stdin));
+}

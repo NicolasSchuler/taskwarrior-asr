@@ -25,7 +25,7 @@ use std::path::Path;
 use crate::audio::list_input_devices;
 use crate::config::{
     Config, ConfigDocument, OverlayExit, ProviderSection, default_config_path,
-    is_valid_env_var_name, looks_like_literal_secret, replace_provider_url,
+    is_valid_env_var_name, looks_like_literal_secret, replace_provider_url, shown_model,
 };
 use crate::http::diagnostic_origin;
 use crate::install;
@@ -673,7 +673,16 @@ impl Wizard<'_, '_> {
                         Err(_) => parse_non_empty(answer),
                     })?
             }
-            None => self.p.ask_valid("   Model", &current, parse_non_empty)?,
+            // A key pasted here earlier is not offered (or shown) again.
+            None => self.p.ask_valid(
+                "   Model",
+                if shown_model(&current) == current {
+                    &current
+                } else {
+                    ""
+                },
+                parse_non_empty,
+            )?,
         };
         let Some(model) = chosen else {
             return Ok(Nav::Back);
@@ -985,7 +994,7 @@ impl Wizard<'_, '_> {
         };
         format!(
             "{} at {} · {key} · {test}",
-            sanitize_display_text(f.model),
+            sanitize_display_text(shown_model(f.model)),
             diagnostic_origin(f.url)
         )
     }

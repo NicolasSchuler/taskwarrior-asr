@@ -15,7 +15,6 @@
 //! queues what it proposes to create, never a change to an existing task. Nothing happens
 //! unless `agents.harvest_sessions` is on in the user's own config.
 
-mod secrets;
 pub(crate) mod transcript;
 
 use std::env;

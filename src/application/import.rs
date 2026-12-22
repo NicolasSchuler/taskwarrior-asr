@@ -11,9 +11,8 @@
 //! checked again before and after the read (see [`read_recording`]), so a file that changed
 //! since the scan is caught.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -33,7 +32,9 @@ use crate::recovery::inbox::{
     InboxSource, discard_staged, entry_name, publish_staged, staged_entries,
 };
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
-use crate::state::try_acquire_exclusive_lock;
+use crate::state::{
+    Links, RegularFileError, open_regular, read_to_limit, try_acquire_exclusive_lock,
+};
 use crate::ui::{count_noun, sanitize_display_text, style};
 
 /// A file changed more recently than this may still be syncing.
@@ -430,47 +431,34 @@ async fn import_file(
 /// the folder was scanned is caught here: size and time before and after the read must agree.
 fn read_recording(path: &Path, now: SystemTime) -> Result<(Vec<u8>, SystemTime), FileOutcome> {
     let skipped = |why| Err(FileOutcome::Skipped(why));
-    let failed = |what: &str, err: io::Error| {
-        Err(FileOutcome::Failed(format!("could not {what} it ({err})")))
+    let failed = |what: &str, err: RegularFileError| {
+        let why = match err {
+            RegularFileError::Io(err) => err.to_string(),
+            other => other.to_string(),
+        };
+        Err(FileOutcome::Failed(format!("could not {what} it ({why})")))
     };
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return skipped(Skipped::SymbolicLink);
-        }
-        Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
-            return skipped(Skipped::NotARegularFile);
-        }
+    let (file, before) = match open_regular(path, Links::Refuse) {
+        Ok(opened) => opened,
+        Err(RegularFileError::SymbolicLink) => return skipped(Skipped::SymbolicLink),
+        Err(RegularFileError::NotRegular) => return skipped(Skipped::NotARegularFile),
         // Moved away or renamed by the sync tool since the scan.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return skipped(Skipped::StillSyncing);
-        }
+        Err(RegularFileError::NotFound) => return skipped(Skipped::StillSyncing),
         Err(err) => return failed("open", err),
     };
-    let before = match file.metadata() {
-        Ok(meta) => meta,
-        Err(err) => return failed("read", err),
-    };
-    if !before.is_file() {
-        return skipped(Skipped::NotARegularFile);
-    }
     if before.len() == 0 || recently_changed(&before, now) {
         return skipped(Skipped::StillSyncing);
     }
     if before.len() > MAX_IMPORT_BYTES {
         return skipped(Skipped::TooLarge(before.len()));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
-    if let Err(err) = (&file).take(MAX_IMPORT_BYTES + 1).read_to_end(&mut bytes) {
-        return failed("read", err);
-    }
-    if bytes.len() as u64 > MAX_IMPORT_BYTES {
-        return skipped(Skipped::TooLarge(bytes.len() as u64));
-    }
+    let bytes = match read_to_limit(&file, MAX_IMPORT_BYTES) {
+        Ok(bytes) => bytes,
+        Err(RegularFileError::TooLarge { limit }) => {
+            return skipped(Skipped::TooLarge(limit + 1));
+        }
+        Err(err) => return failed("read", err),
+    };
     let settled = file
         .metadata()
         .is_ok_and(|after| same_state(&before, &after))
@@ -496,7 +484,7 @@ fn print_report(report: &Report, dir: &Path, output: CaptureOutput) -> anyhow::R
             "failed": report.failed.iter().map(|(file, error)| json!({"file": file, "error": error})).collect::<Vec<_>>(),
             "already_imported": report.already,
         });
-        writeln!(out, "{}", serde_json::to_string_pretty(&doc)?)?;
+        writeln!(out, "{}", crate::text::to_json_pretty(&doc)?)?;
         return Ok(());
     }
     let color = ui.stdout_color;

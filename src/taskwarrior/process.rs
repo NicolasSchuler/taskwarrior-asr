@@ -354,7 +354,7 @@ impl TaskwarriorClient {
         input: Option<Vec<u8>>,
     ) -> Result<Output, TaskwarriorError> {
         self.call_counter.fetch_add(1, Ordering::Relaxed);
-        let mut cmd = Command::new(&self.task_bin);
+        let mut cmd = self.task_command();
         for rc in &self.extra_rc {
             cmd.arg(rc);
         }
@@ -364,8 +364,15 @@ impl TaskwarriorClient {
         cmd.arg("rc.bulk=0");
         cmd.arg("rc.context=none");
         cmd.args(args);
-        cmd.env("LC_ALL", "C");
         self.run_with_deadline(&mut cmd, mutating, input)
+    }
+
+    /// `task`, in the C locale, without taskvoice's own `TASKVOICE_*` variables: neither
+    /// Taskwarrior nor its hooks need them, and keys can be set that way.
+    fn task_command(&self) -> Command {
+        let mut cmd = Command::new(&self.task_bin);
+        crate::process::without_taskvoice_variables(&mut cmd).env("LC_ALL", "C");
+        cmd
     }
 
     /// Run a prepared `task` command under `self.timeout`, mapping spawn and deadline failures
@@ -411,8 +418,8 @@ impl TaskwarriorClient {
 
     /// Query installed Taskwarrior version (`task --version`).
     pub(crate) fn version(&self) -> Result<String, TaskwarriorError> {
-        let mut cmd = Command::new(&self.task_bin);
-        cmd.arg("--version").env("LC_ALL", "C");
+        let mut cmd = self.task_command();
+        cmd.arg("--version");
         let output = self.run_with_deadline(&mut cmd, false, None)?;
         if !output.status.success() {
             return Err(TaskwarriorError::from_failed_output(&output));
@@ -424,10 +431,10 @@ impl TaskwarriorClient {
     /// file and data store the way it does on a first run: it asks the user first. Returns
     /// whether `task` succeeded.
     pub fn run_first_time_setup(&self) -> std::io::Result<bool> {
-        let status = Command::new(&self.task_bin)
+        let status = self
+            .task_command()
             .args(&self.extra_rc)
             .args(["rc.verbose=nothing", "_version"])
-            .env("LC_ALL", "C")
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())

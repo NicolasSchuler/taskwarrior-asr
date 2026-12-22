@@ -979,6 +979,7 @@ mod tests {
             language: None,
             finding_tag: "finding".into(),
             sync_markdown: None,
+            sync_markdown_unapproved: false,
             meetings_dir: None,
             git_ref: crate::context::GitRef::known("main@abc1234"),
             config_warning: None,

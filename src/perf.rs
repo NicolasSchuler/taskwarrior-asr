@@ -15,6 +15,7 @@ use chrono::Duration as ChronoDuration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::config::shown_model;
 use crate::state::format::{ReadError, from_json, to_json_line};
 use crate::state::{
     Durability, FileAccess, acquire_blocking_lock, open_private_append, write_file_atomic_with,
@@ -185,8 +186,9 @@ impl RunMetrics {
             outcome: outcome.into(),
             project: self.project,
             audio_secs: self.audio_secs,
-            asr_model: self.asr_model,
-            llm_model: self.llm_model,
+            // A key pasted into a model setting is not kept.
+            asr_model: self.asr_model.map(|model| shown_model(&model).to_string()),
+            llm_model: self.llm_model.map(|model| shown_model(&model).to_string()),
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
             llm_repaired: self.llm_repaired,
@@ -501,6 +503,20 @@ mod tests {
         let summary = summarize_perf(&[record], Some(i64::MAX), None);
         assert_eq!(summary.total.unwrap().p50_ms, u64::MAX);
         assert!(summary.hint.unwrap().contains("LLM"));
+    }
+
+    #[test]
+    fn a_key_pasted_into_a_model_setting_is_not_recorded() {
+        let mut metrics = RunMetrics::new("meeting");
+        // Assembled so that secret scanners don't take the fixture for a real key.
+        metrics.llm_model = Some(concat!("sk", "-proj-MODELKEY0123456789abcdefXYZ").into());
+        metrics.asr_model = Some("whisper-large-v3".into());
+        let record = metrics.into_record("ok");
+        assert_eq!(
+            record.llm_model.as_deref(),
+            Some(crate::config::HIDDEN_MODEL)
+        );
+        assert_eq!(record.asr_model.as_deref(), Some("whisper-large-v3"));
     }
 
     #[test]

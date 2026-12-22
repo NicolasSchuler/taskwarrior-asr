@@ -267,6 +267,7 @@ pub(super) fn edit_items_in_editor(
     let parts = split_editor_command(&editor);
     let bin = parts.first().map(String::as_str).unwrap_or("vi");
     let mut cmd = ProcessCommand::new(bin);
+    crate::process::without_taskvoice_variables(&mut cmd);
     for arg in parts.iter().skip(1) {
         cmd.arg(arg);
     }

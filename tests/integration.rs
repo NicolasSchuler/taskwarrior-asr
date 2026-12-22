@@ -679,6 +679,7 @@ meetings_dir = ".taskvoice/meetings"
 "#,
         )
         .unwrap();
+        env.approve_settings_in(&env.repo);
         Self {
             env,
             _asr_server: asr_server,
@@ -1071,6 +1072,8 @@ impl KeptMeeting {
             "project = \"other.proj\"\nmeetings_dir = \".taskvoice/meetings\"\n",
         )
         .unwrap();
+        env.approve_settings_in(&env.repo);
+        env.approve_settings_in(&repo_b);
         Self {
             env,
             repo_b,
@@ -2736,12 +2739,13 @@ async fn metrics_match_native_calls_for_automatic_capture_items_retry_and_ask() 
     // does not exist yet can race to create it, and the failed one runs again: this count is
     // about a store in use.
     env.task(&["count"]);
+    // taskvoice passes none of its own variables to `task`, so the log's path is written in.
     let task = task_substitute(
         &env,
-        r#"#!/bin/sh
-echo "$*" >> "$TASKVOICE_STATE_DIR/native-calls"
-exec task "$@"
-"#,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec task \"$@\"\n",
+            env.state_dir.join("native-calls").display()
+        ),
     );
     let queue = env.state_dir.join("failed");
     fs::create_dir_all(&queue).unwrap();

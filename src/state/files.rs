@@ -38,6 +38,18 @@ pub enum FileAccess {
     PreserveExisting,
 }
 
+/// The file `path` names: the file a symbolic link points to (followed to the end), so that a
+/// replacement written there keeps the link, or `path` itself when it is not a link or the link
+/// leads nowhere.
+pub(crate) fn resolve_link(path: &Path) -> std::path::PathBuf {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Write via a temporary file in the same directory. With `restrict_0600`, only the owner
 /// has access on Unix, even while the file is being written. [`Durability::PowerLoss`].
 pub fn write_private_file_atomic(
@@ -195,6 +207,116 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What [`open_regular`] does with a symbolic link at the path's last component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Links {
+    /// Open what the link points to (still only a regular file).
+    Follow,
+    /// Refuse it with [`RegularFileError::SymbolicLink`].
+    Refuse,
+}
+
+/// Why [`open_regular`] or [`read_regular`] did not read a file. The messages complete a
+/// sentence that names the file ("`.taskvoice.toml` is a symbolic link").
+#[derive(Debug, thiserror::Error)]
+pub enum RegularFileError {
+    #[error("does not exist")]
+    NotFound,
+    #[error("is a symbolic link")]
+    SymbolicLink,
+    /// A folder, named pipe, socket or device.
+    #[error("is not a regular file")]
+    NotRegular,
+    #[error("is larger than {} KiB", limit / 1024)]
+    TooLarge { limit: u64 },
+    #[error("could not be read: {0}")]
+    Io(io::Error),
+}
+
+impl From<io::Error> for RegularFileError {
+    fn from(err: io::Error) -> Self {
+        if err.kind() == io::ErrorKind::NotFound {
+            Self::NotFound
+        } else {
+            Self::Io(err)
+        }
+    }
+}
+
+/// Open `path` for reading if it is a regular file, and return the handle with its metadata.
+///
+/// A file someone else controls (a cloned repository's `.taskvoice.toml`, a folder that syncs
+/// from a phone) can be a named pipe, which would block the open, or a device, which never ends.
+/// The path is checked before it is opened, so a pipe or device is normally not opened at all;
+/// it is opened without blocking (`O_NONBLOCK`, `O_NOCTTY`, and `O_NOFOLLOW` for
+/// [`Links::Refuse`]) and checked again on the open handle, so a file swapped in between is caught
+/// too. Reads from a regular file are unaffected by `O_NONBLOCK`.
+pub fn open_regular(path: &Path, links: Links) -> Result<(File, fs::Metadata), RegularFileError> {
+    let seen = match links {
+        Links::Follow => fs::metadata(path)?,
+        Links::Refuse => fs::symlink_metadata(path)?,
+    };
+    if seen.file_type().is_symlink() {
+        return Err(RegularFileError::SymbolicLink);
+    }
+    if !seen.is_file() {
+        return Err(RegularFileError::NotRegular);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(
+        libc::O_NONBLOCK
+            | libc::O_NOCTTY
+            | match links {
+                Links::Follow => 0,
+                Links::Refuse => libc::O_NOFOLLOW,
+            },
+    );
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(err) if links == Links::Refuse && err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(RegularFileError::SymbolicLink);
+        }
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+            return Err(RegularFileError::NotRegular);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(RegularFileError::NotRegular);
+    }
+    Ok((file, meta))
+}
+
+/// Read all of `file`, refusing it once it holds more than `limit` bytes; never reads more than
+/// one byte past the limit, also when the file grows while it is read.
+pub fn read_to_limit(file: &File, limit: u64) -> Result<Vec<u8>, RegularFileError> {
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(
+        &mut io::Read::take(file, limit.saturating_add(1)),
+        &mut bytes,
+    )
+    .map_err(RegularFileError::Io)?;
+    if bytes.len() as u64 > limit {
+        return Err(RegularFileError::TooLarge { limit });
+    }
+    Ok(bytes)
+}
+
+/// The contents of the regular file at `path`, at most `limit` bytes, read through one checked
+/// handle ([`open_regular`]).
+pub fn read_regular(path: &Path, links: Links, limit: u64) -> Result<Vec<u8>, RegularFileError> {
+    let (file, meta) = open_regular(path, links)?;
+    if meta.len() > limit {
+        return Err(RegularFileError::TooLarge { limit });
+    }
+    read_to_limit(&file, limit)
+}
+
 /// Open a private append-only file, including old files created with broader permissions.
 pub fn open_private_append(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -273,5 +395,69 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["last_repo"]);
+    }
+
+    #[test]
+    fn only_regular_files_are_read_and_never_past_the_limit() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("settings.toml");
+        fs::write(&file, "project = \"x\"\n").unwrap();
+        assert_eq!(
+            read_regular(&file, Links::Refuse, 64).unwrap(),
+            b"project = \"x\"\n"
+        );
+        assert!(matches!(
+            read_regular(&file, Links::Refuse, 4),
+            Err(RegularFileError::TooLarge { limit: 4 })
+        ));
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(matches!(
+            read_regular(&link, Links::Refuse, 64),
+            Err(RegularFileError::SymbolicLink)
+        ));
+        assert!(read_regular(&link, Links::Follow, 64).is_ok());
+        // A link to a device is refused before anything is opened, also when links are followed.
+        let zero = dir.path().join("zero.toml");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert!(matches!(
+            read_regular(&zero, Links::Refuse, 64),
+            Err(RegularFileError::SymbolicLink)
+        ));
+        assert!(matches!(
+            read_regular(&zero, Links::Follow, 64),
+            Err(RegularFileError::NotRegular)
+        ));
+        // A named pipe without a writer would block a plain open.
+        let pipe = dir.path().join("pipe.toml");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `mkfifo` only reads the NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            read_regular(&pipe, Links::Follow, 64),
+            Err(RegularFileError::NotRegular)
+        ));
+        assert!(matches!(
+            read_regular(dir.path(), Links::Refuse, 64),
+            Err(RegularFileError::NotRegular)
+        ));
+        assert!(matches!(
+            read_regular(&dir.path().join("gone"), Links::Refuse, 64),
+            Err(RegularFileError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn a_file_growing_while_it_is_read_is_refused_at_the_limit() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("growing");
+        fs::write(&path, "small").unwrap();
+        let (file, meta) = open_regular(&path, Links::Refuse).unwrap();
+        assert_eq!(meta.len(), 5);
+        fs::write(&path, "x".repeat(100)).unwrap();
+        assert!(matches!(
+            read_to_limit(&file, 10),
+            Err(RegularFileError::TooLarge { limit: 10 })
+        ));
     }
 }

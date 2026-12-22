@@ -333,7 +333,9 @@ for arg in "$@"; do
     fi
 done
 exec task "$@"
-"#,
+"#
+        // taskvoice passes none of its own variables to `task`.
+        .replace("$TASKVOICE_STATE_DIR", &dir.display().to_string()),
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();

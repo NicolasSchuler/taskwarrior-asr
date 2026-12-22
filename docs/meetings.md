@@ -147,7 +147,7 @@ Not yet tried with OpenAI's or Mistral's servers; only against a local test serv
 Check these locations in order. The first configured destination wins.
 
 1. `-o PATH` selects a specific file. Replace `PATH` with the destination. **An existing file at that path will be overwritten.**
-2. `meetings_dir` in the repository's `.taskvoice.toml` ([Per-repository settings](projects.md#per-repository-settings)).
+2. `meetings_dir` in the repository's `.taskvoice.toml`, once you [approve it](projects.md#approve-text-for-your-models) ([Per-repository settings](projects.md#per-repository-settings)).
 3. `meeting.dir` in your config file.
 4. The `meetings` folder in the taskvoice state directory ([Privacy and your data](privacy.md) says where that is).
 

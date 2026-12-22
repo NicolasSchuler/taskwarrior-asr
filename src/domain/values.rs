@@ -52,28 +52,54 @@ impl InputError {
     }
 }
 
+/// A Unicode control that reorders the text around it when shown (the bidirectional embeddings,
+/// overrides, isolates and marks, `General_Category=Cf`): text from a model or a task can use
+/// them to make a list on screen read differently from what it holds.
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// The line and paragraph separators (U+2028, U+2029): line breaks that are not control
+/// characters.
+fn is_line_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// Make free text (a description or an annotation) safe to store in Taskwarrior, which writes
-/// most control characters into `task export` unescaped and so makes the export invalid JSON.
+/// most control characters into `task export` unescaped and so makes the export invalid JSON,
+/// and safe to show.
 ///
-/// - A run of whitespace that contains a line break, tab or other whitespace control character
-///   becomes one space (none at the start or end).
+/// - A run of whitespace that contains a line break (also U+2028 or U+2029), tab or other
+///   whitespace control character becomes one space (none at the start or end).
 /// - ANSI escape sequences are removed whole, in their 7-bit (`ESC [`, `ESC ]`, ...) and 8-bit
 ///   (C1) forms: CSI sequences such as colours and cursor keys, OSC/DCS/SOS/PM/APC strings up to
 ///   their terminator, SS2/SS3 and character-set selections. A lone `ESC` is dropped by itself.
-/// - Any other control character (C0, DEL, C1) is dropped.
+/// - Any other control character (C0, DEL, C1) is dropped, and so are the controls that reorder
+///   text ([`is_bidi_control`]), which would make a list read differently from what it holds.
 ///
-/// Printable text, including emoji and combining marks, is returned unchanged, and so is text
-/// with no control characters at all (without allocating). NUL is dropped like any other control
-/// character; planning rejects it before this runs.
+/// Printable text, including emoji with their joiners and variation selectors and combining
+/// marks, is returned unchanged, and so is text with none of these characters (without
+/// allocating). Searches clean what they compare the same way, so a task stored with such
+/// characters is still found. NUL is dropped like any other control character; planning rejects
+/// it before this runs.
 pub fn clean_task_text(raw: &str) -> Cow<'_, str> {
-    if !raw.chars().any(char::is_control) {
+    if !raw
+        .chars()
+        .any(|c| c.is_control() || is_bidi_control(c) || is_line_separator(c))
+    {
         return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     let mut pending_space = false;
     while let Some(c) = chars.next() {
-        if c.is_control() {
+        if is_bidi_control(c) {
+            continue;
+        }
+        if c.is_control() || is_line_separator(c) {
             match c {
                 '\u{1b}' => skip_escape_sequence(&mut chars),
                 '\u{9b}' => skip_csi(&mut chars),

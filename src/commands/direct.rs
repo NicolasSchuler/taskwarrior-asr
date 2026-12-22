@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::bail;
 use serde_json::json;
 
-use crate::application::workspace::{emit_context_warning, sync_markdown_warn};
+use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest, OutputMode};
 use crate::cli::{DoneArgs, QuickAddArgs, QuickNoteArgs, resolve_cli_date};
 use crate::config::Config;
@@ -49,7 +49,7 @@ fn finish_change(
     sync_mirror: bool,
 ) -> anyhow::Result<()> {
     let receipt = if mode.json {
-        serde_json::to_string_pretty(&batch.receipt_json()?)?
+        crate::text::to_json_pretty(&batch.receipt_json()?)?
     } else {
         render_permanent_receipt(&batch.items, &ctx.finding_tag, None, RenderEnv::stdout(ui))
     };
@@ -57,7 +57,7 @@ fn finish_change(
     // The Markdown mirror is refreshed after the receipt, so it never delays it, and also when
     // the caller has closed the output pipe: the change is saved either way.
     if sync_mirror {
-        sync_markdown_warn(ctx, tw, mode, ui);
+        super::sync_markdown_and_report(ctx, tw, mode, ui);
     }
     // Task numbers and counts only (`behavior.notify_task_text` covers captures).
     let (title, body) = summarize_committed_items(&batch.items, batch.project.as_deref(), false);
@@ -355,7 +355,7 @@ fn choose_keyword_target(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(&report)?
+            crate::text::to_json_pretty(&report)?
         )?;
     } else {
         list_candidates(matches, query, ui)?;

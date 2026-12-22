@@ -78,7 +78,7 @@ error: refusing to structure the text: there is no terminal to review on (stdin 
 
 ## JSON output
 
-The JSON shape depends on the command. Check the exit code and whether stdout is empty before parsing. A capture that fails after `--yes` prints a [failure document](#when-a-capture-fails) and still exits with code 1. This includes a capture that the LLM could not structure ([stage `llm`](#when-a-capture-fails)).
+The JSON shape depends on the command. Check the exit code and whether stdout is empty before parsing. Control characters inside strings, DEL and the C1 range included, are written as `\u00XX` escapes, so the JSON is safe to show in a terminal and parses to the same text. A capture that fails after `--yes` prints a [failure document](#when-a-capture-fails) and still exits with code 1. This includes a capture that the LLM could not structure ([stage `llm`](#when-a-capture-fails)).
 
 | Commands | What the JSON holds |
 | --- | --- |

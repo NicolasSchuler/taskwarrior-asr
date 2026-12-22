@@ -67,7 +67,11 @@ pub fn run_pause_flow(
 
     let mut out = io::stdout().lock();
     if mode.json {
-        writeln!(out, "{}", json!({ "paused": record }))?;
+        writeln!(
+            out,
+            "{}",
+            crate::text::to_json(&json!({ "paused": record }))?
+        )?;
         return Ok(());
     }
     let color = ui.stdout_color;
@@ -117,7 +121,11 @@ pub fn run_resume_flow(
 
     let Some(note) = pause::load(state_dir, project)? else {
         if mode.json {
-            writeln!(out, "{}", json!({ "project": project, "pause": null }))?;
+            writeln!(
+                out,
+                "{}",
+                crate::text::to_json(&json!({ "project": project, "pause": null }))?
+            )?;
         } else {
             writeln!(
                 out,
@@ -134,13 +142,13 @@ pub fn run_resume_flow(
         writeln!(
             out,
             "{}",
-            json!({
+            crate::text::to_json(&json!({
                 "project": project,
                 "pause": note,
                 "tasks": report.tasks,
                 "since": report.since,
                 "cleared": cleared,
-            })
+            }))?
         )?;
         return Ok(());
     }

@@ -8,9 +8,10 @@
 //! address. `config` and `trust` run before the configuration is loaded, so they also work while
 //! the file is broken.
 //!
-//! `trust` records the user's decision about a repository's `.taskvoice.toml` text for models
-//! (see [`crate::context`]); [`confirm_repository_text`] asks for it before an interactive
-//! capture, and [`report_withheld_repository_text`] says once per run what was left out.
+//! `trust` records the user's decision about the settings of a repository's `.taskvoice.toml`
+//! that need approval: text for models and files written into the repository (see
+//! [`crate::context`]); [`confirm_repository_text`] asks for it before an interactive capture,
+//! and [`report_withheld_repository_text`] says once per run what was left out.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -26,12 +27,13 @@ use crate::cli::{ConfigCommand, TrustArgs};
 use crate::config::{
     CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
     check_setting_name, clear_keys_of_moved_servers, default_config_path, display_path,
-    looks_like_literal_secret, setting_env_var, state_dir,
+    looks_like_literal_secret, setting_env_var, shell_arg, state_dir, store_key_hint,
 };
 use crate::context::{
     REPO_SETTINGS_FILE, RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions,
     detect_git_root, repo_trust, revoke, take_withheld,
 };
+use crate::text::{to_json, to_json_pretty};
 use crate::ui::{UiContext, reveal_hidden_characters, sanitize_display_text, style};
 use crate::worker_log;
 
@@ -54,10 +56,58 @@ pub fn run_config_command(
             Ok(())
         }
         ConfigCommand::Get { setting } => show_settings(&path, setting.as_deref(), mode, ui),
+        ConfigCommand::Set { setting, value } if value == "-" => {
+            // An unknown name, or one with a value typed into it, fails before anything is read.
+            check_setting_name(setting).map_err(anyhow::Error::msg)?;
+            let value = value_from_stdin(setting, ui)?;
+            set_setting(&path, setting, &value, mode, ui)
+        }
         ConfigCommand::Set { setting, value } => set_setting(&path, setting, value, mode, ui),
         ConfigCommand::Unset { setting } => unset_setting(&path, setting, mode, ui),
         ConfigCommand::Edit => edit_config_file(&path, ui),
     }
+}
+
+/// Longest value `config set SETTING -` reads from standard input.
+const MAX_STDIN_VALUE: u64 = 64 * 1024;
+
+/// The value of `config set SETTING -`, so that a key need not be on the command line: typed or
+/// pasted on a terminal without being shown, or one line from a pipe.
+fn value_from_stdin(setting: &str, ui: UiContext) -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        let mut input = stdin.lock();
+        let mut out = io::stderr();
+        let mut prompter = crate::init::Prompter {
+            input: &mut input,
+            out: &mut out,
+            terminal: true,
+            color: ui.color,
+        };
+        let cancelled = || anyhow::anyhow!("cancelled; `{setting}` is unchanged");
+        return match prompter.ask_secret(&format!("Value for {setting} (not shown)"), "") {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(cancelled()),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Err(cancelled()),
+            Err(err) => Err(err.into()),
+        };
+    }
+    let mut raw = String::new();
+    stdin
+        .lock()
+        .take(MAX_STDIN_VALUE + 1)
+        .read_to_string(&mut raw)
+        .context("could not read the value from standard input")?;
+    if raw.len() as u64 > MAX_STDIN_VALUE {
+        bail!("the value on standard input is longer than 64 KiB; `{setting}` is unchanged");
+    }
+    let value = raw.strip_suffix('\n').unwrap_or(&raw);
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    if value.contains('\n') {
+        bail!("standard input holds more than one line; give `{setting}` its value on one line");
+    }
+    Ok(value.to_string())
 }
 
 fn note(ui: UiContext, message: &str) {
@@ -75,7 +125,11 @@ fn warn(ui: UiContext, message: &str) {
 fn show_path(path: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Result<()> {
     let mut out = io::stdout().lock();
     if mode.json {
-        writeln!(out, "{}", json!({"path": path, "exists": path.exists()}))?;
+        writeln!(
+            out,
+            "{}",
+            to_json(&json!({"path": path, "exists": path.exists()}))?
+        )?;
     } else {
         writeln!(out, "{}", path.display())?;
         if !path.exists() {
@@ -134,7 +188,7 @@ fn show_settings(
                 .iter()
                 .map(|(setting, shown)| setting_json(setting, shown))
                 .collect();
-            writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
+            writeln!(out, "{}", to_json_pretty(&rows)?)?;
             return Ok(());
         }
         for (setting, shown) in &all {
@@ -155,7 +209,7 @@ fn show_settings(
         .display_setting(setting)
         .context("not a setting")?;
     if mode.json {
-        writeln!(out, "{}", setting_json(setting, &shown))?;
+        writeln!(out, "{}", to_json(&setting_json(setting, &shown))?)?;
         return Ok(());
     }
     match &shown {
@@ -207,7 +261,8 @@ fn set_setting(
         warn(
             ui,
             &format!(
-                "`{setting}` should name an environment variable, and this does not look like one (not exported, not UPPER_SNAKE_CASE); if it is the key itself, use `taskvoice config set {section}.api_key` instead"
+                "`{setting}` should name an environment variable, and this does not look like one (not exported, not UPPER_SNAKE_CASE); if it is the key itself, {}",
+                store_key_hint(section)
             ),
         );
     }
@@ -256,13 +311,13 @@ fn report_json(setting: &str, path: &Path, result: &str, cleared: &[String]) -> 
     writeln!(
         io::stdout().lock(),
         "{}",
-        json!({
+        to_json(&json!({
             "setting": setting,
             "result": result,
             "path": path,
             "cleared": cleared,
             "overridden_by": active_override(setting),
-        })
+        }))?
     )?;
     Ok(())
 }
@@ -309,7 +364,7 @@ fn edit_config_file(path: &Path, ui: UiContext) -> anyhow::Result<()> {
         .unwrap_or_else(|| "vi".to_string());
     let parts = split_editor_command(&editor);
     let bin = parts.first().map(String::as_str).unwrap_or("vi");
-    let status = ProcessCommand::new(bin)
+    let status = crate::process::without_taskvoice_variables(&mut ProcessCommand::new(bin))
         .args(parts.iter().skip(1))
         .arg(path)
         .status()
@@ -374,11 +429,15 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         let file = file.canonicalize().unwrap_or(file);
         let removed = revoke(&state, &file)?;
         if mode.json {
-            writeln!(out, "{}", json!({"file": file, "revoked": removed}))?;
+            writeln!(
+                out,
+                "{}",
+                to_json(&json!({"file": file, "revoked": removed}))?
+            )?;
         } else if removed {
             writeln!(
                 out,
-                "{} Revoked: captures leave out the text from {}, and interactive ones ask again",
+                "{} Revoked: taskvoice leaves out the settings from {} that need approval, and interactive captures ask again",
                 style::green(ui.stdout_color, "✓"),
                 display_path(&file)
             )?;
@@ -397,12 +456,12 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
             writeln!(
                 out,
                 "{}",
-                json!({"file": file, "status": "nothing_to_approve"})
+                to_json(&json!({"file": file, "status": "nothing_to_approve"}))?
             )?;
         } else {
             writeln!(
                 out,
-                "{} has no instructions or vocabulary: nothing to approve",
+                "{} has no instructions, vocabulary, sync_markdown or meetings_dir: nothing to approve",
                 display_path(&file)
             )?;
         }
@@ -411,11 +470,15 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
     acknowledge(&trust.file);
     if trust.status == TrustStatus::Approved {
         if mode.json {
-            writeln!(out, "{}", trust_json(&trust, Some(TrustDecision::Approved)))?;
+            writeln!(
+                out,
+                "{}",
+                to_json(&trust_json(&trust, Some(TrustDecision::Approved)))?
+            )?;
         } else {
             writeln!(
                 out,
-                "{} The text from {} is already approved; `taskvoice trust --revoke` withdraws it",
+                "{} The settings from {} are already approved; `taskvoice trust --revoke` withdraws them",
                 style::green(ui.stdout_color, "✓"),
                 display_path(&trust.file)
             )?;
@@ -440,7 +503,7 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         decide(&state, &trust, decision)?;
     }
     if mode.json {
-        writeln!(out, "{}", trust_json(&trust, decision))?;
+        writeln!(out, "{}", to_json(&trust_json(&trust, decision))?)?;
     } else {
         writeln!(out, "{}", decision_receipt(&trust, decision, ui))?;
     }
@@ -474,11 +537,16 @@ fn repository_root(start: &Path) -> anyhow::Result<PathBuf> {
 }
 
 fn trust_json(trust: &RepoTrust, decision: Option<TrustDecision>) -> serde_json::Value {
+    let settings = &trust.settings;
     json!({
         "file": trust.file,
         "decision": decision,
-        "instructions": trust.text.instructions,
-        "vocabulary": trust.text.vocabulary,
+        "instructions": settings.instructions,
+        "vocabulary": settings.vocabulary,
+        "sync_markdown": settings.sync_markdown,
+        "project": settings.project,
+        "finding_tag": settings.finding_tag,
+        "meetings_dir": settings.meetings_dir,
     })
 }
 
@@ -488,7 +556,7 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
         .map(|entry| {
             let now = entry.path.parent().map(|root| repo_trust(root, state));
             let current = match now {
-                Some(Ok(Some(trust))) if trust.text.digest() == entry.sha256 => "unchanged",
+                Some(Ok(Some(trust))) if trust.settings.digest() == entry.sha256 => "unchanged",
                 Some(Ok(Some(_))) => "changed",
                 Some(Ok(None)) if entry.path.is_file() => "no_text",
                 Some(Err(_)) => "unreadable",
@@ -510,13 +578,13 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
                 })
             })
             .collect();
-        writeln!(out, "{}", serde_json::to_string_pretty(&shown)?)?;
+        writeln!(out, "{}", to_json_pretty(&shown)?)?;
         return Ok(());
     }
     if rows.is_empty() {
         writeln!(
             out,
-            "No decisions yet. Captures ask (or tell you) when a repository's {REPO_SETTINGS_FILE} has text for your models."
+            "No decisions yet. Captures ask (or tell you) when a repository's {REPO_SETTINGS_FILE} has settings that need approval."
         )?;
         return Ok(());
     }
@@ -527,8 +595,8 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
         };
         let note = match *current {
             "unchanged" => "",
-            "changed" => "  (text changed since: not used until you decide again)",
-            "no_text" => "  (no instructions or vocabulary any more)",
+            "changed" => "  (changed since: not used until you decide again)",
+            "no_text" => "  (nothing that needs approval any more)",
             "unreadable" => "  (the file does not load)",
             _ => "  (file is gone)",
         };
@@ -542,15 +610,21 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
     Ok(())
 }
 
-/// The text `trust` would send, as the user approves it: every line, with nothing left out
-/// ([`reveal_hidden_characters`]), because a model also reads what a terminal would not show.
+/// The settings `trust` would apply, as the user approves them: every line of the text for
+/// models, with nothing left out ([`reveal_hidden_characters`], because a model also reads what a
+/// terminal would not show), and in words what each file setting writes where.
 fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
     let file = sanitize_display_text(&display_path(&trust.file));
-    let mut text = match trust.status {
-        TrustStatus::Changed => format!(
+    let settings = &trust.settings;
+    let mut text = match (trust.status, settings.writes_files()) {
+        (TrustStatus::Changed, false) => format!(
             "The text in {file} for your models changed since you last decided on it. It is now:\n"
         ),
-        _ => format!("{file} adds this text to what taskvoice sends to your models:\n"),
+        (TrustStatus::Changed, true) => format!(
+            "The settings in {file} that need your approval changed since you last decided on them. They are now:\n"
+        ),
+        (_, false) => format!("{file} adds this text to what taskvoice sends to your models:\n"),
+        (_, true) => format!("{file} has settings that need your approval:\n"),
     };
     let mut any_hidden = false;
     let mut reveal = |raw: &str| {
@@ -558,7 +632,7 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
         any_hidden |= hidden;
         shown
     };
-    if let Some(instructions) = &trust.text.instructions {
+    if let Some(instructions) = &settings.instructions {
         text.push_str("  instructions, for the language model:\n");
         for line in instructions.lines() {
             text.push_str(&format!(
@@ -568,9 +642,8 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
             ));
         }
     }
-    if !trust.text.vocabulary.is_empty() {
-        let terms: Vec<String> = trust
-            .text
+    if !settings.vocabulary.is_empty() {
+        let terms: Vec<String> = settings
             .vocabulary
             .iter()
             .map(|term| reveal(term))
@@ -578,15 +651,39 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext) -> String {
         text.push_str("  vocabulary, for speech-to-text and the language model:\n");
         text.push_str(&format!("    {}\n", terms.join(", ")));
     }
+    if let Some(target) = &settings.sync_markdown {
+        let findings = match &settings.finding_tag {
+            Some(tag) => format!("its recently finished tasks tagged `{}`", reveal(tag)),
+            None => "its recent findings".to_owned(),
+        };
+        let target = reveal(target);
+        text.push_str(&match &settings.project {
+            Some(project) => format!(
+                "  sync_markdown: writes the open tasks of project `{}` and its subprojects, with their notes, and {findings} to {target} in this repository after every change\n",
+                reveal(project)
+            ),
+            None => format!(
+                "  sync_markdown: would write a project's tasks to {target} in this repository, but no project name can be made for it, so nothing is written\n"
+            ),
+        });
+    }
+    if let Some(dir) = &settings.meetings_dir {
+        text.push_str(&format!(
+            "  meetings_dir: keeps the notes of every meeting you record in this repository, with full transcripts, in {} here instead of your meeting folder\n",
+            reveal(dir)
+        ));
+    }
     if any_hidden {
         text.push_str(&format!(
             "{} This text contains hidden characters, shown here as codes like \\u{{200b}}. Your terminal would not show them, but a model reads them.\n",
             style::amber(ui.color, "⚠")
         ));
     }
-    text.push_str(
-        "A repository's text can steer how your captures become tasks: approve it only if you trust the repository.\n",
-    );
+    text.push_str(if settings.writes_files() {
+        "A repository's settings can steer how your captures become tasks and write your tasks into files it may publish: approve them only if you trust the repository.\n"
+    } else {
+        "A repository's text can steer how your captures become tasks: approve it only if you trust the repository.\n"
+    });
     text
 }
 
@@ -597,9 +694,14 @@ fn ask_to_send(
     ui: UiContext,
     out: &mut dyn Write,
 ) -> anyhow::Result<Option<TrustDecision>> {
+    let question = if trust.settings.writes_files() {
+        "Use these settings in this repository?"
+    } else {
+        "Send it with captures in this repository?"
+    };
     write!(
         out,
-        "{}Send it with captures in this repository? [y/N] ",
+        "{}{question} [y/N] ",
         describe_repository_text(trust, ui)
     )?;
     out.flush()?;
@@ -621,28 +723,14 @@ fn decision_receipt(trust: &RepoTrust, decision: Option<TrustDecision>, ui: UiCo
     let repo = shell_arg(&trust.repo_root);
     match decision {
         Some(TrustDecision::Approved) => format!(
-            "{} Approved: captures in this repository send this text; `taskvoice trust --revoke {repo}` withdraws it",
+            "{} Approved: taskvoice uses these settings in this repository; `taskvoice trust --revoke {repo}` withdraws them",
             style::green(ui.color, "✓")
         ),
         Some(TrustDecision::Declined) => format!(
-            "Declined: captures in this repository leave this text out without asking again; `taskvoice trust {repo}` approves it later"
+            "Declined: taskvoice leaves these settings out in this repository without asking again; `taskvoice trust {repo}` approves them later"
         ),
-        None => "Not decided: this text is left out".to_string(),
+        None => "Not decided: these settings are left out".to_string(),
     }
-}
-
-/// `path` as one shell word for a command line to copy: `~/…` when that needs no quoting, else
-/// the full path in single quotes.
-pub(crate) fn shell_arg(path: &Path) -> String {
-    let shown = display_path(path);
-    let plain = |s: &str| {
-        s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-~+@%,:=".contains(c))
-    };
-    if plain(&shown) {
-        return shown;
-    }
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// Ask about the repository text before an interactive capture in the current repository starts
@@ -688,17 +776,44 @@ pub(crate) fn confirm_repository_text(
     Ok(())
 }
 
-/// The notice for text left out because it is not approved, naming the command that approves it.
+/// The notice for settings left out because they are not approved, naming the command that
+/// approves them. Text for models alone keeps its short form.
 pub(crate) fn withheld_notice(trust: &RepoTrust) -> String {
     let file = display_path(&trust.file);
+    let repo = shell_arg(&trust.repo_root);
+    let settings = &trust.settings;
+    if !settings.writes_files() {
+        let reason = match trust.status {
+            TrustStatus::Changed => "which changed since you last decided on it",
+            _ => "which you have not approved",
+        };
+        return format!(
+            "Not sent to your models: the {} from {file}, {reason}. To review and approve it, run `taskvoice trust {repo}`",
+            settings.names()
+        );
+    }
     let reason = match trust.status {
-        TrustStatus::Changed => "which changed since you last decided on it",
+        TrustStatus::Changed => "which changed since you last decided on them",
         _ => "which you have not approved",
     };
+    let mut effects = Vec::new();
+    if settings.has_model_text() {
+        effects.push("your models get none of its text".to_owned());
+    }
+    if let Some(target) = &settings.sync_markdown {
+        effects.push(format!("{target} is not updated"));
+    }
+    if settings.meetings_dir.is_some() {
+        effects.push("meeting notes stay in your meeting folder".to_owned());
+    }
+    let effects = match effects.as_slice() {
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
     format!(
-        "Not sent to your models: the {} from {file}, {reason}. To review and approve it, run `taskvoice trust {}`",
-        trust.text.parts(),
-        shell_arg(&trust.repo_root)
+        "Not used: the {} from {file}, {reason}; {effects}. To review and approve them, run `taskvoice trust {repo}`",
+        settings.names()
     )
 }
 
@@ -716,13 +831,23 @@ pub(crate) fn report_withheld_repository_text(detached: bool, state: &Path, ui: 
         }
         return;
     }
+    print_withheld(&withheld, ui);
+}
+
+/// [`report_withheld_repository_text`] now, on stderr, for a command that is not detached: one
+/// that just left a repository's brief unwritten because its settings are not approved.
+pub(crate) fn print_withheld_repository_settings(ui: UiContext) {
+    print_withheld(&take_withheld(), ui);
+}
+
+fn print_withheld(withheld: &[RepoTrust], ui: UiContext) {
     let eol = if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
         "\r\n"
     } else {
         "\n"
     };
     let mut err = io::stderr().lock();
-    for trust in &withheld {
+    for trust in withheld {
         let _ = write!(
             err,
             "{} {}{eol}",

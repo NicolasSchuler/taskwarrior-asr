@@ -30,7 +30,7 @@ use crate::audio::{MicProbe, encode_mono_wav_i16, probe_microphone};
 use crate::config::{
     AsrConfig, CLEAR_ON_BLANK_ENV_VARS, Config, ConfigSource, ConfiguredServers, LlmConfig,
     ProviderSection, SETTING_ENV_VARS, display_path, is_valid_env_var_name,
-    looks_like_literal_secret,
+    looks_like_literal_secret, shown_model,
 };
 use crate::http::{ConnectFailure, diagnostic_origin};
 use crate::install::IntegrationStatus;
@@ -475,7 +475,7 @@ pub async fn run_doctor_with_options(
     } else {
         set_running(
             &mut rows[llm_row],
-            format!("testing JSON mode on {}…", cfg.llm.model),
+            format!("testing JSON mode on {}…", shown_model(&cfg.llm.model)),
         );
         let llm_cfg = cfg.llm.clone();
         let Some(verdict) = run_with_spinner(&mut renderer, &rows, &mut tick, ui, async move {
@@ -520,7 +520,7 @@ pub async fn run_doctor_with_options(
     let report = DoctorReport::finish(rows)?;
     let mut out = io::stdout().lock();
     if json_output {
-        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+        writeln!(out, "{}", crate::text::to_json_pretty(&report)?)?;
     } else {
         let width = ui.current_width();
         let env = RenderEnv {
@@ -641,7 +641,7 @@ fn configuration_check(opts: &DoctorOptions) -> Verdict {
     if !opts.unapproved_repository_text.is_empty() {
         steps.push(NextStep {
             text:
-                "review the repository's instructions and vocabulary, then approve or decline them"
+                "review the repository's settings that need approval, then approve or decline them"
                     .to_string(),
             command: Some("taskvoice trust".to_string()),
         });
@@ -829,7 +829,7 @@ async fn check_asr(client: &AsrClient, cfg: &AsrConfig) -> Verdict {
     } else {
         (
             diagnostic_origin(&client.transcriptions_url()),
-            format!(" · model {}", cfg.model),
+            format!(" · model {}", shown_model(&cfg.model)),
         )
     };
     let silence = vec![0.0_f32; (ASR_PROBE_SECS * ASR_PROBE_SAMPLE_RATE) as usize];
@@ -868,17 +868,17 @@ fn asr_failure(e: &AsrError, cfg: &AsrConfig) -> Verdict {
         AsrError::Command { .. } => format!("ran it on a {ASR_PROBE_SECS}s silent WAV: {e}"),
         _ => format!(
             "sent a {ASR_PROBE_SECS}s silent WAV with model `{}`: {e}",
-            cfg.model
+            shown_model(&cfg.model)
         ),
     };
     let verdict = Verdict::new(CheckStatus::Fail, summary);
     match e {
         AsrError::NotFound { .. } => verdict.fix(
-            not_found_fix("asr", &cfg.model),
+            not_found_fix("asr", shown_model(&cfg.model)),
             Some("taskvoice config edit".into()),
         ),
         AsrError::HttpStatus { status, body, .. } => {
-            let (text, command) = http_status_fix(SECTION, &cfg.model, *status, body);
+            let (text, command) = http_status_fix(SECTION, shown_model(&cfg.model), *status, body);
             verdict.fix(text, command)
         }
         AsrError::Unauthorized { .. } => {
@@ -949,7 +949,9 @@ async fn with_embeddings(client: &LlmClient, cfg: &LlmConfig, mut verdict: Verdi
     else {
         return verdict;
     };
-    match client.embed(model, &["taskvoice doctor"]).await {
+    let embed = client.embed(model, &["taskvoice doctor"]).await;
+    let model = shown_model(model);
+    match embed {
         Ok(_) => {
             verdict
                 .summary
@@ -1022,17 +1024,17 @@ fn llm_failure(e: &LlmError, cfg: &LlmConfig) -> Verdict {
         } => connection_summary(url, *failure, details),
         _ => format!(
             "sent a one-line chat request with model `{}`: {e}",
-            cfg.model
+            shown_model(&cfg.model)
         ),
     };
     let verdict = Verdict::new(CheckStatus::Fail, summary);
     match e {
         LlmError::NotFound { .. } => verdict.fix(
-            not_found_fix("llm", &cfg.model),
+            not_found_fix("llm", shown_model(&cfg.model)),
             Some("taskvoice config edit".into()),
         ),
         LlmError::HttpStatus { status, body, .. } => {
-            let (text, command) = http_status_fix(SECTION, &cfg.model, *status, body);
+            let (text, command) = http_status_fix(SECTION, shown_model(&cfg.model), *status, body);
             verdict.fix(text, command)
         }
         LlmError::Unauthorized { .. } => {
@@ -1056,7 +1058,7 @@ fn llm_failure(e: &LlmError, cfg: &LlmConfig) -> Verdict {
         LlmError::InvalidSchema(_) => verdict.fix(
             format!(
                 "the server answered, but model `{}` did not return the requested JSON object; taskvoice needs a model that follows JSON instructions — try another `llm.model`",
-                cfg.model
+                shown_model(&cfg.model)
             ),
             Some(set_command(SECTION, "model", "MODEL")),
         ),
@@ -1219,7 +1221,7 @@ fn hotkey_worker_check(state_dir: &Path) -> Verdict {
         )
         .step(
             "read the end of the hotkey worker's log",
-            Some(format!("tail -n 20 {}", crate::settings::shell_arg(&log))),
+            Some(format!("tail -n 20 {}", crate::config::shell_arg(&log))),
         ),
         None if log.exists() => Verdict::new(
             CheckStatus::Pass,
@@ -1311,7 +1313,7 @@ fn timewarrior_check(hooks: Option<Result<Option<HookSettings>, TaskwarriorError
             "make the hook executable",
             Some(format!(
                 "chmod +x {}",
-                crate::settings::shell_arg(&first.path)
+                crate::config::shell_arg(&first.path)
             )),
         );
     };

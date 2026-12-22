@@ -12,7 +12,7 @@
 //! Older versions suggested Kitty's own paste and background-opacity keys; those mappings are
 //! pointed out (by `doctor` and by `install kitty --apply`) but never rewritten.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::ValueEnum;
 
@@ -299,16 +299,6 @@ pub(crate) fn detect_integrations_in(paths: &IntegrationPaths) -> IntegrationSta
 #[cfg(test)]
 pub(crate) fn agy_allowlist_snippet(read_tools: &[&str]) -> String {
     agents::agy_allowlist(read_tools)
-}
-
-/// Whether `path` names this file or a link to it; used to write through links.
-fn resolve_link(path: &Path) -> PathBuf {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-        }
-        _ => path.to_path_buf(),
-    }
 }
 
 #[cfg(test)]

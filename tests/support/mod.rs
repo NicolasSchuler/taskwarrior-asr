@@ -8,7 +8,7 @@ pub mod wait;
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
@@ -136,11 +136,23 @@ record_metrics = true
         if task_installed() {
             env.task(&["count"]);
         }
-        // The repository's `.taskvoice.toml` text for models is approved, as after
-        // `taskvoice trust`; tests about approval revoke it first.
-        let trusted = env.cmd().args(["--yes", "trust"]).output().unwrap();
-        assert!(trusted.status.success(), "{trusted:?}");
+        // The repository's `.taskvoice.toml` settings are approved, as after `taskvoice trust`;
+        // tests about approval revoke it first.
+        env.approve_settings_in(&env.repo);
         env
+    }
+
+    /// Approve the `.taskvoice.toml` of the repository at `dir` as `taskvoice --yes trust` does:
+    /// needed again after a test rewrites a file's `instructions`, `vocabulary`,
+    /// `sync_markdown` or `meetings_dir`.
+    pub fn approve_settings_in(&self, dir: &Path) {
+        let trusted = self
+            .cmd()
+            .args(["--yes", "trust"])
+            .arg(dir)
+            .output()
+            .unwrap();
+        assert!(trusted.status.success(), "{trusted:?}");
     }
 
     pub fn cmd(&self) -> Command {

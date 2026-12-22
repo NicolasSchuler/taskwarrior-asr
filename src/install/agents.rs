@@ -19,8 +19,9 @@ use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
 use super::json_edit::{JsonInsert, insert_server, parse_jsonc};
-use super::{Apply, InstallTarget, IntegrationPaths, resolve_link, shell_word};
+use super::{Apply, InstallTarget, IntegrationPaths, shell_word};
 use crate::config::display_path;
+use crate::state::resolve_link;
 
 pub(super) const AGY_NAME: &str = "Antigravity";
 

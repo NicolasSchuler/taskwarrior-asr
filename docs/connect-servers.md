@@ -163,19 +163,20 @@ model = "LLM_MODEL"
 
 ## What base_url means
 
-`base_url` is a prefix. taskvoice drops a trailing `/` and appends `/audio/transcriptions` (speech-to-text) or `/chat/completions` (LLM). Most servers put their OpenAI-compatible API under `/v1`, so the base URL usually ends in `/v1`.
+`base_url` is a prefix. taskvoice drops a trailing `/` and appends `/audio/transcriptions` (speech-to-text) or `/chat/completions` (LLM). Most servers put their OpenAI-compatible API under `/v1`, so the base URL usually ends in `/v1`. A query that a server needs, such as `?api-version=…`, stays at the end, after the appended path.
 
 | `asr.base_url` | Request goes to |
 | --- | --- |
 | `https://YOUR_SERVER/v1` | `https://YOUR_SERVER/v1/audio/transcriptions` |
 | `https://YOUR_SERVER/v1/` | `https://YOUR_SERVER/v1/audio/transcriptions` |
 | `https://YOUR_SERVER` | `https://YOUR_SERVER/audio/transcriptions`, which fails on a server that expects `/v1` |
+| `https://YOUR_SERVER/v1?api-version=1` | `https://YOUR_SERVER/v1/audio/transcriptions?api-version=1` |
 
 `taskvoice init` only checks that the answer is an `http://` or `https://` URL with a host. `taskvoice doctor` checks that the server actually answers.
 
 ## Where API keys go
 
-Set `api_key_env` in the relevant server section to the **name** of an environment variable that holds the key. For example, to use `SERVER_API_KEY` with a language model, add the following line under `[llm]`.
+Set `api_key_env` in the relevant server section to the **name** of an environment variable that holds the key. A configured key is the only credential a request carries: a user name and password written into `base_url` are sent as Basic authentication only when no key is set. For example, to use `SERVER_API_KEY` with a language model, add the following line under `[llm]`.
 
 ```toml
 api_key_env = "SERVER_API_KEY"

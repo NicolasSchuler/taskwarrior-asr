@@ -52,6 +52,7 @@ pub(super) async fn transcribe(
     let path_text = path.to_string_lossy();
 
     let mut command = Command::new(program);
+    crate::process::without_taskvoice_variables(command.as_std_mut());
     command
         .args(
             args.iter()

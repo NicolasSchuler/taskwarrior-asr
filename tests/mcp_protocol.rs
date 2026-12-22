@@ -1314,3 +1314,98 @@ fn a_read_only_server_offers_no_prompt_that_changes_tasks() {
         client.finish_cleanly();
     }
 }
+
+/// Every string in `value`, object keys included.
+fn strings_in(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(items) => items.iter().flat_map(strings_in).collect(),
+        Value::Object(map) => map
+            .iter()
+            .flat_map(|(k, v)| std::iter::once(k.clone()).chain(strings_in(v)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// No reply carries a terminal sequence, a control character other than a line break or tab,
+/// or a character that reorders text: not a tool error quoting a Taskwarrior hook, not a task
+/// stored with them, not a tool, resource, prompt or completion error quoting the request, at
+/// a legacy and at the modern protocol version. The rest of each text stays.
+#[cfg(unix)]
+#[test]
+fn no_reply_carries_terminal_control_characters() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    const HOSTILE: &str = "\u{1b}]52;c;ZXZpbA==\u{7} \u{1b}[2J \u{9b}2J \u{202e}\u{7f}";
+    env.import_tasks(&[json!({
+        "uuid": "00000000-0000-4000-8000-00000000e5c0",
+        "description": format!("Seeded {HOSTILE} task"),
+        "status": "pending",
+        "entry": "20261201T100000Z",
+        "project": "paper.ablation",
+        "annotations": [{"entry": "20261201T100000Z", "description": format!("Note {HOSTILE} end")}],
+    })]);
+    env.install_hook(
+        "on-add.hostile",
+        "#!/bin/sh\nread -r task\nprintf 'rejected PRIVATE \\033]52;c;ZXZpbA==\\007 \\033[2J \\342\\200\\256 title\\n'\nexit 1\n",
+    );
+    let clean = |c: char| {
+        !(c.is_control() && c != '\n' && c != '\t')
+            && !matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+
+    for (version, meta) in [
+        ("2025-06-18", Value::Null),
+        ("2026-07-28", modern_meta("2026-07-28")),
+    ] {
+        let mut client = Client::mcp(&env, &[]);
+        if meta.is_null() {
+            initialize(&mut client, version);
+        }
+        let requests = [
+            tool_call(1, "add_todo", json!({"description": "Blocked"}), &meta),
+            tool_call(2, "list_todos", json!({}), &meta),
+            tool_call(3, &format!("no_such_{HOSTILE}"), json!({}), &meta),
+            rpc(
+                json!(4),
+                "resources/read",
+                json!({"uri": format!("taskvoice://{HOSTILE}")}),
+                &meta,
+            ),
+            rpc(
+                json!(5),
+                "prompts/get",
+                json!({"name": format!("x{HOSTILE}"), "arguments": {}}),
+                &meta,
+            ),
+            rpc(
+                json!(6),
+                "completion/complete",
+                json!({"ref": {"type": "ref/prompt", "name": format!("x{HOSTILE}")},
+                       "argument": {"name": "a", "value": "b"}}),
+                &meta,
+            ),
+        ];
+        let replies: Vec<Value> = requests.into_iter().map(|r| client.request(r)).collect();
+        for reply in &replies {
+            for text in strings_in(reply) {
+                assert!(text.chars().all(clean), "{version}: {text:?} in {reply}");
+            }
+        }
+        let refused = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(replies[0]["result"]["isError"], true, "{}", replies[0]);
+        assert!(
+            refused.contains("rejected PRIVATE") && refused.contains(" title"),
+            "{refused}"
+        );
+        let listed = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(listed.contains("Seeded "), "{listed}");
+        client.finish_cleanly();
+    }
+}

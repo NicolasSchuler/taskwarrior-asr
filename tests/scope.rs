@@ -27,6 +27,7 @@ async fn unresolved_repository_does_not_export_other_projects() {
         "sync_markdown = 'TASKS.md'\n",
     )
     .unwrap();
+    env.approve_settings_in(&env.repo);
     let result = env.cmd().args(["add", "Local item"]).output().unwrap();
     assert!(result.status.success(), "{result:?}");
     assert!(
@@ -447,6 +448,10 @@ fn seed_marked_world(env: &IsolatedEnv) -> Vec<(&'static str, std::path::PathBuf
     fs::create_dir_all(&plain).unwrap();
     let own_subdir = env.repo.join("src");
     fs::create_dir_all(&own_subdir).unwrap();
+    // Approved, so only the scope keeps their `sync_markdown` from being written.
+    for dir in [&second_repo, &nested, &no_project] {
+        env.approve_settings_in(dir);
+    }
     vec![
         ("own", env.repo.clone()),
         ("own_subdir", own_subdir),

@@ -470,7 +470,7 @@ fn print_answer(
         writeln!(
             io::stdout().lock(),
             "{}",
-            serde_json::to_string_pretty(answer)?
+            crate::text::to_json_pretty(answer)?
         )?;
         return Ok(());
     }
