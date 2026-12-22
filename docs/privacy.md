@@ -22,7 +22,7 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 | A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript, the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
 | `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models |
 
-Fields you add to `[asr.extra_fields]` or `[llm.extra_body]` go with every request to that server, and `asr.send_prompt = false` leaves the vocabulary hint out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting).
+With `asr.command` set, recordings go to that program on your computer instead of the speech-to-text server. Fields you add to `[asr.extra_fields]` or `[llm.extra_body]` go with every request to that server, and `asr.send_prompt = false` leaves the vocabulary hint out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting).
 
 Vocabulary and instructions from a repository's `.taskvoice.toml` are sent only after you approve that text. Until then, captures leave them out and say so. See [Approve text for your models](projects.md#approve-text-for-your-models).
 

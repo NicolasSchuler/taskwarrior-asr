@@ -186,6 +186,22 @@ A slow model can also run into `llm.timeout_secs`. See [Troubleshooting](trouble
 - A repository can add its own terms. See [Per-repository settings](projects.md#per-repository-settings).
 - Longer recordings automatically get more time. `asr.timeout_secs` sets the base timeout.
 
+## Transcribe with a local command
+
+Instead of a speech-to-text server, taskvoice can run a program on your computer, such as whisper.cpp's `whisper-cli`. Set `asr.command` in your own config file to the program and its arguments. taskvoice writes the audio to a private temporary file, replaces the argument `{file}` with its path, and takes what the program prints as the transcript.
+
+```toml
+[asr]
+command = ["whisper-cli", "-m", "/path/to/ggml-base.bin", "-np", "-nt", "-f", "{file}"]
+```
+
+- The program runs without a shell, so pipes and `~` do not work. Write a small script for those.
+- It gets the same time as a server request: `asr.timeout_secs`, plus more for long recordings. When the time runs out, or you cancel the capture, taskvoice ends it and every program it started.
+- Its output may be at most 1 MiB. Its error output is discarded, and taskvoice reports only the exit status, so test the command in a terminal first. `taskvoice doctor` runs it on a short silent clip.
+- The audio is a mono WAV file, at `audio.sample_rate` for recordings and 16 kHz for `--file` WAV files; other `--file` formats reach the program as they are. `asr.language`, the vocabulary and `[asr.extra_fields]` are not passed on: put a language option in the arguments.
+- A repository's `.taskvoice.toml` and environment variables cannot set it. `taskvoice config get asr.command` shows only the program name.
+- The flags above are whisper.cpp's documented ones (`-np` no other output, `-nt` no timestamps); the project has not tested this example.
+
 ## Server options without a setting
 
 Some servers take options taskvoice has no setting for, such as a list of languages or sampling settings. Add them to `[asr.extra_fields]` (form fields of every transcription request) or `[llm.extra_body]` (top-level fields of every chat request) in your own config file.

@@ -389,7 +389,7 @@ pub async fn run_doctor_with_options(
             &mut rows[asr_row],
             format!(
                 "transcribing a test clip via {}…",
-                diagnostic_origin(&cfg.asr.base_url)
+                AsrClient::target_label(&cfg.asr)
             ),
         );
         let asr_cfg = cfg.asr.clone();
@@ -761,7 +761,14 @@ async fn check_asr_server(cfg: AsrConfig) -> Verdict {
 /// Send a short silent WAV through the real transcription endpoint with the configured model.
 /// Any transcript passes, an empty one included.
 async fn check_asr(client: &AsrClient, cfg: &AsrConfig) -> Verdict {
-    let url = diagnostic_origin(&client.transcriptions_url());
+    let (url, model) = if client.uses_command() {
+        (AsrClient::target_label(cfg), String::new())
+    } else {
+        (
+            diagnostic_origin(&client.transcriptions_url()),
+            format!(" · model {}", cfg.model),
+        )
+    };
     let silence = vec![0.0_f32; (ASR_PROBE_SECS * ASR_PROBE_SAMPLE_RATE) as usize];
     let wav = match encode_mono_wav_i16(&silence, ASR_PROBE_SAMPLE_RATE) {
         Ok(wav) => wav,
@@ -779,10 +786,7 @@ async fn check_asr(client: &AsrClient, cfg: &AsrConfig) -> Verdict {
     match client.transcribe(wav, "audio.wav", &[]).await {
         Ok(_) | Err(AsrError::EmptyTranscript) => Verdict::new(
             CheckStatus::Pass,
-            format!(
-                "transcribed a {ASR_PROBE_SECS}s test clip via {url} · model {}",
-                cfg.model
-            ),
+            format!("transcribed a {ASR_PROBE_SECS}s test clip via {url}{model}"),
         ),
         Err(e) => asr_failure(&e, cfg),
     }
@@ -798,6 +802,7 @@ fn asr_failure(e: &AsrError, cfg: &AsrConfig) -> Verdict {
             details,
             ..
         } => connection_summary(url, *failure, details),
+        AsrError::Command { .. } => format!("ran it on a {ASR_PROBE_SECS}s silent WAV: {e}"),
         _ => format!(
             "sent a {ASR_PROBE_SECS}s silent WAV with model `{}`: {e}",
             cfg.model
@@ -834,6 +839,10 @@ fn asr_failure(e: &AsrError, cfg: &AsrConfig) -> Verdict {
             Some(set_command(SECTION, "base_url", "ADDRESS")),
         ),
         AsrError::EmptyTranscript => verdict,
+        AsrError::Command { .. } => verdict.fix(
+            "run `asr.command` in a terminal with a WAV file in place of {file} to see its own messages",
+            Some("taskvoice config edit".into()),
+        ),
     }
 }
 

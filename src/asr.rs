@@ -17,6 +17,8 @@ use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use thiserror::Error;
 
+mod command;
+
 use crate::config::{AsrConfig, extra_form_fields};
 use crate::http::{
     ConnectFailure, RequestError, RetryPolicy, attempts_note, diagnostic_origin, request,
@@ -156,6 +158,12 @@ pub enum AsrError {
     /// built.
     #[error("failed to parse ASR response: {0}")]
     InvalidResponse(String),
+
+    /// `asr.command` failed. `program` is the program's file name only and `problem` a fixed
+    /// reason (an exit status, the deadline, too much output); what the command printed is never
+    /// part of it.
+    #[error("speech-to-text command `{program}` {problem}")]
+    Command { program: String, problem: String },
 }
 
 /// JSON body of a successful transcription response (`response_format=json`, the API default).
@@ -220,6 +228,36 @@ impl AsrClient {
 
     pub(crate) fn model(&self) -> &str {
         &self.config.model
+    }
+
+    /// Whether `asr.command` transcribes instead of the server.
+    pub fn uses_command(&self) -> bool {
+        !self.config.command.is_empty()
+    }
+
+    /// Where transcription happens, for progress and doctor lines: the server's origin, or
+    /// "command `NAME`" with the program's file name only.
+    pub fn target_label(config: &AsrConfig) -> String {
+        if config.command.is_empty() {
+            diagnostic_origin(&config.base_url)
+        } else {
+            format!(
+                "command `{}`",
+                crate::config::command_program_name(&config.command)
+            )
+        }
+    }
+
+    /// What `perf.jsonl` records as the model: `asr.model`, or "command NAME".
+    pub fn model_label(config: &AsrConfig) -> String {
+        if config.command.is_empty() {
+            config.model.clone()
+        } else {
+            format!(
+                "command {}",
+                crate::config::command_program_name(&config.command)
+            )
+        }
     }
 
     /// Format merged global + per-repo vocabulary into an ASR biasing prompt.
@@ -299,10 +337,14 @@ impl AsrClient {
         filename: &str,
         prompt: Option<&str>,
     ) -> Result<String, AsrError> {
-        let url = self.transcriptions_url();
-        let mime = mime_for_filename(filename);
         let audio = AudioLength::of(&audio_bytes);
         let deadline = asr_request_deadline(self.min_deadline, audio);
+        if self.uses_command() {
+            return command::transcribe(&self.config.command, &audio_bytes, filename, deadline)
+                .await;
+        }
+        let url = self.transcriptions_url();
+        let mime = mime_for_filename(filename);
         let language = self
             .config
             .language

@@ -1,5 +1,6 @@
 //! Process and signal primitives, kept in one place: probing and stopping the hotkey worker by
-//! PID, and detaching a child from the terminal's session.
+//! PID, detaching a child from the terminal's session, and ending a command together with the
+//! processes it started.
 //!
 //! taskvoice supports Unix-like systems only (macOS and Linux). Its file locks rely on
 //! `flock` semantics shared with older versions, the hotkey worker is stopped with `SIGTERM`,
@@ -66,6 +67,46 @@ pub(crate) fn detach_from_terminal(cmd: &mut std::process::Command) {
             let _ = libc::setsid();
             Ok(())
         });
+    }
+}
+
+/// Ends a child's whole process group with `SIGKILL` when dropped, unless [`disarm`] was called:
+/// a command that times out, is cancelled or misbehaves is ended together with the processes it
+/// started. The child must have been spawned as the leader of its own group
+/// (`process_group(0)`), and the guard must be dropped before the leader is reaped, so the group
+/// ID cannot belong to anything else yet.
+///
+/// [`disarm`]: ProcessGroupGuard::disarm
+#[derive(Debug)]
+pub(crate) struct ProcessGroupGuard {
+    pgid: Option<libc::pid_t>,
+}
+
+impl ProcessGroupGuard {
+    /// Guard the group led by `leader`; `None` (a child without a PID, already reaped) or an
+    /// implausible PID guards nothing.
+    pub(crate) fn new(leader: Option<u32>) -> Self {
+        let pgid = leader
+            .filter(|pid| is_valid_signal_pid(*pid))
+            .map(|pid| pid as libc::pid_t);
+        Self { pgid }
+    }
+
+    /// Leave the group alone: the command finished normally.
+    pub(crate) fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: killpg only sends a signal; a group that no longer exists answers ESRCH,
+            // which is ignored.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
     }
 }
 

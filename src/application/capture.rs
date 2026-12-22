@@ -144,7 +144,7 @@ pub(crate) async fn run_voice_flow(
         // A retry keeps the time the words were first spoken; a new recording starts now.
         let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
         let mut metrics = RunMetrics::new(source.label(), process_start);
-        metrics.asr_model = Some(cfg.asr.model.clone());
+        metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
         metrics.llm_model = Some(cfg.llm.model.clone());
 
         let mut renderer = InlineRenderer::new(ui);

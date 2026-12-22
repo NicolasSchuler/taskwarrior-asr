@@ -160,7 +160,7 @@ async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> an
         ..
     } = run;
     let mut metrics = RunMetrics::new("meeting", process_start);
-    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let ctx_t0 = Instant::now();
@@ -462,7 +462,7 @@ async fn run_meeting_reprocess(
         ..
     } = run;
     let mut metrics = RunMetrics::new("meeting_reprocess", process_start);
-    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let lookup_ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);

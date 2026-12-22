@@ -586,3 +586,159 @@ async fn doctor_leaves_the_response_format_alone_when_it_is_off() {
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     assert!(bodies[0].get("response_format").is_none());
 }
+
+/// An executable shell script `fake-asr` beside the isolated config, with `body`.
+fn fake_asr(env: &IsolatedEnv, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = env._tmp.path().join("fake-asr");
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[tokio::test]
+async fn a_configured_command_transcribes_instead_of_the_server() {
+    if !task_installed() {
+        return;
+    }
+    let (asr, llm, env) = servers().await;
+    mock_transcript(&asr, "from the server").await;
+    mock_structuring(&llm, ONE_TODO).await;
+    let copy = env._tmp.path().join("seen.wav");
+    let script = fake_asr(
+        &env,
+        &format!(
+            "cat \"$2\" > '{}'; echo 'SECRET-STDERR' >&2; echo 'Benchmark RoPE'",
+            copy.display()
+        ),
+    );
+    let argv = json!([script, "--file", "{file}"]).to_string();
+    config(&env, &["set", "asr.command", &argv]);
+    let shown = config(&env, &["get", "asr.command"]);
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout).trim(),
+        "fake-asr with 2 arguments (not shown)"
+    );
+
+    let wav = env.repo.join("memo.wav");
+    fs::write(&wav, tone_wav(48_000, 2, 1.0)).unwrap();
+    let out = env
+        .cmd()
+        .args(["--file", wav.to_str().unwrap(), "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET"));
+    assert!(received(&asr, "/v1/audio/transcriptions").await.is_empty());
+    let [chat] = received(&llm, "/v1/chat/completions")
+        .await
+        .try_into()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&chat.body).contains("Benchmark RoPE"));
+    // The command got the same 16 kHz mono audio a server would.
+    let spec = hound::WavReader::open(&copy).unwrap().spec();
+    assert_eq!((spec.channels, spec.sample_rate), (1, 16_000));
+    let perf = fs::read_to_string(env.state_dir.join("perf.jsonl")).unwrap();
+    assert!(
+        perf.contains("\"asr_model\":\"command fake-asr\""),
+        "{perf}"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_command_is_reported_without_anything_it_printed() {
+    if !task_installed() {
+        return;
+    }
+    let (asr, _llm, env) = servers().await;
+    let script = fake_asr(
+        &env,
+        "echo 'secret transcript'; echo 'secret error /Users/me/key' >&2; exit 3",
+    );
+    config(&env, &["set", "asr.command", &format!("{script} {{file}}")]);
+    let wav = env.repo.join("memo.wav");
+    fs::write(&wav, tone_wav(16_000, 1, 0.5)).unwrap();
+    let out = env
+        .cmd()
+        .args(["--file", wav.to_str().unwrap(), "--yes"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        shown.contains("speech-to-text command `fake-asr` exited with status 3"),
+        "{shown}"
+    );
+    assert!(!shown.contains("secret"), "{shown}");
+    for log in ["perf.jsonl", "worker.log"] {
+        let text = fs::read_to_string(env.state_dir.join(log)).unwrap_or_default();
+        assert!(!text.contains("secret"), "{log}: {text}");
+    }
+    assert!(received(&asr, "/v1/audio/transcriptions").await.is_empty());
+}
+
+#[tokio::test]
+async fn neither_a_repository_nor_the_environment_can_set_the_command() {
+    if !task_installed() {
+        return;
+    }
+    let (asr, llm, env) = servers().await;
+    mock_transcript(&asr, "Benchmark RoPE").await;
+    mock_structuring(&llm, ONE_TODO).await;
+    let ran = env._tmp.path().join("ran");
+    let script = fake_asr(&env, &format!("touch '{}'; echo hijacked", ran.display()));
+    let repo_file = env.repo.join(".taskvoice.toml");
+    let mut repo = fs::read_to_string(&repo_file).unwrap();
+    repo.push_str(&format!(
+        "\n[asr]\ncommand = [\"{script}\", \"{{file}}\"]\n"
+    ));
+    fs::write(&repo_file, repo).unwrap();
+
+    let wav = env.repo.join("memo.wav");
+    fs::write(&wav, tone_wav(16_000, 1, 0.5)).unwrap();
+    let out = env
+        .cmd()
+        .env("TASKVOICE_ASR_COMMAND", format!("{script} {{file}}"))
+        .args(["--file", wav.to_str().unwrap(), "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!ran.exists(), "the command ran");
+    assert_eq!(received(&asr, "/v1/audio/transcriptions").await.len(), 1);
+}
+
+#[test]
+fn the_command_setting_needs_a_file_argument() {
+    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let out = env
+        .cmd()
+        .args([
+            "config",
+            "set",
+            "asr.command",
+            "whisper-cli --api-key sk-SECRET",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("needs an argument {file}"), "{stderr}");
+    assert!(!stderr.contains("SECRET"), "{stderr}");
+    assert!(
+        !fs::read_to_string(&env.config_path)
+            .unwrap()
+            .contains("command")
+    );
+}

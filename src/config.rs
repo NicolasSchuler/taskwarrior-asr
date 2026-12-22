@@ -184,6 +184,13 @@ pub struct AsrConfig {
     /// Read only from the user's config file; values are never shown. Default none.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
+    /// A local program that transcribes instead of the server: the program and its arguments,
+    /// run without a shell, with the argument `{file}` replaced by the audio file's path; what it
+    /// prints is the transcript. It gets the same deadline as a server request. Read only from
+    /// the user's config file, never from a repository or the environment. Default none (use the
+    /// server).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
 }
 
 impl Default for AsrConfig {
@@ -197,6 +204,7 @@ impl Default for AsrConfig {
             language: None,
             send_prompt: true,
             extra_fields: BTreeMap::new(),
+            command: Vec::new(),
         }
     }
 }
@@ -1062,6 +1070,9 @@ impl Config {
             .map(|key| unknown_settings_warning(&[key], path))
             .collect();
         warnings.extend(pass_through_warnings(&config));
+        warnings.extend(asr_command_problem(&config.asr.command).map(|problem| {
+            format!("`asr.command` {problem}, so transcription fails until it is fixed")
+        }));
         config.normalize();
         Ok(ParsedFile {
             config,
@@ -1086,6 +1097,7 @@ impl Config {
                 language: Some("en".into()),
                 send_prompt: false,
                 extra_fields: BTreeMap::from([("languages[]".into(), serde_json::json!(["en"]))]),
+                command: vec!["whisper-cli".into(), "-f".into(), "{file}".into()],
             },
             llm: LlmConfig {
                 base_url: "https://llm.example/v1".into(),
@@ -1705,6 +1717,18 @@ impl Config {
     /// The value of `setting` (a dotted key) for display, with secrets hidden and credentials
     /// in URLs masked. `None` when `setting` is not a setting.
     pub fn display_setting(&self, setting: &str) -> Option<SettingDisplay> {
+        if setting == "asr.command" {
+            let argv = &self.asr.command;
+            return Some(if argv.is_empty() {
+                SettingDisplay::Unset
+            } else {
+                SettingDisplay::Value(format!(
+                    "{} with {} arguments (not shown)",
+                    command_program_name(argv),
+                    argv.len() - 1
+                ))
+            });
+        }
         if let Some((table, field)) = PassThrough::parse(setting) {
             let shown = match field {
                 Some(field) if table.fields(self).contains_key(field) => SettingDisplay::Hidden,
@@ -1761,6 +1785,16 @@ impl Config {
             return self
                 .set_pass_through(table, field, raw)
                 .map(|()| Vec::new());
+        }
+        if setting == "asr.command" {
+            let argv = parse_command(raw).ok_or_else(|| {
+                "`asr.command` must be a list of text in quotes, like [\"whisper-cli\", \"-f\", \"{file}\"], or words separated by spaces".to_string()
+            })?;
+            if let Some(problem) = asr_command_problem(&argv) {
+                return Err(format!("`asr.command` {problem}"));
+            }
+            self.asr.command = argv;
+            return Ok(Vec::new());
         }
         let schema = TomlSchema::config();
         let kind = match schema.value(setting) {
@@ -1884,6 +1918,46 @@ impl Config {
         table.fields_mut(self).insert(field.to_string(), value);
         Ok(())
     }
+}
+
+/// The argument of `asr.command` replaced by the audio file's path.
+pub(crate) const ASR_COMMAND_FILE: &str = "{file}";
+
+/// What is wrong with `argv` as `asr.command`, if anything (nothing when it is unset).
+pub(crate) fn asr_command_problem(argv: &[String]) -> Option<&'static str> {
+    let (program, args) = argv.split_first()?;
+    if program.trim().is_empty() {
+        return Some("needs a program first");
+    }
+    if !args.iter().any(|arg| arg.contains(ASR_COMMAND_FILE)) {
+        return Some("needs an argument {file}, which becomes the audio file's path");
+    }
+    None
+}
+
+/// The file name of `argv`'s program, for messages: never its directory or arguments.
+pub(crate) fn command_program_name(argv: &[String]) -> String {
+    argv.first()
+        .map(Path::new)
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "(none)".into())
+}
+
+/// `asr.command` typed on the command line: a TOML list of text, or words separated by spaces.
+fn parse_command(raw: &str) -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Wrapper {
+        v: Vec<String>,
+    }
+    let text = raw.trim();
+    if text.starts_with('[') {
+        let value = text.parse::<toml_edit::Value>().ok()?;
+        return toml::from_str::<Wrapper>(&format!("v = {value}"))
+            .ok()
+            .map(|wrapper| wrapper.v);
+    }
+    Some(text.split_whitespace().map(str::to_string).collect())
 }
 
 /// Clear the saved key settings (`api_key`, `api_key_env`) of every server whose address in

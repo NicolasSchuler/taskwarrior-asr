@@ -30,6 +30,10 @@ send_prompt = true
 # Fields taskvoice sends itself win, and `config get` never shows the values.
 # See docs/connect-servers.md.
 # extra_fields = { "languages[]" = ["en"] }
+# A local program that transcribes instead of the server, run without a shell; {file} becomes the
+# audio file's path and what it prints is the transcript. Only read from this file. See
+# docs/connect-servers.md.
+# command = ["whisper-cli", "-m", "/path/to/ggml-base.bin", "-np", "-nt", "-f", "{file}"]
 
 [llm]
 # OpenAI-compatible base URL; taskvoice POSTs to <base_url>/chat/completions.

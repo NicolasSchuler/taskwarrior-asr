@@ -46,7 +46,7 @@ pub(crate) async fn run_ask_flow(
         notify_enabled,
     } = output;
     let mut metrics = RunMetrics::new("ask", process_start);
-    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let providers = Providers::new(cfg)?;

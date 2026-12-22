@@ -59,6 +59,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `asr.base_url`, `asr.model`, `llm.base_url`, `llm.model` | Use other servers or models. See [Connect your servers](connect-servers.md) |
 | `asr.api_key_env`, `llm.api_key_env` | Name the environment variable that holds a server's key. See [API keys](#api-keys) |
 | `asr.language` | Tell the speech-to-text server which language you speak instead of letting it guess |
+| `asr.command` | Transcribe with a program on your computer instead of a server. See [Transcribe with a local command](connect-servers.md#transcribe-with-a-local-command) |
 | `asr.extra_fields`, `llm.extra_body`, `asr.send_prompt` | Send server options taskvoice has no setting for, or leave the vocabulary prompt out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting) |
 | `vocabulary` | List names and jargon so they are recognized and spelled correctly |
 | `llm.instructions` | Give the LLM standing instructions. See [Custom instructions](#custom-instructions) |

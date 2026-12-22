@@ -637,7 +637,7 @@ async fn run_capture_worker_with(
     let explicit_instructions = capture_flags.instructions;
     let process_start = Instant::now();
     let mut metrics = RunMetrics::new("toggle", process_start);
-    metrics.asr_model = Some(cfg.asr.model.clone());
+    metrics.asr_model = Some(crate::asr::AsrClient::model_label(&cfg.asr));
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let mut log = WorkerLog::new(state_dir);
