@@ -1,7 +1,8 @@
 //! A one-line text editor for fields inside an interactive view (a due date on a Review card, a
-//! note in a list): the text, a cursor, the usual editing keys, and a rendering that keeps the
-//! cursor in view. It reads no input and writes nothing; the view hands it each key event and
-//! draws the row it returns.
+//! note or title typed in Today and Triage): the text, a cursor, the usual editing keys, and a
+//! rendering that keeps the cursor in view. It reads no input and writes nothing; the view hands
+//! it each key event and draws the row it returns. The text never holds a control character, so
+//! what it renders needs no further sanitizing.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
@@ -9,8 +10,16 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::ui::style;
 
-/// The most characters a field takes; more typing is ignored.
+/// How many characters typing may reach unless the view sets its own limit; more typing is
+/// ignored. A longer starting text is kept whole, so editing never cuts it.
 const MAX_CHARS: usize = 1000;
+
+/// Modifiers that make a key a shortcut rather than a typed character.
+const SHORTCUT: KeyModifiers = KeyModifiers::CONTROL
+    .union(KeyModifiers::ALT)
+    .union(KeyModifiers::SUPER)
+    .union(KeyModifiers::META)
+    .union(KeyModifiers::HYPER);
 
 /// What a key did to a [`LineEdit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,19 +45,26 @@ pub enum LineEditKey {
 pub struct LineEdit {
     text: String,
     cursor: usize,
+    /// The most characters the text takes.
+    limit: usize,
 }
 
 impl LineEdit {
     /// An editor holding `text` (line breaks become spaces), with the cursor at its end.
     pub fn new(text: &str) -> Self {
+        Self::with_limit(text, MAX_CHARS)
+    }
+
+    /// The same, where typing stops at `limit` characters.
+    pub fn with_limit(text: &str, limit: usize) -> Self {
         let text: String = text
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
-            .take(MAX_CHARS)
             .collect();
         Self {
             cursor: text.len(),
             text,
+            limit,
         }
     }
 
@@ -83,7 +99,9 @@ impl LineEdit {
             KeyCode::Backspace if alt => self.cut(self.word_start()..self.cursor),
             KeyCode::Backspace => self.cut(self.previous_boundary()..self.cursor),
             KeyCode::Delete => self.cut(self.cursor..self.next_boundary()),
-            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => self.insert(c),
+            KeyCode::Char(c) if !key.modifiers.intersects(SHORTCUT) && !c.is_control() => {
+                self.insert(c)
+            }
             _ => LineEditKey::Ignored,
         }
     }
@@ -106,7 +124,7 @@ impl LineEdit {
     }
 
     fn insert(&mut self, c: char) -> LineEditKey {
-        if self.text.chars().count() >= MAX_CHARS {
+        if self.text.chars().count() >= self.limit {
             return LineEditKey::Ignored;
         }
         self.text.insert(self.cursor, c);
@@ -273,16 +291,30 @@ mod tests {
     }
 
     #[test]
-    fn control_characters_never_enter_the_text_and_the_length_is_capped() {
+    fn control_characters_never_enter_the_text_and_typing_stops_at_the_limit() {
         let edit = LineEdit::new("a\nb\tc\u{1b}[31m");
         assert!(
             !edit.text().chars().any(char::is_control),
             "{:?}",
             edit.text()
         );
+        // A longer text is kept whole (saving it unchanged must not cut it); typing stops.
         let mut full = LineEdit::new(&"x".repeat(MAX_CHARS + 5));
-        assert_eq!(full.text().len(), MAX_CHARS);
+        assert_eq!(full.text().len(), MAX_CHARS + 5);
         assert_eq!(full.handle(&key(KeyCode::Char('y'))), LineEditKey::Ignored);
+        assert_eq!(full.handle(&key(KeyCode::Backspace)), LineEditKey::Edited);
+        let mut short = LineEdit::with_limit("ab", 3);
+        typed(&mut short, "c");
+        assert_eq!(short.handle(&key(KeyCode::Char('d'))), LineEditKey::Ignored);
+        assert_eq!(short.text(), "abc");
+        // A key held with a modifier is a shortcut, not a typed character.
+        let mut empty = LineEdit::new("");
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::SUPER, KeyModifiers::META] {
+            let shortcut = KeyEvent::new(KeyCode::Char('x'), modifiers);
+            assert_eq!(empty.handle(&shortcut), LineEditKey::Ignored);
+        }
+        let shifted = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        assert_eq!(empty.handle(&shifted), LineEditKey::Edited);
     }
 
     #[test]

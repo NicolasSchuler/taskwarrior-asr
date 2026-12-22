@@ -100,7 +100,7 @@ Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, `+3d`, 
 | <kbd>?</kbd> | List every key; the next key closes the list |
 | <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit |
 
-While you type a note or title, <kbd>Backspace</kbd> removes a character, <kbd>Ctrl</kbd>+<kbd>W</kbd> a word and <kbd>Ctrl</kbd>+<kbd>U</kbd> the line.
+While you type a note or title, the line edits like [a field in Review](#changing-an-item-in-place): <kbd>←</kbd>/<kbd>→</kbd> and <kbd>Home</kbd>/<kbd>End</kbd> (or <kbd>Ctrl</kbd>+<kbd>A</kbd>/<kbd>E</kbd>) move, <kbd>Backspace</kbd> removes a character, <kbd>Ctrl</kbd>+<kbd>W</kbd> a word and <kbd>Ctrl</kbd>+<kbd>U</kbd> everything before the cursor.
 
 ## Triage
 

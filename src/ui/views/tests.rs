@@ -1905,3 +1905,45 @@ fn issue_links_show_on_the_row_in_the_details_and_on_the_triage_card() {
             .any(|l| l.contains('↗'))
     );
 }
+
+/// The Today and Triage prompt row shows the typed text around its cursor and fits the width;
+/// the keys follow while there is room.
+#[test]
+fn the_prompt_row_fits_and_shows_the_cursor_where_it_is() {
+    let tasks = vec![stale_task(3)];
+    let mut edit = crate::ui::line_edit::LineEdit::new("Checked with Ana");
+    let prompt_row = |edit: &crate::ui::line_edit::LineEdit, width: usize| -> String {
+        let frame = render_today_selection(
+            &TodayView {
+                tasks: &tasks,
+                scope: "paper",
+                selected: Some(0),
+                viewport_rows: 10,
+                prompt: Some(PromptLine {
+                    label: "Note for #3",
+                    edit,
+                }),
+                ..TodayView::default()
+            },
+            RenderEnv::plain(width),
+        );
+        frame
+            .lines
+            .into_iter()
+            .find(|line| line.contains("✎ Note for"))
+            .expect("prompt row")
+    };
+    let wide = prompt_row(&edit, 80);
+    assert_eq!(
+        wide,
+        "  ✎ Note for #3: Checked with Ana▏  Enter save · Esc cancel"
+    );
+    edit.handle(&crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Home,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    let narrow = prompt_row(&edit, 30);
+    assert!(display_width(&narrow) <= 30, "{narrow:?}");
+    assert!(narrow.contains("▏Checked"), "{narrow:?}");
+    assert!(!narrow.contains("Enter save"), "{narrow:?}");
+}
