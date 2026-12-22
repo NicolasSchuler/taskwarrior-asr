@@ -51,6 +51,7 @@ impl LlmClient {
                             "LLM analysis failed on segment {segment} ({err}). Kept transcript and bookmarks without a summary."
                         ),
                         usage: stats.usage,
+                        error: err,
                     };
                 }
             }
@@ -85,6 +86,7 @@ impl LlmClient {
                     "LLM meeting analysis failed ({err}). Kept transcript and bookmarks without a summary."
                 ),
                 usage: stats.usage,
+                error: err,
             },
         }
     }

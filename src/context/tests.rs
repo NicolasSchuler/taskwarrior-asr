@@ -78,13 +78,7 @@ fn repo_config_names_unknown_keys_and_knows_every_field() {
 }
 
 fn init_git_repo(dir: &Path) {
-    let status = Command::new("git")
-        .arg("init")
-        .arg("-q")
-        .current_dir(dir)
-        .status()
-        .expect("git init");
-    assert!(status.success());
+    crate::test_git::init(dir);
 }
 
 #[test]
@@ -330,55 +324,18 @@ fn unicode_repo_resolves_symbol_only_repo_is_unresolved_and_last_repo_uses_workt
     // Worktree plain-path `last_repo` resolves the main repository name (not the worktree folder).
     let main_repo = tmp.path().join("shared-paper");
     fs::create_dir_all(&main_repo).unwrap();
-    init_git_repo(&main_repo);
-    fs::write(main_repo.join("README.md"), "# init\n").unwrap();
-    assert!(
-        Command::new("git")
-            .args([
-                "-c",
-                "user.name=T",
-                "-c",
-                "user.email=t@e",
-                "add",
-                "README.md"
-            ])
-            .current_dir(&main_repo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args([
-                "-c",
-                "user.name=T",
-                "-c",
-                "user.email=t@e",
-                "commit",
-                "-q",
-                "-m",
-                "init"
-            ])
-            .current_dir(&main_repo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::test_git::init_with_commit(&main_repo, "README.md", "# init\n");
     let wt_dir = tmp.path().join("wt-feature-branch");
-    assert!(
-        Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "feat",
-                wt_dir.to_str().unwrap()
-            ])
-            .current_dir(&main_repo)
-            .status()
-            .unwrap()
-            .success()
+    crate::test_git::run(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            wt_dir.to_str().unwrap(),
+        ],
     );
     fs::write(state.join("last_repo"), format!("{}\n", wt_dir.display())).unwrap();
     let loaded = read_last_repo(&state).expect("read worktree last_repo");
@@ -452,14 +409,7 @@ fn nested_repo_subdirectory_resolves_its_own_common_dir_not_a_parent_repo() {
     let sub = child.join("src").join("nested");
     fs::create_dir_all(&sub).unwrap();
     for repo in [&parent, &child] {
-        assert!(
-            Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(repo)
-                .status()
-                .unwrap()
-                .success()
-        );
+        init_git_repo(repo);
     }
     let meta = detect_git_metadata(&sub).expect("git metadata");
     assert_eq!(meta.common_repo_name.as_deref(), Some("myapp"));

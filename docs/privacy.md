@@ -69,7 +69,7 @@ Server failure messages use the endpoint origin, status and a short error catego
 
 ## Notifications
 
-Notifications can show saved task descriptions. A meeting with only a summary can show the title and file path. Your system may keep a history of these messages.
+Notifications can show saved task descriptions. A meeting with only a summary can show the title and file path. When Taskwarrior refuses a change, or saves it but reports an error, the notification shows its message (or a hook's), which can name a task. Your spoken words are cut out of that message. Your system may keep a history of these messages.
 
 Use `--no-notify` for one run or set `behavior.notify = false` in [your config](configuration.md). See [when notifications appear](integrations.md#desktop-notifications).
 
@@ -93,7 +93,7 @@ Use `--no-notify` for one run or set `behavior.notify = false` in [your config](
 | `failed/*.committing` and `failed/*.uncertain` | Original saved input or details of an operation whose result needs checking | Retained for [manual reconciliation](undo-and-retry.md#if-a-write-might-have-succeeded), excluded from the retry queue |
 | `meeting_sessions/` | Meeting records: transcript, summary, bookmarks, and chunk audio while `meeting.keep_audio` is on, if any chunk failed, or if all chunks were silent | Never. Kept until `taskvoice meeting delete` |
 | `meetings/` | Meeting summaries in Markdown, including the transcript, when no other folder is configured | Never. `meeting delete --delete-markdown` removes a summary |
-| `worker.log` | What the hotkey worker did. Never transcripts, task text, instructions or keys | Trimmed automatically |
+| `worker.log` | What the hotkey worker did: steps, counts, exit codes and paths. Never transcripts, task text, instructions, keys or Taskwarrior's own messages | Trimmed automatically |
 | `tmp/` | Drafts from the Review screen's editor | Deleted after editing. A draft that failed to parse is kept and deleted automatically later |
 | `status_cooldown/` | Timestamps for `status --cooldown` | Never |
 | `capture.pid` | Exists only while a hotkey recording runs | Removed when the recording ends. A leftover one is removed by the next `toggle` |

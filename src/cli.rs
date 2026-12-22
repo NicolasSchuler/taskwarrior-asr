@@ -178,6 +178,13 @@ pub struct Cli {
     )]
     pub instructions: Option<String>,
 
+    /// When the LLM cannot structure a capture made with `--yes` or the hotkey (unreachable,
+    /// key rejected, timed out, or an unusable reply), save the words as one task anyway, as
+    /// earlier versions did. Without it such a capture is kept for `taskvoice retry` and
+    /// taskvoice exits with an error. For a meeting, finish with exit code 0 on a raw-only note.
+    #[arg(long, global = true, help_heading = GLOBAL)]
+    pub allow_fallback: bool,
+
     /// Transcribe an existing audio file (any format your ASR server accepts) instead of
     /// recording from the microphone. Only for bare `taskvoice` and `taskvoice record`.
     #[arg(long, value_name = "AUDIO_PATH")]
@@ -916,6 +923,25 @@ impl Cli {
         Ok(cli)
     }
 
+    /// Whether the command runs the LLM pass that structures a capture or summarizes a meeting,
+    /// the only one `-i/--instructions` and `--allow-fallback` affect.
+    fn runs_model_pass(&self) -> bool {
+        match &self.command {
+            None
+            | Some(
+                Command::Record(_)
+                | Command::Text(_)
+                | Command::Toggle(_)
+                | Command::CaptureWorker(_),
+            ) => true,
+            Some(Command::Meeting(args)) => {
+                matches!(args.action, None | Some(MeetingCommand::Reprocess(_)))
+            }
+            Some(Command::Retry(args)) => !args.list && !args.drop,
+            Some(_) => false,
+        }
+    }
+
     /// A flag that would be accepted and then silently ignored (or that contradicts another),
     /// described for the user, or `None`. Covers what clap's own `conflicts_with` cannot
     /// express: flags of the top-level command or of `meeting` combined with a subcommand, and
@@ -953,30 +979,21 @@ impl Cli {
             }
         }
 
-        if self.instructions.is_some() {
-            let used = match &self.command {
-                None
-                | Some(
-                    Command::Record(_)
-                    | Command::Text(_)
-                    | Command::Toggle(_)
-                    | Command::CaptureWorker(_),
-                ) => true,
-                Some(Command::Meeting(args)) => {
-                    matches!(args.action, None | Some(MeetingCommand::Reprocess(_)))
-                }
-                Some(Command::Retry(args)) => !args.list && !args.drop,
-                Some(_) => false,
+        if !self.runs_model_pass() {
+            let shown = match &self.command {
+                Some(Command::Retry(args)) if args.list => "retry --list".to_string(),
+                Some(Command::Retry(_)) => "retry --drop".to_string(),
+                _ => command.clone(),
             };
-            if !used {
-                let shown = match &self.command {
-                    Some(Command::Retry(args)) if args.list => "retry --list".to_string(),
-                    Some(Command::Retry(_)) => "retry --drop".to_string(),
-                    _ => command.clone(),
-                };
-                return Some(format!(
-                    "`-i/--instructions` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `toggle`)"
-                ));
+            for (given, flag) in [
+                (self.instructions.is_some(), "`-i/--instructions`"),
+                (self.allow_fallback, "`--allow-fallback`"),
+            ] {
+                if given {
+                    return Some(format!(
+                        "{flag} has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `toggle`)"
+                    ));
+                }
             }
         }
 

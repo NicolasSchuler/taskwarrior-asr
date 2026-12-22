@@ -83,6 +83,11 @@ pub mod worker_log;
 
 mod application;
 
+/// Hermetic Git for unit tests; the same file serves the integration-test harness.
+#[cfg(test)]
+#[path = "../tests/support/git.rs"]
+pub(crate) mod test_git;
+
 pub(crate) use application::capture::{
     MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, NOTHING_HEARD_TITLE, heard_nothing, mic_warning,
     nothing_heard_message,
@@ -97,9 +102,9 @@ pub(crate) use application::input::{
 pub(crate) use application::input::{HELD_KEY_GAP, HELD_KEY_TIMINGS, held_key_press_times};
 pub use application::review::compute_related_hints;
 pub(crate) use application::review::{ReviewDecision, ReviewRequest, review_items_interactive};
-pub(crate) use application::workspace::{spawn_workspace_prefetch, spawn_workspace_prefetch_at};
+pub(crate) use application::workspace::spawn_workspace_prefetch_at;
 use application::{CaptureOutput, CaptureRequest};
-pub(crate) use application::{capture_origin, remove_in_flight};
+pub(crate) use application::{capture_clock, capture_origin, remove_in_flight};
 
 use crate::cli::{Cli, Command};
 use crate::config::{Config, state_dir};
@@ -223,6 +228,7 @@ pub async fn run_with_start_and_notify(
         explicit_project: cli.project.as_deref(),
         explicit_instructions: cli.instructions.as_deref(),
         process_start,
+        captured_at: None,
     };
     let output = CaptureOutput {
         cli: &cli,
@@ -278,7 +284,10 @@ pub async fn run_with_start_and_notify(
                 &state,
                 effective_cwd,
                 cli.project.as_deref(),
-                cli.instructions.as_deref(),
+                toggle::WorkerCapture {
+                    instructions: cli.instructions.as_deref(),
+                    allow_fallback: cli.allow_fallback,
+                },
                 cli.config.as_deref(),
                 notify_enabled,
             )?;
@@ -308,9 +317,13 @@ pub async fn run_with_start_and_notify(
                 &state,
                 effective_cwd,
                 cli.project.as_deref(),
-                cli.instructions
-                    .as_deref()
-                    .or(forwarded_instructions.as_deref()),
+                toggle::WorkerCapture {
+                    instructions: cli
+                        .instructions
+                        .as_deref()
+                        .or(forwarded_instructions.as_deref()),
+                    allow_fallback: cli.allow_fallback,
+                },
                 args.pid_file.as_deref(),
                 notify_enabled,
             )

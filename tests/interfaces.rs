@@ -668,12 +668,7 @@ fn findings_narrow_by_tags_dates_and_branch() {
     );
 
     // A bare `--branch` means the branch the repository is on now.
-    let checkout = std::process::Command::new("git")
-        .args(["checkout", "-q", "-b", "topic/bare-branch"])
-        .current_dir(&env.repo)
-        .status()
-        .unwrap();
-    assert!(checkout.success());
+    support::git::run(&env.repo, &["checkout", "-q", "-b", "topic/bare-branch"]);
     json_result(&env, &["note", "Logged on the topic branch"]);
     assert_eq!(
         findings_json(&env, &["--branch"]),

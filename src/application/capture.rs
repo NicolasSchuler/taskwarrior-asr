@@ -1,14 +1,17 @@
 //! Record or load audio, transcribe it, and route text through structuring and Review.
 
-use super::commit::{CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize};
+use super::commit::{
+    CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize,
+    keep_unstructured_capture,
+};
 use super::input::{
     DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, is_discard_key,
     recording_discard_key,
 };
 use super::review::{ReviewDecision, ReviewRequest, review_items_interactive};
-use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch};
+use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
-    CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, preserve_in_flight,
+    CaptureOutput, CaptureRequest, FlowOutcome, capture_clock, capture_origin, preserve_in_flight,
     remove_in_flight,
 };
 use crate::application::workspace::emit_context_warning;
@@ -20,7 +23,7 @@ use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
 use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
-use crate::llm::{LlmClient, StructureOutcome};
+use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
@@ -36,6 +39,7 @@ use crate::{
     termination_requested,
 };
 use anyhow::bail;
+use chrono::Local;
 use crossterm::event::{Event, KeyCode, KeyEventKind};
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
@@ -126,6 +130,7 @@ pub(crate) async fn run_voice_flow(
         explicit_project,
         explicit_instructions,
         process_start,
+        captured_at,
     } = request;
     let CaptureOutput {
         cli,
@@ -136,6 +141,8 @@ pub(crate) async fn run_voice_flow(
     let shared_http = build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs))?;
 
     loop {
+        // A retry keeps the time the words were first spoken; a new recording starts now.
+        let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
         let mut metrics = RunMetrics::new(source.label(), process_start);
         metrics.asr_model = Some(cfg.asr.model.clone());
         metrics.llm_model = Some(cfg.llm.model.clone());
@@ -153,10 +160,11 @@ pub(crate) async fn run_voice_flow(
                 merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
             metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
             emit_context_warning(&ctx, cli, ui);
-            let handle = spawn_workspace_prefetch(
+            let handle = spawn_workspace_prefetch_at(
                 tw.clone(),
                 ctx.clone(),
                 cfg.behavior.default_due_time.clone(),
+                capture_clock(captured_at),
                 ui.is_tty && !cli.yes,
             );
             let (bytes, filename) = load_audio_file(path)?;
@@ -187,10 +195,11 @@ pub(crate) async fn run_voice_flow(
 
             // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
             // outlasts the recording and transcription.
-            let handle = spawn_workspace_prefetch(
+            let handle = spawn_workspace_prefetch_at(
                 tw.clone(),
                 ctx.clone(),
                 cfg.behavior.default_due_time.clone(),
+                capture_clock(captured_at),
                 ui.is_tty && !cli.yes,
             );
 
@@ -201,7 +210,7 @@ pub(crate) async fn run_voice_flow(
             (ctx, out, handle, Some(device_name))
         };
         metrics.project = ctx.project.clone();
-        let origin = capture_origin(&ctx, cwd, explicit_instructions);
+        let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
 
         // WAV bytes. For a microphone recording the transcribing frame is shown first and the
         // encoding runs on the blocking pool (`spawn_blocking`).
@@ -477,7 +486,19 @@ pub(super) async fn process_recording(
     .await;
 
     match reviewed {
-        Ok((
+        Ok(StructureStep::ModelUnavailable(error)) => {
+            let _ = renderer.clear();
+            guard.restore();
+            Err(keep_unstructured_capture(
+                error,
+                in_flight,
+                execution,
+                &transcript,
+                output,
+                metrics,
+            ))
+        }
+        Ok(StructureStep::Reviewed(
             ReviewDecision::Commit {
                 items,
                 transcript: edited_transcript,
@@ -503,14 +524,14 @@ pub(super) async fn process_recording(
             )?;
             Ok(RecordingOutcome::Committed)
         }
-        Ok((ReviewDecision::ReRecord, _)) => {
+        Ok(StructureStep::Reviewed(ReviewDecision::ReRecord, _)) => {
             let removal_warning = remove_in_flight(in_flight);
             renderer.clear()?;
             guard.restore();
             warn_unless_json(removal_warning, cli, ui);
             Ok(RecordingOutcome::ReRecord)
         }
-        Ok((ReviewDecision::Cancel, _)) => {
+        Ok(StructureStep::Reviewed(ReviewDecision::Cancel, _)) => {
             end_before_commit(renderer, guard, in_flight, no_safety_copy, cli, ui)
         }
         Err(err) => {
@@ -592,8 +613,10 @@ pub(super) async fn run_text_string_flow(
         explicit_project,
         explicit_instructions,
         process_start,
+        captured_at,
     } = request;
     let CaptureOutput { cli, ui, .. } = output;
+    let captured_at = captured_at.unwrap_or_else(|| Local::now().fixed_offset());
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("text input cannot be empty"));
@@ -610,10 +633,11 @@ pub(super) async fn run_text_string_flow(
     emit_context_warning(&ctx, cli, ui);
 
     let tw = TaskwarriorClient::default();
-    let prefetch_handle = spawn_workspace_prefetch(
+    let prefetch_handle = spawn_workspace_prefetch_at(
         tw.clone(),
         ctx.clone(),
         cfg.behavior.default_due_time.clone(),
+        capture_clock(captured_at),
         ui.is_tty && !cli.yes,
     );
     let llm = LlmClient::new(cfg.llm.clone())?;
@@ -641,8 +665,24 @@ pub(super) async fn run_text_string_flow(
     )
     .await;
 
+    let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
+    let execution = CaptureExecution {
+        cfg,
+        ctx: &ctx,
+        state_dir,
+        origin: &origin,
+        tw: &tw,
+        source,
+    };
     match reviewed {
-        Ok((
+        Ok(StructureStep::ModelUnavailable(error)) => {
+            renderer.clear()?;
+            guard.restore();
+            Err(keep_unstructured_capture(
+                error, None, execution, trimmed, output, metrics,
+            ))
+        }
+        Ok(StructureStep::Reviewed(
             ReviewDecision::Commit {
                 items,
                 transcript: edited_transcript,
@@ -653,14 +693,7 @@ pub(super) async fn run_text_string_flow(
             guard.restore();
             commit_and_finalize(
                 &mut renderer,
-                CaptureExecution {
-                    cfg,
-                    ctx: &ctx,
-                    state_dir,
-                    origin: &capture_origin(&ctx, cwd, explicit_instructions),
-                    tw: &tw,
-                    source,
-                },
+                execution,
                 ReviewedCapture {
                     items: &items,
                     review,
@@ -675,7 +708,7 @@ pub(super) async fn run_text_string_flow(
             )?;
             Ok(FlowOutcome::Committed)
         }
-        Ok((ReviewDecision::Cancel | ReviewDecision::ReRecord, _)) => {
+        Ok(StructureStep::Reviewed(ReviewDecision::Cancel | ReviewDecision::ReRecord, _)) => {
             renderer.clear()?;
             guard.restore();
             if !cli.json {
@@ -963,6 +996,15 @@ struct StructureRequest<'a> {
     audio_stages: bool,
 }
 
+/// How structuring a capture ended.
+enum StructureStep {
+    /// Review (or `--yes`) decided; the warnings shown so far, for `--json`.
+    Reviewed(ReviewDecision, Vec<String>),
+    /// Unattended (`--yes` without `--allow-fallback`), and the model could not structure the
+    /// words: keep them for `taskvoice retry` (decision D3).
+    ModelUnavailable(LlmError),
+}
+
 async fn run_structure_and_review(
     renderer: &mut InlineRenderer,
     guard: &mut TerminalGuard,
@@ -970,7 +1012,7 @@ async fn run_structure_and_review(
     output: CaptureOutput<'_>,
     metrics: &mut RunMetrics,
     cancel: &mut ProcessingCancel,
-) -> anyhow::Result<(ReviewDecision, Vec<String>)> {
+) -> anyhow::Result<StructureStep> {
     let StructureRequest {
         cfg,
         llm,
@@ -1012,7 +1054,7 @@ async fn run_structure_and_review(
                 let polled = cancel.poll(ui);
                 if polled == ProcessingPoll::Cancel {
                     prefetch_handle.abort();
-                    return Ok((ReviewDecision::Cancel, Vec::new()));
+                    return Ok(StructureStep::Reviewed(ReviewDecision::Cancel, Vec::new()));
                 }
                 if ui.animations || polled == ProcessingPoll::NoticeChanged {
                     if ui.animations {
@@ -1047,7 +1089,7 @@ async fn run_structure_and_review(
     let workspace_warning = prefetched.warning;
 
     if cancel.poll(ui) == ProcessingPoll::Cancel {
-        return Ok((
+        return Ok(StructureStep::Reviewed(
             ReviewDecision::Cancel,
             workspace_warning.into_iter().collect(),
         ));
@@ -1062,7 +1104,7 @@ async fn run_structure_and_review(
             _ = interval.tick() => {
                 let polled = cancel.poll(ui);
                 if polled == ProcessingPoll::Cancel {
-                    return Ok((
+                    return Ok(StructureStep::Reviewed(
                         ReviewDecision::Cancel,
                         workspace_warning.into_iter().collect(),
                     ));
@@ -1088,7 +1130,8 @@ async fn run_structure_and_review(
     };
     metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
 
-    let (items, llm_warning) = match outcome {
+    // A fallback keeps the detailed warning for `--json` and shows one line to people.
+    let (items, llm_warning, llm_notice) = match outcome {
         StructureOutcome::Structured {
             items,
             repaired,
@@ -1097,32 +1140,40 @@ async fn run_structure_and_review(
             metrics.llm_repaired = repaired;
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;
-            (items, None)
+            (items, None, None)
         }
         StructureOutcome::Fallback {
             items,
             warning,
             usage,
+            error,
         } => {
             metrics.llm_fallback = true;
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;
-            (items, Some(warning))
+            if cli.yes && !cli.allow_fallback {
+                return Ok(StructureStep::ModelUnavailable(error));
+            }
+            let notice = fallback_notice(&error, cli, ui);
+            (items, Some(warning), Some(notice))
         }
     };
 
     // LLM fallback output is the raw transcript kept as a todo: it stays unreviewed (and gets the
     // inbox tag) even when confirmed, because nobody has structured it yet.
     let llm_fell_back = llm_warning.is_some();
-    let capture_warnings: Vec<String> = [
-        prior_warning.map(ToString::to_string),
-        workspace_warning,
-        llm_warning,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let combined_warning = (!capture_warnings.is_empty()).then(|| capture_warnings.join("; "));
+    let prior_warning = prior_warning.map(ToString::to_string);
+    let combined_warning = [&prior_warning, &workspace_warning, &llm_notice]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let combined_warning = (!combined_warning.is_empty()).then_some(combined_warning);
+    let capture_warnings: Vec<String> = [prior_warning, workspace_warning, llm_warning]
+        .into_iter()
+        .flatten()
+        .collect();
 
     let preview_review = if llm_fell_back {
         CaptureReview::Unreviewed
@@ -1153,5 +1204,19 @@ async fn run_structure_and_review(
     if llm_fell_back && let ReviewDecision::Commit { review, .. } = &mut decision {
         *review = CaptureReview::Unreviewed;
     }
-    Ok((decision, capture_warnings))
+    Ok(StructureStep::Reviewed(decision, capture_warnings))
+}
+
+/// The one line shown when the LLM could not structure a capture and its words are offered as
+/// one task: in Review (with its edit key), at the plain `[Y/n]` prompt, or on stderr when
+/// `--yes --allow-fallback` saves them unasked.
+fn fallback_notice(error: &LlmError, cli: &Cli, ui: UiContext) -> String {
+    let summary = error.summary();
+    if cli.yes {
+        format!("{summary}: saved your words as one task")
+    } else if ui.is_tty {
+        format!("{summary}: kept your words as one task · [e] edit")
+    } else {
+        format!("{summary}: kept your words as one task")
+    }
 }

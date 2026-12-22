@@ -85,14 +85,7 @@ fn no_project_overrides_native_default() {
 fn other_repo(env: &IsolatedEnv) -> std::path::PathBuf {
     let other = env.repo.with_file_name("other-repo");
     fs::create_dir_all(&other).unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&other)
-            .status()
-            .unwrap()
-            .success()
-    );
+    support::git::init(&other);
     fs::write(other.join(".taskvoice.toml"), "project = \"other\"\n").unwrap();
     other
 }
@@ -337,14 +330,7 @@ fn in_lock(project: &Value) -> bool {
 
 fn git_init(dir: &std::path::Path, settings: &str) {
     fs::create_dir_all(dir).unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(dir)
-            .status()
-            .unwrap()
-            .success()
-    );
+    support::git::init(dir);
     fs::write(dir.join(".taskvoice.toml"), settings).unwrap();
 }
 

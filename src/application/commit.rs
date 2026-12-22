@@ -2,12 +2,17 @@
 
 use super::{CaptureOutput, preserve_in_flight, remove_in_flight};
 use crate::application::workspace::sync_markdown_warn;
-use crate::capture_commit::{CaptureOrigin, CaptureReview, commit_capture};
+use crate::capture_commit::{
+    CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable,
+    OriginalAfterFailure, commit_capture,
+};
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
+use crate::llm::LlmError;
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::{RunMetrics, format_timings_waterfall, receipt_badge, record_perf};
+use crate::recovery::store::save_failed_transcript_with_meta;
 use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::style;
@@ -56,6 +61,59 @@ impl CaptureSource<'_> {
             Self::Retry(_) => "retry",
         }
     }
+}
+
+/// Decision D3: keep the words of an unattended capture the language model could not structure
+/// for `taskvoice retry` instead of committing them. The in-flight copy moves to `failed/` at
+/// stage `llm`; without one, `transcript` is saved with the capture's origin; a capture retried
+/// from the queue stays where it is. With `--json`, prints the failure document. Returns the
+/// error to exit with.
+pub(super) fn keep_unstructured_capture(
+    error: LlmError,
+    in_flight: Option<InFlightCapture>,
+    execution: CaptureExecution<'_>,
+    transcript: &str,
+    output: CaptureOutput<'_>,
+    metrics: RunMetrics,
+) -> anyhow::Error {
+    let CaptureExecution {
+        cfg,
+        ctx,
+        state_dir,
+        origin,
+        source,
+        ..
+    } = execution;
+    let kept = match (source, in_flight) {
+        (CaptureSource::Retry(path), _) => KeptWords::StillQueued(path.to_path_buf()),
+        (_, Some(capture)) => match capture.move_to_failed("llm") {
+            Ok(saved) => KeptWords::Saved(saved.path().to_path_buf()),
+            Err(err) => KeptWords::NotKept(err.to_string()),
+        },
+        (_, None) => {
+            match save_failed_transcript_with_meta(
+                state_dir,
+                transcript,
+                Some(&origin.failed_meta("llm")),
+            ) {
+                Ok(path) => KeptWords::Saved(path),
+                Err(err) => KeptWords::NotKept(err.to_string()),
+            }
+        }
+    };
+    record_perf(
+        state_dir,
+        cfg.behavior.record_metrics,
+        &metrics.into_record("llm_error"),
+    );
+    let failure = ModelUnavailable { error, kept };
+    if output.cli.json
+        && let Ok(doc) = failure.receipt_json(ctx.project.as_deref())
+        && let Ok(text) = serde_json::to_string_pretty(&doc)
+    {
+        let _ = writeln!(io::stdout().lock(), "{text}");
+    }
+    anyhow::Error::new(failure)
 }
 
 /// Commit a reviewed capture, then print the receipt, notify and sync.
@@ -158,16 +216,16 @@ pub(super) fn commit_and_finalize(
     // unsaved partial success, retain the claim for manual reconciliation.
     let mut claim_restore_failed = false;
     if let Some(claim) = claim {
-        let transition = match &committed {
-            Err(failure) if failure.needs_reconciliation() => None,
-            Err(failure) if failure.saved_path().is_none() => {
+        let transition = match committed.as_ref().map_err(|f| f.original_after_failure()) {
+            Err(OriginalAfterFailure::Reconcile) => None,
+            Err(OriginalAfterFailure::Keep) => {
                 let res = claim.restore();
                 if res.is_err() {
                     claim_restore_failed = true;
                 }
                 Some(res)
             }
-            _ => Some(claim.finish()),
+            Ok(_) | Err(OriginalAfterFailure::Superseded) => Some(claim.finish()),
         };
         match transition {
             Some(Ok(())) => {}
@@ -212,22 +270,30 @@ pub(super) fn commit_and_finalize(
             } else {
                 "commit_error"
             };
-            let failure = if failure.needs_reconciliation() {
-                // Drop leaves a recording with its commit marker for inspection.
-                drop(in_flight);
-                failure.into()
-            } else if failure.saved_path().is_some() {
-                warnings.extend(remove_in_flight(in_flight));
-                failure.into()
-            } else {
-                if failure.committed.is_none()
-                    && let Some(ref recording) = in_flight
-                {
-                    recording.clear_commit_marker();
-                }
-                preserve_in_flight(in_flight, "commit", None, failure.into())
-            };
             let _ = renderer.clear();
+            // What was saved gets its normal receipt (or the one `--json` document) before the
+            // error says what failed and where the rest went.
+            print_failure_receipt(&failure, ctx, cli, ui, capture_warnings, &warnings);
+            if !failure.committed_items().is_empty() {
+                sync_markdown_warn(ctx, tw, cli, ui);
+            }
+            let failure = match failure.original_after_failure() {
+                OriginalAfterFailure::Reconcile => {
+                    // Drop leaves a recording with its commit marker for inspection.
+                    drop(in_flight);
+                    failure.into()
+                }
+                OriginalAfterFailure::Superseded => {
+                    warnings.extend(remove_in_flight(in_flight));
+                    failure.into()
+                }
+                OriginalAfterFailure::Keep => {
+                    if let Some(ref recording) = in_flight {
+                        recording.clear_commit_marker();
+                    }
+                    preserve_in_flight(in_flight, "commit", None, failure.into())
+                }
+            };
             for warning in warnings {
                 let _ = writeln!(
                     io::stderr().lock(),
@@ -305,4 +371,41 @@ pub(super) fn commit_and_finalize(
 
     kitty::handle_overlay_exit(cli.overlay, cfg.ui.overlay_exit, cli.plain || cli.json);
     Ok(())
+}
+
+/// Print what a failed commit did save: its receipt on stdout, or with `--json` the one failure
+/// document (saved items, the rest, the reason and the retry path). Best effort: the error that
+/// follows on stderr says the same.
+fn print_failure_receipt(
+    failure: &CaptureCommitFailure,
+    ctx: &ResolvedContext,
+    cli: &crate::cli::Cli,
+    ui: crate::ui::UiContext,
+    capture_warnings: &[String],
+    warnings: &[String],
+) {
+    let text = if cli.json {
+        let Ok(mut doc) = failure.receipt_json(ctx.project.as_deref()) else {
+            return;
+        };
+        let all: Vec<_> = capture_warnings.iter().chain(warnings).collect();
+        if !all.is_empty() {
+            doc["warnings"] = json!(all);
+        }
+        match serde_json::to_string_pretty(&doc) {
+            Ok(text) => text,
+            Err(_) => return,
+        }
+    } else if failure.committed_items().is_empty() {
+        return;
+    } else {
+        render_permanent_receipt(
+            failure.committed_items(),
+            &ctx.finding_tag,
+            None,
+            Local::now(),
+            ui.stdout_color,
+        )
+    };
+    let _ = writeln!(io::stdout().lock(), "{text}");
 }

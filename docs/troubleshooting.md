@@ -212,13 +212,17 @@ The recording stops and keeps what was captured so far. See [When something fail
 
 ### Every capture becomes one task with your raw words
 
-Check the warning in Review or the JSON `warnings` list. The receipt can also show `fallback`. This example came from a model that referred to a task outside the supplied list.
+Check the warning in Review. The receipt shows `saved word for word`. With `--yes`, such a capture is [kept for `taskvoice retry`](capture.md#when-the-llm-cannot-structure-a-capture) and the command fails, unless you pass `--allow-fallback`. The JSON `warnings` list, `caused by:` and the worker log give the full reason. This example came from a model that referred to a task outside the supplied list.
 
 ```text
-⚠ LLM structuring failed (LLM returned invalid JSON structure: item[2].target is not in workspace.open_tasks). Kept raw transcript as a todo.
+⚠ LLM reply was unusable: kept your words as one task · [e] edit
 ```
 
-1. Read the text in parentheses. For a connection or authentication problem, follow the [server checks](#servers). For an invalid reply, [edit or discard the proposed task](capture.md#when-the-llm-cannot-structure-a-capture) and check the model below.
+```text
+LLM structuring failed (LLM returned invalid JSON structure: item[2].target is not in workspace.open_tasks). Kept raw transcript as a todo.
+```
+
+1. For a connection or authentication problem (`LLM unreachable`, `LLM rejected the API key`), follow the [server checks](#servers) and the `hint:` line. For an unusable reply, [edit or discard the proposed task](capture.md#when-the-llm-cannot-structure-a-capture) and check the model below. Once it works, `taskvoice retry` picks up the captures that were kept.
 2. Run `taskvoice doctor`. The `LLM + JSON` row checks whether the model replies with JSON.
 3. With a reasoning model, set `llm.disable_thinking = true` or `llm.reasoning_effort = "none"` (see [Connect your servers](connect-servers.md)).
 4. Try a different `llm.model`.
