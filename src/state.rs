@@ -34,14 +34,16 @@ pub(crate) struct LockGuard {
 }
 
 impl LockGuard {
-    /// Overwrite the locked file's contents in place while holding the exclusive lock.
+    /// Overwrite the locked file's contents in place while holding the exclusive lock. The
+    /// payload describes the holder, which a power cut ends anyway, so it is flushed with
+    /// [`Durability::Crash`].
     pub(crate) fn write_payload(&self, data: &[u8]) -> std::io::Result<()> {
         use std::io::{Seek, SeekFrom, Write};
         let mut file = &self.file;
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(data)?;
-        file.sync_data()
+        files::sync(file, Durability::Crash)
     }
 
     /// Clear the locked file's contents before releasing the lock.

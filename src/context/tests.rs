@@ -265,6 +265,11 @@ fn markdown_brief_is_clean_and_ansi_free() {
             urgency: Some(5.0),
             tags: vec!["ablation".into()],
             annotations: vec!["transcript: benchmark cosine warmup schedule on 8xH100".into()],
+            links: vec![crate::domain::IssueLink {
+                tracker: "GitHub".into(),
+                id: Some("acme/paper#4".into()),
+                url: Some("https://github.com/acme/paper/issues/4".into()),
+            }],
         }],
         findings: vec![BriefFinding {
             uuid: "22222222-2222-4222-8222-222222222222".into(),
@@ -287,6 +292,8 @@ fn markdown_brief_is_clean_and_ansi_free() {
     assert!(md.contains("due:2026-12-11"));
     assert!(md.contains("P:H"));
     assert!(md.contains("#ablation"));
+    // FEAT-29: bugwarrior's issue link, under the task.
+    assert!(md.contains("  - ↗ GitHub acme/paper#4 <https://github.com/acme/paper/issues/4>\n"));
     assert!(md.contains("## Recent findings (+finding, 1)"));
     assert!(md.contains("- [2026-12-06] AdamW lr=3e-4 diverged after 1.2k steps (#opt)"));
 }
@@ -448,7 +455,7 @@ fn sync_markdown_refuses_to_overwrite_non_utf8_file() {
         repo_name: Some("repo".into()),
         repo_default_project: Some("demo".into()),
         repo_project_unresolved: false,
-        git_ref: None,
+        git_ref: Default::default(),
         default_tags: Vec::new(),
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
@@ -508,7 +515,7 @@ fn sync_markdown_rejects_swapped_intermediate_symlink_without_creating_dirs_outs
         repo_name: Some("repo".into()),
         repo_default_project: Some("demo".into()),
         repo_project_unresolved: false,
-        git_ref: None,
+        git_ref: Default::default(),
         default_tags: Vec::new(),
         vocabulary: Vec::new(),
         finding_tag: "finding".into(),
@@ -626,4 +633,34 @@ fn repository_text_for_models_is_used_only_as_approved() {
     // A file without text for models needs no decision.
     fs::write(&toml, "project = \"paper\"\nvocabulary = [\"  \"]\n").unwrap();
     assert_eq!(repo_trust(&repo, &state).unwrap(), None);
+}
+
+#[test]
+fn last_repo_is_rewritten_only_when_the_repository_or_project_changes() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let repo = tmp.path().join("paper");
+    fs::create_dir_all(&repo).unwrap();
+    let path = state.join("last_repo");
+    let inode = || fs::metadata(&path).unwrap().ino();
+
+    write_last_repo(&state, &repo, Some("paper"));
+    let first = inode();
+    let written = read_last_repo(&state).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    // The same repository and project: the file is left alone (no replacement, no new time).
+    write_last_repo(&state, &repo, Some("paper"));
+    assert_eq!(inode(), first);
+    assert_eq!(
+        read_last_repo(&state).unwrap().updated_at,
+        written.updated_at
+    );
+    // Another project for the same repository is recorded.
+    write_last_repo(&state, &repo, Some("paper.figures"));
+    assert_ne!(inode(), first);
+    assert_eq!(
+        read_last_repo(&state).unwrap().project.as_deref(),
+        Some("paper.figures")
+    );
 }

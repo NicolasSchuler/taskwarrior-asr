@@ -4,7 +4,7 @@ Choose the screen you’re on to find a shortcut or check what happens when you 
 
 [Recording](#recording) · [Processing](#transcribing-and-structuring) · [Review](#review) · [Meeting](#meeting-recording) · [Today](#today) · [Triage](#triage) · [Plain mode](#plain-mode) · [Discarding](#discarding)
 
-A `…` at the end of the key bar means some shortcuts are hidden. Make the terminal wider to see more. In a very narrow terminal (about 30 columns) the bar keeps only the main action and cancel, written short, such as `Enter commit · Esc cancel`. Long tasks wrap beneath their own text, and Today, Triage and Review keep the selection in view as they wrap. If actions are unavailable, enlarge the window.
+A `…` at the end of the key bar means some shortcuts are hidden. Make the terminal wider to see more, or press <kbd>?</kbd> in Review, Today or Triage to list every key. In a very narrow terminal (about 30 columns) the bar keeps only the main action and cancel, written short, such as `Enter commit · Esc cancel`. Long tasks wrap beneath their own text, and Today, Triage and Review keep the selection in view as they wrap. If actions are unavailable, enlarge the window.
 
 > In **Review**, <kbd>Enter</kbd> saves every unskipped item, including those outside the visible area. In **Today**, <kbd>d</kbd> completes a task immediately. The same key in Review only shows the proposed commands.
 
@@ -55,6 +55,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>d</kbd> | Show or hide the `task` commands that will run |
 | <kbd>e</kbd> | Edit all items and the transcript in `$VISUAL` or `$EDITOR` (default `vi`) |
 | <kbd>r</kbd> | Re-record (microphone captures only) |
+| <kbd>?</kbd> | List every key; the next key closes the list |
 | <kbd>Esc</kbd> or <kbd>q</kbd> | Ask whether to discard, then <kbd>y</kbd> discards ([Discarding](#discarding)) |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard at once |
 
@@ -72,33 +73,70 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 
 ## Today
 
-`taskvoice today`. The keys work in the interactive view. With `--plain`, or with its output redirected, `today` prints a list instead.
+`taskvoice today`. The keys work in the interactive view, which takes the whole terminal window until you leave. With `--plain`, or with its output redirected, `today` prints a list instead.
 
 | Key | Action |
 | --- | --- |
 | <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd> | Select a task |
+| <kbd>Enter</kbd> | Show or hide the selected task's notes, tags and dates |
 | <kbd>s</kbd> | Start or stop |
 | <kbd>d</kbd> | Done |
-| <kbd>w</kbd> | Wait 7 days (hide the task until then) |
-| <kbd>a</kbd> | Type a note, then press <kbd>Enter</kbd> |
-| <kbd>x</kbd>, then <kbd>y</kbd> | Delete (<kbd>y</kbd> or <kbd>Y</kbd> confirms, any other key cancels) |
+| <kbd>w</kbd> | Wait 7 days (hide the task until then). An active task is stopped too |
+| <kbd>W</kbd> | Wait 30 days |
+| <kbd>p</kbd> | Cycle through H, M, L and no priority |
+| <kbd>a</kbd> | Type a note: <kbd>Enter</kbd> saves it, <kbd>Esc</kbd> cancels the note and stays in Today |
+| <kbd>e</kbd> | Change the title: <kbd>Enter</kbd> saves it, <kbd>Esc</kbd> keeps the old one |
+| <kbd>x</kbd>, then <kbd>y</kbd> | Delete. Only <kbd>y</kbd> deletes; any other key, <kbd>Esc</kbd> and <kbd>q</kbd> included, keeps the task |
+| <kbd>u</kbd> | Undo this screen's last change, then the one before |
+| <kbd>?</kbd> | List every key; the next key closes the list |
 | <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit |
+
+While you type a note or title, <kbd>Backspace</kbd> removes a character, <kbd>Ctrl</kbd>+<kbd>W</kbd> a word and <kbd>Ctrl</kbd>+<kbd>U</kbd> the line.
 
 ## Triage
 
-`taskvoice triage` shows one card per stale task. Like `today`, it prints a list instead with `--plain` or redirected output.
+`taskvoice triage` shows one card per stale task, in a window of its own like Today. Like `today`, it prints a list instead with `--plain` or redirected output.
 
 | Key | Action |
 | --- | --- |
+| <kbd>Enter</kbd> or <kbd>n</kbd> | Keep the task as it is and show the next card |
+| <kbd>↓</kbd> or <kbd>j</kbd> | Show the next card (keeps this one) |
+| <kbd>↑</kbd> or <kbd>k</kbd> | Go back to the previous card |
 | <kbd>d</kbd> | Done |
+| <kbd>s</kbd> | Start |
 | <kbd>w</kbd> | Wait 7 days |
 | <kbd>W</kbd> | Wait 30 days |
-| <kbd>p</kbd> | Set priority H |
-| <kbd>k</kbd>, <kbd>K</kbd> or <kbd>Enter</kbd> | Keep it and go to the next card |
-| <kbd>x</kbd>, then <kbd>y</kbd> | Delete (<kbd>y</kbd> or <kbd>Y</kbd> confirms, any other key cancels) |
+| <kbd>p</kbd> | Cycle through H, M, L and no priority |
+| <kbd>a</kbd>, <kbd>e</kbd> | Type a note, or change the title, as in Today |
+| <kbd>x</kbd>, then <kbd>y</kbd> | Delete. Only <kbd>y</kbd> deletes; any other key keeps the task |
+| <kbd>u</kbd> | Undo this screen's last change, then the one before |
+| <kbd>?</kbd> | List every key; the next key closes the list |
 | <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit |
 
-Each change in `today` and `triage` is its own step for `taskvoice undo` (keeping a task with <kbd>k</kbd> makes no change). See [Undo changes and recover failed captures](undo-and-retry.md).
+After the last card, Triage waits on a closing card: <kbd>Enter</kbd> or <kbd>q</kbd> finishes, <kbd>k</kbd> goes back and <kbd>u</kbd> still undoes. A card you changed stays in the list with its new state.
+
+### Undo and selection in Today and Triage
+
+After each change the status line names the task and what happened, such as `✓ completed Send draft · u undo`. <kbd>u</kbd> takes back exactly that change, even when another terminal, the hotkey or a coding agent saved something since; their changes stay for `taskvoice undo`. When the task was changed again elsewhere in the meantime, undo refuses and says why, instead of overwriting that change. Each change is also its own step for `taskvoice undo` (keeping a task makes no change). See [Undo changes and recover failed captures](undo-and-retry.md).
+
+The selection stays on the task you were reading when the list is reordered or the window is resized. When the task leaves the list, the next one is selected.
+
+With [`behavior.single_active`](configuration.md#all-settings) turned on, starting a task stops the other active tasks of the list in the same change, so one undo restarts them.
+
+### Changed since 0.1.1
+
+| Screen | Key | 0.1.1 | Now |
+| --- | --- | --- | --- |
+| Today | <kbd>W</kbd> | Wait 7 days | Wait 30 days, as in Triage |
+| Today | <kbd>Enter</kbd> | Nothing | Show the task's details |
+| Today | <kbd>a</kbd> | Note typed below the screen | Note typed on the screen; <kbd>Esc</kbd> cancels only the note |
+| Triage | <kbd>k</kbd>, <kbd>K</kbd> | Keep | <kbd>k</kbd> goes back one card; <kbd>K</kbd> does nothing. Keep is <kbd>n</kbd> or <kbd>Enter</kbd> |
+| Triage | <kbd>p</kbd> | Set priority H | Cycle H, M, L, none (from no priority the first press still sets H) |
+| Triage | <kbd>j</kbd> | Nothing | Next card |
+| Both | <kbd>D</kbd>, <kbd>X</kbd>, <kbd>A</kbd>, <kbd>S</kbd>, <kbd>Y</kbd> | Same as the lowercase key | Nothing; use the lowercase key |
+| Both | <kbd>u</kbd>, <kbd>e</kbd>, <kbd>?</kbd> | Nothing | Undo, edit the title, list the keys |
+
+No key that was harmless in 0.1.1 now completes or deletes a task, and delete still asks first. Every change needs a fresh key press: holding a key down only moves the selection.
 
 ## Plain mode
 

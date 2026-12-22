@@ -454,9 +454,10 @@ fn timeout_after_native_write_separates_uncertain_item_from_unattempted_suffix()
     let (env, _) = isolated();
     let mut timeout = substitute(
         &env,
-        r#"for arg in "$@"; do
-        if [ "$arg" = Uncertain ]; then task "$@"; exec sleep 15; fi
-    done"#,
+        r#"input=''
+for arg in "$@"; do [ "$arg" = import ] && input=$(cat); done
+case "$input" in *'"Uncertain"'*) printf '%s' "$input" | task "$@"; exec sleep 15 ;; esac
+if [ -n "$input" ]; then printf '%s' "$input" | task "$@"; exit $?; fi"#,
     );
     timeout.timeout = std::time::Duration::from_secs(2);
     let state = &env.state_dir;
@@ -877,6 +878,62 @@ fn creations_saved_before_a_failing_hook_are_recorded_with_their_notes() {
     let uuid = batch.items[0].uuid.clone().unwrap();
     assert_eq!(env.export().len(), 1);
     assert_eq!(notes(&env, &uuid).len(), 1);
+    let report = tw.undo_last_batch(state).unwrap().unwrap();
+    assert_eq!(report.reversals, [UndoOutcome::Reverted]);
+    assert_eq!(row(&env, &uuid)["status"], "deleted");
+}
+
+/// A new task reaches `on-add` hooks with its notes, in one `task import` (PERF-1): a hook that
+/// refuses it stops the batch with nothing of it saved, and a note a hook drops is reported.
+#[cfg(unix)]
+#[test]
+fn on_add_hooks_see_a_new_task_with_its_notes() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    let state = &env.state_dir;
+    let opts = CommitOptions {
+        raw_transcript: Some("book the venue and order the posters".into()),
+        ..CommitOptions::default()
+    };
+    // Refuse a task whose notes mention posters, whatever its title.
+    env.install_hook(
+        "on-add.policy",
+        "#!/bin/sh\nread -r task\ncase \"$task\" in *posters*) echo \"refused by policy\"; exit 1;; esac\necho \"$task\"\n",
+    );
+    let err = tw
+        .commit_batch(&[todo("Book the venue")], &opts, state)
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskwarriorError::CommandFailed { .. }),
+        "{err}"
+    );
+    assert!(env.export().is_empty());
+    assert!(peek_last_undo_batch(state).unwrap().is_none());
+    env.remove_hook("on-add.policy");
+
+    // A hook that drops the notes, then a failing sync: the task is saved without them.
+    env.install_hook(
+        "on-add.strip",
+        "#!/bin/sh\nread -r task\necho \"$task\" | sed 's/,\"annotations\":\\[[^]]*\\]//'\n",
+    );
+    env.install_hook("on-exit.sync", FAILING_SYNC_HOOK);
+    let batch = tw
+        .commit_batch(&[todo("Order the posters")], &opts, state)
+        .unwrap();
+    let item = &batch.items[0];
+    let warning = item.warning.as_deref().unwrap_or_default();
+    assert!(
+        warning.contains("did not keep an additional annotation"),
+        "{warning}"
+    );
+    assert_eq!(
+        item.undo.as_ref().unwrap().follow_up_notes,
+        [taskvoice::testing::AnnotationOutcome::Rejected]
+    );
+    let uuid = item.uuid.clone().unwrap();
+    assert!(notes(&env, &uuid).is_empty());
     let report = tw.undo_last_batch(state).unwrap().unwrap();
     assert_eq!(report.reversals, [UndoOutcome::Reverted]);
     assert_eq!(row(&env, &uuid)["status"], "deleted");
@@ -1489,7 +1546,7 @@ fn the_lookup_after_creating_tasks_is_retried_once_and_its_failure_named() {
         &env,
         r#"dir=$(dirname "$0")
 for arg in "$@"; do
-    if [ "$arg" = add ]; then rm -f "$dir/failed-once"; task "$@"; s=$?; touch "$dir/added"; exit $s; fi
+    if [ "$arg" = import ]; then rm -f "$dir/failed-once"; task "$@"; s=$?; touch "$dir/added"; exit $s; fi
     if [ "$arg" = export ] && [ -e "$dir/added" ] && [ ! -e "$dir/failed-once" ]; then touch "$dir/failed-once"; echo busy >&2; exit 1; fi
 done"#,
     );
@@ -1575,4 +1632,70 @@ done"#,
     assert!(!batch.undo_available());
     let warning = batch.items[0].warning.as_deref().unwrap();
     assert!(warning.contains("already started"), "{warning}");
+}
+
+/// Working IDs as `task list` shows them next: the export collects garbage first.
+fn listed_ids(env: &IsolatedEnv) -> std::collections::HashMap<String, u64> {
+    let out = env.task(&["rc.gc=1", "status:pending", "export"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    rows.into_iter()
+        .map(|t| {
+            (
+                t["uuid"].as_str().unwrap().to_owned(),
+                t["id"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn receipt_ids_match_the_task_list_after_a_batch_that_also_closes_a_task() {
+    if !task_installed() {
+        return;
+    }
+    let (env, tw) = isolated();
+    for text in ["Send draft", "Update table", "Rerun baseline", "Book room"] {
+        env.task(&["add", "--", text]);
+    }
+    let uuid_of = |text: &str| {
+        env.export()
+            .into_iter()
+            .find(|t| t["description"] == text)
+            .unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (draft, rerun) = (uuid_of("Send draft"), uuid_of("Rerun baseline"));
+    let batch = tw
+        .commit_batch(
+            &[
+                target_item(ItemKind::Complete, &draft),
+                todo("Write the summary"),
+                update(&rerun, Priority::H),
+            ],
+            &CommitOptions::default(),
+            &env.state_dir,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+    let listed = listed_ids(&env);
+    let created = batch.items[1].uuid.clone().unwrap();
+    // What the receipt shows for the tasks that stay open is what `task list` shows now.
+    assert_eq!(batch.items[1].id, listed.get(&created).copied());
+    assert_eq!(batch.items[2].id, listed.get(&rerun).copied());
+    assert_eq!(batch.items[1].id, Some(4), "{listed:?}");
+    assert_eq!(batch.items[2].id, Some(2), "{listed:?}");
+    // A closed task keeps the number it had when it was named.
+    assert_eq!(batch.items[0].id, Some(1));
+    assert!(batch.undo_available());
+    // Undo still deletes the new task and reopens the closed one.
+    tw.undo_last_batch(&env.state_dir).unwrap().unwrap();
+    let open: Vec<String> = env
+        .export()
+        .into_iter()
+        .filter(|t| t["status"] == "pending")
+        .map(|t| t["description"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(open.len(), 4, "{open:?}");
+    assert!(!open.iter().any(|d| d == "Write the summary"), "{open:?}");
 }

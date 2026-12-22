@@ -4,9 +4,11 @@
 
 use serde::{Deserialize, Serialize};
 
+mod links;
 mod task;
 mod values;
 
+pub use links::IssueLink;
 pub use task::{TW_UTC_FORMAT, TwAnnotation, TwTask, parse_tw_utc, tw_timestamp_to_local_iso};
 #[cfg(test)]
 pub(crate) use values::normalize_due_in_tz;
@@ -188,6 +190,12 @@ pub enum DirectChange {
     Snooze { wait: String },
     /// Delete the task; undo returns it to pending.
     Delete,
+    /// Complete the task without a closing note; undo reopens it.
+    Complete,
+    /// Start the task (it becomes active); undo stops it again.
+    Start,
+    /// Stop the active task; undo starts it again with its old start time.
+    Stop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +283,9 @@ pub struct CommitOptions {
     pub source_annotation: Option<String>,
     /// Optional `branch@short-sha` attached to logged findings (`git: <ref>`).
     pub git_ref: Option<String>,
+    /// Code references attached to logged findings, already checked and rendered
+    /// (`ref: PATH:LINE@COMMIT`, by `context::code_ref`).
+    pub code_refs: Vec<String>,
     /// Optional extra tag (e.g. `inbox`) applied to unreviewed captures when configured.
     pub extra_tag: Option<String>,
 }
@@ -289,6 +300,7 @@ impl Default for CommitOptions {
             raw_transcript: None,
             source_annotation: None,
             git_ref: None,
+            code_refs: Vec::new(),
             extra_tag: None,
         }
     }

@@ -2,6 +2,8 @@
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::links::lenient_text;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TwAnnotation {
     #[serde(default)]
@@ -32,7 +34,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TwTask {
     #[serde(default)]
     pub id: Option<u64>,
@@ -65,6 +67,22 @@ pub struct TwTask {
     pub annotations: Vec<TwAnnotation>,
     #[serde(default)]
     pub urgency: Option<f64>,
+    // The issue links bugwarrior stores, read as they are (see `TwTask::issue_links`) and never
+    // written back or printed raw: taskvoice passes them on only as checked `IssueLink`s.
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing)]
+    pub githuburl: Option<String>,
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing)]
+    pub gitlaburl: Option<String>,
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing)]
+    pub bitbucketurl: Option<String>,
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing)]
+    pub jiraid: Option<String>,
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing)]
+    pub jiraurl: Option<String>,
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing)]
+    pub linearidentifier: Option<String>,
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing)]
+    pub linearurl: Option<String>,
 }
 
 impl TwTask {

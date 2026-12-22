@@ -255,7 +255,7 @@ mod tests {
     }
 
     fn branch_sha(meta: &Option<GitMetadata>) -> String {
-        meta.as_ref().unwrap().branch_sha.clone().unwrap()
+        meta.as_ref().unwrap().git_ref.resolve().unwrap()
     }
 
     #[test]
@@ -321,7 +321,11 @@ mod tests {
         let top =
             |m: &Option<GitMetadata>| fs::canonicalize(&m.as_ref().unwrap().toplevel).unwrap();
         assert_eq!(top(&meta), fs::canonicalize(&outer).unwrap());
-        assert_eq!(meta.as_ref().unwrap().branch_sha, None, "unborn branch");
+        assert_eq!(
+            meta.as_ref().unwrap().git_ref.resolve(),
+            None,
+            "unborn branch"
+        );
 
         // The first commit of an unborn branch.
         run(&outer, &["commit", "-q", "--allow-empty", "-m", "first"]);

@@ -1,8 +1,8 @@
 //! Project-level task queries, Markdown rendering and optional repository mirror.
 use super::ResolvedContext;
-use crate::domain::TwTask;
-use crate::state::write_file_atomic_preserving_mode;
-use crate::taskwarrior::{TaskwarriorClient, short_id};
+use crate::domain::{IssueLink, TwTask};
+use crate::state::{Durability, FileAccess, write_file_atomic_with};
+use crate::taskwarrior::{TaskwarriorClient, retry_alone, short_id};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -44,6 +44,9 @@ pub struct BriefTask {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<String>,
+    /// The issues bugwarrior linked the task to, with safe `http(s)` addresses only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<IssueLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +80,7 @@ impl From<&TwTask> for BriefTask {
                 .iter()
                 .map(|a| a.description.clone())
                 .collect(),
+            links: t.issue_links(),
         }
     }
 }
@@ -120,7 +124,36 @@ pub fn build_project_brief(
     findings_limit: usize,
     todo_limit: Option<usize>,
 ) -> anyhow::Result<ProjectBrief> {
-    let mut todos = tw.export_tasks(project, Some("pending"), None)?;
+    // Both reads run at the same time (a failed one again alone, see `retry_alone`).
+    let (todos, logged) = std::thread::scope(|threads| {
+        let logged = include_findings.then(|| {
+            threads.spawn(|| {
+                tw.export_completed_since(
+                    project,
+                    Some(finding_tag),
+                    recent_findings_cutoff(Utc::now()),
+                )
+            })
+        });
+        let todos = tw.export_tasks(project, Some("pending"), None);
+        let logged = logged.map(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        (todos, logged)
+    });
+    let todos = retry_alone(todos, || tw.export_tasks(project, Some("pending"), None));
+    let logged = logged.map(|first| {
+        retry_alone(first, || {
+            tw.export_completed_since(
+                project,
+                Some(finding_tag),
+                recent_findings_cutoff(Utc::now()),
+            )
+        })
+    });
+    let mut todos = todos?;
     // Exclude waiting tasks from the active open TODO list.
     todos.retain(|t| t.status != "waiting" && !t.is_waiting_now());
     todos.sort_by(|a, b| {
@@ -135,13 +168,9 @@ pub fn build_project_brief(
         todos.truncate(limit);
     }
 
-    let (finding_count, findings) = if include_findings {
+    let (finding_count, findings) = if let Some(logged) = logged {
         // Newest first, within the recent-findings window.
-        let mut logged = tw.export_completed_since(
-            project,
-            Some(finding_tag),
-            recent_findings_cutoff(Utc::now()),
-        )?;
+        let mut logged = logged?;
         let count = logged.len();
         logged.truncate(findings_limit);
         (count, logged.iter().map(BriefFinding::from).collect())
@@ -225,6 +254,9 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
             for note in &task.annotations {
                 out.push_str(&format!("  - {}\n", sanitize_plain_text(note)));
             }
+            for link in &task.links {
+                out.push_str(&format!("  - ↗ {}\n", link_markdown(link)));
+            }
         }
         let hidden = todo_count - brief.todos.len();
         if hidden > 0 {
@@ -273,6 +305,20 @@ pub fn render_brief_markdown(brief: &ProjectBrief) -> String {
     }
 
     out
+}
+
+/// `GitHub acme/repo#4 <https://…>`: the tracker, the issue's name and its address, each
+/// cleaned again for Markdown.
+pub(crate) fn link_markdown(link: &IssueLink) -> String {
+    let mut text = sanitize_plain_text(&link.tracker);
+    if let Some(id) = &link.id {
+        text.push(' ');
+        text.push_str(&sanitize_plain_text(id));
+    }
+    if let Some(url) = &link.url {
+        text.push_str(&format!(" <{}>", sanitize_plain_text(url)));
+    }
+    text
 }
 
 /// The first line of every brief starts with this, which also marks a mirror file as
@@ -401,6 +447,12 @@ pub fn sync_markdown_if_configured(
         target.clone()
     };
 
-    write_file_atomic_preserving_mode(&write_target, markdown.as_bytes(), false)?;
+    // Rebuilt from Taskwarrior by the next change, so a power cut may bring back the last one.
+    write_file_atomic_with(
+        &write_target,
+        markdown.as_bytes(),
+        FileAccess::PreserveExisting,
+        Durability::Crash,
+    )?;
     Ok(Some(write_target))
 }

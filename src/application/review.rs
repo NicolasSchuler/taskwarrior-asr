@@ -20,8 +20,8 @@ use crate::ui::input::{
 };
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    CardView, RenderEnv, ReviewTargetInfo, ReviewViewState, render_review_selection,
-    review_visible_cards,
+    CardView, RenderEnv, ReviewTargetInfo, ReviewViewState, render_review_help,
+    render_review_selection, review_visible_cards,
 };
 use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style, usable_size};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -300,18 +300,27 @@ pub(crate) fn review_items_interactive(
             open_tasks,
             transcript_edited,
         );
-        let banner = inline_notice.as_deref().or(combined_warning);
-        let card_views: Vec<_> = cards.iter().map(ReviewCard::view).collect();
-        let frame = render_review_selection(
-            current_transcript.as_deref(),
-            &card_views,
-            &effective_opts,
-            repo_badge.as_deref(),
-            &view_state,
-            banner,
-            RenderEnv::new(ui, cols),
-        );
-        renderer.render_selection(&frame)?;
+        if view_state.help_open {
+            renderer.render(&render_review_help(
+                &view_state,
+                cards.len(),
+                cols,
+                ui.color,
+            ))?;
+        } else {
+            let banner = inline_notice.as_deref().or(combined_warning);
+            let card_views: Vec<_> = cards.iter().map(ReviewCard::view).collect();
+            let frame = render_review_selection(
+                current_transcript.as_deref(),
+                &card_views,
+                &effective_opts,
+                repo_badge.as_deref(),
+                &view_state,
+                banner,
+                RenderEnv::new(ui, cols),
+            );
+            renderer.render_selection(&frame)?;
+        }
 
         while !tty::poll_event(Duration::from_millis(50))? {
             if termination_requested() {
@@ -328,6 +337,17 @@ pub(crate) fn review_items_interactive(
             }
             _ => continue,
         };
+        if view_state.help_open {
+            // The overlay closes on the next key press, which does nothing else; Ctrl-C still
+            // discards at once.
+            if is_ctrl_c(&key) {
+                return Ok(ReviewDecision::Cancel);
+            }
+            if key.kind == KeyEventKind::Press {
+                view_state.help_open = false;
+            }
+            continue;
+        }
         let since_previous = last_cancel_key.since_previous(is_discard_key(&key), Instant::now());
         let visible = renderer.selection_visible();
         match review_key(
@@ -498,6 +518,7 @@ pub(crate) fn review_items_interactive(
                 view_state.max_visible_cards = Some(review_visible_cards(new_rows));
             }
             ReviewKey::ReRecord => return Ok(ReviewDecision::ReRecord),
+            ReviewKey::Help => view_state.help_open = true,
             ReviewKey::AskDiscard => view_state.confirm_discard = true,
             ReviewKey::KeepReviewing => view_state.confirm_discard = false,
             ReviewKey::Discard => return Ok(ReviewDecision::Cancel),
@@ -519,6 +540,8 @@ pub(crate) enum ReviewKey {
     ToggleCommands,
     Edit,
     ReRecord,
+    /// `?`: show every key in an overlay until the next key press.
+    Help,
     /// Esc / q: open the "Discard this capture? \[y\] yes · \[Esc\] keep reviewing" question.
     AskDiscard,
     /// `n`, or a separate Esc / q press, while the question is open: close it and do nothing
@@ -550,6 +573,12 @@ fn spelling_notice(
         "Keep this spelling: {}",
         spellings::add_command(&found.spelling, &found.heard)
     ))
+}
+
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
 /// Decide what `key` does in Review with `item_count` items. Navigation also follows
@@ -588,6 +617,7 @@ pub(crate) fn review_key(
         KeyCode::Char('d' | 'D') if press => ReviewKey::ToggleCommands,
         KeyCode::Char('e' | 'E') if press => ReviewKey::Edit,
         KeyCode::Char('r' | 'R') if press && allow_rerecord => ReviewKey::ReRecord,
+        KeyCode::Char('?') if press => ReviewKey::Help,
         _ => ReviewKey::Nothing,
     }
 }

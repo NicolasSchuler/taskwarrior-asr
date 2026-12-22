@@ -681,6 +681,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
     ),
     ("behavior.notify_task_text", "TASKVOICE_NOTIFY_TASK_TEXT"),
     ("behavior.hotkey_inbox", "TASKVOICE_HOTKEY_INBOX"),
+    ("behavior.single_active", "TASKVOICE_SINGLE_ACTIVE"),
     ("meeting.dir", "TASKVOICE_MEETING_DIR"),
     ("meeting.chunk_secs", "TASKVOICE_MEETING_CHUNK_SECS"),
     (
@@ -893,6 +894,10 @@ pub struct BehaviorConfig {
     /// environment; its arguments are never shown. Default none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub on_event: Vec<String>,
+    /// Starting a task in Today or Triage stops the other active tasks of the same list in the
+    /// same change, so one task at a time is active. Off by default: then several tasks can be
+    /// active at once. Env: `TASKVOICE_SINGLE_ACTIVE`.
+    pub single_active: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -910,6 +915,7 @@ impl Default for BehaviorConfig {
             notify_task_text: false,
             hotkey_inbox: false,
             on_event: Vec::new(),
+            single_active: false,
         }
     }
 }
@@ -1216,6 +1222,7 @@ impl Config {
                 notify_task_text: true,
                 hotkey_inbox: true,
                 on_event: vec!["sketchybar".into(), "--trigger".into(), "taskvoice".into()],
+                single_active: true,
             },
             meeting: MeetingConfig {
                 dir: Some("~/meetings".into()),
@@ -1442,6 +1449,9 @@ impl Config {
         }
         if let Some(v) = read_env(lookup, w, "TASKVOICE_HOTKEY_INBOX", BOOL, parse_bool) {
             self.behavior.hotkey_inbox = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_SINGLE_ACTIVE", BOOL, parse_bool) {
+            self.behavior.single_active = v;
         }
         if let Some(v) = env_lookup("TASKVOICE_INBOX_TAG") {
             let trimmed = v.trim();
@@ -2480,6 +2490,10 @@ mod tests {
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.behavior.default_due_time, "23:59:59");
         assert_eq!(loaded.behavior.finding_tag, "note");
+        assert!(
+            !loaded.behavior.single_active,
+            "one active task at a time is opt-in"
+        );
     }
 
     #[test]

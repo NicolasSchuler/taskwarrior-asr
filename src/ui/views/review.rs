@@ -5,6 +5,7 @@ use chrono::{DateTime, Local};
 
 use super::RenderEnv;
 use super::capture::{PipelineStage, render_header};
+use super::help::{HelpGroup, render_help};
 use super::hints::{ESSENTIAL, KeyHint, REVIEW_DISCARD_NOTICE, fit_notice, render_key_hints};
 use super::stepper::Paint;
 use super::text::{Run, flow, quote_rows, viewport_window};
@@ -69,6 +70,8 @@ pub struct ReviewViewState {
     pub audio_stages: bool,
     /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? \[y\] yes".
     pub confirm_discard: bool,
+    /// `?` was pressed: the help overlay shows until the next key.
+    pub help_open: bool,
 }
 
 impl ReviewViewState {
@@ -80,6 +83,7 @@ impl ReviewViewState {
             max_visible_cards: None,
             audio_stages: true,
             confirm_discard: false,
+            help_open: false,
         }
     }
 
@@ -424,10 +428,50 @@ pub fn render_review_selection(
     if state.allow_rerecord {
         controls.push(KeyHint::new("[r] re-record", 3));
     }
+    controls.push(KeyHint::new("[?] help", 1));
     controls.push(KeyHint::new("[Esc/q] cancel", ESSENTIAL).or_short("Esc cancel"));
 
     lines.push(render_key_hints(&controls, width, color));
     finish(lines)
+}
+
+/// The `?` overlay for Review with `card_count` cards: every key Review takes right now.
+pub fn render_review_help(
+    state: &ReviewViewState,
+    card_count: usize,
+    width: usize,
+    color: bool,
+) -> Vec<String> {
+    let multi = card_count > 1;
+    let mut save = vec![("Enter", "Commit the items that are not skipped")];
+    if state.allow_rerecord {
+        save.push(("r", "Throw the recording away and record again"));
+    }
+    save.push(("Esc or q", "Ask whether to discard, then y discards"));
+    save.push(("Ctrl+C", "Discard at once"));
+    let mut items = Vec::new();
+    if multi {
+        items.push(("↑/↓ or k/j", "Select an item"));
+        items.push(("Space or x", "Skip the selected item, or bring it back"));
+    }
+    items.extend([
+        ("t", "Switch a new item between task and finding"),
+        (
+            "g",
+            "Switch a new item between no project and the current one",
+        ),
+        ("p", "Cycle the priority: high, medium, low, none"),
+        ("e", "Edit every item and the transcript in your editor"),
+    ]);
+    let groups = [
+        HelpGroup::new("Save or leave", save),
+        HelpGroup::new(if multi { "Items" } else { "The item" }, items),
+        HelpGroup::new(
+            "Show",
+            vec![("d", "Show or hide the task commands that will run")],
+        ),
+    ];
+    render_help("Review", &groups, width, color)
 }
 
 fn build_metadata_pills(
@@ -509,4 +553,32 @@ fn build_metadata_pills(
         pills.push((format!("#{}", sanitize_display_text(tag)), style::muted));
     }
     pills
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::views::display_width;
+
+    #[test]
+    fn help_lists_only_the_keys_review_takes_and_fits_every_width() {
+        let mut state = ReviewViewState::new(false, false);
+        for width in [30, 50, 80, 120] {
+            let single = render_review_help(&state, 1, width, false).join("\n");
+            let multi = render_review_help(&state, 3, width, false);
+            for line in &multi {
+                assert!(display_width(line) <= width, "{width}: {line:?}");
+            }
+            let multi = multi.join("\n");
+            assert!(multi.contains("Skip the"), "{multi}");
+            assert!(
+                !single.contains("Skip") && !single.contains("Select"),
+                "{single}"
+            );
+            assert!(!multi.contains("record again"), "{multi}");
+        }
+        state.allow_rerecord = true;
+        let rerecord = render_review_help(&state, 1, 80, false).join("\n");
+        assert!(rerecord.contains("record again"), "{rerecord}");
+    }
 }

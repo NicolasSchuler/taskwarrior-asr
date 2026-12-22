@@ -165,6 +165,8 @@ Taskwarrior can save a change and still report an error, for example when a hook
 
 Undo works the same way: a reversal Taskwarrior saved despite an error counts as reverted and comes with a warning. Fix the hook separately, using the message in the warning.
 
+Taskvoice adds a new task together with its notes (the transcript, `git:` and other annotations) in one `task import`, so an `on-add` hook sees the notes as part of the new task. A hook that refuses the task refuses its notes with it, and the item stays for `retry`.
+
 ### If a write might have succeeded
 
 A timeout can occur after Taskwarrior has already changed a task. Run `taskvoice retry --list` and check stderr even when the list is empty. Taskvoice keeps the following evidence outside the queue.

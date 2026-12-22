@@ -39,7 +39,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::process::{is_valid_signal_pid, process_is_alive};
-use crate::state::{ensure_private_dir, try_acquire_exclusive_lock, write_private_file_atomic};
+use crate::state::{
+    Durability, FileAccess, ensure_private_dir, try_acquire_exclusive_lock, write_file_atomic_with,
+};
 
 /// Environment variable that carries the per-invocation `--instructions` / `--focus` text from
 /// `toggle` to the background worker. Not a command-line argument: those are visible to every
@@ -111,7 +113,14 @@ pub fn write_pid_file(pid_file: &Path, rec: &CapturePidRecord) -> std::io::Resul
         ensure_private_dir(parent)?;
     }
     let body = serde_json::to_string_pretty(rec)?;
-    write_private_file_atomic(pid_file, body.as_bytes(), true)
+    // It names a running worker, which a power cut ends anyway: no full disk flush on the way
+    // to the microphone.
+    write_file_atomic_with(
+        pid_file,
+        body.as_bytes(),
+        FileAccess::Private,
+        Durability::Crash,
+    )
 }
 
 pub fn remove_pid_file_if_matches(pid_file: &Path, expected_pid: u32) {

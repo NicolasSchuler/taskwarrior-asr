@@ -104,6 +104,14 @@ Examples:
   taskvoice status --oneline --cooldown 60m   For a shell hook (`taskvoice install shell`)
   taskvoice status --json";
 
+const PAUSE_EXAMPLES: &str = "\
+Examples:
+  taskvoice pause \"Baseline passed. Next: compare the two tokenizer outputs\"
+  taskvoice resume                            The note, your task then and what changed since
+  taskvoice resume --clear                    Show the note once more and delete it
+
+The note stays in the state directory, readable only by you; nothing reads it but `resume`.";
+
 const CONFIG_EXAMPLES: &str = "\
 Examples:
   taskvoice config path                       Which file taskvoice reads
@@ -282,7 +290,7 @@ pub enum Command {
     #[command(visible_alias = "focus")]
     Today(TodayArgs),
 
-    /// Go through stale open tasks one at a time: done, wait, promote to P:H, keep or drop.
+    /// Go through stale open tasks one at a time: done, wait, change the priority, keep or drop.
     Triage(TriageArgs),
 
     /// Complete a task by ID, UUID or words from its description (no LLM).
@@ -316,11 +324,23 @@ pub enum Command {
     /// summary).
     Digest(DigestArgs),
 
+    /// Print a stand-up report: what was done since the last working day, today's active, due
+    /// and overdue tasks, and what is blocked (no LLM).
+    Standup(StandupArgs),
+
     /// Show local latency stats for recent runs, stage by stage.
     Perf(PerfArgs),
 
     /// Print a plain brief of open tasks and recent findings, for you or a coding agent.
     Context(ContextArgs),
+
+    /// Save a note on where you left off in this project before you switch to other work.
+    #[command(after_help = PAUSE_EXAMPLES)]
+    Pause(PauseArgs),
+
+    /// Show this project's pause note with the task you were on and what changed since.
+    #[command(after_help = PAUSE_EXAMPLES)]
+    Resume(ResumeArgs),
 
     /// Run the MCP server that lets coding agents read and update your tasks and findings.
     #[command(after_help = MCP_EXAMPLES)]
@@ -524,10 +544,13 @@ impl Command {
             },
             Self::Findings(_)
             | Self::Digest(_)
+            | Self::Standup(_)
             | Self::Perf(_)
             | Self::Context(_)
             | Self::Spellings(_)
             | Self::Install(_) => CommandPolicy::PLAIN,
+            // A private file in the state directory, written atomically; no task changes.
+            Self::Pause(_) | Self::Resume(_) => CommandPolicy::PLAIN,
         }
     }
 }
@@ -738,6 +761,12 @@ pub struct QuickNoteArgs {
     /// Log as a global finding (no project) even when inside a Git repository.
     #[arg(long)]
     pub global: bool,
+
+    /// Code the finding is about: a file or folder in the repository, relative to the current
+    /// folder or the repository root, optionally with a line or range (`src/x.rs:42`,
+    /// `src/x.rs:40-52`). Saved as a `ref: PATH:LINE@COMMIT` annotation (repeatable, up to 10).
+    #[arg(long = "ref", value_name = "PATH[:LINE[-END]]")]
+    pub refs: Vec<String>,
 }
 
 #[derive(Debug, Args, Default)]
@@ -930,6 +959,50 @@ pub struct DigestArgs {
     /// printed, with a warning, when the LLM is unavailable).
     #[arg(long)]
     pub summarize: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct StandupArgs {
+    /// Report what was done since this day instead of since the last working day: `YYYY-MM-DD`,
+    /// `yesterday`, or a number of days ago (`3` or `3d`).
+    #[arg(long, value_name = "DAY", value_parser = parse_standup_since)]
+    pub since: Option<StandupSince>,
+
+    /// Include all projects instead of only the active repository.
+    #[arg(long)]
+    pub all: bool,
+}
+
+/// The first day `taskvoice standup --since` reports on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandupSince {
+    Day(NaiveDate),
+    DaysAgo(u64),
+}
+
+impl StandupSince {
+    /// The day this names, counting from `today`.
+    pub(crate) fn day(self, today: NaiveDate) -> Option<NaiveDate> {
+        match self {
+            Self::Day(day) => Some(day),
+            Self::DaysAgo(days) => today.checked_sub_days(Days::new(days)),
+        }
+    }
+}
+
+fn parse_standup_since(raw: &str) -> Result<StandupSince, String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("yesterday") {
+        return Ok(StandupSince::DaysAgo(1));
+    }
+    let days = raw.strip_suffix(['d', 'D']).unwrap_or(raw);
+    if let Ok(days) = days.parse::<u64>() {
+        lookback_cutoff(days).map_err(|err| err.to_string())?;
+        return Ok(StandupSince::DaysAgo(days));
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map(StandupSince::Day)
+        .map_err(|_| "expected YYYY-MM-DD, `yesterday` or a number of days such as `3d`".into())
 }
 
 #[derive(Debug, Args)]
@@ -1129,6 +1202,20 @@ pub struct ContextArgs {
     /// Maximum number of recent findings to include.
     #[arg(long, default_value_t = 15)]
     pub findings_limit: usize,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct PauseArgs {
+    /// What you were doing and what comes next (reads stdin if omitted and stdin is piped).
+    #[arg(value_name = "NOTE")]
+    pub note: Vec<String>,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct ResumeArgs {
+    /// Delete the note after showing it.
+    #[arg(long)]
+    pub clear: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

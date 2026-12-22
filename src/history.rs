@@ -10,6 +10,7 @@ use crate::planning as plan;
 mod record;
 mod undo;
 pub use journal::{history_path, peek_last_undo_batch};
+pub(crate) use record::RecordedChange;
 pub use undo::UndoRequest;
 
 use crate::domain::{CommittedKind, Field, Priority, TwAnnotation, TwTask};

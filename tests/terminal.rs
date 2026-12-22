@@ -547,7 +547,7 @@ fn a_retry_refused_after_edits_keeps_the_edited_items() {
 }
 
 #[test]
-fn triage_promotes_the_selected_task_reports_the_action_and_allows_undo() {
+fn triage_raises_the_priority_reports_the_action_and_allows_undo() {
     if !task_installed() {
         return;
     }
@@ -556,7 +556,10 @@ fn triage_promotes_the_selected_task_reports_the_action_and_allows_undo() {
     let mut term = Terminal::launch(env.cmd().args(["triage", "--stale-days", "0"]));
     term.wait_until("Revisit baseline");
     term.master().write_all(b"p").unwrap();
-    term.wait_until("1 promoted");
+    // After the last task Triage waits on its end card instead of closing.
+    term.wait_until("That was the last stale task");
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("1 reprioritized");
     assert!(term.wait_exit().success());
     assert_eq!(env.export()[0]["priority"], "H");
     let undo = env
@@ -566,6 +569,80 @@ fn triage_promotes_the_selected_task_reports_the_action_and_allows_undo() {
         .unwrap();
     assert!(undo.status.success(), "{undo:?}");
     assert!(env.export()[0].get("priority").is_none());
+}
+
+/// UX-19, UX-21, UX-36: after an action the status line names the task and offers `u`; `u`
+/// takes back that change and not one another terminal recorded since, which stays for
+/// `taskvoice undo`.
+#[test]
+fn undo_in_today_reverts_its_own_change_and_not_a_later_one_from_another_terminal() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "priority:H", "Send draft"]);
+    env.task(&["add", "project:paper.ablation", "Book room"]);
+    let mut term = Terminal::launch(env.cmd().arg("today"));
+    term.wait_until("Book room");
+    term.master().write_all(b"d").unwrap();
+    term.wait_until("completed Send draft · u undo");
+    let elsewhere = env.cmd().args(["done", "Book", "room"]).output().unwrap();
+    assert!(elsewhere.status.success(), "{elsewhere:?}");
+    term.master().write_all(b"u").unwrap();
+    term.wait_until("undone: completed Send draft");
+    term.master().write_all(b"q").unwrap();
+    assert!(term.wait_exit().success());
+    let status = |description: &str| {
+        env.export()
+            .into_iter()
+            .find(|t| t["description"] == description)
+            .unwrap()["status"]
+            .clone()
+    };
+    assert_eq!(status("Send draft"), "pending");
+    assert_eq!(status("Book room"), "completed");
+    let undo = env
+        .cmd()
+        .args(["undo", "--json", "--yes"])
+        .output()
+        .unwrap();
+    assert!(undo.status.success(), "{undo:?}");
+    assert_eq!(status("Book room"), "pending");
+}
+
+/// UX-8: a note is typed on the screen itself; Esc cancels the prompt and leaves the screen
+/// open, Enter saves the note.
+#[test]
+fn esc_in_the_note_prompt_cancels_the_note_and_keeps_today_open() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Send draft"]);
+    let mut term = Terminal::launch(env.cmd().arg("today"));
+    term.wait_until("Send draft");
+    term.master().write_all(b"aq never saved").unwrap();
+    term.wait_until("never saved");
+    term.master().write_all(b"\x1b").unwrap();
+    term.wait_until("No note added.");
+    term.master().write_all(b"aChecked with Ana\r").unwrap();
+    term.wait_until("added a note to Send draft");
+    // Enter now opens the details, which show the note.
+    term.master().write_all(b"\r").unwrap();
+    term.wait_until("Checked with Ana");
+    term.master().write_all(b"?").unwrap();
+    let help = term.wait_until("any key to close");
+    assert!(help.contains("Today · keys"), "{help}");
+    // The next key only closes the overlay.
+    term.master().write_all(b"q").unwrap();
+    term.wait_until("Send draft");
+    term.master().write_all(b"q").unwrap();
+    assert!(term.wait_exit().success());
+    let task = &env.export()[0];
+    assert_eq!(task["status"], "pending");
+    let notes = task["annotations"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{task}");
+    assert_eq!(notes[0]["description"], "Checked with Ana");
 }
 
 #[test]
@@ -1387,4 +1464,43 @@ fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
     assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
     assert!(entry.exists());
     assert!(env.failed_captures().is_empty());
+}
+
+/// Open Review on a saved batch of `items` (JSON array entries) through `retry`, which needs no
+/// servers, with `VISUAL` running `editor.sh` in the repository when a test writes one.
+fn review_saved_items(env: &IsolatedEnv, items: &str, shown: &str) -> Terminal {
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("review.items.json"),
+        format!(r#"{{"items":[{items}]}}"#),
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
+    term.wait_until(shown);
+    term
+}
+
+/// UX-38: `?` shows every Review key in an overlay; the next key only closes it.
+#[test]
+fn question_mark_shows_the_review_keys_and_the_next_key_only_closes_them() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"}"#,
+        "Draft two",
+    );
+    term.master().write_all(b"?").unwrap();
+    let help = term.wait_until("any key to close");
+    assert!(help.contains("Review · keys"), "{help}");
+    assert!(help.contains("Skip the selected item"), "{help}");
+    // `x` closes the overlay without skipping anything.
+    term.master().write_all(b"x").unwrap();
+    term.wait_until("Draft two");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.export().len(), 2);
 }
