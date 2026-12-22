@@ -20,8 +20,9 @@ use anyhow::{Context, bail};
 use serde_json::json;
 
 use crate::application::ConfirmationRequired;
+use crate::application::OutputMode;
 use crate::application::editor::split_editor_command;
-use crate::cli::{Cli, ConfigCommand, TrustArgs};
+use crate::cli::{ConfigCommand, TrustArgs};
 use crate::config::{
     CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, SettingDisplay,
     check_setting_name, clear_keys_of_moved_servers, default_config_path, display_path,
@@ -34,22 +35,27 @@ use crate::context::{
 use crate::ui::{UiContext, reveal_hidden_characters, sanitize_display_text, style};
 use crate::worker_log;
 
-/// Run `taskvoice config <action>` on the file named by `--config` / `TASKVOICE_CONFIG`, else
+/// Run `taskvoice config <action>` on `config_path` (from `--config` / `TASKVOICE_CONFIG`), else
 /// the default config file.
-pub fn run_config_command(action: &ConfigCommand, cli: &Cli, ui: UiContext) -> anyhow::Result<()> {
-    let path = match &cli.config {
-        Some(path) => path.clone(),
+pub fn run_config_command(
+    action: &ConfigCommand,
+    config_path: Option<&Path>,
+    mode: OutputMode,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let path = match config_path {
+        Some(path) => path.to_path_buf(),
         None => default_config_path()?,
     };
     match action {
-        ConfigCommand::Path => show_path(&path, cli, ui),
+        ConfigCommand::Path => show_path(&path, mode, ui),
         ConfigCommand::Example => {
             io::stdout().lock().write_all(EXAMPLE_CONFIG.as_bytes())?;
             Ok(())
         }
-        ConfigCommand::Get { setting } => show_settings(&path, setting.as_deref(), cli, ui),
-        ConfigCommand::Set { setting, value } => set_setting(&path, setting, value, cli, ui),
-        ConfigCommand::Unset { setting } => unset_setting(&path, setting, cli, ui),
+        ConfigCommand::Get { setting } => show_settings(&path, setting.as_deref(), mode, ui),
+        ConfigCommand::Set { setting, value } => set_setting(&path, setting, value, mode, ui),
+        ConfigCommand::Unset { setting } => unset_setting(&path, setting, mode, ui),
         ConfigCommand::Edit => edit_config_file(&path, ui),
     }
 }
@@ -66,9 +72,9 @@ fn warn(ui: UiContext, message: &str) {
     );
 }
 
-fn show_path(path: &Path, cli: &Cli, ui: UiContext) -> anyhow::Result<()> {
+fn show_path(path: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Result<()> {
     let mut out = io::stdout().lock();
-    if cli.json {
+    if mode.json {
         writeln!(out, "{}", json!({"path": path, "exists": path.exists()}))?;
     } else {
         writeln!(out, "{}", path.display())?;
@@ -108,14 +114,14 @@ fn setting_json(setting: &str, shown: &SettingDisplay) -> serde_json::Value {
 fn show_settings(
     path: &Path,
     setting: Option<&str>,
-    cli: &Cli,
+    mode: OutputMode,
     ui: UiContext,
 ) -> anyhow::Result<()> {
     if let Some(setting) = setting {
         check_setting_name(setting).map_err(anyhow::Error::msg)?;
     }
     let loaded = Config::load(Some(path))?;
-    if !cli.json {
+    if !mode.json {
         for warning in &loaded.warnings {
             warn(ui, warning);
         }
@@ -123,7 +129,7 @@ fn show_settings(
     let mut out = io::stdout().lock();
     let Some(setting) = setting else {
         let all = loaded.config.display_settings();
-        if cli.json {
+        if mode.json {
             let rows: Vec<_> = all
                 .iter()
                 .map(|(setting, shown)| setting_json(setting, shown))
@@ -148,7 +154,7 @@ fn show_settings(
         .config
         .display_setting(setting)
         .context("not a setting")?;
-    if cli.json {
+    if mode.json {
         writeln!(out, "{}", setting_json(setting, &shown))?;
         return Ok(());
     }
@@ -167,7 +173,7 @@ fn set_setting(
     path: &Path,
     setting: &str,
     value: &str,
-    cli: &Cli,
+    mode: OutputMode,
     ui: UiContext,
 ) -> anyhow::Result<()> {
     let mut document = ConfigDocument::open(path)?;
@@ -177,7 +183,7 @@ fn set_setting(
         .map_err(anyhow::Error::msg)?;
     document.update(&next);
     document.save()?;
-    if cli.json {
+    if mode.json {
         return report_json(setting, path, "set", &cleared);
     }
     let mut out = io::stdout().lock();
@@ -209,7 +215,12 @@ fn set_setting(
     Ok(())
 }
 
-fn unset_setting(path: &Path, setting: &str, cli: &Cli, ui: UiContext) -> anyhow::Result<()> {
+fn unset_setting(
+    path: &Path,
+    setting: &str,
+    mode: OutputMode,
+    ui: UiContext,
+) -> anyhow::Result<()> {
     check_setting_name(setting).map_err(anyhow::Error::msg)?;
     let mut document = ConfigDocument::open(path)?;
     let outcome = document.unset(setting)?;
@@ -217,7 +228,7 @@ fn unset_setting(path: &Path, setting: &str, cli: &Cli, ui: UiContext) -> anyhow
         document.save()?;
     }
     let cleared = outcome.as_deref().unwrap_or_default();
-    if cli.json {
+    if mode.json {
         let result = if outcome.is_some() {
             "unset"
         } else {
@@ -347,10 +358,10 @@ fn edit_config_file(path: &Path, ui: UiContext) -> anyhow::Result<()> {
 }
 
 /// Run `taskvoice trust`.
-pub fn run_trust_command(args: &TrustArgs, cli: &Cli, ui: UiContext) -> anyhow::Result<()> {
+pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> anyhow::Result<()> {
     let state = state_dir()?;
     if args.list {
-        return list_decisions(&state, cli, ui);
+        return list_decisions(&state, mode, ui);
     }
     let start = match &args.path {
         Some(path) => path.clone(),
@@ -362,7 +373,7 @@ pub fn run_trust_command(args: &TrustArgs, cli: &Cli, ui: UiContext) -> anyhow::
         let file = root.join(REPO_SETTINGS_FILE);
         let file = file.canonicalize().unwrap_or(file);
         let removed = revoke(&state, &file)?;
-        if cli.json {
+        if mode.json {
             writeln!(out, "{}", json!({"file": file, "revoked": removed}))?;
         } else if removed {
             writeln!(
@@ -382,7 +393,7 @@ pub fn run_trust_command(args: &TrustArgs, cli: &Cli, ui: UiContext) -> anyhow::
     }
     let Some(trust) = repo_trust(&root, &state).map_err(anyhow::Error::msg)? else {
         let file = root.join(REPO_SETTINGS_FILE);
-        if cli.json {
+        if mode.json {
             writeln!(
                 out,
                 "{}",
@@ -399,7 +410,7 @@ pub fn run_trust_command(args: &TrustArgs, cli: &Cli, ui: UiContext) -> anyhow::
     };
     acknowledge(&trust.file);
     if trust.status == TrustStatus::Approved {
-        if cli.json {
+        if mode.json {
             writeln!(out, "{}", trust_json(&trust, Some(TrustDecision::Approved)))?;
         } else {
             writeln!(
@@ -411,12 +422,12 @@ pub fn run_trust_command(args: &TrustArgs, cli: &Cli, ui: UiContext) -> anyhow::
         }
         return Ok(());
     }
-    let decision = if cli.yes {
-        if !cli.json {
+    let decision = if mode.yes {
+        if !mode.json {
             write!(out, "{}", describe_repository_text(&trust, ui))?;
         }
         Some(TrustDecision::Approved)
-    } else if ui.can_prompt && !cli.json {
+    } else if ui.can_prompt && !mode.json {
         ask_to_send(&trust, ui, &mut out)?
     } else {
         return Err(ConfirmationRequired(format!(
@@ -428,7 +439,7 @@ pub fn run_trust_command(args: &TrustArgs, cli: &Cli, ui: UiContext) -> anyhow::
     if let Some(decision) = decision {
         decide(&state, &trust, decision)?;
     }
-    if cli.json {
+    if mode.json {
         writeln!(out, "{}", trust_json(&trust, decision))?;
     } else {
         writeln!(out, "{}", decision_receipt(&trust, decision, ui))?;
@@ -471,7 +482,7 @@ fn trust_json(trust: &RepoTrust, decision: Option<TrustDecision>) -> serde_json:
     })
 }
 
-fn list_decisions(state: &Path, cli: &Cli, ui: UiContext) -> anyhow::Result<()> {
+fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Result<()> {
     let rows: Vec<_> = decisions(state)
         .into_iter()
         .map(|entry| {
@@ -487,7 +498,7 @@ fn list_decisions(state: &Path, cli: &Cli, ui: UiContext) -> anyhow::Result<()> 
         })
         .collect();
     let mut out = io::stdout().lock();
-    if cli.json {
+    if mode.json {
         let shown: Vec<_> = rows
             .iter()
             .map(|(entry, current)| {
@@ -634,24 +645,19 @@ pub(crate) fn shell_arg(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
-/// Ask about the repository text before an interactive capture in the current repository starts,
-/// once per text: approve sends it from now on, decline leaves it out without asking again, and
+/// Ask about the repository text before an interactive capture in the current repository starts
+/// (the commands whose policy has `asks_about_repository_text`), once per text: approve sends it from now on, decline leaves it out without asking again, and
 /// no answer leaves it out of this run only. Non-interactive runs never ask; they get the notice
 /// from [`report_withheld_repository_text`]. Retries and reprocessed meetings run in the
 /// repository they were captured in, so they are reported, not asked about.
 pub(crate) fn confirm_repository_text(
     cfg: &Config,
-    cli: &Cli,
+    mode: OutputMode,
     cwd: &Path,
     state: &Path,
     ui: UiContext,
 ) -> anyhow::Result<()> {
-    if !cli.policy().asks_about_repository_text
-        || !cfg.behavior.auto_detect_repo
-        || !ui.can_prompt
-        || cli.yes
-        || cli.json
-    {
+    if !cfg.behavior.auto_detect_repo || !ui.can_prompt || mode.yes || mode.json {
         return Ok(());
     }
     // Most folders have no settings file at all: skip the `git` call for them.
@@ -696,13 +702,13 @@ pub(crate) fn withheld_notice(trust: &RepoTrust) -> String {
 }
 
 /// Say once what this run left out: on stderr (also with `--json`, whose stdout stays clean),
-/// or in the worker log for the hotkey worker.
-pub(crate) fn report_withheld_repository_text(cli: &Cli, state: &Path, ui: UiContext) {
+/// or in the worker log when `detached` (the hotkey worker).
+pub(crate) fn report_withheld_repository_text(detached: bool, state: &Path, ui: UiContext) {
     let withheld = take_withheld();
     if withheld.is_empty() {
         return;
     }
-    if cli.policy().detached {
+    if detached {
         let log = worker_log::WorkerLog::new(state);
         for trust in &withheld {
             log.info(&withheld_notice(trust));

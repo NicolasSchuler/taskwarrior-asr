@@ -143,7 +143,7 @@ pub mod testing {
     pub use crate::taskwarrior::TaskwarriorClient;
 }
 
-use application::{CaptureOutput, CaptureRequest};
+use application::{CaptureOutput, CaptureRequest, OutputMode};
 
 use crate::cli::{Command, CommandPolicy, Signals};
 use crate::config::{Config, state_dir};
@@ -183,13 +183,16 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     let state = state_dir()?;
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ui = UiContext::detect(cli.plain, cli.json, cfg.ui.animations);
+    let mode = OutputMode::of(&cli);
     report_config_warnings(&loaded.warnings, &cli, &state, ui);
     let notify_enabled = cfg.behavior.notify && !cli.no_notify;
     *notify_out = notify_enabled;
 
     let sigterm_rx =
         installs_termination_watcher(cli.command.as_ref()).then(install_termination_watcher);
-    settings::confirm_repository_text(&cfg, &cli, &cwd, &state, ui)?;
+    if policy.asks_about_repository_text {
+        settings::confirm_repository_text(&cfg, mode, &cwd, &state, ui)?;
+    }
     if termination_requested() {
         return Err(stopped_by_signal_error());
     }
@@ -199,18 +202,20 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         state_dir: &state,
         cwd: &cwd,
         explicit_project: cli.project.as_deref(),
+        no_project: cli.no_project,
         explicit_instructions: cli.instructions.as_deref(),
+        allow_fallback: cli.allow_fallback,
         captured_at: None,
     };
     let output = CaptureOutput {
-        cli: &cli,
+        mode,
         ui,
         notify_enabled,
     };
 
     let result = match &cli.command {
         None | Some(Command::Record(_)) => {
-            require_confirmation_possible(&cli, ui, "record")?;
+            require_confirmation_possible(mode, ui, "record")?;
             let file = match &cli.command {
                 Some(Command::Record(args)) => args.file.as_deref().or(cli.file.as_deref()),
                 _ => cli.file.as_deref(),
@@ -219,26 +224,16 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
                 .await
                 .map(|_| ())
         }
-        Some(Command::Meeting(args)) => {
-            meeting::run_meeting_command(&cfg, &state, &cwd, args, &cli, ui, notify_enabled).await
-        }
+        Some(Command::Meeting(args)) => meeting::run_meeting_command(request, output, args).await,
         Some(Command::Text(args)) => {
-            require_confirmation_possible(&cli, ui, "structure the text")?;
+            require_confirmation_possible(mode, ui, "structure the text")?;
             run_text_flow(request, output, args).await.map(|_| ())
         }
-        Some(Command::Add(args)) => {
-            commands::run_quick_add_flow(&cfg, &state, &cwd, args, &cli, ui, notify_enabled)
-        }
-        Some(Command::Note(args)) => {
-            commands::run_quick_note_flow(&cfg, &state, &cwd, args, &cli, ui, notify_enabled)
-        }
-        Some(Command::Today(args)) => commands::run_today_flow(&cfg, &state, &cwd, args, &cli, ui),
-        Some(Command::Triage(args)) => {
-            commands::run_triage_flow(&cfg, &state, &cwd, args, &cli, ui)
-        }
-        Some(Command::Done(args)) => {
-            commands::run_done_flow(&cfg, &state, &cwd, args, &cli, ui, notify_enabled)
-        }
+        Some(Command::Add(args)) => commands::run_quick_add_flow(request, output, args),
+        Some(Command::Note(args)) => commands::run_quick_note_flow(request, output, args),
+        Some(Command::Today(args)) => commands::run_today_flow(request, output, args),
+        Some(Command::Triage(args)) => commands::run_triage_flow(request, output, args),
+        Some(Command::Done(args)) => commands::run_done_flow(request, output, args),
         Some(Command::Toggle(args)) => {
             let effective_cwd = args.cwd.as_deref().unwrap_or(&cwd);
             let outcome = toggle::run_toggle(
@@ -292,21 +287,13 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
             .await
         }
         Some(Command::Ask(args)) => run_ask_flow(request, output, args).await.map(|_| ()),
-        Some(Command::Findings(args)) => {
-            commands::run_findings_flow(&cfg, &state, &cwd, args, &cli, ui)
-        }
-        Some(Command::Status(args)) => {
-            commands::run_status_flow(&cfg, &state, &cwd, args, &cli, ui)
-        }
-        Some(Command::Digest(args)) => {
-            commands::run_digest_flow(&cfg, &state, &cwd, args, &cli, ui).await
-        }
-        Some(Command::Perf(args)) => commands::run_perf_flow(&state, args, &cli, ui),
-        Some(Command::Undo(args)) => commands::run_undo_flow(&cfg, &state, &cwd, args, &cli, ui),
+        Some(Command::Findings(args)) => commands::run_findings_flow(request, output, args),
+        Some(Command::Status(args)) => commands::run_status_flow(request, output, args),
+        Some(Command::Digest(args)) => commands::run_digest_flow(request, output, args).await,
+        Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),
+        Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
         Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,
-        Some(Command::Context(args)) => {
-            commands::run_context_flow(&cfg, &state, &cwd, args, &cli, ui)
-        }
+        Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
         Some(Command::Mcp(args)) => {
             let tw = TaskwarriorClient::default();
             let server = McpServer::new(cfg, state.clone(), cwd, cli.project.clone(), tw)
@@ -375,7 +362,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     // The caller prints the error next: not to a terminal that closed meanwhile.
     tty::notice_hangup();
     if policy.sends_repository_text {
-        settings::report_withheld_repository_text(&cli, &state, ui);
+        settings::report_withheld_repository_text(policy.detached, &state, ui);
     }
     stopped_by_signal(result, policy.signals)
 }
@@ -385,11 +372,14 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
 /// depend on it.
 fn run_before_config(cli: &Cli, signals: Signals) -> anyhow::Result<()> {
     let ui = UiContext::detect(cli.plain, cli.json, false);
+    let mode = OutputMode::of(cli);
     let _signals = signals.watched().then(install_termination_watcher);
     let result = match &cli.command {
         Some(Command::Init) => init::run_init(cli.config.as_deref(), ui.stdout_color),
-        Some(Command::Config(args)) => settings::run_config_command(&args.action, cli, ui),
-        Some(Command::Trust(args)) => settings::run_trust_command(args, cli, ui),
+        Some(Command::Config(args)) => {
+            settings::run_config_command(&args.action, cli.config.as_deref(), mode, ui)
+        }
+        Some(Command::Trust(args)) => settings::run_trust_command(args, mode, ui),
         _ => unreachable!("only init, config and trust run before the config loads"),
     };
     stopped_by_signal(result, signals)

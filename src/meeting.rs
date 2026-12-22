@@ -54,7 +54,6 @@ use transcription::{
     rebuild_orphan_chunks_if_needed, transcribe_pending_or_failed_chunks,
 };
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,9 +61,10 @@ use anyhow::bail;
 use chrono::{Local, Utc};
 
 use crate::application::workspace::emit_context_warning;
+use crate::application::{CaptureOutput, CaptureRequest};
 use crate::asr::AsrClient;
 use crate::audio::ChunkedAudioCapture;
-use crate::cli::{Cli, MeetingArgs, MeetingCommand, MeetingReprocessArgs};
+use crate::cli::{MeetingArgs, MeetingCommand, MeetingReprocessArgs};
 use crate::config::Config;
 use crate::context::resolve_context;
 use crate::http::build_http_client;
@@ -75,18 +75,7 @@ use crate::taskwarrior::{TaskwarriorClient, sanitize_project};
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::render_meeting_transcribing_frame;
-use crate::ui::{TerminalGuard, UiContext, style};
-
-/// Context common to starting a new meeting and resuming one.
-#[derive(Clone, Copy)]
-struct MeetingRun<'a> {
-    cfg: &'a Config,
-    state_dir: &'a Path,
-    cwd: &'a Path,
-    cli: &'a Cli,
-    ui: UiContext,
-    notify_enabled: bool,
-}
+use crate::ui::{TerminalGuard, style};
 
 fn meeting_clients(cfg: &Config) -> anyhow::Result<(AsrClient, LlmClient)> {
     let http_timeout = cfg
@@ -102,36 +91,19 @@ fn meeting_clients(cfg: &Config) -> anyhow::Result<(AsrClient, LlmClient)> {
 }
 
 /// Entrypoint for `taskvoice meeting` (and alias `taskvoice meet`).
-#[allow(clippy::too_many_arguments)]
 pub async fn run_meeting_command(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &MeetingArgs,
-    cli: &Cli,
-    ui: UiContext,
-    notify_enabled: bool,
 ) -> anyhow::Result<()> {
-    let run = MeetingRun {
-        cfg,
-        state_dir,
-        cwd,
-        cli,
-        ui,
-        notify_enabled,
-    };
     match &args.action {
-        Some(MeetingCommand::List(list_args)) => {
-            run_meeting_list(cfg, state_dir, cwd, list_args, cli, ui)
+        Some(MeetingCommand::List(list_args)) => run_meeting_list(request, output, list_args),
+        Some(MeetingCommand::Show(show_args)) => run_meeting_show(request, output, show_args),
+        Some(MeetingCommand::Reprocess(re_args)) => {
+            run_meeting_reprocess(request, output, re_args).await
         }
-        Some(MeetingCommand::Show(show_args)) => {
-            run_meeting_show(cfg, state_dir, cwd, show_args, cli, ui)
-        }
-        Some(MeetingCommand::Reprocess(re_args)) => run_meeting_reprocess(run, re_args).await,
-        Some(MeetingCommand::Delete(del_args)) => {
-            run_meeting_delete(cfg, state_dir, cwd, del_args, cli, ui)
-        }
-        None => run_meeting_capture_flow(run, args).await,
+        Some(MeetingCommand::Delete(del_args)) => run_meeting_delete(request, output, del_args),
+        None => run_meeting_capture_flow(request, output, args).await,
     }
 }
 
@@ -153,25 +125,30 @@ pub fn parse_attendees(raw: &[String]) -> Vec<String> {
     out
 }
 
-async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> anyhow::Result<()> {
-    let MeetingRun {
+async fn run_meeting_capture_flow(
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
+    args: &MeetingArgs,
+) -> anyhow::Result<()> {
+    let CaptureRequest {
         cfg,
         state_dir,
         cwd,
-        cli,
-        ui,
+        explicit_project,
+        explicit_instructions,
         ..
-    } = run;
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
     let mut metrics = RunMetrics::new("meeting");
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
     let ctx_t0 = Instant::now();
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, true);
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     metrics.project = ctx.project.clone();
     ctx.ensure_query_scope(false)?;
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
 
     let attendees = parse_attendees(&args.attendees);
     let chunk_secs = args.chunk_secs.unwrap_or(cfg.meeting.chunk_secs).max(15);
@@ -229,9 +206,7 @@ async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> an
         keep_audio: Some(keep_audio),
         source_cwd: Some(ctx.repo_root.clone().unwrap_or_else(|| cwd.to_path_buf())),
         source_meetings_dir: Some(notes::absolutize_path(&target_meetings_dir, cwd)),
-        instructions: cli
-            .instructions
-            .as_deref()
+        instructions: explicit_instructions
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
@@ -277,7 +252,7 @@ async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> an
         if cancelled {
             renderer.clear()?;
             guard.restore();
-            if !cli.json && !cli.plain {
+            if !mode.json && !mode.plain {
                 eprintln!(
                     "{}",
                     style::dim(
@@ -347,7 +322,7 @@ async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> an
                 session.remove_directory()?;
                 renderer.clear()?;
                 guard.restore();
-                if !cli.json && !cli.plain {
+                if !mode.json && !mode.plain {
                     eprintln!("{}", style::dim(ui.color, "Meeting recording discarded."));
                 }
                 return Ok(());
@@ -389,7 +364,7 @@ async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> an
                 if drain_cancelled {
                     renderer.clear()?;
                     guard.restore();
-                    if !cli.json {
+                    if !mode.json {
                         eprintln!(
                             "{} Interrupted while transcribing. Retry available audio with `taskvoice meeting reprocess {}`.",
                             style::amber(ui.color, "⚠"),
@@ -441,7 +416,8 @@ async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> an
         save_on_cancel: true,
     };
     SummaryRun {
-        run,
+        request,
+        output,
         session: &session,
         ctx: &ctx,
         llm: &llm,
@@ -452,22 +428,25 @@ async fn run_meeting_capture_flow(run: MeetingRun<'_>, args: &MeetingArgs) -> an
 }
 
 async fn run_meeting_reprocess(
-    run: MeetingRun<'_>,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &MeetingReprocessArgs,
 ) -> anyhow::Result<()> {
-    let MeetingRun {
+    let CaptureRequest {
         cfg,
         state_dir,
         cwd,
-        cli,
-        ui,
+        explicit_project,
+        no_project,
+        explicit_instructions,
         ..
-    } = run;
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
     let mut metrics = RunMetrics::new("meeting_reprocess");
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
-    let lookup_ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let lookup_ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let lookup_scope = lookup_ctx.query_scope(args.all)?.project();
     let (session, mut record) = lock_selected(state_dir, &args.id, lookup_scope)?;
     if args.recommit && record.progress.pending_retry {
@@ -478,9 +457,9 @@ async fn run_meeting_reprocess(
     }
 
     // Sanitize explicit `--project` override if provided.
-    if cli.no_project {
+    if no_project {
         record.project = None;
-    } else if let Some(ref raw_proj) = cli.project {
+    } else if let Some(raw_proj) = explicit_project {
         let Some(clean) = sanitize_project(raw_proj) else {
             bail!("invalid project name `{raw_proj}`");
         };
@@ -504,15 +483,13 @@ async fn run_meeting_reprocess(
         false,
     );
     ctx.ensure_query_scope(false)?;
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
     metrics.project = ctx.project.clone();
 
     if !args.attendees.is_empty() {
         record.attendees = parse_attendees(&args.attendees);
     }
-    if let Some(inst) = cli
-        .instructions
-        .as_deref()
+    if let Some(inst) = explicit_instructions
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -577,7 +554,8 @@ async fn run_meeting_reprocess(
         save_on_cancel: has_pending_chunks,
     };
     SummaryRun {
-        run,
+        request,
+        output,
         session: &session,
         ctx: &ctx,
         llm: &llm,

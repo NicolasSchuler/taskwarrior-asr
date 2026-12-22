@@ -8,7 +8,8 @@ use chrono::Local;
 use serde_json::json;
 
 use crate::application::workspace::{emit_context_warning, sync_markdown_warn};
-use crate::cli::{Cli, DoneArgs, QuickAddArgs, QuickNoteArgs, resolve_cli_date};
+use crate::application::{CaptureOutput, CaptureRequest, OutputMode};
+use crate::cli::{DoneArgs, QuickAddArgs, QuickNoteArgs, resolve_cli_date};
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
@@ -41,19 +42,19 @@ fn finish_change(
     batch: &UndoBatch,
     ctx: &ResolvedContext,
     tw: &TaskwarriorClient,
-    cli: &Cli,
+    mode: OutputMode,
     ui: UiContext,
     notify_enabled: bool,
     sync_mirror: bool,
 ) -> anyhow::Result<()> {
     // The change is durable even if the caller has closed the output pipe.
     if sync_mirror {
-        sync_markdown_warn(ctx, tw, cli, ui);
+        sync_markdown_warn(ctx, tw, mode, ui);
     }
     let (title, body) = summarize_committed_items(&batch.items, batch.project.as_deref());
     send_notification(notify_enabled, &title, &body);
 
-    let receipt = if cli.json {
+    let receipt = if mode.json {
         serde_json::to_string_pretty(&batch.receipt_json()?)?
     } else {
         render_permanent_receipt(
@@ -84,7 +85,7 @@ fn create_item(
     cfg: &Config,
     state_dir: &Path,
     ctx: &ResolvedContext,
-    cli: &Cli,
+    mode: OutputMode,
     ui: UiContext,
     notify_enabled: bool,
 ) -> anyhow::Result<()> {
@@ -97,24 +98,32 @@ fn create_item(
         return Ok(());
     }
     let batch = tw.commit_batch_with_source(&[item], &opts, state_dir, Some(source))?;
-    finish_change(&batch, ctx, &tw, cli, ui, notify_enabled, !explicit_global)
+    finish_change(&batch, ctx, &tw, mode, ui, notify_enabled, !explicit_global)
 }
 
 pub fn run_quick_add_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &QuickAddArgs,
-    cli: &Cli,
-    ui: UiContext,
-    notify_enabled: bool,
 ) -> anyhow::Result<()> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput {
+        mode,
+        ui,
+        notify_enabled,
+    } = output;
     let text = read_text_or_stdin(
         &args.text,
         "provide task text (e.g. `taskvoice add \"Run ablation\" --due tomorrow --priority H`)",
     )?;
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, true);
-    emit_context_warning(&ctx, cli, ui);
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    emit_context_warning(&ctx, mode, ui);
 
     let due = match args.due.as_deref() {
         Some(raw) => Some(resolve_cli_date(raw, &cfg.behavior.default_due_time)?),
@@ -142,24 +151,32 @@ pub fn run_quick_add_flow(
         tags: validated_tags(&args.tags)?,
     };
 
-    create_item(item, cfg, state_dir, &ctx, cli, ui, notify_enabled)
+    create_item(item, cfg, state_dir, &ctx, mode, ui, notify_enabled)
 }
 
 pub fn run_quick_note_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &QuickNoteArgs,
-    cli: &Cli,
-    ui: UiContext,
-    notify_enabled: bool,
 ) -> anyhow::Result<()> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput {
+        mode,
+        ui,
+        notify_enabled,
+    } = output;
     let text = read_text_or_stdin(
         &args.text,
         "provide finding/note text (e.g. `taskvoice note \"AdamW lr=1e-2 diverged on fp16\" -t opt`)",
     )?;
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, true);
-    emit_context_warning(&ctx, cli, ui);
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    emit_context_warning(&ctx, mode, ui);
 
     let item = StructuredItem {
         kind: ItemKind::Finding,
@@ -172,18 +189,26 @@ pub fn run_quick_note_flow(
         tags: validated_tags(&args.tags)?,
     };
 
-    create_item(item, cfg, state_dir, &ctx, cli, ui, notify_enabled)
+    create_item(item, cfg, state_dir, &ctx, mode, ui, notify_enabled)
 }
 
 pub fn run_done_flow(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &DoneArgs,
-    cli: &Cli,
-    ui: UiContext,
-    notify_enabled: bool,
 ) -> anyhow::Result<()> {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput {
+        mode,
+        ui,
+        notify_enabled,
+    } = output;
     let raw_query = args.query.join(" ").trim().to_string();
     if raw_query.is_empty() {
         bail!(
@@ -191,9 +216,9 @@ pub fn run_done_flow(
         );
     }
 
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(args.all)?.project();
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
     let tw = TaskwarriorClient::default();
 
     // A numeric-only query is an ID. Zero or an overflowing ID must never
@@ -230,7 +255,7 @@ pub fn run_done_flow(
                 scope_project.unwrap_or("all projects")
             );
         }
-        match choose_keyword_target(&matches, &query, &raw_query, args, cli, ui)? {
+        match choose_keyword_target(&matches, &query, &raw_query, args, mode, ui)? {
             Some(uuid) => uuid,
             None => return Ok(()),
         }
@@ -249,7 +274,7 @@ pub fn run_done_flow(
         expected_project,
     )?;
 
-    finish_change(&batch, &ctx, &tw, cli, ui, notify_enabled, true)
+    finish_change(&batch, &ctx, &tw, mode, ui, notify_enabled, true)
 }
 
 /// Most candidates listed or offered for selection.
@@ -264,10 +289,10 @@ fn choose_keyword_target(
     query: &SearchQuery,
     raw_query: &str,
     args: &DoneArgs,
-    cli: &Cli,
+    mode: OutputMode,
     ui: UiContext,
 ) -> anyhow::Result<Option<String>> {
-    let can_ask = ui.can_prompt && !cli.json && !cli.yes;
+    let can_ask = ui.can_prompt && !mode.json && !mode.yes;
     let strong = matches
         .iter()
         .take_while(|m| m.strength == MatchStrength::Strong)
@@ -310,7 +335,7 @@ fn choose_keyword_target(
         return select_candidate(matches, query, ui);
     }
 
-    if cli.json {
+    if mode.json {
         let candidates: Vec<_> = matches
             .iter()
             .take(SHOWN_CANDIDATES)

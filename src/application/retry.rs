@@ -34,7 +34,7 @@ use std::time::Instant;
 
 fn run_items_retry_flow(
     request: CaptureRequest<'_>,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     items: Vec<StructuredItem>,
     path: &Path,
     meta: Option<&FailedCaptureMeta>,
@@ -46,8 +46,9 @@ fn run_items_retry_flow(
         explicit_project,
         explicit_instructions,
         captured_at,
+        ..
     } = request;
-    let CaptureOutput { cli, ui, .. } = output;
+    let CaptureOutput { mode, ui, .. } = output;
     let meeting_id = meta.and_then(|m| m.meeting_id.as_deref());
     let source_annotation = meta.and_then(|m| m.source_annotation.as_deref());
     let mut metrics = RunMetrics::new("retry");
@@ -55,13 +56,13 @@ fn run_items_retry_flow(
     let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
     metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
     metrics.project = ctx.project.clone();
-    emit_context_warning(&ctx, cli, ui);
+    emit_context_warning(&ctx, mode, ui);
 
     let tw = TaskwarriorClient::default();
     let mut failures = Vec::new();
     let snapshot_start = Instant::now();
     let (open_tasks, recent_findings) =
-        export_open_tasks_and_findings(&tw, &ctx, ui.is_tty && !cli.yes, &mut failures);
+        export_open_tasks_and_findings(&tw, &ctx, ui.is_tty && !mode.yes, &mut failures);
     metrics.ms.snapshot = Some(snapshot_start.elapsed().as_millis() as u64);
     metrics.task_calls += tw.call_count();
     let workspace_warning = workspace_warning(&failures);
@@ -93,7 +94,7 @@ fn run_items_retry_flow(
             recent_findings: &recent_findings,
             transcript_preview: None,
             combined_warning: workspace_warning.as_deref(),
-            cli,
+            mode,
             ui,
             allow_rerecord: false,
             audio_stages: false,
@@ -135,7 +136,7 @@ fn run_items_retry_flow(
         Ok(ReviewDecision::Cancel | ReviewDecision::ReRecord) => {
             renderer.clear()?;
             guard.restore();
-            if !cli.json {
+            if !mode.json {
                 eprintln!("{}", style::dim(ui.color, "Cancelled."));
             }
             Ok(FlowOutcome::Cancelled)
@@ -194,16 +195,20 @@ fn retry_label(capture: &FailedCapture, meta: Option<&FailedCaptureMeta>) -> &'s
 
 pub(crate) async fn run_retry_flow(
     request: CaptureRequest<'_>,
-    output: CaptureOutput<'_>,
+    output: CaptureOutput,
     args: &RetryArgs,
 ) -> anyhow::Result<()> {
     let CaptureRequest {
         cfg,
         state_dir,
         cwd,
+        explicit_project,
+        no_project,
+        explicit_instructions,
+        allow_fallback,
         ..
     } = request;
-    let CaptureOutput { cli, ui, .. } = output;
+    let CaptureOutput { mode, ui, .. } = output;
     let lock = if args.list {
         try_retry_lock(state_dir)?
     } else {
@@ -225,7 +230,7 @@ pub(crate) async fn run_retry_flow(
     // processed stay invisible.
     for promoted in promote_orphaned_captures(state_dir) {
         match promoted {
-            Ok(capture) if !cli.json => eprintln!(
+            Ok(capture) if !mode.json => eprintln!(
                 "{} Recovered interrupted capture {}",
                 style::cyan(ui.color, "↻"),
                 capture.path().display()
@@ -238,7 +243,7 @@ pub(crate) async fn run_retry_flow(
     if args.list {
         let mut out = io::stdout().lock();
         let captures = list_failed_captures(state_dir);
-        if cli.json {
+        if mode.json {
             let entries: Vec<_> = captures
                 .iter()
                 .map(|c| match load_metadata(&meta_path_for(c.path())) {
@@ -295,7 +300,7 @@ pub(crate) async fn run_retry_flow(
 
     let Some(capture) = select_failed_capture(state_dir, args.id.as_deref())? else {
         let mut out = io::stdout().lock();
-        if cli.json {
+        if mode.json {
             writeln!(out, "{{\"retried\": null}}")?;
         } else {
             writeln!(out, "No failed captures to retry.")?;
@@ -319,7 +324,7 @@ pub(crate) async fn run_retry_flow(
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-        if !explicit_selector && !cli.yes {
+        if !explicit_selector && !mode.yes {
             let what = if question { "question" } else { "capture" };
             let name = capture
                 .path()
@@ -335,7 +340,7 @@ pub(crate) async fn run_retry_flow(
                 }
             }
             let summary = format!("saved {what} `{name}` ({})", details.join(", "));
-            if !ui.can_prompt || cli.json {
+            if !ui.can_prompt || mode.json {
                 return Err(ConfirmationRequired(format!(
                     "refusing to drop newest {summary} without a name or confirmation (pass a NAME from `taskvoice retry --list`, or `--yes`)"
                 ))
@@ -371,7 +376,7 @@ pub(crate) async fn run_retry_flow(
             return Err(err.into());
         }
         let mut out = io::stdout().lock();
-        if cli.json {
+        if mode.json {
             writeln!(
                 out,
                 "{}",
@@ -394,27 +399,23 @@ pub(crate) async fn run_retry_flow(
 
     // Answering a question commits nothing, so only captures need a way to confirm.
     if !question {
-        require_confirmation_possible(cli, ui, "retry the saved capture")?;
+        require_confirmation_possible(mode, ui, "retry the saved capture")?;
     }
 
-    let retry_project = if cli.no_project {
+    let retry_project = if no_project {
         None
     } else {
-        cli.project
-            .as_deref()
-            .or_else(|| meta.as_ref().and_then(|m| m.project.as_deref()))
+        explicit_project.or_else(|| meta.as_ref().and_then(|m| m.project.as_deref()))
     };
     // Preserve global scope when `--no-project` is passed or when the original capture explicitly
     // recorded `project: None`, so retrying inside a Git repo does not silently re-bind it.
     let mut retry_cfg = cfg.clone();
-    if cli.no_project
-        || (cli.project.is_none() && meta.as_ref().is_some_and(|m| m.project.is_none()))
+    if no_project
+        || (explicit_project.is_none() && meta.as_ref().is_some_and(|m| m.project.is_none()))
     {
         retry_cfg.behavior.auto_detect_repo = false;
     }
-    let retry_instructions = cli
-        .instructions
-        .as_deref()
+    let retry_instructions = explicit_instructions
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| meta.as_ref().and_then(|m| m.instructions.as_deref()));
@@ -424,7 +425,7 @@ pub(crate) async fn run_retry_flow(
         .filter(|p| p.is_dir())
         .unwrap_or(cwd);
 
-    if !cli.json {
+    if !mode.json {
         eprintln!(
             "{} {} {}{}",
             style::cyan(ui.color, "↻"),
@@ -445,7 +446,9 @@ pub(crate) async fn run_retry_flow(
         state_dir,
         cwd: retry_cwd,
         explicit_project: retry_project,
+        no_project,
         explicit_instructions: retry_instructions,
+        allow_fallback,
         // Relative dates resolve from when the words were spoken, not from now.
         captured_at: Some(saved_capture_time(capture.path(), meta.as_ref())),
     };
@@ -480,7 +483,7 @@ pub(crate) async fn run_retry_flow(
         }
         FlowOutcome::Cancelled => {
             // Cancelling Review, or a saved question before its answer, keeps the capture.
-            if !cli.json {
+            if !mode.json {
                 eprintln!(
                     "  {}",
                     style::dim(

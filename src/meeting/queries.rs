@@ -1,32 +1,36 @@
 //! Terminal and JSON interfaces for listing, showing and deleting meetings.
 use serde_json::json;
 use std::io::{self, Write};
-use std::path::Path;
 
 use super::session::lock_selected;
 use super::{list_meeting_entries, load_meeting_session_scoped, render_meeting_markdown};
 use crate::application::workspace::emit_context_warning;
-use crate::cli::{Cli, MeetingDeleteArgs, MeetingListArgs, MeetingShowArgs};
-use crate::config::Config;
+use crate::application::{CaptureOutput, CaptureRequest};
+use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShowArgs};
 use crate::context::resolve_context;
 use crate::ui::views::{render_markdown_answer, render_meetings_table};
-use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::ui::{sanitize_display_text, style};
 
 pub(super) fn run_meeting_list(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &MeetingListArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
-    emit_context_warning(&ctx, cli, ui);
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
+    emit_context_warning(&ctx, mode, ui);
 
     let scope_project = ctx.query_scope(args.all)?.project();
     let entries = list_meeting_entries(state_dir, scope_project, args.limit);
 
-    if cli.json {
+    if mode.json {
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -50,17 +54,22 @@ pub(super) fn run_meeting_list(
 }
 
 pub(super) fn run_meeting_show(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &MeetingShowArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(args.all)?.project();
     let record = load_meeting_session_scoped(state_dir, &args.id, scope_project)?;
-    if cli.json {
+    if mode.json {
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -83,19 +92,24 @@ pub(super) fn run_meeting_show(
 }
 
 pub(super) fn run_meeting_delete(
-    cfg: &Config,
-    state_dir: &Path,
-    cwd: &Path,
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
     args: &MeetingDeleteArgs,
-    cli: &Cli,
-    ui: UiContext,
 ) -> anyhow::Result<()> {
-    let ctx = resolve_context(cfg, cwd, state_dir, cli.project.as_deref(), false, false);
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        ..
+    } = request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, false);
     let scope_project = ctx.query_scope(args.all)?.project();
     let (session, target) = lock_selected(state_dir, &args.id, scope_project)?;
 
-    if !cli.yes {
-        if !ui.can_prompt || cli.json {
+    if !mode.yes {
+        if !ui.can_prompt || mode.json {
             return Err(crate::application::ConfirmationRequired(format!(
                 "refusing to delete meeting `{}` ({}) without confirmation in non-interactive mode (pass --yes)",
                 target.id,
@@ -122,7 +136,7 @@ pub(super) fn run_meeting_delete(
         return Ok(());
     }
     let md_deleted = session.delete(&target, args.delete_markdown)?;
-    if cli.json {
+    if mode.json {
         writeln!(
             io::stdout().lock(),
             "{}",

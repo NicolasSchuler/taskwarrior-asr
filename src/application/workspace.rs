@@ -1,6 +1,6 @@
 //! Gather the scoped context for a model request and local Review.
 
-use crate::cli::Cli;
+use crate::application::OutputMode;
 use crate::context::{ResolvedContext, recent_findings_cutoff, sync_markdown_if_configured};
 use crate::domain::{ItemKind, StructuredItem};
 use crate::llm::WorkspaceSnapshot;
@@ -11,8 +11,8 @@ use chrono::{DateTime, Local};
 use std::io::{self, Write};
 use std::time::Instant;
 
-pub fn emit_context_warning(ctx: &ResolvedContext, cli: &Cli, ui: UiContext) {
-    if !cli.json
+pub fn emit_context_warning(ctx: &ResolvedContext, mode: OutputMode, ui: UiContext) {
+    if !mode.json
         && let Some(ref warn) = ctx.config_warning
     {
         let eol = if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
@@ -29,9 +29,14 @@ pub fn emit_context_warning(ctx: &ResolvedContext, cli: &Cli, ui: UiContext) {
     }
 }
 
-pub fn sync_markdown_warn(ctx: &ResolvedContext, tw: &TaskwarriorClient, cli: &Cli, ui: UiContext) {
+pub fn sync_markdown_warn(
+    ctx: &ResolvedContext,
+    tw: &TaskwarriorClient,
+    mode: OutputMode,
+    ui: UiContext,
+) {
     if let Err(err) = sync_markdown_if_configured(ctx, tw)
-        && !cli.json
+        && !mode.json
     {
         let _ = writeln!(
             io::stderr().lock(),

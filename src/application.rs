@@ -20,22 +20,57 @@ pub(crate) mod review;
 mod tests;
 pub(crate) mod workspace;
 
-/// Inputs for resolving either a new capture or the saved origin of a retry.
+/// Inputs for resolving either a new capture or the saved origin of a retry, and the workspace
+/// every other command runs in.
 #[derive(Clone, Copy)]
 pub(crate) struct CaptureRequest<'a> {
     pub(crate) cfg: &'a Config,
     pub(crate) state_dir: &'a Path,
     pub(crate) cwd: &'a Path,
+    /// `-p/--project`.
     pub(crate) explicit_project: Option<&'a str>,
+    /// `--no-project`: record without a project, ignoring the repository and a saved one.
+    pub(crate) no_project: bool,
     pub(crate) explicit_instructions: Option<&'a str>,
+    /// `--allow-fallback`: with `--yes`, save words the model could not structure as one task
+    /// (or a meeting as a raw-only note) instead of keeping them for `taskvoice retry`.
+    pub(crate) allow_fallback: bool,
     /// When the words were spoken: `None` for a new capture (now), the saved capture time for
     /// a retry, so relative dates resolve from the speaker's day.
     pub(crate) captured_at: Option<DateTime<FixedOffset>>,
 }
 
+/// How results are shown and confirmed, chosen once from the command line.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OutputMode {
+    /// `--json`: machine-readable JSON output where supported, no interactive review.
+    pub(crate) json: bool,
+    /// `--plain`: no animations or ANSI styling.
+    pub(crate) plain: bool,
+    /// `--yes`: skip review and confirmations.
+    pub(crate) yes: bool,
+    /// `--overlay`: exit behavior for a Kitty overlay window (`ui.overlay_exit`).
+    pub(crate) overlay: bool,
+    /// `--timings`: print the per-stage latency breakdown.
+    pub(crate) timings: bool,
+}
+
+impl OutputMode {
+    pub(crate) fn of(cli: &Cli) -> Self {
+        Self {
+            json: cli.json,
+            plain: cli.plain,
+            yes: cli.yes,
+            overlay: cli.overlay,
+            timings: cli.timings,
+        }
+    }
+}
+
+/// Where and how a command reports.
 #[derive(Clone, Copy)]
-pub(crate) struct CaptureOutput<'a> {
-    pub(crate) cli: &'a Cli,
+pub(crate) struct CaptureOutput {
+    pub(crate) mode: OutputMode,
     pub(crate) ui: UiContext,
     pub(crate) notify_enabled: bool,
 }
@@ -51,14 +86,14 @@ pub struct ConfirmationRequired(pub String);
 /// ASR or LLM are used, so nothing is spent on a result that would be refused; Review keeps
 /// the same check as a backstop.
 pub(crate) fn require_confirmation_possible(
-    cli: &Cli,
+    mode: OutputMode,
     ui: UiContext,
     what: &str,
 ) -> Result<(), ConfirmationRequired> {
-    if cli.yes {
+    if mode.yes {
         return Ok(());
     }
-    let reason = if cli.json {
+    let reason = if mode.json {
         "`--json` output has no interactive review"
     } else if !ui.can_prompt {
         "there is no terminal to review on (stdin or stderr is not a terminal)"

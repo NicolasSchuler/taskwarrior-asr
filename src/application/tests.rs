@@ -168,6 +168,7 @@ impl RecordingHarness {
                 shared_http: &build_http_client(15).unwrap(),
                 prefetch_handle: prefetch,
                 allow_rerecord: true,
+                allow_fallback: cli.allow_fallback,
                 recording: Recording {
                     bytes: wav,
                     filename: "audio.wav".into(),
@@ -179,7 +180,7 @@ impl RecordingHarness {
             },
             RunMetrics::new("voice"),
             CaptureOutput {
-                cli: &cli,
+                mode: OutputMode::of(&cli),
                 ui,
                 notify_enabled: false,
             },
@@ -366,7 +367,11 @@ fn a_capture_that_could_not_be_confirmed_is_refused_before_it_starts() {
     };
     let check = |args: &[&str], can_prompt: bool| {
         let cli = Cli::try_parse_from(args).unwrap();
-        require_confirmation_possible(&cli, ui_for(can_prompt), "structure the text")
+        require_confirmation_possible(
+            OutputMode::of(&cli),
+            ui_for(can_prompt),
+            "structure the text",
+        )
     };
 
     let err = check(&["taskvoice", "text", "x", "--json"], true).unwrap_err();

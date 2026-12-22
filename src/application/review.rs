@@ -3,8 +3,8 @@
 use super::editor::edit_items_in_editor;
 use super::workspace::{pin_resolvable_targets, pin_review_targets};
 use crate::application::ConfirmationRequired;
+use crate::application::OutputMode;
 use crate::capture_commit::CaptureReview;
-use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
@@ -123,7 +123,7 @@ pub(crate) struct ReviewRequest<'a> {
     pub(crate) recent_findings: &'a [TwTask],
     pub(crate) transcript_preview: Option<&'a str>,
     pub(crate) combined_warning: Option<&'a str>,
-    pub(crate) cli: &'a Cli,
+    pub(crate) mode: OutputMode,
     pub(crate) ui: UiContext,
     pub(crate) allow_rerecord: bool,
     pub(crate) audio_stages: bool,
@@ -144,7 +144,7 @@ pub(crate) fn review_items_interactive(
         recent_findings,
         transcript_preview,
         combined_warning,
-        cli,
+        mode,
         ui,
         allow_rerecord,
         audio_stages,
@@ -154,15 +154,15 @@ pub(crate) fn review_items_interactive(
     let mut active_commit_opts = commit_opts.clone();
     let mut transcript_edited = false;
 
-    if cli.yes || !ui.is_tty {
+    if mode.yes || !ui.is_tty {
         pin_review_targets(&mut items, open_tasks)?;
         active_commit_opts =
             effective_review_commit_opts(&active_commit_opts, &items, &[], open_tasks, false);
     }
 
-    if cli.yes {
+    if mode.yes {
         if let Some(w) = combined_warning
-            && !cli.json
+            && !mode.json
         {
             // A permanent line, so the progress frame goes first and the line ends as usual.
             renderer.clear()?;
@@ -182,10 +182,10 @@ pub(crate) fn review_items_interactive(
 
     // How confirmation is asked for:
     // - Full TUI (`ui.is_tty`) → interactive review cards.
-    // - `--plain` on an interactive terminal (`ui.can_prompt && !cli.json`) → `[Y/n]` prompt.
+    // - `--plain` on an interactive terminal (`ui.can_prompt && !mode.json`) → `[Y/n]` prompt.
     // - No terminal, or `--json`, without `--yes` → refuse to commit, with an actionable error.
     if !ui.is_tty {
-        if ui.can_prompt && !cli.json {
+        if ui.can_prompt && !mode.json {
             return confirm_plain_commit(
                 &items,
                 open_tasks,
