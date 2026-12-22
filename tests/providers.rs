@@ -748,3 +748,27 @@ fn the_command_setting_needs_a_file_argument() {
             .contains("command")
     );
 }
+
+/// A `base_url` with a query, as some hosted deployments need (`?api-version=…`), keeps it after
+/// the endpoint's path: the chat request goes to `/v1/chat/completions?api-version=…`, not to
+/// `/v1` with the path inside the query.
+#[tokio::test]
+async fn a_query_in_the_base_url_stays_after_the_endpoint_path() {
+    if !task_installed() {
+        return;
+    }
+    let llm = MockServer::start().await;
+    mock_structuring(&llm, ONE_TODO).await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1?api-version=2026-01", llm.uri()),
+    );
+    let doc = text_capture(&env);
+    let requests = llm.received_requests().await.unwrap();
+    let paths: Vec<String> = requests
+        .iter()
+        .map(|r| format!("{}?{}", r.url.path(), r.url.query().unwrap_or_default()))
+        .collect();
+    assert_eq!(paths, ["/v1/chat/completions?api-version=2026-01"], "{doc}");
+    assert_eq!(doc["items"][0]["description"], "Benchmark RoPE", "{doc}");
+}
