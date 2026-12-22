@@ -67,6 +67,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `llm.response_format` | Ask the server for JSON in the shape taskvoice expects. See [Reasoning models and JSON](connect-servers.md#reasoning-models-and-json) |
 | `asr.timeout_secs`, `llm.timeout_secs`, `meeting.llm_timeout_secs` | Give slow servers more time |
 | `meeting.asr_concurrency` | Send meeting chunks one at a time (`1`) to a server slower than real time, or more at once to a fast one. See [Live transcription and chunks](meetings.md#live-transcription-and-chunks) |
+| `meeting.speakers` | Ask the speech-to-text server to tell speakers apart in meetings (off by default). See [Speakers](meetings.md#speakers) |
 | `ask.context_chars` | Send more or less task data with an [`ask` question](daily-use.md#ask-questions): more covers more tasks, less answers sooner on a slow local model |
 | `llm.embedding_model` | Let `ask` find tasks and findings [by meaning](daily-use.md#search-by-meaning) with an embedding model on your LLM server (off by default) |
 | `audio.device` | Record from a microphone other than the system default |

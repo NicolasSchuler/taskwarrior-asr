@@ -100,7 +100,8 @@ fn sha256_hex(text: &str) -> String {
 /// that text), so servers that cache the prompt prefix and the model see no change. Changing a
 /// prompt on purpose means updating its digest here: the current digests include the rule that
 /// keeps descriptions in the language of the input (FEAT-25), and the meeting prompt the rule that
-/// starts a decision with the recording time the transcript marks (P12).
+/// starts a decision with the recording time the transcript marks (P12) and the `speakers` that
+/// name speaker labels after attendees (FEAT-24).
 #[test]
 fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
@@ -122,7 +123,7 @@ fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     );
     assert_eq!(
         sha256_hex(&STATIC_MEETING_SYSTEM_PROMPT),
-        "d2081a670255f48820b4eab2ea729bd6e4bce053770d857757f06b3957c98988"
+        "84a696afe33d6cc347a018b320453f9a65d0f1f9a22479ae8a6459c753a7ce5d"
     );
 }
 

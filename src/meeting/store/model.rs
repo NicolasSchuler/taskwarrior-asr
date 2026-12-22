@@ -78,6 +78,21 @@ pub struct MeetingChunkRecord {
     /// Why the chunk failed, set when `status` is `Failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Who spoke when, when the speech-to-text server told speakers apart; `transcript` then has
+    /// one `[mm:ss] Speaker N: ...` line per segment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<SpeakerSegment>,
+}
+
+/// A stretch of a chunk spoken by one speaker. `speaker` is taskvoice's own label, `Speaker N`,
+/// numbered within the chunk in order of first appearance; the server's label is not kept.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpeakerSegment {
+    /// Seconds from the start of the recording.
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub speaker: String,
+    pub text: String,
 }
 
 /// Independent outcomes. Older sessions only have the combined `status` field.

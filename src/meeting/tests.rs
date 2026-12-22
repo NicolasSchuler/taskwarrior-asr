@@ -147,6 +147,7 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
             status: ChunkStatus::Transcribed,
             transcript: Some("Alice will run the ablation by Friday.".into()),
             error: None,
+            segments: Vec::new(),
         }],
         transcript: "Alice will run the ablation by Friday.".into(),
         analysis: Some(MeetingAnalysis {
@@ -169,6 +170,7 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
                 tags: vec!["ablation".into()],
             }],
             decision_times: Vec::new(),
+            speakers: Vec::new(),
         }),
         markdown_path: None,
         committed_task_count: 1,
@@ -271,6 +273,7 @@ async fn live_chunk_pipeline_persists_wav_immediately_and_survives_skip_asr_canc
         ChunkAsr {
             client: &asr,
             parallel: 1,
+            speakers: crate::config::SpeakerLabels::Off,
         },
         lock_session(&state, &id).unwrap(),
         rec,
@@ -397,6 +400,7 @@ fn start_test_pipeline(
     let asr = ChunkAsr {
         client: &asr,
         parallel: 1,
+        speakers: crate::config::SpeakerLabels::Off,
     };
     let pipeline = spawn_live_chunk_pipeline(chunks, asr, session.clone(), record, vec![], true);
     callback.ingest(&[0.3_f32; 8_000], |s| s);
@@ -483,6 +487,7 @@ async fn cancellation_during_live_transcription_keeps_a_reprocessable_chunk() {
             ChunkAsr {
                 client: &asr,
                 parallel: 1,
+                speakers: crate::config::SpeakerLabels::Off,
             },
             &session,
             &mut saved,
@@ -603,6 +608,7 @@ fn failed_audio_cleanup_keeps_the_chunk_association() {
         status: ChunkStatus::Transcribed,
         transcript: Some("already transcribed".into()),
         error: None,
+        segments: Vec::new(),
     });
     let session = SessionLock::acquire(state, &rec.id).unwrap();
     finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap();
@@ -664,6 +670,7 @@ async fn live_pipeline_writes_every_chunk_to_disk_while_asr_lags_and_stop_return
         ChunkAsr {
             client: &asr,
             parallel: 1,
+            speakers: crate::config::SpeakerLabels::Off,
         },
         lock_session(&state, &rec.id).unwrap(),
         rec.clone(),
@@ -971,6 +978,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         open_questions: vec![],
         items: vec![],
         decision_times: Vec::new(),
+        speakers: Vec::new(),
     });
     for status in [
         MeetingStatus::Summarized,
@@ -997,6 +1005,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
         open_questions: vec![],
         items: vec![],
         decision_times: Vec::new(),
+        speakers: Vec::new(),
     });
     assert!(!has_prior_good_summary(&rec));
 }
@@ -1078,6 +1087,7 @@ fn old_sessions_without_progress_and_new_analysis_outcomes_remain_distinct() {
         open_questions: vec![],
         items: vec![],
         decision_times: Vec::new(),
+        speakers: Vec::new(),
     });
     old.progress.analysis = Some(AnalysisStatus::Summarized);
     assert!(has_prior_good_summary(&old));
@@ -1204,6 +1214,7 @@ fn chunk_warnings_count_in_words_one_chunk_or_several() {
         status: ChunkStatus::Transcribed,
         transcript: Some("We start.".into()),
         error: None,
+        segments: Vec::new(),
     });
     for index in 1..=2 {
         rec.chunks.push(MeetingChunkRecord {
@@ -1214,6 +1225,7 @@ fn chunk_warnings_count_in_words_one_chunk_or_several() {
             status: ChunkStatus::Failed,
             transcript: None,
             error: Some("ASR server returned HTTP 500".into()),
+            segments: Vec::new(),
         });
     }
     rec.chunks.push(MeetingChunkRecord {
@@ -1224,6 +1236,7 @@ fn chunk_warnings_count_in_words_one_chunk_or_several() {
         status: ChunkStatus::Failed,
         transcript: None,
         error: Some("failed writing audio chunk".into()),
+        segments: Vec::new(),
     });
     let session = SessionLock::start(state, &rec.id).unwrap();
     session.save(&rec).unwrap();
@@ -1269,6 +1282,7 @@ fn listing_reads_only_meta_names_damaged_and_newer_sessions_and_stops_at_the_lim
             open_questions: vec![],
             items: vec![],
             decision_times: Vec::new(),
+            speakers: Vec::new(),
         });
         save_meeting_session(state, &rec).unwrap();
         ids.push(rec.id);
@@ -1407,6 +1421,7 @@ impl ManualSplit {
             status: ChunkStatus::Pending,
             transcript: None,
             error: None,
+            segments: Vec::new(),
         };
         self.tx.as_ref().unwrap().send(chunk).unwrap();
     }
@@ -1484,6 +1499,7 @@ async fn a_file_chunk_is_sent_while_the_file_is_still_being_split() {
     let asr = ChunkAsr {
         client: &asr,
         parallel: 2,
+        speakers: crate::config::SpeakerLabels::Off,
     };
     let drive = async {
         // Chunk 0 reaches the server while the split goes on, and is saved before it is sent.
@@ -1536,6 +1552,7 @@ async fn cancelling_while_a_file_is_split_still_records_every_chunk() {
     let asr = ChunkAsr {
         client: &asr,
         parallel: 2,
+        speakers: crate::config::SpeakerLabels::Off,
     };
     let drive = async {
         received(&server, 1).await;
@@ -1584,6 +1601,7 @@ async fn a_split_that_fails_stops_the_requests_and_keeps_the_chunks_written() {
     let asr = ChunkAsr {
         client: &asr,
         parallel: 2,
+        speakers: crate::config::SpeakerLabels::Off,
     };
     let drive = async {
         received(&server, 1).await;
@@ -1619,6 +1637,7 @@ async fn live_chunks_go_one_at_a_time_while_recording_and_the_backlog_in_paralle
         ChunkAsr {
             client: &asr,
             parallel: 2,
+            speakers: crate::config::SpeakerLabels::Off,
         },
         session.clone(),
         rec,
@@ -1737,6 +1756,7 @@ fn record_with_actions() -> MeetingRecord {
         })
         .collect(),
         decision_times: Vec::new(),
+        speakers: Vec::new(),
     });
     rec
 }

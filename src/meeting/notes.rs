@@ -1,6 +1,7 @@
 //! Meeting note rendering, path selection, and ownership checks.
 
 use super::sections::{NoteSection, splice_section};
+use super::speakers::speaker_lines;
 use super::store::{
     MeetingRecord, SavedTask, SessionLock, check_directory, format_human_duration, format_offset_ts,
 };
@@ -160,6 +161,21 @@ pub(super) fn render_note(record: &MeetingRecord, view: NoteView) -> String {
             out.push_str(&format!("- `[{ts}]` {note}\n"));
         }
         out.push('\n');
+    }
+
+    let named = record
+        .analysis
+        .as_ref()
+        .map(speaker_lines)
+        .unwrap_or_default();
+    if view.transcript && !named.is_empty() {
+        out.push_str("## Speakers\n\n");
+        for line in named {
+            out.push_str(&format!("- {}\n", sanitize_display_text(&line)));
+        }
+        out.push_str(
+            "\n_Speakers are numbered within each part of the recording, so one person can have another number in the next part. Numbers not listed here are not known._\n\n",
+        );
     }
 
     if view.transcript && !record.transcript.trim().is_empty() {

@@ -115,6 +115,14 @@ We reviewed the submission today. The figures are ready. The editor needs a PDF.
 
 </details>
 
+### Speakers
+
+If your speech-to-text server can tell speakers apart, taskvoice can ask it to. This is off by default. Turn it on for one meeting with `--speakers diarized_json` (OpenAI style: `response_format=diarized_json` and `chunking_strategy=auto`, as `gpt-4o-transcribe-diarize` expects) or `--speakers diarize` (Mistral style: `diarize=true` and segment timestamps), or for every meeting with `meeting.speakers` in your [config](configuration.md). `diarized_json` goes without the vocabulary and attendee hint, because that model refuses one. Speaker segments a server returns without being asked are kept too.
+
+The transcript then has one line per speaker turn, such as `[02:03] Speaker 1: ...`. Taskvoice numbers the speakers itself in order of appearance and keeps nothing of the server's own labels. Each chunk (`meeting.chunk_secs`, two minutes by default) is labelled on its own, so the same person can be `Speaker 1` in one chunk and `Speaker 2` in the next. The LLM may name a speaker after one of your `-a` attendees where the transcript shows who it is, for example when someone is addressed by name. Taskvoice keeps only names from your attendee list, for labels the chunk has; everyone else stays `Speaker N`. The note lists the names under `## Speakers`, above the transcript. For a long meeting that is summarized in parts, the speakers stay unnamed.
+
+Not yet tried with OpenAI's or Mistral's servers; only against a local test server that answers as their documentation describes.
+
 ### Where the file goes
 
 Check these locations in order. The first configured destination wins.
@@ -239,6 +247,6 @@ With `meeting show --json`, check the chunk entries and `progress` alongside `st
 
 ## More options
 
-`meeting` also takes `--device` (another microphone), `--chunk-secs`, `--no-live-transcribe`, `--keep-audio` and `-o`. `reprocess` accepts `--title`, `-a`, `-o`, `--no-tasks`, `--log-summary` and `--section` to change a saved meeting. Run `taskvoice meeting --help` or, for a specific action, a command such as `taskvoice meeting reprocess --help`.
+`meeting` also takes `--device` (another microphone), `--chunk-secs`, `--no-live-transcribe`, `--keep-audio`, `--speakers` and `-o`. `reprocess` accepts `--title`, `-a`, `-o`, `--no-tasks`, `--log-summary` and `--section` to change a saved meeting. Run `taskvoice meeting --help` or, for a specific action, a command such as `taskvoice meeting reprocess --help`.
 
 Next: [Daily commands](daily-use.md) · [Undo changes and recover failed captures](undo-and-retry.md) · [How taskvoice picks a project](projects.md)

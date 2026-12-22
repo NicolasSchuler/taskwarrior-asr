@@ -2,7 +2,7 @@
 //! made (`[12:30] ...`); the time is kept only where the transcript or a bookmark shows it, so a
 //! decision never points at a moment the transcript does not mark.
 
-use crate::llm::{MeetingAnalysis, MeetingBookmark};
+use crate::llm::{MeetingAnalysis, MeetingBookmark, parse_recording_time};
 
 /// How far, in seconds, a cited time may be from a time the transcript or a bookmark shows; both
 /// are written in whole seconds.
@@ -98,26 +98,9 @@ fn parse_bracket(inner: &str) -> Option<(f64, f64)> {
     (start <= end).then_some((start, end))
 }
 
-/// `mm:ss` or `h:mm:ss` in seconds; minutes and seconds below 60 except a leading minute count.
+/// `mm:ss` or `h:mm:ss` in seconds.
 fn parse_time(text: &str) -> Option<f64> {
-    let parts: Vec<&str> = text.split(':').collect();
-    if !(2..=3).contains(&parts.len())
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    let numbers: Vec<u64> = parts
-        .iter()
-        .map(|p| p.parse().ok())
-        .collect::<Option<_>>()?;
-    let (h, m, s) = match numbers[..] {
-        [m, s] => (0, m, s),
-        [h, m, s] if m < 60 => (h, m, s),
-        _ => return None,
-    };
-    (s < 60).then(|| (h * 3600 + m * 60 + s) as f64)
+    parse_recording_time(text).map(f64::from)
 }
 
 #[cfg(test)]

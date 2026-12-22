@@ -87,6 +87,7 @@ pub(super) fn ingest_audio_file(
                         },
                         transcript: None,
                         error: None,
+                        segments: Vec::new(),
                     });
                     Ok(())
                 },
@@ -107,6 +108,7 @@ pub(super) fn ingest_audio_file(
         status: ChunkStatus::Pending,
         transcript: None,
         error: None,
+        segments: Vec::new(),
     });
     session.save(record)?;
     Ok(None)
@@ -222,6 +224,7 @@ pub(super) fn rebuild_orphan_chunks_if_needed(
             status: ChunkStatus::Pending,
             transcript: None,
             error: None,
+            segments: Vec::new(),
         });
     }
     record.chunks.sort_by_key(|c| c.index);

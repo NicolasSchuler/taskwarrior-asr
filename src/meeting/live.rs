@@ -19,6 +19,7 @@ use super::{
 use crate::asr::AsrClient;
 use crate::audio::speech::{MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS};
 use crate::audio::{ChunkReceiver, ChunkedAudioCapture, ChunkedCaptureSummary, RawAudioChunk};
+use crate::config::SpeakerLabels;
 use crate::context::ResolvedContext;
 use crate::llm::MeetingBookmark;
 use crate::shutdown::termination_requested;
@@ -168,6 +169,7 @@ pub(crate) fn spawn_live_chunk_pipeline(
         LiveAsr {
             asr: asr.client.clone(),
             parallel: asr.parallel,
+            speakers: asr.speakers,
             session,
             record: Arc::clone(&shared_record),
             progress: Arc::clone(&progress),
@@ -272,6 +274,7 @@ fn spool_chunk(
                                 status: ChunkStatus::Silent,
                                 transcript: None,
                                 error: None,
+                                segments: Vec::new(),
                             },
                             false,
                         )
@@ -285,6 +288,7 @@ fn spool_chunk(
                                 status: ChunkStatus::Pending,
                                 transcript: None,
                                 error: None,
+                                segments: Vec::new(),
                             },
                             true,
                         )
@@ -305,6 +309,7 @@ fn spool_chunk(
                             status: ChunkStatus::Failed,
                             transcript: None,
                             error: Some(msg),
+                            segments: Vec::new(),
                         },
                         false,
                     )
@@ -326,6 +331,7 @@ fn spool_chunk(
                     status: ChunkStatus::Failed,
                     transcript: None,
                     error: Some(msg),
+                    segments: Vec::new(),
                 },
                 false,
             )
@@ -337,6 +343,7 @@ fn spool_chunk(
 struct LiveAsr {
     asr: AsrClient,
     parallel: usize,
+    speakers: SpeakerLabels,
     session: SessionLock,
     record: Arc<Mutex<MeetingRecord>>,
     progress: Arc<Mutex<LiveProgress>>,
@@ -354,6 +361,7 @@ fn spawn_live_asr(
     let LiveAsr {
         asr,
         parallel,
+        speakers,
         session,
         record: rec_asr,
         progress: prog_asr,
@@ -364,6 +372,7 @@ fn spawn_live_asr(
         let asr = ChunkAsr {
             client: &asr,
             parallel,
+            speakers,
         };
         // The spooler reports a chunk directory it cannot use; nothing reaches this task then.
         let Ok(chunks_dir) = session.chunks_dir() else {
@@ -401,10 +410,10 @@ fn spawn_live_asr(
                     let elapsed_ms = reply.elapsed.as_millis() as u64;
                     if let Ok(mut p) = prog_asr.lock() {
                         match &reply.result {
-                            Ok(text) => {
+                            Ok(reply) => {
                                 p.chunks_transcribed += 1;
-                                p.word_count += text.split_whitespace().count();
-                                p.last_snippet = Some(last_chars(text, 72));
+                                p.word_count += reply.text.split_whitespace().count();
+                                p.last_snippet = Some(last_chars(&reply.text, 72));
                                 p.last_error = None;
                             }
                             Err(msg) => {

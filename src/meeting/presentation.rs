@@ -660,6 +660,7 @@ mod tests {
                 open_questions: vec!["Who owns appendix tables?".into()],
                 items: vec![],
                 decision_times: Vec::new(),
+                speakers: Vec::new(),
             }),
             markdown_path: Some(std::path::PathBuf::from("/tmp/meeting.md")),
             keep_audio: None,

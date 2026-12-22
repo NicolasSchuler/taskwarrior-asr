@@ -32,6 +32,7 @@ mod notes;
 mod presentation;
 mod queries;
 mod sections;
+mod speakers;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -68,7 +69,7 @@ use crate::application::{CaptureOutput, CaptureRequest, OutputMode};
 use crate::asr::AsrClient;
 use crate::audio::ChunkedAudioCapture;
 use crate::cli::{MeetingArgs, MeetingCommand, MeetingReprocessArgs};
-use crate::config::Config;
+use crate::config::{Config, SpeakerLabels};
 use crate::context::{ResolvedContext, resolve_context};
 use crate::domain::sanitize_project;
 use crate::llm::LlmClient;
@@ -172,6 +173,7 @@ async fn run_meeting_capture_flow(
         chunk_secs,
         live_transcribe,
         keep_audio,
+        speakers: args.speakers.unwrap_or(cfg.meeting.speakers),
     };
     let obtained = if let Some(ref transcript_path) = args.transcript {
         transcribing.read_transcript(transcript_path, &mut renderer, &mut guard, &mut record)?
@@ -307,9 +309,19 @@ struct Transcribing<'a> {
     chunk_secs: u64,
     live_transcribe: bool,
     keep_audio: bool,
+    /// `meeting.speakers`, or `--speakers` for this meeting.
+    speakers: SpeakerLabels,
 }
 
 impl Transcribing<'_> {
+    /// How this meeting's chunks reach the speech-to-text side.
+    fn chunk_asr(&self) -> ChunkAsr<'_> {
+        ChunkAsr {
+            speakers: self.speakers,
+            ..ChunkAsr::new(self.cfg, self.asr)
+        }
+    }
+
     /// `--transcript`: the text is the transcript.
     fn read_transcript(
         &self,
@@ -343,7 +355,6 @@ impl Transcribing<'_> {
         let Self {
             cfg,
             ctx,
-            asr,
             session,
             mode,
             ui,
@@ -362,8 +373,8 @@ impl Transcribing<'_> {
             record,
             session,
         )?;
-        let asr = ChunkAsr::new(cfg, asr);
-        let cancelled = transcribe_chunks(renderer, asr, session, record, ctx, ui, feed).await?;
+        let cancelled =
+            transcribe_chunks(renderer, self.chunk_asr(), session, record, ctx, ui, feed).await?;
         if cancelled {
             renderer.clear()?;
             guard.restore();
@@ -400,13 +411,13 @@ impl Transcribing<'_> {
             cfg,
             args,
             ctx,
-            asr,
             session,
             mode,
             ui,
             chunk_secs,
             live_transcribe,
             keep_audio,
+            ..
         } = *self;
         // Live chunked microphone capture with concurrent disk spooling & background ASR.
         let preferred_device = args.device.as_deref().or(cfg.audio.device.as_deref());
@@ -427,7 +438,7 @@ impl Transcribing<'_> {
 
         let pipeline = spawn_live_chunk_pipeline(
             chunk_rx,
-            ChunkAsr::new(cfg, asr),
+            self.chunk_asr(),
             session.clone(),
             record.clone(),
             ctx.vocabulary.clone(),
@@ -487,7 +498,7 @@ impl Transcribing<'_> {
                             let frame = render_meeting_transcribing_frame(
                                 Progress {
                                     tick,
-                                    model: asr.model(),
+                                    model: self.asr.model(),
                                     elapsed: drain_t0.elapsed(),
                                 },
                                 p.chunks_transcribed + p.chunks_silent,
@@ -519,7 +530,7 @@ impl Transcribing<'_> {
                 let extra_asr_t0 = Instant::now();
                 let cancelled = transcribe_pending_or_failed_chunks(
                     renderer,
-                    ChunkAsr::new(cfg, asr),
+                    self.chunk_asr(),
                     session,
                     record,
                     ctx,

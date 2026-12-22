@@ -166,6 +166,43 @@ pub struct MeetingAnalysis {
     /// `None` where the transcript and bookmarks show no such time. Empty when no decision has one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_times: Vec<Option<u32>>,
+    /// Attendees the model recognised behind speaker labels of the transcript, kept only where
+    /// the meeting supports them (see [`SpeakerName`]). Empty without speaker labels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speakers: Vec<SpeakerName>,
+}
+
+/// An attendee behind a speaker label: `label` (`Speaker 1`) in the part of the transcript that
+/// starts `at_secs` into the recording. Labels are numbered within each part, so the same
+/// person can have another label in the next part.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeakerName {
+    pub at_secs: u32,
+    pub label: String,
+    pub name: String,
+}
+
+/// A recording time as the transcript and the model write it, `mm:ss` or `h:mm:ss`, in seconds.
+/// Minutes and seconds are below 60, except a leading minute count (`125:00`).
+pub fn parse_recording_time(text: &str) -> Option<u32> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if !(2..=3).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let numbers: Vec<u32> = parts
+        .iter()
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let (h, m, s) = match numbers[..] {
+        [m, s] => (0, m, s),
+        [h, m, s] if m < 60 => (h, m, s),
+        _ => return None,
+    };
+    (s < 60).then(|| h * 3600 + m * 60 + s)
 }
 
 impl MeetingAnalysis {

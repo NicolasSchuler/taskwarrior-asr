@@ -2,6 +2,7 @@
 
 use super::presentation::{render_meeting_summarizing_frame, render_meeting_summary_card};
 use super::sections::NoteSection;
+use super::speakers::keep_supported_names;
 use super::timestamps::{KnownTimes, attach_decision_times};
 use super::{AnalysisStatus, MeetingRecord, MeetingStatus, SessionLock, notes};
 use crate::application::review::{ReviewDecision, review_items_interactive};
@@ -894,6 +895,7 @@ fn apply_outcome(
                 &mut analysis,
                 &KnownTimes::of(&record.transcript, &record.bookmarks),
             );
+            keep_supported_names(&mut analysis, &record.chunks, &record.attendees);
             metrics.llm_repaired = repaired;
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;

@@ -79,7 +79,7 @@ impl From<MeetingSection> for NoteSection {
 }
 
 /// Headings a note shows after the sections above, in order.
-const LATER_HEADINGS: [&str; 2] = ["## Bookmarks", "## Transcript"];
+const LATER_HEADINGS: [&str; 3] = ["## Bookmarks", "## Speakers", "## Transcript"];
 
 /// Why a section of a note cannot be replaced.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

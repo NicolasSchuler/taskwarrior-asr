@@ -15,6 +15,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
+use crate::config::SpeakerLabels;
 use crate::domain::{InputError, Priority, normalize_due, sanitize_project, sanitize_tag};
 use crate::install::{InstallTarget, ShellKind, print_only_note};
 use crate::text::search::parse_date_bound;
@@ -592,6 +593,11 @@ pub struct MeetingArgs {
     /// Keep chunk WAV audio files on disk after successful transcription.
     #[arg(long)]
     pub keep_audio: bool,
+
+    /// Ask the speech-to-text server to tell speakers apart for this meeting: `off`,
+    /// `diarized_json` (OpenAI style) or `diarize` (Mistral style); overrides `meeting.speakers`.
+    #[arg(long, value_name = "MODE", value_parser = parse_speaker_labels, conflicts_with = "transcript")]
+    pub speakers: Option<SpeakerLabels>,
 
     /// Save the meeting summary Markdown only; skip interactive Taskwarrior task review/commit.
     #[arg(long)]
@@ -1372,6 +1378,10 @@ fn parse_lookback(raw: &str) -> Result<u64, String> {
         .map_err(|_| "expected a nonnegative number of days")?;
     lookback_cutoff(days).map_err(|err| err.to_string())?;
     Ok(days)
+}
+
+fn parse_speaker_labels(raw: &str) -> Result<SpeakerLabels, String> {
+    SpeakerLabels::parse(raw).ok_or_else(|| "expected off, diarized_json or diarize".to_string())
 }
 
 fn parse_project(raw: &str) -> Result<String, String> {

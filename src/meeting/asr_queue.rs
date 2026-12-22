@@ -34,20 +34,22 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
 
+use super::speakers::{label_segments, segment_lines};
 use super::store::is_safe_single_component;
 use super::{ChunkStatus, MeetingChunkRecord};
-use crate::asr::AsrClient;
-use crate::config::Config;
+use crate::asr::{AsrClient, ChunkTranscript};
+use crate::config::{Config, SpeakerLabels};
 
 /// The most requests `meeting.asr_concurrency` can put in flight at once.
 pub(super) const MAX_ASR_CONCURRENCY: usize = 8;
 
-/// How meeting chunks reach the speech-to-text side: the client, and how many chunks may be in
-/// flight at once.
+/// How meeting chunks reach the speech-to-text side: the client, how many chunks may be in
+/// flight at once, and whether to ask for speaker labels.
 #[derive(Clone, Copy)]
 pub(super) struct ChunkAsr<'a> {
     pub(super) client: &'a AsrClient,
     pub(super) parallel: usize,
+    pub(super) speakers: SpeakerLabels,
 }
 
 impl<'a> ChunkAsr<'a> {
@@ -59,7 +61,11 @@ impl<'a> ChunkAsr<'a> {
         } else {
             cfg.meeting.asr_concurrency.clamp(1, MAX_ASR_CONCURRENCY)
         };
-        Self { client, parallel }
+        Self {
+            client,
+            parallel,
+            speakers: cfg.meeting.speakers,
+        }
     }
 }
 
@@ -194,7 +200,7 @@ pub(super) struct Reply {
     /// The chunk's index, to check `pos` against.
     index: usize,
     /// The transcript, or why there is none (no transcript text).
-    pub(super) result: Result<String, String>,
+    pub(super) result: Result<ChunkTranscript, String>,
     /// How long the request took.
     pub(super) elapsed: Duration,
 }
@@ -203,6 +209,7 @@ pub(super) struct Reply {
 /// Dropping it aborts the requests in flight; their chunks stay as they were on disk.
 pub(super) struct ChunkRunner {
     client: AsrClient,
+    speakers: SpeakerLabels,
     chunks_dir: PathBuf,
     vocabulary: Vec<String>,
     schedule: Schedule,
@@ -213,6 +220,7 @@ impl ChunkRunner {
     pub(super) fn new(asr: ChunkAsr<'_>, chunks_dir: PathBuf, vocabulary: &[String]) -> Self {
         Self {
             client: asr.client.clone(),
+            speakers: asr.speakers,
             chunks_dir,
             vocabulary: vocabulary.to_vec(),
             schedule: Schedule::new(asr.parallel),
@@ -242,11 +250,12 @@ impl ChunkRunner {
             let name = chunk.audio_filename.clone().unwrap_or_default();
             let path = self.chunks_dir.join(&name);
             let client = self.client.clone();
+            let speakers = self.speakers;
             self.tasks.spawn(async move {
                 let started = Instant::now();
                 let result = match read_chunk(path).await {
                     Ok(bytes) => client
-                        .transcribe_with_prompt(bytes, &name, prompt.as_deref())
+                        .transcribe_chunk(bytes, &name, prompt.as_deref(), speakers)
                         .await
                         .map_err(|err| err.to_string()),
                     Err(why) => Err(format!("{why} {name}")),
@@ -286,9 +295,14 @@ impl ChunkRunner {
             return;
         };
         match reply.result {
-            Ok(text) => {
+            Ok(reply) => {
                 chunk.status = ChunkStatus::Transcribed;
-                chunk.transcript = Some(text);
+                chunk.segments = label_segments(chunk.start_secs, &reply.segments);
+                chunk.transcript = Some(if chunk.segments.is_empty() {
+                    reply.text
+                } else {
+                    segment_lines(&chunk.segments)
+                });
                 chunk.error = None;
             }
             Err(why) => {
@@ -331,6 +345,7 @@ mod tests {
             status,
             transcript: text.map(str::to_string),
             error: None,
+            segments: Vec::new(),
         }
     }
 
