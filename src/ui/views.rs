@@ -120,7 +120,7 @@ pub struct ReviewViewState {
     /// Whether this capture was recorded and transcribed, so the header shows those stages
     /// (`false` for typed text and saved transcripts or items).
     pub audio_stages: bool,
-    /// The first cancel key was pressed: the key-hint bar asks for a second press to discard.
+    /// The first cancel key was pressed: the key-hint bar asks "Discard this capture? [y] yes".
     pub confirm_discard: bool,
 }
 
@@ -326,33 +326,32 @@ fn first_fitting<'a>(variants: &[&'a str], width: usize) -> &'a str {
         .unwrap_or_else(|| variants.last().copied().unwrap_or_default())
 }
 
-/// The notice that replaces the recording's key hints after the first cancel key.
+/// The question that replaces the recording's key hints after the first cancel key.
 const RECORDING_DISCARD_NOTICE: [&str; 4] = [
-    "⚠ Press Esc or q again to discard the recording, Enter to send it, or any other key to continue",
-    "⚠ Press Esc/q again to discard, Enter to send, or any other key to continue",
-    "⚠ Esc/q again: discard · Enter: send · other key: continue",
-    "⚠ Esc/q again to discard",
+    "⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it",
+    "⚠ Discard this recording? [y] yes · [Esc] keep recording",
+    "⚠ Discard recording? [y] yes · [Esc] no",
+    "⚠ Discard? [y] yes · [Esc] no",
 ];
 
-/// The notice that replaces Review's key hints after the first cancel key.
-const REVIEW_DISCARD_NOTICE: [&str; 4] = [
-    "⚠ Press Esc or q again to discard this capture, or any other key to keep reviewing",
-    "⚠ Press Esc/q again to discard, or any other key to keep reviewing",
-    "⚠ Esc/q again: discard · other key: keep reviewing",
-    "⚠ Esc/q again to discard",
+/// The question that replaces Review's key hints after the first cancel key.
+const REVIEW_DISCARD_NOTICE: [&str; 3] = [
+    "⚠ Discard this capture? [y] yes · [Esc] keep reviewing",
+    "⚠ Discard this capture? [y] yes · [Esc] no",
+    "⚠ Discard? [y] yes · [Esc] no",
 ];
 
-/// The notice shown below the transcribing or structuring progress after the first Esc, while
+/// The question shown below the transcribing or structuring progress after the first Esc, while
 /// a long recording is processed.
 const PROCESSING_DISCARD_NOTICE: [&str; 4] = [
-    "⚠ Press Esc again to discard the recording, or any other key to keep it (processing continues)",
-    "⚠ Press Esc again to discard the recording, or any other key to keep it",
-    "⚠ Esc again: discard recording · other key: keep it",
-    "⚠ Esc again to discard",
+    "⚠ Discard the recording? [y] yes · [Esc] keep it (processing continues)",
+    "⚠ Discard the recording? [y] yes · [Esc] keep it",
+    "⚠ Discard recording? [y] yes · [Esc] no",
+    "⚠ Discard? [y] yes · [Esc] no",
 ];
 
 /// The row added below the transcribing or structuring progress after the first Esc on a long
-/// recording, asking for a second press. Fits `width` columns.
+/// recording, asking whether to discard it. Fits `width` columns.
 pub fn render_processing_discard_notice(width: usize, color: bool) -> String {
     format!(
         "{HINT_INDENT}{}",
@@ -1957,7 +1956,7 @@ pub fn render_meeting_recording_frame(
             "  {}",
             style::amber(
                 color,
-                "⚠ Press Esc again to discard recording, Enter to finish & save, or any key to continue"
+                "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording · [Enter] finish & save"
             )
         ));
     } else {
@@ -2936,7 +2935,9 @@ mod tests {
             );
             let notice = recording.last().unwrap();
             assert!(
-                notice.contains("Esc") && notice.contains("again"),
+                notice.contains("Discard")
+                    && notice.contains("[y] yes")
+                    && notice.contains("[Esc]"),
                 "{notice}"
             );
             assert!(display_width(notice) <= width, "{width}: {notice:?}");
@@ -2957,7 +2958,9 @@ mod tests {
             );
             let notice = review.last().unwrap();
             assert!(
-                notice.contains("Esc") && notice.contains("again") && notice.contains("discard"),
+                notice.contains("Discard")
+                    && notice.contains("[y] yes")
+                    && notice.contains("[Esc]"),
                 "{notice}"
             );
             assert!(display_width(notice) <= width, "{width}: {notice:?}");
@@ -2975,32 +2978,38 @@ mod tests {
         );
         assert_eq!(
             wide.last().unwrap(),
-            "  ⚠ Press Esc or q again to discard the recording, Enter to send it, or any other key to continue"
+            "  ⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it"
         );
     }
 
     #[test]
-    fn the_processing_discard_notice_fits_the_width_and_names_only_esc() {
+    fn the_processing_discard_question_fits_the_width_and_names_only_esc() {
         for width in [40, 60, 80, 120] {
             let notice = render_processing_discard_notice(width, false);
             assert!(
-                notice.contains("Esc again") && notice.contains("discard"),
+                notice.contains("Discard")
+                    && notice.contains("[y] yes")
+                    && notice.contains("[Esc]"),
                 "{notice}"
             );
             assert!(display_width(&notice) <= width, "{width}: {notice:?}");
             assert!(!notice.contains('q'), "q does not cancel here: {notice}");
         }
         assert_eq!(
-            render_processing_discard_notice(120, false),
-            "  ⚠ Press Esc again to discard the recording, or any other key to keep it (processing continues)"
-        );
-        assert_eq!(
             render_processing_discard_notice(80, false),
-            "  ⚠ Press Esc again to discard the recording, or any other key to keep it"
+            "  ⚠ Discard the recording? [y] yes · [Esc] keep it (processing continues)"
         );
         assert_eq!(
             render_processing_discard_notice(60, false),
-            "  ⚠ Esc again: discard recording · other key: keep it"
+            "  ⚠ Discard the recording? [y] yes · [Esc] keep it"
+        );
+        assert_eq!(
+            render_processing_discard_notice(45, false),
+            "  ⚠ Discard recording? [y] yes · [Esc] no"
+        );
+        assert_eq!(
+            render_processing_discard_notice(40, false),
+            "  ⚠ Discard? [y] yes · [Esc] no"
         );
     }
 

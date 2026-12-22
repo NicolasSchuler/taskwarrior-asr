@@ -633,3 +633,42 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         assert!(lines_start_at_column_zero(printed), "{printed:?}");
     });
 }
+
+#[test]
+fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let path = queue.join("discard.items.json");
+    write(
+        &path,
+        r#"{"items":[{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"}]}"#,
+    )
+    .unwrap();
+    write(env.repo.join("editor.sh"), "touch editor-opened\n").unwrap();
+    let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
+    term.wait_until("Draft two");
+    // Esc, a quick second Esc (taken for the same key held down), then keys that would edit,
+    // skip and commit: while the question is open none of them acts on Review.
+    for keys in [&b"\x1b"[..], b"\x1b", b"e", b"x", b"\r", b"q"] {
+        term.master().write_all(keys).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    term.wait_until("Discard this capture? [y]");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !env.repo.join("editor-opened").exists(),
+        "a key reached Review"
+    );
+    assert!(
+        term.child.try_wait().unwrap().is_none(),
+        "Review ended early"
+    );
+    term.master().write_all(b"y").unwrap();
+    assert!(term.wait_exit().success());
+    assert!(env.export().is_empty());
+    assert!(path.exists(), "a discarded retry keeps its saved capture");
+}

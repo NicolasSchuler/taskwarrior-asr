@@ -45,7 +45,7 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>d</kbd> | Show or hide the `task` commands that will run |
 | <kbd>e</kbd> | Edit all items and the transcript in `$VISUAL` or `$EDITOR` (default `vi`) |
 | <kbd>r</kbd> | Re-record (microphone captures only) |
-| <kbd>Esc</kbd> or <kbd>q</kbd> | Discard after confirmation |
+| <kbd>Esc</kbd> or <kbd>q</kbd> | Ask whether to discard, then <kbd>y</kbd> discards ([Discarding](#discarding)) |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard at once |
 
 ## Meeting recording
@@ -124,10 +124,11 @@ The following keys apply to the interactive screens. In [plain mode](#plain-mode
 
 While recording a capture or a spoken question, and in Review, <kbd>q</kbd> works like <kbd>Esc</kbd>.
 
-When taskvoice asks first, a notice appears, such as "Press Esc or q again to discard the recording…". Recording, transcription and structuring continue meanwhile.
+When taskvoice asks first, a question replaces the key bar, such as "Discard this capture? [y] yes · [Esc] keep reviewing". Recording, transcription and structuring continue meanwhile.
 
-- To discard, press a cancel key again. It must be a separate press after a short pause. Holding the key down or tapping twice quickly does not count.
-- To carry on, press any other key. The notice goes away. While recording, <kbd>Enter</kbd> instead stops and sends the recording, or finishes and saves a meeting.
+- To discard, press <kbd>y</kbd>.
+- To carry on, press <kbd>n</kbd>, or the cancel key again. Holding the key down or tapping it twice quickly leaves the question open, so a repeated key never discards.
+- Other keys do nothing while the question is open. While recording, <kbd>Enter</kbd> still stops and sends the recording, or finishes and saves a meeting.
 
 ### What happens to your input
 

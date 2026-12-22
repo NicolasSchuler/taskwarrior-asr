@@ -858,11 +858,12 @@ pub(super) fn capture_microphone_loop(
                 capture.cancel();
                 return Ok(CaptureStageOutput::Cancelled);
             }
-            step @ (DiscardKey::AskAgain | DiscardKey::Dismiss) => {
-                confirm_discard = step == DiscardKey::AskAgain;
+            step @ (DiscardKey::Ask | DiscardKey::Keep) => {
+                confirm_discard = step == DiscardKey::Ask;
                 rendered_static = false;
                 continue;
             }
+            DiscardKey::Ignore => continue,
             DiscardKey::Other => {}
         }
         match key.code {

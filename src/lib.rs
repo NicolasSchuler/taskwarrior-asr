@@ -90,11 +90,11 @@ pub(crate) use application::capture::{
 pub use application::editor::{
     EditedReviewDraft, parse_edited_document, parse_edited_items, split_editor_command,
 };
+pub(crate) use application::input::{
+    DiscardKey, LastCancelKey, answer_discard_question, drain_pending_key_events, poll_cancel_key,
+};
 #[cfg(test)]
 pub(crate) use application::input::{HELD_KEY_GAP, HELD_KEY_TIMINGS, held_key_press_times};
-pub(crate) use application::input::{
-    LastCancelKey, drain_pending_key_events, is_separate_press, poll_cancel_key,
-};
 pub use application::review::compute_related_hints;
 pub(crate) use application::review::{ReviewDecision, ReviewRequest, review_items_interactive};
 pub(crate) use application::workspace::{spawn_workspace_prefetch, spawn_workspace_prefetch_at};

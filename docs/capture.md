@@ -141,7 +141,7 @@ In Review, press <kbd>e</kbd> to fix the draft, keep it as it is or discard it. 
 
 ### Discard
 
-Press <kbd>Esc</kbd> or <kbd>q</kbd>, wait for the [discard prompt](keys.md#discarding) and press a cancel key again. <kbd>Ctrl</kbd>+<kbd>C</kbd> discards immediately in Review.
+Press <kbd>Esc</kbd> or <kbd>q</kbd>, then <kbd>y</kbd> at the [discard question](keys.md#discarding). <kbd>Ctrl</kbd>+<kbd>C</kbd> discards immediately in Review.
 
 ## Captures without review
 

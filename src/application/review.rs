@@ -416,7 +416,7 @@ pub(crate) fn review_items_interactive(
             }
             ReviewKey::ReRecord => return Ok(ReviewDecision::ReRecord),
             ReviewKey::AskDiscard => view_state.confirm_discard = true,
-            ReviewKey::DismissDiscard => view_state.confirm_discard = false,
+            ReviewKey::KeepReviewing => view_state.confirm_discard = false,
             ReviewKey::Discard => return Ok(ReviewDecision::Cancel),
             ReviewKey::Nothing => {}
         }
@@ -436,30 +436,31 @@ pub(crate) enum ReviewKey {
     ToggleCommands,
     Edit,
     ReRecord,
-    /// First Esc / q, or one inside [`super::input::HELD_KEY_GAP`] of the previous: show the "press again to
-    /// discard" notice, or keep it showing.
+    /// Esc / q: open the "Discard this capture? [y] yes · [Esc] keep reviewing" question.
     AskDiscard,
-    /// Any other key while the notice shows: hide it and do nothing else.
-    DismissDiscard,
-    /// Discard the capture: Ctrl-C, or a separate Esc / q press while the notice shows.
+    /// `n`, or a separate Esc / q press, while the question is open: close it and do nothing
+    /// else.
+    KeepReviewing,
+    /// Discard the capture: Ctrl-C, or `y` while the question is open.
     Discard,
     Nothing,
 }
 
 /// Decide what `key` does in Review with `item_count` items. Navigation also follows
-/// auto-repeat; every other key acts on a press only. Discarding always asks first and needs a
-/// separate second press (see [`discard_key`]).
+/// auto-repeat; every other key acts on a press only. Discarding always asks first; while the
+/// question is open only its answers act (see [`discard_key`]).
 pub(crate) fn review_key(
     key: &KeyEvent,
     item_count: usize,
     allow_rerecord: bool,
-    discard_notice_showing: bool,
+    discard_question_open: bool,
     since_previous_cancel_key: Option<Duration>,
 ) -> ReviewKey {
-    match discard_key(key, discard_notice_showing, true, since_previous_cancel_key) {
+    match discard_key(key, discard_question_open, true, since_previous_cancel_key) {
         DiscardKey::Discard => return ReviewKey::Discard,
-        DiscardKey::AskAgain => return ReviewKey::AskDiscard,
-        DiscardKey::Dismiss => return ReviewKey::DismissDiscard,
+        DiscardKey::Ask => return ReviewKey::AskDiscard,
+        DiscardKey::Keep => return ReviewKey::KeepReviewing,
+        DiscardKey::Ignore => return ReviewKey::Nothing,
         DiscardKey::Other => {}
     }
     if key.modifiers.intersects(

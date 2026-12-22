@@ -26,8 +26,8 @@ use crate::ui::views::{
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{UiContext, tty, usable_size};
 use crate::{
-    LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS, is_separate_press,
-    termination_requested,
+    DiscardKey, LastCancelKey, MIN_SPEECH_DURATION_MS, MIN_SPEECH_PEAK_RMS,
+    answer_discard_question, termination_requested,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -459,35 +459,34 @@ pub(super) fn is_meeting_cancel_key(key: &KeyEvent) -> bool {
         )
 }
 
-/// What a key press does while the "Press Esc again to discard recording" notice shows.
+/// What a key press does while the "Discard this meeting recording? [y] yes" question shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConfirmDiscardKey {
+    /// `y`: discard the recording.
     Discard,
+    /// Enter: finish and save, as without the question.
     Finish,
-    /// A cancel key inside [`HELD_KEY_GAP`](crate::application::input::HELD_KEY_GAP) of the previous one: the same key held down, so the
-    /// notice stays and nothing is discarded.
-    StillHeld,
-    Dismiss,
+    /// `n`, or a separate Esc / Ctrl-C press: close the question and keep recording.
+    Keep,
+    /// Anything else, including the cancel key that opened the question still held down: the
+    /// question stays open and nothing happens.
+    Ignore,
 }
 
-/// Decide a key press while the discard notice shows. Esc or Ctrl-C discards only as a separate
-/// press, more than [`HELD_KEY_GAP`](crate::application::input::HELD_KEY_GAP) after the previous Esc / Ctrl-C event
-/// (`since_previous_cancel_key`), so holding the key that showed the notice does not discard.
-/// Enter finishes and saves; any other key dismisses the notice.
+/// Decide a key press while the discard question shows, following
+/// [`answer_discard_question`] with Esc and Ctrl-C as the cancel keys
+/// (`since_previous_cancel_key` is the time since the previous one); Enter finishes and saves.
 pub(super) fn confirm_discard_key(
     key: &KeyEvent,
     since_previous_cancel_key: Option<Duration>,
 ) -> ConfirmDiscardKey {
-    if is_meeting_cancel_key(key) {
-        if is_separate_press(since_previous_cancel_key) {
-            ConfirmDiscardKey::Discard
-        } else {
-            ConfirmDiscardKey::StillHeld
-        }
-    } else if key.code == KeyCode::Enter {
-        ConfirmDiscardKey::Finish
-    } else {
-        ConfirmDiscardKey::Dismiss
+    if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
+        return ConfirmDiscardKey::Finish;
+    }
+    match answer_discard_question(key, is_meeting_cancel_key(key), since_previous_cancel_key) {
+        DiscardKey::Discard => ConfirmDiscardKey::Discard,
+        DiscardKey::Keep => ConfirmDiscardKey::Keep,
+        DiscardKey::Ask | DiscardKey::Ignore | DiscardKey::Other => ConfirmDiscardKey::Ignore,
     }
 }
 
@@ -665,8 +664,8 @@ pub(super) fn run_live_meeting_recording_loop(
                             bookmarks,
                         });
                     }
-                    ConfirmDiscardKey::StillHeld => {}
-                    ConfirmDiscardKey::Dismiss => {
+                    ConfirmDiscardKey::Ignore => {}
+                    ConfirmDiscardKey::Keep => {
                         confirm_discard = false;
                         rendered_static = false;
                     }
