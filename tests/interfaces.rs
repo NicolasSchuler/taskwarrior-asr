@@ -115,6 +115,37 @@ fn invalid_numeric_targets_do_not_fall_back_to_description_search() {
     assert!(task.get("annotations").is_none());
 }
 
+/// CQ-11: the notification `--overlay` sends on an error says the command failed, never which
+/// task came close or what was asked: both are in the terminal.
+#[cfg(unix)]
+#[test]
+fn an_overlay_error_notification_quotes_neither_the_task_nor_the_query() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    json_result(&env, &["add", "Rerun the ablation sweep for Marta"]);
+    let notifier = env.notifier_stub();
+    let out = notifier
+        .attach(&mut env.cmd())
+        .args(["--overlay", "done", "ablation", "zebrafish"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Marta") && stderr.contains("zebrafish"),
+        "{stderr}"
+    );
+    let shown = notifier.wait_for(1);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].contains("taskvoice"), "{shown:?}");
+    for private in ["Marta", "ablation", "zebrafish"] {
+        assert!(!shown[0].contains(private), "{private}: {shown:?}");
+    }
+    assert_eq!(env.export()[0]["status"], "pending");
+}
+
 #[test]
 fn undo_preview_explains_conflicts_without_changing_the_task_or_history() {
     if !task_installed() {

@@ -205,7 +205,11 @@ fn describe_without_text(items: &[CommittedItem]) -> String {
                     .take(MAX_NOTIFIED_ITEMS)
                     .map(|id| format!("#{id}"))
                     .collect();
-                let more = if ids.len() > MAX_NOTIFIED_ITEMS { ", …" } else { "" };
+                let more = if ids.len() > MAX_NOTIFIED_ITEMS {
+                    ", …"
+                } else {
+                    ""
+                };
                 phrase.push_str(&format!(" ({}{more})", shown.join(", ")));
             }
             phrase
@@ -296,7 +300,11 @@ pub fn summarize_commit_failure(
 /// The notification note for committed changes Taskwarrior saved with a warning: the first
 /// warning (without `transcript`) with `task_text`, else only how many there were, since the
 /// warning quotes Taskwarrior or a hook, which can name a task.
-pub fn saved_with_warning_note(warnings: &[&str], transcript: &str, task_text: bool) -> Option<String> {
+pub fn saved_with_warning_note(
+    warnings: &[&str],
+    transcript: &str,
+    task_text: bool,
+) -> Option<String> {
     let first = warnings.first()?;
     let n = warnings.len();
     Some(if task_text {
@@ -312,18 +320,128 @@ pub fn saved_with_warning_note(warnings: &[&str], transcript: &str, task_text: b
     })
 }
 
-/// The body of the notification `--overlay` sends when a command fails: the error's first line,
-/// unless the error comes from Taskwarrior (a refused or uncertain write, a failed read), whose
-/// message can quote a task or a hook. Its full text stays in the overlay itself.
+/// What a failure notification says instead of an error nothing vouches for.
+const COMMAND_FAILED: &str = "The command failed; the terminal shows why";
+
+/// The body of the notification `--overlay` sends when a command fails. It fails closed: it
+/// describes only the first error in the chain whose type [`describe_error`] lists, never the
+/// context wrapped around it, and any other error gets one fixed sentence. Untyped errors and
+/// most others can quote a task, the user's query, a tag or a hook's output; the full message
+/// stays in the terminal.
 pub fn error_notification_body(err: &anyhow::Error) -> String {
-    let from_taskwarrior = err.chain().any(|cause| {
-        cause.is::<crate::taskwarrior::TaskwarriorError>() || cause.is::<CaptureCommitFailure>()
-    });
-    if from_taskwarrior {
-        "Taskwarrior refused or could not confirm a change; the terminal shows why".to_string()
-    } else {
-        crate::ui::sanitize_display_text(&err.to_string())
+    err.chain().find_map(describe_error).map_or_else(
+        || COMMAND_FAILED.to_string(),
+        |text| crate::ui::sanitize_display_text(&text),
+    )
+}
+
+/// What a notification may say about `cause`, for the error types checked to carry nothing
+/// private; `None` for every other type. Each type is matched variant by variant with no
+/// catch-all, so a new variant must be checked too: a server address (already reduced to its
+/// origin), status, model, program name or config path may appear, but never a provider's body,
+/// a library's message, task text, a transcript or anything the user typed. Add an error type
+/// only on purpose, after checking each of its variants the same way: an error type that is not
+/// listed here is never quoted.
+fn describe_error(cause: &(dyn std::error::Error + 'static)) -> Option<String> {
+    use crate::asr::AsrError;
+    use crate::audio::AudioError;
+    use crate::config::ConfigError;
+    use crate::llm::LlmError;
+
+    if let Some(err) = cause.downcast_ref::<AsrError>() {
+        return Some(match err {
+            AsrError::Unauthorized { .. } => {
+                "the ASR server refused the API key (HTTP 401/403)".to_string()
+            }
+            AsrError::NotFound { url, model } => {
+                format!("ASR endpoint or model `{model}` not found at `{url}`")
+            }
+            AsrError::Timeout {
+                url, timeout_secs, ..
+            } => format!("ASR request timed out after {timeout_secs}s against `{url}`"),
+            AsrError::ConnectionFailed { url, .. } => {
+                format!("could not connect to ASR server at `{url}`")
+            }
+            AsrError::HttpStatus { status, url, .. } => {
+                format!("ASR server returned HTTP {status} from `{url}`")
+            }
+            AsrError::EmptyTranscript => "ASR returned an empty transcript".to_string(),
+            AsrError::InvalidResponse(_) => {
+                "the ASR server's reply was not a transcript".to_string()
+            }
+            AsrError::Command { program, .. } => {
+                format!("speech-to-text command `{program}` failed")
+            }
+        });
     }
+    if let Some(err) = cause.downcast_ref::<LlmError>() {
+        return Some(match err {
+            LlmError::Unauthorized { .. } => {
+                "the LLM server refused the API key (HTTP 401/403)".to_string()
+            }
+            LlmError::NotFound { url, model } => {
+                format!("LLM endpoint or model `{model}` not found at `{url}`")
+            }
+            LlmError::Timeout { url, timeout_secs } => {
+                format!("LLM request timed out after {timeout_secs}s against `{url}`")
+            }
+            LlmError::ConnectionFailed { url, .. } => {
+                format!("could not connect to LLM server at `{url}`")
+            }
+            LlmError::HttpStatus { status, url, .. } => {
+                format!("LLM server returned HTTP {status} from `{url}`")
+            }
+            LlmError::Interrupted { url } => {
+                format!("the LLM server at `{url}` stopped before the answer was complete")
+            }
+            LlmError::InvalidSchema(_) => "the LLM's answer could not be used".to_string(),
+        });
+    }
+    if let Some(err) = cause.downcast_ref::<AudioError>() {
+        return Some(
+            match err {
+                AudioError::NoInputDevice => "no audio input device (microphone) found",
+                AudioError::DeviceNotFound { .. } => {
+                    "the configured audio input device was not found"
+                }
+                AudioError::ConfigError(_) => "failed to query the microphone configuration",
+                AudioError::StreamError(_) => "failed to open the audio input stream",
+                AudioError::EncodeError(_) => "failed to encode or decode WAV audio",
+                AudioError::ReadFile { .. } => "failed to read the audio file",
+                AudioError::EmptyCapture => "no audio samples were captured",
+                AudioError::MicrophoneLost(_) => {
+                    "the microphone stopped working before any audio was recorded"
+                }
+                AudioError::NoMicrophoneSupport => {
+                    "this taskvoice was built without microphone support"
+                }
+            }
+            .to_string(),
+        );
+    }
+    if let Some(err) = cause.downcast_ref::<ConfigError>() {
+        return Some(match err {
+            ConfigError::NoHomeDir => "could not determine user home directory".to_string(),
+            ConfigError::ReadFailed { path, .. } => {
+                format!("failed to read config file {}", path.display())
+            }
+            ConfigError::ParseFailed { path, .. } => {
+                format!("failed to parse config file {}", path.display())
+            }
+            ConfigError::WriteFailed { path, .. } => {
+                format!("failed to write config file {}", path.display())
+            }
+            ConfigError::InvalidValue { key, path, .. } => {
+                format!("invalid `{key}` in {}", path.display())
+            }
+        });
+    }
+    if cause.is::<crate::taskwarrior::TaskwarriorError>() || cause.is::<CaptureCommitFailure>() {
+        return Some(
+            "Taskwarrior refused or could not confirm a change; the terminal shows why".to_string(),
+        );
+    }
+    None
 }
 
 /// `text` with every copy of `words` (as given, or with its whitespace collapsed the way a
@@ -465,10 +583,160 @@ mod tests {
         let body = error_notification_body(&err);
         assert!(!body.contains("Renew the lab license"), "{body}");
         assert!(body.contains("Taskwarrior"), "{body}");
-        let other = anyhow::anyhow!("no audio input device (microphone) found");
+    }
+
+    /// Fails closed: an untyped error (a weak match quoting the closest task, a refused tag) gets
+    /// the fixed sentence, and a listed error is described without the context around it.
+    #[test]
+    fn an_overlay_error_of_an_unlisted_type_gets_one_fixed_sentence() {
+        let weak = anyhow::anyhow!(
+            "no open task contains every word of `zebrafish`; the closest is #3 \"Call Marta\""
+        );
+        assert_eq!(error_notification_body(&weak), COMMAND_FAILED);
+        let input = anyhow::Error::new(crate::domain::InputError::InvalidFilter {
+            field: "tag",
+            raw: "Marta".into(),
+        });
+        assert_eq!(error_notification_body(&input), COMMAND_FAILED);
+        let wrapped = anyhow::Error::new(crate::audio::AudioError::NoInputDevice)
+            .context("while recording \"Call Marta\"");
         assert_eq!(
-            error_notification_body(&other),
+            error_notification_body(&wrapped),
             "no audio input device (microphone) found"
         );
+    }
+
+    /// Every variant of every listed type, with private text in each free-form field: only the
+    /// server address, status, model, program and config path may come through.
+    #[test]
+    fn listed_errors_are_described_without_bodies_messages_or_the_users_words() {
+        use crate::asr::AsrError;
+        use crate::audio::AudioError;
+        use crate::config::ConfigError;
+        use crate::http::ConnectFailure;
+        use crate::llm::LlmError;
+        const PRIVATE: &str = "Call Marta about the grant";
+        let url = || "http://asr.example:8081".to_string();
+        let io = || std::io::Error::other(PRIVATE);
+        let errors: Vec<anyhow::Error> = vec![
+            AsrError::Unauthorized {
+                hint: PRIVATE.into(),
+            }
+            .into(),
+            AsrError::NotFound {
+                url: url(),
+                model: "whisper".into(),
+            }
+            .into(),
+            AsrError::Timeout {
+                url: url(),
+                timeout_secs: 9,
+                basis: PRIVATE.into(),
+            }
+            .into(),
+            AsrError::ConnectionFailed {
+                url: url(),
+                failure: ConnectFailure::Other,
+                details: PRIVATE.into(),
+                attempts: 2,
+            }
+            .into(),
+            AsrError::HttpStatus {
+                status: 500,
+                url: url(),
+                body: PRIVATE.into(),
+                attempts: 1,
+            }
+            .into(),
+            AsrError::EmptyTranscript.into(),
+            AsrError::InvalidResponse(PRIVATE.into()).into(),
+            AsrError::Command {
+                program: "whisper-cli".into(),
+                problem: PRIVATE.into(),
+            }
+            .into(),
+            LlmError::Unauthorized {
+                hint: PRIVATE.into(),
+            }
+            .into(),
+            LlmError::NotFound {
+                url: url(),
+                model: "qwen3".into(),
+            }
+            .into(),
+            LlmError::Timeout {
+                url: url(),
+                timeout_secs: 9,
+            }
+            .into(),
+            LlmError::ConnectionFailed {
+                url: url(),
+                failure: ConnectFailure::Other,
+                details: PRIVATE.into(),
+                attempts: 2,
+            }
+            .into(),
+            LlmError::HttpStatus {
+                status: 500,
+                url: url(),
+                body: PRIVATE.into(),
+                attempts: 1,
+            }
+            .into(),
+            LlmError::Interrupted { url: url() }.into(),
+            LlmError::InvalidSchema(PRIVATE.into()).into(),
+            AudioError::NoInputDevice.into(),
+            AudioError::DeviceNotFound {
+                name: PRIVATE.into(),
+                available: PRIVATE.into(),
+            }
+            .into(),
+            AudioError::ConfigError(PRIVATE.into()).into(),
+            AudioError::StreamError(PRIVATE.into()).into(),
+            AudioError::EncodeError(PRIVATE.into()).into(),
+            AudioError::ReadFile {
+                path: PRIVATE.into(),
+                source: io(),
+            }
+            .into(),
+            AudioError::EmptyCapture.into(),
+            AudioError::MicrophoneLost(PRIVATE.into()).into(),
+            AudioError::NoMicrophoneSupport.into(),
+            ConfigError::NoHomeDir.into(),
+            ConfigError::ReadFailed {
+                path: "/cfg/config.toml".into(),
+                source: io(),
+            }
+            .into(),
+            ConfigError::ParseFailed {
+                path: "/cfg/config.toml".into(),
+                message: PRIVATE.into(),
+            }
+            .into(),
+            ConfigError::WriteFailed {
+                path: "/cfg/config.toml".into(),
+                source: io(),
+            }
+            .into(),
+            ConfigError::InvalidValue {
+                key: "behavior.default_due_time",
+                value: PRIVATE.into(),
+                path: "/cfg/config.toml".into(),
+                expected: "HH:MM",
+            }
+            .into(),
+        ];
+        for err in &errors {
+            let body = error_notification_body(err);
+            assert_ne!(body, COMMAND_FAILED, "{err}");
+            assert!(!body.contains("Marta"), "{err}: {body}");
+        }
+        let described: Vec<String> = errors.iter().map(error_notification_body).collect();
+        assert!(
+            described
+                .iter()
+                .any(|b| b.contains("http://asr.example:8081"))
+        );
+        assert!(described.iter().any(|b| b.contains("/cfg/config.toml")));
     }
 }

@@ -74,7 +74,7 @@ In the [Kitty](https://sw.kovidgoyal.net/kitty/) terminal, a key can open taskvo
 | `instant` | Closes at once |
 
 - `ask` waits for a key so you can read the answer, unless the mode is `instant`.
-- After an error or a silent recording, the overlay stays open until you press a key, and a notification is sent.
+- After an error or a silent recording, the overlay stays open until you press a key, and a notification is sent. The overlay shows the whole error; the notification never quotes a task or your words ([privacy](privacy.md#notifications)).
 
 ## tmux, Zellij and WezTerm
 
