@@ -81,7 +81,8 @@ pub(super) fn find(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
-/// Tools a client may allow without asking (see [`ToolSpec::auto_approve`]).
+/// Tools a client may allow without asking: they only read tasks and findings. Meeting tools
+/// are left out because summaries and transcripts may be private.
 pub fn auto_approved_tool_names() -> impl Iterator<Item = &'static str> {
     TOOLS.iter().filter(|t| t.auto_approve).map(|t| t.name)
 }
