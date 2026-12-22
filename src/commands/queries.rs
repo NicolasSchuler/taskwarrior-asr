@@ -97,8 +97,8 @@ pub fn run_today_flow(
         if let Some(hint) = failed_captures_hint(count_failed_captures(state_dir)) {
             writeln!(
                 io::stdout().lock(),
-                "{}",
-                style::amber(ui.stdout_color, &format!("⚠ {hint}"))
+                "{} {hint}",
+                style::amber(ui.stdout_color, "⚠")
             )?;
         }
         return Ok(());
@@ -435,7 +435,7 @@ pub fn run_status_flow(
     writeln!(
         io::stdout().lock(),
         "{} {}",
-        style::cyan_bold(ui.stdout_color, "◆ taskvoice status"),
+        style::cyan(ui.stdout_color, "◆ taskvoice status"),
         style::purple(ui.stdout_color, &format!("[{scope_label}]"))
     )?;
     writeln!(io::stdout().lock(), "  active:  {active}")?;
@@ -446,8 +446,8 @@ pub fn run_status_flow(
     if let Some(hint) = failed_captures_hint(failed_captures) {
         writeln!(
             io::stdout().lock(),
-            "  {}",
-            style::amber(ui.stdout_color, &format!("⚠ {hint}"))
+            "  {} {hint}",
+            style::amber(ui.stdout_color, "⚠")
         )?;
     }
     Ok(())

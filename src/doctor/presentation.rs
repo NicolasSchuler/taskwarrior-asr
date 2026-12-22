@@ -23,13 +23,13 @@ pub(crate) fn render_doctor_checks(
         ..
     } = env;
     let mut lines = Vec::with_capacity(rows.len() + 2);
-    lines.push(style::cyan_bold(color, "◆ taskvoice doctor"));
+    lines.push(style::cyan(color, "◆ taskvoice doctor"));
     lines.push(String::new());
 
     for row in rows {
         let icon = match row.status {
             CheckStatus::Pending => style::dim(color, "○"),
-            CheckStatus::Running => style::cyan_bold(color, spinner_glyph(tick, animations)),
+            CheckStatus::Running => style::cyan(color, spinner_glyph(tick, animations)),
             CheckStatus::Pass => style::green(color, "✓"),
             CheckStatus::Warn => style::amber(color, "⚠"),
             CheckStatus::Fail => style::red(color, "✗"),
@@ -38,7 +38,8 @@ pub(crate) fn render_doctor_checks(
         let label = format!("{:<18}", row.name);
         let paint = |text: &str| match row.status {
             CheckStatus::Fail => style::red(color, text),
-            CheckStatus::Warn => style::amber(color, text),
+            // The ⚠ carries the colour; the sentence stays readable on any background.
+            CheckStatus::Warn => style::muted(color, text),
             CheckStatus::Pass | CheckStatus::Skip => style::muted(color, text),
             _ => style::dim(color, text),
         };

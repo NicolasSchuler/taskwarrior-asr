@@ -30,7 +30,7 @@ pub use capture::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
-pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_key_hints, fit_notice};
+pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
 pub use lists::{
     DigestReport, Severity, StatusMessage, TodayView, render_digest_markdown,
     render_findings_table, render_today_frame, render_today_selection, render_triage_selection,
@@ -129,7 +129,7 @@ impl<'a> Progress<'a> {
     /// work named by `label`, fitted to `env.width`: when it is too wide the model name goes
     /// first, then `label` is shortened.
     pub fn row(&self, label: &str, env: RenderEnv) -> String {
-        let spin = style::cyan_bold(env.color, spinner_glyph(self.tick, env.animations));
+        let spin = style::cyan(env.color, spinner_glyph(self.tick, env.animations));
         let secs = format!("{:.1}s", self.elapsed.as_secs_f64());
         let model = sanitize_display_text(self.model);
         // The indent, the spinner and the space after it.

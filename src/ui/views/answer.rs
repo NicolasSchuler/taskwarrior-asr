@@ -22,7 +22,7 @@ pub fn render_thinking_frame(
         animations,
         ..
     } = env;
-    let spin = style::cyan_bold(color, spinner_glyph(tick, animations));
+    let spin = style::cyan(color, spinner_glyph(tick, animations));
     let secs = format!("{:.1}s", elapsed.as_secs_f64());
     let safe_q = sanitize_display_text(question);
     let safe_model = sanitize_display_text(model);
@@ -72,7 +72,7 @@ pub fn render_markdown_answer(markdown: &str, scope: &str, color: bool) -> Strin
     let mut out = Vec::new();
     out.push(format!(
         "{} {}",
-        style::cyan_bold(true, "◆ taskvoice ask"),
+        style::cyan(true, "◆ taskvoice ask"),
         style::purple(true, &format!("[{safe_scope}]"))
     ));
     out.push(String::new());
@@ -81,9 +81,9 @@ pub fn render_markdown_answer(markdown: &str, scope: &str, color: bool) -> Strin
         let clean = sanitize_display_text(line);
         let trimmed = clean.trim_end();
         if let Some(h) = trimmed.strip_prefix("### ") {
-            out.push(style::cyan_bold(true, h));
+            out.push(style::cyan(true, h));
         } else if let Some(h) = trimmed.strip_prefix("## ") {
-            out.push(style::cyan_bold(true, h));
+            out.push(style::cyan(true, h));
         } else if let Some(h) = trimmed.strip_prefix("# ") {
             out.push(style::white_bold(true, h));
         } else if let Some(bullet) = trimmed

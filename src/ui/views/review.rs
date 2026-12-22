@@ -5,7 +5,7 @@ use chrono::{DateTime, Local};
 
 use super::RenderEnv;
 use super::capture::{PipelineStage, render_header};
-use super::hints::{ESSENTIAL, KeyHint, REVIEW_DISCARD_NOTICE, fit_key_hints, fit_notice};
+use super::hints::{ESSENTIAL, KeyHint, REVIEW_DISCARD_NOTICE, fit_notice, render_key_hints};
 use super::stepper::Paint;
 use super::text::{Run, flow, quote_rows, viewport_window};
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
@@ -186,7 +186,7 @@ pub fn render_review_selection(
         lines.push(format!(
             "  {} {}",
             style::amber(color, "⚠"),
-            style::amber(color, &safe_warn)
+            style::muted(color, &safe_warn)
         ));
     }
 
@@ -224,7 +224,7 @@ pub fn render_review_selection(
         };
         let item = planned.map_or(card.item, |(item, _)| item);
         let pointer = if is_selected {
-            style::cyan_bold(color, "▸")
+            style::cyan(color, "▸")
         } else {
             " ".to_string()
         };
@@ -235,8 +235,8 @@ pub fn render_review_selection(
             match item.kind {
                 ItemKind::Todo => style::green(color, "+ TODO   "),
                 ItemKind::Finding => style::amber(color, "◆ FINDING"),
-                ItemKind::Complete => style::cyan_bold(color, "✓ DONE   "),
-                ItemKind::Update => style::cyan_bold(color, "✎ EDIT   "),
+                ItemKind::Complete => style::cyan(color, "✓ DONE   "),
+                ItemKind::Update => style::cyan(color, "✎ EDIT   "),
                 ItemKind::Annotate => style::cyan(color, "✎ NOTE   "),
                 ItemKind::Start => style::green(color, "▶ START  "),
                 ItemKind::Stop => style::amber(color, "■ STOP   "),
@@ -320,8 +320,9 @@ pub fn render_review_selection(
 
         if !is_skipped {
             let pad = " ".repeat(CARD_INDENT);
-            let marked = |mark: &str, text: &str, paint: Paint| {
-                let lead = format!("{pad}{}", paint(color, mark));
+            // The mark in `mark_paint`, the text after it in `paint`.
+            let marked = |mark: &str, mark_paint: Paint, text: &str, paint: Paint| {
+                let lead = format!("{pad}{}", mark_paint(color, mark));
                 flow(
                     &lead,
                     &[Run::words(text, paint).gap(0)],
@@ -331,7 +332,7 @@ pub fn render_review_selection(
                 )
             };
             if let Some(detail) = action_detail {
-                lines.extend(marked("↳ ", &detail, style::dim));
+                lines.extend(marked("↳ ", style::dim, &detail, style::dim));
             }
             let pills = build_metadata_pills(item, commit_opts, now);
             if !pills.is_empty() {
@@ -343,14 +344,24 @@ pub fn render_review_selection(
             }
 
             if let Some(hint) = card.hint {
-                lines.extend(marked("↳ ", &sanitize_display_text(hint), style::amber));
+                lines.extend(marked(
+                    "↳ ",
+                    style::amber,
+                    &sanitize_display_text(hint),
+                    style::muted,
+                ));
             }
 
             if state.show_raw_commands
                 && let Some((_, operation)) = planned
             {
                 for cmd in preview_operation(operation) {
-                    lines.extend(marked("$ ", &sanitize_display_text(&cmd), style::dim));
+                    lines.extend(marked(
+                        "$ ",
+                        style::dim,
+                        &sanitize_display_text(&cmd),
+                        style::dim,
+                    ));
                 }
             }
         }
@@ -415,7 +426,7 @@ pub fn render_review_selection(
     }
     controls.push(KeyHint::new("[Esc/q] cancel", ESSENTIAL).or_short("Esc cancel"));
 
-    lines.push(style::dim(color, &fit_key_hints(&controls, width)));
+    lines.push(render_key_hints(&controls, width, color));
     finish(lines)
 }
 

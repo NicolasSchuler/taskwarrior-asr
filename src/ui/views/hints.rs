@@ -104,6 +104,29 @@ pub fn fit_key_hints(hints: &[KeyHint], width: usize) -> String {
     line
 }
 
+/// [`fit_key_hints`] drawn for the terminal: each hint's key (its first word) in the default
+/// foreground, so it stays readable on a light background, and the rest faint.
+pub fn render_key_hints(hints: &[KeyHint], width: usize, color: bool) -> String {
+    let bar = fit_key_hints(hints, width);
+    if !color {
+        return bar;
+    }
+    let body = bar.strip_prefix(HINT_INDENT).unwrap_or(&bar);
+    let parts: Vec<String> = body
+        .split(HINT_SEPARATOR)
+        .map(|part| match part.split_once(' ') {
+            Some((key, what)) => {
+                format!("{} {}", style::muted(color, key), style::dim(color, what))
+            }
+            None => style::dim(color, part),
+        })
+        .collect();
+    format!(
+        "{HINT_INDENT}{}",
+        parts.join(&style::dim(color, HINT_SEPARATOR))
+    )
+}
+
 /// The first of `variants` (longest first) that fits `width` columns after the two-column
 /// indent, or the last one.
 pub(super) fn first_fitting<'a>(variants: &[&'a str], width: usize) -> &'a str {
@@ -115,12 +138,18 @@ pub(super) fn first_fitting<'a>(variants: &[&'a str], width: usize) -> &'a str {
 }
 
 /// A question that replaces a key-hint bar after a first cancel key: the first of `variants`
-/// (longest first) that fits `width` columns, indented like the hints and painted as a warning.
+/// (longest first, each starting with `⚠ `) that fits `width` columns, indented like the hints,
+/// with a yellow mark and the question in bold.
 pub fn fit_notice(variants: &[&str], width: usize, color: bool) -> String {
-    format!(
-        "{HINT_INDENT}{}",
-        style::amber(color, first_fitting(variants, width))
-    )
+    let notice = first_fitting(variants, width);
+    match notice.split_once(' ') {
+        Some((mark, question)) => format!(
+            "{HINT_INDENT}{} {}",
+            style::amber(color, mark),
+            style::white_bold(color, question)
+        ),
+        None => format!("{HINT_INDENT}{}", style::white_bold(color, notice)),
+    }
 }
 
 /// The last variant of every discard question, written like the short key hints so it fits 30

@@ -735,7 +735,7 @@ fn markdown_answer_handles_unmatched_delimiters_safely() {
     let stripped = strip_ansi(&styled);
     assert!(stripped.contains("Formula 2 * 3 = 6 and stray `backtick plus bold and #42"));
     assert!(styled.contains("\x1b[1;39mbold\x1b[0m"));
-    assert!(styled.contains("\x1b[1;32m#42\x1b[0m"));
+    assert!(styled.contains("\x1b[32m#42\x1b[0m"));
 }
 
 #[test]
@@ -1423,10 +1423,55 @@ fn status_line_severity_shows_without_colour() {
     .into_iter()
     .map(|m| render_status_line(&m, true))
     .collect();
-    assert!(coloured[0].contains("\x1b[1;32m"));
-    assert!(coloured[1].contains("\x1b[1;33m"));
-    assert!(coloured[2].contains("\x1b[1;31m"));
-    assert!(coloured[3].contains("\x1b[1;36m"));
+    assert!(coloured[0].contains("\x1b[39mx"));
+    assert!(coloured[1].contains("\x1b[33m⚠\x1b[0m \x1b[39mx"));
+    assert!(coloured[2].contains("\x1b[31merror:\x1b[0m \x1b[39mx"));
+    assert!(coloured[3].contains("\x1b[36m?\x1b[0m \x1b[1;39mx"));
+    // A leading glyph carries the colour of information; the sentence does not.
+    assert_eq!(
+        render_status_line(&StatusMessage::information("✓ completed #3"), true),
+        "  \x1b[32m✓\x1b[0m \x1b[39mcompleted #3\x1b[0m"
+    );
+}
+
+/// On a light background bright yellow, green and cyan are hard to read, and terminals that
+/// draw bold text in the bright colours make every bold accent bright. So accents are never
+/// bold, a warning or question colours only its mark, and a key-hint bar draws its keys in the
+/// default foreground with only the descriptions faint.
+#[test]
+fn accents_are_never_bold_and_sentences_keep_the_default_foreground() {
+    for paint in [
+        style::red,
+        style::green,
+        style::amber,
+        style::cyan,
+        style::purple,
+    ] {
+        let styled = paint(true, "x");
+        assert!(!styled.starts_with("\x1b[1;"), "{styled:?}");
+    }
+    let hints = [
+        KeyHint::new("[Enter] commit", ESSENTIAL),
+        KeyHint::new("[x] skip", 1),
+        KeyHint::new("[Esc/q] cancel", ESSENTIAL),
+    ];
+    assert_eq!(
+        render_key_hints(&hints, 80, true),
+        "  \x1b[39m[Enter]\x1b[0m \x1b[2mcommit\x1b[0m\x1b[2m · \x1b[0m\x1b[39m[x]\x1b[0m \
+         \x1b[2mskip\x1b[0m\x1b[2m · \x1b[0m\x1b[39m[Esc/q]\x1b[0m \x1b[2mcancel\x1b[0m"
+    );
+    assert_eq!(
+        render_key_hints(&hints, 80, false),
+        fit_key_hints(&hints, 80)
+    );
+    assert_eq!(
+        strip_ansi(&render_key_hints(&hints, 30, true)),
+        fit_key_hints(&hints, 30)
+    );
+    assert_eq!(
+        fit_notice(&REVIEW_DISCARD_NOTICE, 80, true),
+        "  \x1b[33m⚠\x1b[0m \x1b[1;39mDiscard this capture? [y] yes · [Esc] keep reviewing\x1b[0m"
+    );
 }
 
 #[test]

@@ -126,8 +126,6 @@ impl WaveformMeter {
                 out.push_str(&style::dim(true, &s));
             } else if v >= 0.78 {
                 out.push_str(&style::red(true, &s));
-            } else if v >= 0.42 {
-                out.push_str(&style::cyan_bold(true, &s));
             } else if v >= 0.14 {
                 out.push_str(&style::cyan(true, &s));
             } else {

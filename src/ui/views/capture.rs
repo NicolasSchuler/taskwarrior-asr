@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use std::time::Duration;
 
 use super::hints::{
-    ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_key_hints,
-    fit_notice,
+    ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_notice,
+    render_key_hints,
 };
 use super::stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
 use super::text::{Run, display_width, fit_width, flow, format_mm_ss_t, plain, quote_rows};
@@ -61,14 +61,14 @@ pub(super) fn render_header(
             PipelineStage::Transcribing,
             "Transcribe",
             "● Transcribe",
-            style::cyan_bold,
+            style::cyan,
         ));
     }
     steps.push(step(
         PipelineStage::Structuring,
         "Structure",
         "● Structure",
-        style::cyan_bold,
+        style::cyan,
     ));
     steps.push(step(
         PipelineStage::Review,
@@ -181,7 +181,7 @@ pub fn render_recording_frame(
             KeyHint::new(pause, 1),
             KeyHint::new("Esc/q cancel", ESSENTIAL).or_short("Esc cancel"),
         ];
-        style::dim(color, &fit_key_hints(&hints, width))
+        render_key_hints(&hints, width, color)
     };
 
     vec![header, wave_line, hints]
@@ -246,8 +246,8 @@ pub fn render_permanent_receipt(
                 color,
                 &format!("◆ logged (+{})", sanitize_display_text(finding_tag)),
             ),
-            CommittedKind::Complete => style::cyan_bold(color, &format!("✓ done {id_str}")),
-            CommittedKind::Update => style::cyan_bold(color, &format!("✎ updated {id_str}")),
+            CommittedKind::Complete => style::cyan(color, &format!("✓ done {id_str}")),
+            CommittedKind::Update => style::cyan(color, &format!("✎ updated {id_str}")),
             CommittedKind::Annotate => style::cyan(color, &format!("✎ noted {id_str}")),
             CommittedKind::Start => style::green(color, &format!("▶ started {id_str}")),
             CommittedKind::Stop => style::amber(color, &format!("■ stopped {id_str}")),
@@ -283,7 +283,7 @@ pub fn render_permanent_receipt(
             let warn = sanitize_display_text(warn);
             out.extend(flow(
                 &format!("  {}", style::amber(color, "⚠ ")),
-                &[Run::words(&warn, style::amber).gap(0)],
+                &[Run::words(&warn, style::muted).gap(0)],
                 4,
                 width,
                 color,

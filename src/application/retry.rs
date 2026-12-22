@@ -267,7 +267,7 @@ pub(crate) async fn run_retry_flow(
             writeln!(
                 out,
                 "{} ({} saved)",
-                style::cyan_bold(ui.stdout_color, "◆ Saved failed captures"),
+                style::cyan(ui.stdout_color, "◆ Saved failed captures"),
                 captures.len()
             )?;
             for c in captures {

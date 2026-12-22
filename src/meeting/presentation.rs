@@ -13,7 +13,7 @@ use chrono::Local;
 use super::model::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
 use crate::ui::views::{
     ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, Run, SHORTEST_DISCARD_NOTICE, Step, StepBadge,
-    StepState, display_width, fit_key_hints, fit_notice, fit_stepper, fit_width, flow, plain,
+    StepState, display_width, fit_notice, fit_stepper, fit_width, flow, plain, render_key_hints,
     render_meter_row, truncate_chars,
 };
 use crate::ui::waveform::WaveformMeter;
@@ -65,8 +65,8 @@ fn render_meeting_header(
     };
     let stages: [(&str, &str, Paint); 4] = [
         ("Record", rec, rec_paint),
-        ("Transcribe", "● Transcribe", style::cyan_bold),
-        ("Summarize", "● Summarize", style::cyan_bold),
+        ("Transcribe", "● Transcribe", style::cyan),
+        ("Summarize", "● Summarize", style::cyan),
         ("Review", "● Review", style::green),
     ];
     let steps: Vec<Step<'_>> = stages
@@ -162,7 +162,12 @@ pub fn render_meeting_recording_frame(
 
     if let Some(err) = st.last_error {
         let safe = truncate_chars(&sanitize_display_text(err), 92);
-        lines.push(row(style::amber, &format!("⚠ ASR retry queued: {safe}")));
+        let text = fit_width(&format!("ASR retry queued: {safe}"), room.saturating_sub(2));
+        lines.push(format!(
+            "  {} {}",
+            style::amber(color, "⚠"),
+            style::muted(color, &text)
+        ));
     } else if let Some(snippet) = st.last_snippet {
         let safe = truncate_chars(&sanitize_display_text(snippet), 92);
         lines.push(row(style::dim, &format!("“{safe}”")));
@@ -196,7 +201,7 @@ pub fn render_meeting_recording_frame(
             KeyHint::new("b note bookmark", 3).or_short("b note"),
             KeyHint::new("Esc cancel", ESSENTIAL),
         ];
-        lines.push(style::dim(color, &fit_key_hints(&hints, width)));
+        lines.push(render_key_hints(&hints, width, color));
     }
 
     lines
@@ -236,7 +241,7 @@ fn render_bookmark_input(draft: &str, width: usize, color: bool) -> String {
     };
     let mut row = format!(
         "  {} {}█",
-        style::cyan_bold(color, label),
+        style::cyan(color, label),
         style::white_bold(color, &shown)
     );
     if keys_fit {
@@ -295,7 +300,7 @@ pub fn render_meeting_summary_card(
         meta.push(format!("proj:{}", sanitize_display_text(proj)));
     }
     meta.push(format!("id:{}", record.id));
-    let mut runs = vec![Run::words(&title, style::cyan_bold).gap(0)];
+    let mut runs = vec![Run::words(&title, style::cyan).gap(0)];
     runs.extend(meta.iter().map(|m| Run::pill(m, style::dim)));
     lines.extend(flow("", &runs, 2, width, color));
 
@@ -311,7 +316,7 @@ pub fn render_meeting_summary_card(
     };
     if let Some(ref warn) = record.warning {
         let lead = format!("  {} ", style::amber(color, "⚠"));
-        lines.extend(marked(lead, 4, &sanitize_display_text(warn), style::amber));
+        lines.extend(marked(lead, 4, &sanitize_display_text(warn), style::muted));
     }
 
     if let Some(ref analysis) = record.analysis {
@@ -371,7 +376,7 @@ pub fn render_meetings_table(
     let mut lines = Vec::new();
     lines.push(format!(
         "{} {} {}",
-        style::cyan_bold(color, "◆ Meetings"),
+        style::cyan(color, "◆ Meetings"),
         style::purple(color, &format!("[{safe_scope}]")),
         style::dim(
             color,

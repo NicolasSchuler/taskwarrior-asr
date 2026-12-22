@@ -2,7 +2,7 @@
 //! status line, and the `digest` report.
 
 use super::RenderEnv;
-use super::hints::{ESSENTIAL, KeyHint, fit_key_hints};
+use super::hints::{ESSENTIAL, KeyHint, render_key_hints};
 use super::stepper::Paint;
 use super::text::{Run, display_width, flow, highlight_matches, plain, viewport_window};
 use crate::domain::TwTask;
@@ -140,13 +140,23 @@ impl StatusMessage {
 /// and `?` for a question waiting for its answer.
 pub fn render_status_line(msg: &StatusMessage, color: bool) -> String {
     let text = sanitize_display_text(&msg.text);
-    let styled = match msg.severity {
-        Severity::Information => style::green(color, &text),
-        Severity::Warning => style::amber(color, &format!("⚠ {text}")),
-        Severity::Error => style::red(color, &format!("error: {text}")),
-        Severity::Confirmation => style::cyan_bold(color, &format!("? {text}")),
+    // Only the mark is coloured; the sentence keeps the default foreground (see `style`).
+    let (mark, text) = match msg.severity {
+        Severity::Information => match text.split_once(' ') {
+            Some((glyph, rest)) if !glyph.chars().any(char::is_alphanumeric) => {
+                (style::green(color, glyph), style::muted(color, rest))
+            }
+            _ => (String::new(), style::muted(color, &text)),
+        },
+        Severity::Warning => (style::amber(color, "⚠"), style::muted(color, &text)),
+        Severity::Error => (style::red(color, "error:"), style::muted(color, &text)),
+        Severity::Confirmation => (style::cyan(color, "?"), style::white_bold(color, &text)),
     };
-    format!("  {styled}")
+    if mark.is_empty() {
+        format!("  {text}")
+    } else {
+        format!("  {mark} {text}")
+    }
 }
 
 /// What the Today view lists: the ready tasks in their order, how many more are waiting, the
@@ -221,7 +231,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         meta.push_str(&format!(" · {waiting_count} waiting"));
     }
     lines.push(view_title(
-        ("◆ taskvoice today", style::cyan_bold),
+        ("◆ taskvoice today", style::cyan),
         &safe_scope,
         &meta,
         row_width,
@@ -256,7 +266,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         for (idx, task) in tasks.iter().enumerate().take(win_end).skip(win_start) {
             let is_sel = selected == Some(idx);
             let pointer = if is_sel {
-                style::cyan_bold(color, "▸")
+                style::cyan(color, "▸")
             } else {
                 " ".to_string()
             };
@@ -341,7 +351,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         KeyHint::new("[x] del", 5),
         KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
     ];
-    lines.push(style::dim(color, &fit_key_hints(&hints, width)));
+    lines.push(render_key_hints(&hints, width, color));
     SelectionFrame {
         lines,
         cards,
@@ -404,7 +414,7 @@ pub fn render_triage_selection(
         .unwrap_or_else(|| format!("[{}]", sanitize_display_text(short_id(&task.uuid))));
     let desc = sanitize_display_text(&task.description);
     lines.extend(flow(
-        &format!("  {}  ", style::cyan_bold(color, &id_badge)),
+        &format!("  {}  ", style::cyan(color, &id_badge)),
         &[Run::words(&desc, style::white_bold).gap(0)],
         TRIAGE_INDENT,
         width,
@@ -463,7 +473,7 @@ pub fn render_triage_selection(
         KeyHint::new("[x] drop", 2),
         KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
     ];
-    lines.push(style::dim(color, &fit_key_hints(&hints, width)));
+    lines.push(render_key_hints(&hints, width, color));
     SelectionFrame {
         lines,
         cards: std::iter::once(start..end).collect(),

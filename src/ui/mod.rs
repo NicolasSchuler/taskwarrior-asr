@@ -348,8 +348,11 @@ impl Drop for TerminalGuard {
 /// (`NO_COLOR`, `--plain`, `--json`, or the stream is not a terminal).
 ///
 /// Main text keeps the terminal's default foreground (bold, plain or faint) and accents use the
-/// 16 ANSI colours, so the terminal's own theme picks the actual colours and they stay readable
-/// on light and dark backgrounds alike. No helper uses a fixed RGB value.
+/// 16 ANSI colours, so the terminal's own theme picks the actual colours. No helper uses a fixed
+/// RGB value. Accents are never bold: terminals that draw bold text in the bright colours (iTerm2
+/// and Terminal.app do by default) would turn bold yellow, green or cyan into pale shades that
+/// are hard to read on a light background. For the same reason a warning or question colours only
+/// its mark (`⚠`, `?`, `error:`) and keeps its sentence in the default foreground.
 pub mod style {
     pub const RESET: &str = "\x1b[0m";
 
@@ -377,23 +380,20 @@ pub mod style {
     }
 
     pub fn red(color: bool, text: &str) -> String {
-        paint(color, "1;31", text)
+        paint(color, "31", text)
     }
 
     pub fn cyan(color: bool, text: &str) -> String {
         paint(color, "36", text)
     }
 
-    pub fn cyan_bold(color: bool, text: &str) -> String {
-        paint(color, "1;36", text)
-    }
-
     pub fn green(color: bool, text: &str) -> String {
-        paint(color, "1;32", text)
+        paint(color, "32", text)
     }
 
+    /// ANSI yellow, for short accents and the mark of a warning.
     pub fn amber(color: bool, text: &str) -> String {
-        paint(color, "1;33", text)
+        paint(color, "33", text)
     }
 
     pub fn purple(color: bool, text: &str) -> String {
