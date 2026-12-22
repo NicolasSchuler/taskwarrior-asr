@@ -6,6 +6,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Format version of a meeting's `session.json` and `meta.json` this build writes and reads
+/// (see [`crate::state::format`]).
+pub(crate) const MEETING_FORMAT: u32 = 1;
+
 /// Where a meeting session stands; stored as `status` in `session.json` and `meta.json`
 /// (snake_case). Renaming a variant makes existing sessions unreadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

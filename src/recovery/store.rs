@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::StructuredItem;
+use crate::state::format::{NewerFormat, ReadError, from_json, to_json_pretty};
 use crate::state::{
     LockGuard, acquire_interruptible_lock, ensure_private_dir, try_acquire_exclusive_lock,
     write_private_file_atomic,
@@ -221,7 +222,16 @@ pub struct FailedCaptureMeta {
     pub kind: CaptureKind,
 }
 
+/// Format version of the capture metadata this build writes and reads (see
+/// [`crate::state::format`]).
+pub(crate) const CAPTURE_META_FORMAT: u32 = 1;
+
 impl FailedCaptureMeta {
+    /// The sidecar's contents: pretty JSON with the format version.
+    pub(crate) fn to_json(&self) -> serde_json::Result<Vec<u8>> {
+        to_json_pretty(self, CAPTURE_META_FORMAT)
+    }
+
     /// A spoken `taskvoice ask` question, which `retry` answers again instead of turning it
     /// into tasks. Versions up to 0.1.1 marked one only with the stage `ask_asr`.
     pub fn is_question(&self) -> bool {
@@ -320,7 +330,7 @@ fn save_failed_capture(
     body: &[u8],
     meta: Option<&FailedCaptureMeta>,
 ) -> std::io::Result<PathBuf> {
-    let meta_bytes = meta.map(serde_json::to_vec_pretty).transpose()?;
+    let meta_bytes = meta.map(FailedCaptureMeta::to_json).transpose()?;
     let path = new_failed_capture_path(state_dir, Utc::now(), extension)?;
     if let Some(meta_bytes) = meta_bytes {
         write_private_file_atomic(&meta_path_for(&path), &meta_bytes, true)?;
@@ -378,7 +388,16 @@ pub(crate) fn load_metadata(path: &Path) -> std::io::Result<Option<FailedCapture
             ),
         )
     };
-    let meta: FailedCaptureMeta = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    let meta: FailedCaptureMeta = match from_json(&raw, CAPTURE_META_FORMAT) {
+        Ok(meta) => meta,
+        Err(ReadError::Newer(found)) => {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                NewerFormat::version(path, "the capture metadata", found, CAPTURE_META_FORMAT),
+            ));
+        }
+        Err(ReadError::Invalid) => return Err(invalid()),
+    };
     if meta
         .project
         .as_deref()
@@ -387,6 +406,20 @@ pub(crate) fn load_metadata(path: &Path) -> std::io::Result<Option<FailedCapture
         return Err(invalid());
     }
     Ok(Some(meta))
+}
+
+/// A metadata error for the user, keeping a [`NewerFormat`] inside it findable by type (the
+/// binary picks its hint that way).
+pub(crate) fn metadata_error(err: std::io::Error) -> anyhow::Error {
+    match newer_format(&err) {
+        Some(newer) => anyhow::Error::new(newer.clone()),
+        None => err.into(),
+    }
+}
+
+/// The [`NewerFormat`] a metadata error carries, if a newer taskvoice wrote the sidecar.
+pub(crate) fn newer_format(err: &std::io::Error) -> Option<&NewerFormat> {
+    err.get_ref()?.downcast_ref::<NewerFormat>()
 }
 
 /// Test helper: a capture's metadata, or `None` when it has no sidecar. Panics on an unreadable

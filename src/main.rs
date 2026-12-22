@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use taskvoice::{
     AsrError, AudioError, Cli, ConfigError, ConfirmationRequired, ConnectFailure, LlmError,
-    TaskwarriorError, default_config_path, sanitize_display_text, style,
+    NewerFormat, TaskwarriorError, default_config_path, sanitize_display_text, style,
 };
 
 #[tokio::main]
@@ -69,6 +69,11 @@ fn actionable_hint(err: &anyhow::Error, missing_default_config: Option<&Path>) -
             audio_hint(e)
         } else if let Some(e) = cause.downcast_ref::<ConfigError>() {
             config_hint(e)
+        } else if cause.downcast_ref::<NewerFormat>().is_some() {
+            Some(
+                "a newer taskvoice wrote this: use that version (`which -a taskvoice` lists the installed ones), or update this one"
+                    .to_string(),
+            )
         } else if cause.downcast_ref::<ConfirmationRequired>().is_some() {
             Some("pass `-y` / `--yes` when invoking taskvoice non-interactively".to_string())
         } else {

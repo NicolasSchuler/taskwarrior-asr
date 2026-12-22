@@ -15,10 +15,11 @@ use crate::domain::{CommitOptions, StructuredItem};
 use crate::in_flight::promote_orphaned_captures;
 use crate::perf::RunMetrics;
 use crate::recovery::store::{
-    FailedCapture, FailedCaptureMeta, acquire_retry_lock, delete_failed_capture,
-    find_latest_failed_capture, list_failed_captures, load_metadata, meta_path_for,
-    read_failed_items, saved_capture_time, try_retry_lock,
+    CaptureKind, FailedCapture, FailedCaptureMeta, acquire_retry_lock, delete_failed_capture,
+    find_latest_failed_capture, list_failed_captures, load_metadata, meta_path_for, metadata_error,
+    newer_format, read_failed_items, saved_capture_time, try_retry_lock,
 };
+use crate::state::format::NewerFormat;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
@@ -285,6 +286,9 @@ pub(crate) async fn run_retry_flow(
                             .unwrap_or_else(|| "no metadata".to_string());
                         (label, detail)
                     }
+                    Err(err) if newer_format(&err).is_some() => {
+                        (c.kind_label(), "saved by a newer taskvoice".to_string())
+                    }
                     Err(_) => (c.kind_label(), "invalid metadata".to_string()),
                 };
                 writeln!(
@@ -314,8 +318,19 @@ pub(crate) async fn run_retry_flow(
             eprintln!("{} {err}", style::amber(ui.color, "⚠"));
             None
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(metadata_error(err)),
     };
+    // A capture kind a newer taskvoice saved: only that version knows how to retry it.
+    if let Some(CaptureKind::Other(kind)) = meta.as_ref().map(|m| &m.kind)
+        && !args.drop
+    {
+        return Err(NewerFormat {
+            file: capture.path().to_path_buf(),
+            what: "the saved capture".into(),
+            detail: format!("capture kind `{}`", sanitize_display_text(kind)),
+        }
+        .into());
+    }
     let question = is_saved_question(&capture, meta.as_ref());
 
     if args.drop {

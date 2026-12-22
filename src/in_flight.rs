@@ -76,7 +76,7 @@ impl InFlightCapture {
         wav_bytes: &[u8],
         meta: &FailedCaptureMeta,
     ) -> io::Result<Self> {
-        let meta_bytes = serde_json::to_vec_pretty(meta)?;
+        let meta_bytes = meta.to_json()?;
         let root = processing_dir(state_dir);
         ensure_private_dir(&root)?;
         let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f");
@@ -266,11 +266,7 @@ fn move_capture_to_failed(
     let created_at = meta.as_ref().map_or_else(Utc::now, |m| m.created_at);
     let target = new_failed_capture_path(state_dir, created_at, extension)?;
     if let Some(meta) = &meta {
-        write_private_file_atomic(
-            &meta_path_for(&target),
-            &serde_json::to_vec_pretty(meta)?,
-            true,
-        )?;
+        write_private_file_atomic(&meta_path_for(&target), &meta.to_json()?, true)?;
     }
     if let Err(err) = fs::rename(&source, &target) {
         let _ = fs::remove_file(meta_path_for(&target));

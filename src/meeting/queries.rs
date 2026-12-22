@@ -2,7 +2,7 @@
 use serde_json::json;
 use std::io::{self, Write};
 
-use super::session::lock_selected;
+use super::session::{lock_selected, newer_meeting_ids};
 use super::{list_meeting_entries, load_meeting_session_scoped, render_meeting_markdown};
 use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest};
@@ -29,6 +29,16 @@ pub(super) fn run_meeting_list(
 
     let scope_project = ctx.query_scope(args.all)?.project();
     let entries = list_meeting_entries(state_dir, scope_project, args.limit);
+    // Not listed, but not hidden either: only the newer taskvoice can read them.
+    let newer = newer_meeting_ids(state_dir);
+    if !newer.is_empty() {
+        eprintln!(
+            "{} {} meeting(s) saved by a newer taskvoice are not listed: {}",
+            style::amber(ui.color, "⚠"),
+            newer.len(),
+            sanitize_display_text(&newer.join(", "))
+        );
+    }
 
     if mode.json {
         writeln!(
