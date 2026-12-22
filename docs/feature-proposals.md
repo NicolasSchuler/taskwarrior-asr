@@ -62,7 +62,7 @@ Opening `taskvoice inbox` would show the project, capture time and a short previ
 
 ### Retry without starting over
 
-You say “Send the plots tomorrow” on Monday. If transcription fails and you [retry](undo-and-retry.md#what-retry-picks-up) on Wednesday, the proposed deadline would still be Tuesday, shown as overdue. If saving fails after Review, retry would reopen only the unsaved items with your edits intact. A retried question would keep its original project or all-project scope.
+[Retry](undo-and-retry.md#what-retry-picks-up) already counts “tomorrow” from when you spoke, so Monday’s “Send the plots tomorrow” retried on Wednesday is due Tuesday, shown as past. If saving fails after Review, retry would reopen only the unsaved items with your edits intact. A retried question would keep its original project or all-project scope.
 
 The retry list would show a preview and the step that failed. If the language model was unavailable, you could choose **Save transcript for later**. Selecting that entry later would resume at the step that turns text into proposals, skipping the recording and transcription steps.
 

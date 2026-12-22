@@ -205,6 +205,8 @@ taskvoice meeting reprocess MEETING_ID
 
 `meeting` checks for a terminal after saving its summary. Without a terminal, or with `--json`, it exits with code 1 if proposals still need Review. A meeting without proposals can succeed. Use `--no-tasks` for notes alone, or `--yes` to apply changes without review.
 
+With `--yes`, a meeting whose summary fails exits with code 1 after saving its transcript and note, and the error names `taskvoice meeting reprocess ID`. Add `--allow-fallback` to accept the note without a summary and exit with code 0.
+
 For `meeting --json` and `meeting reprocess --json`, check `meeting.status`, `meeting.progress` and `committed_batch`. A successful command can return `committed_batch: null` when it made no task changes. See [Scripting](scripting.md#json-output).
 
 With `meeting show --json`, check the chunk entries and `progress` alongside `status`. A partial transcript can have a successful summary. `progress.commit_pending` means a Taskwarrior write is in progress or still unconfirmed. `progress.pending_retry` means some tasks are awaiting retry.

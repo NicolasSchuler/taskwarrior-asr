@@ -7,10 +7,12 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
+use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::context::ResolvedContext;
+use crate::llm::LlmError;
 use crate::recovery::store::{
     FailedCaptureMeta, save_failed_items_with_meta, save_failed_transcript_with_meta,
 };
@@ -126,6 +128,8 @@ pub struct CaptureOrigin {
     pub instructions: Option<String>,
     /// The meeting session the capture belongs to; `retry` records committed tasks there.
     pub meeting_id: Option<String>,
+    /// When the capture was made. Saved so `retry` resolves "tomorrow" from that moment.
+    pub captured_at: DateTime<FixedOffset>,
 }
 
 impl CaptureOrigin {
@@ -139,6 +143,7 @@ impl CaptureOrigin {
             instructions: self.instructions.clone(),
             meeting_id: self.meeting_id.clone(),
             source_annotation: None,
+            captured_at: Some(self.captured_at),
         }
     }
 }
@@ -157,25 +162,49 @@ pub enum SavedRemainder {
 /// A capture commit that did not complete: what reached Taskwarrior and where the rest went.
 #[derive(Debug)]
 pub struct CaptureCommitFailure {
-    /// An external write may already have taken effect. Never replay it automatically.
-    pub uncertain: bool,
     /// The items committed before the failure, exactly as recorded in undo history. `None` when
     /// nothing was committed.
     pub committed: Option<Box<UndoBatch>>,
-    /// How many items were not committed.
-    pub uncommitted: usize,
+    /// The items that did not reach Taskwarrior, in commit order (the rejected one first). The
+    /// item with an unknown outcome is in `uncertain_write` instead.
+    pub not_committed: Vec<StructuredItem>,
+    /// The write with an unknown outcome: it may already have taken effect, so never replay it
+    /// automatically.
+    pub uncertain_write: Option<Box<UncertainWrite>>,
     /// Set when the committed part could not be written to undo history.
     pub history_warning: Option<String>,
-    /// Why Taskwarrior failed.
+    /// Why Taskwarrior failed. Never empty. Taskwarrior's own words: they can name an existing
+    /// task, so they go to the terminal, `--json` and notifications, never to `worker.log`.
     pub reason: String,
     pub remainder: SavedRemainder,
+    /// The error of a commit that wrote nothing, for [`Self::log_summary`].
+    total_failure: Option<Box<TaskwarriorError>>,
+}
+
+/// A write whose outcome is unknown: it may or may not have reached Taskwarrior.
+#[derive(Debug)]
+pub struct UncertainWrite {
+    pub item: StructuredItem,
+    /// Where the item was saved for inspection (`failed/*.items.json.uncertain`), unless that
+    /// failed.
+    pub evidence: Option<PathBuf>,
 }
 
 impl CaptureCommitFailure {
+    /// An external write may already have taken effect (see [`Self::uncertain_write`]).
+    pub fn uncertain(&self) -> bool {
+        self.uncertain_write.is_some()
+    }
+
+    /// How many items were not committed (the uncertain one is not counted).
+    pub fn uncommitted(&self) -> usize {
+        self.not_committed.len()
+    }
+
     /// A replay of the original could duplicate a completed task. Keep that
     /// input outside the queue if we cannot account for every operation.
     pub(crate) fn needs_reconciliation(&self) -> bool {
-        self.uncertain || (self.committed.is_some() && self.saved_path().is_none())
+        self.uncertain() || (self.committed.is_some() && self.saved_path().is_none())
     }
 
     pub fn committed_items(&self) -> &[CommittedItem] {
@@ -190,17 +219,279 @@ impl CaptureCommitFailure {
             _ => None,
         }
     }
+
+    /// `commit_uncertain` when a write has an unknown outcome, `commit_partial` when some items
+    /// were committed, else `commit` (the `stage` of the `--json` failure document).
+    pub fn stage(&self) -> &'static str {
+        if self.uncertain() {
+            "commit_uncertain"
+        } else if self.committed.is_some() {
+            "commit_partial"
+        } else {
+            "commit"
+        }
+    }
+
+    /// The `error` object of the `--json` failure document (see [`failure_document`]).
+    pub fn error_json(&self) -> Value {
+        FailureDetails {
+            stage: self.stage(),
+            reason: self.to_string(),
+            not_committed: &self.not_committed,
+            uncertain: self
+                .uncertain_write
+                .as_deref()
+                .map_or(&[], |write| std::slice::from_ref(&write.item)),
+            saved_for_retry: self.saved_path(),
+            check: self
+                .uncertain_write
+                .as_deref()
+                .and_then(|write| write.evidence.as_deref()),
+        }
+        .to_json()
+    }
+
+    /// The single JSON document a `--json` capture prints when its commit fails: the receipt of
+    /// what was committed (empty when nothing was) plus the `error` object.
+    pub fn receipt_json(&self, project: Option<&str>) -> serde_json::Result<Value> {
+        failure_document(self.committed.as_deref(), project, self.error_json())
+    }
+
+    /// One line for `worker.log`: stage, counts, exit code and paths, never task text. Unlike
+    /// [`Self::reason`] it does not quote Taskwarrior, which can name the task it refused to
+    /// change (and hooks can print anything).
+    pub(crate) fn log_summary(&self) -> String {
+        let committed = self.committed_items().len();
+        let unknown = usize::from(self.uncertain_write.is_some());
+        let total = committed + self.not_committed.len() + unknown;
+        let cause = match &self.total_failure {
+            Some(err) => err.log_summary(),
+            None if self.uncertain() => "the outcome of a Taskwarrior write is unknown".into(),
+            None => format!("Taskwarrior refused item {} of {total}", committed + 1),
+        };
+        let mut line = format!(
+            "{}: {committed} of {total} item(s) committed; {cause}",
+            self.stage()
+        );
+        if let Some(write) = self.uncertain_write.as_deref() {
+            match &write.evidence {
+                Some(path) => line.push_str(&format!(
+                    "; 1 write has an unknown outcome, details at {}",
+                    path.display()
+                )),
+                None => line.push_str("; 1 write has an unknown outcome, details not saved"),
+            }
+        }
+        match &self.remainder {
+            SavedRemainder::Saved(path) => line.push_str(&format!(
+                "; saved for `taskvoice retry` at {}",
+                path.display()
+            )),
+            SavedRemainder::SaveFailed(err) => line.push_str(&format!(
+                "; could NOT be saved for `taskvoice retry` ({:?})",
+                err.kind()
+            )),
+            SavedRemainder::NotRequested => {}
+        }
+        if self.history_warning.is_some() {
+            line.push_str("; undo history was not written");
+        }
+        line
+    }
+}
+
+/// What a failed capture commit means for the capture's own copy: the in-flight recording, or
+/// the saved input `retry` claimed. One decision shared by every caller (ARCH-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OriginalAfterFailure {
+    /// A write may have taken effect and the rest cannot be accounted for: keep the original out
+    /// of the retry queue, for a manual check against Taskwarrior.
+    Reconcile,
+    /// What was not committed is saved for `retry`, so the original is no longer needed.
+    Superseded,
+    /// Nothing was committed and nothing was saved: the original goes back to `retry`.
+    Keep,
+}
+
+impl CaptureCommitFailure {
+    pub(crate) fn original_after_failure(&self) -> OriginalAfterFailure {
+        if self.needs_reconciliation() {
+            OriginalAfterFailure::Reconcile
+        } else if self.saved_path().is_some() {
+            OriginalAfterFailure::Superseded
+        } else {
+            OriginalAfterFailure::Keep
+        }
+    }
+}
+
+/// What a capture that did not complete left behind, for its `--json` failure document.
+pub struct FailureDetails<'a> {
+    /// `commit`, `commit_partial`, `commit_uncertain` or `llm`.
+    pub stage: &'a str,
+    /// Why it failed, including where the rest went. Never empty.
+    pub reason: String,
+    /// Items that were not written.
+    pub not_committed: &'a [StructuredItem],
+    /// Items written with an unknown outcome: check Taskwarrior before repeating them.
+    pub uncertain: &'a [StructuredItem],
+    /// The saved capture `taskvoice retry` picks up, if anything was saved.
+    pub saved_for_retry: Option<&'a Path>,
+    /// Evidence to compare with Taskwarrior before recovering anything by hand.
+    pub check: Option<&'a Path>,
+}
+
+impl FailureDetails<'_> {
+    pub fn to_json(&self) -> Value {
+        let retry_command = self
+            .saved_for_retry
+            .and_then(Path::file_name)
+            .map(|name| format!("taskvoice retry {}", name.to_string_lossy()));
+        json!({
+            "stage": self.stage,
+            "reason": non_empty_reason(&self.reason),
+            "not_committed": self.not_committed,
+            "uncertain": self.uncertain,
+            "saved_for_retry": self.saved_for_retry,
+            "retry_command": retry_command,
+            "check": self.check,
+        })
+    }
+}
+
+/// The receipt fields of `committed` (`batch_id`, `project`, `items`, `undo_available`; an
+/// empty receipt for `project` when nothing was committed) with `error` added beside them.
+pub fn failure_document(
+    committed: Option<&UndoBatch>,
+    project: Option<&str>,
+    error: Value,
+) -> serde_json::Result<Value> {
+    let mut doc = match committed {
+        Some(batch) => batch.receipt_json()?,
+        None => json!({
+            "batch_id": null,
+            "project": project,
+            "items": [],
+            "undo_available": false,
+        }),
+    };
+    doc["error"] = error;
+    Ok(doc)
+}
+
+/// Where the words of a capture the language model could not structure went.
+#[derive(Debug)]
+pub enum KeptWords {
+    /// Saved for `taskvoice retry` at this path.
+    Saved(PathBuf),
+    /// The capture came from the retry queue and is still there, at this path.
+    StillQueued(PathBuf),
+    /// They could not be kept, for this reason.
+    NotKept(String),
+    /// A meeting keeps its transcript in its session, with this ID, for `meeting reprocess`.
+    Meeting(String),
+}
+
+/// Decision D3: an unattended capture (`--yes` or the hotkey) whose words the language model
+/// could not structure is kept for `taskvoice retry` instead of becoming a raw-text task. This
+/// also covers a model that answers but whose reply is still unusable after the repair request:
+/// unattended commits hold only model-structured or human-confirmed items. `--allow-fallback`
+/// restores the raw-text task.
+///
+/// The model error is the [`std::error::Error::source`], so the CLI shows its hint.
+#[derive(Debug)]
+pub struct ModelUnavailable {
+    pub error: LlmError,
+    pub kept: KeptWords,
+}
+
+impl ModelUnavailable {
+    /// The capture `taskvoice retry` will pick up, if it was kept.
+    pub fn saved_path(&self) -> Option<&Path> {
+        match &self.kept {
+            KeptWords::Saved(path) | KeptWords::StillQueued(path) => Some(path),
+            KeptWords::NotKept(_) | KeptWords::Meeting(_) => None,
+        }
+    }
+
+    /// The `error` object of the `--json` failure document, at stage `llm`. For a meeting,
+    /// `retry_command` is its `meeting reprocess` command.
+    pub fn error_json(&self) -> Value {
+        let mut error = FailureDetails {
+            stage: "llm",
+            reason: self.error.to_string(),
+            not_committed: &[],
+            uncertain: &[],
+            saved_for_retry: self.saved_path(),
+            check: None,
+        }
+        .to_json();
+        if let KeptWords::Meeting(id) = &self.kept {
+            error["retry_command"] = json!(format!("taskvoice meeting reprocess {id}"));
+        }
+        error
+    }
+
+    /// The single `--json` document: an empty receipt for `project` plus the `error` object.
+    pub fn receipt_json(&self, project: Option<&str>) -> serde_json::Result<Value> {
+        failure_document(None, project, self.error_json())
+    }
+}
+
+impl fmt::Display for ModelUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}, so nothing was written to Taskwarrior. ",
+            self.error.summary()
+        )?;
+        match &self.kept {
+            KeptWords::Saved(path) => write!(
+                f,
+                "Your words are kept at {}: run `taskvoice retry` once the model works, or add `--allow-fallback` to save them as one task, word for word",
+                path.display()
+            ),
+            KeptWords::StillQueued(path) => write!(
+                f,
+                "{} stays in the retry queue: run `taskvoice retry` again once the model works, or add `--allow-fallback` to save the words as one task, word for word",
+                path.display()
+            ),
+            KeptWords::NotKept(why) => write!(f, "Your words could NOT be kept for retry ({why})"),
+            KeptWords::Meeting(id) => write!(
+                f,
+                "The meeting has no summary; its transcript and note are saved: run `taskvoice meeting reprocess {id}` once the model works, or add `--allow-fallback` to accept the note without a summary"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModelUnavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Taskwarrior can fail without a word on stderr; never show an empty reason.
+fn non_empty_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        "Taskwarrior gave no reason".to_string()
+    } else if let Some(head) = trimmed.strip_suffix(':') {
+        format!("{head}: Taskwarrior gave no reason")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 impl fmt::Display for CaptureCommitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let n = self.uncommitted;
-        if self.uncertain {
+        let n = self.uncommitted();
+        let reason = non_empty_reason(&self.reason);
+        if self.uncertain() {
             write!(
                 f,
-                "{} confirmed, one Taskwarrior write has an unknown outcome ({}). Check Taskwarrior before repeating it",
+                "{} confirmed, one Taskwarrior write has an unknown outcome ({reason}). Check Taskwarrior before repeating it",
                 self.committed_items().len(),
-                self.reason
             )?;
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
@@ -216,9 +507,8 @@ impl fmt::Display for CaptureCommitFailure {
         } else if self.committed.is_some() {
             write!(
                 f,
-                "committed {} item(s), {n} remaining failed: {}",
+                "committed {} item(s), {n} remaining failed: {reason}",
                 self.committed_items().len(),
-                self.reason
             )?;
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
@@ -232,7 +522,7 @@ impl fmt::Display for CaptureCommitFailure {
                 SavedRemainder::NotRequested => {}
             }
         } else {
-            write!(f, "failed to commit items to Taskwarrior: {}", self.reason)?;
+            write!(f, "failed to commit items to Taskwarrior: {reason}")?;
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
                     f,
@@ -283,22 +573,30 @@ pub fn commit_capture(
             history_warning,
             reason,
         }) => {
-            let evidence = match crate::recovery::save_uncertain(state_dir, *uncertain) {
-                Ok(path) => format!("check {}", path.display()),
-                Err(err) => format!("could not save the uncertain item: {err}"),
-            };
+            let (evidence, note) =
+                match crate::recovery::save_uncertain(state_dir, (*uncertain).clone()) {
+                    Ok(path) => {
+                        let note = format!("check {}", path.display());
+                        (Some(path), note)
+                    }
+                    Err(err) => (None, format!("could not save the uncertain item: {err}")),
+                };
             let remainder = if remaining.is_empty() {
                 SavedRemainder::NotRequested
             } else {
                 save_remaining(state_dir, &remaining, opts, origin)
             };
             Err(CaptureCommitFailure {
-                uncertain: true,
                 committed: committed_batch,
-                uncommitted: remaining.len(),
+                not_committed: remaining,
+                uncertain_write: Some(Box::new(UncertainWrite {
+                    item: *uncertain,
+                    evidence,
+                })),
                 history_warning,
-                reason: format!("{reason}, {evidence}"),
+                reason: format!("{}, {note}", non_empty_reason(&reason)),
                 remainder,
+                total_failure: None,
             })
         }
         Err(TaskwarriorError::PartialBatch {
@@ -309,12 +607,13 @@ pub fn commit_capture(
         }) => {
             let remainder = save_remaining(state_dir, &remaining, opts, origin);
             Err(CaptureCommitFailure {
-                uncertain: false,
                 committed: Some(committed_batch),
-                uncommitted: remaining.len(),
+                not_committed: remaining,
+                uncertain_write: None,
                 history_warning,
-                reason,
+                reason: non_empty_reason(&reason),
                 remainder,
+                total_failure: None,
             })
         }
         Err(err) => {
@@ -332,12 +631,13 @@ pub fn commit_capture(
                 None => SavedRemainder::NotRequested,
             };
             Err(CaptureCommitFailure {
-                uncertain: false,
                 committed: None,
-                uncommitted: items.len(),
+                not_committed: items.to_vec(),
+                uncertain_write: None,
                 history_warning: None,
-                reason: err.to_string(),
+                reason: non_empty_reason(&err.to_string()),
                 remainder,
+                total_failure: Some(Box::new(err)),
             })
         }
     }
@@ -391,6 +691,7 @@ mod tests {
             cwd: cwd.to_path_buf(),
             instructions: Some("focus on deadlines".into()),
             meeting_id: Some("20261210-meeting".into()),
+            captured_at: DateTime::parse_from_rfc3339("2026-12-10T09:30:00+01:00").unwrap(),
         }
     }
 
@@ -474,7 +775,7 @@ mod tests {
         .unwrap_err();
 
         assert!(failure.committed.is_none());
-        assert_eq!(failure.uncommitted, 1);
+        assert_eq!(failure.uncommitted(), 1);
         let saved = failure
             .saved_path()
             .expect("transcript saved")
@@ -485,6 +786,7 @@ mod tests {
         assert_eq!(meta.project.as_deref(), Some("paper"));
         assert_eq!(meta.instructions.as_deref(), Some("focus on deadlines"));
         assert_eq!(meta.meeting_id.as_deref(), Some("20261210-meeting"));
+        assert_eq!(meta.captured_at, Some(origin(tmp.path()).captured_at));
         assert_eq!(
             meta.source_annotation.as_deref(),
             Some("meeting: Sync (sync.md)")
@@ -544,7 +846,18 @@ mod tests {
         let taskrc = tmp.path().join("taskrc");
         let data = tmp.path().join("data");
         fs::create_dir_all(&data).unwrap();
-        fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+        // An empty hook directory: never run the developer's own Taskwarrior hooks.
+        let hooks = data.with_file_name("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(
+            &taskrc,
+            format!(
+                "data.location={}\nhooks.location={}\n",
+                data.display(),
+                hooks.display()
+            ),
+        )
+        .unwrap();
         let script = tmp.path().join("task-failing");
         fs::write(
             &script,
@@ -593,7 +906,7 @@ mod tests {
             .collect();
         assert_eq!(committed, ["First lands"]);
         assert!(failure.committed_items()[0].uuid.is_some());
-        assert_eq!(failure.uncommitted, 2);
+        assert_eq!(failure.uncommitted(), 2);
 
         let saved = failure.saved_path().expect("remainder saved").to_path_buf();
         assert_eq!(
@@ -601,11 +914,26 @@ mod tests {
             [FailedCapture::Items(saved.clone())]
         );
         assert_eq!(read_failed_items(&saved).unwrap(), &items[1..]);
-        assert_eq!(read_failed_meta(&saved).unwrap().stage, "commit_partial");
+        let meta = read_failed_meta(&saved).unwrap();
+        assert_eq!(meta.stage, "commit_partial");
+        assert_eq!(
+            meta.captured_at.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-12-10T09:30:00+01:00"),
+            "the remainder keeps the original capture time"
+        );
         let msg = failure.to_string();
         assert!(
             msg.contains("committed 1 item(s), 2 remaining failed"),
             "{msg}"
+        );
+        assert!(msg.contains("simulated failure"), "{msg}");
+        // The worker log gets the facts only: no task text, no Taskwarrior message.
+        assert_eq!(
+            failure.log_summary(),
+            format!(
+                "commit_partial: 1 of 3 item(s) committed; Taskwarrior refused item 2 of 3; saved for `taskvoice retry` at {}",
+                saved.display()
+            )
         );
 
         // Same partial failure with nowhere to save the remainder: still reported, not hidden.

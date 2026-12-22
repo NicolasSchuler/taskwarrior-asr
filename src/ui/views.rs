@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::meeting::{MeetingListEntry, MeetingRecord, format_human_duration};
 use crate::taskwarrior::{
     CommitOptions, CommittedItem, CommittedKind, ItemKind, Priority, StructuredItem, TwTask,
-    format_due_pill, plan_batch, preview_operation, short_id,
+    format_dated_due_pill, format_due_pill, plan_batch, preview_operation, short_id,
 };
 use crate::text::search::SearchQuery;
 use crate::ui::renderer::{SelectionFrame, strip_ansi};
@@ -861,7 +861,7 @@ fn build_metadata_pills(
     if matches!(item.kind, ItemKind::Todo | ItemKind::Update)
         && let Some(due) = item.due.as_deref()
     {
-        let pill = format_due_pill(due, now);
+        let pill = format_dated_due_pill(due, now);
         pills.push(style::cyan(
             color,
             &format!("due:{}", sanitize_display_text(&pill)),
@@ -870,7 +870,7 @@ fn build_metadata_pills(
     if matches!(item.kind, ItemKind::Todo | ItemKind::Update)
         && let Some(wait) = item.wait.as_deref()
     {
-        let pill = format_due_pill(wait, now);
+        let pill = format_dated_due_pill(wait, now);
         pills.push(style::amber(
             color,
             &format!("wait:{}", sanitize_display_text(&pill)),
@@ -2260,6 +2260,40 @@ mod tests {
             false,
         );
         assert_eq!(review[0], "✓ Structure ▸ ● Review");
+    }
+
+    /// P4a: Review names the resolved day, so a capture retried days later shows which date
+    /// "tomorrow" became.
+    #[test]
+    fn review_cards_name_the_day_even_for_today_and_tomorrow() {
+        let items = vec![StructuredItem {
+            kind: ItemKind::Todo,
+            description: "Submit the camera-ready".into(),
+            target: None,
+            project: None,
+            due: Some("2026-12-07T23:59:59".into()),
+            wait: Some("2026-12-06T09:00:00".into()),
+            priority: None,
+            tags: vec![],
+        }];
+        let now = chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 12, 6, 10, 0, 0)
+            .single()
+            .unwrap();
+        let state = ReviewViewState::new(items.len(), false, false);
+        let frame = render_review_frame(
+            None,
+            &items,
+            &CommitOptions::default(),
+            None,
+            &state,
+            None,
+            now,
+            160,
+            false,
+        )
+        .join("\n");
+        assert!(frame.contains("due:Mon Dec 07 · tomorrow"), "{frame}");
+        assert!(frame.contains("wait:Sun Dec 06 09:00 · today"), "{frame}");
     }
 
     #[test]

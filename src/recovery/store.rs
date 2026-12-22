@@ -2,7 +2,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -81,6 +81,36 @@ pub struct FailedCaptureMeta {
     /// Annotation the original commit added to every task (e.g. `meeting: <title> (<file>)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_annotation: Option<String>,
+    /// When the capture was made, with the UTC offset of the machine that made it, so `retry`
+    /// resolves "tomorrow" from the speaker's own date and time. Kept when the capture is saved
+    /// again. Missing in captures saved by taskvoice 0.1.1 or earlier, which `retry` dates by
+    /// `created_at`, then the time stamp in the file name, then the file's modification time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<DateTime<FixedOffset>>,
+}
+
+/// When the capture at `path` was made: the saved capture time, else (captures saved by earlier
+/// versions) the metadata's `created_at`, else the time stamp in the file name, else the file's
+/// modification time, else now. The fallbacks carry the local UTC offset of this machine.
+pub(crate) fn saved_capture_time(
+    path: &Path,
+    meta: Option<&FailedCaptureMeta>,
+) -> DateTime<FixedOffset> {
+    let local = |utc: DateTime<Utc>| utc.with_timezone(&Local).fixed_offset();
+    meta.and_then(|m| m.captured_at)
+        .or_else(|| meta.map(|m| local(m.created_at)))
+        .or_else(|| {
+            let name = path.file_name()?.to_str()?;
+            let stamp = name.get(..19)?;
+            NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S-%3f")
+                .ok()
+                .map(|naive| local(naive.and_utc()))
+        })
+        .or_else(|| {
+            let modified = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+            Some(local(DateTime::<Utc>::from(modified)))
+        })
+        .unwrap_or_else(|| Local::now().fixed_offset())
 }
 
 pub fn failed_dir(state_dir: &Path) -> PathBuf {

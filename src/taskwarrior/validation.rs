@@ -287,7 +287,44 @@ fn parse_default_time(raw: &str) -> NaiveTime {
 
 /// Format an ISO due date into a human-friendly pill such as `Fri Dec 11 · in 5d`.
 pub fn format_due_pill(iso_due: &str, now: DateTime<Local>) -> String {
-    let parsed_date = NaiveDateTime::parse_from_str(iso_due, "%Y-%m-%dT%H:%M:%S")
+    let Some((date, time_suffix, delta)) = due_pill_parts(iso_due, now) else {
+        return iso_due.to_string();
+    };
+    match delta {
+        0 => format!("Today{time_suffix}"),
+        1 => format!("Tomorrow{time_suffix}"),
+        -1 => format!("Yesterday{time_suffix}"),
+        d => format!("{date}{time_suffix} · {}", days_away(d)),
+    }
+}
+
+/// Like [`format_due_pill`], but always names the day, e.g. `Mon Dec 07 · tomorrow`. Review uses
+/// it so a capture retried days later shows which date "tomorrow" became.
+pub(crate) fn format_dated_due_pill(iso_due: &str, now: DateTime<Local>) -> String {
+    let Some((date, time_suffix, delta)) = due_pill_parts(iso_due, now) else {
+        return iso_due.to_string();
+    };
+    let when = match delta {
+        0 => "today".to_string(),
+        1 => "tomorrow".to_string(),
+        -1 => "yesterday".to_string(),
+        d => days_away(d),
+    };
+    format!("{date}{time_suffix} · {when}")
+}
+
+fn days_away(days: i64) -> String {
+    if days > 0 {
+        format!("in {days}d")
+    } else {
+        format!("{}d ago", -days)
+    }
+}
+
+/// The local date label (`Fri Dec 11`), the clock-time suffix (empty for the end of the day),
+/// and how many days from `now` an ISO due date is.
+fn due_pill_parts(iso_due: &str, now: DateTime<Local>) -> Option<(String, String, i64)> {
+    let (date, time) = NaiveDateTime::parse_from_str(iso_due, "%Y-%m-%dT%H:%M:%S")
         .map(|dt| (dt.date(), Some(dt.time())))
         .or_else(|_| NaiveDate::parse_from_str(iso_due, "%Y-%m-%d").map(|d| (d, None)))
         .or_else(|_| {
@@ -295,29 +332,16 @@ pub fn format_due_pill(iso_due: &str, now: DateTime<Local>) -> String {
                 let l = dt.with_timezone(&Local);
                 (l.date_naive(), Some(l.time()))
             })
-        });
-
-    let Ok((date, time)) = parsed_date else {
-        return iso_due.to_string();
-    };
-
-    let today = now.date_naive();
-    let delta = (date - today).num_days();
-    let date_label = date.format("%a %b %d").to_string();
+        })
+        .ok()?;
     let time_suffix = match time {
         Some(t) if t != NaiveTime::from_hms_opt(23, 59, 59).unwrap() => {
             format!(" {}", t.format("%H:%M"))
         }
         _ => String::new(),
     };
-
-    match delta {
-        0 => format!("Today{time_suffix}"),
-        1 => format!("Tomorrow{time_suffix}"),
-        -1 => format!("Yesterday{time_suffix}"),
-        d if d > 1 => format!("{date_label}{time_suffix} · in {d}d"),
-        d => format!("{date_label}{time_suffix} · {}d ago", -d),
-    }
+    let delta = (date - now.date_naive()).num_days();
+    Some((date.format("%a %b %d").to_string(), time_suffix, delta))
 }
 
 /// Validate a numeric task ID or UUID and return the canonical string form

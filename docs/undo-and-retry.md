@@ -144,6 +144,7 @@ After a successful commit, taskvoice removes the saved copy. Adding `--yes` skip
 | Question (a spoken `ask` question) | Transcribing and answering the question |
 
 - Retry uses the default project (including no project, when the original capture was global), directory and `-i` instructions saved with the capture. `-p PROJECT`, `--no-project` and `-i TEXT` override the defaults for this run. An [explicit project on a saved item](projects.md#turn-it-off) still applies. Instructions from the config file and the repository apply as usual (unless `--no-project` or a global capture turns repository detection off).
+- Words such as “tomorrow” or “by Friday” count from when you spoke: the date and time on your clock then, even if you retry days later or in another time zone. Review shows the resulting date, so you can see a deadline that has already passed and move it. Captures saved by taskvoice 0.1.1 or earlier have no saved capture time and use the time they were saved, then the time in the file name, then the file's modification time.
 - Before it lists or retries anything, `retry` recovers microphone captures interrupted before the first task write. It reports recordings and saved inputs that require [a manual check](#if-a-write-might-have-succeeded) separately.
 - Discarding Review keeps the saved input. After a confirmed failure, a more useful copy can replace the original. For example, a successful transcription can replace the audio. After a partial commit only outstanding items go back into the queue.
 - A damaged metadata file blocks replay because it can change which project gets the tasks or whether a recording was a question. Older saves with no metadata file still use the current context.
@@ -193,7 +194,8 @@ Use the stage in `taskvoice retry --list` to see what happened.
 | What fails | What is kept for `retry` | Stage in `retry --list` |
 | --- | --- | --- |
 | Transcription (speech-to-text server error) | The recording | `asr` |
-| The LLM request fails, or its reply stays unusable | Nothing. The transcript becomes one task with a warning ([Capture and review](capture.md)) | none |
+| The LLM request fails, or its reply stays unusable, on a `--yes` or hotkey capture | The transcript ([without `--allow-fallback`](capture.md#when-the-llm-cannot-structure-a-capture)) | `llm` |
+| The same in Review | Nothing. Review offers the transcript as one task ([Capture and review](capture.md#when-the-llm-cannot-structure-a-capture)) | none |
 | Structuring or Review hits an error (for example, the terminal fails) | The transcript | `review` |
 | Taskwarrior rejects the batch before anything is applied | The transcript, or the typed text | `commit` |
 | Taskwarrior rejects a write after earlier changes succeeded | Only the items that were not committed | `commit_partial` |

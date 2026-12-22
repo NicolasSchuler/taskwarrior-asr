@@ -21,6 +21,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 - New tasks and findings get your `behavior.inbox_tag`, if you set one, because nobody reviewed them ([Captures without review](capture.md#captures-without-review)).
 - A silent recording sends a "Nothing heard" notification and saves nothing.
 - A recording that reaches `audio.max_duration_secs` stops and is committed like any other.
+- When the LLM cannot structure the capture, nothing is written: a notification says why, and the words wait for `taskvoice retry`. `taskvoice toggle --allow-fallback` saves them as one task instead ([details](capture.md#when-the-llm-cannot-structure-a-capture)).
 - `taskvoice toggle -i TEXT` adds instructions to the capture that this press starts.
 
 ### Set up the hotkey

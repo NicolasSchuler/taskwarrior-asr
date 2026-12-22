@@ -5,7 +5,7 @@ use crate::ui::waveform::level_to_bar;
 
 /// Format the receipt's timing badge (`1.4s`). It adds an amber note for ASR or LLM time that is
 /// anomalous against the last 20 records with the same model (see `is_anomalous`), a commit over
-/// 500 ms, or an LLM repair or fallback.
+/// 500 ms, an LLM repair, or `saved word for word` when the LLM could not structure the capture.
 pub fn format_receipt_perf_badge(
     current: &PerfRecord,
     history: &[PerfRecord],
@@ -54,7 +54,8 @@ pub fn format_receipt_perf_badge(
     }
 
     if current.llm_fallback {
-        parts.push(style::amber(color, "fallback"));
+        // The model could not structure the capture; the task holds the words as spoken.
+        parts.push(style::amber(color, "saved word for word"));
     } else if current.llm_repaired {
         parts.push(style::amber(color, "llm 2 attempts"));
     }

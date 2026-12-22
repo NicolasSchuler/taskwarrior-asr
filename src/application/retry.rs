@@ -15,7 +15,7 @@ use crate::perf::RunMetrics;
 use crate::recovery::store::{
     ASK_ASR_STAGE, FailedCapture, FailedCaptureMeta, acquire_retry_lock, delete_failed_capture,
     find_latest_failed_capture, list_failed_captures, load_metadata, meta_path_for,
-    read_failed_items, try_retry_lock,
+    read_failed_items, saved_capture_time, try_retry_lock,
 };
 use crate::taskwarrior::{CommitOptions, StructuredItem, TaskwarriorClient};
 use crate::ui::renderer::InlineRenderer;
@@ -24,6 +24,7 @@ use crate::{
     ConfirmationRequired, meeting, read_prompt_line, recovery, require_confirmation_possible,
 };
 use anyhow::bail;
+use chrono::Local;
 use serde_json::json;
 use std::fs;
 use std::io::{self, Write};
@@ -44,6 +45,7 @@ fn run_items_retry_flow(
         explicit_project,
         explicit_instructions,
         process_start,
+        captured_at,
     } = request;
     let CaptureOutput { cli, ui, .. } = output;
     let meeting_id = meta.and_then(|m| m.meeting_id.as_deref());
@@ -68,7 +70,12 @@ fn run_items_retry_flow(
         .with_source_annotation(source_annotation.map(ToString::to_string));
     let origin = CaptureOrigin {
         meeting_id: meeting_id.map(ToString::to_string),
-        ..capture_origin(&ctx, cwd, explicit_instructions)
+        ..capture_origin(
+            &ctx,
+            cwd,
+            explicit_instructions,
+            captured_at.unwrap_or_else(|| Local::now().fixed_offset()),
+        )
     };
 
     let mut renderer = InlineRenderer::new(ui);
@@ -441,6 +448,8 @@ pub(crate) async fn run_retry_flow(
         explicit_project: retry_project,
         explicit_instructions: retry_instructions,
         process_start,
+        // Relative dates resolve from when the words were spoken, not from now.
+        captured_at: Some(saved_capture_time(capture.path(), meta.as_ref())),
     };
     let result = match &capture {
         FailedCapture::AudioWav(path) if question => {
