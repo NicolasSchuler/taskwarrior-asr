@@ -39,7 +39,7 @@ pub(crate) use chunks::{RawAudioChunk, chunk_channel};
 pub use device::list_input_devices;
 pub use wav::{
     encode_mono_wav_i16, is_wav_bytes, is_wav_file, load_audio_file, load_speech_file,
-    split_wav_file_into_chunks,
+    prepare_for_speech, split_wav_file_into_chunks,
 };
 
 /// Why recording, reading or converting audio failed.

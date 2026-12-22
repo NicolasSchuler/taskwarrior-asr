@@ -202,7 +202,7 @@ task +inbox list
 
 ## Review captures later: the inbox
 
-The inbox holds captures that nothing has written to Taskwarrior yet, until you review them. The [global hotkey](integrations.md#global-hotkey) puts captures there in inbox mode: set `behavior.hotkey_inbox = true` in your config file, or press `taskvoice toggle --inbox` for one capture (`--no-inbox` overrides the setting the other way). The hotkey still records, transcribes and asks the model, then queues the proposals, a spoken "done" included. The notification says how many proposals for which project wait. If the model is unavailable, the words wait unstructured, and opening them asks the model then.
+The inbox holds captures that nothing has written to Taskwarrior yet, until you review them. The [global hotkey](integrations.md#global-hotkey) puts captures there in inbox mode: set `behavior.hotkey_inbox = true` in your config file, or press `taskvoice toggle --inbox` for one capture (`--no-inbox` overrides the setting the other way). The hotkey still records, transcribes and asks the model, then queues the proposals, a spoken "done" included. The notification says how many proposals for which project wait. If the model is unavailable, the words wait unstructured, and opening them asks the model then. [`taskvoice import DIR`](integrations.md#import-recordings-from-a-synced-folder) queues recordings from a folder, such as your phone's synced voice memos, the same way: transcribed, not structured yet.
 
 List what waits, oldest first, with when it was said, the project, where it came from and the start of the words:
 

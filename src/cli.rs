@@ -92,6 +92,14 @@ Examples:
   taskvoice inbox <NAME> --drop      Discard one
   taskvoice toggle --inbox           Queue this hotkey capture instead of saving it";
 
+const IMPORT_EXAMPLES: &str = "\
+Examples:
+  taskvoice import ~/Sync/voice-memos        Queue new recordings for review
+  taskvoice import ~/Sync/voice-memos -p home   ... for project home
+  taskvoice import ~/Sync/voice-memos --json    What was imported, skipped or failed
+
+Each file is imported once; the folder is never changed. See docs/integrations.md.";
+
 const MCP_EXAMPLES: &str = "\
 Examples:
   claude mcp add taskvoice -- taskvoice mcp
@@ -309,6 +317,12 @@ pub enum Command {
     #[command(after_help = INBOX_EXAMPLES)]
     Inbox(InboxArgs),
 
+    /// Queue new audio files from a folder (a phone's synced voice memos) in the inbox, as
+    /// transcripts waiting for Review. Files are only read, each is imported once, and files
+    /// that may still be syncing wait for the next run.
+    #[command(after_help = IMPORT_EXAMPLES)]
+    Import(ImportArgs),
+
     /// Ask a spoken or typed question about your tasks and findings.
     Ask(AskArgs),
 
@@ -509,6 +523,8 @@ impl Command {
             Self::Retry(_) => CommandPolicy::REPROCESS,
             Self::Inbox(args) if args.list || args.drop => CommandPolicy::WATCHED,
             Self::Inbox(_) => CommandPolicy::REPROCESS,
+            // Transcribes into the inbox; the model sees the words only when one is opened.
+            Self::Import(_) => CommandPolicy::WATCHED,
             Self::Ask(_) => CommandPolicy {
                 runs_model_pass: false,
                 ..CommandPolicy::CAPTURE
@@ -1045,6 +1061,13 @@ pub struct InboxArgs {
     /// --yes).
     #[arg(long)]
     pub drop: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct ImportArgs {
+    /// The folder to take new recordings from (not its subfolders).
+    #[arg(value_name = "DIR")]
+    pub dir: PathBuf,
 }
 
 #[derive(Debug, Args, Default)]

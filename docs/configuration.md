@@ -76,7 +76,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `behavior.notify` | Turn desktop notifications off |
 | `behavior.notify_task_text` | Show task descriptions in notifications, not only task numbers and counts. See [Notifications](privacy.md#notifications) |
 | `behavior.hotkey_inbox` | Queue hotkey captures in [the inbox](capture.md#review-captures-later-the-inbox) for Review instead of writing them to Taskwarrior. `toggle --inbox` / `--no-inbox` override it for one capture |
-| `behavior.on_event` | Run your own command when a recording starts or stops and when a capture is committed or fails, for a status bar. Only in your config file. See [Show the recording in a status bar](integrations.md#show-the-recording-in-a-status-bar) |
+| `behavior.on_event` | Run your own command when a recording starts or stops, when a capture is committed or fails, and when captures are queued in the inbox, for a status bar. Only in your config file. See [Show the recording in a status bar](integrations.md#show-the-recording-in-a-status-bar) |
 | `behavior.remember_spellings` | Stop sending the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add`, without deleting them |
 | `behavior.single_active` | Keep one task active at a time: starting a task in [Today or Triage](keys.md#today) stops the others of the list in the same change (off by default) |
 | `meeting.dir` | Save meeting summaries in a folder of your choice |

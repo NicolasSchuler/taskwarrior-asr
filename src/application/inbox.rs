@@ -1,8 +1,9 @@
 //! The inbox: captures queued for Review instead of written to Taskwarrior, and
 //! `taskvoice inbox`, which lists them and opens one at a time in Review.
 //!
-//! Producers call [`queue`]: the hotkey in inbox mode does; another source adds an
-//! [`InboxSource`] variant and calls it too. Entries live in
+//! Producers call [`queue`] (the hotkey in inbox mode) or [`stage`] (`taskvoice import`, which
+//! publishes an entry once its ledger records the file); another source adds an
+//! [`InboxSource`] variant and calls them too. Entries live in
 //! the retry store (see [`crate::recovery::inbox`]): opening one takes `retry.lock`, so two
 //! inboxes (or an inbox and a retry) never open the same entry, and claims it before the first
 //! write like `retry`, so a crash after the commit leaves a pending check, never a second
@@ -24,6 +25,7 @@ use crate::cli::InboxArgs;
 use crate::domain::{StructuredItem, TwTask};
 use crate::recovery::inbox::{
     InboxPayload, InboxSource, TargetState, entry_name, list_entries, read_entry, save_entry,
+    stage_entry,
 };
 use crate::recovery::store::{
     CaptureStage, FailedCaptureMeta, FailedItemsPayload, acquire_retry_lock, delete_failed_capture,
@@ -90,6 +92,14 @@ pub(crate) fn queue(request: QueueRequest<'_>) -> io::Result<PathBuf> {
     let state_dir = request.state_dir;
     let (payload, meta) = request.into_entry();
     save_entry(state_dir, &payload, &meta)
+}
+
+/// Write a capture for the inbox without listing it yet (see
+/// [`crate::recovery::inbox::publish_staged`]). Returns the staged path.
+pub(crate) fn stage(request: QueueRequest<'_>) -> io::Result<PathBuf> {
+    let state_dir = request.state_dir;
+    let (payload, meta) = request.into_entry();
+    stage_entry(state_dir, &payload, &meta)
 }
 
 /// Opening an entry was refused: the inbox exists to review captures, so it needs a terminal

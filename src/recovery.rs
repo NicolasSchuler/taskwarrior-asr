@@ -1,5 +1,6 @@
 //! Durable queue transitions for existing saved inputs. Retry and drop hold
 //! retry.lock. Producers publish new, uniquely named inputs independently.
+pub(crate) mod imported;
 pub(crate) mod inbox;
 pub(crate) mod store;
 

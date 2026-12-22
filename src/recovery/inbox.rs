@@ -9,6 +9,10 @@
 //!
 //! The payload is versioned ([`INBOX_FORMAT`], see [`crate::state::format`]): an entry a newer
 //! taskvoice wrote is refused, never opened with fields this one would lose.
+//!
+//! `taskvoice import` writes an entry first under the suffix `.inbox.json.importing`, which
+//! nothing lists, and publishes it only once its ledger records the file ([`stage_entry`],
+//! [`publish_staged`]): a crash in between can neither lose a file nor import it twice.
 
 use std::fs;
 use std::io;
@@ -27,6 +31,9 @@ pub(crate) const INBOX_FORMAT: u32 = 1;
 
 /// File name suffix of an inbox entry in `failed/`.
 const ENTRY_SUFFIX: &str = ".inbox.json";
+
+/// File name suffix of an entry `taskvoice import` wrote but has not published yet.
+const STAGED_SUFFIX: &str = ".inbox.json.importing";
 
 /// Where an inbox entry came from. A source this version does not know (a newer version wrote
 /// it) is kept as [`InboxSource::Other`] and shown as it is.
@@ -149,6 +156,40 @@ pub fn save_entry(
     Ok(path)
 }
 
+/// Write a new entry under its staged name, which nothing lists until [`publish_staged`].
+pub(crate) fn stage_entry(
+    state_dir: &Path,
+    payload: &InboxPayload,
+    meta: &FailedCaptureMeta,
+) -> io::Result<PathBuf> {
+    let path = new_failed_capture_path(state_dir, Utc::now(), "inbox.json")?;
+    let staged = staged_path(&path);
+    write_entry(&staged, payload, meta)?;
+    Ok(staged)
+}
+
+/// Give a staged entry its listed name, sidecar first. Returns the entry's path.
+pub(crate) fn publish_staged(staged: &Path) -> io::Result<PathBuf> {
+    let entry = published_path(staged)?;
+    let staged_meta = meta_path_for(staged);
+    if staged_meta.exists() {
+        fs::rename(&staged_meta, meta_path_for(&entry))?;
+    }
+    fs::rename(staged, &entry)?;
+    Ok(entry)
+}
+
+/// Remove a staged entry and its sidecar.
+pub(crate) fn discard_staged(staged: &Path) -> io::Result<()> {
+    remove_if_present(&meta_path_for(staged))?;
+    remove_if_present(staged)
+}
+
+/// The staged entries in `failed/`, by name.
+pub(crate) fn staged_entries(state_dir: &Path) -> Vec<PathBuf> {
+    files_ending_with(state_dir, STAGED_SUFFIX)
+}
+
 fn write_entry(path: &Path, payload: &InboxPayload, meta: &FailedCaptureMeta) -> io::Result<()> {
     let body = payload.to_json()?;
     let sidecar = meta_path_for(path);
@@ -158,6 +199,32 @@ fn write_entry(path: &Path, payload: &InboxPayload, meta: &FailedCaptureMeta) ->
         return Err(err);
     }
     Ok(())
+}
+
+fn staged_path(entry: &Path) -> PathBuf {
+    let mut name = entry.as_os_str().to_os_string();
+    name.push(".importing");
+    PathBuf::from(name)
+}
+
+fn published_path(staged: &Path) -> io::Result<PathBuf> {
+    staged
+        .to_str()
+        .and_then(|path| path.strip_suffix(".importing"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a staged inbox entry", staged.display()),
+            )
+        })
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
 }
 
 /// The entries waiting in the inbox, oldest first (names sort by time).
@@ -277,5 +344,23 @@ mod tests {
             read_entry(&path),
             Err(InboxReadError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn a_staged_entry_is_listed_only_once_published() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let staged = stage_entry(tmp.path(), &payload(), &meta()).unwrap();
+        assert!(list_entries(tmp.path()).is_empty());
+        assert_eq!(staged_entries(tmp.path()), vec![staged.clone()]);
+        let entry = publish_staged(&staged).unwrap();
+        assert_eq!(list_entries(tmp.path()), vec![entry.clone()]);
+        assert!(staged_entries(tmp.path()).is_empty());
+        assert!(meta_path_for(&entry).exists());
+
+        let staged = stage_entry(tmp.path(), &payload(), &meta()).unwrap();
+        discard_staged(&staged).unwrap();
+        assert!(staged_entries(tmp.path()).is_empty());
+        assert!(!meta_path_for(&staged).exists());
+        assert_eq!(list_entries(tmp.path()).len(), 1);
     }
 }

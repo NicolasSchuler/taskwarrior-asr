@@ -314,6 +314,9 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Inbox(args)) => {
             application::inbox::run_inbox_flow(request, output, args).await
         }
+        Some(Command::Import(args)) => {
+            application::import::run_import_flow(request, output, args).await
+        }
         Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
         Some(Command::Pause(args)) => commands::run_pause_flow(request, output, args),
         Some(Command::Resume(args)) => commands::run_resume_flow(request, output, args),
