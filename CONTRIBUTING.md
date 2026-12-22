@@ -136,13 +136,36 @@ Tagged releases (`vX.Y.Z`) are built and published by [the release workflow](.gi
 1. Bump `version` in [Cargo.toml](Cargo.toml), update `Cargo.lock` if needed, and run `just check`.
 2. Commit the version bump on `master`, then verify the packaged crate archive with `cargo package --locked`.
 3. Create an annotated tag matching `Cargo.toml` (for example `git tag -a v0.1.0 -m "v0.1.0"`) and push both the commit and tag.
-4. The release workflow verifies the tag, lints, tests, and crate archive, builds `.tar.gz` binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`; built in an AlmaLinux 8 container by [scripts/build-linux-release.sh](scripts/build-linux-release.sh), and rejected by [scripts/check_glibc.py](scripts/check_glibc.py) if they need a newer glibc than the `libc6` version the `.deb` declares in `Cargo.toml`), generates shell completions and man pages from the built binary with [scripts/release-assets.sh](scripts/release-assets.sh) and ships them in every archive and package, builds `.deb` and `.rpm` packages on Linux, generates `SHA256SUMS`, attests build provenance, and publishes the GitHub Release.
-
-   Optional: to sign and notarize the macOS binaries, add the six `APPLE_*` repository secrets listed in [scripts/macos-sign-notarize.sh](scripts/macos-sign-notarize.sh): a "Developer ID Application" certificate exported as `.p12`, its password and identity name, and an App Store Connect API key for `notarytool`. Without them, the step prints a notice and the binaries stay unsigned; with only some of them, the release fails. Then remove the [macOS quarantine workaround](docs/getting-started.md#macos-blocks-the-downloaded-binary) from the guide.
-
+4. The release workflow verifies the tag, lints, tests, and crate archive, builds `.tar.gz` binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`; built in an AlmaLinux 8 container by [scripts/build-linux-release.sh](scripts/build-linux-release.sh), and rejected by [scripts/check_glibc.py](scripts/check_glibc.py) if they need a newer glibc than the `libc6` version the `.deb` declares in `Cargo.toml`), generates shell completions and man pages from the built binary with [scripts/release-assets.sh](scripts/release-assets.sh) and ships them in every archive and package, builds `.deb` and `.rpm` packages on Linux, signs and notarizes the macOS binaries when [switched on](#sign-and-notarize-the-macos-binaries), generates `SHA256SUMS`, attests build provenance, and publishes the GitHub Release.
 5. For stable tags (no `-` prerelease suffix), it also runs two optional publish jobs when the corresponding repository secrets are configured:
    - `HOMEBREW_TAP_TOKEN` (fine-grained PAT with `Contents: Read and write` and `Pull requests: Read and write` on `NicolasSchuler/homebrew-tap`): renders `Formula/taskvoice.rb` via [scripts/render_homebrew_formula.py](scripts/render_homebrew_formula.py) and opens or updates a pull request against `main`.
    - `CARGO_REGISTRY_TOKEN` (crates.io API token): runs `cargo publish --locked`.
+
+If any job before the GitHub Release fails or is cancelled, nothing is published. [scripts/test_release_conditions.py](scripts/test_release_conditions.py) checks these job conditions in CI.
+
+### Sign and notarize the macOS binaries
+
+Signing is off by default, and the macOS archives are then published unsigned. When it is on, the `macos-sign` job signs and notarizes both macOS binaries on a fresh runner for tag runs only, and no release is published unless Apple accepts them. You need an Apple Developer Program membership.
+
+1. In the repository's **Settings → Environments**, create an environment named `macos-signing`.
+2. Under **Deployment branches and tags**, choose **Selected branches and tags** and add a tag rule `v*`.
+3. Under **Required reviewers**, add yourself.
+4. Add the six environment secrets that [scripts/macos-sign-notarize.sh](scripts/macos-sign-notarize.sh) lists: the "Developer ID Application" certificate with its private key as a base64-encoded `.p12` file, its password and identity name, and an App Store Connect API key for `notarytool` with its key ID and issuer ID. Store them in the environment, not as repository secrets. For example:
+
+   ```bash
+   base64 -i developer-id.p12 | gh secret set APPLE_CERTIFICATE_P12_BASE64 --env macos-signing
+   ```
+
+5. Switch signing on with a repository variable.
+
+   ```bash
+   gh variable set MACOS_SIGNING --body true
+   ```
+
+6. At the next tag, approve the `macos-sign` deployment. If it fails or you reject it, the release stops; fix the cause and re-run the failed jobs.
+7. Once a signed release is out, remove the [macOS quarantine workaround](docs/getting-started.md#macos-blocks-the-downloaded-binary) from the guide.
+
+To switch signing off again, delete the variable or set it to `false`.
 
 ## Re-recording the README demo
 

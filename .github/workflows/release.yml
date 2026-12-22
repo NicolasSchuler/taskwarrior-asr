@@ -90,21 +90,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `release` downloads every `dist-*` artifact. The macOS archives are deliberately
+          # not named `dist-*`: `release` takes either `macos-signed` or `macos-unsigned`,
+          # never both, so unsigned archives cannot slip in next to signed ones.
           - name: macos
             os: macos-latest
             targets: "aarch64-apple-darwin x86_64-apple-darwin"
             rustup_targets: "x86_64-apple-darwin"
             package_linux: false
+            artifact: macos-unsigned
           - name: linux-x86_64
             os: ubuntu-24.04
             targets: "x86_64-unknown-linux-gnu"
             rustup_targets: ""
             package_linux: true
+            artifact: dist-linux-x86_64
           - name: linux-aarch64
             os: ubuntu-24.04-arm
             targets: "aarch64-unknown-linux-gnu"
             rustup_targets: ""
             package_linux: true
+            artifact: dist-linux-aarch64
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -155,20 +161,6 @@ jobs:
         if: matrix.package_linux
         run: python3 scripts/check_glibc.py target/release/taskvoice
 
-      - name: Sign and notarize macOS binaries (skipped without Apple secrets)
-        if: runner.os == 'macOS'
-        env:
-          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: >-
-          bash scripts/macos-sign-notarize.sh
-          target/release/taskvoice
-          target/x86_64-apple-darwin/release/taskvoice
-
       - name: Package release archives
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
@@ -191,7 +183,8 @@ jobs:
             mkdir -p "${stage}"
             cp "${bin_path}" README.md LICENSE config.example.toml "${stage}/"
             cp -R target/assets/completions target/assets/man "${stage}/"
-            tar -czf "dist/${stage}.tar.gz" "${stage}"
+            # No macOS extended attributes or ._ files in the archives.
+            COPYFILE_DISABLE=1 tar --no-xattrs -czf "dist/${stage}.tar.gz" "${stage}"
           done
 
       - name: Install Linux packaging tools
@@ -214,14 +207,77 @@ jobs:
       - name: Upload target artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-${{ matrix.name }}
+          name: ${{ matrix.artifact }}
           path: dist/*
+          if-no-files-found: error
+
+  macos-sign:
+    name: Sign and notarize macOS archives
+    needs: [verify, build]
+    # Opt-in: the repository variable MACOS_SIGNING switches it on once the `macos-signing`
+    # environment holds the Apple secrets (see CONTRIBUTING.md, "Sign and notarize the macOS
+    # binaries"). Only tag runs reach the certificate. A fresh runner that never runs cargo, a
+    # build script or the built binary: it only unpacks the archives, signs and repacks them.
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.MACOS_SIGNING == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    environment: macos-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned macOS archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-unsigned
+          path: unsigned
+
+      - name: Sign, notarize and repack
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work signed
+          for archive in unsigned/*.tar.gz; do
+            tar -xzf "${archive}" -C work
+          done
+          bash scripts/macos-sign-notarize.sh work/*/taskvoice
+          for stage in work/*/; do
+            name="$(basename "${stage}")"
+            COPYFILE_DISABLE=1 tar --no-xattrs -czf "signed/${name}.tar.gz" -C work "${name}"
+          done
+          ls -l signed
+
+      - name: Upload signed macOS archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-signed
+          path: signed/*
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: [verify, build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build, macos-sign]
+    # Explicit results instead of the default success() check, which is also false when an
+    # ancestor job was skipped (`macos-sign` is, unless signing is switched on). Publishes only
+    # when the tests and every build passed and signing either succeeded or is switched off;
+    # a failed, rejected or cancelled signing job stops the release.
+    if: >-
+      ${{ !cancelled()
+          && startsWith(github.ref, 'refs/tags/v')
+          && needs.verify.result == 'success'
+          && needs.build.result == 'success'
+          && (needs.macos-sign.result == 'success'
+              || (vars.MACOS_SIGNING != 'true' && needs.macos-sign.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -233,12 +289,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download build artifacts
+      - name: Download Linux archives and packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
+
+      - name: Download signed macOS archives
+        if: needs.macos-sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-signed
+          path: dist
+
+      - name: Download unsigned macOS archives
+        if: needs.macos-sign.result == 'skipped'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-unsigned
+          path: dist
 
       - name: Generate SHA256SUMS and Homebrew formula
         env:
@@ -298,7 +368,14 @@ jobs:
   homebrew:
     name: Update Homebrew tap
     needs: [verify, release]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && needs.verify.outputs.prerelease == 'false' }}
+    # Explicit results: the default success() check would skip this job whenever signing is
+    # switched off, because `macos-sign`, an ancestor through `release`, is then skipped.
+    if: >-
+      ${{ !cancelled()
+          && startsWith(github.ref, 'refs/tags/v')
+          && needs.verify.result == 'success'
+          && needs.release.result == 'success'
+          && needs.verify.outputs.prerelease == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -394,7 +471,13 @@ jobs:
   crates-io:
     name: Publish to crates.io
     needs: [verify, release]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && needs.verify.outputs.prerelease == 'false' }}
+    # Explicit results, as for `homebrew`.
+    if: >-
+      ${{ !cancelled()
+          && startsWith(github.ref, 'refs/tags/v')
+          && needs.verify.result == 'success'
+          && needs.release.result == 'success'
+          && needs.verify.outputs.prerelease == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

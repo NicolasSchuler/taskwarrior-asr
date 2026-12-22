@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Sign the macOS release binaries with a Developer ID certificate and notarize them, when the
-# Apple secrets are configured. Without them it prints a notice and leaves the binaries as
-# they are (ad-hoc signed by the linker), so releases keep working.
+# Sign macOS release binaries with a Developer ID certificate and notarize them. The release
+# workflow's `macos-sign` job runs it, only when signing is switched on (see CONTRIBUTING.md),
+# on a runner that never ran cargo or the binaries. It fails unless every binary is signed and
+# accepted by Apple, so a switched-on release cannot go out unsigned.
 #
 #   bash scripts/macos-sign-notarize.sh BINARY...
 #
-# Environment, from repository secrets (set all six or none):
+# Environment, from the `macos-signing` environment's secrets (all six are required):
 #   APPLE_CERTIFICATE_P12_BASE64  "Developer ID Application" certificate and private key
 #                                 exported as .p12, base64-encoded
 #   APPLE_CERTIFICATE_PASSWORD    the .p12 export password
@@ -37,14 +38,16 @@ for name in "${required[@]}"; do
     missing+=("${name}")
   fi
 done
-if [[ ${#missing[@]} -eq ${#required[@]} ]]; then
-  echo "::notice::Apple signing secrets are not set; the macOS binaries are not signed or notarized."
-  exit 0
-fi
 if [[ ${#missing[@]} -gt 0 ]]; then
-  echo "::error::Apple signing is only partly configured; missing secrets: ${missing[*]}"
+  echo "::error::Signing is switched on, but these secrets are missing from the macos-signing environment: ${missing[*]}"
   exit 1
 fi
+for binary in "$@"; do
+  if [[ ! -f "${binary}" ]]; then
+    echo "::error::${binary} does not exist"
+    exit 1
+  fi
+done
 
 work="$(mktemp -d)"
 keychain="${work}/signing.keychain-db"
