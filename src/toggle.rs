@@ -1314,6 +1314,14 @@ struct UnstructuredCapture<'a> {
     metrics: RunMetrics,
 }
 
+/// Where a kept capture is, for the log and the notification.
+fn kept_at(failure: &ModelUnavailable) -> String {
+    failure
+        .saved_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
 /// Decision D3 for the hotkey: keep the words for `taskvoice retry` (the in-flight copy at stage
 /// `llm`, or the transcript when there is no copy), log it, record perf and say so in the
 /// notification. Ends with [`ModelUnavailable`], so the worker exits non-zero.
@@ -1352,9 +1360,9 @@ fn keep_unstructured_for_retry(
     log.error(&format!(
         "structuring failed: {} — {}",
         failure.error,
-        match failure.saved_path() {
-            Some(path) => format!("kept for `taskvoice retry` at {}", path.display()),
-            None => "could NOT be kept for retry".to_string(),
+        match &failure.kept {
+            KeptWords::NotKept(why) => format!("could NOT be kept for retry ({why})"),
+            _ => format!("kept for `taskvoice retry` at {}", kept_at(&failure)),
         }
     ));
     record_perf(
@@ -1362,21 +1370,23 @@ fn keep_unstructured_for_retry(
         cfg.behavior.record_metrics,
         &metrics.into_record("llm_error"),
     );
-    let body = match failure.saved_path() {
-        Some(path) => format!(
-            "{}: nothing saved to Taskwarrior. Your words are kept for `taskvoice retry` ({})",
-            failure.error.summary(),
-            path.display()
+    let summary = failure.error.summary();
+    let notice = match &failure.kept {
+        KeptWords::NotKept(why) => WorkerNotice::new(
+            "taskvoice · not saved, NOT kept for retry",
+            format!(
+                "{summary}: nothing saved to Taskwarrior, and your words could NOT be kept for retry ({why})"
+            ),
         ),
-        None => format!(
-            "{}: nothing saved to Taskwarrior, and your words could NOT be kept for retry",
-            failure.error.summary()
+        _ => WorkerNotice::new(
+            "taskvoice · not saved, kept for retry",
+            format!(
+                "{summary}: nothing saved to Taskwarrior. Your words are kept for `taskvoice retry` ({})",
+                kept_at(&failure)
+            ),
         ),
     };
-    (
-        WorkerNotice::new("taskvoice · not saved, kept for retry", body),
-        Err(anyhow::Error::new(failure)),
-    )
+    (notice, Err(anyhow::Error::new(failure)))
 }
 
 /// Move the worker's in-flight capture into `failed/` at `stage` and say where it went, for the
@@ -2705,6 +2715,34 @@ mod tests {
         let log = harness.log();
         assert!(log.contains("ERROR structuring failed"), "{log}");
         assert!(!log.contains("camera-ready"), "{log}");
+    }
+
+    /// The notification must not promise a retry when the words could not be kept, and says where
+    /// the recording still is.
+    #[tokio::test]
+    async fn worker_without_llm_says_so_when_the_capture_cannot_be_kept_for_retry() {
+        let asr = wiremock::MockServer::start().await;
+        let llm = wiremock::MockServer::start().await;
+        mount_transcript(&asr, "email the reviewers about the camera-ready").await;
+        mount(
+            &llm,
+            "/v1/chat/completions",
+            wiremock::ResponseTemplate::new(401),
+        )
+        .await;
+        let harness = WorkerHarness::new(&asr, &llm);
+        // `failed/` cannot be created.
+        fs::write(harness.state().join("failed"), "").unwrap();
+
+        let (notice, result) = harness.run().await;
+        assert!(result.is_err());
+        assert_eq!(notice.title, "taskvoice · not saved, NOT kept for retry");
+        let [in_flight] = harness.in_flight_dirs().try_into().unwrap();
+        for text in [notice.body, harness.log()] {
+            assert!(text.contains("could NOT be kept for retry"), "{text}");
+            assert!(text.contains(&in_flight.display().to_string()), "{text}");
+            assert!(!text.contains("camera-ready"), "{text}");
+        }
     }
 
     #[tokio::test]
