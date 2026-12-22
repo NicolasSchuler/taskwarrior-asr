@@ -8,6 +8,9 @@ use super::ReviewViewState;
 use super::card::CardView;
 use super::form::CardField;
 
+/// The narrowest bar that holds `Enter commit · ? help · Esc cancel`.
+const HELP_KEPT_FROM: usize = 36;
+
 /// What the selected card lets the keys do.
 #[derive(Debug, Clone, Copy, Default)]
 struct CardKeys<'a> {
@@ -35,8 +38,9 @@ impl<'a> CardKeys<'a> {
     }
 }
 
-/// The key bar beneath the cards: Enter (when the batch can be committed) and Esc always, then by
-/// importance the keys that apply to the selected card.
+/// The key bar beneath the cards: Enter (when the batch can be committed) and Esc always, `?`
+/// whenever it fits beside them (from [`HELP_KEPT_FROM`] columns), then by importance the keys
+/// that apply to the selected card.
 pub(super) fn review_key_bar(
     cards: &[CardView<'_>],
     state: &ReviewViewState,
@@ -102,7 +106,13 @@ pub(super) fn review_key_bar(
     if state.allow_rerecord {
         hints.push(KeyHint::new("[r] re-record", 7));
     }
-    hints.push(KeyHint::new("[?] help", 1));
+    // `?` lists every other key, so it outranks the card's own keys wherever it fits.
+    let help = if width >= HELP_KEPT_FROM {
+        ESSENTIAL
+    } else {
+        1
+    };
+    hints.push(KeyHint::new("[?] help", help).or_short("? help"));
     hints.push(KeyHint::new("[Esc] cancel", ESSENTIAL).or_short("Esc cancel"));
     render_key_hints(&hints, width, color)
 }

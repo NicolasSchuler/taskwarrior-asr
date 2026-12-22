@@ -4,7 +4,7 @@ Choose the screen you’re on to find a shortcut or check what happens when you 
 
 [Recording](#recording) · [Processing](#transcribing-and-structuring) · [Review](#review) · [Meeting](#meeting-recording) · [Today](#today) · [Triage](#triage) · [Plain mode](#plain-mode) · [Discarding](#discarding)
 
-A `…` at the end of the key bar means some shortcuts are hidden. Make the terminal wider to see more, or press <kbd>?</kbd> in Review, Today or Triage to list every key. In a very narrow terminal (about 30 columns) the bar keeps only the main action and cancel, written short, such as `Enter commit · Esc cancel`. Long tasks wrap beneath their own text, and Today, Triage and Review keep the selection in view as they wrap. If actions are unavailable, enlarge the window.
+A `…` at the end of the key bar means some shortcuts are hidden. Make the terminal wider to see more, or press <kbd>?</kbd> in Review, Today or Triage to list every key. In a very narrow terminal (about 30 columns) the bar keeps only the main action and cancel, written short, such as `Enter commit · Esc cancel`; Review keeps `? help` between them from about 36 columns. Long tasks wrap beneath their own text, and Today, Triage and Review keep the selection in view as they wrap. If actions are unavailable, enlarge the window.
 
 > In **Review**, <kbd>Enter</kbd> saves every unskipped item, including those outside the visible area. In **Today**, <kbd>d</kbd> completes a task immediately; in Review it only says that the proposed commands are on <kbd>c</kbd>.
 
