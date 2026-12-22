@@ -110,11 +110,7 @@ impl TaskwarriorClient {
 
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr,
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
 
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -149,10 +145,7 @@ impl TaskwarriorClient {
         ];
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
         let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if trimmed.is_empty() {
@@ -215,10 +208,7 @@ impl TaskwarriorClient {
         ];
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -307,10 +297,7 @@ impl TaskwarriorClient {
         args.push("export".to_string());
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         let trimmed = stdout.trim();

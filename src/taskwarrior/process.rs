@@ -319,10 +319,7 @@ impl TaskwarriorClient {
         cmd.arg("--version").env("LC_ALL", "C");
         let output = self.run_with_deadline(&mut cmd, false)?;
         if !output.status.success() {
-            return Err(TaskwarriorError::CommandFailed {
-                code: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
+            return Err(TaskwarriorError::from_failed_output(&output));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
@@ -336,10 +333,7 @@ impl TaskwarriorClient {
         ];
         let out = self.run_raw(&args)?;
         if !out.status.success() {
-            return Err(TaskwarriorError::CommandFailed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
+            return Err(TaskwarriorError::from_failed_output(&out));
         }
         Ok(())
     }

@@ -28,8 +28,13 @@ pub enum TaskwarriorError {
 
     /// `task` exited unsuccessfully, or a task looked up by ID or UUID does not exist (`code` 1
     /// with a "not found" message).
-    #[error("taskwarrior command failed (exit {code:?}): {stderr}")]
+    #[error("taskwarrior command failed ({}): {stderr}", describe_exit_code(*.code))]
     CommandFailed { code: Option<i32>, stderr: String },
+
+    /// `task` was stopped by a signal before it reported a result (reads only; an interrupted
+    /// write is [`Self::UnknownWrite`]).
+    #[error("taskwarrior command was stopped by signal {signal}: {stderr}")]
+    Signaled { signal: i32, stderr: String },
 
     /// A due or wait value is not one of the accepted forms, or names a local time skipped by a
     /// daylight-saving change. Raised before anything is written.
@@ -116,4 +121,42 @@ pub enum TaskwarriorError {
 }
 fn format_history_warnings(warnings: &[String]) -> String {
     warnings.iter().map(|w| format!(" ({w})")).collect()
+}
+
+/// "exit code 4" for a process that exited, "no exit code" otherwise (never Rust's `Some(4)`).
+pub(crate) fn describe_exit_code(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exit code {code}"),
+        None => "no exit code".to_owned(),
+    }
+}
+
+/// "exit code 4" or "stopped by signal 9", for messages about a finished `task` process.
+pub(crate) fn describe_exit_status(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("stopped by signal {signal}");
+        }
+    }
+    describe_exit_code(status.code())
+}
+
+impl TaskwarriorError {
+    /// The error for a `task` process that failed.
+    pub(crate) fn from_failed_output(output: &std::process::Output) -> Self {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = output.status.signal() {
+                return Self::Signaled { signal, stderr };
+            }
+        }
+        Self::CommandFailed {
+            code: output.status.code(),
+            stderr,
+        }
+    }
 }

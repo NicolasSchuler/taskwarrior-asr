@@ -718,7 +718,7 @@ fn undo_handles_unavailable_steps_quoted_notes_same_batch_moves_and_native_proje
 }
 
 // ---------------------------------------------------------------------------------------------
-// Control characters in task text (UX-2).
+// Control characters in task text (UX-2), and exit codes and signals in words (CQ-15, DX-30).
 // ---------------------------------------------------------------------------------------------
 
 fn annotate(target: &str, note: &str) -> StructuredItem {
@@ -752,6 +752,39 @@ fn run(env: &IsolatedEnv, args: &[&str]) -> (i32, String, String) {
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+#[cfg(unix)]
+#[test]
+fn exit_codes_and_signals_are_described_in_words() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let failing = env._tmp.path().join("failing-task");
+    for (script, expected) in [
+        ("echo boom >&2; exit 4", "exit code 4"),
+        ("kill -9 $$", "stopped by signal 9"),
+    ] {
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&failing, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = env
+            .cmd()
+            .env("TASKVOICE_TASK_BIN", &failing)
+            .args(["today", "--plain"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(
+            !stderr.contains("Some(") && !stderr.contains("None"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

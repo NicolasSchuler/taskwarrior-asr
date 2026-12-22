@@ -213,7 +213,10 @@ fn check_step(step: &UndoStep, task: &mut TwTask, inverse: &mut Restoration) -> 
                 return Ok(());
             }
             if &current != after {
-                return Err(conflict(&format!("{field:?} changed after this operation")));
+                return Err(conflict(&format!(
+                    "The {} changed after this operation",
+                    field.label()
+                )));
             }
             field.restore(task, before.clone());
             inverse.fields.push((*field, before.clone()));

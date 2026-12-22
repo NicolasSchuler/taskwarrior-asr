@@ -1,5 +1,6 @@
 //! The native write boundary. A timeout after launch cannot be interpreted as
 //! a rejection. Keep the distinction all the way to recovery.
+use super::error::describe_exit_status;
 use super::{
     TaskwarriorClient, TaskwarriorError as Error, clean_task_text, parse_mutation_receipt,
 };
@@ -23,7 +24,10 @@ impl TaskwarriorClient {
         let receipt = parse_mutation_receipt(&String::from_utf8_lossy(&output.stdout), &stderr);
         if output.status.code().is_none() || receipt != (None, None) {
             return Err(Error::UnknownWrite {
-                reason: "the process stopped without a reliable final status".into(),
+                reason: format!(
+                    "the process stopped without a reliable final status ({})",
+                    describe_exit_status(output.status)
+                ),
             });
         }
         Err(Error::CommandFailed {
@@ -135,7 +139,10 @@ impl Restoration {
                 _ => {
                     return Err(Error::Conflict {
                         uuid: uuid.to_owned(),
-                        reason: format!("Cannot safely restore the recorded {field:?} value"),
+                        reason: format!(
+                            "Cannot safely restore the recorded {} value",
+                            field.label()
+                        ),
                     });
                 }
             };
