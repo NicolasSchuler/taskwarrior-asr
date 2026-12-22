@@ -26,13 +26,13 @@ use crate::domain::{
 };
 use crate::history::{RecordedChange, UndoBatch};
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, format_dated_due_pill, short_id};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, format_due_pill, short_id};
 use crate::tty;
 use crate::ui::input::drain_pending_key_events;
 use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    HelpGroup, PromptLine, RenderEnv, Severity, StatusMessage, TodayView, TriageView, render_help,
+    HelpGroup, HelpOverlay, PromptLine, RenderEnv, StatusMessage, TodayView, TriageView,
     render_today_selection, render_triage_selection, today_viewport_rows,
 };
 use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
@@ -189,17 +189,24 @@ impl ViewAction {
     /// as it started.
     fn report(&self, task: &TwTask, stopped_others: usize, now: DateTime<Local>) -> Report {
         let title = task.description.as_str();
+        let mut late = false;
         let (glyph, phrase) = match self {
             Self::Complete => ("✓", format!("completed {title}")),
             Self::Annotate(_) => ("✎", format!("added a note to {title}")),
             Self::Rename(new) => ("✎", format!("renamed {title} to {new}")),
             Self::Snooze { until } => {
-                let day = format_dated_due_pill(&until.format("%Y-%m-%d").to_string(), now);
-                if task.is_active() {
-                    ("⏸", format!("stopped and deferred until {day}: {title}"))
-                } else {
-                    ("⏸", format!("deferred until {day}: {title}"))
-                }
+                let day = format_due_pill(&until.format("%Y-%m-%d").to_string(), now);
+                let stopped = if task.is_active() { "stopped and " } else { "" };
+                // Hidden while its due date passes: said first, before a narrow line is cut.
+                let missed = task
+                    .due_iso()
+                    .and_then(|due| due.get(..10)?.parse::<NaiveDate>().ok())
+                    .filter(|due| (now.date_naive()..*until).contains(due));
+                late = missed.is_some();
+                let past = missed.map_or_else(String::new, |due| {
+                    format!("past its due date ({}) ", due.format("%a %b %d"))
+                });
+                ("⏸", format!("{stopped}deferred {past}until {day}: {title}"))
             }
             Self::CyclePriority => match next_priority(task.priority.as_deref()) {
                 Some(Priority::H) => ("▲", format!("raised {title} to P:H")),
@@ -217,7 +224,11 @@ impl ViewAction {
             Self::ToggleActive => ("▶", format!("started {title}")),
             Self::Delete => ("✗", format!("deleted {title}")),
         };
-        Report { glyph, phrase }
+        Report {
+            glyph,
+            phrase,
+            late,
+        }
     }
 }
 
@@ -226,20 +237,25 @@ impl ViewAction {
 struct Report {
     glyph: &'static str,
     phrase: String,
+    /// The task's due date passes while it is deferred: the status line is a warning.
+    late: bool,
 }
 
-/// The status line after a `today` / `triage` action: `done` as information, or as a warning
-/// carrying the warnings Taskwarrior reported for the changed task.
-fn action_status(batch: &UndoBatch, done: String) -> StatusMessage {
+/// The status line after a `today` / `triage` action: `report` as information, or as a warning
+/// carrying what Taskwarrior warned about for the changed task.
+fn action_status(batch: &UndoBatch, report: &Report) -> StatusMessage {
     let warnings: Vec<&str> = batch
         .items
         .iter()
         .filter_map(|item| item.warning.as_deref())
         .collect();
-    if warnings.is_empty() {
-        StatusMessage::information(done)
+    let phrase = &report.phrase;
+    if !warnings.is_empty() {
+        StatusMessage::warning(format!("{phrase} ({})", warnings.join("; ")))
+    } else if report.late {
+        StatusMessage::warning(phrase)
     } else {
-        StatusMessage::warning(format!("{done} ({})", warnings.join("; ")))
+        StatusMessage::information(format!("{} {phrase}", report.glyph))
     }
 }
 
@@ -268,6 +284,8 @@ enum Input {
     Quit,
     Previous,
     Next,
+    First,
+    Last,
     /// Triage: leave the task as it is and show the next one (on the last card: finish).
     Keep,
     /// Today: show or hide the selected task's notes and details.
@@ -278,7 +296,7 @@ enum Input {
     Undo,
     ConfirmDelete,
     Change(ViewAction),
-    /// A capital letter that is no key here (every key but `W` is lower case): it does nothing,
+    /// A capital letter that is no key here (only `W` and `G` are): it does nothing,
     /// but the screen says so once, since Caps Lock would otherwise silence every key.
     CapitalLetter,
     Ignore,
@@ -295,7 +313,8 @@ fn is_ctrl_c(key: &KeyEvent) -> bool {
         && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
-/// The keys of both screens (D1): `↑/↓` or `k/j` move, Enter is the main action (details in
+/// The keys of both screens (D1): `↑/↓` or `k/j` move, `g`/`G` or Home/End go to the first and
+/// last task, Enter is the main action (details in
 /// Today, keep in Triage, where `n` keeps too), `Esc`/`q` leave, `?` help, `u` undo, `d` done,
 /// `a` note, `e` edit, `p` priority, `s` start/stop, `w`/`W` wait 7 or 30 days and `x` delete
 /// (after a question). Only movement repeats; everything else needs a fresh press, and a
@@ -310,12 +329,15 @@ fn interpret_key(view: View, key: KeyEvent, can_act: bool) -> Input {
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => return Input::Previous,
         KeyCode::Down | KeyCode::Char('j') => return Input::Next,
+        KeyCode::Home | KeyCode::Char('g') => return Input::First,
+        KeyCode::End | KeyCode::Char('G') => return Input::Last,
         _ if key.kind != KeyEventKind::Press => return Input::Ignore,
         KeyCode::Esc | KeyCode::Char('q') => return Input::Quit,
         KeyCode::Char('?') => return Input::Help,
         KeyCode::Enter if view.is_triage() => return Input::Keep,
         KeyCode::Char('n') if view.is_triage() => return Input::Keep,
         KeyCode::Enter => return Input::Details,
+        // `G` is taken above.
         KeyCode::Char(c) if c.is_ascii_uppercase() && c != 'W' => return Input::CapitalLetter,
         _ if !can_act => return Input::Ignore,
         _ => {}
@@ -344,7 +366,7 @@ fn interpret_key(view: View, key: KeyEvent, can_act: bool) -> Input {
 
 /// The status line after a capital letter, which acts on nothing (letters must not act with Caps
 /// Lock on, where every key arrives in capitals).
-const CAPITAL_LETTER_NOTICE: &str = "Capital letters do nothing here: is Caps Lock on?";
+const CAPITAL_LETTER_NOTICE: &str = "That key does nothing: is Caps Lock on?";
 
 /// What the screen is waiting for besides its normal keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,8 +383,8 @@ enum Mode {
         uuid: String,
         draft: LineEdit,
     },
-    /// The `?` overlay, until the next key.
-    Help,
+    /// The `?` overlay, until a key closes it.
+    Help(HelpOverlay),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,8 +443,8 @@ pub(super) struct Session {
     pub modified: bool,
     warnings: Vec<String>,
     counts: HashMap<Effect, usize>,
-    /// Tasks this screen changed.
-    touched: HashSet<String>,
+    /// How many changes this screen made to each task and did not take back.
+    changed: HashMap<String, usize>,
     /// Triage: open tasks passed over without a change.
     kept: HashSet<String>,
     /// Changes of this screen still in undo history when it closed.
@@ -432,6 +454,19 @@ pub(super) struct Session {
 impl Session {
     fn count(&self, effect: Effect) -> usize {
         self.counts.get(&effect).copied().unwrap_or(0)
+    }
+
+    /// `entry` was undone: neither its effect nor its task counts as changed by it any more.
+    fn took_back(&mut self, entry: &Undoable) {
+        if let Some(n) = self.counts.get_mut(&entry.effect) {
+            *n = n.saturating_sub(1);
+        }
+        if let Some(n) = self.changed.get_mut(&entry.uuid) {
+            *n -= 1;
+            if *n == 0 {
+                self.changed.remove(&entry.uuid);
+            }
+        }
     }
 
     pub fn finish(self, view: View, ui: UiContext) -> io::Result<()> {
@@ -450,7 +485,9 @@ impl Session {
                 .map(|(effect, noun)| format!("{} {noun}", self.count(*effect)))
                 .collect()
         };
+        let nothing_done = self.kept.is_empty() && self.counts.values().all(|&n| n == 0);
         let summary = match view {
+            _ if nothing_done => None,
             View::Triage => {
                 let mut parts = vec![
                     format!("{} done", self.count(Effect::Done)),
@@ -478,7 +515,7 @@ impl Session {
                     (Effect::Renamed, "renamed"),
                     (Effect::Deleted, "deleted"),
                 ]);
-                (!parts.is_empty()).then(|| format!("Today: {}", parts.join(" · ")))
+                Some(format!("Today: {}", parts.join(" · ")))
             }
         };
         if let Some(summary) = summary {
@@ -633,9 +670,10 @@ impl Screen<'_> {
         Ok(self.session)
     }
 
-    fn draw(&self, renderer: &mut InlineRenderer, cols: usize, rows: usize) -> io::Result<()> {
-        if self.mode == Mode::Help {
-            return renderer.render(&self.help(cols));
+    fn draw(&mut self, renderer: &mut InlineRenderer, cols: usize, rows: usize) -> io::Result<()> {
+        let (title, groups) = self.help();
+        if let Mode::Help(overlay) = &mut self.mode {
+            return renderer.render(&overlay.render(title, &groups, (cols, rows), self.ui.color));
         }
         let env = RenderEnv::new(self.ui, cols);
         let label;
@@ -683,19 +721,21 @@ impl Screen<'_> {
         renderer.render_selection(&frame)
     }
 
-    /// The `?` overlay: every key this screen takes, in words short enough to fit a small
-    /// terminal.
-    fn help(&self, width: usize) -> Vec<String> {
+    /// The `?` overlay's title and groups: every key this screen takes, in words short enough to
+    /// fit a small terminal.
+    fn help(&self) -> (&'static str, [HelpGroup<'static>; 3]) {
         let triage = self.view.is_triage();
         let moves = if triage {
             vec![
                 ("Enter, n", "Keep it, show the next"),
                 ("↓ or j", "Next task"),
                 ("↑ or k", "Previous task"),
+                ("g/G", "First or last task"),
             ]
         } else {
             vec![
                 ("↑/↓ k/j", "Select a task"),
+                ("g/G", "First or last task"),
                 ("Enter", "Show or hide details"),
             ]
         };
@@ -714,14 +754,13 @@ impl Screen<'_> {
             ("e", "Edit the title"),
             ("x", "Delete (y confirms)"),
         ];
-        let leave = vec![("u", "Undo this screen's last change"), ("Esc, q", "Leave")];
+        let leave = vec![("u", "Undo the last change"), ("Esc, q", "Leave")];
         let groups = [
             HelpGroup::new("Move", moves),
             HelpGroup::new("Change the task", change),
             HelpGroup::new("Undo or leave", leave),
         ];
-        let title = if triage { "Triage" } else { "Today" };
-        render_help(title, &groups, width, self.ui.color)
+        (if triage { "Triage" } else { "Today" }, groups)
     }
 
     fn position(&self, uuid: &str) -> Option<usize> {
@@ -736,8 +775,13 @@ impl Screen<'_> {
     fn on_key(&mut self, key: KeyEvent, can_act: bool) -> anyhow::Result<bool> {
         match std::mem::replace(&mut self.mode, Mode::Browse) {
             Mode::Browse => {}
-            // Any key closes the overlay; Ctrl+C still leaves.
-            Mode::Help => return Ok(!is_ctrl_c(&key)),
+            Mode::Help(mut overlay) => {
+                // Ctrl+C still leaves.
+                if overlay.key(&key) {
+                    self.mode = Mode::Help(overlay);
+                }
+                return Ok(!is_ctrl_c(&key));
+            }
             Mode::ConfirmDelete { uuid } => {
                 if key.kind != KeyEventKind::Press {
                     self.mode = Mode::ConfirmDelete { uuid };
@@ -791,7 +835,7 @@ impl Screen<'_> {
             Input::CapitalLetter => {
                 self.status = Some(StatusMessage::information(CAPITAL_LETTER_NOTICE));
             }
-            Input::Help => self.mode = Mode::Help,
+            Input::Help => self.mode = Mode::Help(HelpOverlay::default()),
             Input::Previous => {
                 self.status = None;
                 if self.view.is_triage() {
@@ -806,6 +850,15 @@ impl Screen<'_> {
                 if !self.tasks.is_empty() {
                     self.selected = (self.selected + 1) % self.tasks.len();
                 }
+            }
+            Input::First => {
+                self.status = None;
+                self.selected = 0;
+            }
+            // In Triage this passes over cards without keeping them: they were not shown.
+            Input::Last => {
+                self.status = None;
+                self.selected = self.tasks.len().saturating_sub(1);
             }
             Input::Keep if at_end => return Ok(false),
             Input::Keep => self.keep(),
@@ -824,7 +877,7 @@ impl Screen<'_> {
         let Some(task) = self.tasks.get(self.selected) else {
             return;
         };
-        if is_open(task) && !self.session.touched.contains(&task.uuid) {
+        if is_open(task) && !self.session.changed.contains_key(&task.uuid) {
             self.session.kept.insert(task.uuid.clone());
         }
         self.selected += 1;
@@ -920,11 +973,10 @@ impl Screen<'_> {
                 let session = &mut self.session;
                 session.modified = true;
                 *session.counts.entry(effect).or_default() += 1;
-                session.touched.insert(task.uuid.clone());
+                *session.changed.entry(task.uuid.clone()).or_default() += 1;
                 session.kept.remove(&task.uuid);
-                let mut status =
-                    action_status(&batch, format!("{} {}", report.glyph, report.phrase));
-                if status.severity == Severity::Warning {
+                let mut status = action_status(&batch, &report);
+                if batch.items.iter().any(|item| item.warning.is_some()) {
                     session.warnings.push(status.text.clone());
                 }
                 if batch.undo_available() {
@@ -1069,9 +1121,7 @@ impl Screen<'_> {
         self.status = Some(
             match tw.undo_batch(self.writes.state_dir, &entry.batch_id) {
                 Ok(Some(report)) => {
-                    if let Some(n) = self.session.counts.get_mut(&entry.effect) {
-                        *n = n.saturating_sub(1);
-                    }
+                    self.session.took_back(&entry);
                     match report.history_warnings.first() {
                         Some(warning) => {
                             StatusMessage::warning(format!("undone: {} ({warning})", entry.phrase))
@@ -1109,6 +1159,7 @@ impl Screen<'_> {
 mod tests {
     use super::*;
     use crate::history::peek_last_undo_batch;
+    use crate::ui::views::Severity;
     use chrono::Duration as ChronoDuration;
     use std::fs;
 
@@ -1150,7 +1201,13 @@ mod tests {
             let wait = |until| Input::Change(ViewAction::Snooze { until });
             assert_eq!(k(press('w')), wait(in_a_week));
             assert_eq!(k(press('W')), wait(in_a_month));
-            // `K` kept a Triage task in 0.1.1; no capital letter but `W` does anything now, and
+            for c in [press('g'), key(KeyCode::Home)] {
+                assert_eq!(k(c), Input::First, "{view:?}");
+            }
+            for c in [press('G'), key(KeyCode::End)] {
+                assert_eq!(k(c), Input::Last, "{view:?}");
+            }
+            // `K` kept a Triage task in 0.1.1; no other capital letter does anything now, and
             // the screen says why (Caps Lock), also on a selection out of sight.
             for c in ['K', 'J', 'Q', 'D', 'X', 'P', 'S', 'A', 'U'] {
                 assert_eq!(k(press(c)), Input::CapitalLetter, "{view:?} {c}");
@@ -1387,6 +1444,24 @@ mod tests {
             report.phrase,
             "stopped and deferred until Tue Dec 29 · in 7d: Send draft"
         );
+        assert!(!report.late);
+        // The due date passes while the task is hidden; one on the day it comes back does not.
+        let due = |due: &str| TwTask {
+            due: Some(due.into()),
+            ..task.clone()
+        };
+        let week = ViewAction::Snooze {
+            until: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
+        };
+        let missed = week.report(&due("20261225T120000Z"), 0, now);
+        assert!(missed.late);
+        assert_eq!(
+            missed.phrase,
+            "deferred past its due date (Fri Dec 25) until Tue Dec 29 · in 7d: Send draft"
+        );
+        for on_time in ["20261229T120000Z", "20261215T120000Z"] {
+            assert!(!week.report(&due(on_time), 0, now).late, "{on_time}");
+        }
         assert_eq!(
             ViewAction::ToggleActive.report(&task, 2, now).phrase,
             "started Send draft, stopped 2 other tasks"
@@ -1420,12 +1495,14 @@ mod tests {
             finding_tag: "finding".into(),
             items,
         };
-        let clean = action_status(&batch(vec![item(None)]), "deferred".into());
-        assert_eq!(clean, StatusMessage::information("deferred"));
-        let warned = action_status(
-            &batch(vec![item(Some("annotation failed"))]),
-            "deferred".into(),
-        );
+        let report = Report {
+            glyph: "⏸",
+            phrase: "deferred".into(),
+            late: false,
+        };
+        let clean = action_status(&batch(vec![item(None)]), &report);
+        assert_eq!(clean, StatusMessage::information("⏸ deferred"));
+        let warned = action_status(&batch(vec![item(Some("annotation failed"))]), &report);
         assert_eq!(warned.severity, Severity::Warning);
         assert_eq!(warned.text, "deferred (annotation failed)");
     }

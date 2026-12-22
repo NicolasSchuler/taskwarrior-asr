@@ -56,11 +56,11 @@ See [an example of Review](capture.md#the-review-screen) for the item labels and
 | <kbd>p</kbd> | Cycle through H, M, L and no priority (new tasks and updates) |
 | <kbd>u</kbd> | Undo the last change made in Review (a skip, a field, <kbd>t</kbd>, <kbd>g</kbd>, <kbd>p</kbd> or an edit in the editor) |
 | <kbd>m</kbd> | Remember a name or term your last change corrected, such as “Laura” to “LoRA” (offered only then; see [Remember corrected spellings](capture.md#remember-corrected-spellings)) |
-| <kbd>e</kbd> | Edit all items and the transcript in `$VISUAL` or `$EDITOR` (default `vi`) |
+| <kbd>e</kbd> | Edit all items and the transcript in `$VISUAL` or `$EDITOR` (default `vi`), or open a draft with a mistake again |
 | <kbd>v</kbd> | Show the whole transcript when it is longer than the two lines above the items |
 | <kbd>c</kbd> | Show or hide the `task` commands that will run |
 | <kbd>r</kbd> | Re-record (microphone captures only) |
-| <kbd>?</kbd> | List every key; the next key closes the list |
+| <kbd>?</kbd> | List every key; the next key closes the list (in a small window <kbd>↑</kbd>/<kbd>↓</kbd> scroll it) |
 | <kbd>Esc</kbd> or <kbd>q</kbd> | Ask whether to discard, then <kbd>y</kbd> discards ([Discarding](#discarding)) |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard at once |
 
@@ -97,17 +97,18 @@ Dates take the same forms as `taskvoice add --due`: `today`, `tomorrow`, a weekd
 | Key | Action |
 | --- | --- |
 | <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd> | Select a task |
+| <kbd>g</kbd>/<kbd>G</kbd> or <kbd>Home</kbd>/<kbd>End</kbd> | Select the first or last task |
 | <kbd>Enter</kbd> | Show or hide the selected task's notes, tags and dates |
 | <kbd>s</kbd> | Start or stop |
 | <kbd>d</kbd> | Done |
-| <kbd>w</kbd> | Wait 7 days (hide the task until then). An active task is stopped too |
+| <kbd>w</kbd> | Wait 7 days (hide the task until then). An active task is stopped too, and the status line warns when the due date passes meanwhile |
 | <kbd>W</kbd> | Wait 30 days |
 | <kbd>p</kbd> | Cycle through H, M, L and no priority |
 | <kbd>a</kbd> | Type a note: <kbd>Enter</kbd> saves it, <kbd>Esc</kbd> cancels the note and stays in Today |
 | <kbd>e</kbd> | Change the title: <kbd>Enter</kbd> saves it, <kbd>Esc</kbd> keeps the old one |
 | <kbd>x</kbd>, then <kbd>y</kbd> | Delete. Only <kbd>y</kbd> deletes; any other key, <kbd>Esc</kbd> and <kbd>q</kbd> included, keeps the task |
 | <kbd>u</kbd> | Undo this screen's last change, then the one before |
-| <kbd>?</kbd> | List every key; the next key closes the list |
+| <kbd>?</kbd> | List every key; the next key closes the list (in a small window <kbd>↑</kbd>/<kbd>↓</kbd> scroll it) |
 | <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit |
 
 While you type a note or title, the line edits like [a field in Review](#changing-an-item-in-place): <kbd>←</kbd>/<kbd>→</kbd> and <kbd>Home</kbd>/<kbd>End</kbd> (or <kbd>Ctrl</kbd>+<kbd>A</kbd>/<kbd>E</kbd>) move, <kbd>Backspace</kbd> removes a character, <kbd>Ctrl</kbd>+<kbd>W</kbd> a word and <kbd>Ctrl</kbd>+<kbd>U</kbd> everything before the cursor.
@@ -121,6 +122,7 @@ While you type a note or title, the line edits like [a field in Review](#changin
 | <kbd>Enter</kbd> or <kbd>n</kbd> | Keep the task as it is and show the next card |
 | <kbd>↓</kbd> or <kbd>j</kbd> | Show the next card (keeps this one) |
 | <kbd>↑</kbd> or <kbd>k</kbd> | Go back to the previous card |
+| <kbd>g</kbd>/<kbd>G</kbd> or <kbd>Home</kbd>/<kbd>End</kbd> | Go to the first or last card; the ones in between do not count as kept |
 | <kbd>d</kbd> | Done |
 | <kbd>s</kbd> | Start |
 | <kbd>w</kbd> | Wait 7 days |
@@ -129,7 +131,7 @@ While you type a note or title, the line edits like [a field in Review](#changin
 | <kbd>a</kbd>, <kbd>e</kbd> | Type a note, or change the title, as in Today |
 | <kbd>x</kbd>, then <kbd>y</kbd> | Delete. Only <kbd>y</kbd> deletes; any other key keeps the task |
 | <kbd>u</kbd> | Undo this screen's last change, then the one before |
-| <kbd>?</kbd> | List every key; the next key closes the list |
+| <kbd>?</kbd> | List every key; the next key closes the list (in a small window <kbd>↑</kbd>/<kbd>↓</kbd> scroll it) |
 | <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Quit |
 
 After the last card, Triage waits on a closing card: <kbd>Enter</kbd> or <kbd>q</kbd> finishes, <kbd>k</kbd> goes back and <kbd>u</kbd> still undoes. A card you changed stays in the list with its new state.
@@ -140,7 +142,7 @@ After each change the status line names the task and what happened, such as `✓
 
 The selection stays on the task you were reading when the list is reordered or the window is resized. When the task leaves the list, the next one is selected.
 
-Keys are lower case, except <kbd>W</kbd>. Another capital letter does nothing, and the status line asks whether Caps Lock is on.
+Keys are lower case, except <kbd>W</kbd> and <kbd>G</kbd>. Another capital letter does nothing, and the status line asks whether Caps Lock is on.
 
 With [`behavior.single_active`](configuration.md#all-settings) turned on, starting a task stops the other active tasks of the list in the same change, so one undo restarts them.
 

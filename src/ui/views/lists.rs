@@ -458,7 +458,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         color,
     ));
 
-    let status = status_msg.map(|_| lines.len());
+    let status = lines.len()..lines.len() + usize::from(status_msg.is_some());
     if let Some(msg) = status_msg {
         lines.push(fit_status_line(msg, row_width, color));
     }
@@ -563,6 +563,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
     SelectionFrame {
         lines,
         cards,
+        fields: Vec::new(),
         first: win_start,
         selected: selected.unwrap_or(0),
         total: tasks.len(),
@@ -611,7 +612,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
     let position = if index < total {
         format!("· {}/{total}", index + 1)
     } else {
-        format!("· {total}/{total} seen")
+        format!("· {total}/{total}")
     };
     lines.push(view_title(
         ("◆ taskvoice triage", style::amber),
@@ -620,7 +621,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         width,
         color,
     ));
-    let status = status_msg.map(|_| lines.len());
+    let status = lines.len()..lines.len() + usize::from(status_msg.is_some());
     if let Some(msg) = status_msg {
         lines.push(fit_status_line(msg, width, color));
     }
@@ -652,6 +653,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         return SelectionFrame {
             lines,
             cards: std::iter::once(start..end).collect(),
+            fields: Vec::new(),
             first: last,
             selected: last,
             total,
@@ -741,6 +743,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
     SelectionFrame {
         lines,
         cards: std::iter::once(start..end).collect(),
+        fields: Vec::new(),
         first: index,
         selected: index,
         total,

@@ -4,6 +4,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
 use anyhow::bail;
+use chrono::Local;
 use serde_json::json;
 
 use crate::application::workspace::emit_context_warning;
@@ -19,7 +20,7 @@ use crate::domain::{
 use crate::history::UndoBatch;
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::TaskwarriorClient;
+use crate::taskwarrior::{TaskwarriorClient, format_due_pill};
 use crate::text::search::{MatchStrength, SearchQuery, TaskMatch, rank_task_matches};
 use crate::ui::views::{RenderEnv, highlight_matches, render_permanent_receipt};
 use crate::ui::{UiContext, sanitize_display_text, style};
@@ -487,7 +488,7 @@ fn render_done_candidate(
         meta.push(sanitize_display_text(project));
     }
     if let Some(due) = task.due_iso() {
-        meta.push(format!("due {}", due.get(..10).unwrap_or(&due)));
+        meta.push(format!("due:{}", format_due_pill(&due, Local::now())));
     }
     if !meta.is_empty() {
         head.push_str(&style::dim(color, &format!("  · {}", meta.join(" · "))));
@@ -538,8 +539,12 @@ mod tests {
         let matches = rank_task_matches(&tasks, &query);
         assert_eq!(matches[0].strength, MatchStrength::Weak);
 
+        let due = format_due_pill(&tasks[0].due_iso().unwrap(), Local::now());
         let listed = render_done_candidate(&matches[0], &query, false);
-        assert_eq!(listed[0], "  #3  Send manuscript  · paper · due 2099-12-24");
+        assert_eq!(
+            listed[0],
+            format!("  #3  Send manuscript  · paper · due:{due}")
+        );
         assert_eq!(listed[1], "    matched: send · missing: invoice");
 
         let styled = render_done_candidate(&matches[0], &query, true);

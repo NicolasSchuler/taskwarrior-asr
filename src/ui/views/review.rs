@@ -23,6 +23,7 @@ use crate::planning::{BatchPlan, plan_batch};
 use crate::ui::renderer::SelectionFrame;
 use crate::ui::{sanitize_display_text, style};
 use card::{CARD_INDENT, CardBody, badge, body_rows, target_label, title_and_detail};
+use std::ops::Range;
 
 /// The most rows the transcript above the cards takes.
 const TRANSCRIPT_ROWS: usize = 2;
@@ -45,8 +46,6 @@ pub struct ReviewViewState {
     pub confirm_discard: bool,
     /// What becomes of the capture when Review ends without a commit.
     pub leaving: LeavingReview,
-    /// `?` was pressed: the help overlay shows until the next key.
-    pub help_open: bool,
     /// `v` was pressed: the whole transcript shows until the next key.
     pub transcript_open: bool,
     /// The header row drawn by the workflow, when it is not the capture stepper (a meeting keeps
@@ -58,6 +57,8 @@ pub struct ReviewViewState {
     pub warning_hint: Option<String>,
     /// Clipboard text that will be attached to the new tasks (`--clipboard`).
     pub clipboard: Option<String>,
+    /// What the items were proposed from, when that is not the user's words.
+    pub proposed_from: Option<String>,
     /// The selected card's fields are open for editing.
     pub form: Option<FormView>,
     /// A change made in Review can be undone with `u`.
@@ -80,12 +81,12 @@ impl ReviewViewState {
             input: CaptureInput::Microphone,
             confirm_discard: false,
             leaving: LeavingReview::default(),
-            help_open: false,
             transcript_open: false,
             header: None,
             summary: None,
             warning_hint: None,
             clipboard: None,
+            proposed_from: None,
             form: None,
             can_undo: false,
             spelling_offered: false,
@@ -172,8 +173,8 @@ pub fn render_review_frame(
     .lines
 }
 
-/// The rows above the cards: the header, the transcript, clipboard text, and the status line (a
-/// warning, or information when the flag says so; its row index is returned) with how to fix a
+/// The rows above the cards: the header, the transcript or other source, clipboard text, and the status line (a
+/// warning, or information when the flag says so; its rows are returned) with how to fix a
 /// warning.
 fn top_rows(
     transcript: Option<&str>,
@@ -181,7 +182,7 @@ fn top_rows(
     state: &ReviewViewState,
     (warning, informational): (Option<&str>, bool),
     env: RenderEnv,
-) -> (Vec<String>, Option<usize>) {
+) -> (Vec<String>, Range<usize>) {
     let RenderEnv { width, color, .. } = env;
     let mut lines = vec![state.header.clone().unwrap_or_else(|| {
         render_header(PipelineStage::Review, repo_badge, false, state.input, env)
@@ -189,6 +190,11 @@ fn top_rows(
     if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
         let safe_raw = sanitize_display_text(raw.trim());
         lines.extend(quote_rows(&safe_raw, TRANSCRIPT_ROWS, width, color));
+    }
+    if let Some(source) = state.proposed_from.as_deref() {
+        let text = format!("Proposed from: {}", sanitize_display_text(source));
+        let runs = [Run::words(&text, style::muted).gap(0)];
+        lines.extend(flow("  ", &runs, 2, width, color));
     }
     if let Some(clipboard) = state.clipboard.as_deref() {
         let lead = format!("  {} ", style::cyan(color, "⧉ clipboard:"));
@@ -198,7 +204,7 @@ fn top_rows(
         rows.truncate(TRANSCRIPT_ROWS);
         lines.extend(rows);
     }
-    let status = warning.map(|_| lines.len());
+    let mut status = lines.len()..lines.len();
     if let Some(warn) = warning {
         let safe_warn = sanitize_display_text(warn);
         let glyph = if informational {
@@ -206,7 +212,9 @@ fn top_rows(
         } else {
             style::amber(color, "⚠")
         };
-        lines.push(format!("  {glyph} {}", style::muted(color, &safe_warn)));
+        let runs = [Run::words(&safe_warn, style::muted).gap(0)];
+        lines.extend(flow(&format!("  {glyph} "), &runs, 4, width, color));
+        status.end = lines.len();
         if let Some(fix) = state.warning_hint.as_deref() {
             let runs = [Run::words(fix, style::dim).gap(0)];
             lines.extend(flow(
@@ -262,6 +270,7 @@ pub fn render_review_selection(
         ));
     }
     let mut card_rows = Vec::new();
+    let mut form_fields = Vec::new();
     let mut planned_index = win_start
         - cards
             .iter()
@@ -274,14 +283,16 @@ pub fn render_review_selection(
             planned_index += 1;
             planned_index - 1
         });
-        lines.extend(card_lines(
+        let (rows, fields) = card_lines(
             card,
             idx == state.selected,
             plan.as_ref().zip(planned),
             commit_opts,
             state,
             env,
-        ));
+        );
+        lines.extend(rows);
+        form_fields.extend(fields.iter().map(|f| start + f.start..start + f.end));
         card_rows.push(start..lines.len());
         if idx + 1 < win_end {
             lines.push(String::new());
@@ -309,6 +320,7 @@ pub fn render_review_selection(
     SelectionFrame {
         lines,
         cards: card_rows,
+        fields: form_fields,
         first: win_start,
         selected: state.selected,
         total: cards.len(),
@@ -318,7 +330,8 @@ pub fn render_review_selection(
 }
 
 /// The rows of one card: its title row and, unless it is skipped, its open form or its body.
-/// `planned` is the batch plan with this card's index in it.
+/// `planned` is the batch plan with this card's index in it. Also the rows of
+/// each field of the form, up to the focused one (none without a form).
 fn card_lines(
     card: &CardView<'_>,
     selected: bool,
@@ -326,7 +339,7 @@ fn card_lines(
     commit_opts: &CommitOptions,
     state: &ReviewViewState,
     env: RenderEnv,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<Range<usize>>) {
     let RenderEnv {
         now, width, color, ..
     } = env;
@@ -352,18 +365,17 @@ fn card_lines(
     ];
     let mut rows = flow(&lead, &runs, CARD_INDENT, width, color);
     if card.skipped {
-        return rows;
+        return (rows, Vec::new());
     }
+    let mut fields = Vec::new();
     match state.form.as_ref().filter(|_| selected) {
-        Some(form_view) => rows.extend(form::form_rows(
-            form_view,
-            item,
-            card.original,
-            opts,
-            now,
-            width,
-            color,
-        )),
+        Some(form_view) => {
+            let (form, form_fields) =
+                form::form_rows(form_view, item, card.original, opts, now, width, color);
+            let title = rows.len();
+            fields.extend(form_fields.iter().map(|f| title + f.start..title + f.end));
+            rows.extend(form);
+        }
         None => rows.extend(body_rows(
             &CardBody {
                 card,
@@ -378,5 +390,5 @@ fn card_lines(
             color,
         )),
     }
-    rows
+    (rows, fields)
 }

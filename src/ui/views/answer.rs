@@ -1,13 +1,14 @@
 //! `taskvoice ask`: the thinking spinner and the lightly styled Markdown answer.
 
-use super::text::{display_width, fit_width, spinner_glyph};
+use super::text::{Run, display_width, fit_width, flow, spinner_glyph};
 use super::{Progress, RenderEnv};
 use crate::ui::{sanitize_display_text, style};
 
-/// Render the `taskvoice ask` thinking spinner.
+/// Render the `taskvoice ask` thinking spinner, under the `question` unless that is on the screen
+/// already ([`render_spoken_question`]).
 pub fn render_thinking_frame(
     progress: Progress<'_>,
-    question: &str,
+    question: Option<&str>,
     scope: &str,
     env: RenderEnv,
 ) -> Vec<String> {
@@ -24,14 +25,13 @@ pub fn render_thinking_frame(
     } = env;
     let spin = style::cyan(color, spinner_glyph(tick, animations));
     let secs = format!("{:.1}s", elapsed.as_secs_f64());
-    let safe_q = sanitize_display_text(question);
     let safe_model = sanitize_display_text(model);
     let safe_scope = sanitize_display_text(scope);
     let room = width.saturating_sub(2);
-    let q_line = format!(
-        "  {}",
-        style::dim(color, &fit_width(&format!("? {safe_q}"), room))
-    );
+    let question = question.map(|question| {
+        let text = format!("? {}", sanitize_display_text(question));
+        format!("  {}", style::dim(color, &fit_width(&text, room)))
+    });
     // Narrow: the scope goes first, then the model name.
     let querying = format!("Querying {safe_model} · {secs}");
     let scope_badge = format!("[{safe_scope}]");
@@ -52,7 +52,7 @@ pub fn render_thinking_frame(
             )
         )
     };
-    vec![q_line, status]
+    question.into_iter().chain([status]).collect()
 }
 
 /// A `taskvoice ask` answer for the terminal: Markdown lightly styled when `color` is set,
@@ -81,6 +81,14 @@ pub fn render_answer_header(scope: &str) -> String {
         style::cyan(true, "◆ taskvoice ask"),
         style::purple(true, &format!("[{safe_scope}]"))
     )
+}
+
+/// A spoken question as speech-to-text understood it, whole, to stay above its answer.
+pub(crate) fn render_spoken_question(question: &str, env: RenderEnv) -> Vec<String> {
+    let text = sanitize_display_text(question.trim());
+    let lead = format!("  {} ", style::dim(env.color, "?"));
+    let runs = [Run::words(&text, style::dim).gap(0)];
+    flow(&lead, &runs, 4, env.width, env.color)
 }
 
 /// One line of a `taskvoice ask` answer, sanitized, and lightly styled when `color` is set, so

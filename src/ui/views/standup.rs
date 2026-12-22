@@ -4,6 +4,7 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 
 use crate::domain::TwTask;
+use crate::text::count_noun;
 use crate::ui::sanitize_display_text;
 
 /// Why the report starts on the day it does.
@@ -104,9 +105,9 @@ pub fn render_standup_markdown(report: &StandupReport<'_>) -> String {
         WindowReason::Asked => "Since the day asked for",
     };
     out.push(format!(
-        "_{why} · {} done · {} findings · {} active · {} overdue · {} due today · {} blocked_",
+        "_{why} · {} done · {} · {} active · {} overdue · {} due today · {} blocked_",
         done.len(),
-        findings.len(),
+        count_noun(findings.len(), "finding", "findings"),
         active.len(),
         overdue.len(),
         due_today.len(),

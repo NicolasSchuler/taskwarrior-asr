@@ -186,7 +186,7 @@ Here too, if your edit corrected a misheard name or term, press <kbd>m</kbd> to 
 
 The model can change only tasks included in the prompt it received. The same restriction applies to a repaired reply. In the editor you can target any open task in the current Review snapshot. taskvoice resolves a working ID to its UUID before confirmation, so renumbering cannot redirect the action. It checks the task status and project again before writing.
 
-If the draft has an invalid target or another error, Review shows the problem and keeps the draft file so your edits are not lost.
+If the draft has a mistake, such as a missing quote or an invalid target, Review says what is wrong, for syntax with the line and column, and keeps your draft. Press <kbd>e</kbd> again to open that draft and correct it. If you changed cards in between, the corrected draft replaces those changes; <kbd>u</kbd> brings them back. To give a draft up and start again from the cards, save it empty.
 
 ### Re-record
 

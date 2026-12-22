@@ -1,7 +1,7 @@
 //! Review on a terminal: the cards, the keys that change them, the fields opened in place with
 //! Tab, undo with `u`, and the round trip through the editor with `e`.
 
-use super::super::editor::{DraftEntry, edit_items_in_editor};
+use super::super::editor::{DraftEntry, EditorOutcome, KeptDraft, edit_items_in_editor};
 use super::super::workspace::{pin_resolvable_targets, pin_review_targets};
 use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
 use super::fallback::fallback_fix;
@@ -10,6 +10,7 @@ use super::keys::{ReviewKey, is_ctrl_c, review_key};
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
 use crate::capture_commit::CaptureReview;
+use crate::config::display_path;
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
 use crate::planning::plan_batch;
 use crate::shutdown::termination_requested;
@@ -20,7 +21,7 @@ use crate::ui::input::{LastCancelKey, drain_pending_key_events, is_discard_key};
 use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    CaptureInput, CardField, FormView, RenderEnv, ReviewViewState, render_review_help,
+    CaptureInput, CardField, FormView, HelpOverlay, RenderEnv, ReviewViewState, render_review_help,
     render_review_selection, render_transcript_overlay, review_transcript_is_cut,
     review_visible_cards,
 };
@@ -45,6 +46,8 @@ struct Session<'a> {
     request: ReviewRequest<'a>,
     cards: Vec<ReviewCard>,
     view: ReviewViewState,
+    /// The `?` overlay while it is open.
+    help: Option<HelpOverlay>,
     /// A one-line message in the status row, and whether it is information rather than a
     /// warning.
     notice: Option<(String, bool)>,
@@ -58,6 +61,8 @@ struct Session<'a> {
     draft: Option<StructuredItem>,
     /// A spelling the last edit corrected, which `m` remembers.
     spelling: Option<Correction>,
+    /// An editor draft with a mistake in it, which the next `e` opens again.
+    kept_draft: Option<KeptDraft>,
 }
 
 pub(super) fn run(
@@ -75,15 +80,14 @@ pub(super) fn run(
     drain_pending_key_events(ui);
 
     let mut session = Session::new(items, &unresolved, request);
-    let (mut cols, rows) = ui.current_size();
-    session.view.max_visible_cards = Some(review_visible_cards(rows));
+    let mut size = ui.current_size();
     let mut last_cancel_key = LastCancelKey::default();
 
     loop {
         if termination_requested() {
             return Ok(ReviewDecision::Cancel);
         }
-        session.draw(renderer, cols)?;
+        session.draw(renderer, size)?;
 
         while !tty::poll_event(Duration::from_millis(50))? {
             if termination_requested() {
@@ -93,9 +97,7 @@ pub(super) fn run(
         let key = match tty::read_event()? {
             Event::Key(key) => key,
             Event::Resize(new_cols, new_rows) => {
-                let (new_cols, new_rows) = usable_size(new_cols, new_rows);
-                cols = new_cols;
-                session.view.max_visible_cards = Some(review_visible_cards(new_rows));
+                size = usable_size(new_cols, new_rows);
                 continue;
             }
             _ => continue,
@@ -103,12 +105,15 @@ pub(super) fn run(
         if is_ctrl_c(&key) {
             return Ok(ReviewDecision::Cancel);
         }
-        if session.view.help_open || session.view.transcript_open {
-            // An overlay closes on the next key press, which does nothing else.
-            if key.kind == KeyEventKind::Press {
-                session.view.help_open = false;
-                session.view.transcript_open = false;
+        // The key press that closes an overlay does nothing else.
+        if let Some(help) = &mut session.help {
+            if !help.key(&key) {
+                session.help = None;
             }
+            continue;
+        }
+        if session.view.transcript_open {
+            session.view.transcript_open = key.kind != KeyEventKind::Press;
             continue;
         }
         if session.view.form.is_some() {
@@ -138,15 +143,13 @@ pub(super) fn run(
                 *guard = TerminalGuard::enter(ui)?;
                 drain_pending_key_events(ui);
                 // The terminal may have been resized while the editor had it.
-                let (new_cols, new_rows) = ui.current_size();
-                cols = new_cols;
-                session.view.max_visible_cards = Some(review_visible_cards(new_rows));
+                size = ui.current_size();
             }
             ReviewKey::ReRecord if visible => return Ok(ReviewDecision::ReRecord),
             ReviewKey::Discard => return Ok(ReviewDecision::Cancel),
             ReviewKey::AskDiscard => session.view.confirm_discard = true,
             ReviewKey::KeepReviewing => session.view.confirm_discard = false,
-            ReviewKey::Help => session.view.help_open = true,
+            ReviewKey::Help => session.help = Some(HelpOverlay::default()),
             // Keys that act on a card wait until the cards are on screen.
             _ if !visible => {}
             other => session.card_key(other),
@@ -170,6 +173,7 @@ impl<'a> Session<'a> {
             (true, true) => CaptureInput::File,
         };
         view.clipboard = request.extras.clipboard.map(ToString::to_string);
+        view.proposed_from = request.extras.proposed_from.map(ToString::to_string);
         view.leaving = request.extras.leaving;
         let notice = (!unresolved.is_empty()).then(|| {
             (
@@ -185,11 +189,13 @@ impl<'a> Session<'a> {
             request,
             cards,
             view,
+            help: None,
             notice,
             undo: Vec::new(),
             transcript_edited: false,
             draft: None,
             spelling: None,
+            kept_draft: None,
         }
     }
 
@@ -239,8 +245,10 @@ impl<'a> Session<'a> {
         })
     }
 
-    fn draw(&mut self, renderer: &mut InlineRenderer, cols: usize) -> anyhow::Result<()> {
+    fn draw(&mut self, renderer: &mut InlineRenderer, size: (usize, usize)) -> anyhow::Result<()> {
         let ui = self.request.ui;
+        let (cols, rows) = size;
+        self.view.max_visible_cards = Some(review_visible_cards(rows));
         let opts = self.effective_opts();
         self.view.can_undo = !self.undo.is_empty();
         self.view.spelling_offered = self.spelling.is_some();
@@ -280,8 +288,10 @@ impl<'a> Session<'a> {
                 view
             })
             .collect();
-        if self.view.help_open {
-            renderer.render(&render_review_help(&self.view, &card_views, cols, ui.color))?;
+        if let Some(mut help) = self.help.clone() {
+            let lines = render_review_help(&mut help, &self.view, &card_views, size, ui.color);
+            self.help = Some(help);
+            renderer.render(&lines)?;
             return Ok(());
         }
         if self.view.transcript_open
@@ -660,8 +670,8 @@ impl<'a> Session<'a> {
         self.offer_spelling(&before.description, &after);
     }
 
-    /// `e`: every item, its skip mark and the transcript in the editor. Cards that come back
-    /// unchanged keep what Review knew about them.
+    /// `e`: every item, its skip mark and the transcript in the editor, or the draft that could
+    /// not be used last time. Cards that come back unchanged keep what Review knew about them.
     fn edit_in_editor(&mut self) {
         let cfg = self.request.cfg;
         let entries: Vec<DraftEntry> = self
@@ -680,8 +690,13 @@ impl<'a> Session<'a> {
             cfg.behavior.annotate_transcript,
             &cfg.behavior.default_due_time,
             self.request.open_tasks,
+            self.kept_draft.as_ref(),
         ) {
-            Ok(edited) => {
+            Ok(EditorOutcome::Edited {
+                draft: edited,
+                replaces_changes,
+            }) => {
+                self.kept_draft = None;
                 let opts = self.effective_opts();
                 self.remember();
                 let before_transcript = self.transcript.clone();
@@ -716,8 +731,24 @@ impl<'a> Session<'a> {
                         break;
                     }
                 }
+                if replaces_changes {
+                    self.inform(
+                        "Your draft replaced the changes on the cards: u brings them back.",
+                    );
+                }
             }
-            Err(error) => self.warn(format!("Edit error: {error}")),
+            Ok(EditorOutcome::Emptied) => {
+                self.kept_draft = None;
+                self.inform("The draft was empty, so nothing changed.");
+            }
+            Ok(EditorOutcome::Rejected { reason, kept }) => {
+                self.warn(format!(
+                    "Edit error: {reason}. Press e to open your draft again; it is kept at {}",
+                    display_path(&kept.path)
+                ));
+                self.kept_draft = Some(kept);
+            }
+            Err(error) => self.warn(format!("Edit error: {error:#}")),
         }
     }
 }

@@ -11,10 +11,14 @@ use unicode_width::UnicodeWidthStr;
 pub struct SelectionFrame {
     pub(super) lines: Vec<String>,
     pub(super) cards: Vec<Range<usize>>,
+    /// The selected card's open form up to the field being typed in: each field's rows, the last
+    /// with its hint or error. That one shows even when the card does not fit. Empty without a form.
+    pub(super) fields: Vec<Range<usize>>,
     pub(super) first: usize,
     pub(super) selected: usize,
     pub(super) total: usize,
-    pub(super) status: Option<usize>,
+    /// The rows of the status line (a warning wraps onto several); empty without one.
+    pub(super) status: Range<usize>,
     pub(super) enabled: bool,
 }
 
@@ -169,6 +173,27 @@ impl MeasuredFrame {
         }
     }
 
+    /// The lines of `range` in at most `limit` rows, ending in `…` when some are left out.
+    fn push_cut(&self, out: &mut Layout, range: Range<usize>, limit: usize) {
+        let end = out.rows + limit;
+        for index in range.clone() {
+            let left = end - out.rows;
+            if left == 0 {
+                return;
+            }
+            let height = self.heights[index];
+            if index + 1 < range.end && height >= left {
+                // The last row there is room for, with more text after it.
+                let more = format!("{} …", strip_ansi(&self.lines[index]));
+                let emitted = truncated(&more, self.cols, left);
+                out.rows += visual_rows(&emitted, self.cols);
+                out.lines.push(emitted);
+                return;
+            }
+            self.push(out, index, left);
+        }
+    }
+
     fn progress(&self) -> Layout {
         let last = self.lines.len() - 1;
         let footer_rows = self.heights[last].min(self.max_rows.saturating_sub(1).max(1));
@@ -191,7 +216,7 @@ impl MeasuredFrame {
     fn selection(&self, frame: &SelectionFrame, slot: usize) -> Layout {
         // Reserve a position indicator, key bar and one row for any warning or
         // confirmation. Give the selected card first use of the remaining rows.
-        let budget = self.max_rows - 2 - usize::from(frame.status.is_some());
+        let budget = self.max_rows - 2 - usize::from(!frame.status.is_empty());
         let selected = frame.cards[slot].clone();
         let card_rows = self.height(selected.clone());
         let mut spare = budget.saturating_sub(card_rows);
@@ -200,23 +225,23 @@ impl MeasuredFrame {
             selection_visible: true,
             ..Layout::default()
         };
-        let status_rows = frame.status.map_or(0, |i| self.heights[i].min(1 + spare));
+        let status_rows = self.height(frame.status.clone()).min(1 + spare);
         spare -= status_rows.saturating_sub(1);
         if self.heights[0] <= spare {
             self.push(&mut out, 0, spare);
             spare -= self.heights[0];
         }
-        if let Some(i) = frame.status {
-            self.push(&mut out, i, status_rows);
-        }
+        self.push_cut(&mut out, frame.status.clone(), status_rows);
         let position = format!("  {}/{} · …", frame.selected + 1, frame.total);
         out.lines.push(truncated(&position, self.cols, 1));
         out.rows += 1;
 
         let window = self.neighboring_cards(&frame.cards, slot, spare);
-        // Keep the beginning of an exceptionally long task or preview. The final row
-        // always belongs to the controls, even when the selection alone fills the rest.
-        for index in window {
+        // Keep the beginning of an exceptionally long task or preview, but for what a field
+        // being typed in further down needs. The final row always belongs to the controls, even
+        // when the selection alone fills the rest.
+        let left_out = self.above_field(&selected, &frame.fields, self.max_rows - 1 - out.rows);
+        for index in window.filter(|index| !left_out.contains(index)) {
             let remaining = self.max_rows - 1 - out.rows;
             if remaining == 0 {
                 break;
@@ -225,6 +250,31 @@ impl MeasuredFrame {
         }
         self.push(&mut out, self.lines.len() - 1, 1);
         out
+    }
+
+    /// The rows of `card` to leave out so that the last of `fields` shows within `room` rows,
+    /// beneath the card's first row and with as many of the fields before it as fit. Empty when
+    /// it shows anyway.
+    fn above_field(
+        &self,
+        card: &Range<usize>,
+        fields: &[Range<usize>],
+        room: usize,
+    ) -> Range<usize> {
+        let first = card.start + 1;
+        let Some(field) = fields.last() else {
+            return first..first;
+        };
+        if self.height(card.start..field.end) <= room {
+            return first..first;
+        }
+        let room = room.saturating_sub(self.heights[card.start]);
+        let from = fields
+            .iter()
+            .map(|field| field.start)
+            .find(|&from| self.height(from..field.end) <= room)
+            .unwrap_or(field.start);
+        first..from
     }
 
     /// Expand around the selection by whole cards, including their separators.

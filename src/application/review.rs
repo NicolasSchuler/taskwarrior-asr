@@ -76,6 +76,9 @@ pub(crate) struct ReviewExtras<'a> {
     /// `--clipboard`: the clipboard text the new tasks get as a note (already in the commit
     /// options' `source_annotation`), shown above the cards.
     pub(crate) clipboard: Option<&'a str>,
+    /// What the items were proposed from when that is not the user's words, such as `Codex
+    /// session, 2026-12-22 21:19`; shown where the transcript would be.
+    pub(crate) proposed_from: Option<&'a str>,
     /// What becomes of the capture when Review ends without a commit: a saved one stays saved.
     pub(crate) leaving: LeavingReview,
 }

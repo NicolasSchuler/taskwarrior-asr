@@ -26,15 +26,6 @@ pub struct Step<'a> {
     pub state: StepState,
 }
 
-/// The badge after the stages that names where items land, such as `[repo: paper]`.
-#[derive(Debug, Clone, Copy)]
-pub struct StepBadge<'a> {
-    /// What the name is, shown only while there is room (`repo`, `proj`).
-    pub label: &'a str,
-    /// The name itself; sanitized here.
-    pub name: &'a str,
-}
-
 /// How much of the stepper is drawn. [`Fit::shrink`] gives up one piece at a time.
 #[derive(Debug, Clone, Copy)]
 struct Fit {
@@ -47,18 +38,14 @@ struct Fit {
     badge: bool,
 }
 
-/// The stepper for `steps`, then `badge`, in at most `width` columns.
+/// The stepper for `steps`, then a badge naming the `project` items land in (`[proj:paper]`,
+/// sanitized here), in at most `width` columns.
 ///
 /// When the full row is too wide it shrinks in this order: the badge drops its label
 /// (`[paper]`), finished stages become bare check marks, upcoming stages go from the last one
 /// back, finished stages go from the first one on, the badge name is shortened and then dropped.
 /// The active stage always stays.
-pub fn fit_stepper(
-    steps: &[Step<'_>],
-    badge: Option<StepBadge<'_>>,
-    width: usize,
-    color: bool,
-) -> String {
+pub fn fit_stepper(steps: &[Step<'_>], project: Option<&str>, width: usize, color: bool) -> String {
     let count = |wanted: fn(&StepState) -> bool| steps.iter().filter(|s| wanted(&s.state)).count();
     let mut fit = Fit {
         badge_label: true,
@@ -66,13 +53,13 @@ pub fn fit_stepper(
         done_kept: count(|s| matches!(s, StepState::Done)),
         upcoming_kept: count(|s| matches!(s, StepState::Upcoming)),
         name_columns: None,
-        badge: badge.is_some(),
+        badge: project.is_some(),
     };
-    let safe_name = badge.map(|b| sanitize_display_text(b.name));
+    let safe_name = project.map(sanitize_display_text);
     loop {
-        let plain = draw(steps, badge, safe_name.as_deref(), fit, false);
+        let plain = draw(steps, safe_name.as_deref(), fit, false);
         if display_width(&plain) <= width || !fit.shrink(steps, safe_name.as_deref(), width) {
-            return draw(steps, badge, safe_name.as_deref(), fit, color);
+            return draw(steps, safe_name.as_deref(), fit, color);
         }
     }
 }
@@ -90,7 +77,7 @@ impl Fit {
             self.done_kept -= 1;
         } else if self.badge && self.name_columns.is_none() {
             // Whatever is left beside the active stage, the brackets and the gap.
-            let stages = display_width(&draw(steps, None, None, *self, false));
+            let stages = display_width(&draw(steps, None, *self, false));
             let room = width.saturating_sub(stages + 4);
             let whole = name.map_or(0, display_width);
             if room >= 4 && room < whole {
@@ -107,13 +94,7 @@ impl Fit {
     }
 }
 
-fn draw(
-    steps: &[Step<'_>],
-    badge: Option<StepBadge<'_>>,
-    safe_name: Option<&str>,
-    fit: Fit,
-    color: bool,
-) -> String {
+fn draw(steps: &[Step<'_>], safe_name: Option<&str>, fit: Fit, color: bool) -> String {
     let done_total = steps
         .iter()
         .filter(|s| matches!(s.state, StepState::Done))
@@ -145,12 +126,12 @@ fn draw(
         }
     }
     let mut line = parts.join(&style::dim(color, " ▸ "));
-    if let (Some(badge), Some(name), true) = (badge, safe_name, fit.badge) {
+    if let (Some(name), true) = (safe_name, fit.badge) {
         let name = fit
             .name_columns
             .map_or_else(|| name.to_string(), |cols| fit_width(name, cols));
         let text = if fit.badge_label {
-            format!("[{}: {name}]", badge.label)
+            format!("[proj:{name}]")
         } else {
             format!("[{name}]")
         };

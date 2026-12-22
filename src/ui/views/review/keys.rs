@@ -2,7 +2,7 @@
 //! now: no priority for a finding, no project switch for a change to an existing task, no undo
 //! before the first change.
 
-use super::super::help::{HelpGroup, render_help};
+use super::super::help::{HelpGroup, HelpOverlay};
 use super::super::hints::{ESSENTIAL, KeyHint, LeavingReview, render_key_hints};
 use super::ReviewViewState;
 use super::card::CardView;
@@ -117,29 +117,33 @@ pub(super) fn review_key_bar(
     render_key_hints(&hints, width, color)
 }
 
-/// The `?` overlay for Review: every key it takes right now, for the selected card of `cards`.
+/// The `?` overlay for Review: every key it takes right now, for the selected card of `cards`, in
+/// words short enough that a small window holds them in two columns.
 pub fn render_review_help(
+    overlay: &mut HelpOverlay,
     state: &ReviewViewState,
     cards: &[CardView<'_>],
-    width: usize,
+    size: (usize, usize),
     color: bool,
 ) -> Vec<String> {
     let multi = cards.len() > 1;
     let keys = CardKeys::of(cards.get(state.selected));
-    let mut save = vec![("Enter", "Commit the items that are not skipped")];
+    let mut save = vec![(
+        "Enter",
+        if multi {
+            "Commit unskipped items"
+        } else {
+            "Commit the item"
+        },
+    )];
     if state.allow_rerecord {
-        save.push(("r", "Throw the recording away and record again"));
+        save.push(("r", "Record again"));
     }
     let (ask, at_once) = match state.leaving {
-        LeavingReview::Discards => ("Ask whether to discard, then y discards", "Discard at once"),
-        LeavingReview::KeepsInInbox => (
-            "Ask whether to leave; it stays in the inbox",
-            "Leave at once; it stays in the inbox",
-        ),
-        LeavingReview::KeepsSaved => (
-            "Ask whether to leave; the capture stays saved",
-            "Leave at once; the capture stays saved",
-        ),
+        LeavingReview::Discards => ("Discard (y confirms)", "Discard at once"),
+        LeavingReview::KeepsInInbox | LeavingReview::KeepsSaved => {
+            ("Leave, keep it (y confirms)", "Leave at once")
+        }
     };
     save.push(("Esc or q", ask));
     save.push(("Ctrl+C", at_once));
@@ -147,43 +151,38 @@ pub fn render_review_help(
     let mut moving = Vec::new();
     if multi {
         moving.push(("↑/↓ or k/j", "Select an item"));
-        moving.push(("Space or x", "Skip the selected item, or bring it back"));
+        moving.push(("Space or x", "Skip, or bring back"));
     }
 
     let mut change = Vec::new();
     if keys.fields {
-        change.push((
-            "Tab",
-            "Change its fields here: title, dates, priority, project and tags, as its kind allows",
-        ));
+        change.push(("Tab", "Edit its fields here"));
     }
     let merge_help;
     if let Some(label) = keys.merge {
-        merge_help = format!(
-            "{} (instead of a new task, as a note, or keep it separate)",
-            label
-        );
+        // The label is what the next press does: `add to #12`, then `update #12 instead`.
+        let (first, rest) = label.split_at(label.chars().next().map_or(0, char::len_utf8));
+        merge_help = format!("{}{rest}", first.to_uppercase());
         change.push(("a", merge_help.as_str()));
     }
     if keys.priority {
-        change.push(("p", "Cycle the priority: high, medium, low, none"));
+        change.push(("p", "Priority: H, M, L, none"));
     }
     if keys.kind_switch {
-        change.push(("t", "Switch between task and finding"));
-        change.push(("g", "Switch between no project and the current one"));
+        change.push(("t", "Task or finding"));
+        change.push(("g", "No project or this one"));
     }
-    change.push(("u", "Undo the last change made in Review"));
+    change.push(("u", "Undo the last change"));
     if state.spelling_offered {
-        change.push(("m", "Remember the corrected spelling for later captures"));
+        change.push(("m", "Remember the spelling"));
     }
-    change.push(("e", "Edit every item and the transcript in your editor"));
+    change.push(("e", "Open all in your editor"));
 
     let mut show = Vec::new();
     if state.transcript_cut {
-        show.push(("v", "Show the whole transcript"));
+        show.push(("v", "The whole transcript"));
     }
-    show.push(("c", "Show or hide the task commands that will run"));
-    show.push(("?", "This list"));
+    show.push(("c", "The task commands"));
 
     let groups = [
         HelpGroup::new("Save or leave", save),
@@ -196,7 +195,7 @@ pub fn render_review_help(
             },
             change,
         ),
-        HelpGroup::new("Show", show),
+        HelpGroup::new("Show or hide", show),
     ];
-    render_help("Review", &groups, width, color)
+    overlay.render("Review", &groups, size, color)
 }
