@@ -118,6 +118,12 @@ record_metrics = true
             taskrc,
             taskdata,
         };
+        // A store in use, as for anyone who runs taskvoice: Taskwarrior 3 creates its database
+        // on first use, and reads that run side by side while it does may be repeated once,
+        // which would change the counts of `task` calls tests assert.
+        if task_installed() {
+            env.task(&["count"]);
+        }
         // The repository's `.taskvoice.toml` text for models is approved, as after
         // `taskvoice trust`; tests about approval revoke it first.
         let trusted = env.cmd().args(["--yes", "trust"]).output().unwrap();
@@ -217,6 +223,69 @@ exec cat '{}'
     }
 }
 
+/// The calls logged by the stand-ins of [`IsolatedEnv::log_subprocesses`].
+pub struct SubprocessLog {
+    path: PathBuf,
+}
+
+impl SubprocessLog {
+    /// How many times `program` ran since the last [`Self::clear`].
+    pub fn count(&self, program: &str) -> usize {
+        self.calls(program).len()
+    }
+
+    /// The arguments of each call of `program`, oldest first.
+    pub fn calls(&self, program: &str) -> Vec<String> {
+        let prefix = format!("{program} ");
+        fs::read_to_string(&self.path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+            .collect()
+    }
+
+    pub fn clear(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl IsolatedEnv {
+    /// Put logging stand-ins for `programs` (such as `git`, `task` or `tput`) first on the `PATH`
+    /// of `cmd`. Each call appends the program's name and arguments to the returned log, then
+    /// runs the real program found on the current `PATH`. Starts a new, empty log.
+    #[cfg(unix)]
+    pub fn log_subprocesses(&self, cmd: &mut Command, programs: &[&str]) -> SubprocessLog {
+        use std::os::unix::fs::PermissionsExt;
+        let shims = self._tmp.path().join("logging-shims");
+        fs::create_dir_all(&shims).unwrap();
+        let log = self._tmp.path().join("subprocess-calls");
+        for program in programs {
+            let real = Command::new("sh")
+                .args(["-c", &format!("command -v {program}")])
+                .output()
+                .unwrap();
+            let real = String::from_utf8(real.stdout).unwrap();
+            assert!(!real.trim().is_empty(), "{program} is not installed");
+            let shim = shims.join(program);
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\necho \"{program} $*\" >> '{}'\nexec '{}' \"$@\"\n",
+                    log.display(),
+                    real.trim()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", shims.display(), std::env::var("PATH").unwrap());
+        cmd.env("PATH", path);
+        let log = SubprocessLog { path: log };
+        log.clear();
+        log
+    }
+}
+
 /// Where a [`IsolatedEnv::task_rejecting`] stand-in prints its rejection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RejectOn {
@@ -226,8 +295,9 @@ pub enum RejectOn {
 
 impl IsolatedEnv {
     /// A `task` stand-in for `TASKVOICE_TASK_BIN`: it rejects (exit 1, printing `message` on the
-    /// chosen stream) any write whose arguments contain `needle`, and otherwise runs the real
-    /// `task` in this environment's isolated database.
+    /// chosen stream) any write whose arguments, or for `task import` whose JSON on standard
+    /// input, contain `needle`, and otherwise runs the real `task` in this environment's
+    /// isolated database.
     #[cfg(unix)]
     pub fn task_rejecting(&self, needle: &str, message: &str, stream: RejectOn) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -244,7 +314,7 @@ impl IsolatedEnv {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"{message}\"{redirect}; exit 1 ;;\n  esac\ndone\nexec \"{real}\" \"$@\"\n"
+                "#!/bin/sh\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\nfor arg in \"$@\" \"$input\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"{message}\"{redirect}; exit 1 ;;\n  esac\ndone\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | \"{real}\" \"$@\"; exit $?; fi\nexec \"{real}\" \"$@\"\n"
             ),
         )
         .unwrap();

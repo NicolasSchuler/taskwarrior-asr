@@ -119,6 +119,9 @@ pub(super) struct LogFinding {
     pub description: String,
     #[serde(default, deserialize_with = "tags")]
     pub tags: Vec<String>,
+    /// Code references, checked by `context::code_ref` before anything is written.
+    #[serde(default)]
+    pub refs: Vec<String>,
 }
 
 #[derive(Deserialize)]

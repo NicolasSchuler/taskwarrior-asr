@@ -42,7 +42,7 @@ For a new capture, taskvoice picks the **default project** using the first rule 
 | Run one command without a default project | `--no-project` (cannot be combined with `-p`) |
 | Never use the repository as the project | `behavior.auto_detect_repo = false` in your config ([Configuration](configuration.md)) |
 | Make one item global | <kbd>g</kbd> on a task or finding in Review ([Keyboard reference](keys.md)), or `--global` on `add` and `note` |
-| See every project in a listing | `--all` on `today`, `triage`, `findings`, `digest`, `context` and `meeting list` |
+| See every project in a listing | `--all` on `today`, `triage`, `findings`, `digest`, `standup`, `context` and `meeting list` |
 
 `--no-project` disables repository detection and clears the default project. Listings and changes to existing tasks can span **all projects**. An explicit project on a new or saved item still applies, even with `taskvoice retry --no-project`.
 
@@ -123,7 +123,7 @@ What the file can do without approval: choose the project (`project`), add tags 
 - The file is read only while automatic detection is on, so not with `--no-project` or `behavior.auto_detect_repo = false`. When the hotkey falls back to the last repository, that repository's file applies.
 - `sync_markdown` and `meetings_dir` must be relative paths inside the repository. Avoid absolute paths, `..`, anything inside `.git` and symbolic links. `sync_markdown` needs a `.md` or `.markdown` extension.
 - `sync_markdown` updates after task changes only when the active project matches the repository’s project. A coding agent can trigger a refresh too. Undo refreshes only the current repository’s file.
-- `add --global` and `note --global` skip repository tags, Git annotations and Markdown sync. Creating an explicitly global item over MCP also skips sync.
+- `add --global` and `note --global` skip repository tags, Git annotations and Markdown sync. Creating an explicitly global item over MCP also skips sync. Code references you name with `note --ref` are still saved.
 - taskvoice only overwrites a Markdown brief it generated. It refuses to replace other files, including unreadable or non-UTF-8 files.
 - In `meetings_dir`, taskvoice writes each new summary under a new name and only rewrites summaries it wrote.
 - taskvoice warns and ignores unknown keys and rejected paths. If the TOML is invalid, it ignores the whole file.

@@ -85,7 +85,7 @@ The JSON shape depends on the command. Check the exit code and whether stdout is
 | `text`, `record --file`, `retry` (all with `--dry-run`) | The [proposals](#preview-a-capture), with `dry_run: true` |
 | `undo` | The reverted batch with a `reversals` array. The preview places the batch under `batch` and includes `dry_run: true` |
 | `retry --list`, `retry NAME --drop` (or `retry --drop --yes`) | The saved captures with their stage and project, or the dropped capture |
-| `today`, `triage`, `findings`, `status`, `digest`, `context` | The same information as the normal output |
+| `today`, `triage`, `findings`, `status`, `digest`, `standup`, `context` | The same information as the normal output |
 | `perf` | A `summary` and matching `records`, newest first. An empty selection has zero runs and an empty array |
 | `ask` | The question, its scope, the answer as Markdown, and counts of what was sent and what is in scope. `sources` lists the tasks and findings the answer cites (`ref`, `uuid`, `kind`, `description`, and `project`, `due`, `date` and `annotations` when set); `unverified_references`, present only when there are any, lists references that match nothing sent, which the answer marks `(unverified)`. `retrieval` says how the tasks sent were chosen: `everything` (all fitted), `keywords` or `embeddings` ([by meaning](daily-use.md#search-by-meaning)); `retrieval_note`, present only then, says why semantic search set up in `llm.embedding_model` was not used |
 | `doctor` | `all_passed` is true when no check failed. Each entry in `checks` gives its `name`, `status` (`pass`, `warn`, `fail` or `skip`), `detail`, `required` (false for a server you have not set up, the microphone without voice capture, and the optional rows) and `next_steps`: one `{"text", "command"}` per problem, where `command` can be `null` |
@@ -106,7 +106,7 @@ Captures, `add`, `note` and `done` print the batch they committed. Use the field
 | `project` | The batch's default project, or `null` for global. Single items can name their own |
 | `items` | The committed items, in commit order |
 | `items[].kind` | `todo`, `finding`, `complete`, `update`, `annotate`, `start` or `stop` |
-| `items[].id` | The task's working ID at commit time, or `null` for findings or when unknown. IDs change later |
+| `items[].id` | The task's working ID after the commit, as `task list` shows it next, or `null` for findings or when unknown. When the batch completed or deleted a task, Taskwarrior has already renumbered the open tasks (as its next report would), and a closed task keeps the number it had. IDs change later |
 | `items[].uuid` | The task's UUID, or `null` if Taskwarrior did not report one (with an item-level `warning`). Use it to refer to the task later |
 | `items[].description` | The new task's or finding’s text, or for a change, the target task's description |
 | `undo_available` | Whether the entire batch has recorded undo information. If false, inspect the item warnings before taking further action |

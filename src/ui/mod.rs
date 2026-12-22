@@ -117,9 +117,8 @@ impl UiContext {
             plain,
             json,
         );
-        let width = terminal::size()
-            .map(|(w, _)| usize::from(w))
-            .unwrap_or(80)
+        let width = crate::tty::size()
+            .map_or(80, |(w, _)| usize::from(w))
             .max(MIN_COLUMNS);
         Self {
             color: modes.stderr_color,
@@ -140,9 +139,9 @@ impl UiContext {
 
     /// The terminal's current columns and rows (see [`usable_size`]).
     pub fn current_size(&self) -> (usize, usize) {
-        match terminal::size() {
-            Ok((cols, rows)) => usable_size(cols, rows),
-            Err(_) => (self.width.max(MIN_COLUMNS), 24),
+        match crate::tty::size() {
+            Some((cols, rows)) => usable_size(cols, rows),
+            None => (self.width.max(MIN_COLUMNS), 24),
         }
     }
 
@@ -206,7 +205,7 @@ pub(crate) fn reveal_hidden_characters(raw: &str) -> (String, bool) {
     let mut out = String::with_capacity(raw.len());
     let mut hidden = false;
     for c in raw.chars() {
-        if c.is_control() || is_invisible(c) {
+        if c.is_control() || crate::text::is_invisible(c) {
             hidden = true;
             out.extend(c.escape_unicode());
         } else {
@@ -214,33 +213,6 @@ pub(crate) fn reveal_hidden_characters(raw: &str) -> (String, bool) {
         }
     }
     (out, hidden)
-}
-
-/// Characters terminals draw as nothing or that reorder their neighbours: fillers, zero-width
-/// and direction controls, variation selectors other than the usual text and emoji ones, and
-/// tag characters.
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{34f}'
-            | '\u{61c}'
-            | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{2800}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0d}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}'
-    )
 }
 
 /// Query Kitty keyboard enhancement support at most once per process, and only inside Kitty,
@@ -256,25 +228,40 @@ fn cached_keyboard_enhancement_support(ui: UiContext) -> bool {
 }
 
 /// RAII terminal guard that enables raw mode, hides the cursor, and optionally enables
-/// the Kitty keyboard enhancement protocol — guaranteeing restoration on drop.
+/// the Kitty keyboard enhancement protocol and the alternate screen — guaranteeing restoration
+/// on drop.
 pub struct TerminalGuard {
     raw_enabled: bool,
     cursor_hidden: bool,
     keyboard_enhanced: bool,
+    alternate_screen: bool,
 }
 
 impl TerminalGuard {
     pub fn enter(ui: UiContext) -> io::Result<Self> {
+        Self::enter_with(ui, false)
+    }
+
+    /// [`TerminalGuard::enter`] on the terminal's alternate screen, for a view that fills the
+    /// window (Today, Triage): it never scrolls into the scrollback, so a resize cannot leave
+    /// parts of an old frame there, and leaving restores the screen as it was.
+    pub fn enter_full_screen(ui: UiContext) -> io::Result<Self> {
+        Self::enter_with(ui, true)
+    }
+
+    fn enter_with(ui: UiContext, full_screen: bool) -> io::Result<Self> {
         if !ui.is_tty {
             return Ok(Self {
                 raw_enabled: false,
                 cursor_hidden: false,
                 keyboard_enhanced: false,
+                alternate_screen: false,
             });
         }
 
         terminal::enable_raw_mode()?;
         let mut err = io::stderr();
+        let alternate_screen = full_screen && execute!(err, terminal::EnterAlternateScreen).is_ok();
         let cursor_hidden = execute!(err, cursor::Hide).is_ok();
 
         let keyboard_enhanced = if cached_keyboard_enhancement_support(ui) {
@@ -291,6 +278,7 @@ impl TerminalGuard {
             raw_enabled: true,
             cursor_hidden,
             keyboard_enhanced,
+            alternate_screen,
         })
     }
 
@@ -302,12 +290,17 @@ impl TerminalGuard {
             self.keyboard_enhanced = false;
             self.cursor_hidden = false;
             self.raw_enabled = false;
+            self.alternate_screen = false;
             return;
         }
         let mut err = io::stderr();
         if self.keyboard_enhanced {
             let _ = execute!(err, PopKeyboardEnhancementFlags);
             self.keyboard_enhanced = false;
+        }
+        if self.alternate_screen {
+            let _ = execute!(err, terminal::LeaveAlternateScreen);
+            self.alternate_screen = false;
         }
         if self.cursor_hidden {
             let _ = execute!(err, cursor::Show);
@@ -404,6 +397,17 @@ pub mod style {
     /// Primary text: bold in the terminal's default foreground (the name predates that).
     pub fn white_bold(color: bool, text: &str) -> String {
         paint(color, "1;39", text)
+    }
+
+    /// The selected row of a list: reverse video, so the terminal's own foreground and
+    /// background swap and it stands out in every theme.
+    pub fn selected(color: bool, text: &str) -> String {
+        paint(color, "7", text)
+    }
+
+    /// A selected row that is also primary text (an active task): bold and reverse video.
+    pub fn selected_bold(color: bool, text: &str) -> String {
+        paint(color, "1;7", text)
     }
 }
 

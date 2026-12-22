@@ -76,9 +76,7 @@ Selecting an option would preview the result on the card. You could see whether 
 
 ### Pause and resume project work
 
-Before switching projects, you could run `taskvoice pause` and say “The baseline passed. Next, compare the two tokenizer outputs.” On returning to the repository, `taskvoice resume` would show that note beside the task you were working on, related findings and changes since you paused.
-
-The brief would lead with your own next step. [Repository detection](projects.md#how-the-project-is-chosen) would bring back the right note, and you could open the task directly without searching your history or remembering its ID.
+Available now as typed notes: see [Pause and resume a project](daily-use.md#pause-and-resume-a-project). `taskvoice pause "The baseline passed. Next, compare the two tokenizer outputs."` keeps the note with the task you were on, and `taskvoice resume` in the repository shows it with that task's current number, new findings and other changes since you paused. Saying the note instead of typing it is still a proposal.
 
 ### Work from the daily list
 

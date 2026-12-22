@@ -10,6 +10,7 @@ use super::arguments::{
 };
 use super::protocol::ProtocolVersion;
 use super::{DEFAULT_CONTEXT_FINDINGS, DEFAULT_CONTEXT_TODOS, TaskAction};
+use crate::context::code_ref::MAX_CODE_REFS;
 
 /// Whether a tool only reads or also changes tasks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +172,7 @@ pub(super) static TOOLS: &[ToolSpec] = &[
         "Log finding",
         ADDS,
         auto_approve: false,
-        "Save a finding: what was tried, measured, decided or ruled out. The current Git branch and commit are attached when enabled. Saved without review; `taskvoice undo` reverts it.",
+        "Save a finding: what was tried, measured, decided or ruled out. The current Git branch and commit are attached when enabled, and `refs` point it to the code it is about. Saved without review; `taskvoice undo` reverts it.",
         log_finding_input,
         create_output,
         handler!(LogFinding, |s, a| s.tool_log_finding(a)),
@@ -377,6 +378,12 @@ fn log_finding_input() -> Value {
             "cwd": text(CWD),
             "project": text("A project instead of the one `cwd` selects; an empty string saves it without a project."),
             "tags": tag_list("Tags to add besides the finding tag (without `+`)."),
+            "refs": {
+                "type": "array",
+                "items": { "type": "string" },
+                "maxItems": MAX_CODE_REFS,
+                "description": "Code the finding is about: files or folders in the repository, relative to `cwd` or the repository root, each optionally with a line or range (`src/x.rs:42`, `src/x.rs:40-52`). Saved as `ref: PATH:LINE@COMMIT` notes."
+            },
         }),
         &["description"],
     )
@@ -495,6 +502,14 @@ fn task_item() -> Value {
             "priority": nullable("string"),
             "tags": { "type": "array", "items": { "type": "string" } },
             "annotations": { "type": "array", "items": { "type": "string" } },
+            "links": list_of(result(
+                json!({
+                    "tracker": { "type": "string" },
+                    "id": { "type": "string" },
+                    "url": { "type": "string" },
+                }),
+                &["tracker"],
+            )),
         }),
         &["uuid", "description", "tags"],
     )

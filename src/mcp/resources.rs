@@ -11,7 +11,7 @@ use super::McpServer;
 use super::arguments::{GetMeeting, SearchFindings};
 use super::completion::Completer;
 use super::protocol::{INTERNAL_ERROR, INVALID_PARAMS, ProtocolVersion, RpcError};
-use crate::context::{BriefFinding, sanitize_plain_text};
+use crate::context::{BriefFinding, link_markdown, sanitize_plain_text};
 use crate::domain::{TwTask, tw_timestamp_to_local_iso};
 use crate::taskwarrior::{project_matches_scope, short_id};
 
@@ -265,6 +265,9 @@ fn render_task_markdown(task: &TwTask) -> String {
                 .join(" ")
         }),
     );
+    for link in task.issue_links() {
+        field("Issue", Some(link_markdown(&link)));
+    }
     field(
         "Depends on",
         (!task.depends.is_empty()).then(|| {

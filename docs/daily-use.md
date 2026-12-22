@@ -2,7 +2,7 @@
 
 Use these commands to plan your day, finish work and look up what you learned along the way.
 
-[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest)
+[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest) · [Stand-up](#stand-up) · [Pause](#pause-and-resume-a-project)
 
 ## Quick commands, no AI needed
 
@@ -35,6 +35,14 @@ taskvoice note "Editor needs a PDF"
 The receipt says `logged`. This **finding** is stored as a completed task tagged `+finding` by default. It stays out of your open tasks. [Find it again](#search-findings) by searching for `editor`.
 
 Inside a repository, `note` adds a `git: BRANCH@COMMIT` annotation by default. A [global note](projects.md#turn-it-off) skips this annotation. To change the tag or switch off the Git annotation, see `behavior.finding_tag` and `behavior.attach_git_context` in [the settings reference](configuration.md#all-settings).
+
+To point a finding to the code it is about, add `--ref` with a file or folder in the repository, optionally with a line or range. Paths are looked up from the current folder, then from the repository root. Repeat `--ref` for up to 10 references.
+
+```bash
+taskvoice note "Retries hide the rate limit" --ref src/llm/client.rs:40-52
+```
+
+Each reference becomes an annotation such as `ref: src/llm/client.rs:40-52@3f2c1ab`, which `task information` shows as it is. The commit is left out when `behavior.attach_git_context` is off. A path outside the repository (also through a symbolic link), a path that does not exist, and a path with control or invisible characters (also behind a link) are refused, and nothing is saved.
 
 Both `note` and `add` accept `-t` and `--global`. To pass text through a pipe, omit the text argument.
 
@@ -90,9 +98,10 @@ taskvoice today
 
 Today (alias `focus`) shows active tasks first, then overdue tasks, then the rest by urgency. Waiting tasks count toward the total waiting, but stay out of the list.
 
-1. Select a task with <kbd>↑</kbd> or <kbd>↓</kbd>.
+1. Select a task with <kbd>↑</kbd> or <kbd>↓</kbd>. <kbd>Enter</kbd> shows its notes, tags and dates.
 2. Press <kbd>s</kbd> to start or stop it, <kbd>a</kbd> to add a note, <kbd>w</kbd> to wait a week or <kbd>d</kbd> to finish. The selection follows a task if it moves.
-3. Press <kbd>q</kbd> to leave. Changes take effect as you make them.
+3. The status line says what happened, such as `✓ completed Send draft · u undo`. Press <kbd>u</kbd> to take it back.
+4. Press <kbd>q</kbd> to leave. Changes take effect as you make them, and a summary of them stays in the terminal.
 
 ### Revisit neglected tasks
 
@@ -104,9 +113,19 @@ Triage shows one stale task at a time. By default these are open tasks that have
 
 ![Triage shows Fix the tokenizer test, the first of five tasks, with keys to finish, defer, prioritize, keep or drop it.](assets/triage.png)
 
-Press <kbd>k</kbd> to keep the task unchanged, <kbd>p</kbd> to raise its priority, <kbd>w</kbd> or <kbd>W</kbd> to defer it, or <kbd>d</kbd> to complete it. Press <kbd>q</kbd> to leave.
+Press <kbd>n</kbd> or <kbd>Enter</kbd> to keep the task unchanged, <kbd>p</kbd> to change its priority, <kbd>w</kbd> or <kbd>W</kbd> to defer it, or <kbd>d</kbd> to complete it. <kbd>k</kbd> goes back a card. After the last card, press <kbd>Enter</kbd> or <kbd>q</kbd> to leave.
 
-In both screens, <kbd>x</kbd> asks to delete and <kbd>y</kbd> confirms. Each recorded change has its own undo step. If the selection doesn’t fit, enlarge the terminal to enable task actions. Use `--plain` or redirect output for a noninteractive list. See [all keys](keys.md#today).
+Both screens take the same keys, and <kbd>?</kbd> lists them. <kbd>x</kbd> asks to delete and only <kbd>y</kbd> confirms. <kbd>u</kbd> undoes the screen's own last change, never one made elsewhere in the meantime, and each recorded change is also a step for `taskvoice undo`. If the selection doesn’t fit, enlarge the terminal to enable task actions. Use `--plain` or redirect output for a noninteractive list. See [all keys](keys.md#today).
+
+### Issues from GitHub, GitLab, Jira or Linear
+
+If [bugwarrior](https://github.com/GothenburgBitFactory/bugwarrior) turns your issues into Taskwarrior tasks, taskvoice shows the issue each task came from.
+
+1. Let bugwarrior give the issues the project of your repository (its `project_template` option), and run `bugwarrior pull`, by hand or on a schedule.
+2. In `taskvoice today` a linked task shows `↗ acme/repo#12` on its row. <kbd>Enter</kbd> shows the issue's address, which most terminals open with a click. Triage shows it on the card.
+3. `taskvoice context` lists the links under each task, and so do the MCP tools for [coding agents](coding-agents.md#read-project-data).
+
+taskvoice only reads the links bugwarrior stores (`githuburl`, `gitlaburl`, `bitbucketurl`, `jiraid` and `jiraurl`, `linearidentifier` and `linearurl`) and never changes them. An address that is not a plain `http://` or `https://` one is never shown.
 
 ## Search findings
 
@@ -176,7 +195,7 @@ Use `status` to count active, overdue, ready, stale and waiting tasks and check 
 taskvoice status
 ```
 
-For [shell prompts and directory changes](integrations.md), `--oneline` keeps it short. Adding `--cooldown 60m` suppresses repeats for that project for an hour. Together these options also suppress output when nothing is active, overdue, ready or awaiting retry. Cooldowns accept seconds (`30s`), minutes (`60m` or `60`) or hours (`2h`).
+For [shell prompts and directory changes](integrations.md), `--oneline` keeps it short. Adding `--cooldown 60m` suppresses repeats for that project for an hour; a repeat in the same folder returns without running `git` or `task` at all. Together these options also suppress output when nothing is active, overdue, ready or awaiting retry. Cooldowns accept seconds (`30s`), minutes (`60m` or `60`) or hours (`2h`).
 
 To get a Markdown report of completed tasks, findings and counts for the past week, use the default lookback of seven days.
 
@@ -186,9 +205,48 @@ taskvoice digest
 
 Use `--since 30` for the last 30 days. Add `--summarize` to send data to the LLM for a short summary. If that request fails, you still get the report with a warning. Both `status` and `digest` use 14 days for stale tasks regardless of `triage --stale-days`.
 
+### Stand-up
+
+For a daily stand-up, `standup` prints what you completed and the findings you logged since the last working day, then today's active, overdue and due tasks, and the tasks that wait on another open task (`depends`), also one in another project.
+
+```bash
+taskvoice standup
+```
+
+On a Monday it starts on Friday. After a gap, when nothing was done on the last working day, it starts on the last day you completed something, up to 30 days back. `--since 2026-12-14`, `--since yesterday` or `--since 3d` sets the first day yourself. `--json` prints the same sections (`done`, `findings`, `active`, `overdue`, `due_today`, `blocked`), with `since` and why it starts there (`since_reason`). It asks no model.
+
+## Pause and resume a project
+
+Before you switch to other work, write down where you are and what comes next.
+
+```bash
+taskvoice pause "The baseline passed. Next: compare the two tokenizer outputs."
+```
+
+The note belongs to the [current project](projects.md#how-the-project-is-chosen). taskvoice also keeps which tasks were started and the branch and commit. Back in the repository, `resume` shows the note with the task you were on, its current number, and what changed since you paused.
+
+```bash
+taskvoice resume
+```
+
+```text
+Paused 3 days ago in paper · main@3f2c1ab
+  The baseline passed. Next: compare the two tokenizer outputs.
+
+You were on
+  #12 Compare the tokenizer outputs · still started
+
+Since then
+  2 added: Write the related work · Rerun the baseline
+  1 new finding: Batch 64 diverged on fp16
+  4 commits since 3f2c1ab
+```
+
+A new `pause` replaces the project's note, and `resume --clear` deletes it after showing it. To pass the note through a pipe, omit the text. Neither command changes a task. The note stays in your [state directory](privacy.md#what-is-stored-on-your-machine), readable only by you, and nothing but `resume` reads it: not `context`, not coding agents and not your models. With `--json`, both commands print what they show as JSON.
+
 ## Scope and servers
 
-- `--all` covers every project for `today`, `triage`, `findings`, `ask`, `digest`, `context` and `done` queries. [`context` prints a brief for coding agents](coding-agents.md#agents-without-mcp).
+- `--all` covers every project for `today`, `triage`, `findings`, `ask`, `digest`, `standup`, `context` and `done` queries. [`context` prints a brief for coding agents](coding-agents.md#agents-without-mcp).
 - Outside a Git repository, or with `--no-project`, these commands show every project anyway.
 - If taskvoice cannot derive a project from a Git repository name, choose one with `-p PROJECT` or set `project` in `.taskvoice.toml`. Scoped reads and changes to existing tasks require a resolved project or an explicit choice to work across projects.
 - You can use all the commands on this page without a model server except `ask` and `digest --summarize`.

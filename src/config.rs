@@ -677,6 +677,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "behavior.remember_spellings",
         "TASKVOICE_REMEMBER_SPELLINGS",
     ),
+    ("behavior.single_active", "TASKVOICE_SINGLE_ACTIVE"),
     ("meeting.dir", "TASKVOICE_MEETING_DIR"),
     ("meeting.chunk_secs", "TASKVOICE_MEETING_CHUNK_SECS"),
     (
@@ -870,6 +871,10 @@ pub struct BehaviorConfig {
     /// in their project (see [`crate::spellings`]). Nothing is remembered without that command.
     /// Default true. Env: `TASKVOICE_REMEMBER_SPELLINGS`.
     pub remember_spellings: bool,
+    /// Starting a task in Today or Triage stops the other active tasks of the same list in the
+    /// same change, so one task at a time is active. Off by default: then several tasks can be
+    /// active at once. Env: `TASKVOICE_SINGLE_ACTIVE`.
+    pub single_active: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -884,6 +889,7 @@ impl Default for BehaviorConfig {
             attach_git_context: true,
             inbox_tag: None,
             remember_spellings: true,
+            single_active: false,
         }
     }
 }
@@ -1187,6 +1193,7 @@ impl Config {
                 attach_git_context: false,
                 inbox_tag: Some("inbox".into()),
                 remember_spellings: false,
+                single_active: true,
             },
             meeting: MeetingConfig {
                 dir: Some("~/meetings".into()),
@@ -1401,6 +1408,9 @@ impl Config {
         }
         if let Some(v) = read_env(lookup, w, "TASKVOICE_REMEMBER_SPELLINGS", BOOL, parse_bool) {
             self.behavior.remember_spellings = v;
+        }
+        if let Some(v) = read_env(lookup, w, "TASKVOICE_SINGLE_ACTIVE", BOOL, parse_bool) {
+            self.behavior.single_active = v;
         }
         if let Some(v) = env_lookup("TASKVOICE_INBOX_TAG") {
             let trimmed = v.trim();
@@ -2415,6 +2425,10 @@ mod tests {
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.behavior.default_due_time, "23:59:59");
         assert_eq!(loaded.behavior.finding_tag, "note");
+        assert!(
+            !loaded.behavior.single_active,
+            "one active task at a time is opt-in"
+        );
     }
 
     #[test]

@@ -49,6 +49,37 @@ impl TaskwarriorClient {
         Ok(tasks)
     }
 
+    /// The started tasks of `project` (and its subprojects).
+    pub(crate) fn export_active(&self, project: &str) -> Result<Vec<TwTask>, TaskwarriorError> {
+        self.export_tasks_filtered(Some(project), Some("pending"), None, Some("+ACTIVE"))
+    }
+
+    /// Every task of `project` (and its subprojects), deleted ones included, that was added or
+    /// changed at or after `since`, in the order Taskwarrior lists them. As in
+    /// [`Self::export_completed_since`], Taskwarrior's filter starts a day early and the exact
+    /// cutoff is applied here.
+    pub(crate) fn export_changed_since(
+        &self,
+        project: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TwTask>, TaskwarriorError> {
+        let prefilter = since
+            .checked_sub_days(chrono::Days::new(1))
+            .map(|from| from.timestamp())
+            .filter(|seconds| *seconds >= 1_000_000_000)
+            .map(|seconds| format!("(modified.after:{seconds} or entry.after:{seconds})"));
+        let mut tasks =
+            self.export_tasks_filtered(Some(project), None, None, prefilter.as_deref())?;
+        let cutoff = since.format(TW_UTC_FORMAT).to_string();
+        tasks.retain(|t| {
+            [&t.modified, &t.entry, &t.end]
+                .into_iter()
+                .flatten()
+                .any(|at| at.as_str() >= cutoff.as_str())
+        });
+        Ok(tasks)
+    }
+
     /// [`Self::export_tasks`] with an extra raw Taskwarrior filter expression (one argument).
     pub(super) fn export_tasks_filtered(
         &self,
@@ -215,6 +246,51 @@ impl TaskwarriorClient {
         Ok(tasks)
     }
 
+    /// [`Self::export_open_tasks`] and the task `uuid` (whatever its status or project) from one
+    /// `task export`: for a screen that reloads its list right after changing that task.
+    pub(crate) fn export_open_tasks_and(
+        &self,
+        project: Option<&str>,
+        uuid: &str,
+    ) -> Result<(Vec<TwTask>, Option<TwTask>), TaskwarriorError> {
+        let uuid = validate_task_identifier(uuid)?;
+        let scope = match project.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(raw) => Some(
+                sanitize_project(raw).ok_or_else(|| InputError::InvalidFilter {
+                    field: "project",
+                    raw: raw.to_string(),
+                })?,
+            ),
+            None => None,
+        };
+        let open = "( status:pending or status:waiting )";
+        let filter = match &scope {
+            Some(p) => format!("( project:{p} and {open} ) or uuid:{uuid}"),
+            None => format!("{open} or uuid:{uuid}"),
+        };
+        let rows = self.export_tasks_filtered(None, None, None, Some(&filter))?;
+        let mut target = None;
+        let mut seen = HashSet::with_capacity(rows.len());
+        let mut tasks = Vec::with_capacity(rows.len());
+        for task in rows {
+            if !seen.insert(task.uuid.to_ascii_lowercase()) {
+                continue;
+            }
+            if task.uuid.eq_ignore_ascii_case(&uuid) {
+                target = Some(task.clone());
+            }
+            let open = matches!(task.status.as_str(), "pending" | "waiting");
+            if open
+                && scope
+                    .as_deref()
+                    .is_none_or(|scope| project_matches_scope(task.project.as_deref(), scope))
+            {
+                tasks.push(task);
+            }
+        }
+        Ok((tasks, target))
+    }
+
     /// Summarize pending/active/overdue/waiting/stale counts grouped by project across all projects.
     pub(crate) fn project_summaries(&self) -> Result<Vec<ProjectSummaryRow>, TaskwarriorError> {
         let tasks = self.export_open_tasks(None)?;
@@ -267,15 +343,35 @@ impl TaskwarriorClient {
         &self,
         uuids: &[String],
     ) -> Result<HashMap<String, ExportedTask>, TaskwarriorError> {
+        self.export_uuids(uuids, false)
+    }
+
+    /// [`Self::fetch_by_uuids`], letting Taskwarrior collect garbage first as its next report
+    /// would (the user's `gc` setting applies): after tasks were closed, the working IDs are then
+    /// the ones `task list` shows next, not numbers that change with the next report.
+    pub(crate) fn fetch_by_uuids_settled(
+        &self,
+        uuids: &[String],
+    ) -> Result<HashMap<String, ExportedTask>, TaskwarriorError> {
+        self.export_uuids(uuids, true)
+    }
+
+    fn export_uuids(
+        &self,
+        uuids: &[String],
+        settle_ids: bool,
+    ) -> Result<HashMap<String, ExportedTask>, TaskwarriorError> {
         if uuids.is_empty() {
             return Ok(HashMap::new());
         }
         let mut args = vec![
             "rc.verbose=nothing".to_string(),
             "rc.json.array=on".to_string(),
-            "rc.gc=0".to_string(),
             "rc.recurrence=no".to_string(),
         ];
+        if !settle_ids {
+            args.push("rc.gc=0".to_string());
+        }
         for uuid in uuids {
             args.push(validate_task_identifier(uuid)?);
         }
@@ -294,5 +390,20 @@ impl TaskwarriorClient {
             .into_iter()
             .map(|task| (task.task.uuid.to_ascii_lowercase(), task))
             .collect())
+    }
+}
+
+/// The result of a read that ran beside others: when Taskwarrior ran and failed, the read runs
+/// once more, alone. Two `task` processes that open a store that does not exist yet race to
+/// create it, and Taskwarrior 3 then fails one of them ("attempt to write a readonly
+/// database"); any other such failure simply happens again. A missing binary, a timeout or a
+/// cancellation is returned at once. Call it after the other reads have finished.
+pub(crate) fn retry_alone<T>(
+    first: Result<T, TaskwarriorError>,
+    read: impl FnOnce() -> Result<T, TaskwarriorError>,
+) -> Result<T, TaskwarriorError> {
+    match first {
+        Err(TaskwarriorError::CommandFailed { .. }) => read(),
+        other => other,
     }
 }

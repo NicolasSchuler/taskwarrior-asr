@@ -75,6 +75,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `behavior.notify` | Turn desktop notifications off |
 | `ui.plain` | Always run as with `--plain`: no animations or color, and Review as lines of text with prompts ([Plain mode](keys.md#plain-mode)). `init`, `config` and `trust` run before the file is read, so they still need `--plain` |
 | `behavior.remember_spellings` | Stop sending the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add`, without deleting them |
+| `behavior.single_active` | Keep one task active at a time: starting a task in [Today or Triage](keys.md#today) stops the others of the list in the same change (off by default) |
 | `meeting.dir` | Save meeting summaries in a folder of your choice |
 
 ## Warnings and errors

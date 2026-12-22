@@ -1,9 +1,9 @@
 //! Pure rendering of the terminal views: the capture pipeline frames (recording,
 //! transcription, structuring, Review), receipts, `ask` answers, the `today`/`triage`/`findings`
-//! views and the `digest` report, plus the pieces other screens share: the stage stepper, the
-//! key-hint bar and rows that wrap beneath their own text. Meeting mode and `doctor` draw their
-//! own screens in `meeting::presentation` and `doctor::presentation`, as `perf::presentation`
-//! does for timings.
+//! views and the `digest` and `standup` reports, plus the pieces other screens share: the stage
+//! stepper, the key-hint bar and rows that wrap beneath their own text. Meeting mode and
+//! `doctor` draw their own screens in `meeting::presentation` and `doctor::presentation`, as
+//! `perf::presentation` does for timings.
 //!
 //! Functions here only build lines of text from their arguments; they do not read input, run
 //! Taskwarrior or write to a stream, which is what keeps them unit-testable. Every piece of text
@@ -20,6 +20,7 @@ mod help;
 mod hints;
 mod lists;
 mod review;
+mod standup;
 mod stepper;
 #[cfg(test)]
 mod tests;
@@ -34,16 +35,20 @@ pub use capture::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
+pub use help::{HelpGroup, render_help};
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
 pub use lists::{
-    DigestReport, Severity, StatusMessage, TodayView, render_digest_markdown,
-    render_findings_table, render_today_frame, render_today_selection, render_triage_selection,
-    today_viewport_rows,
+    DigestReport, PromptLine, Severity, StatusMessage, TodayView, TriageView,
+    render_digest_markdown, render_findings_table, render_today_frame, render_today_selection,
+    render_triage_selection, today_viewport_rows,
 };
 pub use review::{
     CardField, CardView, FormView, ReviewTargetInfo, ReviewViewState, kind_label, plain_item_line,
     render_review_help, render_review_selection, render_transcript_overlay,
     review_transcript_is_cut, review_visible_cards,
+};
+pub use standup::{
+    BlockedTask, StandupReport, StandupWindow, WindowReason, render_standup_markdown,
 };
 pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
 pub(crate) use text::{

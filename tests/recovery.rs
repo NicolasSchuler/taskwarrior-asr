@@ -317,7 +317,7 @@ fn killing_retry_after_a_native_add_cannot_duplicate_it() {
         &script,
         r#"#!/bin/sh
 for arg in "$@"; do
-    if [ "$arg" = add ]; then
+    if [ "$arg" = import ]; then
         task "$@" || exit 1
         touch "$TASKVOICE_STATE_DIR/added"
         n=0

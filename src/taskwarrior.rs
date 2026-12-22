@@ -5,6 +5,7 @@ mod arguments;
 mod error;
 mod export;
 mod fields;
+mod import;
 mod process;
 mod queries;
 mod writes;
@@ -16,6 +17,7 @@ pub use error::TaskwarriorError;
 pub use export::*;
 pub use fields::*;
 pub use process::*;
+pub(crate) use queries::retry_alone;
 
 #[cfg(test)]
 use std::{

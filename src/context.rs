@@ -15,6 +15,7 @@
 //! project never writes that project's tasks into this repository's `sync_markdown` file.
 
 mod brief;
+pub(crate) mod code_ref;
 mod git_cache;
 mod trust;
 pub use brief::*;
@@ -37,7 +38,7 @@ use crate::config::{
 };
 use crate::domain::{sanitize_project, sanitize_tag};
 use crate::spellings;
-use crate::state::{ensure_private_dir, write_private_file_atomic};
+use crate::state::{Durability, FileAccess, ensure_private_dir, write_file_atomic_with};
 use crate::taskwarrior::output_with_deadline;
 
 /// The per-repository settings file at the root of a Git repository.
@@ -163,8 +164,97 @@ pub struct GitMetadata {
     pub toplevel: PathBuf,
     /// Main repository name derived from `--git-common-dir` so worktrees share one project.
     pub common_repo_name: Option<String>,
-    /// Short provenance string like `main@a1b2c3d` (None in an unborn repo with no commits).
-    pub branch_sha: Option<String>,
+    /// The branch, and the commit once asked for (see [`GitRef`]).
+    #[serde(skip)]
+    pub git_ref: GitRef,
+}
+
+/// The Git reference a finding is annotated with: `branch@short-sha`, or either part alone (a
+/// detached `HEAD` has no branch, an unborn branch no commit). The branch comes with the
+/// repository lookup; the short SHA takes one more `git rev-parse`, so it runs only when
+/// [`Self::resolve`] is first called (when a finding is written), and then once for all clones.
+#[derive(Debug, Clone, Default)]
+pub struct GitRef {
+    branch: Option<String>,
+    /// The repository whose `HEAD` to abbreviate; `None` without a commit to name.
+    root: Option<PathBuf>,
+    sha: std::sync::Arc<std::sync::OnceLock<Option<String>>>,
+}
+
+impl GitRef {
+    /// The checked-out branch; `None` for a detached `HEAD` or outside a repository.
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    /// `branch@short-sha` (or either part alone), running `git rev-parse --short HEAD` the first
+    /// time it is needed.
+    pub fn resolve(&self) -> Option<String> {
+        match (self.branch.as_deref(), self.commit()) {
+            (Some(branch), Some(sha)) => Some(format!("{branch}@{sha}")),
+            (None, Some(sha)) => Some(sha.to_owned()),
+            (Some(branch), None) => Some(branch.to_owned()),
+            (None, None) => None,
+        }
+    }
+
+    /// The abbreviated commit `HEAD` names, running `git rev-parse --short HEAD` the first time
+    /// it is needed; `None` outside a repository or before its first commit.
+    pub fn commit(&self) -> Option<&str> {
+        self.sha
+            .get_or_init(|| self.root.as_deref().and_then(short_head_sha))
+            .as_deref()
+    }
+
+    /// A reference already resolved to `branch@sha` (or either part alone), for tests.
+    #[cfg(test)]
+    pub(crate) fn known(reference: &str) -> Self {
+        let (branch, sha) = match reference.rsplit_once('@') {
+            Some((branch, sha)) => (Some(branch.to_owned()), Some(sha.to_owned())),
+            None => (None, Some(reference.to_owned())),
+        };
+        Self {
+            branch,
+            root: None,
+            sha: std::sync::Arc::new(std::sync::OnceLock::from(sha)),
+        }
+    }
+}
+
+/// The abbreviated commit `HEAD` names in the repository at `root`, if it has one.
+fn short_head_sha(root: &Path) -> Option<String> {
+    output_with_deadline(
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--short", "HEAD"])
+            .env("LC_ALL", "C"),
+        GIT_METADATA_TIMEOUT,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+/// How many commits `HEAD` has that `commit` (an abbreviated or full hexadecimal name) does not,
+/// in the repository at `root`; `None` when Git cannot tell (an unknown commit, say).
+pub(crate) fn commits_since(root: &Path, commit: &str) -> Option<u64> {
+    // A saved name that is not hexadecimal must not reach Git as an option or a revision range.
+    if !(4..=40).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    output_with_deadline(
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-list", "--count", &format!("{commit}..HEAD")])
+            .env("LC_ALL", "C"),
+        GIT_METADATA_TIMEOUT,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
 }
 
 /// The context one command runs in; produced by [`resolve_context`].
@@ -201,8 +291,9 @@ pub struct ResolvedContext {
     pub sync_markdown: Option<PathBuf>,
     /// Absolute `meetings_dir` path, already confined to the repository.
     pub meetings_dir: Option<PathBuf>,
-    /// `branch@short-sha` (or either part alone) of the repository, for finding annotations.
-    pub git_ref: Option<String>,
+    /// The repository's branch and (on demand) commit, for finding annotations.
+    #[serde(skip)]
+    pub git_ref: GitRef,
     /// First problem found while resolving (bad `.taskvoice.toml`, rejected path, unusable
     /// repository name), for the caller to show.
     pub config_warning: Option<String>,
@@ -259,11 +350,13 @@ impl ResolvedContext {
 pub struct LastRepoRecord {
     pub repo_root: PathBuf,
     pub project: Option<String>,
+    /// When this repository and project were recorded; not renewed while they stay the same.
     pub updated_at: DateTime<Utc>,
 }
 
-/// Detect the Git root, the common repository name shared by all worktrees, and `branch@short-sha`.
-/// Runs `git rev-parse` twice (once for root, common dir and branch, once for the short SHA).
+/// Detect the Git root, the common repository name shared by all worktrees, and the branch.
+/// Runs `git rev-parse` once (twice in a repository without a commit); the short SHA is read
+/// only when a finding needs it ([`GitRef::resolve`]).
 pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
     let output = output_with_deadline(
         Command::new("git")
@@ -308,7 +401,7 @@ pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
         return Some(GitMetadata {
             toplevel,
             common_repo_name,
-            branch_sha: None,
+            git_ref: GitRef::default(),
         });
     }
 
@@ -323,33 +416,22 @@ pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
         .get(1)
         .and_then(|c| resolve_common_repo_name(cwd, &toplevel, c))
         .or_else(|| path_basename(&toplevel));
-    let branch = lines.get(2).copied().filter(|b| !b.is_empty());
-
-    // Short SHA when HEAD resolves to a commit; absent in an unborn repository.
-    let sha = output_with_deadline(
-        Command::new("git")
-            .arg("-C")
-            .arg(&toplevel)
-            .args(["rev-parse", "--short", "HEAD"])
-            .env("LC_ALL", "C"),
-        GIT_METADATA_TIMEOUT,
-    )
-    .ok()
-    .filter(|o| o.status.success())
-    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    .filter(|s| !s.is_empty());
-
-    let branch_sha = match (branch, sha) {
-        (Some(b), Some(s)) if b != "HEAD" => Some(format!("{b}@{s}")),
-        (_, Some(s)) => Some(s),
-        (Some(b), None) if b != "HEAD" => Some(b.to_string()),
-        _ => None,
+    // `HEAD` itself for a detached `HEAD`.
+    let branch = lines
+        .get(2)
+        .copied()
+        .filter(|b| !b.is_empty() && *b != "HEAD");
+    // `--abbrev-ref HEAD` succeeded, so `HEAD` names a commit.
+    let git_ref = GitRef {
+        branch: branch.map(str::to_owned),
+        root: Some(toplevel.clone()),
+        sha: Default::default(),
     };
 
     Some(GitMetadata {
         toplevel,
         common_repo_name,
-        branch_sha,
+        git_ref,
     })
 }
 
@@ -378,7 +460,17 @@ fn path_basename(p: &Path) -> Option<String> {
 }
 
 /// Persist the last active repository so global hotkeys (`taskvoice toggle`) inherit scope.
+/// Nothing is written when `last_repo` already names this repository and project. A power cut
+/// may bring back the previous record ([`Durability::Crash`]): the next capture writes it again.
 pub fn write_last_repo(state_dir: &Path, repo_root: &Path, project: Option<&str>) {
+    let target = state_dir.join("last_repo");
+    if let Ok(raw) = fs::read_to_string(&target)
+        && let Ok(current) = serde_json::from_str::<LastRepoRecord>(raw.trim())
+        && current.repo_root == repo_root
+        && current.project.as_deref() == project
+    {
+        return;
+    }
     let record = LastRepoRecord {
         repo_root: repo_root.to_path_buf(),
         project: project.map(ToString::to_string),
@@ -387,9 +479,13 @@ pub fn write_last_repo(state_dir: &Path, repo_root: &Path, project: Option<&str>
     let Ok(serialized) = serde_json::to_string_pretty(&record) else {
         return;
     };
-    let target = state_dir.join("last_repo");
     let _ = ensure_private_dir(state_dir);
-    let _ = write_private_file_atomic(&target, serialized.as_bytes(), true);
+    let _ = write_file_atomic_with(
+        &target,
+        serialized.as_bytes(),
+        FileAccess::Private,
+        Durability::Crash,
+    );
 }
 
 /// Read the last active repository from `last_repo` in the state directory: either a JSON
@@ -667,7 +763,7 @@ pub(crate) fn resolve_context_using(
             Some(meta.toplevel),
             false,
             None,
-            meta.branch_sha,
+            meta.git_ref,
             meta.common_repo_name,
         ),
         None if cfg.behavior.auto_detect_repo && use_last_repo_fallback => {
@@ -675,13 +771,13 @@ pub(crate) fn resolve_context_using(
                 Some(last) => {
                     let meta = git(&last.repo_root);
                     let common = meta.as_ref().and_then(|m| m.common_repo_name.clone());
-                    let gref = meta.and_then(|m| m.branch_sha);
+                    let gref = meta.map(|m| m.git_ref).unwrap_or_default();
                     (Some(last.repo_root), true, last.project, gref, common)
                 }
-                None => (None, false, None, None, None),
+                None => (None, false, None, GitRef::default(), None),
             }
         }
-        None => (None, false, None, None, None),
+        None => (None, false, None, GitRef::default(), None),
     };
 
     let (repo_cfg_opt, mut warning) = match effective_root.as_deref() {

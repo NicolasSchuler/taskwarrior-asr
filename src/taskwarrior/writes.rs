@@ -4,7 +4,7 @@
 //! code 4. A non-zero exit is handed to the caller as a [`FailedExit`], and the recorded mutation
 //! service re-reads the task to decide. Keep the distinction all the way to recovery.
 use super::error::describe_exit_status;
-use super::{TaskwarriorClient, TaskwarriorError as Error, parse_mutation_receipt};
+use super::{TaskwarriorClient, TaskwarriorError as Error};
 use crate::domain::{Field, InputError, Operation, clean_task_text, parse_tw_utc, sanitize_tag};
 use std::process::Output;
 
@@ -28,6 +28,21 @@ pub(crate) const NO_MESSAGE: &str = "Taskwarrior printed no message";
 /// Longest message quoted in a warning.
 const MESSAGE_CHARS: usize = 200;
 
+/// A line `task` prints for every successful write, not a message about a failure: a creation
+/// receipt, or an import's progress (`Importing 'STDIN'`, ` add <uuid> <description>`).
+fn is_progress_line(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let imported = matches!(
+        (words.next(), words.next()),
+        (Some("add" | "mod" | "skip"), Some(uuid)) if uuid::Uuid::parse_str(uuid).is_ok()
+    );
+    imported
+        || line.starts_with("Created task ")
+        || line.starts_with("Logged task ")
+        || line.starts_with("Importing '")
+        || line.starts_with("Imported ")
+}
+
 impl FailedExit {
     pub(crate) fn from_output(code: i32, output: &Output) -> Self {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -36,11 +51,7 @@ impl FailedExit {
             let text = stdout
                 .lines()
                 .map(str::trim)
-                .filter(|line| {
-                    !line.is_empty()
-                        && !line.starts_with("Created task ")
-                        && !line.starts_with("Logged task ")
-                })
+                .filter(|line| !line.is_empty() && !is_progress_line(line))
                 .collect::<Vec<_>>()
                 .join("\n");
             if text.is_empty() {
@@ -113,16 +124,12 @@ pub(crate) struct WriteRun {
 }
 
 impl TaskwarriorClient {
-    fn run_write(&self, args: &[String], creation: bool) -> Result<WriteRun, Error> {
-        let verbose = if creation {
-            "rc.verbose=new-id,new-uuid"
-        } else {
-            "rc.verbose=nothing"
-        };
+    /// Run a write with `rc.verbose=nothing`, `input` on its standard input when given.
+    fn run_write(&self, args: &[String], input: Option<Vec<u8>>) -> Result<WriteRun, Error> {
         let mut argv = Vec::with_capacity(args.len() + 1);
-        argv.push(verbose.to_owned());
+        argv.push("rc.verbose=nothing".to_owned());
         argv.extend_from_slice(args);
-        let output = self.run_command(&argv, true)?;
+        let output = self.run_command_with_input(&argv, true, input)?;
         if output.status.success() {
             return Ok(WriteRun {
                 output,
@@ -138,16 +145,6 @@ impl TaskwarriorClient {
             });
         };
         let failed = FailedExit::from_output(code, &output);
-        // Taskwarrior prints the receipt as soon as the task is added, before `on-exit` hooks
-        // run. Without one, nothing was created (an `on-add` or `on-launch` hook refused it).
-        if creation
-            && parse_mutation_receipt(
-                &String::from_utf8_lossy(&output.stdout),
-                &String::from_utf8_lossy(&output.stderr),
-            ) == (None, None)
-        {
-            return Err(failed.rejected());
-        }
         Ok(WriteRun {
             output,
             failed: Some(failed),
@@ -159,43 +156,40 @@ use super::{BuiltItemCommand, operation_command};
 
 pub(crate) struct WriteReceipt {
     pub command: BuiltItemCommand,
-    pub id: Option<u64>,
+    /// The task written: the target of a change, or the UUID a new task was imported with.
     pub uuid: Option<String>,
-    /// Set when `task` exited non-zero after printing a creation receipt or after a targeted
-    /// write: the caller must re-read the task before treating the write as applied or not.
+    /// Set when `task` exited non-zero: the caller must read the task again before treating
+    /// the write as applied or not (a new task that cannot be found was not created).
     pub failed: Option<FailedExit>,
 }
 
 impl TaskwarriorClient {
+    /// Write `operation`: a new task or finding together with its notes in one `task import`
+    /// ([`super::import`]), any other change with its own command.
     pub(crate) fn apply_operation(&self, operation: &Operation) -> Result<WriteReceipt, Error> {
         let command = operation_command(operation);
-        let creation = operation.target().is_none();
-        let WriteRun { output, failed } = self.run_write(&command.args, creation)?;
-        let (id, mut uuid) = if creation {
-            parse_mutation_receipt(
-                &String::from_utf8_lossy(&output.stdout),
-                &String::from_utf8_lossy(&output.stderr),
-            )
-        } else {
-            (None, operation.target().map(str::to_owned))
-        };
-        // Older versions may only report a working ID. An absent or mismatched
-        // row must not become an annotation or deletion target.
-        if uuid.is_none()
-            && let Some(id) = id
-            && let Ok(Some(row)) = self.fetch_task(&id.to_string())
-            && let Operation::Create { task, .. } | Operation::Log(task) = operation
-            && row.description == task.description
-            && row.project == task.project
-        {
-            uuid = uuid::Uuid::parse_str(&row.uuid)
-                .ok()
-                .map(|id| id.to_string());
+        if operation.target().is_none() {
+            let import = super::import::ImportedCreation::new(operation, chrono::Utc::now())?;
+            let WriteRun { output, failed } =
+                self.run_write(&import.args(), Some(import.input().into_bytes()))?;
+            // Taskwarrior lists each task as it adds it (` add <uuid> …`), before `on-exit`
+            // hooks run. Without that line nothing was created: an `on-add` or `on-launch`
+            // hook refused it, or the input was not read.
+            if let Some(failed) = &failed
+                && !import.listed_in(&String::from_utf8_lossy(&output.stdout))
+            {
+                return Err(failed.rejected());
+            }
+            return Ok(WriteReceipt {
+                command,
+                uuid: Some(import.uuid),
+                failed,
+            });
         }
+        let WriteRun { failed, .. } = self.run_write(&command.args, None)?;
         Ok(WriteReceipt {
             command,
-            id,
-            uuid,
+            uuid: operation.target().map(str::to_owned),
             failed,
         })
     }
@@ -210,7 +204,7 @@ impl TaskwarriorClient {
                 "--".into(),
                 text.to_owned(),
             ],
-            false,
+            None,
         )?;
         Ok(run.failed)
     }
@@ -312,7 +306,7 @@ impl TaskwarriorClient {
         if preview {
             return Ok(Restored::Changed(None));
         }
-        Ok(Restored::Changed(self.run_write(&args, false)?.failed))
+        Ok(Restored::Changed(self.run_write(&args, None)?.failed))
     }
 
     /// Remove an annotation. `Ok(Some(_))`: `task` exited non-zero, so the caller must check the
@@ -325,7 +319,7 @@ impl TaskwarriorClient {
                 "--".into(),
                 text.to_owned(),
             ],
-            false,
+            None,
         )?;
         Ok(run.failed)
     }

@@ -45,7 +45,7 @@
 //!   records and Markdown notes ([`meeting`]).
 //! - `perf.jsonl` / `perf.lock`: timing records ([`perf`]).
 //! - `last_repo`: the last repository a capture ran in ([`context`]).
-//! - `status_cooldown/`: per-project stamps for `status --cooldown` ([`commands`]).
+//! - `status_cooldown/`: per-project and per-folder stamps for `status --cooldown` ([`commands`]).
 //! - `tmp/`: `$EDITOR` drafts from Review, deleted after use, or after a week when kept because
 //!   they did not parse (application editor).
 //!
@@ -79,6 +79,7 @@ mod llm;
 mod mcp;
 mod meeting;
 mod notify;
+mod pause;
 mod perf;
 mod planning;
 mod process;
@@ -307,10 +308,13 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Spellings(args)) => commands::run_spellings_flow(request, output, args),
         Some(Command::Status(args)) => commands::run_status_flow(request, output, args),
         Some(Command::Digest(args)) => commands::run_digest_flow(request, output, args).await,
+        Some(Command::Standup(args)) => commands::run_standup_flow(request, output, args),
         Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),
         Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
         Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,
         Some(Command::Context(args)) => commands::run_context_flow(request, output, args),
+        Some(Command::Pause(args)) => commands::run_pause_flow(request, output, args),
+        Some(Command::Resume(args)) => commands::run_resume_flow(request, output, args),
         Some(Command::Mcp(args)) => {
             let tw = TaskwarriorClient::default();
             let server = McpServer::new(cfg, state.clone(), cwd, cli.project.clone(), tw)

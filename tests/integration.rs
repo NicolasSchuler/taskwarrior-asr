@@ -1254,7 +1254,7 @@ async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
         fs::write(
             &fake_task,
             format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"Second remaining task\"*) echo \"simulated task failure\" >&2; exit 1 ;;\n  esac\ndone\nexec \"{real_task}\" \"$@\"\n"
+                "#!/bin/sh\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"Second remaining task\"*) echo \"simulated task failure\" >&2; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | \"{real_task}\" \"$@\"; exit $?; fi\nexec \"{real_task}\" \"$@\"\n"
             ),
         )
         .unwrap();
@@ -1818,7 +1818,7 @@ fn path_with_task_failing_on(env: &IsolatedEnv, needle: &str) -> String {
     fs::write(
         &fake_task,
         format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *\"{needle}\"*) echo \"simulated task failure\" >&2; exit 1 ;;\n  esac\ndone\nexec \"{real_task}\" \"$@\"\n"
+            "#!/bin/sh\ninput=''\nfor arg in \"$@\"; do [ \"$arg\" = import ] && input=$(cat); done\ncase \"$input $*\" in\n  *\"{needle}\"*) echo \"simulated task failure\" >&2; exit 1 ;;\nesac\nif [ -n \"$input\" ]; then printf '%s' \"$input\" | \"{real_task}\" \"$@\"; exit $?; fi\nexec \"{real_task}\" \"$@\"\n"
         ),
     )
     .unwrap();
@@ -2440,6 +2440,10 @@ async fn metrics_match_native_calls_for_automatic_capture_items_retry_and_ask() 
         .mount(&llm)
         .await;
     let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    // Taskwarrior creates its store on first use. Reads that run side by side on a store that
+    // does not exist yet can race to create it, and the failed one runs again: this count is
+    // about a store in use.
+    env.task(&["count"]);
     let task = task_substitute(
         &env,
         r#"#!/bin/sh
