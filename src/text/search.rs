@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
 
-use crate::taskwarrior::{TwTask, clean_task_text};
+use crate::domain::{TwTask, clean_task_text};
 
 /// Terms with fewer characters than this must not touch a letter or digit on either side.
 const SHORT_TERM_CHARS: usize = 3;
@@ -421,7 +421,7 @@ pub fn rank_task_matches<'a>(tasks: &'a [TwTask], query: &SearchQuery) -> Vec<Ta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::taskwarrior::TwAnnotation;
+    use crate::domain::TwAnnotation;
 
     fn task(id: u64, description: &str) -> TwTask {
         serde_json::from_value(serde_json::json!({

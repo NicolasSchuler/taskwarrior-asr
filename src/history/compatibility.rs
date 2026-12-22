@@ -1,11 +1,11 @@
 //! Unrecorded writes for unit tests, which seed a disposable store through them without
 //! polluting its undo history. Every first-party workflow uses the locked, recorded entry points.
 use super::{CommittedItem, plan};
-use crate::domain::{CommitOptions, Operation, StructuredItem, TaskUpdate};
-use crate::planning::plan_batch;
-use crate::taskwarrior::{
-    TaskActionReceipt, TaskwarriorClient, TaskwarriorError as Error, validate_task_identifier,
+use crate::domain::{
+    CommitOptions, Operation, StructuredItem, TaskUpdate, validate_task_identifier,
 };
+use crate::planning::plan_batch;
+use crate::taskwarrior::{TaskActionReceipt, TaskwarriorClient, TaskwarriorError as Error};
 
 impl TaskwarriorClient {
     fn unrecorded_receipt(&self, op: Operation) -> Result<TaskActionReceipt, Error> {

@@ -20,9 +20,8 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::StructuredItem;
+use crate::domain::{StructuredItem, TwTask};
 use crate::http::{ConnectFailure, attempts_note};
-use crate::taskwarrior::TwTask;
 
 #[cfg(test)]
 pub use meeting::split_transcript_segments;

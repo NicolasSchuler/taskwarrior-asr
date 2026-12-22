@@ -15,9 +15,8 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
-use crate::domain::Priority;
+use crate::domain::{InputError, Priority, normalize_due, sanitize_project, sanitize_tag};
 use crate::install::{InstallTarget, ShellKind, print_only_note};
-use crate::taskwarrior::{TaskwarriorError, normalize_due, sanitize_project, sanitize_tag};
 use crate::text::search::parse_date_bound;
 
 /// Heading under which every subcommand's help lists the options shared by all commands, so they
@@ -1104,7 +1103,7 @@ fn resolve_cli_date_or_reason(raw: &str, default_due_time: &str) -> Result<Strin
     normalize_due(&candidate, default_due_time).map_err(|err| match err {
         // `normalize_due` reports a value it cannot read as the value itself, and a date-time
         // that does not exist locally (a daylight-saving gap) with the reason appended.
-        TaskwarriorError::InvalidDue { raw: detail } if detail != candidate => detail,
+        InputError::InvalidDue { raw: detail } if detail != candidate => detail,
         _ => format!("expected {CLI_DATE_FORMS}"),
     })
 }

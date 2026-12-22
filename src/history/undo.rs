@@ -4,9 +4,9 @@ use super::effects::WriteVerdict;
 use super::{
     CommittedItem, CreationSnapshot, Field, UndoBatchReport, UndoOutcome, UndoStep, journal,
 };
+use crate::domain::{InputError, TwTask, clean_task_text};
 use crate::taskwarrior::{
-    ExportedTask, Restoration, Restored, TaskwarriorClient, TaskwarriorError as Error, TwTask,
-    clean_task_text,
+    ExportedTask, Restoration, Restored, TaskwarriorClient, TaskwarriorError as Error,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -177,7 +177,7 @@ impl TaskwarriorClient {
         }
         // A working ID in the journal must never be treated as a stable identity.
         let uuid = Uuid::parse_str(uuid)
-            .map_err(|_| Error::InvalidIdentifier { raw: uuid.clone() })?
+            .map_err(|_| InputError::InvalidIdentifier { raw: uuid.clone() })?
             .to_string();
         let mut row = match simulation
             .as_ref()
@@ -256,7 +256,8 @@ impl TaskwarriorClient {
 fn is_conflict(err: &Error) -> bool {
     matches!(
         err,
-        Error::Conflict { .. } | Error::InvalidFilter { .. } | Error::InvalidIdentifier { .. }
+        Error::Conflict { .. }
+            | Error::Input(InputError::InvalidFilter { .. } | InputError::InvalidIdentifier { .. })
     )
 }
 

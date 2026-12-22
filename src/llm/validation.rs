@@ -3,15 +3,14 @@
 
 use serde_json::Value;
 
-use crate::domain::{ItemKind, Priority, StructuredItem};
-#[cfg(test)]
-use crate::taskwarrior::TwTask;
-use crate::taskwarrior::{
-    DEFAULT_WAIT_TIME, normalize_due, sanitize_project, sanitize_tag, validate_task_identifier,
-};
-
 use super::prompt::AllowedTargets;
 use super::{LlmError, MeetingAnalysis, MeetingTopic};
+#[cfg(test)]
+use crate::domain::TwTask;
+use crate::domain::{
+    DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, normalize_due, sanitize_project,
+    sanitize_tag, validate_task_identifier,
+};
 
 /// One item as the model wrote it, before its values are validated. Built by
 /// [`RawStructuredItem::from_json`], which accepts the harmless type variations small models

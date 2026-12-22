@@ -11,10 +11,13 @@ use chrono::{Days, Local, NaiveDate};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::load_today_tasks;
-use crate::domain::{CommitOptions, DirectChange, ItemKind, Priority, StructuredItem, TaskUpdate};
+use crate::domain::{
+    CommitOptions, DirectChange, ItemKind, PatchField, Priority, StructuredItem, TaskPatch,
+    TaskUpdate, TwTask,
+};
 use crate::history::UndoBatch;
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, TwTask, short_id};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, short_id};
 use crate::tty;
 use crate::ui::input::{drain_pending_key_events, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
@@ -84,8 +87,11 @@ fn apply_view_action(
         ),
         ViewAction::Promote => change(
             DirectChange::Update(TaskUpdate {
-                priority: Some(Some(Priority::H)),
-                ..Default::default()
+                patch: TaskPatch {
+                    priority: PatchField::Set(Priority::H),
+                    ..TaskPatch::default()
+                },
+                note: None,
             }),
             "promote",
         ),

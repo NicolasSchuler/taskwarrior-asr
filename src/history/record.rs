@@ -12,12 +12,12 @@ use super::{
     UndoStep, effects, journal, plan::plan_direct,
 };
 use crate::domain::{
-    CommitOptions, CommittedKind, DirectChange, Operation, PatchField, StructuredItem,
+    CommitOptions, CommittedKind, DirectChange, InputError, Operation, PatchField, StructuredItem,
+    TwTask,
 };
 use crate::planning::plan_batch;
 use crate::taskwarrior::{
-    ExportedTask, FailedExit, TaskwarriorClient, TaskwarriorError as Error, TwTask,
-    project_matches_scope,
+    ExportedTask, FailedExit, TaskwarriorClient, TaskwarriorError as Error, project_matches_scope,
 };
 
 /// Pause before reading a task back a second time after a failed read.
@@ -183,7 +183,7 @@ impl TaskwarriorClient {
             stderr: format!("task `{target}` not found"),
         })?;
         if Uuid::parse_str(&task.uuid).is_err() {
-            return Err(Error::InvalidIdentifier { raw: task.uuid });
+            return Err(InputError::InvalidIdentifier { raw: task.uuid }.into());
         }
         let scope_ok = match moved_project {
             Some(expected) => task.project == *expected,
@@ -483,7 +483,7 @@ impl TaskwarriorClient {
                 // Not the same as a missing task: the task is probably there, but unverified.
                 let message = format!(
                     "Could not verify the created task: reading it back from Taskwarrior failed twice ({}). Undo is unavailable",
-                    crate::taskwarrior::clean_task_text(&err.to_string())
+                    crate::domain::clean_task_text(&err.to_string())
                 );
                 for item in items.iter_mut().filter(is_create) {
                     if item.uuid.is_some() {

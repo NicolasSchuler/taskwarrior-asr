@@ -1,10 +1,9 @@
 //! Edit existing proposal formats and keep unsuccessful drafts private.
 
 use super::workspace::pin_review_targets;
-use crate::domain::{CommitOptions, ItemKind, StructuredItem};
+use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
 use crate::planning::plan_batch;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
-use crate::taskwarrior::TwTask;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use std::env;

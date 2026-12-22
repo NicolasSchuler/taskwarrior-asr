@@ -12,8 +12,7 @@ mod undo;
 pub use journal::{history_path, peek_last_undo_batch};
 pub use undo::UndoRequest;
 
-use crate::domain::{CommittedKind, Field, Priority};
-use crate::taskwarrior::{TwAnnotation, TwTask};
+use crate::domain::{CommittedKind, Field, Priority, TwAnnotation, TwTask};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 

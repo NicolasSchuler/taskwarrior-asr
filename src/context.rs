@@ -34,8 +34,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     Config, TomlSchema, describe_toml_error, unknown_keys, unknown_settings_warning,
 };
+use crate::domain::{sanitize_project, sanitize_tag};
 use crate::state::{ensure_private_dir, write_private_file_atomic};
-use crate::taskwarrior::{output_with_deadline, sanitize_project, sanitize_tag};
+use crate::taskwarrior::output_with_deadline;
 
 /// The per-repository settings file at the root of a Git repository.
 pub(crate) const REPO_SETTINGS_FILE: &str = ".taskvoice.toml";

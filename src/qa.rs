@@ -22,8 +22,9 @@ use tokio::sync::mpsc::UnboundedSender;
 pub use citations::QaSource;
 use citations::SentSources;
 
+use crate::domain::{TwTask, parse_tw_utc};
 use crate::llm::{AnswerPrompt, LlmClient, TokenUsage};
-use crate::taskwarrior::{TaskwarriorClient, TwTask, parse_tw_utc};
+use crate::taskwarrior::TaskwarriorClient;
 use crate::text::tokenize_lower;
 
 /// Most pending tasks sent to the LLM, whatever the budget.
