@@ -30,6 +30,7 @@ const COMMANDS: &[&str] = &[
     "findings",
     "status",
     "digest",
+    "standup",
     "perf",
     "context",
     "mcp",

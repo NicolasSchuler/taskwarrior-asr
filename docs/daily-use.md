@@ -2,7 +2,7 @@
 
 Use these commands to plan your day, finish work and look up what you learned along the way.
 
-[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest)
+[Add a task or note](#quick-commands-no-ai-needed) · [Finish a task](#complete-a-task-with-done) · [Plan](#plan-your-day) · [Search](#search-findings) · [Ask](#ask-questions) · [Digest](#status-and-digest) · [Stand-up](#stand-up)
 
 ## Quick commands, no AI needed
 
@@ -197,9 +197,19 @@ taskvoice digest
 
 Use `--since 30` for the last 30 days. Add `--summarize` to send data to the LLM for a short summary. If that request fails, you still get the report with a warning. Both `status` and `digest` use 14 days for stale tasks regardless of `triage --stale-days`.
 
+### Stand-up
+
+For a daily stand-up, `standup` prints what you completed and the findings you logged since the last working day, then today's active, overdue and due tasks, and the tasks that wait on another open task (`depends`), also one in another project.
+
+```bash
+taskvoice standup
+```
+
+On a Monday it starts on Friday. After a gap, when nothing was done on the last working day, it starts on the last day you completed something, up to 30 days back. `--since 2026-12-14`, `--since yesterday` or `--since 3d` sets the first day yourself. `--json` prints the same sections (`done`, `findings`, `active`, `overdue`, `due_today`, `blocked`), with `since` and why it starts there (`since_reason`). It asks no model.
+
 ## Scope and servers
 
-- `--all` covers every project for `today`, `triage`, `findings`, `ask`, `digest`, `context` and `done` queries. [`context` prints a brief for coding agents](coding-agents.md#agents-without-mcp).
+- `--all` covers every project for `today`, `triage`, `findings`, `ask`, `digest`, `standup`, `context` and `done` queries. [`context` prints a brief for coding agents](coding-agents.md#agents-without-mcp).
 - Outside a Git repository, or with `--no-project`, these commands show every project anyway.
 - If taskvoice cannot derive a project from a Git repository name, choose one with `-p PROJECT` or set `project` in `.taskvoice.toml`. Scoped reads and changes to existing tasks require a resolved project or an explicit choice to work across projects.
 - You can use all the commands on this page without a model server except `ask` and `digest --summarize`.

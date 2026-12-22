@@ -297,6 +297,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
         Some(Command::Spellings(args)) => commands::run_spellings_flow(request, output, args),
         Some(Command::Status(args)) => commands::run_status_flow(request, output, args),
         Some(Command::Digest(args)) => commands::run_digest_flow(request, output, args).await,
+        Some(Command::Standup(args)) => commands::run_standup_flow(request, output, args),
         Some(Command::Perf(args)) => commands::run_perf_flow(request, output, args),
         Some(Command::Undo(args)) => commands::run_undo_flow(request, output, args),
         Some(Command::Retry(args)) => run_retry_flow(request, output, args).await,

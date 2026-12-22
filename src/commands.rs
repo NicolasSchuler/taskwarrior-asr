@@ -1,6 +1,6 @@
 //! The commands that work on existing tasks or add them without the ASR/LLM capture pipeline:
-//! `add`, `note`, `done`, `today`, `triage`, `findings`, `status`, `digest`, `perf`, `undo` and
-//! `context`, and `spellings`, which manages the remembered spellings.
+//! `add`, `note`, `done`, `today`, `triage`, `findings`, `status`, `digest`, `standup`, `perf`,
+//! `undo` and `context`, and `spellings`, which manages the remembered spellings.
 //!
 //! Capture, meeting, hotkey and MCP flows live elsewhere ([`crate`], [`crate::meeting`],
 //! [`crate::toggle`], [`crate::mcp`]). Every Taskwarrior read and write goes through
@@ -12,6 +12,7 @@
 mod direct;
 mod queries;
 mod spellings;
+mod standup;
 mod undo;
 mod views;
 
@@ -26,6 +27,7 @@ pub use queries::{
     run_today_flow, run_triage_flow,
 };
 pub use spellings::run_spellings_flow;
+pub use standup::run_standup_flow;
 pub use undo::run_undo_flow;
 
 use crate::recovery::failed_captures_hint;

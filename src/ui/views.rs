@@ -1,9 +1,9 @@
 //! Pure rendering of the terminal views: the capture pipeline frames (recording,
 //! transcription, structuring, Review), receipts, `ask` answers, the `today`/`triage`/`findings`
-//! views and the `digest` report, plus the pieces other screens share: the stage stepper, the
-//! key-hint bar and rows that wrap beneath their own text. Meeting mode and `doctor` draw their
-//! own screens in `meeting::presentation` and `doctor::presentation`, as `perf::presentation`
-//! does for timings.
+//! views and the `digest` and `standup` reports, plus the pieces other screens share: the stage
+//! stepper, the key-hint bar and rows that wrap beneath their own text. Meeting mode and
+//! `doctor` draw their own screens in `meeting::presentation` and `doctor::presentation`, as
+//! `perf::presentation` does for timings.
 //!
 //! Functions here only build lines of text from their arguments; they do not read input, run
 //! Taskwarrior or write to a stream, which is what keeps them unit-testable. Every piece of text
@@ -20,6 +20,7 @@ mod help;
 mod hints;
 mod lists;
 mod review;
+mod standup;
 mod stepper;
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,9 @@ pub use lists::{
 pub use review::{
     CardView, ReviewTargetInfo, ReviewViewState, render_review_help, render_review_selection,
     review_visible_cards,
+};
+pub use standup::{
+    BlockedTask, StandupReport, StandupWindow, WindowReason, render_standup_markdown,
 };
 pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
 pub(crate) use text::{

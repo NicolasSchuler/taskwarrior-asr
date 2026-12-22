@@ -303,6 +303,10 @@ pub enum Command {
     /// summary).
     Digest(DigestArgs),
 
+    /// Print a stand-up report: what was done since the last working day, today's active, due
+    /// and overdue tasks, and what is blocked (no LLM).
+    Standup(StandupArgs),
+
     /// Show local latency stats for recent runs, stage by stage.
     Perf(PerfArgs),
 
@@ -509,6 +513,7 @@ impl Command {
             },
             Self::Findings(_)
             | Self::Digest(_)
+            | Self::Standup(_)
             | Self::Perf(_)
             | Self::Context(_)
             | Self::Spellings(_)
@@ -887,6 +892,50 @@ pub struct DigestArgs {
     /// printed, with a warning, when the LLM is unavailable).
     #[arg(long)]
     pub summarize: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct StandupArgs {
+    /// Report what was done since this day instead of since the last working day: `YYYY-MM-DD`,
+    /// `yesterday`, or a number of days ago (`3` or `3d`).
+    #[arg(long, value_name = "DAY", value_parser = parse_standup_since)]
+    pub since: Option<StandupSince>,
+
+    /// Include all projects instead of only the active repository.
+    #[arg(long)]
+    pub all: bool,
+}
+
+/// The first day `taskvoice standup --since` reports on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandupSince {
+    Day(NaiveDate),
+    DaysAgo(u64),
+}
+
+impl StandupSince {
+    /// The day this names, counting from `today`.
+    pub(crate) fn day(self, today: NaiveDate) -> Option<NaiveDate> {
+        match self {
+            Self::Day(day) => Some(day),
+            Self::DaysAgo(days) => today.checked_sub_days(Days::new(days)),
+        }
+    }
+}
+
+fn parse_standup_since(raw: &str) -> Result<StandupSince, String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("yesterday") {
+        return Ok(StandupSince::DaysAgo(1));
+    }
+    let days = raw.strip_suffix(['d', 'D']).unwrap_or(raw);
+    if let Ok(days) = days.parse::<u64>() {
+        lookback_cutoff(days).map_err(|err| err.to_string())?;
+        return Ok(StandupSince::DaysAgo(days));
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map(StandupSince::Day)
+        .map_err(|_| "expected YYYY-MM-DD, `yesterday` or a number of days such as `3d`".into())
 }
 
 #[derive(Debug, Args)]

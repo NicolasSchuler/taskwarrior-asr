@@ -705,6 +705,147 @@ fn bugwarrior_issue_links_reach_context_and_mcp_and_unsafe_addresses_do_not() {
     );
 }
 
+/// FEAT-32: `standup` lists what was done and found since the day asked for, today's active,
+/// overdue and due tasks, and the tasks waiting on open ones (in another project too), as
+/// Markdown and JSON, without any model.
+#[test]
+fn standup_reports_done_findings_today_and_blocked() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let now = Utc::now();
+    let tw = |at: chrono::DateTime<Utc>| at.format("%Y%m%dT%H%M%SZ").to_string();
+    let ago = |days: u64| tw(now.checked_sub_days(Days::new(days)).unwrap());
+    let local_today = chrono::Local::now();
+    let late_today = local_today
+        .date_naive()
+        .and_hms_opt(23, 59, 59)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .earliest()
+        .unwrap()
+        .with_timezone(&Utc);
+    let uuid = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let task = |n: u32, description: &str, status: &str| {
+        json!({
+            "uuid": uuid(n), "description": description, "status": status,
+            "project": "paper.ablation", "entry": ago(20),
+        })
+    };
+    let mut shipped = task(1, "Shipped the tokenizer fix", "completed");
+    shipped["end"] = json!(ago(2));
+    let mut finding = task(2, "lr 1e-2 diverged on fp16", "completed");
+    finding["end"] = json!(ago(1));
+    finding["tags"] = json!(["finding"]);
+    finding["annotations"] = json!([{"entry": ago(1), "description": "git: main@abc1234"}]);
+    let mut old = task(3, "Old work", "completed");
+    old["end"] = json!(ago(10));
+    let mut active = task(4, "Rerun the baseline", "pending");
+    active["start"] = json!(ago(0));
+    let mut overdue = task(5, "Send the reviews", "pending");
+    overdue["due"] = json!(ago(2));
+    let mut due = task(6, "Book the room", "pending");
+    due["due"] = json!(tw(late_today));
+    let blocker = task(7, "Write the related-work section", "pending");
+    let mut blocked = task(8, "Email the co-authors", "pending");
+    blocked["depends"] = json!([uuid(7)]);
+    let mut elsewhere = task(9, "Other team's review", "pending");
+    elsewhere["project"] = json!("other");
+    let mut blocked_elsewhere = task(10, "Merge the review", "pending");
+    blocked_elsewhere["depends"] = json!([uuid(9)]);
+    let mut done_blocker = task(11, "Finished prerequisite", "completed");
+    done_blocker["end"] = json!(ago(30));
+    let mut unblocked = task(12, "Free to go", "pending");
+    unblocked["depends"] = json!([uuid(11)]);
+    env.import_tasks(&[
+        shipped,
+        finding,
+        old,
+        active,
+        overdue,
+        due,
+        blocker,
+        blocked,
+        elsewhere,
+        blocked_elsewhere,
+        done_blocker,
+        unblocked,
+    ]);
+
+    let report = json_result(&env, &["standup", "--since", "3d"]);
+    let names = |key: &str| descriptions(&report[key]);
+    assert_eq!(report["since_reason"], "asked");
+    assert_eq!(names("done"), ["Shipped the tokenizer fix"]);
+    assert_eq!(names("findings"), ["lr 1e-2 diverged on fp16"]);
+    assert_eq!(names("active"), ["Rerun the baseline"]);
+    assert_eq!(names("overdue"), ["Send the reviews"]);
+    if *local_today.format("%H:%M").to_string() < *"23:59" {
+        assert_eq!(names("due_today"), ["Book the room"]);
+    }
+    let blocked: Vec<(String, String)> = report["blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["task"]["description"].as_str().unwrap().to_owned(),
+                b["waiting_on"][0]["description"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blocked,
+        [
+            (
+                "Email the co-authors".into(),
+                "Write the related-work section".into()
+            ),
+            ("Merge the review".into(), "Other team's review".into()),
+        ]
+    );
+
+    let out = env
+        .cmd()
+        .args(["standup", "--since", "3d"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let markdown = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "# Stand-up — paper.ablation (since ",
+        "## Done\n\n- `",
+        "Shipped the tokenizer fix",
+        "## Findings (+finding)",
+        "lr 1e-2 diverged on fp16 (`git: main@abc1234`)",
+        "Rerun the baseline · active",
+        "- ▶ #",
+        "Send the reviews · overdue since ",
+        "Email the co-authors · waiting on #",
+        "Merge the review · waiting on #",
+    ] {
+        assert!(markdown.contains(expected), "{expected:?} in {markdown}");
+    }
+    assert!(!markdown.contains("Old work") && !markdown.contains("Free to go"));
+
+    // Without --since the report starts at the last working day or the last day with work.
+    let report = json_result(&env, &["standup"]);
+    let reason = report["since_reason"].as_str().unwrap();
+    assert!(
+        ["last_working_day", "last_active_day"].contains(&reason),
+        "{report}"
+    );
+    let bad = env
+        .cmd()
+        .args(["standup", "--since", "soon"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+}
+
 // --- 1d CLI: findings filters and done matching ---
 
 fn findings_json(env: &IsolatedEnv, args: &[&str]) -> Vec<String> {
