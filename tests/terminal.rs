@@ -2709,13 +2709,19 @@ fn try_tours_review_and_undo_on_practice_tasks_and_leaves_nothing_behind() {
     term.wait_until_all(&[
         "Your own tasks and settings stay untouched",
         "Fix the tokenizer test",
+        // The word the key bar uses.
+        "Enter commits it all",
         "Saves 3 items",
     ]);
     assert_eq!(practice_folders(temp.path()), 1);
     term.master().write_all(b"\r").unwrap();
     term.wait_until("Undo this one now?");
     term.master().write_all(b"\r").unwrap();
-    term.wait_until_all(&["Reverted 3 changes", "That was the tour"]);
+    // The tour's example is spoken, not typed.
+    term.wait_until_all(&[
+        "Reverted 3 changes from your voice capture",
+        "That was the tour",
+    ]);
     assert!(term.wait_exit().success());
 
     assert_eq!(practice_folders(temp.path()), 0);
