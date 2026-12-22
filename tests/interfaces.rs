@@ -930,6 +930,7 @@ fn standup_reports_done_findings_today_and_blocked() {
     let markdown = String::from_utf8(out.stdout).unwrap();
     for expected in [
         "# Stand-up — paper.ablation (since ",
+        " done · 1 finding · ",
         "## Done\n\n- `",
         "Shipped the tokenizer fix",
         "## Findings (+finding)",

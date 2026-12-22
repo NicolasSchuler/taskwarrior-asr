@@ -187,7 +187,7 @@ Compare the evidence with the actual tasks, completed tasks and annotations. Ret
 
 ### Drop a saved capture
 
-**Dropping a saved capture is permanent.** Check the list first. On a terminal, `taskvoice retry --drop` shows the newest saved capture and asks for confirmation. Pressing <kbd>Enter</kbd> keeps it.
+**Dropping a saved capture is permanent.** Check the list first. On a terminal, `taskvoice retry --drop` shows the newest saved capture with the start of its words and asks for confirmation. Pressing <kbd>Enter</kbd> keeps it.
 
 Supplying `NAME` from the list to `taskvoice retry NAME --drop` selects a specific capture without this prompt. In a script or with `--json` you must name the capture or use `--yes` to drop the newest one. [Saved captures](privacy.md#what-is-stored-on-your-machine) stay on disk until retried successfully or dropped.
 

@@ -320,8 +320,8 @@ impl SummaryRun<'_> {
                         record
                             .committed_task_count
                             .max(record.committed_uuids.len()),
-                        "task",
-                        "tasks"
+                        "item",
+                        "items"
                     )
                 ),
             );

@@ -56,8 +56,8 @@ pub use standup::{
 };
 pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
 pub(crate) use text::{
-    Run, display_width, fit_width, flow, highlight_matches, plain, spinner_glyph, truncate_chars,
-    wrap_words,
+    Run, display_width, fit_width, flow, highlight_matches, plain, quote_rows, spinner_glyph,
+    truncate_chars, wrap_words,
 };
 
 use std::time::Duration;

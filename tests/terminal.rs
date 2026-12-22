@@ -381,7 +381,7 @@ cat new > "$1"
         "Draft two",
     );
     term.master().write_all(b"e").unwrap();
-    let refused = term.wait_until("open your draft again");
+    let refused = term.wait_until_all(&["open your draft again", "Draft two"]);
     let kept: Vec<_> = std::fs::read_dir(env.state_dir.join("tmp"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1258,6 +1258,7 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
             printed.contains("Skipped Taskwarrior commit"),
             "{printed:?}"
         );
+        assert!(printed.contains("1 item already committed"), "{printed:?}");
         assert!(lines_start_at_column_zero(printed), "{printed:?}");
     });
 }

@@ -467,9 +467,15 @@ pub fn render_meetings_table(
             }
             _ => style::dim(color, entry.status.label()),
         };
-        let task_info = format!(
-            "{} · {}",
-            count_noun(entry.extracted_item_count, "task", "tasks"),
+        // Findings and changes to tasks are among the items, so they are not all tasks.
+        let saved = match (entry.extracted_item_count, entry.committed_task_count) {
+            (0, 0) => String::new(),
+            (_, 0) => ", none saved".to_owned(),
+            (_, n) => format!(", {n} saved"),
+        };
+        let item_info = format!(
+            "{}{saved} · {}",
+            count_noun(entry.extracted_item_count, "item", "items"),
             count_noun(entry.word_count, "word", "words")
         );
         lines.push(format!(
@@ -482,7 +488,7 @@ pub fn render_meetings_table(
                 &truncate_chars(&sanitize_display_text(&entry.title), 46)
             ),
             status_pill,
-            style::dim(color, &task_info),
+            style::dim(color, &item_info),
         ));
     }
 
@@ -843,6 +849,17 @@ mod tests {
         assert!(!table.contains("1 sessions"), "{table}");
         assert!(table.contains("20261206-120000-abc123"));
         assert!(table.contains("Weekly Research Sync"));
-        assert!(table.contains("0 tasks · 2 words"), "{table}");
+        // A finding is no task, and a proposed item is not a saved one.
+        for (proposed, saved, shown) in [
+            (0, 0, "0 items · 2 words"),
+            (3, 0, "3 items, none saved · 2 words"),
+            (3, 2, "3 items, 2 saved · 2 words"),
+        ] {
+            let mut entry = entries[0].clone();
+            entry.extracted_item_count = proposed;
+            entry.committed_task_count = saved;
+            let table = render_meetings_table(&[entry], "paper", false, false);
+            assert!(table.contains(shown), "{table}");
+        }
     }
 }
