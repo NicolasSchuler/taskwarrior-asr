@@ -1,7 +1,7 @@
 //! File ingestion, interrupted recording recovery and audio cleanup.
 
 use super::asr_queue::{ChunkAsr, ChunkRunner};
-use super::presentation::render_meeting_transcribing_frame;
+use super::presentation::{meeting_input, render_meeting_transcribing_frame};
 use super::store::{SessionLock, is_safe_single_component};
 use super::{
     ChunkStatus, MeetingChunkRecord, MeetingRecord, MeetingStatus, assemble_chunks_transcript,
@@ -292,6 +292,7 @@ pub(super) async fn transcribe_chunks(
                 },
                 done_count,
                 record.chunks.len(),
+                meeting_input(record),
                 ctx.badge_label().as_deref(),
                 RenderEnv::current(ui),
             );

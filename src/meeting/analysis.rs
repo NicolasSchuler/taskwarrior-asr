@@ -1,7 +1,8 @@
 //! Meeting analysis, Review, and recording the Taskwarrior outcome.
 
 use super::presentation::{
-    render_meeting_review_header, render_meeting_summarizing_frame, render_meeting_summary_card,
+    meeting_input, render_meeting_review_header, render_meeting_summarizing_frame,
+    render_meeting_summary_card,
 };
 use super::sections::NoteSection;
 use super::speakers::keep_supported_names;
@@ -171,6 +172,7 @@ impl SummaryRun<'_> {
         let initial = render_meeting_summarizing_frame(
             Progress::start(&cfg.llm.model),
             word_count,
+            meeting_input(record),
             repo_badge.as_deref(),
             RenderEnv::current(ui),
         );
@@ -235,6 +237,7 @@ impl SummaryRun<'_> {
                         let frame = render_meeting_summarizing_frame(
                             progress,
                             word_count,
+                            meeting_input(record),
                             repo_badge.as_deref(),
                             RenderEnv::current(ui),
                         );
@@ -562,7 +565,8 @@ impl SummaryRun<'_> {
         let preview_opts = CommitOptions::for_capture(cfg, ctx, CaptureReview::Confirmed, None)
             .with_source_annotation(Some(provenance.clone()));
         let repo_badge = ctx.badge_label();
-        let header = |env| render_meeting_review_header(repo_badge.as_deref(), env);
+        let input = meeting_input(record);
+        let header = |env| render_meeting_review_header(input, repo_badge.as_deref(), env);
         let decision = review_items_interactive(
             renderer,
             guard,

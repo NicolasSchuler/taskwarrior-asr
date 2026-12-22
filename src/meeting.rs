@@ -81,7 +81,7 @@ use crate::state::ensure_private_dir;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::{Progress, RenderEnv};
+use crate::ui::views::{CaptureInput, Progress, RenderEnv};
 use crate::ui::{TerminalGuard, UiContext, style};
 use presentation::render_meeting_transcribing_frame;
 
@@ -516,6 +516,7 @@ impl Transcribing<'_> {
                                 },
                                 p.chunks_transcribed + p.chunks_silent,
                                 p.chunks_saved.max(1),
+                                CaptureInput::Microphone,
                                 ctx.badge_label().as_deref(),
                                 RenderEnv::current(ui),
                             );

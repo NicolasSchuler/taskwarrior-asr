@@ -1238,6 +1238,10 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         assert!(review.contains("● Review"), "{review:?}");
         assert!(review.contains("Summarize"), "{review:?}");
         assert!(!review.contains("Structure"), "{review:?}");
+        // A transcript was neither recorded nor transcribed here.
+        for step in ["Record", "Transcribe"] {
+            assert!(!shown.contains(step), "{shown:?}");
+        }
         let card = &shown[shown.find("Design discussion").expect("card printed")..];
         let card = &card[..card.find("Ship the parser first").expect("card complete")];
         assert!(
@@ -1392,6 +1396,49 @@ fn an_answer_is_shown_while_it_arrives() {
     server.join().unwrap();
 }
 
+/// A spoken question stays on the screen above its answer, so that a misheard word shows, and its
+/// steps are those of a question: nothing is structured or committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spoken_question_stays_above_its_answer() {
+    if !task_installed() {
+        return;
+    }
+    let asr = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/audio/transcriptions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"text": "What did the auditor ask for?"})),
+        )
+        .mount(&asr)
+        .await;
+    let (llm, release, server) = streaming_llm("- First line\n");
+    release.send(()).unwrap();
+    let env = IsolatedEnv::new(&format!("{}/v1", asr.uri()), &llm);
+    let wav = env.repo.join("question.wav");
+    write(&wav, b"RIFFmock").unwrap();
+    tokio::task::block_in_place(|| {
+        let mut command = env.cmd();
+        command
+            .env("NO_COLOR", "1")
+            .args(["ask", "--file"])
+            .arg(&wav);
+        let (status, plain) = Terminal::launch(&mut command).output_until_exit();
+        assert!(status.success(), "{plain:?}");
+        assert!(plain.contains("● Transcribe ▸ Answer"), "{plain:?}");
+        assert!(!plain.contains("Structure"), "{plain:?}");
+        // Written once, for good: no later frame repeats it, and the answer follows below.
+        assert_eq!(plain.matches("auditor").count(), 1, "{plain:?}");
+        assert!(
+            plain.contains("  ? What did the auditor ask for?\r\n"),
+            "{plain:?}"
+        );
+        let asked = plain.find("auditor").unwrap();
+        assert!(asked < plain.find("Second line").unwrap(), "{plain:?}");
+    });
+    server.join().unwrap();
+}
+
 /// Esc while the answer arrives stops it cleanly: the terminal is restored and nothing else is
 /// printed after "Stopped.".
 #[test]
@@ -1410,6 +1457,28 @@ fn esc_stops_a_streamed_answer() {
     assert!(term.in_line_mode());
     drop(release);
     server.join().unwrap();
+}
+
+/// The question before a saved capture is dropped for good shows the words that would be lost.
+#[test]
+fn the_drop_question_shows_the_words_it_would_drop() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let path = queue.join("draft.txt");
+    write(&path, "Send the draft to the editor").unwrap();
+    let mut term = Terminal::launch(env.cmd().args(["retry", "--drop"]));
+    let asked = term.wait_until("? [y/N]: ");
+    assert!(
+        asked.contains("“Send the draft to the editor”"),
+        "{asked:?}"
+    );
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    assert!(path.exists());
 }
 
 /// P11: correcting a misheard term in the editor offers to remember its spelling with `m`;

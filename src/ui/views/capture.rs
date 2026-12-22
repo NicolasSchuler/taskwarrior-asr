@@ -8,7 +8,7 @@ use super::hints::{
     ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_notice,
     render_key_hints,
 };
-use super::stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
+use super::stepper::{Paint, Step, StepState, fit_stepper};
 use super::text::{Run, display_width, fit_width, flow, format_mm_ss_t, plain, quote_rows};
 use super::{Progress, RenderEnv};
 use crate::domain::CommittedKind;
@@ -28,6 +28,8 @@ pub enum CaptureInput {
     File,
     /// Typed text, a saved transcript or saved items: no recording or transcription steps.
     Text,
+    /// A spoken question, which is answered, not saved: `Transcribe ▸ Answer`.
+    Question,
 }
 
 impl From<ProcessingInput> for CaptureInput {
@@ -35,7 +37,8 @@ impl From<ProcessingInput> for CaptureInput {
         match input {
             ProcessingInput::Microphone(_) => Self::Microphone,
             ProcessingInput::File => Self::File,
-            ProcessingInput::Text | ProcessingInput::Question => Self::Text,
+            ProcessingInput::Text => Self::Text,
+            ProcessingInput::Question => Self::Question,
         }
     }
 }
@@ -49,9 +52,10 @@ pub enum PipelineStage {
     Review,
 }
 
-/// The capture stepper (`● REC ▸ Transcribe ▸ Structure ▸ Commit  [repo: name]`), shrunk to
+/// The capture stepper (`● REC ▸ Transcribe ▸ Structure ▸ Review  [proj:name]`), shrunk to
 /// fit `env.width` as [`fit_stepper`] describes. An audio file starts with `File` instead of
-/// `Rec`; typed input leaves the recording and transcription stages out.
+/// `Rec`; typed input leaves the recording and transcription stages out, and a question has only
+/// its own two.
 pub(super) fn render_header(
     stage: PipelineStage,
     repo_badge: Option<&str>,
@@ -86,10 +90,10 @@ pub(super) fn render_header(
             "● File",
             style::cyan,
         )),
-        CaptureInput::Text => None,
+        CaptureInput::Text | CaptureInput::Question => None,
     };
-    if let Some(first) = first {
-        steps.push(first);
+    steps.extend(first);
+    if input != CaptureInput::Text {
         steps.push(step(
             PipelineStage::Transcribing,
             "Transcribe",
@@ -97,23 +101,28 @@ pub(super) fn render_header(
             style::cyan,
         ));
     }
-    steps.push(step(
-        PipelineStage::Structuring,
-        "Structure",
-        "● Structure",
-        style::cyan,
-    ));
-    steps.push(step(
-        PipelineStage::Review,
-        "Commit",
-        "● Review",
-        style::green,
-    ));
-    let badge = repo_badge.map(|name| StepBadge {
-        label: "repo",
-        name,
-    });
-    fit_stepper(&steps, badge, env.width, env.color)
+    if input == CaptureInput::Question {
+        steps.push(step(
+            PipelineStage::Structuring,
+            "Answer",
+            "● Answer",
+            style::cyan,
+        ));
+    } else {
+        steps.push(step(
+            PipelineStage::Structuring,
+            "Structure",
+            "● Structure",
+            style::cyan,
+        ));
+        steps.push(step(
+            PipelineStage::Review,
+            "Review",
+            "● Review",
+            style::green,
+        ));
+    }
+    fit_stepper(&steps, repo_badge, env.width, env.color)
 }
 
 /// The row added below the transcribing or structuring progress after the first Esc on a long

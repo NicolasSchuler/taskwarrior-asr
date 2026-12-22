@@ -29,6 +29,7 @@ mod stepper;
 mod tests;
 mod text;
 
+pub(crate) use answer::render_spoken_question;
 pub use answer::{
     render_answer_header, render_answer_line, render_markdown_answer, render_thinking_frame,
 };
@@ -54,7 +55,7 @@ pub use review::{
 pub use standup::{
     BlockedTask, StandupReport, StandupWindow, WindowReason, render_standup_markdown,
 };
-pub(crate) use stepper::{Paint, Step, StepBadge, StepState, fit_stepper};
+pub(crate) use stepper::{Paint, Step, StepState, fit_stepper};
 pub(crate) use text::{
     Run, display_width, fit_width, flow, highlight_matches, plain, quote_rows, spinner_glyph,
     truncate_chars, wrap_words,

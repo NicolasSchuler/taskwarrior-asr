@@ -32,7 +32,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         CaptureInput::Text,
         RenderEnv::plain(80),
     );
-    assert_eq!(typed[0], "● Structure ▸ Commit");
+    assert_eq!(typed[0], "● Structure ▸ Review");
     let spoken = render_structuring_frame(
         Progress {
             tick: 0,
@@ -44,7 +44,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         CaptureInput::Microphone,
         RenderEnv::plain(80),
     );
-    assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
+    assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Review");
     // An audio file is not a recording.
     let from_file = render_structuring_frame(
         Progress {
@@ -57,7 +57,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         CaptureInput::File,
         RenderEnv::plain(80),
     );
-    assert_eq!(from_file[0], "✓ File ▸ ✓ Transcribe ▸ ● Structure ▸ Commit");
+    assert_eq!(from_file[0], "✓ File ▸ ✓ Transcribe ▸ ● Structure ▸ Review");
 
     let mut state = ReviewViewState::new(false, false);
     state.input = CaptureInput::File;
@@ -111,14 +111,14 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
     };
     let structuring = [
         (
-            62,
-            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit  [repo: taskvoice]",
+            61,
+            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Review  [proj:taskvoice]",
         ),
         (
-            61,
-            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Commit  [taskvoice]",
+            60,
+            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Review  [taskvoice]",
         ),
-        (55, "✓ ▸ ✓ ▸ ● Structure ▸ Commit  [taskvoice]"),
+        (55, "✓ ▸ ✓ ▸ ● Structure ▸ Review  [taskvoice]"),
         (40, "✓ ▸ ✓ ▸ ● Structure  [taskvoice]"),
         (31, "✓ ▸ ● Structure  [taskvoice]"),
         (27, "● Structure  [taskvoice]"),
@@ -135,7 +135,7 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
     }
     assert_eq!(
         header(PipelineStage::Recording, 120),
-        "● REC ▸ Transcribe ▸ Structure ▸ Commit  [repo: taskvoice]"
+        "● REC ▸ Transcribe ▸ Structure ▸ Review  [proj:taskvoice]"
     );
     assert_eq!(
         header(PipelineStage::Recording, 50),
@@ -220,7 +220,7 @@ fn capture_progress_rows_fit_narrow_terminals() {
             rows.extend(structuring);
             rows.extend(render_thinking_frame(
                 progress,
-                "what did I decide about the baselines last week?",
+                Some("what did I decide about the baselines last week?"),
                 "paper",
                 env,
             ));
