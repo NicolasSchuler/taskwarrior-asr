@@ -89,7 +89,7 @@ Check `git status`. Ignoring a file does not remove a tracked copy or erase earl
 
 ## Diagnostics
 
-Server failure messages use the endpoint origin, status and a short error category. Taskvoice omits raw error bodies and model replies from those messages because a provider may repeat credentials, task content or transcripts. The receipts, editor drafts, meeting notes and saved inputs below can still contain that information.
+Server failure messages use the endpoint origin, status and a short error category. taskvoice omits raw error bodies and model replies from those messages because a provider may repeat credentials, task content or transcripts. The receipts, editor drafts, meeting notes and saved inputs below can still contain that information.
 
 ## Notifications
 

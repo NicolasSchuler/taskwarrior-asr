@@ -7,6 +7,7 @@ description = "Turn speech or typed text into Taskwarrior tasks and findings, fi
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/NicolasSchuler/taskwarrior-asr"
+homepage = "https://nicolasschuler.github.io/taskwarrior-asr/"
 keywords = ["taskwarrior", "voice", "asr", "llm", "mcp"]
 categories = ["command-line-utilities"]
 # Keep config.example.toml and docs/*.md so `cargo test` inside a packaged crate passes,
@@ -23,6 +24,7 @@ exclude = [
     "flake.nix",
     "justfile",
     "llm.txt",
+    "llms.txt",
     "scripts/",
     "theme/",
 ]

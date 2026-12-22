@@ -9,14 +9,18 @@
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="docs/getting-started.md#run-the-setup-wizard">Voice setup</a> ·
-  <a href="docs/README.md">Guides</a> ·
+  <a href="https://nicolasschuler.github.io/taskwarrior-asr/">Guides</a> ·
   <a href="docs/privacy.md">Privacy</a>
 </p>
 
 <a name="what-you-say-what-you-get"></a>
 <a name="why-youll-like-it"></a>
+
+<p align="center">
+  <img src="docs/assets/hero.gif" width="760" alt="In a terminal, taskvoice record --file memo.wav transcribes a voice memo and proposes three changes for the paper project: a new task, Send draft, due tomorrow; a finding, Editor needs a PDF; and marking task 5, Prepare figures, as done. Tab opens the new task's fields and its due date is changed to three days from now. Enter saves all three, the receipt lists them, and task list shows Send draft in Taskwarrior.">
+</p>
 
 > “Send the draft tomorrow. The editor needs a PDF. I finished the figures.”
 
@@ -30,67 +34,46 @@ By default, taskvoice uses your [Git repository’s name](docs/projects.md) as t
 
 [Edit or skip suggestions](docs/capture.md#the-review-screen), then press <kbd>Enter</kbd> to save. A **finding** is a searchable note that stays out of your open tasks. Later, `taskvoice findings editor` brings back the editor’s request.
 
-<details>
-<summary>Watch this example in the terminal</summary>
-
-<p align="center">
-  <img src="docs/assets/demo.gif" width="760" alt="Review in the paper repository. The draft gets high priority, the editor’s request becomes a finding and Prepare figures is marked done. The receipt confirms all three changes.">
-</p>
-
-This demo runs taskvoice against a temporary Taskwarrior database with simulated speech and language model responses. Pressing <kbd>p</kbd> raises the first task’s priority. The receipt shows what changed.
-
-</details>
+The recording at the top shows this example from a voice memo of the sentence. In Review, <kbd>Tab</kbd> opens the task's fields to move its due date to three days from now. It ran in a [sandbox](CONTRIBUTING.md#re-recording-the-documentation-pictures) with a stand-in for the speech-to-text server and the language model, which return fixed answers.
 
 <a name="what-you-need"></a>
-
-## Install
-
-On macOS or Linux with [Homebrew](https://brew.sh/), install taskvoice and Taskwarrior together:
-
-```bash
-brew install NicolasSchuler/tap/taskvoice
-```
-
-Or install via Cargo (`cargo install --locked taskvoice` / `cargo binstall taskvoice`), download a `.tar.gz`, `.deb`, or `.rpm` from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases), use Nix, or [build from source](docs/getting-started.md#build-taskvoice) (requires [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x and Rust 1.89+). See [Getting started](docs/getting-started.md) for details.
-
-Run Taskwarrior once and answer `yes` if it asks to create `~/.taskrc`. Until that file exists, Taskwarrior cannot save anything, and neither can taskvoice. `taskvoice init` checks this and offers to do it for you.
-
-```bash
-task
-```
-
+<a name="install"></a>
 <a name="quick-start"></a>
 
-Open a terminal in a Git repository you work on. List its ready tasks without a microphone or model server.
+## Quick start
+
+On macOS or Linux with [Homebrew](https://brew.sh/), this takes a short tour of Review and undo on practice tasks, then adds your first task. It needs no microphone and no model server.
 
 ```bash
-taskvoice today --plain
+brew install NicolasSchuler/tap/taskvoice   # installs Taskwarrior too
+taskvoice try                               # a tour on practice tasks, no server
+task                                        # once: answer yes to create ~/.taskrc
+cd REPOSITORY                               # a Git repository you work on
+taskvoice add "Send the draft" --due tomorrow
+taskvoice today --plain                     # the project's open tasks
 ```
 
-Look for the project name in brackets. An empty list is fine.
+[The tour](docs/getting-started.md#take-the-tour) leaves your own tasks alone. Replace `REPOSITORY` with the folder of one of your repositories: its name becomes the Taskwarrior project. `taskvoice undo` takes the task back. [Getting started](docs/getting-started.md) explains each step and the other ways to install: `.deb` and `.rpm` packages, archives from [GitHub Releases](https://github.com/NicolasSchuler/taskwarrior-asr/releases), Cargo (`cargo install --locked taskvoice`), Nix, or a build from source.
 
 <a name="more-than-quick-capture"></a>
 <a name="use-it-from-your-coding-agent"></a>
 
 ## Choose how to start
 
-- [Take the tour](docs/getting-started.md#take-the-tour) with `taskvoice try`: Review, the receipt and undo on practice tasks, with no server and without touching your own tasks.
-- [Manage tasks directly](docs/daily-use.md#quick-commands-no-ai-needed) with `taskvoice add` and `taskvoice note`. Both save immediately and need no model.
-- [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. Your language model proposes changes for Review.
-- [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. Connect speech-to-text and a language model first: `taskvoice init` lists servers running on this computer and common providers, and tests the connection before saving. You can also [summarize meetings](docs/meetings.md).
-- [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), or print a project brief with `taskvoice context`. Neither requires a model server in taskvoice.
+- [Manage tasks directly](docs/daily-use.md#quick-commands-no-ai-needed) with `taskvoice add`, `note`, `done` and `today`. They need no model.
+- [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. A language model proposes changes for Review.
+- [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. `taskvoice init` finds speech-to-text and language model servers on this computer or sets up a provider, and tests the connection. You can also [summarize meetings](docs/meetings.md).
+- [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), or print a project brief with `taskvoice context`. Neither needs a model server in taskvoice.
 - [Keep what an agent session found](docs/coding-agents.md#keep-what-a-session-found): an opt-in session-end hook proposes its findings and open tasks in the inbox for Review.
 
-For typed or voice captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` skip Review.
-
-To check what undo would change, run `taskvoice undo --dry-run`. It previews the newest recorded batch **across all projects**. [Undo and recovery](docs/undo-and-retry.md) explains what to check after a failed capture.
+Before typing or speaking captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` save without Review.
 
 ---
 
 <a name="documentation"></a>
 <a name="contributing-and-license"></a>
 
-[All guides](docs/README.md) · [Search locally](CONTRIBUTING.md#build-and-preview-the-guides) · [Troubleshooting](docs/troubleshooting.md) · [LLM guide](llm.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Guides on the web](https://nicolasschuler.github.io/taskwarrior-asr/) (searchable) · [Guides in this repository](docs/README.md) · [Troubleshooting](docs/troubleshooting.md) · [What changed](CHANGELOG.md) · [LLM guide](llms.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 MCP Registry name: `mcp-name: io.github.NicolasSchuler/taskvoice`
 

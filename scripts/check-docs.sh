@@ -12,14 +12,15 @@ check_guide() {
     check_links --base-url "file://$PWD/" --default-extension md - < "$1"
 }
 
-check_links README.md CONTRIBUTING.md AGENTS.md .agents/reviews docs "$@"
+check_links README.md CONTRIBUTING.md CHANGELOG.md AGENTS.md .agents/reviews docs "$@"
+check_guide llms.txt
 check_guide llm.txt
 
 mdbook build
 site=target/book/html
 mkdir -p "$site/docs"
 cp target/book/markdown/*.md "$site/docs/"
-cp llm.txt "$site/llms.txt"
+cp llms.txt "$site/llms.txt"
 
 check_links --root-dir "$PWD/$site" "$site"/*.html "$site/docs"
 cd "$site"

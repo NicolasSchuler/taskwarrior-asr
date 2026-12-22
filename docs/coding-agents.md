@@ -78,7 +78,7 @@ If a desktop client cannot find `taskvoice` on its `PATH`, use the absolute path
 
 3. Optional: to test a write, ask for a single task you want to keep. For example, “Add one task called ‘Send draft’ to this project and show me the receipt.” Confirm it with `taskvoice today --plain`.
 
-4. Optional: [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run`. Each recorded write is a separate step, newest first **across all projects**. Inspect the preview before each undo.
+4. Optional: [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run`. Each recorded write is a separate undo step. Inspect the preview before each undo.
 
 <details>
 <summary>Check server startup without a client</summary>

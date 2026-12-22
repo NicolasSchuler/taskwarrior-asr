@@ -43,6 +43,10 @@ Undo acts on the **newest recorded batch across all projects**. It runs without 
 
 3. Optional: to go further back, preview again before each undo.
 
+![taskvoice undo --dry-run previews reverting 3 changes from a typed capture: delete the task Send draft, remove the finding Editor needs a PDF, and reopen task 5, Prepare figures. taskvoice undo then reports Reverted 3 changes with the same three lines in the past tense.](assets/undo.png)
+
+Here a typed capture saved with `--yes` added a task and a finding and completed a task; the preview and the undo name the same three changes.
+
 A batch can be all items from a capture, hotkey, retry or meeting. A single `add`, `note` or `done`, an action in Today or Triage, or a coding agent’s write is one step. Undo does not restore files removed by `meeting delete` or `retry --drop`, or undo `install --apply`.
 
 [Undo history](privacy.md#what-is-stored-on-your-machine) is limited. For scripts, [JSON results](scripting.md#undo-results) list reversals in the original item order.
@@ -63,7 +67,7 @@ For example, undoing a priority change preserves a title or tag you edited later
 
 ### If undo partly fails
 
-Taskvoice reverses the items in reverse order. A conflict or failed command stops earlier changes to that same task. Other tasks can still be reverted. The receipt lists every change and gives the reason for each one it did not revert, and the command exits with an error. It still updates the project's [Markdown file](projects.md#per-repository-settings), if you have one. With `--json`, `complete` is `false` and each change has its own status ([JSON results](scripting.md#undo-results)).
+taskvoice reverses the items in reverse order. A conflict or failed command stops earlier changes to that same task. Other tasks can still be reverted. The receipt lists every change and gives the reason for each one it did not revert, and the command exits with an error. It still updates the project's [Markdown file](projects.md#per-repository-settings), if you have one. With `--json`, `complete` is `false` and each change has its own status ([JSON results](scripting.md#undo-results)).
 
 In this example a task was renamed after the capture created it.
 
@@ -75,11 +79,11 @@ Reverted 2 of 3 changes from your typed capture (just now):
     not reverted: undo conflict for task 4873b3d3-0f8a-4ca5-b1e3-150ef8a669da: Task has changed since creation. Refusing to delete it
 ```
 
-The journal keeps unfinished work. For example, if Taskvoice reopens a task but fails to remove the closing note, the next undo retries the note removal alone.
+The journal keeps unfinished work. For example, if taskvoice reopens a task but fails to remove the closing note, the next undo retries the note removal alone.
 
-Run `taskvoice undo --dry-run` to inspect the remaining changes. Check the affected tasks in Taskwarrior before retrying. Taskvoice coordinates its own writes, but other programs can edit the database between the check and the reversal.
+Run `taskvoice undo --dry-run` to inspect the remaining changes. Check the affected tasks in Taskwarrior before retrying. taskvoice coordinates its own writes, but other programs can edit the database between the check and the reversal.
 
-Older journal entries may lack the expected result of a change. Taskvoice reads them without a migration and skips changes it cannot verify. It also skips entries without a stable UUID. Running undo consumes skipped entries and reports them. If a commit reports that writing history failed, the change may already be in Taskwarrior and the next undo may belong to a different batch. Check the tasks and the preview before taking further action.
+Older journal entries may lack the expected result of a change. taskvoice reads them without a migration and skips changes it cannot verify. It also skips entries without a stable UUID. Running undo consumes skipped entries and reports them. If a commit reports that writing history failed, the change may already be in Taskwarrior and the next undo may belong to a different batch. Check the tasks and the preview before taking further action.
 
 ### Skip conflicting changes
 
@@ -97,7 +101,7 @@ Undo always starts with the newest batch, so a change that conflicts with a task
    taskvoice undo --skip-conflicts
    ```
 
-Taskvoice reverts what it still can, names each dropped change, and leaves those tasks unchanged. **Dropping a change is permanent.** A change whose reversal failed for another reason, for example because Taskwarrior refused the command, stays in undo history. Without `--skip-conflicts`, undo never drops anything.
+taskvoice reverts what it still can, names each dropped change, and leaves those tasks unchanged. **Dropping a change is permanent.** A change whose reversal failed for another reason, for example because Taskwarrior refused the command, stays in undo history. Without `--skip-conflicts`, undo never drops anything.
 
 ## Retry a saved capture
 
@@ -154,7 +158,7 @@ After a successful commit, taskvoice removes the saved copy. Adding `--yes` skip
 
 ### If Taskwarrior reports an error
 
-Taskwarrior can save a change and still report an error, for example when a hook that syncs your tasks after each command fails. Taskvoice then reads the task back and decides from what it finds.
+Taskwarrior can save a change and still report an error, for example when a hook that syncs your tasks after each command fails. taskvoice then reads the task back and decides from what it finds.
 
 | What the task shows | What taskvoice does |
 | --- | --- |
@@ -165,13 +169,13 @@ Taskwarrior can save a change and still report an error, for example when a hook
 
 Undo works the same way: a reversal Taskwarrior saved despite an error counts as reverted and comes with a warning. Fix the hook separately, using the message in the warning.
 
-Taskvoice adds a new task together with its notes (the transcript, `git:` and other annotations) in one `task import`, so an `on-add` hook sees the notes as part of the new task. A hook that refuses the task refuses its notes with it, and the item stays for `retry`.
+taskvoice adds a new task together with its notes (the transcript, `git:` and other annotations) in one `task import`, so an `on-add` hook sees the notes as part of the new task. A hook that refuses the task refuses its notes with it, and the item stays for `retry`.
 
 A hook can also change a value while the change is saved. The receipt then shows what Taskwarrior stored, with a warning such as "Taskwarrior now shows another project than requested". Undo checks the same after it has put the earlier values back.
 
 ### If a write might have succeeded
 
-A timeout can occur after Taskwarrior has already changed a task. Run `taskvoice retry --list` and check stderr even when the list is empty. Taskvoice keeps the following evidence outside the queue.
+A timeout can occur after Taskwarrior has already changed a task. Run `taskvoice retry --list` and check stderr even when the list is empty. taskvoice keeps the following evidence outside the queue.
 
 | File or directory | What to check |
 | --- | --- |

@@ -78,7 +78,7 @@ fn kitty_reload_hint() -> &'static str {
     }
 }
 
-/// Taskvoice overlay keys older versions suggested that take one of Kitty's own shortcuts, with
+/// taskvoice overlay keys older versions suggested that take one of Kitty's own shortcuts, with
 /// what the user lost and the key that replaces it.
 const OLD_KITTY_KEYS: [(&str, &str, &str); 2] = [
     ("ctrl+shift+v", "Kitty's paste", "ctrl+shift+d"),

@@ -29,6 +29,10 @@ runnable = false
 enable = false
 
 [output.html.search.chapter]
-"feature-proposals.md" = { enable = false }
-"architecture-plan.md" = { enable = false }
-"performance-and-test-plan.md" = { enable = false }
+"roadmap.md" = { enable = false }
+
+# Pages that moved out of the user guide keep their old addresses.
+[output.html.redirect]
+"/feature-proposals.html" = "roadmap.html"
+"/architecture-plan.html" = "https://github.com/NicolasSchuler/taskwarrior-asr/blob/master/docs/contributing/architecture-plan.md"
+"/performance-and-test-plan.html" = "https://github.com/NicolasSchuler/taskwarrior-asr/blob/master/docs/contributing/performance-and-test-plan.md"

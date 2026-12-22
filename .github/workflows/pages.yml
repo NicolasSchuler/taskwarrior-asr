@@ -12,6 +12,7 @@ on:
       - "AGENTS.md"
       - ".agents/reviews/**"
       - "llm.txt"
+      - "llms.txt"
       - "scripts/book_links.py"
       - "scripts/check-docs.sh"
       - ".github/workflows/pages.yml"

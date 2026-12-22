@@ -1,13 +1,13 @@
-# Performance and test implementation plan
+# Performance measurements
 
-Contributors can use this plan to reduce the time spent waiting for Taskwarrior and the test suite while protecting the results of captures, Review, and undo.
+Contributors can use this record to see how taskvoice's speed was measured, what each change gained, and which ideas were measured and left out. It starts with the plan the first round of speed and test work followed, now done.
 
-The starting checkout had 390 passing tests on macOS with Taskwarrior 3.6.0. Distinct executable source lines outside test code were 80.9% covered. Coverage identifies paths to exercise. The checks below also verify native task state, persisted files, and what users see.
+Use the [paired timing method](#verification) before any low-level optimization. Each section names the builds, machine and store it measured; the numbers describe that state of the code only.
 
-## Implementation order
+## The first plan, now done
 
-1. **Recent findings and digest.** In [native queries](../src/taskwarrior/queries.rs), send the early cutoff as Unix seconds. Keep the one-day margin, the exact Rust comparison using completion time with entry time as fallback, and newest-first ordering. Handle dates outside the native filter's useful range conservatively. Compare against an unfiltered export for project, tag, subproject, sibling, cutoff, old date, and time zone cases. Measure release builds on small and larger disposable stores.
-2. **Local test feedback.** Document Nextest as an optional local runner while retaining Cargo's CI and documentation test path. Isolate the [pseudo-terminal](../tests/terminal.rs) from inherited Kitty settings. Confirm identical test selection and measure the warm suite. The first run identified the 15-task Today fixture as the slowest test. Import the bulk of its setup together, keep real CLI additions for both ready and waiting tasks, and compare the isolated test before and after.
+1. **Recent findings and digest.** In [native queries](../../src/taskwarrior/queries.rs), send the early cutoff as Unix seconds. Keep the one-day margin, the exact Rust comparison using completion time with entry time as fallback, and newest-first ordering. Handle dates outside the native filter's useful range conservatively. Compare against an unfiltered export for project, tag, subproject, sibling, cutoff, old date, and time zone cases. Measure release builds on small and larger disposable stores.
+2. **Local test feedback.** Document Nextest as an optional local runner while retaining Cargo's CI and documentation test path. Isolate the [pseudo-terminal](../../tests/terminal.rs) from inherited Kitty settings. Confirm identical test selection and measure the warm suite. The first run identified the 15-task Today fixture as the slowest test. Import the bulk of its setup together, keep real CLI additions for both ready and waiting tasks, and compare the isolated test before and after.
 3. **Interactive workflows.** Exercise the real Review and editor through a pseudo-terminal using saved items and a disposable editor. Test navigation, skip, invalid edits, cancellation, confirmation, and the resulting queue, history, and tasks. Test triage scope, stale ordering, active and waiting exclusions, actions, summary, and undo.
 4. **Capture and recovery.** Use synthetic audio, mock servers, and controlled worker termination to cover hotkey startup and shutdown, live meeting spooling failures, cancellation during transcription, and recoverable pending audio. Simulate uncertain follow-up annotations and failed reads after acknowledged writes. Verify the journal, warnings, and absence of duplicate retry work.
 5. **Workspace reads.** Request recent findings only for interactive Review. Keep open tasks for identity checks and keep the model's project and tag context. Check plain, automatic, hotkey, retry, and meeting paths with counted subprocesses. Preserve warnings for reads that still run.
@@ -18,7 +18,7 @@ The starting checkout had 390 passing tests on macOS with Taskwarrior 3.6.0. Dis
 
 ## Verification
 
-Use the [isolated harness](../tests/support/mod.rs) with a disposable Git repository, config, Taskwarrior database, and state. Keep model traffic on loopback and use no real microphone, external editor configuration, or desktop notifications. Use deterministic output assertions and process counts in tests. Keep elapsed time comparisons outside pass criteria.
+Use the [isolated harness](../../tests/support/mod.rs) with a disposable Git repository, config, Taskwarrior database, and state. Keep model traffic on loopback and use no real microphone, external editor configuration, or desktop notifications. Use deterministic output assertions and process counts in tests. Keep elapsed time comparisons outside pass criteria.
 
 Run focused tests during each change, then formatting, Clippy, the complete locked suite with Taskwarrior required, and line coverage. Verify the supported Rust version and both native Taskwarrior generations where available. Report platform gaps separately. For speed comparisons, alternate the baseline and changed release binaries on the same fixtures, warm both first, and compare outputs before interpreting medians. Keep component measurements separate from end-to-end timings.
 
@@ -52,7 +52,7 @@ Converting `--file` WAV input to 16 kHz mono cut the upload of a one-minute 48 k
 
 ### TLS provider
 
-HTTPS goes through `reqwest` with `rustls` and its default cryptography, `aws-lc-rs`. A December 2026 comparison with `ring` on Apple Silicon (Rust 1.100, two build jobs, without `sccache`, alternating builds) measured a stripped release binary of 8.9 MB with `aws-lc-rs` and 7.5 MB with `ring`, 1.4 MB or 16 % smaller. Whole clean builds varied from 114 to 336 seconds with machine load, so they gave no usable comparison; per crate, `aws-lc-sys` took 35 to 39 seconds against 5 to 11 seconds for `ring`, about 30 seconds per clean build. Both are inside the licences allowed by [deny.toml](../deny.toml) and need at most Rust 1.71, both work on macOS and Linux, and both compile C, so neither makes the build C-free.
+HTTPS goes through `reqwest` with `rustls` and its default cryptography, `aws-lc-rs`. A December 2026 comparison with `ring` on Apple Silicon (Rust 1.100, two build jobs, without `sccache`, alternating builds) measured a stripped release binary of 8.9 MB with `aws-lc-rs` and 7.5 MB with `ring`, 1.4 MB or 16 % smaller. Whole clean builds varied from 114 to 336 seconds with machine load, so they gave no usable comparison; per crate, `aws-lc-sys` took 35 to 39 seconds against 5 to 11 seconds for `ring`, about 30 seconds per clean build. Both are inside the licences allowed by [deny.toml](../../deny.toml) and need at most Rust 1.71, both work on macOS and Linux, and both compile C, so neither makes the build C-free.
 
 taskvoice keeps `aws-lc-rs`. With it, `rustls` offers the post-quantum key exchange X25519MLKEM768 by default, while `rustls` 0.23 marks its `ring` provider as deprecated for lacking post-quantum support. Switching would also need the provider installed by hand before the first client, because `reqwest` without a built-in provider panics otherwise. 1.4 MB and half a minute per clean build do not outweigh that.
 
@@ -107,9 +107,9 @@ A cache of the open tasks for `status --oneline`, keyed by the Taskwarrior files
 
 The Today listing test now seeds 14 tasks in one native import and uses the CLI to add one ready and one waiting task. The isolated test took a median of 2.89 seconds before and 0.56 seconds after across five paired runs with warm binaries.
 
-All 408 tests passed with Taskwarrior required on macOS with Taskwarrior 3.6.0 and in a Debian container with Taskwarrior 2.6.2. Rust 1.89 also passed `cargo check --locked --all-targets` in the container.
+At the time, the whole suite passed with Taskwarrior required on macOS with Taskwarrior 3.6.0 and in a Debian container with Taskwarrior 2.6.2, and Rust 1.89 passed `cargo check --locked --all-targets` in the container.
 
-On the same warm macOS build, `CI=1 cargo test --locked --offline` took 22.3 seconds and `CI=1 cargo nextest run --locked --offline` took 12.9 seconds. Both ran all 408 tests. These are individual wall-clock observations. Cargo also checked for documentation tests, of which there were none.
+On the same warm macOS build, `CI=1 cargo nextest run --locked --offline` took about 58 % of the time of `CI=1 cargo test --locked --offline` (12.9 against 22.3 seconds, single wall-clock observations).
 
 Line coverage rose from **80.9% to 83.1%**. The comparison counts distinct source lines in the macOS `cargo llvm-cov` LCOV export under `src/`, excluding `tests.rs` files and inline test code. A line counts as covered if any run in the suite executed it. The raw HTML report includes test code, so its headline percentage differs.
 
@@ -124,4 +124,4 @@ Line coverage rose from **80.9% to 83.1%**. The comparison counts distinct sourc
 
 These tests use synthetic audio, child processes, loopback servers and pseudo-terminals. Live microphones, actual provider latency, desktop notification delivery and Kitty-specific interaction still need separate testing on the target system.
 
-Next: [Contributing](../CONTRIBUTING.md) · [Architecture](architecture.md)
+Next: [Contributing](../../CONTRIBUTING.md) · [Architecture](../architecture.md) · [Roadmap](../roadmap.md#measured-and-left-out)

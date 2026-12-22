@@ -12,7 +12,7 @@ def rewrite_links(items: list[dict], repository: str, prefix: str) -> None:
                 chapter["content"]
                 .replace("](README.md", "](index.md")
                 .replace("](../", f"]({repository}/")
-                .replace(f"]({repository}/llm.txt)", f"]({prefix}llms.txt)")
+                .replace(f"]({repository}/llms.txt)", f"]({prefix}llms.txt)")
                 .replace("](assets/", f"]({prefix}assets/")
             )
             rewrite_links(chapter["sub_items"], repository, prefix)

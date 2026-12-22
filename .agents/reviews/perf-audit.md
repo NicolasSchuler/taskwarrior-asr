@@ -4,7 +4,7 @@ Run this audit when investigating slow commands, excessive `task` subprocesses, 
 
 ## 1. Required Evidence Before Proposing Changes
 
-Gather concrete numbers first using the methodology in [docs/performance-and-test-plan.md](../../docs/performance-and-test-plan.md):
+Gather concrete numbers first using the methodology in [docs/contributing/performance-and-test-plan.md](../../docs/contributing/performance-and-test-plan.md):
 
 1. **Workload parameters:** Exact fixture scale (open tasks, completed tasks, findings, `history.jsonl` / `perf.jsonl` line counts, audio duration and sample rate, Review candidate count).
 2. **Release-build timings:** Paired alternating runs of baseline vs. candidate release binaries (`cargo build --release`) after warm-up, verifying identical outputs before comparing medians.
