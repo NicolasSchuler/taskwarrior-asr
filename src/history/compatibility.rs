@@ -4,7 +4,8 @@
 use super::{CommittedItem, plan, plan_batch};
 use crate::domain::{CommitOptions, DirectChange, Operation, StructuredItem, TaskUpdate};
 use crate::taskwarrior::{
-    TaskActionReceipt, TaskwarriorClient, TaskwarriorError as Error, validate_task_identifier,
+    TaskActionReceipt, TaskwarriorClient, TaskwarriorError as Error, clean_task_text,
+    validate_task_identifier,
 };
 
 #[allow(deprecated)]
@@ -62,6 +63,10 @@ impl TaskwarriorClient {
 
     #[cfg_attr(not(test), deprecated(note = "Use commit_batch for recorded changes"))]
     pub fn annotate_task(&self, target: &str, text: &str) -> Result<(), Error> {
+        if text.contains('\0') {
+            return Err(Error::InvalidText);
+        }
+        let text = clean_task_text(text);
         if text.trim().is_empty() {
             return Err(Error::NoOpUpdate {
                 id: target.to_owned(),

@@ -1573,3 +1573,65 @@ fn a_mixed_review_plan_rebuilds_its_annotation_policy_when_selection_changes() {
     let single = plan_batch(&selected[..1], &opts).unwrap();
     assert_eq!(preview_operation(&single.operations()[0]).len(), 2);
 }
+
+#[test]
+fn control_characters_are_cleaned_and_printable_text_survives() {
+    let cases = [
+        ("a\nb", "a b"),
+        ("a\r\n\r\nb", "a b"),
+        ("a \t b", "a b"),
+        ("\nleading", "leading"),
+        ("trailing\n", "trailing"),
+        ("Fix \u{1b}[31mred\u{1b}[0m bug", "Fix red bug"),
+        ("\u{1b}[38;5;208morange", "orange"),
+        ("title\u{1b}]0;window title\u{7}rest", "titlerest"),
+        ("link\u{1b}]8;;https://x\u{1b}\\text", "linktext"),
+        ("bell\u{7} and del\u{7f}", "bell and del"),
+        ("c1 \u{9b}31mcsi and \u{9d}0;osc\u{9c}end", "c1 csi and end"),
+        ("next\u{85}line", "next line"),
+        ("cursor \u{1b}OAup", "cursor up"),
+        ("\u{1b}(Bcharset", "charset"),
+        ("\u{1b}hello after Esc", "hello after Esc"),
+        ("unterminated \u{1b}[31", "unterminated "),
+        ("lone \u{1b}", "lone "),
+    ];
+    for (raw, clean) in cases {
+        assert_eq!(clean_task_text(raw), clean, "{raw:?}");
+    }
+    for printable in [
+        "emoji 😀 and e\u{301} and 研究 and Büro",
+        "zero\u{200d}width joiner and \u{202e} bidi stay for display code",
+        "",
+    ] {
+        assert!(matches!(
+            clean_task_text(printable),
+            std::borrow::Cow::Borrowed(text) if text == printable
+        ));
+    }
+    assert_eq!(
+        sanitize_project("\u{1b}[32mpaper").as_deref(),
+        Some("paper")
+    );
+    assert_eq!(
+        sanitize_tag("\u{1b}[31mred\u{1b}[0m").as_deref(),
+        Some("red")
+    );
+}
+
+#[test]
+fn exports_with_raw_control_characters_still_parse() {
+    let raw = "[\n{\"id\":1,\"description\":\"Fix \u{1b}[31mred\u{7} \\\"q\\\" \\\\ \u{1}😀 e\u{301}\",\
+               \"status\":\"pending\",\"uuid\":\"00000000-0000-4000-8000-000000000001\",\
+               \"annotations\":[{\"entry\":\"20261222T100000Z\",\"description\":\"note\u{1b}x\"}]}\n]\n";
+    let tasks: Vec<TwTask> = parse_export_json(raw).unwrap();
+    assert_eq!(
+        tasks[0].description,
+        "Fix \u{1b}[31mred\u{7} \"q\" \\ \u{1}😀 e\u{301}"
+    );
+    assert_eq!(tasks[0].annotations[0].description, "note\u{1b}x");
+    // Valid exports, including escaped control characters, parse as before.
+    let valid = "[{\"id\":1,\"description\":\"tab\\there\",\"status\":\"pending\",\"uuid\":\"u\"}]";
+    let tasks: Vec<TwTask> = parse_export_json(valid).unwrap();
+    assert_eq!(tasks[0].description, "tab\there");
+    assert!(parse_export_json::<Vec<TwTask>>("[{\"id\":\u{1b}}]").is_err());
+}

@@ -186,6 +186,56 @@ pub fn tw_timestamp_to_local_iso(raw: &str) -> String {
     raw.to_string()
 }
 
+/// Parse `task export` output. Taskwarrior escapes only some control characters inside JSON
+/// strings (`\n` and `\t`, but not ESC or BEL), so a task saved with such a character would make
+/// every export invalid JSON and lock the user out of every read command. Those raw characters
+/// are escaped as `\u00XX` first, so they come back as the characters themselves.
+pub(crate) fn parse_export_json<T: serde::de::DeserializeOwned>(
+    json: &str,
+) -> serde_json::Result<T> {
+    serde_json::from_str(&escape_raw_controls(json))
+}
+
+/// `json` with every raw byte below 0x20 inside a string literal replaced by its `\u00XX`
+/// escape. Bytes outside strings (the whitespace between values) and all UTF-8 text are left as
+/// they are; text without such bytes is returned without copying.
+fn escape_raw_controls(json: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in json.bytes().enumerate() {
+        if !in_string {
+            in_string = byte == b'"';
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' => escaped = true,
+            b'"' => in_string = false,
+            0x00..=0x1f => {
+                // Every byte below 0x80 is a whole character, so both slices end on a boundary.
+                let text = out.get_or_insert_with(|| String::with_capacity(json.len() + 16));
+                text.push_str(&json[copied..index]);
+                let _ = write!(text, "\\u{byte:04x}");
+                copied = index + 1;
+            }
+            _ => {}
+        }
+    }
+    match out {
+        None => std::borrow::Cow::Borrowed(json),
+        Some(mut text) => {
+            text.push_str(&json[copied..]);
+            std::borrow::Cow::Owned(text)
+        }
+    }
+}
+
 /// Parse created/logged task ID and UUID from Taskwarrior output (supporting TW 2.x and 3.x).
 pub fn parse_mutation_receipt(stdout: &str, stderr: &str) -> (Option<u64>, Option<String>) {
     let mut id = None;

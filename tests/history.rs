@@ -716,3 +716,130 @@ fn undo_handles_unavailable_steps_quoted_notes_same_batch_moves_and_native_proje
         "completed"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Control characters in task text (UX-2).
+// ---------------------------------------------------------------------------------------------
+
+fn annotate(target: &str, note: &str) -> StructuredItem {
+    StructuredItem {
+        kind: ItemKind::Annotate,
+        target: Some(target.into()),
+        ..todo(note)
+    }
+}
+
+fn notes(env: &IsolatedEnv, uuid: &str) -> Vec<String> {
+    let row = env
+        .export()
+        .into_iter()
+        .find(|t| t["uuid"] == uuid)
+        .unwrap();
+    row["annotations"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|n| n["description"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn run(env: &IsolatedEnv, args: &[&str]) -> (i32, String, String) {
+    let out = env.cmd().args(args).output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn control_characters_never_reach_taskwarrior_and_old_ones_do_not_break_reads() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let (code, stdout, stderr) = run(
+        &env,
+        &[
+            "add",
+            "Fix the \u{1b}[31mred\u{1b}[0m bug\u{7}\twith tab\r\nand newline 😀 e\u{301}",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(!stdout.contains("Could not verify"), "{stdout}");
+    assert_eq!(
+        env.export()[0]["description"],
+        "Fix the red bug with tab and newline 😀 e\u{301}"
+    );
+    let (code, _, stderr) = run(&env, &["note", "Finding \u{1b}]0;title\u{7}with OSC"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Model output and MCP calls go through the same planning.
+    let (env2, tw) = isolated();
+    let uuid = seed(&env2);
+    let items = [
+        annotate(&uuid, "Note \u{1b}[1mbold\u{1b}[0m\nsecond line"),
+        StructuredItem {
+            tags: vec!["\u{1b}[31mred".into()],
+            project: Some("\u{1b}[32mpaper".into()),
+            ..todo("Tagged \u{9b}31mtask")
+        },
+    ];
+    tw.commit_batch(&items, &CommitOptions::default(), &env2.state_dir)
+        .unwrap();
+    let rows = env2.export();
+    let created = rows.iter().find(|t| t["uuid"] != uuid.as_str()).unwrap();
+    assert_eq!(created["description"], "Tagged task");
+    assert_eq!(created["project"], "paper");
+    assert_eq!(created["tags"], serde_json::json!(["red"]));
+    assert_eq!(notes(&env2, &uuid), ["Note bold second line"]);
+
+    // Tasks saved with raw control characters by an older version or another tool.
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "--",
+        "Legacy \u{1b}[31mred\u{1b}[0m\u{7} task 😀",
+    ]);
+    env.task(&[
+        "log",
+        "project:paper.ablation",
+        "+finding",
+        "--",
+        "Legacy \u{1b}finding",
+    ]);
+    for args in [
+        &["today", "--plain"][..],
+        &["status"],
+        &["findings"],
+        &["--json", "today"],
+    ] {
+        let (code, stdout, stderr) = run(&env, args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert!(!stdout.contains('\u{1b}'), "{args:?}: {stdout:?}");
+    }
+    let (_, today, _) = run(&env, &["today", "--plain"]);
+    assert!(today.contains("Legacy") && today.contains('😀'), "{today}");
+
+    // Undo restores an old description as clean text.
+    let legacy = TaskwarriorClient::with_isolated_store("task", &env.taskrc, &env.taskdata);
+    let rows = legacy.export_tasks(None, Some("pending"), None).unwrap();
+    let old = rows
+        .iter()
+        .find(|t| t.description.starts_with("Legacy"))
+        .unwrap();
+    assert!(old.description.contains('\u{1b}'));
+    let rename = StructuredItem {
+        kind: ItemKind::Update,
+        target: Some(old.uuid.clone()),
+        ..todo("Renamed")
+    };
+    legacy
+        .commit_batch(&[rename], &CommitOptions::default(), &env.state_dir)
+        .unwrap();
+    legacy.undo_last_batch(&env.state_dir).unwrap().unwrap();
+    let restored = legacy.fetch_task(&old.uuid).unwrap().unwrap();
+    assert_eq!(restored.description, "Legacy red task 😀");
+}

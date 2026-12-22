@@ -1,6 +1,8 @@
 //! The native write boundary. A timeout after launch cannot be interpreted as
 //! a rejection. Keep the distinction all the way to recovery.
-use super::{TaskwarriorClient, TaskwarriorError as Error, parse_mutation_receipt};
+use super::{
+    TaskwarriorClient, TaskwarriorError as Error, clean_task_text, parse_mutation_receipt,
+};
 use std::process::Output;
 
 impl TaskwarriorClient {
@@ -122,8 +124,12 @@ impl Restoration {
                 Field::Wait if date => "wait",
                 Field::Priority if matches!(text, "" | "H" | "M" | "L") => "priority",
                 Field::Project if value.is_none() || is_safe_restorable_project(text) => "project",
-                Field::Description if !text.trim().is_empty() && !text.contains('\0') => {
-                    title = Some(text);
+                // An older value may hold control characters that make `task export` invalid
+                // JSON; restore the cleaned text instead.
+                Field::Description
+                    if !clean_task_text(text).trim().is_empty() && !text.contains('\0') =>
+                {
+                    title = Some(clean_task_text(text).trim().to_owned());
                     continue;
                 }
                 _ => {
@@ -145,7 +151,7 @@ impl Restoration {
             args.push(format!("{}{name}", if *add { '+' } else { '-' }));
         }
         if let Some(title) = title {
-            args.extend(["--".into(), title.into()]);
+            args.extend(["--".into(), title]);
         }
         Ok(Some(args))
     }
