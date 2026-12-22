@@ -110,6 +110,8 @@ fn append_schedule(command: &mut BuiltItemCommand) {
     }
 }
 
+/// The operation as `task` commands, for a person to read. The commit may write it another way
+/// (see [`super::import`] and [`super::edit`]), because the command line would alter some values.
 pub fn preview_operation(operation: &Operation) -> Vec<String> {
     let command = operation_command(operation);
     let primary = command

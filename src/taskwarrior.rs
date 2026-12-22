@@ -2,6 +2,7 @@
 //! exported task (`TwTask`) and the value rules in `domain`; planning in `planning`. Import those
 //! from their own modules.
 mod arguments;
+mod edit;
 mod error;
 mod export;
 mod fields;
@@ -10,7 +11,8 @@ mod import;
 mod process;
 mod queries;
 mod writes;
-pub(crate) use writes::{FailedExit, Restoration, Restored, is_safe_restorable_project};
+pub(crate) use edit::{Edit, is_restorable_project};
+pub(crate) use writes::FailedExit;
 
 pub(crate) use arguments::operation_command;
 pub use arguments::{BuiltItemCommand, preview_operation};

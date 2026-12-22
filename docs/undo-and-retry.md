@@ -171,6 +171,8 @@ Undo works the same way: a reversal Taskwarrior saved despite an error counts as
 
 taskvoice adds a new task together with its notes (the transcript, `git:` and other annotations) in one `task import`, so an `on-add` hook sees the notes as part of the new task. A hook that refuses the task refuses its notes with it, and the item stays for `retry`.
 
+A hook can also change a value while the change is saved. The receipt then shows what Taskwarrior stored, with a warning such as "Taskwarrior now shows another project than requested". Undo checks the same after it has put the earlier values back.
+
 ### If a write might have succeeded
 
 A timeout can occur after Taskwarrior has already changed a task. Run `taskvoice retry --list` and check stderr even when the list is empty. taskvoice keeps the following evidence outside the queue.

@@ -95,6 +95,7 @@ impl TaskwarriorClient {
             "rc.recurrence=no".to_string(),
         ];
         let mut scope_project: Option<String> = None;
+        let mut exact_tag: Option<String> = None;
         if let Some(raw_proj) = project {
             let trimmed = raw_proj.trim();
             if !trimmed.is_empty() {
@@ -105,7 +106,7 @@ impl TaskwarriorClient {
                 // Push down `project:<p>` to narrow Taskwarrior's query, then enforce exact
                 // `p` or dot-delimited subproject `p.*` isolation in Rust (Taskwarrior's
                 // `project:` and `project.startswith:` treat `.` as regex/prefix wildcards).
-                args.push(format!("project:{p}"));
+                args.push(project_filter(&p));
                 scope_project = Some(p);
             }
         }
@@ -131,7 +132,11 @@ impl TaskwarriorClient {
                     field: "tag",
                     raw: raw_tag.to_string(),
                 })?;
-                args.push(format!("+{t}"));
+                // Quoted for the same reason as a project (see `project_filter`); `+{t}` finds
+                // nothing for a tag such as `1on1`. `has` matches part of a tag, so the exact
+                // match is made below.
+                args.push(format!("tags.has:'{t}'"));
+                exact_tag = Some(t);
             }
         }
         if let Some(filter) = extra_filter {
@@ -153,6 +158,9 @@ impl TaskwarriorClient {
         if let Some(ref scope) = scope_project {
             tasks.retain(|t| project_matches_scope(t.project.as_deref(), scope));
         }
+        if let Some(tag) = &exact_tag {
+            tasks.retain(|t| t.tags.contains(tag));
+        }
         Ok(tasks)
     }
 
@@ -166,23 +174,7 @@ impl TaskwarriorClient {
         id_or_uuid: &str,
     ) -> Result<Option<ExportedTask>, TaskwarriorError> {
         let validated = validate_task_identifier(id_or_uuid)?;
-        let args = vec![
-            "rc.verbose=nothing".to_string(),
-            "rc.json.array=on".to_string(),
-            "rc.gc=0".to_string(),
-            "rc.recurrence=no".to_string(),
-            validated.clone(),
-            "export".to_string(),
-        ];
-        let out = self.run_raw(&args)?;
-        if !out.status.success() {
-            return Err(TaskwarriorError::from_failed_output(&out));
-        }
-        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let tasks: Vec<ExportedTask> = parse_export_json(&trimmed)?;
+        let tasks: Vec<ExportedTask> = self.export_task(&validated)?;
         let numeric = validated.parse::<u64>().ok();
         Ok(tasks.into_iter().find(|row| {
             let task = &row.task;
@@ -192,6 +184,31 @@ impl TaskwarriorClient {
                 task.uuid.eq_ignore_ascii_case(&validated)
             }
         }))
+    }
+
+    /// The rows `task export` prints for a checked ID or UUID, read as `T`.
+    pub(super) fn export_task<T: serde::de::DeserializeOwned>(
+        &self,
+        validated: &str,
+    ) -> Result<Vec<T>, TaskwarriorError> {
+        let args = vec![
+            "rc.verbose=nothing".to_string(),
+            "rc.json.array=on".to_string(),
+            "rc.gc=0".to_string(),
+            "rc.recurrence=no".to_string(),
+            validated.to_string(),
+            "export".to_string(),
+        ];
+        let out = self.run_raw(&args)?;
+        if !out.status.success() {
+            return Err(TaskwarriorError::from_failed_output(&out));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(parse_export_json(trimmed)?)
     }
 
     /// List existing projects from Taskwarrior.
@@ -215,7 +232,7 @@ impl TaskwarriorClient {
     }
 
     /// Run a read-only helper command such as `_projects` and return its standard output.
-    fn run_read_query(&self, command: &str) -> Result<String, TaskwarriorError> {
+    pub(super) fn run_read_query(&self, command: &str) -> Result<String, TaskwarriorError> {
         let args = vec![
             "rc.verbose=nothing".to_string(),
             "rc.gc=0".to_string(),
@@ -265,7 +282,7 @@ impl TaskwarriorClient {
         };
         let open = "( status:pending or status:waiting )";
         let filter = match &scope {
-            Some(p) => format!("( project:{p} and {open} ) or uuid:{uuid}"),
+            Some(p) => format!("( {} and {open} ) or uuid:{uuid}", project_filter(p)),
             None => format!("{open} or uuid:{uuid}"),
         };
         let rows = self.export_tasks_filtered(None, None, None, Some(&filter))?;
@@ -391,6 +408,13 @@ impl TaskwarriorClient {
             .map(|task| (task.task.uuid.to_ascii_lowercase(), task))
             .collect())
     }
+}
+
+/// Taskwarrior's filter for the sanitized project `name` and its subprojects. Without the quotes it
+/// computes a name that reads as an attribute (`status`, `due.year`, any the user defines) from
+/// each task and finds the wrong ones.
+fn project_filter(name: &str) -> String {
+    format!("project:'{name}'")
 }
 
 /// The result of a read that ran beside others: when Taskwarrior ran and failed, the read runs
