@@ -1662,3 +1662,28 @@ async fn live_chunks_go_one_at_a_time_while_recording_and_the_backlog_in_paralle
     assert!(at.is_sorted(), "{}", record.transcript);
     drop(tmp);
 }
+
+#[test]
+fn a_session_without_meta_is_listed_only_when_show_can_open_it() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+    let mut rec = live_test_record("20261222-100000-aaaaaa");
+    rec.created_at = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    save_meeting_session(state, &rec).unwrap();
+    let dir = session_dir(state, &rec.id);
+    fs::remove_file(dir.join("meta.json")).unwrap();
+    // Valid JSON with every field a list row needs, but a chunk this version cannot read.
+    let raw = fs::read_to_string(dir.join("session.json")).unwrap();
+    assert!(raw.contains("\"chunks\": []"), "{raw}");
+    fs::write(
+        dir.join("session.json"),
+        raw.replace("\"chunks\": []", "\"chunks\": [{\"index\": \"first\"}]"),
+    )
+    .unwrap();
+    let scan = super::store::scan_meetings(state, None, 0);
+    assert!(scan.entries.is_empty());
+    assert_eq!(scan.unreadable, [rec.id.clone()]);
+    assert!(load_meeting_session(state, &rec.id).is_err());
+}

@@ -153,7 +153,7 @@ Resolve a saved remainder before deleting the meeting or using `--recommit`. Use
    taskvoice meeting list
    ```
 
-   `list` (alias `ls`) shows each meeting’s ID, date, duration, title, status and proposed item count. Use `-n 5` for the latest five. `--all` covers every project, as does running outside Git. The list reads each meeting’s small `meta.json`, not its transcript. A meeting whose `session.json` is missing or damaged is named under the list instead of being left out silently; move its folder out of `meeting_sessions` in the [state directory](privacy.md#what-is-stored-on-your-machine) once you have looked at it.
+   `list` (alias `ls`) shows each meeting’s ID, date, duration, title, status and proposed item count. Use `-n 5` for the latest five. `--all` covers every project, as does running outside Git. The list reads each meeting’s small `meta.json`, not its transcript. A meeting that cannot be read is named under the list instead of being left out silently; move its folder out of `meeting_sessions` in the [state directory](privacy.md#what-is-stored-on-your-machine) once you have looked at it.
 
 2. Open the latest summary.
 

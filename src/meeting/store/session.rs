@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::model::{MEETING_FORMAT, MeetingListEntry, MeetingRecord, MeetingStatus};
+use super::model::{MEETING_FORMAT, MeetingListEntry, MeetingRecord};
 use crate::history::CommittedItem;
 use crate::state::format::{NewerFormat, ReadError, from_json, to_json_pretty, to_json_vec};
 use crate::state::{LockGuard, acquire_blocking_lock, try_acquire_exclusive_lock};
@@ -14,8 +14,6 @@ use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::project_matches_scope;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, Visitor};
 use uuid::Uuid;
 
 pub fn meeting_sessions_dir(state_dir: &Path) -> PathBuf {
@@ -99,7 +97,7 @@ fn persist(state_dir: &Path, record: &MeetingRecord) -> anyhow::Result<()> {
 }
 
 /// The meetings in scope, newest first and at most `limit` (0 for all), from one pass over
-/// `meeting_sessions/` that reads each session's small `meta.json` and never a transcript. Sessions
+/// `meeting_sessions/` that reads each session's small `meta.json`, not its transcript. Sessions
 /// a newer taskvoice wrote and sessions that cannot be read are left out; [`scan_meetings`]
 /// names them.
 pub fn list_meeting_entries(
@@ -127,8 +125,7 @@ pub(crate) struct MeetingScan {
 
 /// One pass over `meeting_sessions/`, newest first by directory name. A session's `meta.json`
 /// is enough for its row; `session.json` is read only when `meta.json` is missing, damaged or
-/// names another meeting, and then without keeping its transcript or chunks (see
-/// [`SessionHead`]).
+/// names another meeting (taskvoice has written `meta.json` with every session since 0.1.0).
 ///
 /// Generated IDs begin with their creation second (UTC), so with a `limit` the scan stops once
 /// it has that many rows and the next directory was created in an earlier second; sessions it
@@ -235,98 +232,13 @@ fn read_list_entry(dir_path: &Path, dir_name: &str) -> Listed {
             MEETING_FORMAT,
         )),
         Some(Ok(entry)) if entry.id == dir_name => Listed::Entry(entry),
-        _ => {
-            let Some(raw) = read_session_file(dir_path) else {
-                return Listed::Unreadable;
-            };
-            match from_json::<SessionHead>(&raw, MEETING_FORMAT) {
-                Ok(head) => Listed::Entry(head.into_entry(dir_name)),
-                Err(ReadError::Newer(found)) => Listed::Newer(NewerFormat::version(
-                    dir_path.join("session.json"),
-                    format!("meeting `{dir_name}`"),
-                    found,
-                    MEETING_FORMAT,
-                )),
-                Err(ReadError::Invalid) => Listed::Unreadable,
-            }
-        }
-    }
-}
-
-/// The fields of `session.json` a list row needs, read without keeping the transcript, the
-/// chunks or the analysis' text: only their word and item counts. For sessions without a usable
-/// `meta.json` (older versions wrote none, or a crash between the two files).
-#[derive(Deserialize)]
-struct SessionHead {
-    created_at: DateTime<Utc>,
-    title: String,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    attendees: Vec<String>,
-    #[serde(default)]
-    duration_secs: Option<f64>,
-    status: MeetingStatus,
-    #[serde(default)]
-    transcript: WordCount,
-    #[serde(default)]
-    analysis: Option<AnalysisCounts>,
-    #[serde(default)]
-    markdown_path: Option<PathBuf>,
-    #[serde(default)]
-    committed_task_count: usize,
-}
-
-impl SessionHead {
-    /// The row [`MeetingListEntry::from`] derives from the full record, bound to the directory's
-    /// name.
-    fn into_entry(self, dir_name: &str) -> MeetingListEntry {
-        let (decision_count, extracted_item_count) = self
-            .analysis
-            .map_or((0, 0), |a| (a.key_decisions.len(), a.items.len()));
-        MeetingListEntry {
-            id: dir_name.to_string(),
-            created_at: self.created_at,
-            title: self.title,
-            project: self.project,
-            attendees: self.attendees,
-            duration_secs: self.duration_secs,
-            status: self.status,
-            word_count: self.transcript.0,
-            decision_count,
-            extracted_item_count,
-            committed_task_count: self.committed_task_count,
-            markdown_path: self.markdown_path,
-        }
-    }
-}
-
-/// How many decisions and proposed items an analysis holds, without their text.
-#[derive(Deserialize)]
-struct AnalysisCounts {
-    #[serde(default)]
-    key_decisions: Vec<IgnoredAny>,
-    #[serde(default)]
-    items: Vec<IgnoredAny>,
-}
-
-/// The number of words in a JSON string, counted while it is parsed instead of kept.
-#[derive(Default)]
-struct WordCount(usize);
-
-impl<'de> Deserialize<'de> for WordCount {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Words;
-        impl Visitor<'_> for Words {
-            type Value = WordCount;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a transcript string")
-            }
-            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<WordCount, E> {
-                Ok(WordCount(text.split_whitespace().count()))
-            }
-        }
-        deserializer.deserialize_str(Words)
+        // Without a usable `meta.json` (a crash between the two writes, or a damaged file), the
+        // row comes from the whole record, so a listed meeting is one `show` can open.
+        _ => match load_verified_session_file(dir_path, dir_name) {
+            Ok(Some(record)) => Listed::Entry(MeetingListEntry::from(&record)),
+            Ok(None) => Listed::Unreadable,
+            Err(why) => Listed::Newer(why),
+        },
     }
 }
 
