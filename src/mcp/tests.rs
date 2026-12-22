@@ -59,7 +59,7 @@ async fn mcp_lifecycle_every_tool_batch_and_sync_markdown() {
     let taskrc = tmp.path().join("taskrc");
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
     crate::test_git::init(&repo);
     fs::write(
         repo.join(".taskvoice.toml"),
@@ -279,7 +279,7 @@ async fn mcp_error_paths_jsonrpc_batch_and_last_repo_fallback() {
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&outside).unwrap();
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
     crate::test_git::init(&repo);
     write_last_repo(&state, &repo, Some("active-repo"));
 
@@ -357,7 +357,7 @@ async fn mcp_strict_jsonrpc_premutation_validation_and_meeting_scoping() {
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&cwd).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
 
     // Seed meetings in two separate projects to test `get_meeting` project isolation.
     let now = chrono::Utc::now();
@@ -455,7 +455,7 @@ fn isolated_server(tmp: &TempDir, default_project: Option<&str>) -> McpServer {
     let cwd = tmp.path().join("neutral");
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&cwd).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
     McpServer::new(
         Config::default(),

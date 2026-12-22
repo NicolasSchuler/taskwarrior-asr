@@ -10,7 +10,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// An isolated environment with one open task (#1) and one finding; returns the finding's
 /// short UUID.
 fn env_with_task_and_finding(llm: &MockServer) -> (IsolatedEnv, String) {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     let add = env.cmd().args(["add", "Send the draft"]).output().unwrap();
     assert!(add.status.success(), "{add:?}");
     let note = env
@@ -151,7 +154,10 @@ async fn embedding_server(llm: &MockServer) {
 /// Sixty long open tasks and forty findings in `paper.ablation`, the oldest of which, sharing
 /// no keyword with the question, is the one that answers it.
 fn crowded_env(llm: &MockServer) -> IsolatedEnv {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     let filler = "pending work item with a long description ".repeat(3);
     let mut tasks: Vec<Value> = (0..60)
         .map(|n| {

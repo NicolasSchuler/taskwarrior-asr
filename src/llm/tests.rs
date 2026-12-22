@@ -1467,8 +1467,31 @@ async fn a_connection_broken_mid_stream_is_an_interrupted_answer() {
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        let mut request = vec![0u8; 64 * 1024];
-        let _ = socket.read(&mut request).unwrap();
+        // Read the whole request: closing a socket with unread input resets the connection,
+        // which can throw away the answer before the client has read it.
+        let mut request = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request);
+            let Some(end) = text.find("\r\n\r\n") else {
+                assert!(n > 0, "the request ended early");
+                continue;
+            };
+            let length: usize = text[..end]
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+            assert!(n > 0, "the request ended early");
+        }
         let event = format!(
             "data: {}\n\n",
             json!({"choices": [{"delta": {"content": "- Send"}}]})
@@ -1478,7 +1501,6 @@ async fn a_connection_broken_mid_stream_is_an_interrupted_answer() {
         socket.write_all(head.as_bytes()).unwrap();
         socket.write_all(chunk.as_bytes()).unwrap();
         socket.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
         // Dropped without the closing chunk.
     });
     let client = LlmClient::new(LlmConfig {

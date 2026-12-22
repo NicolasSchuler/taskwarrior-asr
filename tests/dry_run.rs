@@ -300,7 +300,10 @@ fn retry_dry_run_previews_a_saved_capture_and_keeps_it_and_interrupted_ones_queu
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let uuid = add_open_task(&env);
     let failed = env.state_dir.join("failed");
     fs::create_dir_all(&failed).unwrap();

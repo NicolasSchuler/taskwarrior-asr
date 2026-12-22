@@ -190,15 +190,14 @@ mod tests {
             .await;
         let providers = Providers::new(&config(&server.uri(), &server.uri())).unwrap();
         let warming = providers.warm_up_targets(WarmUp::Both, true);
-        let start = Instant::now();
-        let requests = loop {
-            let requests = server.received_requests().await.unwrap();
-            if !requests.is_empty() || start.elapsed() > Duration::from_secs(5) {
-                break requests;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        crate::test_wait::wait_for_async("a warm-up request", || async {
+            let requests = server.received_requests().await?;
+            (!requests.is_empty()).then_some(())
+        })
+        .await;
+        // Time for a second, unwanted request to arrive.
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let requests = server.received_requests().await.unwrap();
         drop(warming);
         let [request] = requests.try_into().unwrap();
         assert_eq!(request.method.as_str(), "GET");
@@ -234,6 +233,10 @@ mod tests {
         }
     }
 
+    /// Far below [`WARM_UP_TIMEOUT`], the wait a warm-up in the foreground would add, and far
+    /// above what starting or dropping one takes on a loaded machine.
+    const AT_ONCE: Duration = Duration::from_secs(2);
+
     /// A server that accepts connections and never answers: the warm-up starts in the
     /// background, and dropping it returns at once and closes the connection.
     #[tokio::test]
@@ -243,7 +246,7 @@ mod tests {
         let providers = Providers::new(&config(&address, &address)).unwrap();
         let started = Instant::now();
         let warming = providers.warm_up_targets(WarmUp::Both, true);
-        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(started.elapsed() < AT_ONCE, "{:?}", started.elapsed());
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .unwrap()
@@ -253,7 +256,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&request[..read]).starts_with("GET /v1/models "));
         let dropped = Instant::now();
         drop(warming);
-        assert!(dropped.elapsed() < Duration::from_millis(50));
+        assert!(dropped.elapsed() < AT_ONCE, "{:?}", dropped.elapsed());
         let closed = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut request))
             .await
             .unwrap()
@@ -267,13 +270,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let connections = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&connections);
+        let replies = Arc::new(AtomicUsize::new(0));
+        let (counted, replied) = (Arc::clone(&connections), Arc::clone(&replies));
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
                 counted.fetch_add(1, Ordering::SeqCst);
+                let replied = Arc::clone(&replied);
                 tokio::spawn(async move {
                     let mut buffer = vec![0; 4096];
                     while let Ok(read) = socket.read(&mut buffer).await {
@@ -284,16 +289,18 @@ mod tests {
                         if socket.write_all(reply.as_bytes()).await.is_err() {
                             return;
                         }
+                        replied.fetch_add(1, Ordering::SeqCst);
                     }
                 });
             }
         });
         let providers = Providers::new(&config(&address, &address)).unwrap();
         let warming = providers.warm_up_targets(WarmUp::LanguageModel, true);
-        let start = Instant::now();
-        while connections.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        crate::test_wait::wait_for_async("the warm-up's reply", || async {
+            (replies.load(Ordering::SeqCst) > 0).then_some(())
+        })
+        .await;
+        // Time for the warm-up to read the reply and hand the connection back to the pool.
         tokio::time::sleep(Duration::from_millis(200)).await;
         drop(warming);
         let reply = providers

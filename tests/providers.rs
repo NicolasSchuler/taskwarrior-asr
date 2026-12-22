@@ -322,7 +322,10 @@ async fn by_default_the_vocabulary_prompt_is_sent_and_no_other_field() {
 
 #[test]
 fn config_names_pass_through_fields_but_never_shows_their_values() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let secret = "sk-proj-zzzSECRETzzz";
     let set = config(&env, &["set", "llm.extra_body.api_hint", secret]);
     let all = config(&env, &["get"]);
@@ -721,7 +724,10 @@ async fn neither_a_repository_nor_the_environment_can_set_the_command() {
 
 #[test]
 fn the_command_setting_needs_a_file_argument() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let out = env
         .cmd()
         .args([

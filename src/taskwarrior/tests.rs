@@ -345,7 +345,7 @@ fn real_taskwarrior_exact_project_isolation_annotations_and_undo_if_installed() 
     let data = tmp.path().join("data");
     let state = tmp.path().join("state");
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
 
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
 
@@ -569,27 +569,56 @@ fn history_torn_tail_survives_append_and_undo_reverts_newest_batch() {
     assert_eq!(prev.history_warnings.len(), 1);
 }
 
-#[test]
-fn precommit_validation_global_project_mixed_transcript_and_real_undo() {
-    if !task_available_for_tests(
-        "precommit_validation_global_project_mixed_transcript_and_real_undo",
-    ) {
-        return;
-    }
+/// A store whose taskrc sets `default.project=work`, so that a test can prove `--global`
+/// overrides it: `(directory, client, state directory)`.
+fn store_with_default_project_work() -> (TempDir, TaskwarriorClient, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let data = tmp.path().join("data");
     let state = tmp.path().join("state");
     let taskrc = tmp.path().join("taskrc");
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&state).unwrap();
-    // Set default.project=work in taskrc to prove `--global` overrides it.
-    fs::write(
-        &taskrc,
-        format!("data.location={}\ndefault.project=work\n", data.display()),
-    )
-    .unwrap();
-
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "default.project=work\n");
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+    (tmp, tw, state)
+}
+
+/// "Buy milk globally" (priority L, tag `errand`), committed with `--global` while the default
+/// project is `work`: its UUID.
+fn commit_global_milk_task(tw: &TaskwarriorClient, state: &Path) -> String {
+    // `--global` (`project: Some("")`) clears `default.project=work` cleanly.
+    let global_opts = CommitOptions {
+        default_project: Some("work".into()),
+        ..Default::default()
+    };
+    let global_batch = tw
+        .commit_batch_with_source(
+            &[StructuredItem {
+                kind: ItemKind::Todo,
+                description: "Buy milk globally".into(),
+                target: None,
+                project: Some(String::new()),
+                due: None,
+                wait: None,
+                priority: Some(Priority::L),
+                tags: vec!["errand".into()],
+            }],
+            &global_opts,
+            state,
+            Some("test"),
+        )
+        .unwrap();
+    global_batch.items[0].uuid.clone().unwrap()
+}
+
+#[test]
+fn precommit_validation_rejects_a_batch_with_an_invalid_item_before_any_write() {
+    if !task_available_for_tests(
+        "precommit_validation_rejects_a_batch_with_an_invalid_item_before_any_write",
+    ) {
+        return;
+    }
+    let (_tmp, tw, state) = store_with_default_project_work();
 
     // Pre-commit validation rejects [valid Todo, empty Update] with no Taskwarrior write.
     let invalid_batch = vec![
@@ -623,35 +652,28 @@ fn precommit_validation_global_project_mixed_transcript_and_real_undo() {
             .unwrap()
             .is_empty()
     );
+}
 
-    // `--global` (`project: Some("")`) clears `default.project=work` cleanly.
-    let global_opts = CommitOptions {
-        default_project: Some("work".into()),
-        ..Default::default()
-    };
-    let global_batch = tw
-        .commit_batch_with_source(
-            &[StructuredItem {
-                kind: ItemKind::Todo,
-                description: "Buy milk globally".into(),
-                target: None,
-                project: Some(String::new()),
-                due: None,
-                wait: None,
-                priority: Some(Priority::L),
-                tags: vec!["errand".into()],
-            }],
-            &global_opts,
-            &state,
-            Some("test"),
-        )
-        .unwrap();
-    let global_uuid = global_batch.items[0].uuid.clone().unwrap();
+#[test]
+fn global_capture_clears_the_native_default_project() {
+    if !task_available_for_tests("global_capture_clears_the_native_default_project") {
+        return;
+    }
+    let (_tmp, tw, state) = store_with_default_project_work();
+    let global_uuid = commit_global_milk_task(&tw, &state);
     let fetched_global = tw.fetch_task(&global_uuid).unwrap().unwrap();
     assert_eq!(
         fetched_global.project, None,
         "--global must clear default.project"
     );
+}
+
+#[test]
+fn a_mixed_project_batch_never_annotates_the_raw_transcript() {
+    if !task_available_for_tests("a_mixed_project_batch_never_annotates_the_raw_transcript") {
+        return;
+    }
+    let (_tmp, tw, state) = store_with_default_project_work();
 
     // Mixed-project batch suppresses `raw_transcript` annotation to prevent cross-project leaks.
     let mixed_opts = CommitOptions {
@@ -698,6 +720,15 @@ fn precommit_validation_global_project_mixed_transcript_and_real_undo() {
             "mixed-project batch must suppress raw_transcript annotation"
         );
     }
+}
+
+#[test]
+fn undo_reverts_an_update_an_annotation_and_a_start_exactly() {
+    if !task_available_for_tests("undo_reverts_an_update_an_annotation_and_a_start_exactly") {
+        return;
+    }
+    let (_tmp, tw, state) = store_with_default_project_work();
+    let global_uuid = commit_global_milk_task(&tw, &state);
 
     // Undo reverts Update, Annotate and Start.
     tw.commit_batch_with_source(
@@ -786,11 +817,7 @@ fn global_assignment_overrides_native_default_for_both_creates() {
     }
     let tmp = TempDir::new().unwrap();
     let (tw, rc, data, state) = isolated_store(&tmp);
-    fs::write(
-        rc,
-        format!("data.location={}\ndefault.project=work\n", data.display()),
-    )
-    .unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&rc, &data, "default.project=work\n");
     let finding = StructuredItem {
         kind: ItemKind::Finding,
         ..todo("A global finding")
@@ -876,13 +903,25 @@ fn empty_batch(batch_id: &str) -> UndoBatch {
     }
 }
 
+/// A test store whose configuration leaves `hooks.location` at its default would run the hooks
+/// in the developer's `~/.task/hooks`: the client refuses it before any `task` runs.
+#[test]
+#[should_panic(expected = "must set hooks.location to an empty directory")]
+fn a_test_store_without_its_own_hook_directory_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let taskrc = tmp.path().join("taskrc");
+    let data = tmp.path().join("data");
+    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
+}
+
 /// Fresh Taskwarrior store under a temp dir: `(client, taskrc, data_dir, state_dir)`.
 fn isolated_store(tmp: &TempDir) -> (TaskwarriorClient, PathBuf, PathBuf, PathBuf) {
     let taskrc = tmp.path().join("taskrc");
     let data = tmp.path().join("data");
     let state = tmp.path().join("state");
     fs::create_dir_all(&data).unwrap();
-    fs::write(&taskrc, format!("data.location={}\n", data.display())).unwrap();
+    crate::taskwarrior::write_isolated_taskrc(&taskrc, &data, "");
     let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &data);
     (tw, taskrc, data, state)
 }
@@ -1364,6 +1403,49 @@ fn completed_since_matches_filtering_the_full_export_in_rust() {
         prefiltered,
         ["task 3", "task 4", "task 5", "task 6", "task 9"]
     );
+}
+
+/// The configuration file is looked for where Taskwarrior looks: `TASKRC`, then `~/.taskrc`,
+/// then the XDG folder.
+#[test]
+fn the_configuration_file_is_found_where_taskwarrior_looks() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let os = |path: &Path| Some(path.as_os_str().to_owned());
+    let find = |taskrc, xdg| process::find_rc_file(taskrc, os(home), xdg);
+    let default = home.join(".taskrc");
+    let own = home.join("own-taskrc");
+    assert_eq!(find(None, None), Some(default.clone()), "nothing exists");
+    let xdg_default = home.join(".config/task/taskrc");
+    fs::create_dir_all(xdg_default.parent().unwrap()).unwrap();
+    fs::write(&xdg_default, "").unwrap();
+    assert_eq!(find(None, None), Some(xdg_default));
+    let elsewhere = home.join("xdg");
+    assert_eq!(find(None, os(&elsewhere)), Some(default.clone()));
+    fs::write(&default, "").unwrap();
+    assert_eq!(find(None, None), Some(default));
+    assert_eq!(find(os(&own), None), Some(own));
+    assert_eq!(find(Some("~/own-taskrc".into()), None), None);
+    assert_eq!(process::find_rc_file(None, None, None), None);
+}
+
+/// Asked with `rc.confirmation=no`, Taskwarrior 2.x creates a missing configuration file without
+/// asking, where 3.x refuses. The readiness check must see the missing file on both and leave
+/// creating it to the user (DX-9).
+#[test]
+fn the_readiness_check_reports_a_missing_configuration_file_without_creating_it() {
+    if !task_available_for_tests(
+        "the_readiness_check_reports_a_missing_configuration_file_without_creating_it",
+    ) {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let taskrc = tmp.path().join("missing-taskrc");
+    let tw = TaskwarriorClient::with_isolated_store("task", &taskrc, &tmp.path().join("data"));
+    let err = tw.check_ready().unwrap_err();
+    assert!(TaskwarriorClient::lacks_rc_file(&err), "{err}");
+    assert!(!taskrc.exists(), "the check created the configuration file");
+    assert_eq!(tw.call_count(), 1);
 }
 
 #[cfg(unix)]
