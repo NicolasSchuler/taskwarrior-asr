@@ -43,7 +43,7 @@ use crate::ui::views::{
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
 use anyhow::bail;
-use chrono::Local;
+use chrono::{DateTime, FixedOffset, Local};
 use crossterm::event::{Event, KeyCode, KeyEventKind};
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
@@ -126,7 +126,6 @@ pub(crate) async fn run_voice_flow(
         cfg,
         state_dir,
         cwd,
-        explicit_project,
         explicit_instructions,
         allow_fallback,
         captured_at,
@@ -157,19 +156,8 @@ pub(crate) async fn run_voice_flow(
             if let Some(path) = audio_file {
                 // The file's transcription starts at once; the language model comes next.
                 let warming = providers.warm_up(WarmUp::LanguageModel);
-                let ctx_t0 = Instant::now();
-                let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
-                ctx.instructions =
-                    merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-                metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-                emit_context_warning(&ctx, mode, ui);
-                let handle = spawn_workspace_prefetch_at(
-                    tw.clone(),
-                    ctx.clone(),
-                    cfg.behavior.default_due_time.clone(),
-                    capture_clock(captured_at),
-                    ui.is_tty && !mode.yes,
-                );
+                let (ctx, handle) =
+                    resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
                 let (bytes, filename) = load_speech_file(path)?;
                 (
                     ctx,
@@ -192,22 +180,10 @@ pub(crate) async fn run_voice_flow(
                 // Connections to both servers open while the user speaks.
                 let warming = providers.warm_up(WarmUp::Both);
 
-                let ctx_t0 = Instant::now();
-                let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
-                ctx.instructions =
-                    merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
-                metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
-                emit_context_warning(&ctx, mode, ui);
-
                 // Fetched during the recording, so structuring waits for Taskwarrior only if the fetch
                 // outlasts the recording and transcription.
-                let handle = spawn_workspace_prefetch_at(
-                    tw.clone(),
-                    ctx.clone(),
-                    cfg.behavior.default_due_time.clone(),
-                    capture_clock(captured_at),
-                    ui.is_tty && !mode.yes,
-                );
+                let (ctx, handle) =
+                    resolve_and_prefetch(&request, output, &tw, captured_at, &mut metrics);
 
                 // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
                 let out = tokio::task::block_in_place(|| {
@@ -371,6 +347,42 @@ pub(crate) async fn run_voice_flow(
             RecordingOutcome::ReRecord => continue,
         }
     }
+}
+
+/// Resolve the repository context (with this capture's instructions merged in), show its warning,
+/// and start fetching the Taskwarrior workspace for Review.
+fn resolve_and_prefetch(
+    request: &CaptureRequest<'_>,
+    output: CaptureOutput,
+    tw: &TaskwarriorClient,
+    captured_at: DateTime<FixedOffset>,
+    metrics: &mut RunMetrics,
+) -> (
+    ResolvedContext,
+    tokio::task::JoinHandle<PrefetchedWorkspace>,
+) {
+    let CaptureRequest {
+        cfg,
+        state_dir,
+        cwd,
+        explicit_project,
+        explicit_instructions,
+        ..
+    } = *request;
+    let CaptureOutput { mode, ui, .. } = output;
+    let ctx_t0 = Instant::now();
+    let mut ctx = resolve_context(cfg, cwd, state_dir, explicit_project, false, true);
+    ctx.instructions = merge_instructions(&[ctx.instructions.as_deref(), explicit_instructions]);
+    metrics.ms.context = Some(ctx_t0.elapsed().as_millis() as u64);
+    emit_context_warning(&ctx, mode, ui);
+    let handle = spawn_workspace_prefetch_at(
+        tw.clone(),
+        ctx.clone(),
+        cfg.behavior.default_due_time.clone(),
+        capture_clock(captured_at),
+        ui.is_tty && !mode.yes,
+    );
+    (ctx, handle)
 }
 
 /// An encoded recording on its way through transcription, Review and commit.
