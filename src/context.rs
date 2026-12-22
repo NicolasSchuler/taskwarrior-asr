@@ -14,8 +14,10 @@
 //! project never writes that project's tasks into this repository's `sync_markdown` file.
 
 mod brief;
+mod git_cache;
 mod trust;
 pub use brief::*;
+pub(crate) use git_cache::GitCache;
 pub(crate) use trust::{
     RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions, repo_trust, revoke,
     take_withheld,
@@ -343,10 +345,6 @@ pub fn detect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
 pub fn detect_git_root(cwd: &Path) -> Option<PathBuf> {
     detect_git_metadata(cwd).map(|m| m.toplevel)
 }
-
-// Declared here, away from the other submodules, to keep merges with `context/trust.rs` apart.
-mod git_cache;
-pub(crate) use git_cache::GitCache;
 
 fn resolve_common_repo_name(cwd: &Path, toplevel: &Path, git_common_dir: &str) -> Option<String> {
     let common_path = {
