@@ -48,5 +48,27 @@ pub(crate) fn task_available_for_tests(test_name: &str) -> bool {
     false
 }
 
+/// Write a test store's `taskrc`: `data.location` at `data`, then `settings` (lines such as
+/// `default.project=work\n`), and `hooks.location` at an empty directory next to it, so the hooks
+/// in the developer's own `~/.task/hooks` never run against the test store.
+#[cfg(test)]
+pub(crate) fn write_isolated_taskrc(
+    taskrc: &std::path::Path,
+    data: &std::path::Path,
+    settings: &str,
+) {
+    let hooks = taskrc.with_extension("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(
+        taskrc,
+        format!(
+            "data.location={}\n{settings}hooks.location={}\n",
+            data.display(),
+            hooks.display()
+        ),
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests;

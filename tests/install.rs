@@ -45,7 +45,10 @@ fn text(bytes: &[u8]) -> String {
 
 #[test]
 fn agent_commands_are_run_once_and_never_over_a_different_entry() {
-    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let home = env._tmp.path();
     let (log, path) = fake_agents(home);
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_taskvoice"));
@@ -122,7 +125,10 @@ fn agent_commands_are_run_once_and_never_over_a_different_entry() {
 
 #[test]
 fn json_settings_get_one_entry_with_a_backup_and_repeating_changes_nothing() {
-    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let home = env._tmp.path();
     let settings = home.join(".cursor/mcp.json");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
@@ -238,7 +244,10 @@ fn run_shell(
 /// in each shell installed here; the MCP server outside any repository then uses that repository.
 #[test]
 fn shell_hooks_record_the_repository_where_taskvoice_reads_it() {
-    let env = IsolatedEnv::new("http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let root = env._tmp.path();
     let outside = root.join("outside");
     fs::create_dir_all(&outside).unwrap();

@@ -38,7 +38,10 @@ fn undo_refuses_a_batch_a_newer_taskvoice_wrote_instead_of_undoing_an_older_one(
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let tw = TaskwarriorClient::with_isolated_store("task", &env.taskrc, &env.taskdata);
     tw.commit_batch(
         &[todo("Email the reviewers")],
@@ -95,7 +98,10 @@ fn undo_still_reads_batches_without_a_version_marker() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let tw = TaskwarriorClient::with_isolated_store("task", &env.taskrc, &env.taskdata);
     tw.commit_batch(
         &[todo("Email the reviewers")],
@@ -117,7 +123,10 @@ fn undo_still_reads_batches_without_a_version_marker() {
 
 #[test]
 fn retry_refuses_a_capture_a_newer_taskvoice_saved_and_lists_it_as_such() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let failed = env.state_dir.join("failed");
     fs::create_dir_all(&failed).unwrap();
     let older = failed.join("20261201-100000-000-aaaaaa.txt");
@@ -167,7 +176,10 @@ fn retry_refuses_a_capture_a_newer_taskvoice_saved_and_lists_it_as_such() {
 
 #[test]
 fn meetings_a_newer_taskvoice_saved_are_refused_and_named_in_the_list() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let sessions = env.state_dir.join("meeting_sessions");
     let id = "20261222-100000-abcdef";
     fs::create_dir_all(sessions.join(id)).unwrap();
@@ -207,7 +219,10 @@ fn meetings_a_newer_taskvoice_saved_are_refused_and_named_in_the_list() {
 
 #[test]
 fn perf_says_how_many_records_a_newer_taskvoice_wrote() {
-    let env = IsolatedEnv::new("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let perf = env.state_dir.join("perf.jsonl");
     let current = r#"{"v":1,"ts":"2026-12-22T10:00:00Z","cmd":"voice","outcome":"ok","ms":{},"total_machine_ms":10}"#;
     let older = r#"{"ts":"2026-12-21T10:00:00Z","cmd":"voice","outcome":"ok","ms":{},"total_machine_ms":12}"#;

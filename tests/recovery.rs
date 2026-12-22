@@ -292,11 +292,7 @@ fn an_orphaned_meeting_retry_can_be_dropped_but_cannot_write() {
 
 #[test]
 fn killing_retry_after_a_native_add_cannot_duplicate_it() {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        process::Stdio,
-        time::{Duration, Instant},
-    };
+    use std::{os::unix::fs::PermissionsExt, process::Stdio};
     if !task_installed() {
         return;
     }
@@ -321,7 +317,7 @@ for arg in "$@"; do
         task "$@" || exit 1
         touch "$TASKVOICE_STATE_DIR/added"
         n=0
-        while [ ! -f "$TASKVOICE_STATE_DIR/release" ] && [ "$n" -lt 100 ]; do
+        while [ ! -f "$TASKVOICE_STATE_DIR/release" ] && [ "$n" -lt 1200 ]; do
             n=$((n+1))
             sleep 0.05
         done
@@ -341,14 +337,13 @@ exec task "$@"
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !dir.join("added").exists() && Instant::now() < deadline {
+    support::wait::wait_until("the native add", || {
         assert!(
             child.try_wait().unwrap().is_none(),
             "no write acknowledgement"
         );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        dir.join("added").exists()
+    });
     child.kill().unwrap();
     child.wait().unwrap();
     fs::write(dir.join("release"), b"").unwrap();
@@ -404,7 +399,10 @@ async fn partial_text_commit_prints_the_receipt_of_what_was_saved_then_the_error
         return;
     }
     let llm = llm_replying(TWO_TODOS).await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     let task = env.task_rejecting(
         "Second remaining task",
         "Task 2 'Second remaining task' is locked by policy.",
@@ -471,7 +469,10 @@ async fn partial_text_commit_with_json_prints_one_document_and_exits_non_zero() 
         return;
     }
     let llm = llm_replying(TWO_TODOS).await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     let task = env.task_rejecting(
         "Second remaining task",
         "simulated rejection",
@@ -592,7 +593,10 @@ async fn partial_meeting_commit_with_json_prints_the_meeting_and_the_failure() {
         ]
     });
     let llm = llm_replying(&analysis.to_string()).await;
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     let transcript = env.repo.join("sync.txt");
     fs::write(&transcript, "We will do the first and the second thing.").unwrap();
     let task = env.task_rejecting(
@@ -632,8 +636,6 @@ async fn partial_meeting_commit_with_json_prints_the_meeting_and_the_failure() {
 // when the model cannot structure them.
 // ---------------------------------------------------------------------------------------------
 
-const UNREACHABLE: &str = "http://127.0.0.1:9/v1";
-
 /// The single saved capture, its text and its metadata.
 fn only_saved_transcript(env: &IsolatedEnv) -> (std::path::PathBuf, String, serde_json::Value) {
     let saved = env.failed_captures();
@@ -650,7 +652,10 @@ fn yes_text_with_an_unreachable_model_keeps_the_words_for_retry_and_fails() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let out = env
         .cmd()
         .args(["text", "Email reviewers by Friday", "--yes"])
@@ -678,7 +683,10 @@ fn yes_json_with_an_unreachable_model_prints_a_failure_document() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let out = env
         .cmd()
         .args(["text", "Email reviewers by Friday", "--yes", "--json"])
@@ -712,7 +720,10 @@ async fn yes_text_with_a_rejected_key_or_unusable_output_keeps_the_words_and_say
         .respond_with(wiremock::ResponseTemplate::new(401))
         .mount(&rejecting)
         .await;
-    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", rejecting.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", rejecting.uri()),
+    );
     let out = env
         .cmd()
         .args(["text", "Email reviewers by Friday", "--yes"])
@@ -726,7 +737,10 @@ async fn yes_text_with_a_rejected_key_or_unusable_output_keeps_the_words_and_say
 
     // The model answers, but its output is still unusable after the repair request.
     let babbling = llm_replying("I would be happy to help with that!").await;
-    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", babbling.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", babbling.uri()),
+    );
     let out = env
         .cmd()
         .args(["text", "Email reviewers by Friday", "--yes"])
@@ -746,7 +760,10 @@ fn allow_fallback_keeps_the_old_raw_text_task() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let out = env
         .cmd()
         .args(["text", "Email reviewers by Friday", "--yes", "--json"])
@@ -808,7 +825,10 @@ async fn yes_file_capture_with_an_unreachable_model_keeps_the_transcript() {
         )
         .mount(&asr)
         .await;
-    let env = IsolatedEnv::new(&format!("{}/v1", asr.uri()), UNREACHABLE);
+    let env = IsolatedEnv::new(
+        &format!("{}/v1", asr.uri()),
+        &support::net::unreachable_url(),
+    );
     let wav = env.repo.join("memo.wav");
     fs::write(
         &wav,
@@ -835,7 +855,10 @@ async fn retrying_with_the_model_still_down_keeps_the_capture_then_succeeds_late
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let first = env
         .cmd()
         .args(["text", "Email reviewers by Friday", "--yes"])
@@ -870,7 +893,10 @@ fn yes_meeting_with_an_unreachable_model_saves_the_notes_and_fails() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let transcript = env.repo.join("sync.txt");
     fs::write(&transcript, "We agreed to benchmark the kernel by Friday.").unwrap();
     let out = env
@@ -990,7 +1016,10 @@ async fn retry_resolves_relative_dates_from_the_capture_time_across_a_dst_change
         r#"{"items":[{"kind":"todo","description":"Submit the camera-ready","due":"2026-03-29"}]}"#,
     )
     .await;
-    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     let saved = save_raw_capture(
         &env,
         "20260330-100000-000-a1b2c3.txt",
@@ -1025,7 +1054,10 @@ async fn retry_keeps_the_speakers_date_after_a_time_zone_change() {
         return;
     }
     let llm = llm_replying(TWO_TODOS).await;
-    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     save_raw_capture(
         &env,
         "20261102-233000-000-a1b2c3.txt",
@@ -1085,7 +1117,10 @@ async fn retry_of_an_older_capture_falls_back_to_metadata_then_file_name_then_fi
         return;
     }
     let llm = llm_replying(TWO_TODOS).await;
-    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     save_raw_capture(
         &env,
         "20261221-120000-000-a1b2c3.txt",
@@ -1130,7 +1165,10 @@ async fn a_capture_keeps_its_capture_time_when_saved_again() {
     if !task_installed() {
         return;
     }
-    let env = IsolatedEnv::new(UNREACHABLE, UNREACHABLE);
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
     let before = chrono::Utc::now();
     let out = env
         .cmd()
@@ -1147,7 +1185,10 @@ async fn a_capture_keeps_its_capture_time_when_saved_again() {
     fs::remove_file(format!("{}.meta.json", path.display())).unwrap();
 
     let llm = llm_replying(TWO_TODOS).await;
-    let env = IsolatedEnv::new(UNREACHABLE, &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     save_raw_capture(
         &env,
         "20261102-233000-000-a1b2c3.txt",

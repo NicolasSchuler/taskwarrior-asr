@@ -771,11 +771,12 @@ mod tests {
             )
             .mount(&server)
             .await;
-        // Minimum 300 ms: a 0.1 s clip gets 450 ms, a 2 s recording 3.3 s.
+        // Minimum 300 ms: a 0.1 s clip gets 450 ms, a 10 s recording 15.3 s, which the 800 ms
+        // answer fits however loaded the machine is.
         let client = asr_client(&server, Duration::from_millis(300));
 
         let (long, short) = tokio::join!(
-            client.transcribe(silent_wav(2.0), "audio.wav", &[]),
+            client.transcribe(silent_wav(10.0), "audio.wav", &[]),
             client.transcribe(silent_wav(0.1), "audio.wav", &[]),
         );
         assert_eq!(long.unwrap(), "slow but fine");
@@ -867,8 +868,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
             .mount(&server)
             .await;
-        // A 1.6 s deadline leaves room for one 1 s Retry-After wait but not a second.
-        let client = asr_client(&server, Duration::from_millis(1_600));
+        // A 2 s deadline leaves room for one 1 s Retry-After wait (if the first answer takes less
+        // than 950 ms) but never for a second one.
+        let client = asr_client(&server, Duration::from_secs(2));
         let started = std::time::Instant::now();
         let err = client
             .transcribe(silent_wav(0.0), "audio.wav", &[])
@@ -887,7 +889,7 @@ mod tests {
             "{err}"
         );
         assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(1_600), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
@@ -900,16 +902,25 @@ mod tests {
             .mount(&server)
             .await;
         let client = asr_client(&server, Duration::from_secs(10));
-        // Like a cancelled spinner: the future is dropped while it waits to retry.
-        let waited = tokio::time::timeout(
-            Duration::from_millis(300),
-            client.transcribe(silent_wav(0.2), "audio.wav", &[]),
-        )
-        .await;
-        assert!(
-            waited.is_err(),
-            "the request should still be waiting to retry"
-        );
+        // Like a cancelled spinner: the future is dropped a moment after the server has answered
+        // the first request, while it waits to retry. `biased`: once that moment has come, the
+        // request is never polled again, however late this task runs.
+        let waiting_to_retry = async {
+            crate::test_wait::wait_for_async("the first request", || async {
+                let requests = server.received_requests().await?;
+                (!requests.is_empty()).then_some(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        tokio::select! {
+            biased;
+            () = waiting_to_retry => {}
+            result = client.transcribe(silent_wav(0.2), "audio.wav", &[]) => {
+                panic!("the request should still be waiting to retry: {result:?}")
+            }
+        }
+        // Longer than the one second the server asked to wait.
         tokio::time::sleep(Duration::from_millis(1_200)).await;
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }

@@ -19,7 +19,10 @@ fn json_result(output: Output) -> Value {
 }
 
 fn meeting_environment(llm: &MockServer) -> IsolatedEnv {
-    let env = IsolatedEnv::new("http://127.0.0.1:9/v1", &format!("{}/v1", llm.uri()));
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
     fs::write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
     env
 }
@@ -230,7 +233,6 @@ exit 0
 async fn a_running_reprocess_excludes_a_second_write_and_deletion() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
     let llm = MockServer::start().await;
     return_todo(&llm).await;
     let env = meeting_environment(&llm);
@@ -245,7 +247,7 @@ for arg do
         cat >/dev/null
         echo import >> calls
         i=0
-        while [ ! -f release ] && [ "$i" -lt 200 ]; do
+        while [ ! -f release ] && [ "$i" -lt 1200 ]; do
           sleep .05
           i=$((i + 1))
         done
@@ -277,10 +279,10 @@ exit 0
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !env.repo.join("calls").exists() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let calls = env.repo.join("calls");
+    support::wait::wait_until("the reprocessing to reach its task write", || {
+        calls.exists()
+    });
     let during = taskvoice::testing::load_meeting_session(&env.state_dir, id).unwrap();
     let competing = run(&args);
     let deleting = run(&["meeting", "delete", id, "--yes", "--delete-markdown"]);
