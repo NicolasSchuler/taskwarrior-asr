@@ -28,6 +28,7 @@ pub use capture::{
     render_recording_frame, render_structuring_frame, render_transcribing_frame,
     responsive_waveform_width,
 };
+pub(crate) use hints::{ESSENTIAL, KeyHint, fit_key_hints, fit_notice};
 pub use lists::{
     DigestReport, Severity, StatusMessage, TodayView, render_digest_markdown,
     render_findings_table, render_today_frame, render_today_selection, render_triage_selection,

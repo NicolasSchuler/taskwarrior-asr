@@ -2,6 +2,7 @@
 //! after a first cancel key.
 
 use super::text::display_width;
+use crate::ui::style;
 
 /// One entry of a view's key-hint bar.
 #[derive(Debug, Clone)]
@@ -91,6 +92,15 @@ pub(super) fn first_fitting<'a>(variants: &[&'a str], width: usize) -> &'a str {
         .copied()
         .find(|v| display_width(v) + HINT_INDENT.len() <= width)
         .unwrap_or_else(|| variants.last().copied().unwrap_or_default())
+}
+
+/// A question that replaces a key-hint bar after a first cancel key: the first of `variants`
+/// (longest first) that fits `width` columns, indented like the hints and painted as a warning.
+pub fn fit_notice(variants: &[&str], width: usize, color: bool) -> String {
+    format!(
+        "{HINT_INDENT}{}",
+        style::amber(color, first_fitting(variants, width))
+    )
 }
 
 /// The question that replaces the recording's key hints after the first cancel key.

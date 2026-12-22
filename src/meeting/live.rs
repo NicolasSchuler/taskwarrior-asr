@@ -25,7 +25,7 @@ use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::tty;
 use crate::ui::input::{DiscardKey, LastCancelKey, answer_discard_question};
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::responsive_waveform_width;
+use crate::ui::views::{RenderEnv, responsive_waveform_width};
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{UiContext, usable_size};
 
@@ -594,7 +594,7 @@ pub(super) fn run_live_meeting_recording_loop(
                 &meter,
                 &status_view,
                 repo_badge.as_deref(),
-                ui.color,
+                RenderEnv::current(ui),
             );
             renderer.render(&frame)?;
             rendered_static = true;

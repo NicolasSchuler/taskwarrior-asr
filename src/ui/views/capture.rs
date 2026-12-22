@@ -6,8 +6,8 @@ use std::time::Duration;
 use chrono::{DateTime, Local};
 
 use super::hints::{
-    ESSENTIAL, HINT_INDENT, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE,
-    first_fitting, fit_key_hints,
+    ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_key_hints,
+    fit_notice,
 };
 use super::text::{format_mm_ss_t, spinner_glyph, truncate_chars};
 use super::{Progress, RenderEnv};
@@ -79,10 +79,7 @@ pub fn render_header(
 /// The row added below the transcribing or structuring progress after the first Esc on a long
 /// recording, asking whether to discard it. Fits `width` columns.
 pub fn render_processing_discard_notice(width: usize, color: bool) -> String {
-    format!(
-        "{HINT_INDENT}{}",
-        style::amber(color, first_fitting(&PROCESSING_DISCARD_NOTICE, width))
-    )
+    fit_notice(&PROCESSING_DISCARD_NOTICE, width, color)
 }
 
 /// Compute a responsive waveform bar width that prevents wrapping on narrow splits/overlays.
@@ -138,10 +135,7 @@ pub fn render_recording_frame(
     }
 
     let hints = if confirm_discard {
-        format!(
-            "{HINT_INDENT}{}",
-            style::amber(color, first_fitting(&RECORDING_DISCARD_NOTICE, width))
-        )
+        fit_notice(&RECORDING_DISCARD_NOTICE, width, color)
     } else {
         let pause = if paused {
             "Space resume"

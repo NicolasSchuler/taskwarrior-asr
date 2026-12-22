@@ -5,9 +5,7 @@ use chrono::{DateTime, Local};
 
 use super::RenderEnv;
 use super::capture::{PipelineStage, render_header};
-use super::hints::{
-    ESSENTIAL, HINT_INDENT, KeyHint, REVIEW_DISCARD_NOTICE, first_fitting, fit_key_hints,
-};
+use super::hints::{ESSENTIAL, KeyHint, REVIEW_DISCARD_NOTICE, fit_key_hints, fit_notice};
 use super::text::{truncate_chars, viewport_window};
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
 use crate::planning::plan_batch;
@@ -380,10 +378,7 @@ pub fn render_review_selection(
         enabled: plan.is_some(),
     };
     if state.confirm_discard {
-        lines.push(format!(
-            "{HINT_INDENT}{}",
-            style::amber(color, first_fitting(&REVIEW_DISCARD_NOTICE, width))
-        ));
+        lines.push(fit_notice(&REVIEW_DISCARD_NOTICE, width, color));
         return finish(lines);
     }
     let active = cards.iter().filter(|card| !card.skipped).count();

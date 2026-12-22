@@ -10,7 +10,10 @@ use std::time::Duration;
 use chrono::Local;
 
 use super::model::{MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration};
-use crate::ui::views::{Progress, RenderEnv, spinner_glyph, truncate_chars};
+use crate::ui::views::{
+    ESSENTIAL, KeyHint, Progress, RenderEnv, fit_key_hints, fit_notice, spinner_glyph,
+    truncate_chars,
+};
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -81,13 +84,24 @@ fn render_meeting_header(
     line
 }
 
-/// Live inline recording frame for `taskvoice meeting`.
+/// The question that replaces the meeting recording's key hints after the first cancel key.
+const MEETING_DISCARD_NOTICE: [&str; 4] = [
+    "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording · [Enter] finish & save",
+    "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording",
+    "⚠ Discard recording? [y] yes · [Esc] no",
+    "⚠ Discard? [y] yes · [Esc] no",
+];
+
+/// Live inline recording frame for `taskvoice meeting`: header, meter and timer, chunk and
+/// bookmark counts, the latest words heard, and key hints fitting `env.width` columns (or,
+/// after a first cancel key, the question whether to discard the recording).
 pub fn render_meeting_recording_frame(
     meter: &WaveformMeter,
     st: &MeetingRecordingStatus<'_>,
     repo_badge: Option<&str>,
-    color: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
+    let RenderEnv { width, color, .. } = env;
     let mut lines = Vec::new();
     lines.push(render_meeting_header(0, repo_badge, color, st.paused));
 
@@ -172,26 +186,21 @@ pub fn render_meeting_recording_frame(
             style::dim(color, "(Enter save · Esc cancel)")
         ));
     } else if st.confirm_discard {
-        lines.push(format!(
-            "  {}",
-            style::amber(
-                color,
-                "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording · [Enter] finish & save"
-            )
-        ));
+        lines.push(fit_notice(&MEETING_DISCARD_NOTICE, width, color));
     } else {
-        let pause_hint = if st.paused {
+        let pause = if st.paused {
             "Space resume"
         } else {
             "Space pause"
         };
-        lines.push(format!(
-            "  {}",
-            style::dim(
-                color,
-                &format!("Enter finish · {pause_hint} · m bookmark · b note bookmark · Esc cancel")
-            )
-        ));
+        let hints = [
+            KeyHint::new("Enter finish", ESSENTIAL),
+            KeyHint::new(pause, 1),
+            KeyHint::new("m bookmark", 2),
+            KeyHint::new("b note bookmark", 3).or_short("b note"),
+            KeyHint::new("Esc cancel", ESSENTIAL),
+        ];
+        lines.push(style::dim(color, &fit_key_hints(&hints, width)));
     }
 
     lines
@@ -398,6 +407,80 @@ pub fn render_meetings_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::views::display_width;
+
+    fn recording(confirm_discard: bool, paused: bool) -> MeetingRecordingStatus<'static> {
+        MeetingRecordingStatus {
+            title: "Weekly paper sync",
+            elapsed: Duration::from_secs(1182),
+            paused,
+            live_transcribe: true,
+            chunks_saved: 4,
+            chunks_transcribed: 3,
+            chunks_failed: 0,
+            in_flight: true,
+            word_count: 2412,
+            bookmark_count: 2,
+            last_snippet: None,
+            last_error: None,
+            stream_warning: None,
+            disk_writer_behind: false,
+            bookmark_input: None,
+            confirm_discard,
+            flash_message: None,
+        }
+    }
+
+    /// The recording's key hints and its discard question fit one row at any width, keeping
+    /// how to finish and how to cancel.
+    #[test]
+    fn meeting_recording_hints_fit_the_width() {
+        let meter = WaveformMeter::new(12);
+        for width in [40, 50, 80, 120] {
+            for paused in [false, true] {
+                let frame = render_meeting_recording_frame(
+                    &meter,
+                    &recording(false, paused),
+                    None,
+                    RenderEnv::plain(width),
+                );
+                let hints = frame.last().unwrap();
+                assert!(display_width(hints) <= width, "{width}: {hints:?}");
+                assert!(
+                    hints.contains("Enter finish") && hints.contains("Esc cancel"),
+                    "{width}: {hints:?}"
+                );
+                let pause = if paused {
+                    "Space resume"
+                } else {
+                    "Space pause"
+                };
+                assert_eq!(hints.contains(pause), width >= 50, "{width}: {hints:?}");
+            }
+            let frame = render_meeting_recording_frame(
+                &meter,
+                &recording(true, false),
+                None,
+                RenderEnv::plain(width),
+            );
+            let notice = frame.last().unwrap();
+            assert!(display_width(notice) <= width, "{width}: {notice:?}");
+            assert!(
+                notice.contains("Discard") && notice.contains("[y] yes"),
+                "{width}: {notice:?}"
+            );
+        }
+        let wide = render_meeting_recording_frame(
+            &meter,
+            &recording(false, false),
+            None,
+            RenderEnv::plain(120),
+        );
+        assert_eq!(
+            wide.last().unwrap(),
+            "  Enter finish · Space pause · m bookmark · b note bookmark · Esc cancel"
+        );
+    }
 
     #[test]
     fn meeting_views_render_recording_summary_and_table_cleanly() {
@@ -422,7 +505,8 @@ mod tests {
             flash_message: Some("★ Bookmarked 01:01:05"),
         };
         let frame =
-            render_meeting_recording_frame(&meter, &status, Some("paper"), false).join("\n");
+            render_meeting_recording_frame(&meter, &status, Some("paper"), RenderEnv::plain(120))
+                .join("\n");
         assert!(frame.contains("MEETING"));
         assert!(frame.contains("01:01:05"));
         assert!(frame.contains("chunks: 2/3 (transcribing…)"));
