@@ -7,13 +7,14 @@
 //! two characters must stand alone, so `LR` finds "LR 0.1" and "(LR)" but not "LRU"; longer
 //! terms are found anywhere, so `token` finds "tokenizer".
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
 use chrono::{Days, NaiveDate};
 
-use crate::taskwarrior::TwTask;
+use crate::taskwarrior::{TwTask, clean_task_text};
 
 /// Terms with fewer characters than this must not touch a letter or digit on either side.
 const SHORT_TERM_CHARS: usize = 3;
@@ -176,7 +177,8 @@ impl SearchQuery {
     /// Whether every term is found in the task's description, project, one of its tags or one
     /// of its annotations.
     pub fn matches_task(&self, task: &TwTask) -> bool {
-        let fields: Vec<&str> = searchable_fields(task).collect();
+        let fields: Vec<Cow<'_, str>> = searchable_fields(task).collect();
+        let fields: Vec<&str> = fields.iter().map(AsRef::as_ref).collect();
         self.matches_fields(&fields)
     }
 
@@ -200,11 +202,14 @@ impl SearchQuery {
     }
 }
 
-fn searchable_fields(task: &TwTask) -> impl Iterator<Item = &str> {
+/// The text fields of a task, cleaned like new task text, so that a task stored before control
+/// characters were cleaned on the way in matches the same way (borrowed when already clean).
+fn searchable_fields(task: &TwTask) -> impl Iterator<Item = Cow<'_, str>> {
     std::iter::once(task.description.as_str())
         .chain(task.project.as_deref())
         .chain(task.tags.iter().map(String::as_str))
         .chain(task.annotations.iter().map(|a| a.description.as_str()))
+        .map(clean_task_text)
 }
 
 /// Filters for findings besides the text query. An empty filter matches everything.
@@ -333,26 +338,35 @@ pub fn rank_task_matches<'a>(tasks: &'a [TwTask], query: &SearchQuery) -> Vec<Ta
     if distinctive.is_empty() {
         distinctive = query.terms.iter().collect();
     }
-    let found = |term: &Term, task: &TwTask| {
-        term.is_in(&task.description) || task.tags.iter().any(|tag| term.is_in(tag))
+    // Descriptions and tags as `searchable_fields` cleans them.
+    let texts: Vec<(Cow<'_, str>, Vec<Cow<'_, str>>)> = tasks
+        .iter()
+        .map(|task| {
+            let tags = task.tags.iter().map(|tag| clean_task_text(tag)).collect();
+            (clean_task_text(&task.description), tags)
+        })
+        .collect();
+    let found = |term: &Term, (description, tags): &(Cow<'_, str>, Vec<Cow<'_, str>>)| {
+        term.is_in(description) || tags.iter().any(|tag| term.is_in(tag))
     };
     let total = tasks.len() as f64;
     let weights: Vec<f64> = distinctive
         .iter()
         .map(|term| {
-            let in_tasks = tasks.iter().filter(|task| found(term, task)).count() as f64;
+            let in_tasks = texts.iter().filter(|text| found(term, text)).count() as f64;
             ((total + 1.0) / (in_tasks + 1.0)).ln() + 1.0
         })
         .collect();
 
     let mut out: Vec<TaskMatch<'a>> = tasks
         .iter()
-        .filter_map(|task| {
+        .zip(&texts)
+        .filter_map(|(task, text)| {
             let mut matched = Vec::new();
             let mut missing = Vec::new();
             let mut score = 0.0;
             for (term, weight) in distinctive.iter().zip(&weights) {
-                if found(term, task) {
+                if found(term, text) {
                     matched.push(term.text.clone());
                     score += weight;
                 } else {
@@ -365,7 +379,7 @@ pub fn rank_task_matches<'a>(tasks: &'a [TwTask], query: &SearchQuery) -> Vec<Ta
             let exact_phrase = query
                 .whole
                 .as_ref()
-                .is_some_and(|whole| whole.is_in(&task.description));
+                .is_some_and(|whole| whole.is_in(&text.0));
             let strength = if exact_phrase || missing.is_empty() {
                 MatchStrength::Strong
             } else {
@@ -415,6 +429,21 @@ mod tests {
 
     fn q(text: &str) -> SearchQuery {
         SearchQuery::parse(text).unwrap()
+    }
+
+    #[test]
+    fn old_tasks_with_control_characters_match_like_cleaned_ones() {
+        // Written before control characters were cleaned on the way in: a colour sequence, a
+        // line break and a bell, which a new task would store as "Send invoice to Ada".
+        let old = task(1, "Send\u{1b}[1m invoice\n\tto Ada\u{7}");
+        assert!(q("\"send invoice to ada\"").matches_task(&old));
+        assert!(q("ada invoice").matches_task(&old));
+        // Escape-sequence letters are not text: `1m` is not a word of this task.
+        assert!(!q("1m").matches_task(&old));
+        let tasks = [old];
+        let ranked = rank_task_matches(&tasks, &q("send invoice"));
+        assert_eq!(ranked[0].strength, MatchStrength::Strong);
+        assert!(ranked[0].exact_phrase);
     }
 
     fn day(s: &str) -> NaiveDate {

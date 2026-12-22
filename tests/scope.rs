@@ -372,6 +372,8 @@ fn seed_marked_world(env: &IsolatedEnv) -> Vec<(&'static str, std::path::PathBuf
     );
     second["annotations"] =
         json!([{"entry": "20261201T100500Z", "description": "Xylophone shared note"}]);
+    // Completing the own task unblocks this one, which Taskwarrior may report.
+    second["depends"] = json!([OWN_UUID]);
     let mut blocked = task(
         "00000000-0000-4000-8000-000000000005",
         "Own blocked shared task",
