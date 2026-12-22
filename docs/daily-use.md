@@ -142,7 +142,7 @@ The branch comes from the `git:` annotation that `note` adds inside a repository
 taskvoice ask "What format did the editor ask for?"
 ```
 
-With a large project, taskvoice favors entries that match the question. It renders the answer in the terminal or prints Markdown when piped. Check important details against the original findings.
+taskvoice sends up to 16,000 characters of task data (about 4,000 tokens; change it with `ask.context_chars` in [your config](configuration.md#all-settings)): the five most urgent open tasks, then the tasks and findings that share words with the question, then the rest by urgency and date while there is room. The answer says when nothing matched among what was sent. It renders the answer in the terminal or prints Markdown when piped. Check important details against the original findings.
 
 To speak your question, run `taskvoice ask` and press <kbd>Enter</kbd> to stop recording. To use a file, pass `--file` followed by its path. If microphone transcription fails, [check for a saved question](undo-and-retry.md#retry-a-saved-capture).
 

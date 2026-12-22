@@ -246,14 +246,13 @@ pub(crate) async fn run_ask_flow(
     );
     let _ = renderer.render(&initial);
 
-    let mut fut = Box::pin(qa::run_qa_timed(
-        &tw,
-        llm,
-        &question,
-        scope_project,
-        &ctx.finding_tag,
-        &mut metrics.ms,
-    ));
+    let qa_request = qa::QaRequest {
+        question: &question,
+        project: scope_project,
+        finding_tag: &ctx.finding_tag,
+        context_chars: cfg.ask.context_budget(),
+    };
+    let mut fut = Box::pin(qa::run_qa_timed(&tw, llm, &qa_request, &mut metrics.ms));
     let mut interval = tokio::time::interval(Duration::from_millis(80));
     interval.tick().await;
 

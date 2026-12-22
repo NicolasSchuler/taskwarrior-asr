@@ -17,7 +17,7 @@ For captures, taskvoice connects to the [servers you configure](connect-servers.
 | Voice capture (`taskvoice`, `record`, the hotkey, retrying a saved recording) and a spoken `ask` question | Speech-to-text | The recording (a WAV `--file` converted to 16 kHz mono) and its file name (such as `audio.wav` or the `--file` name), the model name, the language hint if you set one, and your vocabulary as a spelling hint |
 | A meeting recording or meeting audio file | Speech-to-text | The audio (live recordings and WAV files in chunks) and chunk/file name, with your vocabulary, the attendee names and the end of the previous chunk's transcript as hints |
 | Voice or text capture, including the hotkey and retries from audio or a transcript | LLM | Text, date, time, a short calendar, project, finding and repository tags, the repository's `language` if set, vocabulary, instructions, project and tag names, and relevant open tasks (ID, description, due date) |
-| `ask` | LLM | The question, plus a capped selection of open tasks, recently completed tasks and findings, ranked by keyword and sent with their annotations |
+| `ask` | LLM | The question, plus a selection of open tasks, recently completed tasks and findings, with their annotations, up to `ask.context_chars` characters: the most urgent open tasks, then those matching the question's keywords, then the rest while there is room |
 | `digest --summarize` | LLM | Descriptions of recently completed tasks and findings, a few counts and the project name |
 | A meeting summary (`meeting`, `meeting reprocess`) | LLM | The full transcript, the title, attendee names and bookmarks, your instructions, and the same kind of task snapshot a capture sends |
 | `taskvoice doctor` | Both | A short silent recording and a tiny test prompt, with your configured models |
@@ -37,7 +37,7 @@ These limits can change between versions.
 | --- | --- |
 | Capture | 15 open tasks, 25 project names, 30 tag names and a 14-day calendar |
 | Meeting summary | 25 open tasks, with the same project and tag limits |
-| `ask` | 120 open tasks, 40 tasks completed in the last 30 days and 100 findings |
+| `ask` | 16,000 characters of task data (`ask.context_chars`), and at most 120 open tasks, 40 tasks completed in the last 30 days and 100 findings |
 | `digest --summarize` | 40 completed tasks and 40 findings |
 | `doctor` audio check | One second of silence |
 

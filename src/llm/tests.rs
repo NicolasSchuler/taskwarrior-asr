@@ -558,7 +558,12 @@ async fn a_reasoning_only_question_reply_is_an_error() {
             .mount(&server)
             .await;
         let result = fast_llm_client(&server)
-            .answer_question("hello", "[]", "all", Local::now())
+            .answer_question(AnswerPrompt {
+                question: "hello",
+                context_json: "[]",
+                scope_label: "all",
+                now: Local::now(),
+            })
             .await;
         assert!(matches!(result, Err(LlmError::InvalidSchema(_))));
     }
@@ -718,7 +723,12 @@ async fn llm_rejected_credentials_are_attempted_once() {
         .mount(&server)
         .await;
     let err = fast_llm_client(&server)
-        .answer_question("what is due?", "[]", "all", Local::now())
+        .answer_question(AnswerPrompt {
+            question: "what is due?",
+            context_json: "[]",
+            scope_label: "all",
+            now: Local::now(),
+        })
         .await
         .unwrap_err();
     assert!(matches!(err, LlmError::Unauthorized { .. }), "{err}");
@@ -739,7 +749,12 @@ async fn an_error_body_cannot_carry_escape_sequences_or_control_characters_into_
         .mount(&server)
         .await;
     let err = fast_llm_client(&server)
-        .answer_question("what is due?", "[]", "all", Local::now())
+        .answer_question(AnswerPrompt {
+            question: "what is due?",
+            context_json: "[]",
+            scope_label: "all",
+            now: Local::now(),
+        })
         .await
         .unwrap_err();
     let LlmError::HttpStatus { status, body, .. } = &err else {
@@ -770,7 +785,12 @@ async fn llm_retry_waits_as_long_as_retry_after_asks() {
 
     let started = std::time::Instant::now();
     let (answer, _) = fast_llm_client(&server)
-        .answer_question("what is due?", "[]", "all", Local::now())
+        .answer_question(AnswerPrompt {
+            question: "what is due?",
+            context_json: "[]",
+            scope_label: "all",
+            now: Local::now(),
+        })
         .await
         .unwrap();
     assert_eq!(answer, "Nothing is due.");

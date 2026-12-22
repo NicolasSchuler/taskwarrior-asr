@@ -66,6 +66,7 @@ For [text only](connect-servers.md#text-only-setup), an empty file or no file at
 | `llm.disable_thinking`, `llm.reasoning_effort` | Make a reasoning model answer directly when its replies are slow or unusable |
 | `llm.response_format` | Ask the server for JSON in the shape taskvoice expects. See [Reasoning models and JSON](connect-servers.md#reasoning-models-and-json) |
 | `asr.timeout_secs`, `llm.timeout_secs`, `meeting.llm_timeout_secs` | Give slow servers more time |
+| `ask.context_chars` | Send more or less task data with an [`ask` question](daily-use.md#ask-questions): more covers more tasks, less answers sooner on a slow local model |
 | `audio.device` | Record from a microphone other than the system default |
 | `behavior.finding_tag` | Mark findings with another tag |
 | `behavior.inbox_tag` | Tag what unreviewed captures save, so you can check it later. See [Captures without review](capture.md#captures-without-review) |

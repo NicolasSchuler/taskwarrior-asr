@@ -25,6 +25,9 @@ use crate::taskwarrior::TwTask;
 
 #[cfg(test)]
 pub use meeting::split_transcript_segments;
+#[cfg(test)]
+pub(crate) use question::ANSWER_SYSTEM_PROMPT as ANSWER_SYSTEM_PROMPT_FOR_TESTS;
+pub use question::AnswerPrompt;
 pub use transport::{LlmClient, StructuredOutput};
 pub use validation::{extract_json_object, strip_think_blocks};
 #[cfg(test)]

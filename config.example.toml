@@ -110,3 +110,8 @@ live_transcribe = true
 keep_audio = false
 # LLM timeout in seconds for meeting summaries (the larger of this and llm.timeout_secs is used).
 llm_timeout_secs = 180
+
+[ask]
+# Characters of task data sent with an `ask` question (about four per token; at least 2000): the
+# most urgent open tasks, then what matches the question, then the rest while there is room.
+context_chars = 16000

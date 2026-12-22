@@ -145,6 +145,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub behavior: BehaviorConfig,
     pub meeting: MeetingConfig,
+    pub ask: AskConfig,
 }
 
 /// `[asr]`: the OpenAI-compatible speech-to-text endpoint (`POST {base_url}/audio/transcriptions`).
@@ -674,6 +675,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "meeting.llm_timeout_secs",
         "TASKVOICE_MEETING_LLM_TIMEOUT_SECS",
     ),
+    ("ask.context_chars", "TASKVOICE_ASK_CONTEXT_CHARS"),
 ];
 
 /// Variables whose blank value deliberately clears a setting (every other blank variable counts
@@ -897,6 +899,35 @@ impl Default for MeetingConfig {
             keep_audio: false,
             llm_timeout_secs: 180,
         }
+    }
+}
+
+/// `[ask]`: questions about your tasks (`taskvoice ask`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AskConfig {
+    /// Characters of task data sent with a question, about four per token: the most urgent open
+    /// tasks, then tasks and findings that match the question, then the rest by urgency and
+    /// date while there is room. Values below [`MIN_ASK_CONTEXT_CHARS`] count as that.
+    /// Default 16000. Env: `TASKVOICE_ASK_CONTEXT_CHARS`.
+    pub context_chars: u64,
+}
+
+/// The smallest `ask.context_chars` taken into account.
+pub const MIN_ASK_CONTEXT_CHARS: u64 = 2_000;
+
+impl Default for AskConfig {
+    fn default() -> Self {
+        Self {
+            context_chars: 16_000,
+        }
+    }
+}
+
+impl AskConfig {
+    /// `context_chars`, raised to [`MIN_ASK_CONTEXT_CHARS`].
+    pub fn context_budget(&self) -> usize {
+        usize::try_from(self.context_chars.max(MIN_ASK_CONTEXT_CHARS)).unwrap_or(usize::MAX)
     }
 }
 
@@ -1135,6 +1166,9 @@ impl Config {
                 live_transcribe: false,
                 keep_audio: true,
                 llm_timeout_secs: 90,
+            },
+            ask: AskConfig {
+                context_chars: 8_000,
             },
         }
     }
@@ -1387,6 +1421,15 @@ impl Config {
             parse_u64,
         ) {
             self.meeting.llm_timeout_secs = secs;
+        }
+        if let Some(chars) = read_env(
+            lookup,
+            w,
+            "TASKVOICE_ASK_CONTEXT_CHARS",
+            "a whole number of characters",
+            parse_u64,
+        ) {
+            self.ask.context_chars = chars;
         }
         self.normalize();
         warnings
