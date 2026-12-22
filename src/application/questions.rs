@@ -7,14 +7,12 @@ use super::capture::{
 use super::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use super::{CaptureOutput, CaptureRequest, FlowOutcome, capture_origin, safety_copy_note};
 use crate::application::workspace::emit_context_warning;
-use crate::asr::AsrClient;
 use crate::audio::{AudioCapture, load_audio_file};
 use crate::cli::AskArgs;
 use crate::config::OverlayExit;
 use crate::context::resolve_context;
-use crate::http::build_http_client;
-use crate::llm::LlmClient;
 use crate::perf::{RunMetrics, format_timings_waterfall, record_perf};
+use crate::providers::Providers;
 use crate::recovery::store::{ASK_ASR_STAGE, save_failed_audio_with_meta};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
@@ -51,7 +49,7 @@ pub(crate) async fn run_ask_flow(
     metrics.asr_model = Some(cfg.asr.model.clone());
     metrics.llm_model = Some(cfg.llm.model.clone());
 
-    let shared_http = build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs))?;
+    let providers = Providers::new(cfg)?;
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
 
@@ -164,11 +162,10 @@ pub(crate) async fn run_ask_flow(
             }
         };
 
-        let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
         let asr_t0 = Instant::now();
         let text = match run_transcribing_stage(
             &mut renderer,
-            &asr,
+            &providers.asr,
             bytes.clone(),
             &filename,
             &ctx,
@@ -225,7 +222,7 @@ pub(crate) async fn run_ask_flow(
     let scope_label = scope_project.unwrap_or("all projects").to_string();
 
     let tw = TaskwarriorClient::default();
-    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http);
+    let llm = &providers.llm;
     let started = Instant::now();
     let mut tick = 0usize;
 

@@ -27,7 +27,6 @@ use anyhow::Context as _;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::asr::AsrClient;
 use crate::audio::{AudioCapture, AudioCaptureResult};
 use crate::capture_commit::{
     CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, OriginalAfterFailure, commit_capture,
@@ -36,15 +35,15 @@ use crate::config::Config;
 use crate::context::{
     ResolvedContext, merge_instructions, resolve_context, sync_markdown_if_configured,
 };
-use crate::http::build_http_client;
 use crate::in_flight::InFlightCapture;
-use crate::llm::{LlmClient, LlmError, StructureOutcome};
+use crate::llm::{LlmError, StructureOutcome};
 use crate::notify::{send_notification, summarize_commit_failure, summarize_committed_items};
 use crate::perf::{RunMetrics, record_perf};
 use crate::process::{
     detach_from_terminal, is_no_such_process, is_valid_signal_pid, process_is_alive,
     send_stop_signal,
 };
+use crate::providers::Providers;
 use crate::state::{ensure_private_dir, write_private_file_atomic};
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::worker_log::{WorkerLog, error_fact, last_logged_error, worker_log_path};
@@ -940,8 +939,8 @@ pub(crate) async fn process_worker_capture(
     }
 
     // One HTTP client for ASR and LLM; the Taskwarrior workspace is read while ASR runs.
-    let shared_http = match build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs)) {
-        Ok(client) => client,
+    let Providers { asr, llm } = match Providers::new(cfg) {
+        Ok(providers) => providers,
         Err(err) => {
             let note = preserve_for_retry(in_flight, "asr", no_safety_copy.as_deref());
             log.error(&format!("could not set up the HTTP client: {err} — {note}"));
@@ -951,8 +950,6 @@ pub(crate) async fn process_worker_capture(
             );
         }
     };
-    let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
-    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http);
     // The same clock a later `taskvoice retry` of this capture uses.
     let prefetch = spawn_workspace_prefetch_at(
         tw.clone(),

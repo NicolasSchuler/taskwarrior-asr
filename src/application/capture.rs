@@ -21,11 +21,11 @@ use crate::capture_commit::CaptureReview;
 use crate::cli::{Cli, TextArgs};
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
-use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::send_notification;
 use crate::perf::{RunMetrics, record_perf};
+use crate::providers::Providers;
 use crate::taskwarrior::{CommitOptions, TaskwarriorClient};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
@@ -138,7 +138,7 @@ pub(crate) async fn run_voice_flow(
         notify_enabled,
     } = output;
     let tw = TaskwarriorClient::default();
-    let shared_http = build_http_client(cfg.asr.timeout_secs.max(cfg.llm.timeout_secs))?;
+    let providers = Providers::new(cfg)?;
 
     loop {
         // A retry keeps the time the words were first spoken; a new recording starts now.
@@ -348,7 +348,7 @@ pub(crate) async fn run_voice_flow(
                 source,
             },
             RecordingInput {
-                shared_http: &shared_http,
+                providers: &providers,
                 prefetch_handle,
                 recording,
                 allow_rerecord: audio_file.is_none(),
@@ -390,7 +390,7 @@ pub(super) enum RecordingOutcome {
 /// deleted when the capture is committed or the user cancels, and moved into `failed/` (with the
 /// transcript, once there is one) when anything fails or a termination signal arrives.
 pub(super) struct RecordingInput<'a> {
-    pub(super) shared_http: &'a reqwest::Client,
+    pub(super) providers: &'a Providers,
     pub(super) prefetch_handle: tokio::task::JoinHandle<PrefetchedWorkspace>,
     pub(super) recording: Recording,
     pub(super) allow_rerecord: bool,
@@ -412,7 +412,7 @@ pub(super) async fn process_recording(
     } = execution;
     let CaptureOutput { cli, ui, .. } = output;
     let RecordingInput {
-        shared_http,
+        providers,
         prefetch_handle,
         recording,
         allow_rerecord,
@@ -427,10 +427,17 @@ pub(super) async fn process_recording(
     } = recording;
     let mut cancel = ProcessingCancel::new(input);
 
-    let asr = AsrClient::with_http_client(cfg.asr.clone(), shared_http.clone());
     let asr_t0 = Instant::now();
-    let transcribed =
-        run_transcribing_stage(renderer, &asr, bytes, &filename, ctx, ui, &mut cancel).await;
+    let transcribed = run_transcribing_stage(
+        renderer,
+        &providers.asr,
+        bytes,
+        &filename,
+        ctx,
+        ui,
+        &mut cancel,
+    )
+    .await;
     let transcript = match transcribed {
         Ok(StageResult::Ready(text)) => {
             metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
@@ -464,13 +471,12 @@ pub(super) async fn process_recording(
         });
     }
 
-    let llm = LlmClient::with_http_client(cfg.llm.clone(), shared_http.clone());
     let reviewed = run_structure_and_review(
         renderer,
         guard,
         StructureRequest {
             cfg,
-            llm: &llm,
+            llm: &providers.llm,
             prefetch_handle,
             state_dir,
             ctx,
@@ -640,7 +646,7 @@ pub(super) async fn run_text_string_flow(
         capture_clock(captured_at),
         ui.is_tty && !cli.yes,
     );
-    let llm = LlmClient::new(cfg.llm.clone())?;
+    let providers = Providers::new(cfg)?;
 
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
@@ -650,7 +656,7 @@ pub(super) async fn run_text_string_flow(
         &mut guard,
         StructureRequest {
             cfg,
-            llm: &llm,
+            llm: &providers.llm,
             prefetch_handle,
             state_dir,
             ctx: &ctx,

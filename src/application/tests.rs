@@ -3,9 +3,9 @@ use crate::capture_commit::CaptureOrigin;
 use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::{ResolvedContext, resolve_context};
-use crate::http::build_http_client;
 use crate::in_flight::{INTERRUPTED_STAGE, InFlightCapture};
 use crate::perf::RunMetrics;
+use crate::providers::Providers;
 use crate::recovery::store::{FailedCapture, list_failed_captures, read_failed_meta};
 use crate::taskwarrior::{ItemKind, Priority, StructuredItem, TaskwarriorClient, TwTask};
 use crate::ui::renderer::InlineRenderer;
@@ -162,7 +162,7 @@ impl RecordingHarness {
                 source: CaptureSource::Voice,
             },
             RecordingInput {
-                shared_http: &build_http_client(15).unwrap(),
+                providers: &Providers::new(&self.cfg).unwrap(),
                 prefetch_handle: prefetch,
                 allow_rerecord: true,
                 recording: Recording {

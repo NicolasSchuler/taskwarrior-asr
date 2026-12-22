@@ -72,6 +72,7 @@ pub mod perf;
 mod planning;
 mod process;
 mod prompt;
+mod providers;
 mod recovery;
 pub(crate) use prompt::{poll_prompt_line, read_prompt_line};
 pub mod qa;
