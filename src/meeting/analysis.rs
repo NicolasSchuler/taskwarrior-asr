@@ -17,7 +17,8 @@ use crate::llm::{
 };
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
-use crate::perf::{RunMetrics, receipt_badge, record_perf};
+use crate::perf::presentation::receipt_badge;
+use crate::perf::{RunMetrics, record_perf};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;

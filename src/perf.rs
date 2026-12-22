@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::{acquire_blocking_lock, open_private_append, write_private_file_atomic};
 pub(crate) mod presentation;
-use presentation::format_receipt_perf_badge;
 
 /// Maximum size of the log including the next record.
 const MAX_PERF_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -261,7 +260,7 @@ fn rotate_perf_log(path: &Path, available: usize) -> std::io::Result<()> {
 }
 
 /// Receipts only need the latest valid records. Reports still read the entire history.
-fn badge_history(state_dir: &Path) -> Vec<PerfRecord> {
+pub(super) fn badge_history(state_dir: &Path) -> Vec<PerfRecord> {
     let Ok(bytes) = fs::read(perf_log_path(state_dir)) else {
         return Vec::new();
     };
@@ -276,11 +275,6 @@ fn badge_history(state_dir: &Path) -> Vec<PerfRecord> {
         .collect();
     recent.reverse();
     recent
-}
-
-pub(crate) fn receipt_badge(state_dir: &Path, metrics: &RunMetrics, color: bool) -> String {
-    let preview = metrics.clone().into_record("ok");
-    format_receipt_perf_badge(&preview, &badge_history(state_dir), color)
 }
 
 /// All records in `perf.jsonl`, oldest first, skipping lines that do not parse.
@@ -454,7 +448,7 @@ pub fn percentile(values: &[u64], pct: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::presentation::render_perf_report;
+    use super::presentation::{format_receipt_perf_badge, render_perf_report};
     use super::*;
     use tempfile::TempDir;
 
