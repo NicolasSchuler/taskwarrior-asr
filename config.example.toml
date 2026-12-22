@@ -162,5 +162,6 @@ context_chars = 16000
 # conversation leaves your computer when the LLM is remote. Only here, never in .taskvoice.toml.
 harvest_sessions = false
 # Characters of conversation sent (1000 to 50000): your and the agent's newest messages, without
-# tool calls, tool output or anything that looks like a key.
+# tool calls or tool output, with known forms of keys and passwords replaced. A password written
+# in ordinary prose ("the password is …") is not recognised.
 harvest_max_chars = 12000

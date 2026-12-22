@@ -1080,7 +1080,7 @@ pub struct AgentsConfig {
     /// leaves your computer when the LLM is remote. Env: `TASKVOICE_AGENTS_HARVEST_SESSIONS`.
     pub harvest_sessions: bool,
     /// Characters of conversation `harvest` sends: the newest messages of you and the agent, without
-    /// tool calls, tool output or anything that looks like a key. Between
+    /// tool calls or tool output, with known forms of keys and passwords replaced. Between
     /// [`MIN_HARVEST_CHARS`] and [`MAX_HARVEST_CHARS`]; values outside count as the nearer one.
     /// Default 12000. Env: `TASKVOICE_AGENTS_HARVEST_MAX_CHARS`.
     pub harvest_max_chars: u64,

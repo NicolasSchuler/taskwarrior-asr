@@ -563,8 +563,9 @@ Examples:
   taskvoice install codex-harvest                     Print the Codex hook
   taskvoice inbox                                     Review what it proposed
 
-Only messages of you and the agent are sent, without tool calls, tool output or
-anything that looks like a key. See docs/coding-agents.md.";
+Only messages of you and the agent are sent, without tool calls or tool output.
+Known forms of keys and passwords are replaced; one written in prose is not.
+See docs/coding-agents.md.";
 
 const COMPLETIONS_EXAMPLES: &str = "\
 Examples:

@@ -1,6 +1,7 @@
 //! What `taskvoice harvest` takes from a coding agent's session transcript: the newest messages
-//! of the user and the agent as plain text, without tool calls, tool output, reasoning, context
-//! the agent inserted, or anything that looks like a key. Pure: the caller reads the file.
+//! of the user and the agent as plain text, without tool calls, tool output, reasoning or context
+//! the agent inserted, and with the known forms of keys and passwords replaced (see
+//! [`super::secrets`]). Pure: the caller reads the file.
 //!
 //! Both agents write JSON Lines, one event per line, and Codex says its format "isn't a stable
 //! interface for hooks", so the reader accepts the shapes below and skips every other line:
@@ -15,6 +16,8 @@
 
 use serde_json::Value;
 
+use super::secrets;
+
 /// Who wrote a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Speaker {
@@ -28,9 +31,6 @@ pub(crate) struct Turn {
     pub(crate) speaker: Speaker,
     pub(crate) text: String,
 }
-
-/// What replaces a value that looks like a key.
-const REDACTED: &str = "[redacted]";
 
 /// The messages in `jsonl`, oldest first. Lines that are not a message of the user or the agent,
 /// or hold nothing but tool traffic or inserted context, are skipped.
@@ -104,12 +104,10 @@ fn turn(line: &str) -> Option<Turn> {
 }
 
 /// `text` without the blocks an agent inserts (`<system-reminder>…</system-reminder>`,
-/// `<environment_context>…`, a slash command's `<command-name>…`), without private keys, and
-/// with every value that looks like a key replaced.
+/// `<environment_context>…`, a slash command's `<command-name>…`), and with the secrets
+/// [`secrets::redact`] knows replaced.
 fn clean(text: &str) -> String {
-    let text = strip_tagged_blocks(text);
-    let text = strip_private_keys(&text);
-    redact_keys(text.trim())
+    secrets::redact(strip_tagged_blocks(text).trim())
 }
 
 /// `text` without each `<name>…</name>` block whose tag name is lowercase letters, digits, `-`
@@ -139,131 +137,6 @@ fn strip_tagged_blocks(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// `text` with each PEM private key block (`-----BEGIN … PRIVATE KEY-----` to its `END` line)
-/// replaced; one without an end is cut off there.
-fn strip_private_keys(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(begin) = rest.find("-----BEGIN") {
-        let header_end = rest[begin..].find('\n').map_or(rest.len(), |n| begin + n);
-        if !rest[begin..header_end].contains("PRIVATE KEY") {
-            out.push_str(&rest[..header_end]);
-            rest = &rest[header_end..];
-            continue;
-        }
-        out.push_str(&rest[..begin]);
-        out.push_str(REDACTED);
-        rest = match rest[header_end..].find("-----END") {
-            Some(end) => {
-                let end = header_end + end;
-                let line_end = rest[end..].find('\n').map_or(rest.len(), |n| end + n);
-                &rest[line_end..]
-            }
-            None => "",
-        };
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `text` with every word that looks like a key, and the value after a name such as
-/// `api_key=` or `password:`, replaced by [`REDACTED`]. Line breaks are kept.
-fn redact_keys(text: &str) -> String {
-    text.lines()
-        .map(|line| {
-            let mut secret_follows = false;
-            line.split(' ')
-                .map(|word| {
-                    let redacted = if secret_follows && !word.is_empty() {
-                        Some(REDACTED.to_string())
-                    } else {
-                        redact_word(word)
-                    };
-                    if !word.is_empty() {
-                        secret_follows = word.eq_ignore_ascii_case("bearer")
-                            || (word.ends_with([':', '=']) && names_a_secret(word));
-                    }
-                    redacted.unwrap_or_else(|| word.to_string())
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// `word` with the key it is or holds replaced, or `None` to keep it.
-fn redact_word(word: &str) -> Option<String> {
-    // `NAME=value` and `"name": "value"` within one word.
-    if let Some((name, value)) = word.split_once(['=', ':'])
-        && !value.is_empty()
-        && names_a_secret(name)
-        && !value.starts_with("//")
-    {
-        let separator = &word[name.len()..=name.len()];
-        return Some(format!("{name}{separator}{REDACTED}"));
-    }
-    let core = word.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || "-_+/=".contains(c)));
-    looks_like_key(core).then(|| word.replace(core, REDACTED))
-}
-
-/// Whether `name` (a variable, setting or JSON key) names a secret.
-fn names_a_secret(name: &str) -> bool {
-    let name = name
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-        .to_ascii_lowercase();
-    ["key", "token", "secret", "password", "passwd", "credential"]
-        .iter()
-        .any(|part| name.ends_with(part))
-        || name == "authorization"
-}
-
-/// Whether `word` looks like a key: a known key prefix, or a long run of letters and digits as
-/// keys are. Git commit hashes and UUIDs are kept: they name commits and tasks.
-fn looks_like_key(word: &str) -> bool {
-    const PREFIXES: [&str; 16] = [
-        "sk-",
-        "sk_",
-        "pk_live_",
-        "rk_live_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "AKIA",
-        "AIza",
-        "hf_",
-    ];
-    let length = word.chars().count();
-    if length >= 16 && PREFIXES.iter().any(|prefix| word.starts_with(prefix)) {
-        return true;
-    }
-    // A JSON Web Token: three base64 parts, the first an encoded `{"`.
-    if word.starts_with("eyJ") && word.matches('.').count() == 2 && length >= 32 {
-        return true;
-    }
-    let hex = word.chars().all(|c| c.is_ascii_hexdigit());
-    let is_hash = hex && (length == 40 || length == 7 || length == 12);
-    let is_uuid = length == 36
-        && word.chars().enumerate().all(|(i, c)| {
-            matches!(i, 8 | 13 | 18 | 23) == (c == '-') && (c == '-' || c.is_ascii_hexdigit())
-        });
-    if is_hash || is_uuid || length < 32 {
-        return false;
-    }
-    word.chars().any(|c| c.is_ascii_digit())
-        && word.chars().any(|c| c.is_ascii_alphabetic())
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_+/=".contains(c))
-        && !word.contains("//")
 }
 
 #[cfg(test)]
