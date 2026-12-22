@@ -9,6 +9,7 @@ mod task;
 mod values;
 
 pub use links::IssueLink;
+pub(crate) use task::tw_utc;
 pub use task::{TW_UTC_FORMAT, TwAnnotation, TwTask, parse_tw_utc, tw_timestamp_to_local_iso};
 #[cfg(test)]
 pub(crate) use values::normalize_due_in_tz;
@@ -538,6 +539,30 @@ impl Field {
             Self::Priority => "priority",
             Self::Start => "start time",
             Self::Status => "status",
+        }
+    }
+
+    pub(crate) fn value(self, task: &TwTask) -> Option<String> {
+        match self {
+            Self::Description => Some(task.description.clone()),
+            Self::Status => Some(task.status.clone()),
+            Self::Priority => task.priority.clone(),
+            Self::Start => task.start.clone(),
+            Self::Project => task.project.clone(),
+            Self::Due => task.due.clone(),
+            Self::Wait => task.wait.clone(),
+        }
+    }
+
+    pub(crate) fn set(self, task: &mut TwTask, value: Option<String>) {
+        match self {
+            Self::Description => task.description = value.unwrap_or_default(),
+            Self::Status => task.status = value.unwrap_or_default(),
+            Self::Priority => task.priority = value,
+            Self::Start => task.start = value,
+            Self::Project => task.project = value,
+            Self::Due => task.due = value,
+            Self::Wait => task.wait = value,
         }
     }
 }
