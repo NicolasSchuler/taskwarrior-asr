@@ -4,6 +4,10 @@ This file lists the changes people notice when they upgrade taskvoice. The guide
 
 ## Unreleased
 
+## 0.2.2 (2026-12-23)
+
+- **Linux release build fix.** Avoided a `SIGPIPE` (exit code 141) race on `ldd --version` under `set -euo pipefail` in `scripts/build-linux-release.sh` so both `x86_64` and `aarch64` Linux release artifacts build reliably.
+
 ## 0.2.1 (2026-12-23)
 
 - **Reusable coding-agent skill.** Added `skills/taskvoice/SKILL.md` (and embedded it in the binary) covering both MCP and direct CLI workflows without needing a model server in taskvoice. Run `taskvoice install skill` to print it or `taskvoice install skill --apply` (optionally with `--to agents|project|claude|codex|gemini|agy|cursor|vscode` or `--dir DIR`) to install it ([Agent skill](docs/coding-agents.md#agent-skill)). The Claude Code plugin ships the same skill.
