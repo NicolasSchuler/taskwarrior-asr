@@ -175,8 +175,9 @@ fn gnome(sh: &str) -> String {
     )
 }
 
-/// The `install hotkey` text: the tools for `platform`, and how to print the recipe for one.
-pub fn hotkey_tools(platform: HotkeyPlatform) -> String {
+/// The `install hotkey` text: the tools for `platform`, and how to print the recipe for one. The
+/// rows fit `width` columns (`None`: a pipe, one line each).
+pub fn hotkey_tools(platform: HotkeyPlatform, width: Option<usize>) -> String {
     let tools: Vec<HotkeyTool> = HotkeyTool::value_variants()
         .iter()
         .copied()
@@ -193,8 +194,8 @@ pub fn hotkey_tools(platform: HotkeyPlatform) -> String {
         .collect();
     let example = tools.first().copied().map(name).unwrap_or_default();
     format!(
-        "A global key records from any app: press it once to start, again to stop and\nsave. Pick the tool that should listen for it:\n\n{}\nPrint the recipe for one of them:\n  taskvoice install hotkey --tool {example}\n",
-        two_columns(&rows)
+        "A global key records from any app: press it once to start, again to stop and save.\nPick the tool that should listen for it:\n\n{}\nPrint the recipe for one of them:\n  taskvoice install hotkey --tool {example}\n",
+        two_columns(&rows, width)
     )
 }
 
@@ -236,7 +237,7 @@ mod tests {
 
     #[test]
     fn the_list_names_the_tools_of_this_system_and_how_to_print_one() {
-        let mac = hotkey_tools(HotkeyPlatform::MacOs);
+        let mac = hotkey_tools(HotkeyPlatform::MacOs, None);
         for tool in ["shortcuts", "raycast", "skhd", "hammerspoon", "karabiner"] {
             assert!(mac.contains(&format!("\n  {tool} ")), "{tool}: {mac}");
         }
@@ -246,14 +247,14 @@ mod tests {
         );
         assert!(!mac.contains("gnome") && !mac.contains("toggle"), "{mac}");
 
-        let linux = hotkey_tools(HotkeyPlatform::Linux);
+        let linux = hotkey_tools(HotkeyPlatform::Linux, None);
         for tool in ["gnome", "kde", "hyprland", "sway"] {
             assert!(linux.contains(&format!("\n  {tool} ")), "{tool}: {linux}");
         }
         assert!(linux.contains("--tool gnome\n"), "{linux}");
         assert!(!linux.contains("skhd"), "{linux}");
 
-        let all = hotkey_tools(HotkeyPlatform::Other);
+        let all = hotkey_tools(HotkeyPlatform::Other, None);
         assert!(all.contains("skhd") && all.contains("hyprland"), "{all}");
     }
 

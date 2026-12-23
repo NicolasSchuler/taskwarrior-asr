@@ -25,6 +25,11 @@ impl Terminal {
     /// Run `cmd` on a new PTY. Unless `controlling`, the PTY is not the child's controlling
     /// terminal, so closing it sends no SIGHUP: the child only sees its input end.
     fn launch_with(cmd: &mut Command, controlling: bool) -> Self {
+        Self::launch_sized(cmd, controlling, 80, 24)
+    }
+
+    /// [`Terminal::launch_with`] in a window of `cols` and `rows` from the start.
+    fn launch_sized(cmd: &mut Command, controlling: bool, cols: u16, rows: u16) -> Self {
         // `openpty` returns inheritable descriptors. Marked close-on-exec under this lock, which
         // is also held while spawning, so no child (this one or another test's) keeps a master
         // open: closing it would then not hang up the terminal.
@@ -34,8 +39,8 @@ impl Terminal {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
-            ws_row: 24,
-            ws_col: 80,
+            ws_row: rows,
+            ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -165,6 +170,33 @@ impl Terminal {
             "missing {needle:?} in {:?}",
             String::from_utf8_lossy(&output)
         );
+    }
+
+    /// Everything the program prints until it exits, with plain line ends.
+    fn read_to_end(&mut self) -> String {
+        let mut output = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < PATIENCE {
+            let exited = self.child.try_wait().unwrap().is_some();
+            let mut fd = libc::pollfd {
+                fd: self.master().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll references a single live pollfd for the call.
+            if unsafe { libc::poll(&mut fd, 1, 50) } <= 0 {
+                if exited {
+                    break;
+                }
+                continue;
+            }
+            let mut buf = [0; 4096];
+            match self.master().read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => output.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&output).replace("\r\n", "\n")
     }
 
     /// Read until each of `needles` has appeared in what this call read, which it returns. One
@@ -3047,6 +3079,61 @@ fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
     assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
 }
 
+/// What the settings, setup and check commands say breaks between words in a narrow window and
+/// keeps one line per message in a pipe. Lines to copy (a command, a path) stay whole.
+#[test]
+fn settings_checks_and_setups_wrap_at_words_only_in_a_terminal() {
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    std::fs::remove_file(env.repo.join(".taskvoice.toml")).unwrap();
+    for (args, sentence) in [
+        (
+            &["trust"][..],
+            "A repository needs one only for settings of its own",
+        ),
+        (
+            &["install"],
+            "Its setup is printed; only `--apply` changes a file.",
+        ),
+        (
+            &["install", "hotkey"],
+            "press it once to start, again to stop and save.",
+        ),
+        (
+            &["config", "set", "llm.modle", "x"],
+            "`taskvoice config example` lists them all",
+        ),
+        (
+            &["doctor", "--skip-mic", "--skip-llm"],
+            "start your local server, or correct the port in",
+        ),
+    ] {
+        let piped = env.cmd().args(args).output().unwrap();
+        let text = [piped.stdout, piped.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        assert!(text.contains(sentence), "{args:?}: {text}");
+
+        let mut cmd = env.cmd();
+        cmd.env("NO_COLOR", "1").args(args);
+        let shown = Terminal::launch_sized(&mut cmd, true, 40, 24).read_to_end();
+        // `doctor` draws its progress first and shows the cursor again before its report.
+        let shown = shown.rsplit("\x1b[?25h").next().unwrap();
+        assert!(!shown.contains(sentence), "{args:?}: {shown}");
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words(shown).contains(sentence), "{args:?}: {shown}");
+        for line in shown.lines() {
+            assert!(
+                line.chars().count() <= 40
+                    || line.contains(['/', '`'])
+                    || line.trim_start().starts_with("taskvoice "),
+                "{args:?}: {line:?}"
+            );
+        }
+    }
+}
+
 /// The practice folders `taskvoice try` has in `temp`.
 fn practice_folders(temp: &std::path::Path) -> usize {
     std::fs::read_dir(temp)
@@ -3089,6 +3176,9 @@ fn try_tours_review_and_undo_on_practice_tasks_and_leaves_nothing_behind() {
     term.wait_until_all(&[
         "Reverted 3 changes from your voice capture",
         "That was the tour",
+        // It ends with what works without any server.
+        "taskvoice add \"",
+        "taskvoice today",
     ]);
     assert!(term.wait_exit().success());
 

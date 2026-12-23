@@ -109,7 +109,7 @@ Examples:
   taskvoice record                      Record until Enter, review, then save
   taskvoice                             The same: recording is the default
   taskvoice record --file memo.wav      Transcribe a saved recording instead
-  taskvoice record -i \"only deadlines\"  Steer the LLM for this capture
+  taskvoice record -i \"only deadlines\"  Say what matters in this one
   taskvoice record --yes                Save without review";
 
 const MEETING_EXAMPLES: &str = "\
@@ -198,7 +198,7 @@ but `resume`.";
 const CONFIG_EXAMPLES: &str = "\
 Examples:
   taskvoice config path                      Which file taskvoice reads
-  taskvoice config get                       What you changed; --all for the rest
+  taskvoice config get                       What you changed (or --all)
   taskvoice config get llm.model             The value in effect, keys hidden
   taskvoice config set llm.base_url http://localhost:8080/v1
   taskvoice config set vocabulary \"RoPE, FlashAttention-3\"
@@ -237,7 +237,7 @@ pub struct Cli {
     // `taskvoice toggle` starts the hotkey capture worker as a separate process: a global flag
     // that changes what a capture does must also be forwarded to it in
     // `toggle::launcher::capture_worker_command` (`src/toggle/launcher.rs`), or the worker silently ignores it.
-    /// Never ask: commit proposed items without review, drop or delete without confirmation
+    /// Never ask: save proposed changes without review, drop or delete without confirmation
     /// (`retry --drop`, `meeting delete`), and let `done` fail on an ambiguous match instead of prompting.
     /// A capture leaves out repository text you have not approved; `trust --yes` approves it.
     #[arg(short = 'y', long, global = true, help_heading = GLOBAL, hide_short_help = true)]
@@ -295,7 +295,7 @@ pub struct Cli {
     )]
     pub config: Option<PathBuf>,
 
-    /// Custom instructions / focus guidance for the LLM pass that structures a capture or
+    /// Extra instructions for the language model when it sorts a capture into tasks or
     /// summarizes a meeting (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`,
     /// `retry`, `toggle`).
     #[arg(
@@ -309,10 +309,10 @@ pub struct Cli {
     )]
     pub instructions: Option<String>,
 
-    /// When the LLM cannot structure a capture made with `--yes` or the hotkey (unreachable,
-    /// key rejected, timed out, or an unusable reply), save the words as one task anyway, as
-    /// earlier versions did. Without it such a capture is kept for `taskvoice retry` and
-    /// taskvoice exits with an error. For a meeting, finish with exit code 0 on a raw-only note.
+    /// When the language model cannot sort a capture made with `--yes` or the hotkey into tasks
+    /// (unreachable, key rejected, timed out, or an unusable reply), save the words as one task
+    /// anyway. Without it such a capture is kept for `taskvoice retry` and taskvoice exits with
+    /// an error. For a meeting, finish with exit code 0 on a note without a summary.
     #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub allow_fallback: bool,
 
@@ -376,8 +376,8 @@ pub enum Command {
 
     /// Record a capture, review it and save it (the default command).
     ///
-    /// Records from the microphone until you stop, transcribes and structures the words, shows
-    /// the proposed changes in Review and saves what you confirm to Taskwarrior.
+    /// Records from the microphone until you stop, turns the words into text and then into
+    /// tasks, shows the proposed changes in Review and saves what you confirm to Taskwarrior.
     #[command(after_help = RECORD_EXAMPLES)]
     Record(RecordArgs),
 
@@ -427,10 +427,9 @@ pub enum Command {
     #[command(visible_alias = "focus", after_help = TODAY_EXAMPLES)]
     Today(TodayArgs),
 
-    /// Go through stale tasks one at a time.
+    /// Go through tasks nobody touched for a while, one at a time.
     ///
-    /// Shows one card per open task nobody touched for a while: done, wait, change the
-    /// priority, keep or drop it.
+    /// Shows one card per open task: done, wait, change the priority, keep or drop it.
     #[command(after_help = TRIAGE_EXAMPLES)]
     Triage(TriageArgs),
 
@@ -438,7 +437,7 @@ pub enum Command {
     #[command(after_help = DONE_EXAMPLES)]
     Done(DoneArgs),
 
-    /// Undo the newest change to your tasks; again to go further back.
+    /// Undo the newest change; again to go further back.
     ///
     /// Undoes the most recent change from any command or project, including the hotkey and
     /// coding agents. A task changed since is not overwritten: undo says why it stops.
@@ -523,7 +522,7 @@ pub enum Command {
     ///
     /// Run by a coding agent's session-end hook (`taskvoice install claude-harvest` or
     /// `codex-harvest`) with the hook's input on stdin. When `agents.harvest_sessions` is on, it
-    /// sends the end of the session's conversation to your LLM and queues the findings and tasks
+    /// sends the end of the session's conversation to your language model and queues the findings and tasks
     /// it proposes in the inbox for Review; nothing reaches Taskwarrior before that. It returns
     /// at once and notes in worker.log what it did.
     #[command(after_help = HARVEST_EXAMPLES)]
@@ -999,11 +998,11 @@ pub struct MeetingReprocessArgs {
     #[arg(short = 'o', long, value_name = "MD_PATH")]
     pub output: Option<PathBuf>,
 
-    /// Update the meeting summary Markdown only without reviewing/committing Taskwarrior tasks.
+    /// Update only the note; do not propose tasks.
     #[arg(long)]
     pub no_tasks: bool,
 
-    /// Force re-committing extracted tasks even if this meeting already committed tasks earlier.
+    /// Propose the tasks again even if some of this meeting were saved before.
     #[arg(long)]
     pub recommit: bool,
 
@@ -1084,7 +1083,7 @@ pub struct MeetingDeleteArgs {
 
 #[derive(Debug, Args)]
 pub struct TextArgs {
-    /// Natural-language input to structure (reads stdin if omitted and stdin is piped).
+    /// What you would say, in your own words (reads stdin if omitted and stdin is piped).
     #[arg(value_name = "INPUT")]
     pub input: Vec<String>,
 
@@ -1153,7 +1152,7 @@ pub struct TodayArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct TriageArgs {
-    /// Triage stale tasks across all projects instead of only the active repo.
+    /// Go through the tasks of every project instead of only this repository's.
     #[arg(long)]
     pub all: bool,
 
@@ -1374,8 +1373,8 @@ pub struct DigestArgs {
     #[arg(long)]
     pub all: bool,
 
-    /// Ask the configured LLM to synthesize a 3–5 bullet executive summary (the digest is still
-    /// printed, with a warning, when the LLM is unavailable).
+    /// Ask the language model for a summary in 3–5 points (the digest is still printed, with a
+    /// warning, when the model does not answer).
     #[arg(long)]
     pub summarize: bool,
 }
@@ -1934,7 +1933,7 @@ fn parse_project(raw: &str) -> Result<String, String> {
 const EVERYDAY_COMMANDS: &[&str] = &["add", "today", "ask", "undo", "try", "init"];
 
 /// `taskvoice --help` lists the commands in these groups, in this order. Every visible command
-/// is in exactly one group or in [`UNGROUPED_COMMANDS`] (a test checks it), so a new command
+/// is in exactly one group or in `UNGROUPED_COMMANDS` (a test checks it), so a new command
 /// needs a place here.
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Capture", &["text", "inbox", "toggle", "import"]),
@@ -2317,7 +2316,7 @@ fn with_install_targets(
         return err;
     }
     let width = crate::tty::size().map_or(HELP_WIDTH, |(columns, _)| usize::from(columns));
-    let list: Vec<String> = install_targets()
+    let list: Vec<String> = install_targets(Some(width))
         .lines()
         .map(|line| wrap_prose(line, width, 0))
         .collect();

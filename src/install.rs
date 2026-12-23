@@ -128,8 +128,9 @@ const TARGET_GROUPS: &[(&str, &[(InstallTarget, &str)])] = &[
     ),
 ];
 
-/// What `taskvoice install` without a target shows: every target, by what it is for.
-pub(crate) fn install_targets() -> String {
+/// What `taskvoice install` without a target shows: every target, by what it is for. The rows
+/// fit `width` columns (`None`: a pipe, one line each).
+pub(crate) fn install_targets(width: Option<usize>) -> String {
     let mut out =
         String::from("Pick what to set up. Its setup is printed; only `--apply` changes a file.\n");
     for (heading, targets) in TARGET_GROUPS {
@@ -137,7 +138,7 @@ pub(crate) fn install_targets() -> String {
             .iter()
             .map(|(target, summary)| (target.name(), *summary))
             .collect();
-        out.push_str(&format!("\n{heading}:\n{}", two_columns(&rows)));
+        out.push_str(&format!("\n{heading}:\n{}", two_columns(&rows, width)));
     }
     out.push_str(
         "\nPrint one setup:\n  taskvoice install hotkey\nEvery option: `taskvoice install --help`\n",
@@ -145,12 +146,27 @@ pub(crate) fn install_targets() -> String {
     out
 }
 
-/// `rows` as indented lines with their second column aligned.
-fn two_columns(rows: &[(String, &str)]) -> String {
+/// `rows` as indented lines with their second column aligned. In a terminal `width` columns wide
+/// a long summary goes on under itself, or below its name when that column would be too narrow.
+fn two_columns(rows: &[(String, &str)], width: Option<usize>) -> String {
     // The longest target name, so that every list of names lines up.
     const NAMES: usize = "claude-desktop".len();
+    const SUMMARY_AT: usize = NAMES + 4;
+    const BELOW: usize = 6;
+    let below = width.is_some_and(|width| width < SUMMARY_AT + 20);
     rows.iter()
-        .map(|(name, summary)| format!("  {name:<NAMES$}  {summary}\n"))
+        .map(|(name, summary)| {
+            let (start, indent) = if below {
+                (format!("  {name}\n{:BELOW$}", ""), BELOW)
+            } else {
+                (format!("  {name:<NAMES$}  "), SUMMARY_AT)
+            };
+            let lines = match width {
+                Some(width) => views::wrap_words(summary, width.saturating_sub(indent).max(1)),
+                None => vec![(*summary).to_string()],
+            };
+            format!("{start}{}\n", lines.join(&format!("\n{:indent$}", "")))
+        })
         .collect()
 }
 
@@ -274,7 +290,7 @@ pub fn run_install(
         InstallTarget::Shell => shell::shell_snippet(options.shell),
         InstallTarget::Hotkey => match options.hotkey_tool {
             Some(tool) => hotkey_recipe(tool, &exe),
-            None => hotkey_tools(HotkeyPlatform::current()),
+            None => hotkey_tools(HotkeyPlatform::current(), options.width),
         },
         InstallTarget::ClaudeHarvest => harvest::install(
             harvest::HookAgent::Claude,
@@ -492,7 +508,7 @@ mod tests {
 
     #[test]
     fn the_target_list_names_every_target_once_and_fits_80_columns() {
-        let list = install_targets();
+        let list = install_targets(None);
         for target in InstallTarget::value_variants() {
             let rows = list
                 .lines()
@@ -503,6 +519,17 @@ mod tests {
         for line in list.lines() {
             assert!(line.chars().count() <= 80, "{line:?}");
         }
+        // Narrower, a summary goes on under itself or starts below its name.
+        let narrow = install_targets(Some(40));
+        assert!(
+            narrow.contains("  vscode          VS Code and GitHub\n                  Copilot\n"),
+            "{narrow}"
+        );
+        let below = install_targets(Some(30));
+        assert!(
+            below.contains("  hotkey\n      From any app, without a\n      terminal\n"),
+            "{below}"
+        );
     }
 
     /// In a terminal, comments and sentences wrap at words and stay comments; what is there to

@@ -21,7 +21,7 @@ use crate::recovery::store::FailedItemsPayload;
 use crate::shutdown::termination_requested;
 use crate::taskwarrior::{TASK_BIN_ENV, TaskwarriorClient};
 use crate::ui::input::read_prompt_line;
-use crate::ui::{UiContext, style};
+use crate::ui::{UiContext, style, wrap_for_stderr};
 use anyhow::{Context as _, bail};
 use chrono::{Days, Local};
 use std::ffi::OsString;
@@ -257,11 +257,12 @@ pub(crate) fn run_tour(
             Some("try"),
         )
         .context("could not create the practice tasks")?;
-    eprintln!(
-        "  Suppose you just said the words below about your practice tasks,\n  #1 {} and #2 {}.\n  Review shows what taskvoice proposes: Enter saves it all to your\n  practice tasks, and the keys at the bottom skip or edit an item first.\n",
-        style::bold(ui.color, "Fix the tokenizer test"),
-        style::bold(ui.color, "Write the related-work section"),
-    );
+    say(&format!(
+        "Suppose you have two tasks, “{}” and “{}”, and just said the words below. Review shows what taskvoice proposes: Enter saves it all to the practice tasks, and the keys at the bottom skip or edit an item first.",
+        style::bold(ui.color, PRACTICE_TASKS[0]),
+        style::bold(ui.color, PRACTICE_TASKS[1]),
+    ));
+    eprintln!();
     let saved = FailedItemsPayload {
         items: proposals(),
         transcript: Some(TRANSCRIPT.to_string()),
@@ -271,13 +272,10 @@ pub(crate) fn run_tour(
         if ask_to_undo(ui)? {
             run_undo_flow(request, output, &UndoArgs::default())?;
         } else if !termination_requested() {
-            eprintln!(
-                "  {}",
-                style::muted(
-                    ui.color,
-                    "Kept. Outside the tour, `taskvoice undo` takes back the newest change."
-                )
-            );
+            say(&style::muted(
+                ui.color,
+                "Kept. Outside the tour, `taskvoice undo` takes back the newest change.",
+            ));
         }
     }
     if !termination_requested() {
@@ -303,26 +301,34 @@ fn ensure_inside_practice_folder(dir: &Path, state_dir: &Path) -> anyhow::Result
     Ok(())
 }
 
+/// Print `text` indented by two, broken between words on a terminal.
+fn say(text: &str) {
+    eprintln!("  {}", wrap_for_stderr(text, 2));
+}
+
 fn say_hello(dir: &Path, ui: UiContext) {
     eprintln!(
-        "{} {}\n  Your own tasks and settings stay untouched, and nothing is sent anywhere.\n  {}\n  {}\n",
+        "{} {}",
         style::cyan(ui.color, "◆"),
-        style::bold(ui.color, "taskvoice try · a tour with practice tasks"),
-        style::muted(
-            ui.color,
-            "The practice tasks are kept in a folder that is deleted when the tour ends:"
-        ),
-        style::muted(ui.color, &dir.display().to_string()),
+        style::bold(ui.color, "taskvoice try · a short tour"),
     );
+    say("Your own tasks and settings stay untouched, and nothing is sent anywhere.");
+    say(&style::muted(
+        ui.color,
+        "The practice tasks are kept in a folder that is deleted when the tour ends:",
+    ));
+    eprintln!("  {}\n", style::muted(ui.color, &dir.display().to_string()));
 }
 
 /// Ask whether to undo the change just saved. Enter or yes agrees; the end of input or a closed
 /// terminal declines.
 fn ask_to_undo(ui: UiContext) -> io::Result<bool> {
+    eprintln!();
+    say("Every change taskvoice makes can be undone.");
     let mut err = io::stderr().lock();
     write!(
         err,
-        "\n  Every change taskvoice makes can be undone. {} [Y/n] ",
+        "  {} [Y/n] ",
         style::bold(ui.color, "Undo this one now?")
     )?;
     err.flush()?;
@@ -338,25 +344,34 @@ fn ask_to_undo(ui: UiContext) -> io::Result<bool> {
     ))
 }
 
+/// Where to go from here: what works at once, then what needs servers.
 fn say_goodbye(ui: UiContext) {
     eprintln!(
-        "\n{} That was the tour; the practice tasks are deleted now.\n  To use taskvoice on your own tasks, run {} to connect your\n  speech and language servers, then {} to record a capture.\n  {} lists every command.",
+        "\n{} {}",
         style::cyan(ui.color, "◆"),
-        style::cyan(ui.color, "taskvoice init"),
-        style::cyan(ui.color, "taskvoice"),
-        style::cyan(ui.color, "taskvoice --help"),
+        wrap_for_stderr("That was the tour; the practice tasks are deleted now.", 2),
     );
+    say(&format!(
+        "To speak or type tasks in your own words, connect your servers with {}. These work on your own tasks right away, without any server:",
+        style::cyan(ui.color, "`taskvoice init`"),
+    ));
+    for command in ["taskvoice add \"Email the co-authors\"", "taskvoice today"] {
+        eprintln!("    {}", style::cyan(ui.color, command));
+    }
 }
 
+/// The titles of the tasks the tour starts with; the proposals finish the first one.
+const PRACTICE_TASKS: [&str; 2] = ["Fix the tokenizer test", "Write the related-work section"];
+
 fn practice_tasks() -> Vec<StructuredItem> {
-    ["Fix the tokenizer test", "Write the related-work section"]
+    PRACTICE_TASKS
         .into_iter()
         .map(|description| item(ItemKind::Todo, description))
         .collect()
 }
 
-/// What a model might propose for [`TRANSCRIPT`]: finish #1, a new task due tomorrow and a
-/// finding.
+/// What a model might propose for [`TRANSCRIPT`]: finish the first practice task, a new task due
+/// tomorrow and a finding.
 fn proposals() -> Vec<StructuredItem> {
     let tomorrow = Local::now()
         .date_naive()

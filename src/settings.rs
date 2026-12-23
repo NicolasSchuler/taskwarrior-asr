@@ -35,7 +35,7 @@ use crate::context::{
     detect_git_root, repo_trust, revoke, take_withheld,
 };
 use crate::text::{to_json, to_json_pretty};
-use crate::ui::views::{RenderEnv, wrap_prose};
+use crate::ui::views::{RenderEnv, display_width, wrap_prose};
 use crate::ui::{
     UiContext, reveal_hidden_characters, sanitize_display_text, style, wrap_for_stderr,
 };
@@ -248,6 +248,7 @@ fn list_settings(
         Listed::All => loaded.config.display_settings(),
         Listed::Changed => loaded.config.changed_settings(),
     };
+    let width = RenderEnv::stdout(ui).width;
     if settings.is_empty() {
         say(&mut out, ui, "# Every setting has its default value.")?;
     }
@@ -259,16 +260,20 @@ fn list_settings(
             SettingDisplay::Unset if listed == Listed::Changed => format!("{setting} = (empty)"),
             SettingDisplay::Unset => format!("# {setting} is not set"),
         };
+        let line = sanitize_display_text(&line);
         let from = match (active_override(setting), listed) {
-            (Some(var), _) => format!("  # from {var}"),
-            (None, Listed::Changed) => "  # from the config file".to_string(),
+            (Some(var), _) => format!("# from {var}"),
+            (None, Listed::Changed) => "# from the config file".to_string(),
             (None, Listed::All) => String::new(),
         };
-        say(
-            &mut out,
-            ui,
-            &format!("{}{from}", sanitize_display_text(&line)),
-        )?;
+        // A value stays whole, so it can be copied; its source follows where it fits.
+        if from.is_empty() {
+            writeln!(out, "{line}")?;
+        } else if display_width(&line) + 2 + display_width(&from) <= width {
+            writeln!(out, "{line}  {from}")?;
+        } else {
+            writeln!(out, "{line}\n  {from}")?;
+        }
     }
     if listed == Listed::Changed {
         let file = match &loaded.source {
@@ -905,8 +910,9 @@ fn ask_to_send(
     };
     write!(
         out,
-        "{}{question} [y/N] ",
-        describe_repository_text(trust, ui, width)
+        "{}{} ",
+        describe_repository_text(trust, ui, width),
+        wrap_prose(&format!("{question} [y/N]"), width.saturating_sub(1), 0)
     )?;
     out.flush()?;
     let answer = crate::ui::input::read_prompt_line()?;
