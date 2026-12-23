@@ -299,7 +299,7 @@ const TARGET_CWD: &str = "The workspace root. The task must belong to its projec
 const ANY_PROJECT: &str = "Allow changing a task outside the selected project (default false).";
 const ID_OR_UUID: &str =
     "The task's UUID (preferred: IDs change) or its numeric ID, as a number or a string.";
-const DATE: &str = "`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[:SS]`, `today`, `tomorrow`, a weekday such as `friday` (the next one, never today), `+3d` or `+2w`.";
+const DATE: &str = "`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[:SS]`, `today`, `tomorrow`, a weekday such as `friday` or `next friday` (the next one, never today), `next week` (in 7 days), `+3d` or `+2w`.";
 
 fn priority(clearable: bool) -> Value {
     let mut values = vec!["H", "M", "L"];

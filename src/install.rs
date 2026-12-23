@@ -1,4 +1,4 @@
-//! `taskvoice install TARGET`: snippets that connect taskvoice to terminals (Kitty, tmux,
+//! `taskvoice install [TARGET]`: the list of targets ([`install_targets`]), and snippets that connect taskvoice to terminals (Kitty, tmux,
 //! Zellij, WezTerm), the shell, global hotkey tools, coding agents over MCP, and the reusable
 //! coding-agent skill (`skill`), plus the detection `doctor` uses to report which of them are
 //! set up ([`detect_integrations`]).
@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use crate::config::home_dir;
+use crate::ui::views;
 
 mod agents;
 mod harvest;
@@ -29,7 +30,7 @@ mod shell;
 mod skill;
 mod terminals;
 
-pub use hotkeys::{HotkeyPlatform, hotkey_snippet};
+pub use hotkeys::{HotkeyPlatform, HotkeyTool, hotkey_recipe, hotkey_tools};
 pub(crate) use kitty_conf::read_mappings as read_kitty_mappings;
 pub use shell::ShellKind;
 pub use skill::SkillDestination;
@@ -51,8 +52,8 @@ pub enum InstallTarget {
     /// Short aliases and the hook that remembers your last repository (`--shell` for a ready
     /// version for zsh, bash, fish or nushell).
     Shell,
-    /// Global hotkey bindings for `taskvoice toggle` (skhd, Hammerspoon, Shortcuts, Raycast,
-    /// Karabiner, GNOME, KDE, Hyprland, Sway/i3).
+    /// A global key for `taskvoice toggle`: lists the tools that can bind one on this system
+    /// (`--tool` prints the recipe for one).
     Hotkey,
     /// Claude Code (`--apply` runs `claude mcp add --scope user`).
     Claude,
@@ -81,13 +82,114 @@ pub enum InstallTarget {
     Skill,
 }
 
+/// The targets as `taskvoice install` alone lists them, by what they are for. Every target is
+/// in exactly one group (a test checks it).
+const TARGET_GROUPS: &[(&str, &[(InstallTarget, &str)])] = &[
+    (
+        "Start a capture with a key",
+        &[
+            (InstallTarget::Hotkey, "From any app, without a terminal"),
+            (InstallTarget::Kitty, "In a Kitty overlay"),
+            (InstallTarget::Tmux, "In a tmux popup"),
+            (InstallTarget::Zellij, "In a Zellij pane"),
+            (InstallTarget::Wezterm, "In a WezTerm pane"),
+        ],
+    ),
+    (
+        "Your shell",
+        &[(
+            InstallTarget::Shell,
+            "Short commands, and the last repository for the hotkey",
+        )],
+    ),
+    (
+        "Let a coding agent use your tasks and findings",
+        &[
+            (InstallTarget::Claude, "Claude Code"),
+            (InstallTarget::Codex, "Codex"),
+            (InstallTarget::Gemini, "Gemini CLI"),
+            (InstallTarget::Agy, agents::AGY_NAME),
+            (InstallTarget::Cursor, "Cursor"),
+            (InstallTarget::Vscode, "VS Code and GitHub Copilot"),
+            (InstallTarget::ClaudeDesktop, "Claude Desktop"),
+            (InstallTarget::Zed, "Zed"),
+            (
+                InstallTarget::Skill,
+                "Instructions any of them can read (SKILL.md)",
+            ),
+        ],
+    ),
+    (
+        "Get findings proposed when an agent's session ends",
+        &[
+            (InstallTarget::ClaudeHarvest, "Claude Code"),
+            (InstallTarget::CodexHarvest, "Codex"),
+        ],
+    ),
+];
+
+/// What `taskvoice install` without a target shows: every target, by what it is for.
+pub(crate) fn install_targets() -> String {
+    let mut out =
+        String::from("Pick what to set up. Its setup is printed; only `--apply` changes a file.\n");
+    for (heading, targets) in TARGET_GROUPS {
+        let rows: Vec<(String, &str)> = targets
+            .iter()
+            .map(|(target, summary)| (target.name(), *summary))
+            .collect();
+        out.push_str(&format!("\n{heading}:\n{}", two_columns(&rows)));
+    }
+    out.push_str(
+        "\nPrint one setup:\n  taskvoice install hotkey\nEvery option: `taskvoice install --help`\n",
+    );
+    out
+}
+
+/// `rows` as indented lines with their second column aligned.
+fn two_columns(rows: &[(String, &str)]) -> String {
+    // The longest target name, so that every list of names lines up.
+    const NAMES: usize = "claude-desktop".len();
+    rows.iter()
+        .map(|(name, summary)| format!("  {name:<NAMES$}  {summary}\n"))
+        .collect()
+}
+
+/// `text` for a terminal `width` columns wide: sentences and comments break between words, a
+/// comment keeping its marker on every line. Any other line is there to be copied and stays
+/// whole, as does a comment that is not a sentence (indented, or a `@` directive).
+fn wrap_sentences(text: &str, width: usize, only_sentences: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let marker = ["# ", "// ", "-- "].into_iter().find(|marker| {
+            line.strip_prefix(marker)
+                .is_some_and(|rest| !rest.starts_with([' ', '@']))
+        });
+        match marker {
+            Some(marker) if !only_sentences => {
+                let wrapped = views::wrap_prose(line, width.saturating_sub(marker.len() - 2), 0);
+                out.push_str(&wrapped.replace("\n  ", &format!("\n{marker}")));
+            }
+            None if only_sentences || line.starts_with("✓ ") => {
+                out.push_str(&views::wrap_prose(line, width, 0));
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Options for [`run_install`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InstallOptions<'a> {
     pub apply: bool,
     pub shell: Option<ShellKind>,
+    /// The tool of `install hotkey` to print the recipe for; `None` lists the tools.
+    pub hotkey_tool: Option<HotkeyTool>,
     pub skill_destination: Option<SkillDestination>,
     pub skill_dir: Option<&'a Path>,
+    /// Columns at which sentences and comments wrap; `None` (a pipe) leaves every line whole.
+    pub width: Option<usize>,
 }
 
 /// What `--apply` does for a target.
@@ -106,6 +208,13 @@ pub(crate) enum Apply {
 }
 
 impl InstallTarget {
+    /// The target's name on the command line.
+    fn name(self) -> String {
+        self.to_possible_value()
+            .map(|value| value.get_name().to_string())
+            .unwrap_or_default()
+    }
+
     /// What `--apply` does for this target.
     pub(crate) fn apply(self) -> Apply {
         match self {
@@ -123,7 +232,7 @@ impl InstallTarget {
                 "`install shell` only prints a snippet, so there is nothing to `--apply`: run `taskvoice install shell` and paste its output into ~/.zshrc or ~/.bashrc, or load `taskvoice install shell --shell SHELL` from your shell's startup file as its first lines say",
             ),
             Self::Hotkey => Apply::PrintOnly(
-                "`install hotkey` only prints examples, so there is nothing to `--apply`: run `taskvoice install hotkey` and copy the binding for your tool into its config (~/.skhdrc, ~/.hammerspoon/init.lua, hyprland.conf, the Sway/i3 config, or the app's settings)",
+                "`install hotkey` only prints recipes, so there is nothing to `--apply`: run `taskvoice install hotkey` for the list of tools, then add `--tool NAME` and follow what it prints",
             ),
             Self::Zed => Apply::PrintOnly(
                 "`install zed` only prints the entry, so there is nothing to `--apply`: run `taskvoice install zed` and add it to Zed's settings.json",
@@ -147,9 +256,10 @@ pub fn print_only_note(target: InstallTarget) -> Option<&'static str> {
 }
 
 /// The text `taskvoice install TARGET` prints, after doing what `options.apply` asks for.
-/// `options.shell` picks the shell of `install shell`; `options.skill_destination` and
-/// `options.skill_dir` select where `install skill --apply` writes; `read_tools` names the MCP
-/// tools an agent may run without asking (`mcp::auto_approved_tool_names`).
+/// `options.shell` picks the shell of `install shell` and `options.hotkey_tool` the recipe of
+/// `install hotkey`; `options.skill_destination` and `options.skill_dir` select where `install
+/// skill --apply` writes; `read_tools` names the MCP tools an agent may run without asking
+/// (`mcp::auto_approved_tool_names`).
 pub fn run_install(
     target: InstallTarget,
     options: InstallOptions<'_>,
@@ -162,7 +272,10 @@ pub fn run_install(
         InstallTarget::Zellij => terminals::zellij_snippet(),
         InstallTarget::Wezterm => terminals::wezterm_snippet(),
         InstallTarget::Shell => shell::shell_snippet(options.shell),
-        InstallTarget::Hotkey => hotkey_snippet(HotkeyPlatform::current(), &exe),
+        InstallTarget::Hotkey => match options.hotkey_tool {
+            Some(tool) => hotkey_recipe(tool, &exe),
+            None => hotkey_tools(HotkeyPlatform::current()),
+        },
         InstallTarget::ClaudeHarvest => harvest::install(
             harvest::HookAgent::Claude,
             options.apply,
@@ -195,6 +308,16 @@ pub fn run_install(
     };
     if !out.ends_with('\n') {
         out.push('\n');
+    }
+    // `install skill` prints a file to save as it is.
+    let only_file = target == InstallTarget::Skill && !options.apply;
+    if let Some(width) = options.width.filter(|_| !only_file) {
+        let only_sentences = match target {
+            InstallTarget::Kitty | InstallTarget::Skill => options.apply,
+            InstallTarget::Hotkey => options.hotkey_tool.is_none(),
+            _ => false,
+        };
+        out = wrap_sentences(&out, width, only_sentences);
     }
     Ok(out)
 }
@@ -365,6 +488,82 @@ mod tests {
                 "{target:?}: {text}"
             );
         }
+    }
+
+    #[test]
+    fn the_target_list_names_every_target_once_and_fits_80_columns() {
+        let list = install_targets();
+        for target in InstallTarget::value_variants() {
+            let rows = list
+                .lines()
+                .filter(|line| line.starts_with(&format!("  {} ", target.name())))
+                .count();
+            assert_eq!(rows, 1, "{target:?}: {list}");
+        }
+        for line in list.lines() {
+            assert!(line.chars().count() <= 80, "{line:?}");
+        }
+    }
+
+    /// In a terminal, comments and sentences wrap at words and stay comments; what is there to
+    /// be copied keeps its lines, so pasting it still works.
+    #[test]
+    fn sentences_wrap_in_a_terminal_and_lines_to_copy_stay_whole() {
+        let print = |target, tool, width| {
+            let options = InstallOptions {
+                hotkey_tool: tool,
+                width,
+                ..InstallOptions::default()
+            };
+            run_install(target, options, &["list_todos"]).unwrap()
+        };
+        for (target, tool) in [
+            (InstallTarget::Tmux, None),
+            (InstallTarget::Zellij, None),
+            (InstallTarget::Wezterm, None),
+            (InstallTarget::Shell, None),
+            (InstallTarget::Claude, None),
+            (InstallTarget::Hotkey, Some(HotkeyTool::Raycast)),
+            (InstallTarget::Hotkey, Some(HotkeyTool::Hammerspoon)),
+        ] {
+            let whole = print(target, tool, None);
+            let narrow = print(target, tool, Some(40));
+            let is_sentence = |line: &&str| {
+                ["# ", "// ", "-- "].iter().any(|m| line.starts_with(m))
+                    && !line.starts_with("# @")
+                    && !line.starts_with("#  ")
+            };
+            let code = |text: &str| -> Vec<String> {
+                text.lines()
+                    .filter(|line| !is_sentence(line))
+                    .map(String::from)
+                    .collect()
+            };
+            assert_eq!(code(&whole), code(&narrow), "{target:?}");
+            for line in narrow.lines().filter(is_sentence) {
+                assert!(
+                    line.chars().count() <= 40 || line.contains(['`', '/']),
+                    "{target:?}: {line:?}"
+                );
+            }
+            let words = |text: &str| {
+                text.split_whitespace()
+                    .filter(|word| !["#", "//", "--"].contains(word))
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(words(&whole), words(&narrow), "{target:?}");
+        }
+        // The reusable skill is a file: its Markdown is never rewrapped.
+        assert_eq!(
+            print(InstallTarget::Skill, None, Some(40)),
+            print(InstallTarget::Skill, None, None)
+        );
+        let list = print(InstallTarget::Hotkey, None, Some(40));
+        assert!(
+            list.lines().all(|line| line.chars().count() <= 48),
+            "{list}"
+        );
     }
 
     #[test]

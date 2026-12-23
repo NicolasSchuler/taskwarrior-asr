@@ -406,7 +406,7 @@ impl<'a> Session<'a> {
                 commands::harvest::run_harvest_worker(request, args).await
             }
             Some(Command::Doctor(args)) => self.doctor(args).await,
-            Some(Command::Install(args)) => install_command(args),
+            Some(Command::Install(args)) => install_command(args, self.output.ui),
             Some(
                 Command::Init
                 | Command::Config(_)
@@ -581,15 +581,17 @@ impl<'a> Session<'a> {
 }
 
 /// `taskvoice install TARGET`: print the setup, or with `--apply` write it.
-fn install_command(args: &cli::InstallArgs) -> anyhow::Result<()> {
+fn install_command(args: &cli::InstallArgs, ui: UiContext) -> anyhow::Result<()> {
     let read_tools: Vec<&str> = mcp::auto_approved_tool_names().collect();
     let output = install::run_install(
         args.target,
         install::InstallOptions {
             apply: args.apply,
             shell: args.shell,
+            hotkey_tool: args.tool,
             skill_destination: args.to,
             skill_dir: args.dir.as_deref(),
+            width: ui.interactive_lists.then(|| ui.current_width()),
         },
         &read_tools,
     )?;

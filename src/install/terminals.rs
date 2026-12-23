@@ -203,8 +203,8 @@ pub(super) fn tmux_snippet() -> String {
 # Add to ~/.tmux.conf, then run `tmux source-file ~/.tmux.conf`. prefix V opens a capture popup
 # in the current pane's directory; it closes when taskvoice exits.
 bind-key V display-popup -E -w 80% -h 70% -d '#{pane_current_path}' 'taskvoice --overlay'
-# Optional: prefix A asks about the repository's tasks instead.
-# bind-key A display-popup -E -w 80% -h 70% -d '#{pane_current_path}' 'taskvoice ask --overlay'
+# Optional: prefix A asks about the repository's tasks instead (remove the #).
+#bind-key A display-popup -E -w 80% -h 70% -d '#{pane_current_path}' 'taskvoice ask --overlay'
 "
     .to_string()
 }
