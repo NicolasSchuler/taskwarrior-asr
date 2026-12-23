@@ -5,8 +5,9 @@ use chrono::{DateTime, Local};
 
 use super::super::stepper::Paint;
 use super::super::text::{Run, flow};
+use super::super::values::{date_text, priority_text, project_text};
 use crate::domain::{CommitOptions, ItemKind, Operation, Priority, StructuredItem, TwTask};
-use crate::taskwarrior::{format_due_pill, preview_operation};
+use crate::taskwarrior::preview_operation;
 use crate::ui::{sanitize_display_text, style};
 
 /// Where a card's text starts, after the pointer and the kind badge; its rows wrap back to here.
@@ -287,54 +288,17 @@ pub(super) fn body_rows(
     rows
 }
 
-/// How a card names a task without a project.
-const NO_PROJECT: &str = "no project";
-
-/// The project a card shows (`proj:paper`, or [`NO_PROJECT`]): an item's own, or for a new task
-/// the default one. `None` when the kind has no project or an update leaves it alone.
-fn shown_project(item: &StructuredItem, opts: &CommitOptions) -> Option<String> {
+/// The project a card shows: an item's own, or for a new task the default one. `None` when the
+/// kind has no project or an update leaves it alone.
+fn shown_project<'a>(item: &'a StructuredItem, opts: &'a CommitOptions) -> Option<&'a str> {
     if !item.kind.accepts_project() {
         return None;
     }
-    let project = item.project.as_deref().or(item
+    item.project.as_deref().or(item
         .kind
         .creates_task()
         .then_some(opts.default_project.as_deref())
-        .flatten())?;
-    Some(match project {
-        "" => NO_PROJECT.to_string(),
-        name => format!("proj:{}", sanitize_display_text(name)),
-    })
-}
-
-/// A date pill's text without the distance (`Fri Dec 25`), for the old side of a change.
-fn date_only(raw: &str, now: DateTime<Local>) -> String {
-    let pill = format_due_pill(raw, now);
-    let date = pill.split(" · ").next().unwrap_or(&pill);
-    sanitize_display_text(date)
-}
-
-/// The text of a date pill: the new value, after the old one when it changed.
-fn date_text(
-    current: Option<&str>,
-    before: Option<Option<&str>>,
-    now: DateTime<Local>,
-) -> Option<String> {
-    let shown = |raw: &str| match raw {
-        "" => "(clear)".to_string(),
-        raw => sanitize_display_text(&format_due_pill(raw, now)),
-    };
-    match before {
-        Some(old) if old != current => {
-            let old = old.map_or("none".to_string(), |old| match old {
-                "" => "(clear)".to_string(),
-                old => date_only(old, now),
-            });
-            let new = current.map_or("none".to_string(), shown);
-            Some(format!("{old} → {new}"))
-        }
-        _ => current.map(shown),
-    }
+        .flatten())
 }
 
 /// The metadata pills of `item`: project, due, wait, priority and tags, each only for kinds that
@@ -352,16 +316,9 @@ pub(super) fn metadata_pills(
         .map(|task| task.before(item));
     let original = before.as_ref().or(original);
     let mut pills = Vec::new();
-    let project = shown_project(item, opts);
     let old_project = original.map(|original| shown_project(original, opts));
-    match (old_project, project) {
-        (Some(old), new) if old != new => {
-            let old = old.unwrap_or_else(|| NO_PROJECT.into());
-            let new = new.unwrap_or_else(|| NO_PROJECT.into());
-            pills.push((format!("{old} → {new}"), style::muted as Paint));
-        }
-        (_, Some(project)) => pills.push((project, style::muted)),
-        (_, None) => {}
+    if let Some(project) = project_text(shown_project(item, opts), old_project) {
+        pills.push((project, style::muted as Paint));
     }
 
     if item.kind.accepts_schedule() {
@@ -372,20 +329,13 @@ pub(super) fn metadata_pills(
         if let Some(text) = date_text(item.wait.as_deref(), before(|i| i.wait.as_deref()), now) {
             pills.push((format!("wait:{text}"), style::muted));
         }
-        let old_priority = original.map(|original| original.priority);
-        match (old_priority, item.priority) {
-            (Some(old), new) if old != new => {
-                let name = |p: Option<Priority>| p.map_or("none", |p| p.as_str());
-                pills.push((format!("P:{} → {}", name(old), name(new)), style::muted));
-            }
-            (_, Some(prio)) => {
-                let paint: Paint = match prio {
-                    Priority::H => style::red,
-                    Priority::M | Priority::L => style::muted,
-                };
-                pills.push((format!("P:{}", prio.as_str()), paint));
-            }
-            (_, None) => {}
+        let priority = |item: &StructuredItem| item.priority.map(|priority| priority.as_str());
+        if let Some(text) = priority_text(priority(item), original.map(priority)) {
+            let paint: Paint = match text.as_str() {
+                "H" => style::red,
+                _ => style::muted,
+            };
+            pills.push((format!("P:{text}"), paint));
         }
     }
 

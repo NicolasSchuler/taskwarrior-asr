@@ -1191,10 +1191,7 @@ async fn a_shareable_copy_is_printed_or_written_locally_and_never_replaces_a_not
     let copy = String::from_utf8(printed.stdout).unwrap();
     assert!(copy.starts_with("# Design discussion\n"), "{copy}");
     assert!(copy.contains("The numbers are in ~/"), "{copy}");
-    assert!(
-        copy.contains("- [ ] Schedule the next meeting · saved as a task\n"),
-        "{copy}"
-    );
+    assert!(copy.contains("- [ ] Schedule the next meeting\n"), "{copy}");
     for private in [
         id.as_str(),
         "## Transcript",

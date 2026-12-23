@@ -357,7 +357,7 @@ pub fn render_meeting_summary_card(
 ) -> String {
     let RenderEnv { width, color, .. } = env;
     let mut lines = Vec::new();
-    let title = format!("◆ {}", sanitize_display_text(&record.title));
+    let title = sanitize_display_text(&record.title);
     let mut meta = Vec::new();
     if let Some(dur) = record.duration_secs {
         meta.push(format_human_duration(dur));
@@ -366,9 +366,10 @@ pub fn render_meeting_summary_card(
         meta.push(format!("proj:{}", sanitize_display_text(proj)));
     }
     meta.push(format!("id:{}", record.id));
-    let mut runs = vec![Run::words(&title, style::cyan).gap(0)];
+    let mut runs = vec![Run::words(&title, style::white_bold).gap(0)];
     runs.extend(meta.iter().map(|m| Run::pill(m, style::muted)));
-    lines.extend(flow("", &runs, 2, width, color));
+    let icon = format!("{} ", style::cyan(color, "◆"));
+    lines.extend(flow(&icon, &runs, 2, width, color));
 
     // A row of text after `mark`, wrapping beneath its own start.
     let marked = |lead: String, indent: usize, text: &str, paint: Paint| {
@@ -398,7 +399,7 @@ pub fn render_meeting_summary_card(
             lines.push(String::new());
             lines.push(format!("  {}", style::white_bold(color, "Key Decisions")));
             for (i, d) in analysis.key_decisions.iter().enumerate() {
-                let lead = format!("    {} ", style::green(color, "•"));
+                let lead = format!("    {} ", style::muted(color, "•"));
                 let text = match analysis.decision_time(i) {
                     Some(secs) => format!(
                         "[{}] {}",
@@ -415,7 +416,7 @@ pub fn render_meeting_summary_card(
             lines.push(String::new());
             lines.push(format!("  {}", style::white_bold(color, "Open Questions")));
             for q in &analysis.open_questions {
-                let lead = format!("    {} ", style::amber(color, "?"));
+                let lead = format!("    {} ", style::muted(color, "•"));
                 lines.extend(marked(lead, 6, &sanitize_display_text(q), plain));
             }
         }
@@ -431,7 +432,7 @@ pub fn render_meeting_summary_card(
     } else {
         " "
     };
-    lines.push(format!("{label}{gap}{}", style::cyan(color, &path)));
+    lines.push(format!("{label}{gap}{}", style::muted(color, &path)));
     lines.join("\n")
 }
 

@@ -375,7 +375,8 @@ pub(super) fn render_section(
 
 /// The proposed actions, each marked with the task it was saved as or as not saved, then the
 /// saved tasks that match no proposal (changed in Review). Before anything was saved, one line
-/// says so instead.
+/// says so instead. A shareable copy lists the actions without a word about the writer's own
+/// tasks.
 fn render_actions(
     out: &mut String,
     record: &MeetingRecord,
@@ -384,7 +385,7 @@ fn render_actions(
 ) {
     let (matched, unmatched) = match_saved_tasks(items, &record.saved_tasks);
     let saved_any = !record.saved_tasks.is_empty();
-    if !saved_any {
+    if view.own && !saved_any {
         let line = match record.committed_task_count {
             0 => "_Discussed in the meeting; none saved as tasks yet._".to_string(),
             n => format!(
@@ -396,7 +397,8 @@ fn render_actions(
     }
     for (item, saved) in items.iter().zip(&matched) {
         let mark = match saved {
-            Some(task) => format!(" · saved as {}", task_label(task, view)),
+            _ if !view.own => String::new(),
+            Some(task) => format!(" · saved as {}", task_label(task)),
             None if saved_any => " · not saved".to_string(),
             None => String::new(),
         };
@@ -406,11 +408,15 @@ fn render_actions(
         out.push('\n');
     }
     if !unmatched.is_empty() {
-        out.push_str("Saved as changed in Review:\n\n");
+        out.push_str(if view.own {
+            "Saved as changed in Review:\n\n"
+        } else {
+            "Reworded after the meeting:\n\n"
+        });
         for task in unmatched {
             let text = sanitize_display_text(&task.description);
             if view.own {
-                out.push_str(&format!("- {}: {text}\n", task_label(task, view)));
+                out.push_str(&format!("- {}: {text}\n", task_label(task)));
             } else {
                 out.push_str(&format!("- {text}\n"));
             }
@@ -419,12 +425,8 @@ fn render_actions(
     }
 }
 
-/// "task 12", or the start of its UUID when Taskwarrior gave no number; "a task" in a shareable
-/// copy.
-fn task_label(task: &SavedTask, view: NoteView) -> String {
-    if !view.own {
-        return "a task".to_string();
-    }
+/// "task 12", or the start of its UUID when Taskwarrior gave no number.
+fn task_label(task: &SavedTask) -> String {
     match (task.id, task.uuid.as_deref()) {
         (Some(id), _) => format!("task {id}"),
         (None, Some(uuid)) => format!("task {}", uuid.get(..8).unwrap_or(uuid)),

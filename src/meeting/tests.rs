@@ -1846,14 +1846,13 @@ fn the_note_tells_saved_tasks_from_actions_only_discussed() {
          - [ ] Book the room · not saved\n\n\
          Saved as changed in Review:\n\n- task 14: Book the big room\n\n"
     );
-    // A shareable copy says what was saved without task numbers.
-    let shared = actions(&rec, false);
-    assert!(
-        shared.contains("Send the  draft · saved as a task"),
-        "{shared}"
+    // A shareable copy lists the actions and not what became of them in the writer's task list.
+    assert_eq!(
+        actions(&rec, false),
+        "## Action Items & Findings\n\n\
+         - [ ] Send the  draft\n- **[Finding]** Warmup converged\n- [ ] Book the room\n\n\
+         Reworded after the meeting:\n\n- Book the big room\n\n"
     );
-    assert!(shared.contains("- Book the big room\n"), "{shared}");
-    assert!(!shared.contains("12") && !shared.contains("14"), "{shared}");
     // Saved by a version that did not record which.
     rec.saved_tasks.clear();
     rec.committed_task_count = 2;
@@ -1948,7 +1947,8 @@ fn a_shareable_copy_leaves_out_what_is_private_unless_asked() {
         copy.contains("The draft is in ~/private/draft.pdf, not /home/anabel or /data/home/ana."),
         "{copy}"
     );
-    assert!(copy.contains("Send the  draft · saved as a task"), "{copy}");
+    assert!(copy.contains("- [ ] Send the  draft\n"), "{copy}");
+    assert!(!copy.contains("saved"), "{copy}");
     assert!(!super::notes::is_own_note(&copy));
     assert!(super::notes::is_own_note(&render_meeting_markdown(
         &rec, false

@@ -17,7 +17,7 @@ use crate::ui::{sanitize_display_text, style};
 /// whole answer is trimmed.
 pub(crate) struct AnswerLines {
     scope: String,
-    color: bool,
+    env: RenderEnv,
     partial: String,
     blank_lines: usize,
     started: bool,
@@ -27,10 +27,10 @@ pub(crate) struct AnswerLines {
 }
 
 impl AnswerLines {
-    pub(crate) fn new(scope: &str, color: bool) -> Self {
+    pub(crate) fn new(scope: &str, env: RenderEnv) -> Self {
         Self {
             scope: scope.to_string(),
-            color,
+            env,
             partial: String::new(),
             blank_lines: 0,
             started: false,
@@ -82,16 +82,16 @@ impl AnswerLines {
         }
         if !self.started {
             self.started = true;
-            if self.color {
-                out.push(render_answer_header(&self.scope));
+            if self.env.color {
+                out.push(render_answer_header(&self.scope, self.env));
                 out.push(String::new());
             }
         }
         out.extend(std::iter::repeat_n(String::new(), self.blank_lines));
         self.blank_lines = 0;
         match &self.sent {
-            Some(sent) => out.push(render_answer_line(&mark_line(raw, sent), self.color)),
-            None => out.push(render_answer_line(raw, self.color)),
+            Some(sent) => out.extend(render_answer_line(&mark_line(raw, sent), self.env)),
+            None => out.extend(render_answer_line(raw, self.env)),
         }
     }
 }
@@ -176,7 +176,7 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, env: RenderEnv) -> V
             Retrieval::Everything | Retrieval::Keywords => "",
         },
     );
-    out.extend(row("", &[Run::words(&searched, style::muted).gap(0)], 2));
+    out.extend(row("", &[Run::words(&searched, style::muted).gap(0)], 0));
     out
 }
 
@@ -211,8 +211,16 @@ mod tests {
     use super::*;
     use crate::ui::views::render_markdown_answer;
 
+    /// A terminal `width` columns wide.
+    fn terminal(width: usize, color: bool) -> RenderEnv {
+        RenderEnv {
+            color,
+            ..RenderEnv::plain(width)
+        }
+    }
+
     fn streamed(pieces: &[&str], color: bool) -> String {
-        let mut lines = AnswerLines::new("paper", color);
+        let mut lines = AnswerLines::new("paper", terminal(200, color));
         let mut out: Vec<String> = pieces.iter().flat_map(|piece| lines.push(piece)).collect();
         out.extend(lines.finish());
         out.join("\n")
@@ -223,7 +231,7 @@ mod tests {
     fn streamed_lines_match_the_whole_answer_whatever_the_split() {
         let answer = "\n\n## Due\n- **Send** draft `#3`\n\nNothing else.\n\n";
         for color in [true, false] {
-            let whole = render_markdown_answer(answer.trim(), "paper", color);
+            let whole = render_markdown_answer(answer, "paper", terminal(200, color));
             for cut in 0..answer.len() {
                 assert_eq!(
                     streamed(&[&answer[..cut], &answer[cut..]], color),
@@ -306,47 +314,9 @@ mod tests {
         assert!(full.contains("task UUID info"), "{full}");
     }
 
-    /// `*word*` is shown in italics without its stars; arithmetic, globs, words joined
-    /// by stars and underscores stay as written.
-    #[test]
-    fn single_emphasis_is_rendered_and_lookalikes_are_left_alone() {
-        let italic = |text: &str| format!("\u{1b}[3m{text}\u{1b}[0m");
-        assert_eq!(
-            render_answer_line("Logged in the *paper* repo.", true),
-            format!("Logged in the {} repo.", italic("paper"))
-        );
-        assert_eq!(
-            render_answer_line("- *Kept v1*, not **v2**", true),
-            format!(
-                "  \u{1b}[32m•\u{1b}[0m {}, not \u{1b}[1;39mv2\u{1b}[0m",
-                italic("Kept v1")
-            )
-        );
-        for literal in [
-            "2 * 3 * 4 = 24",
-            "Match *.rs and *.toml",
-            "a*b*c",
-            "snake_case_name and _private_ stay",
-            "Unclosed *star",
-        ] {
-            let shown = render_answer_line(literal, true);
-            assert!(!shown.contains("\u{1b}[3m"), "{literal}: {shown:?}");
-            assert_eq!(crate::text::strip_ansi(&shown), literal);
-        }
-        // Stars inside a code span are code.
-        let code = render_answer_line("`*code*` * spaced*", true);
-        assert!(!code.contains("\u{1b}[3m"), "{code:?}");
-        assert_eq!(crate::text::strip_ansi(&code), "*code* * spaced*");
-        // Without colour the Markdown is printed as written.
-        assert_eq!(
-            render_answer_line("the *paper* repo", false),
-            "the *paper* repo"
-        );
-    }
-
     #[test]
     fn nothing_is_shown_before_the_first_line_with_text() {
-        let mut lines = AnswerLines::new("paper", true);
+        let mut lines = AnswerLines::new("paper", terminal(200, true));
         assert!(lines.push("\n  \n").is_empty());
         assert!(!lines.started());
         assert!(lines.push("Hal").is_empty());

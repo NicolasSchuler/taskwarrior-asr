@@ -22,17 +22,17 @@ mod help;
 mod hints;
 mod inbox;
 mod lists;
+mod markdown;
 mod review;
 mod standup;
 mod stepper;
 #[cfg(test)]
 mod tests;
 mod text;
+mod values;
 
 pub(crate) use answer::render_spoken_question;
-pub use answer::{
-    render_answer_header, render_answer_line, render_markdown_answer, render_thinking_frame,
-};
+pub use answer::{render_answer_header, render_markdown_answer, render_thinking_frame};
 pub(crate) use capture::render_meter_row;
 pub use capture::{
     AfterRecording, CaptureInput, RecordingStatus, UnstructuredWords, render_permanent_receipt,
@@ -51,6 +51,7 @@ pub use lists::{
     render_digest_markdown, render_findings_table, render_today_list, render_today_selection,
     render_triage_selection,
 };
+pub(crate) use markdown::{printed_document, render_answer_line};
 pub use review::{
     CardField, CardView, FormView, LEFT_OUT_ROWS, ReviewTargetInfo, ReviewViewState, kind_label,
     plain_item_line, render_review_help, render_review_selection, render_transcript_overlay,

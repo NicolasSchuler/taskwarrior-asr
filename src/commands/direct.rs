@@ -52,7 +52,7 @@ fn finish_change(
     let receipt = if mode.json {
         crate::text::to_json_pretty(&batch.receipt_json()?)?
     } else {
-        render_permanent_receipt(&batch.items, &ctx.finding_tag, None, RenderEnv::stdout(ui))
+        render_permanent_receipt(&batch.items, &ctx.finding_tag, false, RenderEnv::stdout(ui))
     };
     let delivery = writeln!(io::stdout().lock(), "{receipt}");
     // The Markdown mirror is refreshed after the receipt, so it never delays it, and also when

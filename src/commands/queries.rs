@@ -32,7 +32,8 @@ use crate::taskwarrior::{TaskwarriorClient, retry_alone, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
 use crate::toggle::{RecordingNow, current_recording};
 use crate::ui::views::{
-    DigestReport, RenderEnv, render_digest_markdown, render_findings_table, render_today_list,
+    DigestReport, RenderEnv, printed_document, render_digest_markdown, render_findings_table,
+    render_today_list,
 };
 use crate::ui::{count_noun, sanitize_display_text, style};
 use views::View;
@@ -657,21 +658,18 @@ pub async fn run_digest_flow(
             }))?
         )?;
     } else {
-        writeln!(
-            io::stdout().lock(),
-            "{}",
-            render_digest_markdown(&DigestReport {
-                completed: &completed,
-                findings: &findings,
-                active_count,
-                ready_count,
-                stale_count,
-                scope: scope_label,
-                since_days: args.since,
-                finding_tag: &ctx.finding_tag,
-                summary: summary.as_deref(),
-            })
-        )?;
+        let digest = render_digest_markdown(&DigestReport {
+            completed: &completed,
+            findings: &findings,
+            active_count,
+            ready_count,
+            stale_count,
+            scope: scope_label,
+            since_days: args.since,
+            finding_tag: &ctx.finding_tag,
+            summary: summary.as_deref(),
+        });
+        write!(io::stdout().lock(), "{}", printed_document(&digest, ui))?;
         if let Some(warning) = &summary_warning {
             let _ = writeln!(
                 io::stderr().lock(),
@@ -775,7 +773,8 @@ pub fn run_context_flow(
             crate::text::to_json_pretty(&brief)?
         )?;
     } else {
-        write!(io::stdout().lock(), "{}", render_brief_markdown(&brief))?;
+        let document = printed_document(&render_brief_markdown(&brief), ui);
+        write!(io::stdout().lock(), "{document}")?;
     }
     Ok(())
 }

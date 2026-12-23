@@ -17,7 +17,8 @@ use crate::context::resolve_context;
 use crate::domain::{TW_UTC_FORMAT, TwTask};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::views::{
-    BlockedTask, StandupReport, StandupWindow, WindowReason, render_standup_markdown,
+    BlockedTask, StandupReport, StandupWindow, WindowReason, printed_document,
+    render_standup_markdown,
 };
 
 /// How far back the default report looks for the last day with work.
@@ -238,7 +239,8 @@ pub fn run_standup_flow(
             }))?
         )?;
     } else {
-        writeln!(io::stdout().lock(), "{}", render_standup_markdown(&report))?;
+        let document = printed_document(&render_standup_markdown(&report), ui);
+        write!(io::stdout().lock(), "{document}")?;
     }
     Ok(())
 }

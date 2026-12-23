@@ -1,5 +1,5 @@
 //! Local performance telemetry: one [`PerfRecord`] per capture appended to `perf.jsonl` in the
-//! state directory, the timing badge on receipts, `--timings`, and the `taskvoice perf` report.
+//! state directory, `--timings`, and the `taskvoice perf` report.
 //!
 //! Records are written only when `behavior.record_metrics` is on, and recording never fails a
 //! command: every I/O error is ignored. Records hold timings, counts, model names and the project
@@ -26,7 +26,6 @@ pub(crate) mod presentation;
 const MAX_PERF_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Newest records kept when `perf.jsonl` is trimmed.
 const KEEP_ROTATED_LINES: usize = 5_000;
-const BADGE_HISTORY: usize = 20;
 
 /// Wall-clock time of each step of one invocation, in milliseconds; the `ms` object of a
 /// [`PerfRecord`]. A step that did not run is `None` and omitted from the JSON; every field
@@ -280,24 +279,6 @@ fn rotate_perf_log(path: &Path, available: usize) -> std::io::Result<()> {
     )
 }
 
-/// Receipts only need the latest valid records. Reports still read the entire history.
-pub(super) fn badge_history(state_dir: &Path) -> Vec<PerfRecord> {
-    let Ok(bytes) = fs::read(perf_log_path(state_dir)) else {
-        return Vec::new();
-    };
-    let mut recent: Vec<_> = bytes
-        .split(|&b| b == b'\n')
-        .rev()
-        .filter_map(|slice| {
-            let line = String::from_utf8_lossy(slice);
-            from_json(line.trim().as_bytes(), PERF_FORMAT).ok()
-        })
-        .take(BADGE_HISTORY)
-        .collect();
-    recent.reverse();
-    recent
-}
-
 /// All records in `perf.jsonl`, oldest first, skipping lines that do not parse.
 pub fn load_perf_records(state_dir: &Path) -> Vec<PerfRecord> {
     load_perf_log(state_dir).records
@@ -489,7 +470,7 @@ pub fn percentile(values: &[u64], pct: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::presentation::{format_receipt_perf_badge, render_perf_report};
+    use super::presentation::render_perf_report;
     use super::*;
     use tempfile::TempDir;
 
@@ -520,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn perf_record_roundtrip_summary_and_anomaly_badge() {
+    fn records_are_read_back_and_summarized() {
         let tmp = TempDir::new().unwrap();
         for ms in [400, 420, 450, 410] {
             let mut m = RunMetrics::new("record");
@@ -542,16 +523,6 @@ mod tests {
         assert_eq!(summary.asr.as_ref().unwrap().p50_ms, 200);
         assert!(summary.avg_asr_rtf.unwrap() < 0.2);
         assert!(summary.avg_llm_tok_per_sec.unwrap() > 200.0);
-
-        // Slow LLM outlier should trigger amber anomaly callout in receipt badge.
-        let mut slow = RunMetrics::new("record");
-        slow.asr_model = Some("whisper".into());
-        slow.llm_model = Some("qwen4".into());
-        slow.ms.asr = Some(200);
-        slow.ms.llm = Some(2200);
-        slow.ms.commit = Some(80);
-        let badge = format_receipt_perf_badge(&slow.into_record("committed"), &loaded, false);
-        assert!(badge.contains("llm 2.2s ▲"));
 
         let report = render_perf_report(&summary, &[680, 700, 730, 690], false);
         assert!(report.contains("◆ taskvoice perf"));
@@ -575,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn badge_uses_the_last_valid_records_and_reports_keep_older_runs() {
+    fn a_report_skips_damaged_lines() {
         let tmp = TempDir::new().unwrap();
         let path = perf_log_path(tmp.path());
         let record = RunMetrics::new("ask").into_record("ok");
@@ -587,10 +558,6 @@ mod tests {
             lines.push_str("\n\nbroken line\n");
         }
         fs::write(&path, lines).unwrap();
-        let recent = badge_history(tmp.path());
-        assert_eq!(recent.len(), BADGE_HISTORY);
-        assert_eq!(recent.first().unwrap().total_machine_ms, 5);
-        assert_eq!(recent.last().unwrap().total_machine_ms, 24);
         assert_eq!(load_perf_records(tmp.path()).len(), 25);
     }
 

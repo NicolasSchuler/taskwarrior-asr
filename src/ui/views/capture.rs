@@ -4,16 +4,19 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
+use chrono::{DateTime, Local};
+
 use super::hints::{
     ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_notice,
     render_key_choices, render_key_hints,
 };
 use super::stepper::{Paint, Step, StepState, fit_stepper};
 use super::text::{Run, display_width, fit_width, flow, format_mm_ss_t, plain, quote_rows};
+use super::values::{date_text, priority_text, project_text};
 use super::{Progress, RenderEnv};
 use crate::domain::CommittedKind;
-use crate::history::CommittedItem;
-use crate::taskwarrior::{format_due_pill, short_id};
+use crate::history::{CommittedItem, PriorTaskState};
+use crate::taskwarrior::short_id;
 use crate::ui::input::ProcessingInput;
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{sanitize_display_text, style};
@@ -405,12 +408,14 @@ pub fn render_unstructured_choice_frame(
     rows
 }
 
-/// Compact permanent scrollback receipt printed after transient chrome is cleared. Long rows
-/// wrap under their own text at `env.width` (see [`RenderEnv::stdout`]).
+/// The receipt that stays in the terminal once changes are saved: a row per item with what was
+/// set, for an edit as `old → new`, and how to undo them. `word_for_word` says that no model
+/// sorted the words. Long rows wrap under their own text at `env.width` (see
+/// [`RenderEnv::stdout`]).
 pub fn render_permanent_receipt(
     committed: &[CommittedItem],
     finding_tag: &str,
-    perf_badge: Option<&str>,
+    word_for_word: bool,
     env: RenderEnv,
 ) -> String {
     let RenderEnv {
@@ -435,33 +440,21 @@ pub fn render_permanent_receipt(
             CommittedKind::Annotate => style::cyan(color, &format!("✎ noted {id_str}")),
             CommittedKind::Start => style::green(color, &format!("▶ started {id_str}")),
             CommittedKind::Stop => style::amber(color, &format!("■ stopped {id_str}")),
-            CommittedKind::Snooze => style::amber(color, &format!("⏸ snoozed {id_str}")),
+            CommittedKind::Snooze => style::amber(color, &format!("⏸ waiting {id_str}")),
             CommittedKind::Delete => style::amber(color, &format!("✗ deleted {id_str}")),
         };
-
-        let mut suffix: Vec<(String, Paint)> = Vec::new();
-        if let Some(proj) = &item.project {
-            suffix.push((
-                format!("proj:{}", sanitize_display_text(proj)),
-                style::purple,
-            ));
-        }
-        if let Some(due) = &item.due {
-            let pill = sanitize_display_text(&format_due_pill(due, now));
-            suffix.push((format!("due:{pill}"), style::cyan));
-        }
-        if let Some(wait) = &item.wait {
-            let pill = sanitize_display_text(&format_due_pill(wait, now));
-            suffix.push((format!("wait:{pill}"), style::amber));
-        }
-        if let Some(prio) = item.priority {
-            suffix.push((format!("P:{}", prio.as_str()), style::muted));
-        }
 
         let safe_desc = sanitize_display_text(&item.description);
         let lead = format!("{mark}  ");
         let mut runs = vec![Run::words(&safe_desc, plain).gap(0)];
-        runs.extend(suffix.iter().map(|(text, paint)| Run::pill(text, *paint)));
+        let old_title = edited_from(item)
+            .filter(|old| old.description != item.description)
+            .map(|old| format!("was: {}", sanitize_display_text(&old.description)));
+        if let Some(old_title) = &old_title {
+            runs.push(Run::words(old_title, style::muted).gap(2));
+        }
+        let pills = receipt_pills(item, finding_tag, now);
+        runs.extend(pills.iter().map(|text| Run::pill(text, style::muted)));
         out.extend(flow(&lead, &runs, display_width(&lead), width, color));
         if let Some(warn) = &item.warning {
             let warn = sanitize_display_text(warn);
@@ -475,15 +468,58 @@ pub fn render_permanent_receipt(
         }
     }
 
-    let undo = !committed.is_empty() && committed.iter().all(CommittedItem::undo_available);
-    match (undo, perf_badge.filter(|s| !s.trim().is_empty())) {
-        (true, Some(badge)) => out.push(format!(
-            "{}{badge}",
-            style::muted(color, "  undo: taskvoice undo · ")
-        )),
-        (true, None) => out.push(style::muted(color, "  undo: taskvoice undo")),
-        (false, Some(badge)) => out.push(format!("  {badge}")),
-        (false, None) => {}
+    if word_for_word {
+        out.push(style::muted(color, "  saved word for word"));
+    }
+    if !committed.is_empty() && committed.iter().all(CommittedItem::undo_available) {
+        out.push(style::muted(color, "  undo: taskvoice undo"));
     }
     out.join("\n")
 }
+
+/// The task as it was before the edit `item` records.
+fn edited_from(item: &CommittedItem) -> Option<&PriorTaskState> {
+    item.prior_state
+        .as_ref()
+        .filter(|_| item.kind == CommittedKind::Update)
+}
+
+/// What `item` set: project, dates, priority and tags. Of an edit, only what changed: a value
+/// after the old one, and the tags the task did not have.
+fn receipt_pills(item: &CommittedItem, finding_tag: &str, now: DateTime<Local>) -> Vec<String> {
+    let old = edited_from(item);
+    // How a value reads: alone, or after the old one, or not at all when the edit kept it.
+    let value = |new: Option<&str>, field: OldValue, text: &ValueText<'_>| {
+        new?;
+        let Some(old) = old.map(field) else {
+            return text(new, None);
+        };
+        let kept = text(new, None) == text(Some(old.unwrap_or_default()), None);
+        (!kept).then(|| text(new, Some(old))).flatten()
+    };
+    let date = |new: Option<&str>, old: Option<Option<&str>>| date_text(new, old, now);
+    let due = value(item.due.as_deref(), |old| old.due.as_deref(), &date);
+    let wait = value(item.wait.as_deref(), |old| old.wait.as_deref(), &date);
+    let priority = item.priority.map(|priority| priority.as_str());
+    let priority = value(priority, |old| old.priority.as_deref(), &priority_text);
+
+    let mut pills = Vec::new();
+    let project = item.project.as_deref();
+    pills.extend(value(project, |old| old.project.as_deref(), &project_text));
+    pills.extend(due.map(|due| format!("due:{due}")));
+    pills.extend(wait.map(|wait| format!("wait:{wait}")));
+    pills.extend(priority.map(|priority| format!("P:{priority}")));
+    let known = |tag: &String| {
+        (item.kind == CommittedKind::Finding && tag == finding_tag)
+            || old.is_some_and(|old| old.tags.contains(tag))
+    };
+    let tags = item.tags.iter().filter(|tag| !known(tag));
+    pills.extend(tags.map(|tag| format!("#{}", sanitize_display_text(tag))));
+    pills
+}
+
+/// Reads one field of a task as it was before an edit.
+type OldValue = fn(&PriorTaskState) -> Option<&str>;
+
+/// A value in words, after an old one if there is one.
+type ValueText<'a> = dyn Fn(Option<&str>, Option<Option<&str>>) -> Option<String> + 'a;

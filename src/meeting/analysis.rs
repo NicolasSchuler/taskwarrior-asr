@@ -26,7 +26,6 @@ use crate::llm::{
 };
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
-use crate::perf::presentation::receipt_badge;
 use crate::perf::{RunMetrics, record_perf};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
@@ -689,15 +688,10 @@ impl SummaryRun<'_> {
         record.updated_at = Utc::now();
         session.save(record).context("tasks were written but the meeting receipt could not be saved. Check Taskwarrior before repeating this operation")?;
 
-        let perf_badge = (!mode.json).then(|| receipt_badge(state_dir, metrics, ui.stdout_color));
         renderer.clear()?;
-        if let Some(perf_badge) = perf_badge {
-            let receipt = render_permanent_receipt(
-                &batch.items,
-                &ctx.finding_tag,
-                Some(&perf_badge),
-                RenderEnv::stdout(ui),
-            );
+        if !mode.json {
+            let env = RenderEnv::stdout(ui);
+            let receipt = render_permanent_receipt(&batch.items, &ctx.finding_tag, false, env);
             writeln!(io::stdout().lock(), "\n{receipt}")?;
         }
 
@@ -852,8 +846,8 @@ impl SummaryRun<'_> {
                 let _ = writeln!(io::stdout().lock(), "{text}");
             }
         } else if !committed.is_empty() {
-            let receipt =
-                render_permanent_receipt(&committed, &ctx.finding_tag, None, RenderEnv::stdout(ui));
+            let env = RenderEnv::stdout(ui);
+            let receipt = render_permanent_receipt(&committed, &ctx.finding_tag, false, env);
             let _ = writeln!(io::stdout().lock(), "\n{receipt}");
         }
 

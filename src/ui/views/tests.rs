@@ -12,7 +12,7 @@ use super::*;
 use crate::domain::{
     CommitOptions, CommittedKind, ItemKind, Priority, StructuredItem, TwAnnotation, TwTask,
 };
-use crate::history::CommittedItem;
+use crate::history::{CommittedItem, PriorTaskState};
 use crate::text::search::SearchQuery;
 use crate::text::strip_ansi;
 use crate::ui::renderer::SelectionFrame;
@@ -423,7 +423,7 @@ fn long_titles_are_cut_or_wrapped_in_the_terminal_and_stay_whole_when_printed() 
         prior_state: None,
         undo: None,
     }];
-    let receipt = render_permanent_receipt(&committed, "finding", None, RenderEnv::plain(50));
+    let receipt = render_permanent_receipt(&committed, "finding", false, RenderEnv::plain(50));
     assert_eq!(
         receipt.lines().take(2).collect::<Vec<_>>(),
         [
@@ -436,7 +436,7 @@ fn long_titles_are_cut_or_wrapped_in_the_terminal_and_stay_whole_when_printed() 
         ..RenderEnv::plain(50)
     };
     assert_eq!(
-        render_permanent_receipt(&committed, "finding", None, piped)
+        render_permanent_receipt(&committed, "finding", false, piped)
             .lines()
             .next(),
         Some("✓ #42  Write the related work section for the workshop paper draft  proj:paper  P:H")
@@ -451,7 +451,7 @@ fn long_titles_are_cut_or_wrapped_in_the_terminal_and_stay_whole_when_printed() 
             let mut rows = render_today_selection(&view, env).lines;
             rows.extend(render_triage_frame(&triage_view(&tasks, 0, None), env));
             rows.extend(
-                render_permanent_receipt(&committed, "finding", None, env)
+                render_permanent_receipt(&committed, "finding", false, env)
                     .lines()
                     .map(str::to_string),
             );
@@ -674,7 +674,7 @@ fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
 }
 
 #[test]
-fn receipt_is_compact_and_shows_ids_perf_badge_and_undo_hint() {
+fn receipt_is_compact_and_shows_ids_warnings_and_undo_hint() {
     let committed = vec![
         CommittedItem {
             kind: CommittedKind::Todo,
@@ -708,21 +708,23 @@ fn receipt_is_compact_and_shows_ids_perf_badge_and_undo_hint() {
         },
     ];
 
-    let receipt =
-        render_permanent_receipt(&committed, "finding", Some("1.2s"), RenderEnv::plain(80));
+    let receipt = render_permanent_receipt(&committed, "finding", true, RenderEnv::plain(80));
     let lines: Vec<&str> = receipt.lines().collect();
-    assert_eq!(lines.len(), 4);
+    assert_eq!(lines.len(), 5);
     assert!(lines[0].contains("✓ #42"));
     assert!(lines[1].contains("◆ logged (+finding)"));
     assert!(lines[2].contains("⚠ annotation failed"));
-    assert!(lines[3].contains("undo: taskvoice undo · 1.2s"));
+    assert_eq!(lines[3], "  saved word for word");
+    assert_eq!(lines[4], "  undo: taskvoice undo");
 
     let mut unidentified = committed;
     unidentified[0].uuid = None;
-    let receipt =
-        render_permanent_receipt(&unidentified, "finding", Some("1.2s"), RenderEnv::plain(80));
-    assert!(receipt.contains("1.2s") && !receipt.contains("taskvoice undo"));
-    assert!(!render_permanent_receipt(&[], "finding", None, RenderEnv::plain(80)).contains("undo"));
+    let receipt = render_permanent_receipt(&unidentified, "finding", false, RenderEnv::plain(80));
+    assert!(!receipt.contains("undo") && !receipt.contains("word for word"));
+    assert_eq!(
+        render_permanent_receipt(&[], "finding", false, RenderEnv::plain(80)),
+        ""
+    );
 }
 
 /// Pills are separated by two spaces in every view; ` · ` only joins the parts of one pill
@@ -746,7 +748,7 @@ fn pills_are_separated_by_two_spaces_in_every_view() {
             undo: None,
         }],
         "finding",
-        None,
+        false,
         RenderEnv::plain(120),
     );
     let first = receipt.lines().next().unwrap();
@@ -788,13 +790,98 @@ fn markdown_answer_handles_unmatched_delimiters_safely() {
     let styled = render_markdown_answer(
         "- Formula 2 * 3 = 6 and stray `backtick plus **bold** and #42",
         "paper",
-        true,
+        RenderEnv {
+            color: true,
+            ..RenderEnv::plain(200)
+        },
     );
     // Unmatched backtick must remain literal and not swallow **bold** or #42 styling.
     let stripped = strip_ansi(&styled);
     assert!(stripped.contains("Formula 2 * 3 = 6 and stray `backtick plus bold and #42"));
     assert!(styled.contains("\x1b[1;39mbold\x1b[0m"));
-    assert!(styled.contains("\x1b[32m#42\x1b[0m"));
+    assert!(styled.contains("\x1b[1;39m#42\x1b[0m"));
+}
+
+/// An edit's receipt shows each changed value as `old → new`, the old title, and only the tags
+/// the task did not have.
+#[test]
+fn the_receipt_of_an_edit_shows_old_and_new_values() {
+    let edit = CommittedItem {
+        kind: CommittedKind::Update,
+        id: Some(5),
+        uuid: Some("55555555-5555-4555-8555-555555555555".into()),
+        description: "Send the final draft".into(),
+        project: Some("thesis".into()),
+        due: Some("2026-12-30".into()),
+        wait: None,
+        priority: Some(Priority::H),
+        tags: vec!["writing".into(), "urgent".into()],
+        annotation: None,
+        warning: None,
+        prior_state: Some(PriorTaskState {
+            description: "Send draft".into(),
+            project: None,
+            due: Some("2026-12-24T10:00:00".into()),
+            wait: Some("2026-12-23".into()),
+            priority: Some("H".into()),
+            tags: vec!["writing".into()],
+            was_active: false,
+        }),
+        undo: None,
+    };
+    let env = RenderEnv {
+        now: Local.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap(),
+        ..RenderEnv::plain(usize::MAX)
+    };
+    let receipt = |item: &CommittedItem| {
+        render_permanent_receipt(std::slice::from_ref(item), "f", false, env)
+    };
+    assert_eq!(
+        receipt(&edit),
+        "✎ updated #5  Send the final draft  was: Send draft  no project → proj:thesis  \
+         due:Thu Dec 24 10:00 → Wed Dec 30 · in 7d  #urgent"
+    );
+    // A cleared date, and nothing about what the edit left alone.
+    let cleared = CommittedItem {
+        description: "Send draft".into(),
+        project: None,
+        due: Some(String::new()),
+        priority: None,
+        tags: Vec::new(),
+        ..edit
+    };
+    assert_eq!(
+        receipt(&cleared),
+        "✎ updated #5  Send draft  due:Thu Dec 24 10:00 → none"
+    );
+}
+
+/// The receipt of a new task or finding names its tags; the finding tag is in its mark already.
+#[test]
+fn a_receipt_names_the_tags_that_were_set() {
+    let item = |kind, tags: &[&str]| CommittedItem {
+        kind,
+        id: Some(1),
+        uuid: None,
+        description: "Seed 7 diverges".into(),
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: tags.iter().map(|tag| (*tag).into()).collect(),
+        annotation: None,
+        warning: None,
+        prior_state: None,
+        undo: None,
+    };
+    let items = [
+        item(CommittedKind::Todo, &["writing"]),
+        item(CommittedKind::Finding, &["finding", "exp"]),
+    ];
+    assert_eq!(
+        render_permanent_receipt(&items, "finding", false, RenderEnv::plain(80)),
+        "✓ #1  Seed 7 diverges  #writing\n◆ logged (+finding)  Seed 7 diverges  #exp"
+    );
 }
 
 #[test]

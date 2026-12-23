@@ -15,7 +15,6 @@ use crate::llm::LlmError;
 use crate::meeting::store::{SessionLock, lock_session};
 use crate::notify::{Event, EventKind, emit_event, send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
-use crate::perf::presentation::receipt_badge;
 use crate::perf::{RunMetrics, record_perf};
 use crate::recovery;
 use crate::recovery::store::{CaptureStage, FailedCapture, save_failed_transcript_with_meta};
@@ -485,10 +484,6 @@ fn deliver_receipt(
     } = delivery;
     metrics.items = batch.items.len();
 
-    // The perf badge (which reads `perf.jsonl`) is computed before the frame is cleared, so the
-    // receipt replaces it without a gap.
-    let perf_badge = (!mode.json).then(|| receipt_badge(state_dir, &metrics, ui.stdout_color));
-
     if let Err(error) = renderer.clear() {
         warnings.push(format!("could not clear the Review display ({error})"));
     }
@@ -503,7 +498,7 @@ fn deliver_receipt(
         render_permanent_receipt(
             &batch.items,
             &ctx.finding_tag,
-            perf_badge.as_deref(),
+            metrics.llm_fallback,
             RenderEnv::stdout(ui),
         )
     };
@@ -581,7 +576,7 @@ fn print_failure_receipt(
         render_permanent_receipt(
             failure.committed_items(),
             &ctx.finding_tag,
-            None,
+            false,
             RenderEnv::stdout(ui),
         )
     };

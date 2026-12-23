@@ -414,7 +414,7 @@ impl Ask<'_> {
         // piped output get it whole, as before.
         let streaming = ui.interactive_lists && !mode.json;
         let (sender, mut pieces) = tokio::sync::mpsc::unbounded_channel::<qa::AnswerEvent>();
-        let mut lines = AnswerLines::new(&scope_label, ui.stdout_color);
+        let mut lines = AnswerLines::new(&scope_label, RenderEnv::stdout(ui));
         let mut fut = Box::pin(qa::run_qa_timed(
             tw,
             llm,
@@ -512,7 +512,11 @@ fn print_answer(
         writeln!(
             out,
             "{}",
-            render_markdown_answer(&answer.answer_markdown, &answer.scope, ui.stdout_color)
+            render_markdown_answer(
+                &answer.answer_markdown,
+                &answer.scope,
+                RenderEnv::stdout(ui)
+            )
         )?;
     }
     // A terminal gets the list of sources; piped output only when asked for.

@@ -16,7 +16,7 @@ use crate::cli::{MeetingDeleteArgs, MeetingListArgs, MeetingShareArgs, MeetingSh
 use crate::config::{display_path, home_dir};
 use crate::context::resolve_context;
 use crate::state::{Links, open_regular, write_file_atomic_preserving_mode};
-use crate::ui::views::{RenderEnv, render_markdown_answer};
+use crate::ui::views::{RenderEnv, printed_document};
 use crate::ui::{count_noun, sanitize_display_text, style};
 
 pub(super) fn run_meeting_list(
@@ -110,16 +110,12 @@ pub(super) fn run_meeting_show(
         return Ok(());
     }
     let md = render_meeting_markdown(&record, args.transcript);
-    if args.raw || !ui.stdout_color {
-        write!(io::stdout().lock(), "{md}")?;
+    let document = if args.raw {
+        md
     } else {
-        let scope = record.project.as_deref().unwrap_or("global");
-        writeln!(
-            io::stdout().lock(),
-            "{}",
-            render_markdown_answer(&md, scope, true)
-        )?;
-    }
+        printed_document(&md, ui)
+    };
+    write!(io::stdout().lock(), "{document}")?;
     Ok(())
 }
 

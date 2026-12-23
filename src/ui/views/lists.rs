@@ -311,10 +311,10 @@ fn render_prompt_line(prompt: PromptLine<'_>, width: usize, color: bool) -> Stri
     line
 }
 
-/// The first row of Today and Triage: a coloured `◆`, the view's name, `[scope]` and `facts`
+/// The first row of Today, Triage and an answer: a coloured `◆`, the view's name, `[scope]` and `facts`
 /// (`· 8 open · 1 waiting`). A row too wide for `width` gives up the facts, the last one first,
 /// and then shortens the scope.
-fn view_title(
+pub(super) fn view_title(
     (name, icon): (&str, Paint),
     scope: &str,
     facts: &[String],
