@@ -2344,6 +2344,16 @@ impl Config {
             .collect()
     }
 
+    /// The settings of [`Self::display_settings`] whose value differs from the default. The
+    /// values are compared, not what is shown of them, so a hidden one counts too.
+    pub fn changed_settings(&self) -> Vec<(String, SettingDisplay)> {
+        let (current, default) = (settings_table(self), settings_table(&Self::default()));
+        self.display_settings()
+            .into_iter()
+            .filter(|(name, _)| table_value(&current, name) != table_value(&default, name))
+            .collect()
+    }
+
     /// Set `setting` (a dotted key) from command-line text, checked the way the config file is:
     /// numbers, `true`/`false` (or yes/no, on/off, 1/0), the overlay mode, a time of day, a
     /// server address and a variable name must be valid. `vocabulary` takes comma-separated

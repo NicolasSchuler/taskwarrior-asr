@@ -8,6 +8,7 @@ use std::io::{self, BufRead, Write};
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::ui::views::{wrap_prose, wrap_words};
 use crate::ui::{sanitize_display_text, style};
 
 /// Asks the wizard's questions on `out` and reads the answers from `input`.
@@ -35,6 +36,15 @@ enum Line {
 }
 
 impl Prompter<'_> {
+    /// Columns for what the wizard prints: the terminal's, or no limit for piped output.
+    fn columns(&self) -> usize {
+        if self.terminal {
+            crate::tty::size().map_or(80, |(cols, _)| usize::from(cols))
+        } else {
+            usize::MAX
+        }
+    }
+
     fn label(label: &str, default: &str) -> String {
         if default.is_empty() {
             format!("{label}: ")
@@ -118,28 +128,8 @@ impl Prompter<'_> {
         options: &[String],
         default: usize,
     ) -> io::Result<Option<usize>> {
-        let width = if self.terminal {
-            crate::tty::size()
-                .map(|(cols, _)| usize::from(cols))
-                .unwrap_or(80)
-        } else {
-            usize::MAX
-        };
         for (i, option) in options.iter().enumerate() {
-            let number = format!("[{}] ", i + 1);
-            let indent = 3 + number.len();
-            let lines = if width == usize::MAX {
-                vec![option.clone()]
-            } else {
-                crate::ui::views::wrap_words(option, width.saturating_sub(indent + 1).max(20))
-            };
-            for (j, line) in lines.iter().enumerate() {
-                if j == 0 {
-                    writeln!(self.out, "   {number}{line}")?;
-                } else {
-                    writeln!(self.out, "{:indent$}{line}", "")?;
-                }
-            }
+            self.say_option(i + 1, option)?;
         }
         let default = (default + 1).to_string();
         self.ask_valid(label, &default, |answer| {
@@ -153,49 +143,72 @@ impl Prompter<'_> {
         })
     }
 
-    /// Print `text` indented and painted with `paint`, wrapped at word boundaries to the
-    /// terminal's width (on a terminal; piped output keeps one line per message).
-    pub fn say(&mut self, text: &str, paint: fn(bool, &str) -> String) -> io::Result<()> {
-        let lines = if self.terminal {
-            let width = crate::tty::size()
-                .map(|(cols, _)| usize::from(cols))
-                .unwrap_or(80);
-            crate::ui::views::wrap_words(text, width.saturating_sub(4).max(20))
-        } else {
-            vec![text.to_string()]
-        };
-        for line in lines {
-            writeln!(self.out, "   {}", paint(self.color, &line))?;
-        }
-        Ok(())
+    /// Print `text` as answer `number` of a list, later lines starting under the text.
+    pub fn say_option(&mut self, number: usize, text: &str) -> io::Result<()> {
+        let number = format!("   [{number}] ");
+        self.say_after(&number, text)
     }
 
-    /// Print a summary row: `name:` padded to a column, then `value`, wrapped like
-    /// [`Self::say`] with later lines starting under the value.
-    pub fn say_row(&mut self, name: &str, value: &str) -> io::Result<()> {
-        const INDENT: usize = 3 + 16;
-        let lines = if self.terminal {
-            let width = crate::tty::size()
-                .map(|(cols, _)| usize::from(cols))
-                .unwrap_or(80);
-            crate::ui::views::wrap_words(value, width.saturating_sub(INDENT + 1).max(20))
-        } else {
-            vec![value.to_string()]
+    /// Print `text` after `label`, wrapped at word boundaries to the terminal's width with later
+    /// lines starting under the text.
+    fn say_after(&mut self, label: &str, text: &str) -> io::Result<()> {
+        let indent = label.width();
+        let lines = match self.columns() {
+            usize::MAX => vec![text.to_string()],
+            columns => wrap_words(text, columns.saturating_sub(indent + 1).max(16)),
         };
         for (i, line) in lines.iter().enumerate() {
             if i == 0 {
-                writeln!(self.out, "   {:<16}{line}", format!("{name}:"))?;
+                writeln!(self.out, "{label}{line}")?;
             } else {
-                writeln!(self.out, "{:INDENT$}{line}", "")?;
+                writeln!(self.out, "{:indent$}{line}", "")?;
             }
         }
         Ok(())
     }
 
+    /// Print `text` indented and painted with `paint`, wrapped at word boundaries to the
+    /// terminal's width (on a terminal; piped output keeps one line per message). A command in
+    /// backquotes stays whole, so it can be copied.
+    pub fn say(&mut self, text: &str, paint: fn(bool, &str) -> String) -> io::Result<()> {
+        let text = wrap_prose(text, self.columns().saturating_sub(4).max(20), 0);
+        for line in text.lines() {
+            writeln!(self.out, "   {}", paint(self.color, line.trim_start()))?;
+        }
+        Ok(())
+    }
+
+    /// Print `label:  command`, with the command on a line of its own when both do not fit.
+    pub fn say_command(&mut self, label: &str, command: &str) -> io::Result<()> {
+        let painted = style::cyan(self.color, command);
+        if label.width() + command.width() + 6 <= self.columns() {
+            return writeln!(self.out, "   {label}:  {painted}");
+        }
+        self.say(&format!("{label}:"), plain)?;
+        writeln!(self.out, "     {painted}")
+    }
+
+    /// Print a summary row: `name:` padded to a column, then `value`, wrapped like
+    /// [`Self::say`] with later lines starting under the value.
+    pub fn say_row(&mut self, name: &str, value: &str) -> io::Result<()> {
+        // The value below its name when a column of its own would be too narrow.
+        if self.columns() < 48 {
+            self.say(&format!("{name}:"), plain)?;
+            return self.say_after("     ", value);
+        }
+        self.say_after(&format!("   {:<16}", format!("{name}:")), value)
+    }
+
     /// Say what was wrong with an answer.
     pub fn problem(&mut self, problem: &str) -> io::Result<()> {
-        writeln!(self.out, "   {} {problem}", style::amber(self.color, "✗"))
+        let mark = style::amber(self.color, "✗");
+        self.say(&format!("{mark} {problem}"), plain)
     }
+}
+
+/// Text as it is, for [`Prompter::say`] with marks painted in already.
+pub(crate) fn plain(_color: bool, text: &str) -> String {
+    text.to_string()
 }
 
 pub(crate) fn answer_or_default(line: &str, default: &str) -> String {

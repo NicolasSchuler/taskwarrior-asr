@@ -295,25 +295,31 @@ fn get_shows_values_in_effect_and_never_a_key() {
         "[asr]\nbase_url = \"https://tok-secret@asr.example/v1\"\napi_key = \"sk-file-secret\"\n",
     )
     .unwrap();
-    let out = env
-        .cmd()
-        .env("TASKVOICE_LLM_MODEL", "from-env")
-        .args(["config", "get"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("asr.api_key = (set, hidden)"), "{stdout}");
-    assert!(
-        stdout.contains("llm.model = from-env  # from TASKVOICE_LLM_MODEL"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("asr.base_url = https://***@asr.example/v1"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("# llm.api_key is not set"), "{stdout}");
-    assert!(!stdout.contains("secret"), "{stdout}");
+    for args in [&["config", "get"][..], &["config", "get", "--all"]] {
+        let out = env
+            .cmd()
+            .env("TASKVOICE_LLM_MODEL", "from-env")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("asr.api_key = (set, hidden)"), "{stdout}");
+        assert!(
+            stdout.contains("llm.model = from-env  # from TASKVOICE_LLM_MODEL"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("asr.base_url = https://***@asr.example/v1"),
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.contains("# llm.api_key is not set"),
+            args.contains(&"--all"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("secret"), "{stdout}");
+    }
 
     let out = env
         .cmd()
@@ -340,6 +346,99 @@ fn get_shows_values_in_effect_and_never_a_key() {
     assert_eq!(key["hidden"], true);
     assert_eq!(key["value"], Value::Null);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
+}
+
+/// `config get` alone lists what differs from the defaults and where each value comes from;
+/// `--all` lists every setting. `--json` is complete either way.
+#[test]
+fn get_lists_only_the_changed_settings_with_their_source() {
+    let env = env();
+    fs::write(
+        &env.config_path,
+        "vocabulary = [\"RoPE\"]\n[llm]\nmodel = \"my-model\"\ntimeout_secs = 45\n[behavior]\nnotify = true\n",
+    )
+    .unwrap();
+    let get = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .env("TASKVOICE_LLM_TIMEOUT_SECS", "77")
+            .args(["config", "get"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let changed = get(&[]);
+    let settings: Vec<&str> = changed.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(
+        settings,
+        [
+            "vocabulary = [\"RoPE\"]  # from the config file",
+            "llm.model = my-model  # from the config file",
+            "llm.timeout_secs = 77  # from TASKVOICE_LLM_TIMEOUT_SECS",
+        ],
+        "a value equal to its default is not a change: {changed}"
+    );
+    assert!(
+        changed.contains("`taskvoice config get --all`"),
+        "{changed}"
+    );
+
+    let all = get(&["--all"]);
+    for line in ["behavior.notify = true\n", "llm.model = my-model\n"] {
+        assert!(all.contains(line), "{line}: {all}");
+    }
+    assert!(all.lines().count() > 40, "{all}");
+    let complete = get(&["--json"]);
+    assert_eq!(complete, get(&["--json", "--all"]));
+    let rows: Vec<Value> = serde_json::from_str(&complete).unwrap();
+    assert!(rows.iter().any(|row| row["setting"] == "behavior.notify"));
+
+    fs::remove_file(&env.config_path).unwrap();
+    let missing = env
+        .cmd()
+        .env_remove("TASKVOICE_CONFIG")
+        .args(["config", "get"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stdout),
+        "# Every setting has its default value.\n# There is no config file yet: `taskvoice init` creates it\n# All settings: `taskvoice config get --all`\n"
+    );
+}
+
+/// Without a `.taskvoice.toml` here, `trust` says that, not that a file has nothing in it.
+#[test]
+fn trust_says_when_the_repository_has_no_settings_file() {
+    let env = env();
+    let settings = env.repo.join(".taskvoice.toml");
+    fs::remove_file(&settings).unwrap();
+    let (ok, stdout, stderr) = run(&env, &["trust"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stdout.starts_with("There is no .taskvoice.toml in ")
+            && stdout.contains("nothing to approve"),
+        "{stdout}"
+    );
+    // The test repository was approved once; in a pipe every sentence is one line.
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert_eq!(lines[1], "Earlier decisions: `taskvoice trust --list`");
+    let (ok, stdout, _) = run(&env, &["--json", "trust"]);
+    assert!(ok);
+    let shown: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(shown["status"], "nothing_to_approve");
+    assert_eq!(shown["exists"], false);
+
+    fs::write(&settings, "project = \"paper\"\n").unwrap();
+    let (ok, stdout, _) = run(&env, &["trust"]);
+    assert!(ok);
+    assert!(
+        stdout.contains(".taskvoice.toml has no instructions, vocabulary"),
+        "{stdout}"
+    );
 }
 
 /// The event command is set like `asr.command`, shown only as its program and argument
@@ -454,7 +553,7 @@ fn edit_opens_the_editor_then_checks_the_file_without_rewriting_it() {
     let (ok, stderr) = edit(moved);
     assert!(ok, "{stderr}");
     assert!(
-        stderr.contains("`llm.base_url` now points to another language-model server, and `llm.api_key_env` saved for the previous one will be sent there"),
+        stderr.contains("`llm.base_url` now points to another language model server, and `llm.api_key_env` saved for the previous one will be sent there"),
         "{stderr}"
     );
     assert_eq!(fs::read_to_string(&env.config_path).unwrap(), moved);

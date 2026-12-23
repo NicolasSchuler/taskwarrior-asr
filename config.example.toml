@@ -6,6 +6,7 @@
 # override settings, except that TASKVOICE_VOCABULARY adds terms and the API keys have their own
 # variables (TASKVOICE_ASR_API_KEY, TASKVOICE_LLM_API_KEY); see docs/configuration.md.
 # `taskvoice init` changes only the settings you answer differently and keeps your comments.
+# Settings marked "Advanced" are for special setups: most people never need them.
 
 # Domain terms sent to the ASR server as a prompt and to the LLM (names, jargon, acronyms),
 # for example ["Taskwarrior", "LoRA", "FlashAttention"].
@@ -24,14 +25,15 @@ model = "whisper-large-v3"
 timeout_secs = 60
 # Language hint (for example "en" or "de"); unset lets the server detect the language.
 # language = "en"
-# Send the vocabulary as the `prompt` form field; turn off for a server that refuses it (Mistral).
+# Advanced. Send the vocabulary as the `prompt` form field; turn off for a server that refuses it
+# (Mistral).
 send_prompt = true
-# Extra form fields for server options taskvoice has no setting for; a list repeats the field.
-# Fields taskvoice sends itself win, and `config get` never shows the values.
-# See docs/connect-servers.md.
+# Advanced. Extra form fields for server options taskvoice has no setting for; a list repeats the
+# field. Fields taskvoice sends itself win, and `config get` never shows the values. See
+# docs/connect-servers.md.
 # extra_fields = { "languages[]" = ["en"] }
-# A local program that transcribes instead of the server, run without a shell; {file} becomes the
-# audio file's path and what it prints is the transcript. Only read from this file. See
+# Advanced. A local program that transcribes instead of the server, run without a shell; {file}
+# becomes the audio file's path and what it prints is the transcript. Only read from this file. See
 # docs/connect-servers.md.
 # command = ["whisper-cli", "-m", "/path/to/ggml-base.bin", "-np", "-nt", "-f", "{file}"]
 
@@ -46,27 +48,30 @@ base_url = "http://127.0.0.1:8080/v1"
 model = "qwen3"
 # Request timeout in seconds for structuring, ask and digest --summarize (minimum 5).
 timeout_secs = 45
-# Reasoning effort hint sent as `reasoning_effort` (for example "none" or "low"); unset sends nothing.
+# Advanced. Reasoning effort hint sent as `reasoning_effort` (for example "none" or "low"); unset
+# sends nothing.
 # reasoning_effort = "low"
-# Send chat_template_kwargs.enable_thinking = false (llama.cpp / vLLM chat templates).
+# Advanced. Send chat_template_kwargs.enable_thinking = false (llama.cpp / vLLM chat templates).
 disable_thinking = false
 # Standing instructions added to every structuring and meeting pass.
 # instructions = "Keep task descriptions concise and tag GPU experiments with +gpu"
-# Extra top-level fields of every chat request, for server options taskvoice has no setting for.
-# Fields taskvoice sets itself win, and `config get` never shows the values.
+# Advanced. Extra top-level fields of every chat request, for server options taskvoice has no
+# setting for. Fields taskvoice sets itself win, and `config get` never shows the values.
 # extra_body = { top_p = 0.9 }
-# Ask the server for JSON with `response_format`: "off", "json_object" or "json_schema" (the shape
-# of each reply). "doctor" shows whether the server follows it. See docs/connect-servers.md.
+# Advanced. Ask the server for JSON with `response_format`: "off", "json_object" or "json_schema"
+# (the shape of each reply). "doctor" shows whether the server follows it. See
+# docs/connect-servers.md.
 response_format = "off"
-# Embedding model on the same server (POST <base_url>/embeddings). When set, `ask` picks the tasks
-# and findings closest in meaning to the question when not all fit in ask.context_chars, and sends
-# their text to that endpoint. Unset (the default) sends nothing more. See docs/privacy.md.
+# Advanced. Embedding model on the same server (POST <base_url>/embeddings). When set, `ask` picks
+# the tasks and findings closest in meaning to the question when not all fit in ask.context_chars,
+# and sends their text to that endpoint. Unset (the default) sends nothing more. See
+# docs/privacy.md.
 # embedding_model = "nomic-embed-text"
 
 [audio]
 # Input device name; unset uses the system default input.
 # device = "MacBook Pro Microphone"
-# Recording sample rate in Hz (0 uses 16000; values from 1 to 7999 are raised to 8000).
+# Advanced. Recording sample rate in Hz (0 uses 16000; values from 1 to 7999 are raised to 8000).
 sample_rate = 16000
 # Longest single capture in seconds (record, ask, toggle); 0 means no limit. Recording stops
 # there and continues with what was recorded: to Review, answered (`ask`), or committed directly
@@ -81,7 +86,7 @@ stop_after_silence_secs = 0
 animations = true
 # What a Kitty overlay (--overlay) does after success: "notify", "pause" or "instant".
 overlay_exit = "notify"
-# Show the raw `task` commands in Review from the start (the c key toggles them).
+# Advanced. Show the raw `task` commands in Review from the start (the c key toggles them).
 show_raw_commands = false
 # Always run as with --plain: no animations or colour, and Review as lines of text with prompts
 # (for screen readers and logs).
@@ -101,25 +106,25 @@ notify_task_text = false
 # tasks and findings are saved at once and only changes to existing tasks wait there. For one
 # capture, `toggle --inbox` queues everything and `toggle --no-inbox` saves everything.
 hotkey_inbox = false
-# A command run on capture events, for a status bar (SketchyBar, Waybar) or a phone push: the
-# program and its arguments, without a shell, never waited for. It gets TASKVOICE_EVENT
+# Advanced. A command run on capture events, for a status bar (SketchyBar, Waybar) or a phone push:
+# the program and its arguments, without a shell, never waited for. It gets TASKVOICE_EVENT
 # (recording_started, recording_stopped, committed, failed, queued), TASKVOICE_PROJECT,
 # TASKVOICE_COUNT and TASKVOICE_SOURCE, never task text or what you said. Only this file sets it.
 # on_event = ["sketchybar", "--trigger", "taskvoice"]
 # Tag that marks findings (notes).
 finding_tag = "finding"
-# Annotate a task with the raw transcript when it differs from the task description.
+# Advanced. Annotate a task with the raw transcript when it differs from the task description.
 annotate_transcript = true
-# Record stage timings to perf.jsonl in the state directory (no task text).
+# Advanced. Record stage timings to perf.jsonl in the state directory (no task text).
 record_metrics = true
-# Annotate findings logged inside a Git repository with `git: <branch>@<sha>`.
+# Advanced. Annotate findings logged inside a Git repository with `git: <branch>@<sha>`.
 attach_git_context = true
-# Tag added to new tasks and findings committed without review: by the hotkey worker, with --yes,
-# or as LLM-fallback output (even when confirmed in Review). Never added by `add`, `note`, MCP
-# tools or changes to existing tasks. Unset adds none.
+# Advanced. Tag added to new tasks and findings committed without review: by the hotkey worker,
+# with --yes, or as LLM-fallback output (even when confirmed in Review). Never added by `add`,
+# `note`, MCP tools or changes to existing tasks. Unset adds none.
 # inbox_tag = "inbox"
-# Add the spellings you remembered with `taskvoice spellings add` to the vocabulary of captures in
-# their project. Nothing is remembered without that command.
+# Advanced. Add the spellings you remembered with `taskvoice spellings add` to the vocabulary of
+# captures in their project. Nothing is remembered without that command.
 remember_spellings = true
 # In Today and Triage, starting a task stops the other active tasks of the list in the same change,
 # so only one is active at a time. Off: several tasks can be active at once.
@@ -128,37 +133,40 @@ single_active = false
 [meeting]
 # Directory for meeting Markdown notes; unset means <state dir>/meetings. `~` is expanded.
 # dir = "~/Documents/meetings"
-# Target audio chunk length in seconds for chunked transcription (minimum 15).
+# Advanced. Target audio chunk length in seconds for chunked transcription (minimum 15).
 chunk_secs = 120
-# Longest meeting recording or WAV file import in seconds; 0 means no limit.
+# Advanced. Longest meeting recording or WAV file import in seconds; 0 means no limit.
 max_duration_secs = 14400
-# Transcribe finished chunks in the background while the meeting is still recording.
+# Advanced. Transcribe finished chunks in the background while the meeting is still recording.
 live_transcribe = true
-# Keep chunk audio after it was transcribed (chunks that failed are always kept).
+# Advanced. Keep chunk audio after it was transcribed (chunks that failed are always kept).
 keep_audio = false
-# LLM timeout in seconds for meeting summaries (the larger of this and llm.timeout_secs is used).
+# Advanced. LLM timeout in seconds for meeting summaries (the larger of this and llm.timeout_secs
+# is used).
 llm_timeout_secs = 180
-# Audio chunks at the speech-to-text server at once for a --file, a reprocess and the chunks left
-# when a recording stops (1 = one after the other; at most 8; asr.command runs one at a time).
+# Advanced. Audio chunks at the speech-to-text server at once for a --file, a reprocess and the
+# chunks left when a recording stops (1 = one after the other; at most 8; asr.command runs one at a
+# time).
 asr_concurrency = 2
 # Your name as others say it. Tasks the summary gives to someone else (`[Ben] Check the split`)
 # then start as skipped in Review, and `--yes` leaves them out. Unset proposes them all alike.
 # my_name = "Ana"
-# Ask the speech-to-text server to tell speakers apart: "off", "diarized_json" (OpenAI style, sent
-# without the vocabulary hint) or "diarize" (Mistral style, sent without language or prompt hints).
-# Speaker labels a server returns unasked are kept either way. `meeting --speakers` and
-# `meeting reprocess --speakers` override it for one meeting.
+# Advanced. Ask the speech-to-text server to tell speakers apart: "off", "diarized_json" (OpenAI
+# style, sent without the vocabulary hint) or "diarize" (Mistral style, sent without language or
+# prompt hints). Speaker labels a server returns unasked are kept either way. `meeting --speakers`
+# and `meeting reprocess --speakers` override it for one meeting.
 speakers = "off"
-# Where `meeting --system-audio` records what the computer plays from (only with that flag). macOS:
-# an output device; unset means the default output, refused if it has a microphone of its own. A
-# named device with an input (a loopback device such as BlackHole) is recorded through that input.
-# Linux: a PulseAudio/PipeWire monitor source (such as "Monitor of ...") or ALSA capture input;
-# required there.
+# Advanced. Where `meeting --system-audio` records what the computer plays from (only with that
+# flag). macOS: an output device; unset means the default output, refused if it has a microphone of
+# its own. A named device with an input (a loopback device such as BlackHole) is recorded through
+# that input. Linux: a PulseAudio/PipeWire monitor source (such as "Monitor of ...") or ALSA
+# capture input; required there.
 # system_audio_device = "BlackHole 2ch"
 
 [ask]
-# Characters of task data sent with an `ask` question (about four per token; at least 2000): the
-# most urgent open tasks, then what matches the question, then the rest while there is room.
+# Advanced. Characters of task data sent with an `ask` question (about four per token; at least
+# 2000): the most urgent open tasks, then what matches the question, then the rest while there is
+# room.
 context_chars = 16000
 
 [agents]
@@ -167,7 +175,7 @@ context_chars = 16000
 # and queue the findings and tasks it proposes in the inbox for Review. Off by default: the
 # conversation leaves your computer when the LLM is remote. Only here, never in .taskvoice.toml.
 harvest_sessions = false
-# Characters of conversation sent (1000 to 50000): your and the agent's newest messages, without
-# tool calls or tool output, with known forms of keys and passwords replaced. That list is not
-# complete: a password written in ordinary prose ("the password is …") is sent as written.
+# Advanced. Characters of conversation sent (1000 to 50000): your and the agent's newest messages,
+# without tool calls or tool output, with known forms of keys and passwords replaced. That list is
+# not complete: a password written in ordinary prose ("the password is …") is sent as written.
 harvest_max_chars = 12000

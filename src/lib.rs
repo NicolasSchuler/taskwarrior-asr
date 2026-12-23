@@ -164,7 +164,7 @@ use application::{CaptureOutput, CaptureRequest, OutputMode};
 use crate::cli::{Command, CommandPolicy, Signals};
 use crate::config::{Config, LoadedConfig, state_dir};
 use crate::context::resolve_context;
-use crate::doctor::DoctorOptions;
+use crate::doctor::{DoctorOptions, DoctorOutput};
 use crate::mcp::{McpOptions, McpServer};
 use crate::shutdown::{
     install_termination_watcher, stopped_by_signal_error, termination_requested,
@@ -406,7 +406,7 @@ impl<'a> Session<'a> {
                 commands::harvest::run_harvest_worker(request, args).await
             }
             Some(Command::Doctor(args)) => self.doctor(args).await,
-            Some(Command::Install(args)) => install_command(args),
+            Some(Command::Install(args)) => install_command(args, self.output.ui),
             Some(
                 Command::Init
                 | Command::Config(_)
@@ -545,7 +545,11 @@ impl<'a> Session<'a> {
         let report = doctor::run_doctor_with_options(
             self.cfg(),
             self.output.ui,
-            self.cli.json,
+            match (self.cli.json, args.all) {
+                (true, _) => DoctorOutput::Json,
+                (false, true) => DoctorOutput::AllChecks,
+                (false, false) => DoctorOutput::Problems,
+            },
             DoctorOptions {
                 skip_mic: args.skip_mic || skip_mic_env,
                 skip_asr: args.skip_asr,
@@ -580,15 +584,17 @@ impl<'a> Session<'a> {
 }
 
 /// `taskvoice install TARGET`: print the setup, or with `--apply` write it.
-fn install_command(args: &cli::InstallArgs) -> anyhow::Result<()> {
+fn install_command(args: &cli::InstallArgs, ui: UiContext) -> anyhow::Result<()> {
     let read_tools: Vec<&str> = mcp::auto_approved_tool_names().collect();
     let output = install::run_install(
         args.target,
         install::InstallOptions {
             apply: args.apply,
             shell: args.shell,
+            hotkey_tool: args.tool,
             skill_destination: args.to,
             skill_dir: args.dir.as_deref(),
+            width: ui.interactive_lists.then(|| ui.current_width()),
         },
         &read_tools,
     )?;

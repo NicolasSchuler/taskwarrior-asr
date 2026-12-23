@@ -17,12 +17,19 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
 
 use crate::config::SpeakerLabels;
 use crate::domain::{InputError, Priority, normalize_due, sanitize_project, sanitize_tag};
-use crate::install::{InstallTarget, ShellKind, SkillDestination, print_only_note};
+use crate::install::{
+    HotkeyTool, InstallTarget, ShellKind, SkillDestination, install_targets, print_only_note,
+};
 use crate::text::search::parse_date_bound;
+use crate::ui::views::wrap_prose;
 
 /// Heading under which every subcommand's help lists the options shared by all commands, so they
 /// are not interleaved with the subcommand's own options.
 const GLOBAL: &str = "Global options";
+
+/// Heading for the options of a command that few people need: `--help` lists them after the
+/// common ones, `-h` leaves them out.
+const ADVANCED: &str = "Advanced";
 
 const TOP_LEVEL_EXAMPLES: &str = "\
 Examples:
@@ -32,11 +39,16 @@ Examples:
   taskvoice add \"Run ablation\" --due +3d --priority H
   taskvoice meeting --title \"Weekly sync\" Record a meeting; Enter stops it
   taskvoice today                         Your open tasks
-  taskvoice inbox                         Open a capture that waits for you
+  taskvoice inbox                         Captures that wait for you
 
 New here? `taskvoice try` shows Review and undo on practice tasks. Then
 `taskvoice init` sets up your servers and `taskvoice doctor` checks them.
 `taskvoice COMMAND --help` shows a command's options and examples.";
+
+/// What `taskvoice -h` says after its short list.
+const MORE_HELP: &str = "\
+`taskvoice --help` lists every command.
+`taskvoice COMMAND --help` explains one.";
 
 const TODAY_EXAMPLES: &str = "\
 Examples:
@@ -97,7 +109,7 @@ Examples:
   taskvoice record                      Record until Enter, review, then save
   taskvoice                             The same: recording is the default
   taskvoice record --file memo.wav      Transcribe a saved recording instead
-  taskvoice record -i \"only deadlines\"  Steer the LLM for this capture
+  taskvoice record -i \"only deadlines\"  Say what matters in this one
   taskvoice record --yes                Save without review";
 
 const MEETING_EXAMPLES: &str = "\
@@ -134,7 +146,7 @@ const TOGGLE_EXAMPLES: &str = "\
 Examples:
   taskvoice toggle                 Press once to record, again to save it
   taskvoice toggle -i \"deadlines\"  Instructions for the capture it starts
-  taskvoice install hotkey         Hotkeys for skhd, Hammerspoon, Hyprland, Sway
+  taskvoice install hotkey         The tools that can bind it to a global key
 
 Hotkey captures are saved without review; `taskvoice undo` reverts the last one.";
 
@@ -192,6 +204,7 @@ but `resume`.";
 const CONFIG_EXAMPLES: &str = "\
 Examples:
   taskvoice config path                      Which file taskvoice reads
+  taskvoice config get                       What you changed (or --all)
   taskvoice config get llm.model             The value in effect, keys hidden
   taskvoice config set llm.base_url http://localhost:8080/v1
   taskvoice config set vocabulary \"RoPE, FlashAttention-3\"
@@ -217,19 +230,20 @@ settings in `.taskvoice.toml` apply without it.";
 #[command(
     name = "taskvoice",
     version,
-    about = concat!(
+    about = concat!(env!("CARGO_PKG_DESCRIPTION"), "."),
+    long_about = concat!(
         env!("CARGO_PKG_DESCRIPTION"),
         ".\nRun `taskvoice` without a command to record from the microphone (same as `taskvoice record`)."
     ),
-    long_about = None,
     propagate_version = true,
-    after_help = TOP_LEVEL_EXAMPLES
+    after_help = MORE_HELP,
+    after_long_help = TOP_LEVEL_EXAMPLES
 )]
 pub struct Cli {
     // `taskvoice toggle` starts the hotkey capture worker as a separate process: a global flag
     // that changes what a capture does must also be forwarded to it in
     // `toggle::launcher::capture_worker_command` (`src/toggle/launcher.rs`), or the worker silently ignores it.
-    /// Never ask: commit proposed items without review, drop or delete without confirmation
+    /// Never ask: save proposed changes without review, drop or delete without confirmation
     /// (`meeting delete`), and let `done` fail on an ambiguous match instead of prompting. A
     /// capture leaves out repository text you have not approved; `trust --yes` approves it.
     #[arg(short = 'y', long, global = true, help_heading = GLOBAL, hide_short_help = true)]
@@ -287,7 +301,7 @@ pub struct Cli {
     )]
     pub config: Option<PathBuf>,
 
-    /// Custom instructions / focus guidance for the LLM pass that structures a capture or
+    /// Extra instructions for the language model when it sorts a capture into tasks or
     /// summarizes a meeting (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`,
     /// `inbox`, `toggle`).
     #[arg(
@@ -301,10 +315,10 @@ pub struct Cli {
     )]
     pub instructions: Option<String>,
 
-    /// When the LLM cannot structure a capture made with `--yes` or the hotkey (unreachable,
-    /// key rejected, timed out, or an unusable reply), save the words as one task anyway, as
-    /// earlier versions did. Without it such a capture waits in `taskvoice inbox` and
-    /// taskvoice exits with an error. For a meeting, finish with exit code 0 on a raw-only note.
+    /// When the language model cannot sort a capture made with `--yes` or the hotkey into tasks
+    /// (unreachable, key rejected, timed out, or an unusable reply), save the words as one task
+    /// anyway. Without it such a capture waits in `taskvoice inbox` and taskvoice exits with
+    /// an error. For a meeting, finish with exit code 0 on a note without a summary.
     #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub allow_fallback: bool,
 
@@ -315,9 +329,9 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub clipboard: bool,
 
-    /// Transcribe an existing audio file (any format your ASR server accepts) instead of
+    /// Transcribe an existing audio file (any format your speech server accepts) instead of
     /// recording from the microphone. Only for bare `taskvoice` and `taskvoice record`.
-    #[arg(long, value_name = "AUDIO_PATH")]
+    #[arg(long, value_name = "AUDIO_PATH", hide_short_help = true)]
     pub file: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -333,18 +347,18 @@ pub struct Cli {
 // integration.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Set up servers, microphone and finding tag, step by step.
+    /// Set up the servers and the microphone, step by step.
     ///
-    /// Asks for the speech-to-text and language model servers (it lists the ones running on
-    /// this computer and common providers, and tests the connection before saving), the
-    /// microphone and the finding tag, and writes the config file.
+    /// Asks for the language model and speech servers (it lists the ones running on this
+    /// computer and common providers, and tests them before saving) and the microphone, and
+    /// writes the config file. Every step can be skipped: adding tasks by hand needs no server.
     Init,
 
     /// Check the config, servers, microphone and integrations.
     ///
     /// Checks the config, Taskwarrior, the microphone, saved captures, the hotkey worker and
-    /// integrations, and sends a small test request to each server. A server you have not set
-    /// up is marked as optional instead of failing; each problem ends with a next step.
+    /// integrations, and sends a small test request to each server. It shows the problems, how
+    /// many checks passed and what to do next; a server you have not set up is no problem.
     Doctor(DoctorArgs),
 
     /// Show or change settings, or print the example config file.
@@ -368,8 +382,8 @@ pub enum Command {
 
     /// Record a capture, review it and save it (the default command).
     ///
-    /// Records from the microphone until you stop, transcribes and structures the words, shows
-    /// the proposed changes in Review and saves what you confirm to Taskwarrior.
+    /// Records from the microphone until you stop, turns the words into text and then into
+    /// tasks, shows the proposed changes in Review and saves what you confirm to Taskwarrior.
     #[command(after_help = RECORD_EXAMPLES)]
     Record(RecordArgs),
 
@@ -419,10 +433,9 @@ pub enum Command {
     #[command(visible_alias = "focus", after_help = TODAY_EXAMPLES)]
     Today(TodayArgs),
 
-    /// Go through stale tasks one at a time.
+    /// Go through tasks nobody touched for a while, one at a time.
     ///
-    /// Shows one card per open task nobody touched for a while: done, wait, change the
-    /// priority, keep or drop it.
+    /// Shows one card per open task: done, wait, change the priority, keep or drop it.
     #[command(after_help = TRIAGE_EXAMPLES)]
     Triage(TriageArgs),
 
@@ -430,7 +443,7 @@ pub enum Command {
     #[command(after_help = DONE_EXAMPLES)]
     Done(DoneArgs),
 
-    /// Undo the newest change to your tasks; again to go further back.
+    /// Undo the newest change; again to go further back.
     ///
     /// Undoes the most recent change from any command or project, including the hotkey and
     /// coding agents. A task changed since is not overwritten: undo says why it stops.
@@ -518,7 +531,7 @@ pub enum Command {
     ///
     /// Run by a coding agent's session-end hook (`taskvoice install claude-harvest` or
     /// `codex-harvest`) with the hook's input on stdin. When `agents.harvest_sessions` is on, it
-    /// sends the end of the session's conversation to your LLM and queues the findings and tasks
+    /// sends the end of the session's conversation to your language model and queues the findings and tasks
     /// it proposes in the inbox for Review; nothing reaches Taskwarrior before that. It returns
     /// at once and notes in worker.log what it did.
     #[command(after_help = HARVEST_EXAMPLES)]
@@ -583,6 +596,9 @@ See docs/coding-agents.md.";
 
 const INSTALL_EXAMPLES: &str = "\
 Examples:
+  taskvoice install                         Every target, by what it is for
+  taskvoice install hotkey                  The hotkey tools for this system
+  taskvoice install hotkey --tool skhd      The recipe for one of them
   taskvoice install claude --apply          Register the MCP server
   taskvoice install skill                   Print the reusable SKILL.md
   taskvoice install skill --apply           Install to ~/.agents/skills/
@@ -837,46 +853,26 @@ pub struct RecordArgs {
 /// `Cli::flag_problem`.
 #[derive(Debug, Args, Default)]
 pub struct MeetingArgs {
-    /// Optional meeting title (the LLM derives one automatically if omitted).
+    /// The meeting's title (the language model writes one if you leave it out).
     #[arg(long, value_name = "TITLE")]
     pub title: Option<String>,
 
-    /// Comma-separated or repeatable attendee / speaker names (biases ASR and task attribution).
+    /// Who takes part, separated by commas or given more than once: helps to spell the names and
+    /// to give each task its owner.
     #[arg(short = 'a', long = "attendees", value_name = "NAMES")]
     pub attendees: Vec<String>,
 
-    /// Override audio input device for this meeting (e.g. external mic or virtual loopback device).
-    #[arg(long, value_name = "DEVICE")]
-    pub device: Option<String>,
-
-    /// Transcribe and summarize an existing meeting audio file (long WAVs are auto-chunked).
+    /// Summarize a recording instead of recording now (long WAV files are split up).
     #[arg(long, value_name = "AUDIO_PATH")]
     pub file: Option<PathBuf>,
 
-    /// Summarize an existing meeting transcript file (`-` to read stdin) without running ASR.
+    /// Summarize a written transcript instead (`-` reads standard input).
     #[arg(long, value_name = "TEXT_PATH", conflicts_with = "file")]
     pub transcript: Option<PathBuf>,
 
-    /// Write the rendered Markdown meeting summary to this exact file path.
+    /// Write the note to this file, in Markdown.
     #[arg(short = 'o', long, value_name = "MD_PATH")]
     pub output: Option<PathBuf>,
-
-    /// Target audio chunk duration in seconds for chunked transcription (overrides config).
-    #[arg(long, value_name = "SECS", value_parser = parse_count_u64, allow_negative_numbers = true)]
-    pub chunk_secs: Option<u64>,
-
-    /// Disable live background transcription during recording (transcribe chunks after stopping).
-    #[arg(long)]
-    pub no_live_transcribe: bool,
-
-    /// Keep chunk WAV audio files on disk after successful transcription.
-    #[arg(long)]
-    pub keep_audio: bool,
-
-    /// Ask the speech-to-text server to tell speakers apart for this meeting: `off`,
-    /// `diarized_json` (OpenAI style) or `diarize` (Mistral style); overrides `meeting.speakers`.
-    #[arg(long, value_name = "MODE", value_parser = parse_speaker_labels, conflicts_with = "transcript")]
-    pub speakers: Option<SpeakerLabels>,
 
     /// Also record what this computer plays (the other side of a call), mixed with the
     /// microphone. Off unless given; tell everyone in the call. The source is
@@ -884,12 +880,47 @@ pub struct MeetingArgs {
     #[arg(long, conflicts_with_all = ["file", "transcript"])]
     pub system_audio: bool,
 
-    /// Save the meeting summary Markdown only; skip interactive Taskwarrior task review/commit.
+    /// Write only the note; do not propose tasks.
     #[arg(long)]
     pub no_tasks: bool,
 
-    /// Also propose a one-line meeting summary as a finding in Review.
-    #[arg(long)]
+    /// Record from this microphone or loopback device instead of `audio.device`.
+    #[arg(long, value_name = "DEVICE", help_heading = ADVANCED, hide_short_help = true)]
+    pub device: Option<String>,
+
+    /// Seconds of audio sent to the speech server at a time (overrides the config).
+    #[arg(
+        long,
+        value_name = "SECS",
+        value_parser = parse_count_u64,
+        allow_negative_numbers = true,
+        help_heading = ADVANCED,
+        hide_short_help = true
+    )]
+    pub chunk_secs: Option<u64>,
+
+    /// Transcribe only after the recording stops, not while it runs.
+    #[arg(long, help_heading = ADVANCED, hide_short_help = true)]
+    pub no_live_transcribe: bool,
+
+    /// Keep the recorded audio after it was transcribed.
+    #[arg(long, help_heading = ADVANCED, hide_short_help = true)]
+    pub keep_audio: bool,
+
+    /// Ask the speech server to tell speakers apart for this meeting: `off`, `diarized_json`
+    /// (OpenAI style) or `diarize` (Mistral style); overrides `meeting.speakers`.
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = parse_speaker_labels,
+        conflicts_with = "transcript",
+        help_heading = ADVANCED,
+        hide_short_help = true
+    )]
+    pub speakers: Option<SpeakerLabels>,
+
+    /// Also propose a one-line summary of the meeting as a finding in Review.
+    #[arg(long, help_heading = ADVANCED, hide_short_help = true)]
     pub log_summary: bool,
 
     #[command(subcommand)]
@@ -976,11 +1007,11 @@ pub struct MeetingReprocessArgs {
     #[arg(short = 'o', long, value_name = "MD_PATH")]
     pub output: Option<PathBuf>,
 
-    /// Update the meeting summary Markdown only without reviewing/committing Taskwarrior tasks.
+    /// Update only the note; do not propose tasks.
     #[arg(long)]
     pub no_tasks: bool,
 
-    /// Force re-committing extracted tasks even if this meeting already committed tasks earlier.
+    /// Propose the tasks again even if some of this meeting were saved before.
     #[arg(long)]
     pub recommit: bool,
 
@@ -1061,7 +1092,7 @@ pub struct MeetingDeleteArgs {
 
 #[derive(Debug, Args)]
 pub struct TextArgs {
-    /// Natural-language input to structure (reads stdin if omitted and stdin is piped).
+    /// What you would say, in your own words (reads stdin if omitted and stdin is piped).
     #[arg(value_name = "INPUT")]
     pub input: Vec<String>,
 
@@ -1077,9 +1108,9 @@ pub struct QuickAddArgs {
     #[arg(value_name = "TEXT")]
     pub text: Vec<String>,
 
-    /// Due date: `today`, `tomorrow`, a weekday such as `fri` or `friday` (the next one, never
-    /// today), `+Nd` (N days), `+Nw` (N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]` (a bare
-    /// date gets `behavior.default_due_time`).
+    /// Due date: `today`, `tomorrow`, a weekday such as `fri`, `friday` or `next friday` (the
+    /// next one, never today), `next week` (in 7 days), `+Nd` (N days), `+Nw` (N weeks),
+    /// `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]` (a bare date gets `behavior.default_due_time`).
     #[arg(long, value_name = "DATE", value_parser = parse_date_flag)]
     pub due: Option<String>,
 
@@ -1130,7 +1161,7 @@ pub struct TodayArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct TriageArgs {
-    /// Triage stale tasks across all projects instead of only the active repo.
+    /// Go through the tasks of every project instead of only this repository's.
     #[arg(long)]
     pub all: bool,
 
@@ -1352,8 +1383,8 @@ pub struct DigestArgs {
     #[arg(long)]
     pub all: bool,
 
-    /// Ask the configured LLM to synthesize a 3–5 bullet executive summary (the digest is still
-    /// printed, with a warning, when the LLM is unavailable).
+    /// Ask the language model for a summary in 3–5 points (the digest is still printed, with a
+    /// warning, when the model does not answer).
     #[arg(long)]
     pub summarize: bool,
 }
@@ -1481,16 +1512,20 @@ pub struct UndoArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct DoctorArgs {
+    /// Show every check, also those that passed or were skipped (`--json` always does).
+    #[arg(long)]
+    pub all: bool,
+
     /// Skip the microphone check (useful in CI or on a machine without a microphone). Setting
     /// `TASKVOICE_DOCTOR_SKIP_MIC` to true, yes, on or 1 does the same.
     #[arg(long)]
     pub skip_mic: bool,
 
-    /// Skip the speech-to-text check: send nothing to that server.
+    /// Skip the speech server: send nothing to it.
     #[arg(long)]
     pub skip_asr: bool,
 
-    /// Skip the language-model check: send nothing to that server.
+    /// Skip the language model: send nothing to its server.
     #[arg(long)]
     pub skip_llm: bool,
 
@@ -1572,14 +1607,18 @@ pub enum ConfigCommand {
     /// That is `--config`, `TASKVOICE_CONFIG` or the default, whether or not the file exists yet.
     Path,
 
-    /// Print the value in effect of one setting, or of all; never a key.
+    /// Print one setting, or those you changed; never a key.
     ///
-    /// For a setting such as `llm.model`, environment overrides included. API keys are never
+    /// Without a name, lists the settings that differ from their defaults and whether the config
+    /// file or the environment sets each. The values are the ones in effect; API keys are never
     /// shown.
     Get {
         /// The setting, as `table.key` (for example `asr.timeout_secs`), or `vocabulary`.
         #[arg(value_name = "SETTING")]
         setting: Option<String>,
+        /// List every setting, also those at their default (`--json` always does).
+        #[arg(long, conflicts_with = "setting")]
+        all: bool,
     },
 
     /// Change one setting in the config file.
@@ -1664,7 +1703,7 @@ pub enum ContextFormat {
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
-    /// Integration target to generate or install.
+    /// What to set up. Without it, `taskvoice install` lists every target by what it is for.
     #[arg(value_enum)]
     pub target: InstallTarget,
 
@@ -1681,6 +1720,10 @@ pub struct InstallArgs {
     #[arg(long, value_enum, value_name = "SHELL")]
     pub shell: Option<ShellKind>,
 
+    /// With `install hotkey`: print the recipe for this tool.
+    #[arg(long, value_enum, value_name = "NAME")]
+    pub tool: Option<HotkeyTool>,
+
     /// With `install skill --apply`: destination for `taskvoice/SKILL.md` (defaults to `agents`,
     /// i.e. ~/.agents/skills/taskvoice/SKILL.md).
     #[arg(long, value_enum, value_name = "DESTINATION")]
@@ -1693,7 +1736,7 @@ pub struct InstallArgs {
 }
 
 /// The date forms `--due` / `--wait` accept, for error messages.
-pub const CLI_DATE_FORMS: &str = "`today`, `tomorrow`, a weekday such as `fri` or `friday` (the next one, never today), `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`";
+pub const CLI_DATE_FORMS: &str = "`today`, `tomorrow`, a weekday such as `fri`, `friday` or `next friday` (the next one, never today), `next week` (in 7 days), `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`";
 
 /// Clap value parser for `--due` / `--wait`: rejects a value [`resolve_cli_date`] cannot read
 /// while parsing arguments, naming the flag and the accepted forms. The value is resolved again
@@ -1703,8 +1746,8 @@ pub fn parse_date_flag(raw: &str) -> Result<String, String> {
     resolve_cli_date_or_reason(raw, "12:00:00").map(|_| raw.trim().to_string())
 }
 
-/// Resolve shorthand dates (`today`, `tomorrow`, `friday`, `+7d`, `+2w`) or ISO dates for CLI
-/// flags.
+/// Resolve shorthand dates (`today`, `tomorrow`, `friday`, `next week`, `+7d`, `+2w`) or ISO
+/// dates for CLI flags.
 pub fn resolve_cli_date(raw: &str, default_due_time: &str) -> anyhow::Result<String> {
     resolve_cli_date_or_reason(raw, default_due_time)
         .map_err(|reason| anyhow::anyhow!("invalid date `{}`: {reason}", raw.trim()))
@@ -1759,7 +1802,11 @@ fn resolve_cli_date_or_reason(raw: &str, default_due_time: &str) -> Result<Strin
                     })?,
             )
         }
-        name => days_until_weekday(name, today.weekday()),
+        name => match name.strip_prefix("next ").map(str::trim_start) {
+            Some("week") => Some(7),
+            // People disagree whether "next Friday" skips the coming one; here it never does.
+            next_day => days_until_weekday(next_day.unwrap_or(name), today.weekday()),
+        },
     };
     let candidate = match days {
         Some(days) => today
@@ -1893,10 +1940,14 @@ fn parse_project(raw: &str) -> Result<String, String> {
     sanitize_project(raw).ok_or_else(|| "expected a valid Taskwarrior project name".to_string())
 }
 
-/// The top-level help lists the commands in these groups, in this order. Every visible command
+/// The commands `taskvoice -h` lists after `taskvoice` itself: what a new user needs. Everything
+/// else is in `taskvoice --help` ([`HELP_GROUPS`]).
+const EVERYDAY_COMMANDS: &[&str] = &["add", "today", "ask", "undo", "try", "init"];
+
+/// `taskvoice --help` lists the commands in these groups, in this order. Every visible command
 /// is in exactly one group (a test checks it), so a new command needs a place here.
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Capture", &["record", "text", "toggle", "inbox", "import"]),
+    ("Capture", &["text", "inbox", "toggle", "import"]),
     (
         "Daily work",
         &[
@@ -1907,20 +1958,22 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Meetings", &["meeting"]),
     (
         "Setup & health",
+        &["try", "init", "doctor", "config", "install"],
+    ),
+    (
+        "Advanced",
         &[
-            "try",
-            "init",
-            "doctor",
-            "config",
+            "record",
             "trust",
             "spellings",
-            "install",
             "perf",
+            "context",
+            "mcp",
+            "harvest",
             "completions",
             "man",
         ],
     ),
-    ("Agents & scripting", &["mcp", "context", "harvest"]),
 ];
 
 /// Every global option, by argument ID. A command's help lists only those its entry in
@@ -2085,13 +2138,12 @@ const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
 
 /// The terminal width help is written for: the grouped command list and every example block
 /// are checked against it, so they never wrap in an 80-column terminal.
-#[cfg(test)]
 const HELP_WIDTH: usize = 80;
 
-/// The clap command of [`Cli`] with what the derive cannot express: the top-level help lists the
-/// commands by [`HELP_GROUPS`], and each command lists only the global options in
-/// [`GLOBALS_SHOWN`], all of which stay accepted. Parsing, `--help` and the man pages are made
-/// from it.
+/// The clap command of [`Cli`] with what the derive cannot express: `-h` lists the
+/// [`EVERYDAY_COMMANDS`] and `--help` every command by [`HELP_GROUPS`], and each command lists
+/// only the global options in [`GLOBALS_SHOWN`], all of which stay accepted. Parsing, `--help`
+/// and the man pages are made from it.
 pub(crate) fn command() -> clap::Command {
     with_help_layout(Cli::command())
 }
@@ -2117,10 +2169,14 @@ pub(crate) fn with_help_layout(mut cmd: clap::Command) -> clap::Command {
             }
         });
     }
-    let groups = grouped_commands(&cmd);
-    cmd.help_template(format!(
-        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}\nOptions:\n{{options}}{{after-help}}"
-    ))
+    let (everyday, groups) = (everyday_commands(&cmd), grouped_commands(&cmd));
+    // clap's list of subcommands knows no groups, so the lists stand in for `{before-help}`,
+    // which can differ between `-h` and `--help`.
+    cmd.before_help(everyday)
+        .before_long_help(groups)
+        .help_template(
+            "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}{after-help}",
+        )
 }
 
 /// The path of every visible subcommand, nested ones included (`["meeting", "list"]`).
@@ -2155,7 +2211,29 @@ pub(crate) fn globals_shown(path: &[String]) -> &'static [&'static str] {
         .unwrap_or(GLOBAL_OPTIONS)
 }
 
-/// The command list of the top-level help: one heading per [`HELP_GROUPS`] entry, then a row
+/// The summary `cmd`'s help gives for its command `name`.
+fn summary_of(cmd: &clap::Command, name: &str) -> String {
+    cmd.find_subcommand(name)
+        .and_then(clap::Command::get_about)
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+/// The command list of `taskvoice -h`: `taskvoice` itself and the [`EVERYDAY_COMMANDS`].
+fn everyday_commands(cmd: &clap::Command) -> String {
+    let mut rows = vec![(
+        "taskvoice".to_string(),
+        "Record what you say, review it and save it".to_string(),
+    )];
+    rows.extend(
+        EVERYDAY_COMMANDS
+            .iter()
+            .map(|name| (format!("taskvoice {name}"), summary_of(cmd, name))),
+    );
+    command_rows(&rows)
+}
+
+/// The command list of `taskvoice --help`: one heading per [`HELP_GROUPS`] entry, then a row
 /// per command with its summary and visible aliases.
 fn grouped_commands(cmd: &clap::Command) -> String {
     let width = HELP_GROUPS
@@ -2164,26 +2242,40 @@ fn grouped_commands(cmd: &clap::Command) -> String {
         .map(|name| name.len())
         .max()
         .unwrap_or(0);
-    let mut out = String::new();
-    for (heading, names) in HELP_GROUPS {
-        out.push_str(&format!("{heading}:\n"));
-        for name in *names {
-            let Some(sub) = cmd.find_subcommand(name) else {
-                continue;
-            };
-            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
-            let aliases: Vec<&str> = sub.get_visible_aliases().collect();
-            let aliases = if aliases.is_empty() {
-                String::new()
-            } else {
-                format!(" [alias: {}]", aliases.join(", "))
-            };
-            out.push_str(&format!("  {name:<width$}  {about}{aliases}\n"));
-        }
-        out.push('\n');
-    }
-    out.pop();
-    out
+    HELP_GROUPS
+        .iter()
+        .map(|(heading, names)| {
+            let rows: Vec<(String, String)> = names
+                .iter()
+                .map(|name| {
+                    let aliases: Vec<&str> = cmd
+                        .find_subcommand(name)
+                        .map(|sub| sub.get_visible_aliases().collect())
+                        .unwrap_or_default();
+                    let aliases = if aliases.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [alias: {}]", aliases.join(", "))
+                    };
+                    (
+                        format!("{name:<width$}"),
+                        format!("{}{aliases}", summary_of(cmd, name)),
+                    )
+                })
+                .collect();
+            format!("{heading}:\n{}", command_rows(&rows))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Two aligned columns, a row per line.
+fn command_rows(rows: &[(String, String)]) -> String {
+    let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    rows.iter()
+        .map(|(name, summary)| format!("  {name:<width$}  {summary}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A conflict's usage line names only some of the options given (`taskvoice meeting
@@ -2197,6 +2289,39 @@ fn with_general_usage(
     if err.kind() != ErrorKind::ArgumentConflict {
         return err;
     }
+    let names = named_command(cmd, args);
+    let path: Vec<&str> = names.iter().map(String::as_str).collect();
+    let usage = subcommand_mut(cmd, &path).render_usage();
+    err.insert(ContextKind::Usage, ContextValue::StyledStr(usage));
+    err
+}
+
+/// `taskvoice install` without a target is a usage error, as `taskvoice config` alone is (on
+/// stderr, exit code 2), but the answer to it is the list of targets, not clap's message.
+fn with_install_targets(
+    err: clap::Error,
+    cmd: &mut clap::Command,
+    args: &[OsString],
+) -> clap::Error {
+    // The target is the only thing `install` requires.
+    if err.kind() != ErrorKind::MissingRequiredArgument || named_command(cmd, args) != ["install"] {
+        return err;
+    }
+    let width = crate::tty::size().map_or(HELP_WIDTH, |(columns, _)| usize::from(columns));
+    let list: Vec<String> = install_targets(Some(width))
+        .lines()
+        .map(|line| wrap_prose(line, width, 0))
+        .collect();
+    clap::Command::new("taskvoice")
+        .override_help(list.join("\n") + "\n")
+        .arg_required_else_help(true)
+        .try_get_matches_from(["taskvoice"])
+        .err()
+        .unwrap_or(err)
+}
+
+/// The path of the visible command that `args` name (`["meeting", "list"]`).
+fn named_command(cmd: &mut clap::Command, args: &[OsString]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for word in args.iter().skip(1).filter_map(|arg| arg.to_str()) {
         if word == "--" {
@@ -2209,10 +2334,7 @@ fn with_general_usage(
             .map(|sub| sub.get_name().to_string());
         names.extend(found);
     }
-    let path: Vec<&str> = names.iter().map(String::as_str).collect();
-    let usage = subcommand_mut(cmd, &path).render_usage();
-    err.insert(ContextKind::Usage, ContextValue::StyledStr(usage));
-    err
+    names
 }
 
 impl Cli {
@@ -2239,6 +2361,7 @@ impl Cli {
             }
             Err(err) => {
                 let err = with_general_usage(with_one_suggestion(err), &mut cmd, &args);
+                let err = with_install_targets(err, &mut cmd, &args);
                 return Err(explain_empty_config_env(err, &mut cmd));
             }
         };
@@ -2408,6 +2531,9 @@ impl Cli {
             }
             if args.shell.is_some() && args.target != InstallTarget::Shell {
                 return Some("`--shell` only applies to `taskvoice install shell`".to_string());
+            }
+            if args.tool.is_some() && args.target != InstallTarget::Hotkey {
+                return Some("`--tool` only applies to `taskvoice install hotkey`".to_string());
             }
             if args.to.is_some() && (args.target != InstallTarget::Skill || !args.apply) {
                 return Some(
@@ -2971,10 +3097,14 @@ mod tests {
         for other in ["", "m", "frid", "fridays", "today"] {
             assert_eq!(days_until_weekday(other, Weekday::Mon), None, "{other}");
         }
-        assert_eq!(
-            resolve_cli_date(" Friday ", "09:00:00").unwrap(),
-            resolve_cli_date("fri", "09:00:00").unwrap()
-        );
+        let due = |raw: &str| resolve_cli_date(raw, "09:00:00").unwrap();
+        for same in [" Friday ", "next friday", "Next  Fri"] {
+            assert_eq!(due(same), due("fri"), "{same}");
+        }
+        assert_eq!(due("next week"), due("+7d"));
+        for other in ["next", "next month", "next today", "nextfriday", "week"] {
+            assert!(resolve_cli_date(other, "09:00:00").is_err(), "{other}");
+        }
     }
 
     #[test]
@@ -2984,9 +3114,17 @@ mod tests {
         assert!(err.contains("60m") && err.contains("minutes"), "{err}");
 
         for flag in ["--due", "--wait"] {
-            let err = rejection(&["add", "x", flag, "next friday"]);
+            let err = rejection(&["add", "x", flag, "in a fortnight"]);
             assert!(err.contains(flag), "{err}");
-            for form in ["today", "tomorrow", "friday", "+Nd", "+Nw", "YYYY-MM-DD"] {
+            for form in [
+                "today",
+                "tomorrow",
+                "friday",
+                "next week",
+                "+Nd",
+                "+Nw",
+                "YYYY-MM-DD",
+            ] {
                 assert!(err.contains(form), "{flag} error lacks {form}: {err}");
             }
         }
@@ -3022,12 +3160,13 @@ mod tests {
 
     #[test]
     fn help_groups_the_commands_and_fits_80_columns() {
-        let top = command().render_help().to_string();
+        let top = command().render_long_help().to_string();
         assert!(
             top.contains("without a command to record from the microphone"),
             "{top}"
         );
         assert!(top.contains("Examples:"), "{top}");
+        assert!(top.contains("--json"), "{top}");
         let headings: Vec<usize> = HELP_GROUPS
             .iter()
             .map(|(heading, _)| {
@@ -3036,10 +3175,11 @@ mod tests {
             })
             .collect();
         assert!(headings.is_sorted(), "{top}");
-        assert!(top.find("try ") < top.find("init "), "the tour comes first");
-        // The short help leaves the global options to `--help`.
-        assert!(!top.contains("--json"), "{top}");
-        assert!(command().render_long_help().to_string().contains("--json"));
+        assert!(
+            top.find("  try ") < top.find("  init "),
+            "the tour comes first"
+        );
+        assert!(!top.contains("  retry "), "{top}");
         for line in grouped_commands(&command()).lines() {
             assert!(line.chars().count() <= HELP_WIDTH, "{line:?}");
         }
@@ -3095,6 +3235,67 @@ mod tests {
         );
     }
 
+    /// `taskvoice -h` stays short enough to read at a glance: `taskvoice` itself, the six commands
+    /// a new user needs, and where the rest is.
+    #[test]
+    fn the_short_help_is_seven_commands_on_at_most_20_lines() {
+        let help = command().term_width(HELP_WIDTH).render_help().to_string();
+        let lines: Vec<&str> = help.trim_end().lines().collect();
+        assert!(lines.len() <= 20, "{} lines:\n{help}", lines.len());
+        for line in &lines {
+            assert!(line.chars().count() <= HELP_WIDTH, "{line:?}");
+        }
+        let commands: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("  taskvoice"))
+            .filter_map(|rest| rest.split("  ").next())
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            commands,
+            ["", "add", "today", "ask", "undo", "try", "init"],
+            "{help}"
+        );
+        assert!(
+            help.contains("`taskvoice --help` lists every command"),
+            "{help}"
+        );
+    }
+
+    /// The rare options of `meeting` have their own heading, after the common ones, and are not
+    /// in the short help.
+    #[test]
+    fn rare_meeting_options_are_under_advanced() {
+        let mut cmd = command();
+        let meeting = subcommand_mut(&mut cmd, &["meeting"]);
+        let long = meeting.render_long_help().to_string();
+        let advanced = long.find("\nAdvanced:\n").expect("the heading");
+        let global = long.find("\nGlobal options:\n").expect("the heading");
+        let short = meeting.render_help().to_string();
+        for rare in [
+            "--device",
+            "--chunk-secs",
+            "--no-live-transcribe",
+            "--keep-audio",
+            "--speakers",
+            "--log-summary",
+        ] {
+            let at = long.find(rare).expect(rare);
+            assert!(advanced < at && at < global, "{rare}: {long}");
+            assert!(!short.contains(rare), "{rare}: {short}");
+        }
+        for common in [
+            "--title",
+            "--attendees",
+            "--file",
+            "--system-audio",
+            "--no-tasks",
+        ] {
+            assert!(long.find(common) < Some(advanced), "{common}: {long}");
+            assert!(short.contains(common), "{common}: {short}");
+        }
+    }
+
     /// Every visible command has a place in the top-level help and an entry saying which
     /// global options its help lists; the tables name only commands and options that exist.
     #[test]
@@ -3106,20 +3307,22 @@ mod tests {
             .map(clap::Command::get_name)
             .collect();
         for name in &visible {
-            let groups = HELP_GROUPS
+            let places = HELP_GROUPS
                 .iter()
                 .filter(|(_, names)| names.contains(name))
                 .count();
-            assert_eq!(groups, 1, "`{name}` must be in exactly one help group");
+            assert_eq!(places, 1, "`{name}` must be in exactly one help group");
             assert!(
                 GLOBALS_SHOWN.iter().any(|(path, _)| path == name),
                 "`{name}` needs an entry in GLOBALS_SHOWN"
             );
         }
-        for (_, names) in HELP_GROUPS {
-            for name in *names {
-                assert!(visible.contains(name), "no command `{name}`");
-            }
+        for name in HELP_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter())
+            .chain(EVERYDAY_COMMANDS)
+        {
+            assert!(visible.contains(name), "no command `{name}`");
         }
         for (path, shown) in GLOBALS_SHOWN {
             let names: Vec<&str> = path.split(' ').collect();

@@ -43,6 +43,60 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// `install` alone answers with the targets by what they are for; it stays a usage error (exit
+/// code 2, on stderr), so a script that forgot the target still notices.
+#[test]
+fn install_lists_the_targets_and_the_hotkey_tools() {
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let run = |args: &[&str]| install(&env, "/usr/bin:/bin", args);
+
+    for args in [&[][..], &["--apply"]] {
+        let list = run(args);
+        assert_eq!(list.status.code(), Some(2), "{list:?}");
+        assert!(list.stdout.is_empty(), "{list:?}");
+        let list = text(&list.stderr);
+        assert!(!list.contains("error:"), "{list}");
+        for shown in [
+            "\nStart a capture with a key:\n  hotkey ",
+            "\n  shell ",
+            "\n  claude-desktop ",
+            "\n  codex-harvest ",
+            "taskvoice install --help",
+        ] {
+            assert!(list.contains(shown), "{shown}: {list}");
+        }
+    }
+
+    let tools = run(&["hotkey"]);
+    assert!(tools.status.success(), "{tools:?}");
+    let tools = text(&tools.stdout);
+    assert!(
+        tools.contains("taskvoice install hotkey --tool "),
+        "{tools}"
+    );
+    assert!(!tools.contains(" toggle\n"), "no recipe yet: {tools}");
+
+    let recipe = run(&["hotkey", "--tool", "sway"]);
+    assert!(recipe.status.success(), "{recipe:?}");
+    let recipe = text(&recipe.stdout);
+    let exe = env!("CARGO_BIN_EXE_taskvoice");
+    assert!(
+        recipe.contains(&format!("bindsym $mod+Shift+v exec {exe} toggle\n")),
+        "{recipe}"
+    );
+    assert!(!recipe.contains("hl.bind"), "one recipe only: {recipe}");
+
+    let misplaced = run(&["tmux", "--tool", "sway"]);
+    assert_eq!(misplaced.status.code(), Some(2), "{misplaced:?}");
+    assert!(
+        text(&misplaced.stderr).contains("`--tool` only applies to `taskvoice install hotkey`"),
+        "{misplaced:?}"
+    );
+}
+
 #[test]
 fn agent_commands_are_run_once_and_never_over_a_different_entry() {
     let env = IsolatedEnv::new(
