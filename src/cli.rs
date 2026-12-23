@@ -32,7 +32,7 @@ Examples:
   taskvoice add \"Run ablation\" --due +3d --priority H
   taskvoice meeting --title \"Weekly sync\" Record a meeting; Enter stops it
   taskvoice today                         Your open tasks
-  taskvoice retry --list                  Captures waiting after a failure
+  taskvoice inbox                         Open a capture that waits for you
 
 New here? `taskvoice try` shows Review and undo on practice tasks. Then
 `taskvoice init` sets up your servers and `taskvoice doctor` checks them.
@@ -143,15 +143,21 @@ Examples:
   taskvoice retry --list         What is waiting (and why)
   taskvoice retry                Retry the newest saved capture
   taskvoice retry <NAME> --yes   Retry one (file name or prefix) without review
-  taskvoice retry <NAME> --drop  Discard one";
+  taskvoice retry <NAME> --drop  Discard one
+
+`taskvoice inbox` lists and opens the same captures, together with those you
+queued for later. `retry` stays for scripts.";
 
 const INBOX_EXAMPLES: &str = "\
 Examples:
-  taskvoice inbox --list         What waits for review
-  taskvoice inbox                Review the oldest capture
-  taskvoice inbox <NAME>         Review one capture (file name or prefix)
-  taskvoice inbox <NAME> --drop  Discard one
-  taskvoice toggle --inbox       Queue a hotkey capture instead of saving it";
+  taskvoice inbox --list      What waits, numbered from the oldest
+  taskvoice inbox             Open the oldest
+  taskvoice inbox 2           Open number 2
+  taskvoice inbox 2 --drop    Discard number 2; shows it and asks first
+  taskvoice toggle --inbox    Queue a hotkey capture instead of saving it
+
+Numbers change when the list does. In a script, give the file name, which
+`taskvoice inbox --json` lists.";
 
 const IMPORT_EXAMPLES: &str = "\
 Examples:
@@ -224,8 +230,8 @@ pub struct Cli {
     // that changes what a capture does must also be forwarded to it in
     // `toggle::launcher::capture_worker_command` (`src/toggle/launcher.rs`), or the worker silently ignores it.
     /// Never ask: commit proposed items without review, drop or delete without confirmation
-    /// (`retry --drop`, `meeting delete`), and let `done` fail on an ambiguous match instead of prompting.
-    /// A capture leaves out repository text you have not approved; `trust --yes` approves it.
+    /// (`meeting delete`), and let `done` fail on an ambiguous match instead of prompting. A
+    /// capture leaves out repository text you have not approved; `trust --yes` approves it.
     #[arg(short = 'y', long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub yes: bool,
 
@@ -283,7 +289,7 @@ pub struct Cli {
 
     /// Custom instructions / focus guidance for the LLM pass that structures a capture or
     /// summarizes a meeting (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`,
-    /// `retry`, `toggle`).
+    /// `inbox`, `toggle`).
     #[arg(
         short = 'i',
         long = "instructions",
@@ -297,7 +303,7 @@ pub struct Cli {
 
     /// When the LLM cannot structure a capture made with `--yes` or the hotkey (unreachable,
     /// key rejected, timed out, or an unusable reply), save the words as one task anyway, as
-    /// earlier versions did. Without it such a capture is kept for `taskvoice retry` and
+    /// earlier versions did. Without it such a capture waits in `taskvoice inbox` and
     /// taskvoice exits with an error. For a meeting, finish with exit code 0 on a raw-only note.
     #[arg(long, global = true, help_heading = GLOBAL, hide_short_help = true)]
     pub allow_fallback: bool,
@@ -431,17 +437,20 @@ pub enum Command {
     #[command(after_help = UNDO_EXAMPLES)]
     Undo(UndoArgs),
 
-    /// Retry, list or drop captures saved after a failure.
+    /// Retry, list or drop captures saved after a failure (`inbox` does this too).
     ///
-    /// A capture is saved for `retry` when a server failed, the model could not structure it,
-    /// a write failed, or it was interrupted.
-    #[command(after_help = RETRY_EXAMPLES)]
+    /// A capture is saved after a failure when a server failed, the model could not sort it into
+    /// tasks, a write failed, or it was interrupted.
+    #[command(hide = true, after_help = RETRY_EXAMPLES)]
     Retry(RetryArgs),
 
-    /// Review captures queued for later (hotkey, import).
+    /// Open the captures that wait for you: queued or failed.
     ///
-    /// Lists the captures the hotkey in inbox mode and `import` queued, or opens one in Review.
-    /// Nothing in the inbox has changed your tasks yet.
+    /// Lists and opens the captures that are not finished: those queued for later (the hotkey in
+    /// inbox mode, `import`, `harvest`) and those saved after a failure. Each opens in Review,
+    /// and nothing of it is saved to your tasks before you confirm it there. `--yes` saves a
+    /// capture that failed without Review, if you give its file name; a queued one always waits
+    /// for you.
     #[command(after_help = INBOX_EXAMPLES)]
     Inbox(InboxArgs),
 
@@ -1429,16 +1438,18 @@ pub struct RetryArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct InboxArgs {
-    /// File name or prefix of the inbox capture to open or drop (defaults to the oldest).
-    #[arg(value_name = "NAME")]
+    /// The capture to open or discard: its number in the list, or its file name or the start of
+    /// it (default: the oldest).
+    #[arg(value_name = "N|NAME")]
     pub name: Option<String>,
 
-    /// List the captures waiting in the inbox: when, project, source and the start of the words.
+    /// List what waits, oldest first: its number, when, the project, where it came from or what
+    /// failed, and the start of the words.
     #[arg(long, conflicts_with_all = ["drop", "name"])]
     pub list: bool,
 
-    /// Discard the capture instead of opening it (without NAME, asks for confirmation unless
-    /// --yes).
+    /// Discard the capture for good instead of opening it. Shows it and asks first, unless you
+    /// give the file name.
     #[arg(long)]
     pub drop: bool,
 }
@@ -1884,10 +1895,7 @@ fn parse_project(raw: &str) -> Result<String, String> {
 /// The top-level help lists the commands in these groups, in this order. Every visible command
 /// is in exactly one group (a test checks it), so a new command needs a place here.
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    (
-        "Capture",
-        &["record", "text", "toggle", "inbox", "import", "retry"],
-    ),
+    ("Capture", &["record", "text", "toggle", "inbox", "import"]),
     (
         "Daily work",
         &[
@@ -1979,21 +1987,7 @@ const GLOBALS_SHOWN: &[(&str, &[&str])] = &[
             "allow_fallback",
         ],
     ),
-    ("retry", REPROCESS_GLOBALS),
-    (
-        "inbox",
-        &[
-            "plain",
-            "json",
-            "overlay",
-            "project",
-            "no_project",
-            "no_notify",
-            "timings",
-            "config",
-            "instructions",
-        ],
-    ),
+    ("inbox", REPROCESS_GLOBALS),
     ("import", PROJECT_GLOBALS),
     (
         "today",
@@ -2322,18 +2316,18 @@ impl Cli {
             };
             if self.instructions.is_some() {
                 return Some(format!(
-                    "`-i/--instructions` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `inbox`, `toggle`)"
+                    "`-i/--instructions` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `inbox`, `toggle`)"
                 ));
             }
             if self.allow_fallback {
                 return Some(format!(
-                    "`--allow-fallback` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `retry`, `toggle`)"
+                    "`--allow-fallback` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `inbox`, `toggle`)"
                 ));
             }
         }
-        if self.allow_fallback && matches!(&self.command, Some(Command::Inbox(_))) {
+        if self.allow_fallback && !self.yes && matches!(&self.command, Some(Command::Inbox(_))) {
             return Some(
-                "`--allow-fallback` has no effect on `inbox`: opening an inbox capture always goes through Review"
+                "`--allow-fallback` has no effect on `inbox` without `--yes`: Review asks what to do with the words"
                     .to_string(),
             );
         }
@@ -2781,6 +2775,10 @@ mod tests {
                 "no effect on `retry --drop`",
             ),
             (&["status", "--focus", "x"], "no effect on `status`"),
+            (
+                &["inbox", "abc.wav", "--allow-fallback"],
+                "no effect on `inbox` without `--yes`",
+            ),
             // `--global` with a project.
             (&["add", "x", "--global", "-p", "other"], "`add --global`"),
             (&["-p", "other", "note", "x", "--global"], "`note --global`"),
@@ -2878,6 +2876,8 @@ mod tests {
             &["meeting", "-i", "decisions", "--file", "x.wav"],
             &["meeting", "reprocess", "latest", "--instructions", "API"],
             &["retry", "-i", "deadlines", "--yes"],
+            &["inbox", "2", "-i", "deadlines"],
+            &["inbox", "abc.wav", "--yes", "--allow-fallback"],
             &["toggle", "-i", "meetings"],
             &[
                 "--no-notify",
@@ -3065,7 +3065,7 @@ mod tests {
             assert!(line.chars().count() <= HELP_WIDTH, "{line:?}");
         }
         for name in [
-            "record", "text", "add", "note", "meeting", "toggle", "retry", "status", "today",
+            "record", "text", "add", "note", "meeting", "toggle", "inbox", "status", "today",
             "triage", "done", "undo", "ask", "findings", "mcp",
         ] {
             let help = subcommand_mut(&mut cmd, &[name]).render_help().to_string();
@@ -3361,10 +3361,12 @@ mod tests {
     }
 
     #[test]
-    fn no_command_or_alias_is_hidden_except_the_internal_ones() {
+    fn no_command_or_alias_is_hidden_except_the_internal_ones_and_retry() {
         fn check(cmd: &clap::Command) {
             for sub in cmd.get_subcommands() {
-                if ["_capture-worker", "_try-tour", "_harvest"].contains(&sub.get_name()) {
+                // `retry` is the older command for the failed captures `inbox` lists, kept for
+                // scripts.
+                if ["_capture-worker", "_try-tour", "_harvest", "retry"].contains(&sub.get_name()) {
                     assert!(sub.is_hide_set());
                     continue;
                 }

@@ -13,7 +13,8 @@ use crate::state::{
     write_private_file_atomic,
 };
 
-/// A capture saved in `failed/` for `taskvoice retry`, by how far processing got.
+/// A capture saved in `failed/` after a failure, by how far processing got. `taskvoice inbox`
+/// opens it, as `retry` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailedCapture {
     /// `.wav`: the recording; retry starts with transcription.
@@ -84,12 +85,12 @@ pub enum CaptureStage {
 }
 
 impl CaptureStage {
-    /// The step that failed, in words, for `retry --list`.
+    /// The step that failed, in words, for `inbox --list` and `retry --list`.
     pub fn failed_step(&self) -> &str {
         match self {
             Self::Processing => "still being processed",
             Self::Asr | Self::AskAsr => "speech-to-text failed",
-            Self::Llm => "the language model could not structure it",
+            Self::Llm => "the language model could not sort it into tasks",
             Self::Review => "Review failed",
             Self::Commit => "Taskwarrior refused it",
             Self::CommitPartial => "Taskwarrior saved only part of it",
@@ -337,7 +338,7 @@ pub fn save_failed_transcript_with_meta(
 }
 
 /// Persist remaining uncommitted structured items (mode `0600`) after a partial batch failure
-/// so `taskvoice retry` commits only the outstanding items and never repeats committed ones.
+/// so opening it commits only the outstanding items and never repeats committed ones.
 pub fn save_failed_items_with_meta(
     state_dir: &Path,
     items: &[StructuredItem],
@@ -346,8 +347,8 @@ pub fn save_failed_items_with_meta(
     save_reviewed_items(state_dir, items, None, meta)
 }
 
-/// Save `items` for `taskvoice retry`, which reopens Review with them as they are, together with
-/// the `transcript` they were made from, if known.
+/// Save `items` for later: opening them reopens Review with them as they are, together with the
+/// `transcript` they were made from, if known.
 pub fn save_reviewed_items(
     state_dir: &Path,
     items: &[StructuredItem],
@@ -535,8 +536,8 @@ fn is_failed_capture_name(name: &str) -> bool {
         && (name.ends_with(".wav") || name.ends_with(".txt") || name.ends_with(".items.json"))
 }
 
-/// How many captures wait in `failed/` for `taskvoice retry`. Cheap enough for `status`: one
-/// directory listing, and unlike `retry` it never moves orphaned in-flight captures.
+/// How many captures wait in `failed/` after a failure. Cheap enough for `status`: one
+/// directory listing, and unlike `inbox` and `retry` it never moves orphaned in-flight captures.
 pub fn count_failed_captures(state_dir: &Path) -> usize {
     let Ok(entries) = fs::read_dir(failed_dir(state_dir)) else {
         return 0;
@@ -595,7 +596,8 @@ pub struct RetryLockGuard {
     _lock: LockGuard,
 }
 
-/// Serialize concurrent `taskvoice retry` invocations so two processes cannot double-commit the same capture.
+/// Serialize concurrent `inbox` and `retry` invocations so two processes cannot double-commit the
+/// same capture.
 pub fn acquire_retry_lock(state_dir: &Path) -> std::io::Result<RetryLockGuard> {
     let lock = acquire_interruptible_lock(
         &state_dir.join("retry.lock"),

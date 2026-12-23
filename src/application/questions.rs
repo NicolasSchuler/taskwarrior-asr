@@ -336,7 +336,7 @@ impl Ask<'_> {
     }
 
     /// Speech-to-text failed: a question recorded now is saved under `failed/` for
-    /// `taskvoice retry`, and the error says where.
+    /// `taskvoice inbox`, and the error says where.
     fn transcription_failed(
         &mut self,
         ctx: &ResolvedContext,
@@ -364,7 +364,7 @@ impl Ask<'_> {
         });
         let err = self.failed(err);
         match saved {
-            Some(saved) => err.context(safety_copy_note("audio", &saved, "")),
+            Some(saved) => err.context(safety_copy_note("audio", &saved)),
             None => err,
         }
     }

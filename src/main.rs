@@ -401,7 +401,7 @@ mod tests {
         ];
         for (case, err, expected) in cases {
             let wrapped = err
-                .context("the recording was saved (recover with `taskvoice retry`)")
+                .context("the recording was saved (recover with `taskvoice inbox a.wav`)")
                 .context("capture failed");
             let hint = actionable_hint(&wrapped, None).unwrap_or_else(|| panic!("{case}: no hint"));
             assert!(hint.contains(expected), "{case}: {hint}");

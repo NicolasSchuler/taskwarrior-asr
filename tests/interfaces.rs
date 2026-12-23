@@ -1146,8 +1146,8 @@ fn done_never_completes_a_weak_match_without_asking() {
     );
 }
 
-/// The inbox never writes without Review: `--yes` and a missing terminal are refused and
-/// leave the capture; `--drop` needs a name or a confirmation; `status` counts what waits.
+/// A queued capture is never saved without Review: `--yes` and a missing terminal are refused and
+/// leave it; `--drop` needs a name or a confirmation; `status` counts what waits.
 #[test]
 fn the_inbox_opens_only_in_review_and_drops_only_what_is_named() {
     let env = IsolatedEnv::new("unused", "unused");
@@ -1197,9 +1197,11 @@ fn the_inbox_opens_only_in_review_and_drops_only_what_is_named() {
     assert!(dropped.status.success(), "{dropped:?}");
     assert!(!entry.exists());
     let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&listed.stdout).trim(),
-        "The inbox is empty."
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.starts_with("The inbox is empty.\n"), "{listed}");
+    assert!(
+        listed.contains("`taskvoice today`"),
+        "a next step: {listed}"
     );
 }
 

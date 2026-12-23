@@ -1,5 +1,9 @@
 //! Durable queue transitions for existing saved inputs. Retry and drop hold
 //! retry.lock. Producers publish new, uniquely named inputs independently.
+//!
+//! `failed/` holds two kinds of captures: those queued on purpose ([`inbox`]) and those saved
+//! after a failure ([`store`]). [`waiting_captures`] is the one list of both that
+//! `taskvoice inbox` shows and numbers.
 pub(crate) mod imported;
 pub(crate) mod inbox;
 pub(crate) mod store;
@@ -8,9 +12,60 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::config::shell_arg;
 use crate::domain::StructuredItem;
 use crate::state::write_private_file_atomic;
-use store::{FailedItemsPayload, failed_dir, meta_path_for, new_failed_capture_path};
+use store::{
+    FailedCapture, FailedItemsPayload, failed_dir, list_failed_captures, meta_path_for,
+    new_failed_capture_path,
+};
+
+/// A capture that waits in `failed/` for a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WaitingCapture {
+    /// Queued on purpose, by the hotkey, an import or a harvest (`*.inbox.json`).
+    Queued(PathBuf),
+    /// Saved after a failure: what `retry` lists and replays.
+    Failed(FailedCapture),
+}
+
+impl WaitingCapture {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Queued(path) => path,
+            Self::Failed(capture) => capture.path(),
+        }
+    }
+
+    /// The `kind` of `inbox --json`.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Queued(_) => "queued",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// Every waiting capture, oldest first. File names start with the time a capture was saved, so
+/// sorting by name keeps the order while captures come and go: a new one goes to the end.
+pub(crate) fn waiting_captures(state_dir: &Path) -> Vec<WaitingCapture> {
+    let queued = inbox::list_entries(state_dir)
+        .into_iter()
+        .map(WaitingCapture::Queued);
+    let failed = list_failed_captures(state_dir)
+        .into_iter()
+        .map(WaitingCapture::Failed);
+    let mut captures: Vec<WaitingCapture> = queued.chain(failed).collect();
+    captures.sort_by(|a, b| a.path().cmp(b.path()));
+    captures
+}
+
+/// The command that opens the capture saved at `path`. It gives the whole file name, which means
+/// the same capture however the list changes; a number does not.
+pub(crate) fn inbox_command(path: &Path) -> String {
+    let name = inbox::entry_name(path);
+    format!("taskvoice inbox {}", shell_arg(Path::new(&name)))
+}
 
 /// A claim is made only after Review. If the process disappears during the
 /// external command, the original is retained outside the retryable suffixes.
@@ -89,18 +144,19 @@ pub(crate) fn pending_checks(state: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The hint that captures wait in `failed/`, or `None` when there are none.
+/// The hint that captures saved after a failure wait, or `None` when there are none. It names the
+/// list, because `taskvoice inbox` alone opens the oldest capture, which may be a queued one.
 pub(crate) fn failed_captures_hint(count: usize) -> Option<String> {
     match count {
         0 => None,
-        1 => Some("1 failed capture waiting — run `taskvoice retry`".to_string()),
+        1 => Some("1 failed capture waiting — run `taskvoice inbox --list`".to_string()),
         n => Some(format!(
-            "{n} failed captures waiting — run `taskvoice retry`"
+            "{n} failed captures waiting — run `taskvoice inbox --list`"
         )),
     }
 }
 
-/// The line `status` shows while captures wait in the inbox.
+/// The line `status` shows while captures wait, queued and failed ones counted together.
 pub(crate) fn inbox_hint(count: usize) -> Option<String> {
     match count {
         0 => None,
@@ -114,7 +170,49 @@ pub(crate) fn inbox_hint(count: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use store::{list_failed_captures, save_failed_transcript};
+    use store::save_failed_transcript;
+
+    /// The two kinds share one list, oldest first; a claimed capture, a staged import and a
+    /// sidecar are not in it.
+    #[test]
+    fn queued_and_failed_captures_wait_in_one_list_oldest_first() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = failed_dir(state.path());
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "20261222-101500-000-cccccc.wav",
+            "20261222-091500-000-aaaaaa.txt",
+            "20261222-093000-000-bbbbbb.inbox.json",
+            "20261222-093000-000-bbbbbb.inbox.json.meta.json",
+            "20261222-080000-000-dddddd.inbox.json.committing",
+            "20261222-080000-000-eeeeee.items.json.uncertain",
+            "20261222-080000-000-ffffff.inbox.json.importing",
+        ] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let waiting = waiting_captures(state.path());
+        let shown: Vec<(&str, String)> = waiting
+            .iter()
+            .map(|capture| (capture.kind(), inbox_command(capture.path())))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "failed",
+                    "taskvoice inbox 20261222-091500-000-aaaaaa.txt".to_string()
+                ),
+                (
+                    "queued",
+                    "taskvoice inbox 20261222-093000-000-bbbbbb.inbox.json".to_string()
+                ),
+                (
+                    "failed",
+                    "taskvoice inbox 20261222-101500-000-cccccc.wav".to_string()
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn a_retry_claim_is_restored_only_for_a_definite_failure() {

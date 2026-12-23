@@ -487,7 +487,7 @@ fn review_offers_the_raw_words_as_one_task_when_the_llm_is_unreachable() {
     assert!(env.failed_captures().is_empty());
 }
 
-/// With the language model down, `s` keeps the words for `taskvoice retry` (which sorts them into
+/// With the language model down, `s` keeps the words in `taskvoice inbox` (which sorts them into
 /// tasks again), Esc discards them, and a closed terminal keeps them too.
 #[test]
 fn unstructured_words_can_be_saved_for_later_or_discarded() {
@@ -511,9 +511,14 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
     let (status, output) = term.output_until_exit();
     assert_eq!(status.code(), Some(1), "{status}");
     // The user's own choice is confirmed, not reported as an error with options for `--yes`.
-    let said = output.split("Saved for later: ").nth(1).unwrap_or_default();
+    let saved = env.failed_captures();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let name = saved[0].file_name().unwrap().to_str().unwrap();
+    let said = words_on(output.split("Saved for later: ").nth(1).unwrap_or_default());
     assert!(
-        said.starts_with("run `taskvoice retry` once the model works.\r\n"),
+        said.starts_with(&format!(
+            "run `taskvoice inbox {name}` once the model works."
+        )),
         "{output:?}"
     );
     assert!(
@@ -523,8 +528,6 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
     for unwanted in ["error:", "caused by:", "hint:", "--allow-fallback"] {
         assert!(!output.contains(unwanted), "{unwanted}: {output:?}");
     }
-    let saved = env.failed_captures();
-    assert_eq!(saved.len(), 1, "{saved:?}");
     assert_eq!(
         std::fs::read_to_string(&saved[0]).unwrap(),
         "Email reviewers by Friday"
@@ -1597,7 +1600,7 @@ fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
     let (status, output) = term.output_until_exit();
     assert!(status.success());
     assert!(
-        output.contains("`taskvoice retry discard.items.json --drop`"),
+        output.contains("`taskvoice inbox discard.items.json --drop`"),
         "{output:?}"
     );
     assert!(
@@ -1971,14 +1974,11 @@ fn the_inbox_reviews_the_oldest_capture_and_lets_the_rest_wait() {
 
     let listed = env.cmd().args(["inbox", "--list"]).output().unwrap();
     let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.contains("◆ Inbox: 2 captures wait\n"), "{listed}");
     assert!(
-        listed.contains("◆ Inbox: 2 captures wait for review"),
-        "{listed}"
-    );
-    assert!(
-        listed.contains("  20261222-091500-000-aaaaaa  ")
+        listed.contains("\n  1  ")
             && listed.contains("proj:paper.ablation · hotkey · 1 proposal")
-            && listed.contains("\n      the ablation run is done\n"),
+            && listed.contains("\n     the ablation run is done\n  2  "),
         "{listed}"
     );
     let status = env.cmd().args(["status", "--json"]).output().unwrap();
@@ -1988,7 +1988,7 @@ fn the_inbox_reviews_the_oldest_capture_and_lets_the_rest_wait() {
     let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
     let frame = term.wait_until("[Y/n/e]");
     assert!(
-        frame.contains("Opening 20261222-091500-000-aaaaaa"),
+        frame.contains("↻ Opening “the ablation run is done”"),
         "{frame}"
     );
     assert!(!frame.contains("changed since"), "{frame}");
@@ -2120,7 +2120,7 @@ fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
     let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
     term.wait_until("[s] keep for later");
     term.master().write_all(b"s").unwrap();
-    let frame = term.wait_until("Kept in the inbox: run `taskvoice inbox`");
+    let frame = term.wait_until("Kept in the inbox: run");
     assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
     assert!(entry.exists());
     assert!(env.failed_captures().is_empty());
@@ -2161,6 +2161,217 @@ fn leaving_an_inbox_review_says_the_capture_stays() {
     let dropped = dropped.unwrap();
     assert!(dropped.status.success());
     assert!(!entry.exists());
+}
+
+/// Save words in `failed/` as a capture whose model call failed does.
+fn save_failed_words(env: &IsolatedEnv, name: &str, words: &str) -> std::path::PathBuf {
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    let path = queue.join(format!("{name}.items.json"));
+    write(
+        &path,
+        serde_json::json!({
+            "items": [{"kind": "todo", "description": words}],
+            "transcript": words,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write(
+        queue.join(format!("{name}.items.json.meta.json")),
+        serde_json::json!({
+            "v": 1,
+            "project": "paper.ablation",
+            "cwd": env.repo,
+            "stage": "commit",
+            "created_at": "2026-12-22T09:15:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+/// Queue one proposed task in the inbox as the hotkey would.
+fn queue_task(env: &IsolatedEnv, name: &str, words: &str) -> std::path::PathBuf {
+    queue_in_inbox(
+        env,
+        name,
+        &format!(
+            r#""source": "hotkey", "transcript": "{words}",
+            "items": [{{"kind": "todo", "description": "{words}"}}]"#
+        ),
+    )
+}
+
+/// The descriptions of every task, sorted.
+fn saved_tasks(env: &IsolatedEnv) -> Vec<String> {
+    let mut tasks: Vec<String> = env
+        .export()
+        .iter()
+        .map(|task| task["description"].as_str().unwrap().to_owned())
+        .collect();
+    tasks.sort();
+    tasks
+}
+
+/// `inbox N` opens a queued and a failed capture alike: it says which one by its words, saves it
+/// once, and leaves the others; `undo` names where the change came from.
+#[test]
+fn a_number_opens_the_capture_the_list_showed_whichever_kind_it_is() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let first = queue_task(&env, "20261222-091500-000-aaaaaa", "Email the reviewers");
+    let second = save_failed_words(&env, "20261222-093000-000-bbbbbb", "Book the train");
+    let third = queue_task(&env, "20261222-101500-000-cccccc", "Call the printer");
+
+    let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox", "2"]));
+    let frame = term.wait_until("[Enter] save");
+    assert!(frame.contains("Opening"), "{frame}");
+    assert!(frame.contains("“Book the train”"), "{frame}");
+    assert!(frame.contains("Taskwarrior refused it"), "{frame}");
+    assert!(!frame.contains("Email the reviewers"), "{frame}");
+    term.master().write_all(b"\r").unwrap();
+    let (status, output) = term.output_until_exit();
+    assert!(status.success(), "{output}");
+    assert!(
+        output.contains("2 more captures wait in the inbox"),
+        "{output}"
+    );
+    assert_eq!(saved_tasks(&env), ["Book the train"]);
+    assert!(!second.exists() && first.exists() && third.exists());
+
+    // The list moved up: number 2 is now the third capture, and it opens as shown.
+    let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox", "2"]));
+    let frame = term.wait_until("[Enter] save");
+    assert!(frame.contains("“Call the printer”"), "{frame}");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(saved_tasks(&env), ["Book the train", "Call the printer"]);
+    assert!(first.exists() && !third.exists());
+
+    let undo = env.cmd().args(["undo", "--dry-run"]).output().unwrap();
+    let undo = [&undo.stdout[..], &undo.stderr[..]].concat();
+    let undo = String::from_utf8_lossy(&undo);
+    assert!(undo.contains("from an inbox capture"), "{undo}");
+}
+
+/// Discarding by number shows the words and asks: only `y` deletes, and only that capture.
+#[test]
+fn discarding_by_number_shows_the_words_and_asks() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queued = queue_task(&env, "20261222-091500-000-aaaaaa", "Email the reviewers");
+    let failed = save_failed_words(&env, "20261222-093000-000-bbbbbb", "Book the train");
+    for (number, words) in [("1", "Email the reviewers"), ("2", "Book the train")] {
+        for answer in [&b"\r"[..], b"n\r"] {
+            let mut term = Terminal::launch(env.cmd().args(["inbox", number, "--drop"]));
+            let asked = term.wait_until("Discard it for good? [y/N]: ");
+            assert!(asked.contains(&format!("“{words}”")), "{asked}");
+            term.master().write_all(answer).unwrap();
+            assert!(term.wait_until("It still waits.").contains("Cancelled"));
+            assert!(term.wait_exit().success());
+            assert!(queued.exists() && failed.exists());
+        }
+    }
+    let mut term = Terminal::launch(env.cmd().args(["inbox", "2", "--drop"]));
+    term.wait_until("[y/N]: ");
+    term.master().write_all(b"y\r").unwrap();
+    let said = term.wait_until("“Book the train”");
+    assert!(said.contains("✓ Discarded"), "{said}");
+    assert!(term.wait_exit().success());
+    assert!(queued.exists() && !failed.exists());
+    assert!(
+        !env.state_dir
+            .join("failed/20261222-093000-000-bbbbbb.items.json.meta.json")
+            .exists()
+    );
+    assert!(env.export().is_empty());
+}
+
+/// While one taskvoice has a capture open, another one waits for it and says so. Its number keeps
+/// meaning the capture it pointed to when the command started, although the list moved up
+/// meanwhile; a capture saved by the first is not opened, saved or discarded again.
+#[test]
+fn a_number_never_moves_to_another_capture_while_the_list_changes() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let first = save_failed_words(&env, "20261222-091500-000-aaaaaa", "Email the reviewers");
+    let second = queue_task(&env, "20261222-093000-000-bbbbbb", "Book the train");
+    let third = queue_task(&env, "20261222-101500-000-cccccc", "Call the printer");
+
+    let mut reviewing = Terminal::launch(env.cmd().args(["--no-notify", "inbox", "1"]));
+    reviewing.wait_until("[Enter] save");
+    let waits = "Another taskvoice has a waiting capture open.";
+    let mut dropping = Terminal::launch(env.cmd().args(["inbox", "2", "--drop"]));
+    dropping.wait_until(waits);
+    let mut opening = Terminal::launch(env.cmd().args(["--no-notify", "inbox", "1"]));
+    opening.wait_until(waits);
+    // The list can be read meanwhile.
+    let listed = env.cmd().args(["inbox", "--json"]).output().unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+
+    reviewing.master().write_all(b"\r").unwrap();
+    assert!(reviewing.wait_exit().success());
+    assert_eq!(saved_tasks(&env), ["Email the reviewers"]);
+    assert!(!first.exists());
+
+    // Number 1 is gone: neither opened again nor replaced by the capture that moved up. The two
+    // waiting commands get the lock in any order.
+    let asked = dropping.wait_until("[y/N]: ");
+    assert!(asked.contains("“Book the train”"), "{asked}");
+    assert!(!asked.contains("Call the printer"), "{asked}");
+    dropping.master().write_all(b"y\r").unwrap();
+    assert!(dropping.wait_exit().success());
+    let (status, output) = opening.output_until_exit();
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        words_on(&output).contains("capture 1 does not wait any more"),
+        "{output}"
+    );
+    assert!(!second.exists() && third.exists());
+    assert_eq!(saved_tasks(&env), ["Email the reviewers"]);
+}
+
+/// Closing the terminal in Review started from `inbox N`, or at the question of `inbox N --drop`,
+/// loses nothing and saves nothing, for either kind; afterwards the capture is saved once.
+#[test]
+fn closing_the_terminal_in_a_numbered_review_keeps_the_capture() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queued = queue_task(&env, "20261222-091500-000-aaaaaa", "Email the reviewers");
+    let failed = save_failed_words(&env, "20261222-093000-000-bbbbbb", "Book the train");
+    let before = [&queued, &failed].map(|path| std::fs::read(path).unwrap());
+    assert_ends_when_the_terminal_closes(&env, &["inbox", "1"], "[Enter] save");
+    assert_ends_when_the_terminal_closes(&env, &["inbox", "2"], "[Enter] save");
+    assert_ends_when_the_terminal_closes(&env, &["inbox", "1", "--drop"], "[y/N]: ");
+    assert_ends_when_the_terminal_closes(&env, &["inbox", "2", "--drop"], "[y/N]: ");
+    assert!(env.export().is_empty());
+    let after = [&queued, &failed].map(|path| std::fs::read(path).unwrap());
+    assert_eq!(before, after);
+
+    for _ in 0..2 {
+        let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox", "1"]));
+        term.wait_until("[Enter] save");
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+    }
+    assert_eq!(saved_tasks(&env), ["Book the train", "Email the reviewers"]);
+    assert_eq!(
+        std::fs::read_dir(env.state_dir.join("failed"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 /// Open Review on a saved batch of `items` (JSON array entries) through `retry`, which needs no
@@ -2689,7 +2900,7 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
     assert_eq!(saved.len(), 1, "{saved:?}");
     let name = saved[0].file_name().unwrap().to_str().unwrap();
     assert!(
-        stderr.contains(&format!("run `taskvoice retry {name}` without `--yes`")),
+        stderr.contains(&format!("run `taskvoice inbox {name}` without `--yes`")),
         "{stderr}"
     );
     assert!(!stderr.contains("review-42"), "{stderr}");
@@ -2700,7 +2911,7 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
         let mut term = Terminal::launch(
             env.cmd()
                 .env("TASKVOICE_LLM_BASE_URL", &model)
-                .args(["retry", name]),
+                .args(["inbox", name]),
         );
         term.wait_until("The clipboard text is attached");
         term.master().write_all(b"\r").unwrap();

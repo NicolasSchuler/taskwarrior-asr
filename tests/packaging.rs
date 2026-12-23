@@ -32,7 +32,6 @@ const COMMANDS: &[&str] = &[
     "pause",
     "resume",
     "undo",
-    "retry",
     "ask",
     "findings",
     "status",

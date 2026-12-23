@@ -7,6 +7,7 @@
 //! (`retry.lock`) and its checks after a crash, without being a second store. The suffix keeps
 //! entries out of `retry`: every version, 0.1.1 included, lists only `.wav`, `.txt` and
 //! `.items.json` there, so an older taskvoice never shows, counts, retries or drops one.
+//! `taskvoice inbox` lists them together with those (see [`super::waiting_captures`]).
 //!
 //! The payload is versioned ([`INBOX_FORMAT`], see [`crate::state::format`]): an entry a newer
 //! taskvoice wrote is refused, never opened with fields this one would lose.
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use super::inbox_command;
 use super::store::{FailedCaptureMeta, failed_dir, meta_path_for, new_failed_capture_path};
 use crate::domain::StructuredItem;
 use crate::state::format::{NewerFormat, ReadError, from_json, to_json_pretty};
@@ -131,7 +133,7 @@ pub enum InboxReadError {
     Newer(#[from] NewerFormat),
     #[error("could not read the inbox entry at {} ({source})", path.display())]
     Io { path: PathBuf, source: io::Error },
-    #[error("the inbox entry at {} is damaged. Drop it with `taskvoice inbox NAME --drop`", path.display())]
+    #[error("the inbox entry at {} is damaged. Discard it with `{} --drop`", path.display(), inbox_command(path))]
     Invalid { path: PathBuf },
 }
 
@@ -239,12 +241,12 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// The entries waiting in the inbox, oldest first (names sort by time).
+/// The queued entries, oldest first (names sort by time).
 pub fn list_entries(state_dir: &Path) -> Vec<PathBuf> {
     files_ending_with(state_dir, ENTRY_SUFFIX)
 }
 
-/// How many entries wait in the inbox. One directory listing, cheap enough for `status`.
+/// How many entries are queued. One directory listing, cheap enough for `status`.
 pub fn count_entries(state_dir: &Path) -> usize {
     list_entries(state_dir).len()
 }
@@ -264,7 +266,7 @@ fn files_ending_with(state_dir: &Path, suffix: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// An entry's name, which `taskvoice inbox NAME` accepts.
+/// The file name of a waiting capture of either kind, which `taskvoice inbox NAME` accepts.
 pub fn entry_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),

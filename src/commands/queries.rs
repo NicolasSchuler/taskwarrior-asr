@@ -33,7 +33,7 @@ use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
 use crate::toggle::{RecordingNow, current_recording};
 use crate::ui::views::{
     DigestReport, RenderEnv, TodayView, render_digest_markdown, render_findings_table,
-    render_today_frame,
+    render_today_frame, wrap_prose,
 };
 use crate::ui::{sanitize_display_text, style};
 use views::View;
@@ -398,6 +398,8 @@ pub fn run_status_flow(
     let (ready_tasks, waiting) = export_open_tasks_split(&tw, scope_project, now)?;
     let failed_captures = count_failed_captures(state_dir);
     let inbox = count_entries(state_dir);
+    // One number for the person: `taskvoice inbox` lists both kinds.
+    let captures = failed_captures + inbox;
     let recording = current_recording(state_dir);
 
     let mut active = 0usize;
@@ -445,8 +447,7 @@ pub fn run_status_flow(
             && active == 0
             && overdue == 0
             && ready == 0
-            && failed_captures == 0
-            && inbox == 0
+            && captures == 0
             && recording.is_none()
         {
             return Ok(());
@@ -468,17 +469,13 @@ pub fn run_status_flow(
         if waiting > 0 {
             parts.push(style::muted(ui.stdout_color, &format!("{waiting} waiting")));
         }
-        if failed_captures > 0 {
-            parts.push(style::amber(
-                ui.stdout_color,
-                &format!("⚠ {failed_captures} failed (taskvoice retry)"),
-            ));
-        }
-        if inbox > 0 {
-            parts.push(style::cyan(
-                ui.stdout_color,
-                &format!("{inbox} in inbox (taskvoice inbox)"),
-            ));
+        if captures > 0 {
+            let shown = format!("{captures} in inbox (taskvoice inbox)");
+            parts.push(if failed_captures > 0 {
+                style::amber(ui.stdout_color, &format!("⚠ {shown}"))
+            } else {
+                style::cyan(ui.stdout_color, &shown)
+            });
         }
         writeln!(
             io::stdout().lock(),
@@ -513,19 +510,14 @@ pub fn run_status_flow(
             style::red(ui.stdout_color, "●")
         )?;
     }
-    if let Some(hint) = failed_captures_hint(failed_captures) {
-        writeln!(
-            io::stdout().lock(),
-            "  {} {hint}",
+    if let Some(hint) = inbox_hint(captures) {
+        let icon = if failed_captures > 0 {
             style::amber(ui.stdout_color, "⚠")
-        )?;
-    }
-    if let Some(hint) = inbox_hint(inbox) {
-        writeln!(
-            io::stdout().lock(),
-            "  {} {hint}",
+        } else {
             style::cyan(ui.stdout_color, "◆")
-        )?;
+        };
+        let hint = wrap_prose(&hint, RenderEnv::stdout(ui).width, 4);
+        writeln!(io::stdout().lock(), "  {icon} {hint}")?;
     }
     Ok(())
 }

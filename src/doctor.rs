@@ -1265,7 +1265,7 @@ fn failed_captures_check(state_dir: &Path) -> Verdict {
     match failed_captures_hint(count_failed_captures(state_dir)) {
         Some(hint) => Verdict::new(CheckStatus::Warn, hint).step(
             "send the saved captures again, or drop the ones you no longer need",
-            Some("taskvoice retry".to_string()),
+            Some("taskvoice inbox --list".to_string()),
         ),
         None => Verdict::new(CheckStatus::Pass, "none waiting"),
     }
@@ -2298,7 +2298,10 @@ mod tests {
             "sudo apt install taskwarrior"
         };
         assert_eq!(commands(row(&report, TASKWARRIOR_ROW)), [task_install]);
-        assert_eq!(commands(row(&report, RETRY_ROW)), ["taskvoice retry"]);
+        assert_eq!(
+            commands(row(&report, RETRY_ROW)),
+            ["taskvoice inbox --list"]
+        );
 
         let lines = render_next_steps(&report.checks, false, 80);
         let text = lines.join("\n");
@@ -2425,7 +2428,7 @@ mod tests {
         assert_eq!(status(&after, RETRY_ROW), CheckStatus::Warn);
         assert_eq!(
             detail(&after, RETRY_ROW),
-            "2 failed captures waiting — run `taskvoice retry`"
+            "2 failed captures waiting — run `taskvoice inbox --list`"
         );
         assert_eq!(status(&after, WORKER_ROW), CheckStatus::Warn);
         let worker = detail(&after, WORKER_ROW);

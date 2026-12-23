@@ -2181,7 +2181,28 @@ async fn meeting_partial_commit_keeps_the_tasks_before_the_failure_and_points_at
         stderr.contains("1 task was committed and recorded in the session"),
         "{stderr}"
     );
-    assert!(stderr.contains("taskvoice retry"), "{stderr}");
+    let saved = env.failed_captures();
+    let name = saved[0].file_name().unwrap().to_string_lossy();
+    assert!(
+        stderr.contains(&format!("`taskvoice inbox {name}`")),
+        "{stderr}"
+    );
+    assert_eq!(ready_descriptions(&env), ["Benchmark the fused kernel"]);
+
+    // Discarding the rest through the inbox tells the meeting nothing waits any more, so the
+    // meeting can be deleted, which it refuses before.
+    let id = only_meeting_id(&env);
+    let delete = || {
+        let out = env.cmd().args(["meeting", "delete", &id, "--yes"]).output();
+        out.unwrap()
+    };
+    let refused = delete();
+    assert!(!refused.status.success(), "{refused:?}");
+    let dropped = env.cmd().args(["inbox", &name, "--drop"]).output().unwrap();
+    assert!(dropped.status.success(), "{dropped:?}");
+    assert!(env.failed_captures().is_empty());
+    let deleted = delete();
+    assert!(deleted.status.success(), "{deleted:?}");
     assert_eq!(ready_descriptions(&env), ["Benchmark the fused kernel"]);
 }
 
@@ -2816,10 +2837,10 @@ fn status_and_today_point_at_failed_captures_waiting_for_retry() {
         serde_json::from_str::<Value>(&run(args)).unwrap()["failed_captures"].clone()
     };
 
-    assert!(!run(&["status"]).contains("retry"));
-    assert!(!run(&["status", "--oneline"]).contains("failed"));
+    assert!(!run(&["status"]).contains("inbox"));
+    assert!(!run(&["status", "--oneline"]).contains("inbox"));
     assert_eq!(json_count(&["status", "--json"]), json!(0));
-    assert!(!run(&["today", "--plain"]).contains("retry"));
+    assert!(!run(&["today", "--plain"]).contains("inbox"));
     assert_eq!(json_count(&["today", "--json"]), json!(0));
 
     let meta = FailedCaptureMeta {
@@ -2837,23 +2858,46 @@ fn status_and_today_point_at_failed_captures_waiting_for_retry() {
     save_failed_audio_with_meta(&env.state_dir, b"RIFFone", Some(&meta)).unwrap();
     save_failed_audio_with_meta(&env.state_dir, b"RIFFtwo", Some(&meta)).unwrap();
 
-    let hint = "2 failed captures waiting — run `taskvoice retry`";
+    // A queued capture beside the failed ones: `status` counts them together, with one command.
+    let queued = env
+        .state_dir
+        .join("failed/20261222-093000-000-aaaaaa.inbox.json");
+    fs::write(
+        &queued,
+        r#"{"v": 1, "source": "hotkey", "transcript": "email the reviewers"}"#,
+    )
+    .unwrap();
     let status = run(&["status"]);
-    assert!(status.contains(hint), "{status}");
+    assert!(
+        status.contains("⚠ 3 captures wait in the inbox — run `taskvoice inbox`"),
+        "{status}"
+    );
+    assert_eq!(status.matches("capture").count(), 1, "{status}");
+    let counts: Value = serde_json::from_str(&run(&["status", "--json"])).unwrap();
+    assert_eq!(
+        (&counts["failed_captures"], &counts["inbox"]),
+        (&json!(2), &json!(1))
+    );
+    fs::remove_file(&queued).unwrap();
     let oneline = run(&["status", "--oneline"]);
     assert!(
-        oneline.contains("⚠ 2 failed (taskvoice retry)"),
+        oneline.contains("⚠ 2 in inbox (taskvoice inbox)"),
         "{oneline}"
     );
     assert_eq!(oneline.lines().count(), 1, "{oneline}");
     assert_eq!(json_count(&["status", "--json"]), json!(2));
     let today = run(&["today", "--plain"]);
-    assert!(today.trim_end().ends_with(hint), "{today}");
+    assert!(
+        today
+            .trim_end()
+            .ends_with("2 failed captures waiting — run `taskvoice inbox --list`"),
+        "{today}"
+    );
     assert_eq!(json_count(&["today", "--json"]), json!(2));
 
     // A chpwd hook shows waiting captures even with no tasks, and stays silent in its cooldown.
     let first = run(&["status", "--oneline", "--cooldown", "60m"]);
-    assert!(first.contains("2 failed"), "{first}");
+    assert!(first.contains("2 in inbox"), "{first}");
     assert_eq!(run(&["status", "--oneline", "--cooldown", "60m"]), "");
     // Listing for `status` moves nothing.
     assert_eq!(

@@ -4,6 +4,7 @@ use crate::cli::{Cli, Command};
 use crate::config::Config;
 use crate::context::ResolvedContext;
 use crate::in_flight::InFlightCapture;
+use crate::recovery::inbox_command;
 use crate::recovery::store::{CaptureStage, FailedCapture};
 use crate::ui::UiContext;
 use chrono::{DateTime, FixedOffset, Local, LocalResult, TimeZone};
@@ -37,7 +38,7 @@ pub(crate) struct CaptureRequest<'a> {
     pub(crate) no_project: bool,
     pub(crate) explicit_instructions: Option<&'a str>,
     /// `--allow-fallback`: with `--yes`, save words the model could not structure as one task
-    /// (or a meeting as a raw-only note) instead of keeping them for `taskvoice retry`.
+    /// (or a meeting as a raw-only note) instead of keeping them in the inbox.
     pub(crate) allow_fallback: bool,
     /// When the words were spoken: `None` for a new capture (now), the saved capture time for
     /// a retry, so relative dates resolve from the speaker's day.
@@ -125,8 +126,8 @@ pub(crate) fn require_confirmation_possible(
     )))
 }
 
-/// Where a capture in `ctx` was made, for anything saved for `taskvoice retry`. Only the
-/// instructions given for this capture are stored; `retry` resolves config and repo ones again.
+/// Where a capture in `ctx` was made, for anything saved after a failure. Only the instructions
+/// given for this capture are stored; opening it resolves config and repo ones again.
 pub(crate) fn capture_origin(
     ctx: &ResolvedContext,
     cwd: &Path,
@@ -164,17 +165,15 @@ pub(crate) fn capture_clock(captured: DateTime<FixedOffset>) -> DateTime<Local> 
     }
 }
 
-/// The recovery hint after a safety copy saved for `taskvoice retry`.
-pub(super) const RECOVER_WITH_RETRY: &str = " (recover with `taskvoice retry`)";
-
-/// Tell the user where the safety copy of `what` was saved, or why it could not be.
-pub(super) fn safety_copy_note(
-    what: &str,
-    saved: &io::Result<PathBuf>,
-    recovery_hint: &str,
-) -> String {
+/// Tell the user where the safety copy of `what` was saved and the command that opens it, or why
+/// it could not be saved.
+pub(super) fn safety_copy_note(what: &str, saved: &io::Result<PathBuf>) -> String {
     match saved {
-        Ok(path) => format!("{what} preserved at {}{recovery_hint}", path.display()),
+        Ok(path) => format!(
+            "{what} preserved at {} (recover with `{}`)",
+            path.display(),
+            inbox_command(path)
+        ),
         Err(err) => format!("{what} could NOT be saved: {err}"),
     }
 }
@@ -205,7 +204,7 @@ pub(super) fn preserve_in_flight(
                 _ => "audio",
             });
             let saved = moved.map(|c| c.path().to_path_buf());
-            let note = safety_copy_note(what, &saved, RECOVER_WITH_RETRY);
+            let note = safety_copy_note(what, &saved);
             err.context(note)
         }
         (None, Some(no_copy)) => err.context(no_copy),
