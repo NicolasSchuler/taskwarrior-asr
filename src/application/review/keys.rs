@@ -30,8 +30,6 @@ pub(crate) enum ReviewKey {
     ShowTranscript,
     /// `c`: show or hide the `task` commands.
     ToggleCommands,
-    /// `d`, which showed the commands before they moved to `c` (`d` is done elsewhere).
-    CommandsMoved,
     /// `E`: open every item in the editor.
     Edit,
     ReRecord,
@@ -87,7 +85,6 @@ pub(crate) fn review_key(
         KeyCode::Char('m' | 'M') if press => ReviewKey::RememberSpelling,
         KeyCode::Char('v' | 'V') if press => ReviewKey::ShowTranscript,
         KeyCode::Char('c' | 'C') if press => ReviewKey::ToggleCommands,
-        KeyCode::Char('d' | 'D') if press => ReviewKey::CommandsMoved,
         KeyCode::Char('E') if press => ReviewKey::Edit,
         KeyCode::Char('r' | 'R') if press && allow_rerecord => ReviewKey::ReRecord,
         KeyCode::Char('?') if press => ReviewKey::Help,

@@ -132,8 +132,8 @@ impl HotkeyTool {
             Self::Hyprland => format!(
                 "-- Current Hyprland (Lua configuration):\n\
                  hl.bind(\"SUPER + SHIFT + V\", hl.dsp.exec_cmd({}))\n\
-                 # Older Hyprland (hyprland.conf):\n\
-                 bind = SUPER SHIFT, V, exec, {sh} toggle\n",
+                 -- Older Hyprland takes this line in hyprland.conf instead, without the dashes:\n\
+                 -- bind = SUPER SHIFT, V, exec, {sh} toggle\n",
                 lua_string(&format!("{sh} toggle"))
             ),
             Self::Sway => format!(
@@ -208,8 +208,8 @@ pub fn hotkey_recipe(tool: HotkeyTool, exe: &Path) -> String {
         HotkeyPlatform::Linux => "Super+Shift+V",
         _ => "ctrl+option+cmd+V (cmd+shift+V is often taken)",
     };
-    format!(
-        "{}\n# The key: {key}.\n\
+    let notes = format!(
+        "# The key: {key}.\n\
          # Press it once to record, again to save. The recipe follows the tool's\n\
          # documentation; not every one was tried.\n\
          #\n\
@@ -222,9 +222,17 @@ pub fn hotkey_recipe(tool: HotkeyTool, exe: &Path) -> String {
          # from `taskvoice install shell` is set up.\n\
          # - Nothing is lost: `taskvoice inbox` lists what waits for you, and\n\
          # `taskvoice doctor` shows the last error.\n",
-        tool.recipe(&exe, &shell_word(&exe)),
         crate::taskwarrior::FALLBACK_TASK_DIRS.join(", ")
-    )
+    );
+    let notes = match tool {
+        // A Lua configuration, where `#` starts no comment.
+        HotkeyTool::Hammerspoon | HotkeyTool::Hyprland => notes
+            .lines()
+            .map(|line| format!("{}\n", line.replacen('#', "--", 1)))
+            .collect(),
+        _ => notes,
+    };
+    format!("{}\n{notes}", tool.recipe(&exe, &shell_word(&exe)))
 }
 
 #[cfg(test)]
@@ -313,6 +321,11 @@ mod tests {
         assert!(recipe(HotkeyTool::Hyprland, exe).contains(
             r#"hl.bind("SUPER + SHIFT + V", hl.dsp.exec_cmd("/home/me/bin/taskvoice toggle"))"#
         ));
+        // A Lua configuration can be pasted whole: every note is a Lua comment.
+        for tool in [HotkeyTool::Hammerspoon, HotkeyTool::Hyprland] {
+            let text = recipe(tool, exe);
+            assert!(!text.lines().any(|line| line.starts_with('#')), "{text}");
+        }
         // A script starts with its interpreter line.
         assert!(recipe(HotkeyTool::Raycast, exe).starts_with("#!/bin/bash\n"));
 

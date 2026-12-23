@@ -148,7 +148,7 @@ Examples:
   taskvoice toggle -i \"deadlines\"  Instructions for the capture it starts
   taskvoice install hotkey         The tools that can bind it to a global key
 
-Hotkey captures are saved without review; `taskvoice undo` reverts the last one.";
+New tasks and findings are saved without Review; changes to existing tasks\nwait in `taskvoice inbox`. `taskvoice undo` reverts the last capture.";
 
 const RETRY_EXAMPLES: &str = "\
 Examples:
@@ -415,10 +415,11 @@ pub enum Command {
     #[command(after_help = NOTE_EXAMPLES)]
     Note(QuickNoteArgs),
 
-    /// Start or stop a hotkey capture (saved without review).
+    /// Start or stop a hotkey capture, saved without Review.
     ///
     /// Bind it to a global hotkey: the first press starts a background recording, the next
-    /// one stops it, and the capture is saved without Review (or queued in the inbox).
+    /// one stops it. New tasks and findings are saved without Review; changes to existing tasks
+    /// wait in the inbox.
     #[command(after_help = TOGGLE_EXAMPLES)]
     Toggle(ToggleArgs),
 
@@ -1735,8 +1736,9 @@ pub struct InstallArgs {
     pub dir: Option<PathBuf>,
 }
 
-/// The date forms `--due` / `--wait` accept, for error messages.
-pub const CLI_DATE_FORMS: &str = "`today`, `tomorrow`, a weekday such as `fri`, `friday` or `next friday` (the next one, never today), `next week` (in 7 days), `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`";
+/// The date forms `--due` / `--wait` accept, one example each, for error messages. Their help
+/// describes them.
+pub const CLI_DATE_FORMS: &str = "`tomorrow`, a weekday such as `fri`, `next week`, `+3d`, `+2w`, `2027-01-15` or `2027-01-15T14:30`";
 
 /// Clap value parser for `--due` / `--wait`: rejects a value [`resolve_cli_date`] cannot read
 /// while parsing arguments, naming the flag and the accepted forms. The value is resolved again
@@ -3116,15 +3118,7 @@ mod tests {
         for flag in ["--due", "--wait"] {
             let err = rejection(&["add", "x", flag, "in a fortnight"]);
             assert!(err.contains(flag), "{err}");
-            for form in [
-                "today",
-                "tomorrow",
-                "friday",
-                "next week",
-                "+Nd",
-                "+Nw",
-                "YYYY-MM-DD",
-            ] {
+            for form in ["tomorrow", "fri", "next week", "+3d", "+2w", "2027-01-15"] {
                 assert!(err.contains(form), "{flag} error lacks {form}: {err}");
             }
         }

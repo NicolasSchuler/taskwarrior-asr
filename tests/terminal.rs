@@ -810,20 +810,23 @@ fn triage_raises_the_priority_reports_the_action_and_allows_undo() {
     // Another priority does not settle the task: its card stays until it is kept.
     let same = term.wait_until("Priority H: Revisit baseline");
     assert!(!same.contains("That was the last"), "{same}");
+    term.master().write_all(b"p").unwrap();
+    term.wait_until("Priority M: Revisit baseline");
     term.master().write_all(b"n").unwrap();
     // After the last task Triage waits on its end card instead of closing.
     term.wait_until("That was the last task.");
     term.master().write_all(b"\r").unwrap();
+    // The closing line counts tasks, not key presses.
     term.wait_until("1 with a new priority");
     assert!(term.wait_exit().success());
-    assert_eq!(env.export()[0]["priority"], "H");
+    assert_eq!(env.export()[0]["priority"], "M");
     let undo = env
         .cmd()
         .args(["undo", "--json", "--yes"])
         .output()
         .unwrap();
     assert!(undo.status.success(), "{undo:?}");
-    assert!(env.export()[0].get("priority").is_none());
+    assert_eq!(env.export()[0]["priority"], "H");
 }
 
 /// The line Triage leaves behind says what became of the tasks: one whose change was undone and
@@ -1515,6 +1518,48 @@ async fn closing_the_terminal_on_a_progress_screen_ends_the_command() {
     });
 }
 
+/// A usage error on a terminal breaks between words, in color, and is still exit code 2.
+#[test]
+fn a_usage_error_breaks_between_words_on_a_terminal() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let mut term = Terminal::launch(
+        env.cmd()
+            .args(["add", "Book the room", "--due", "nextweek"]),
+    );
+    let shown = term.wait_until("For more information");
+    assert!(
+        shown.contains("invalid value 'nextweek' for '--due <DATE>'"),
+        "{shown}"
+    );
+    for word in [
+        "`tomorrow`,",
+        "weekday such as `fri`,",
+        "`2027-01-15T14:30`",
+    ] {
+        assert!(shown.contains(word), "{word}: {shown}");
+    }
+    assert_eq!(term.wait_exit().code(), Some(2));
+}
+
+/// Review of several items offers to skip one, also beside the longer key of a similar task.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_offers_to_skip_beside_the_key_for_a_similar_task() {
+    if !task_installed() {
+        return;
+    }
+    let content = r#"{"items":[{"kind":"todo","description":"Send draft"},{"kind":"todo","description":"Book the train"}]}"#;
+    let (env, _llm) = env_with_model_reply(content).await;
+    env.task(&["add", "project:paper.ablation", "Send draft to the editor"]);
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(env.cmd().args(["text", "Send the draft, book the train"]));
+        let frame = term.wait_until("[?] more");
+        assert!(frame.contains("[Space] skip"), "{frame}");
+        assert!(frame.contains("[a] "), "{frame}");
+        term.master().write_all(b"\x03").unwrap();
+        term.wait_exit();
+    });
+}
+
 /// While a meeting is summarized the screen says how to stop and what is kept then; `q` stops
 /// like Esc, and the meeting can be picked up again.
 #[tokio::test(flavor = "multi_thread")]
@@ -1759,7 +1804,7 @@ fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
         std::thread::sleep(Duration::from_millis(60));
     }
     // Leaving deletes nothing here, so the question does not say "discard".
-    let frame = term.wait_until("Leave Review? The capture stays saved. [y] yes");
+    let frame = term.wait_until("Leave Review? It stays in the inbox. [y] yes");
     assert!(!frame.contains("Discard"), "{frame}");
     assert!(
         term.child.try_wait().unwrap().is_none(),

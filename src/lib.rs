@@ -195,21 +195,37 @@ pub fn parse_command_line() -> Cli {
         Err(err) => err,
     };
     let Some(free) = cli::free_text(&err, &args) else {
-        err.exit()
+        exit_with(&err)
     };
     if free.may_be_a_typo || !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
-        free.with_hint(err).exit()
+        exit_with(&free.with_hint(err))
     }
     match ask_to_capture_free_text(&free) {
-        Ok(true) => {
-            Cli::try_parse_validated_from(&free.as_text_command).unwrap_or_else(|err| err.exit())
-        }
+        Ok(true) => Cli::try_parse_validated_from(&free.as_text_command)
+            .unwrap_or_else(|err| exit_with(&err)),
         _ => {
             let message = "Nothing was captured; `taskvoice --help` lists the commands.";
             eprintln!("{}", wrap_for_stderr(message, 0));
             std::process::exit(2)
         }
     }
+}
+
+/// End the process like [`clap::Error::exit`], with a usage error on a terminal broken between
+/// words.
+fn exit_with(err: &clap::Error) -> ! {
+    if !err.use_stderr() || !io::stderr().is_terminal() {
+        err.exit()
+    }
+    let text = err.render();
+    let text = match UiContext::detect(false, false, false).color {
+        true => text.ansi().to_string(),
+        false => text.to_string(),
+    };
+    for line in text.lines() {
+        eprintln!("{}", wrap_for_stderr(line, 0));
+    }
+    std::process::exit(err.exit_code())
 }
 
 /// Ask whether `free`, typed where a command belongs, should be captured with `taskvoice text`.

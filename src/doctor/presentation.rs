@@ -3,7 +3,7 @@
 //! "Next steps" block under either. All read the same typed rows as `--json`; like the other views
 //! they only build lines of text.
 
-use super::{ASR_ROW, CheckStatus, DoctorCheckResult, LLM_ROW, NOTIFICATIONS_ROW};
+use super::{ASR_ROW, CheckStatus, DoctorCheckResult, LLM_ROW, NOTIFICATIONS_ROW, RETRY_ROW};
 use crate::ui::views::{RenderEnv, spinner_glyph, wrap_prose, wrap_words};
 use crate::ui::{count_noun, sanitize_display_text, style};
 
@@ -15,6 +15,7 @@ fn label(name: &str) -> &str {
     match name {
         ASR_ROW => "Speech server",
         LLM_ROW => "Language model",
+        RETRY_ROW => "Waiting captures",
         other => other,
     }
 }

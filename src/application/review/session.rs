@@ -445,9 +445,6 @@ impl<'a> Session<'a> {
             ReviewKey::ToggleCommands => {
                 self.view.show_raw_commands = !self.view.show_raw_commands;
             }
-            ReviewKey::CommandsMoved => {
-                self.inform("The task commands are on c now (d is done in Today and Triage).");
-            }
             ReviewKey::Commit
             | ReviewKey::Edit
             | ReviewKey::ReRecord

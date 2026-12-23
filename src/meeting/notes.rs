@@ -425,9 +425,10 @@ fn render_actions(
     }
 }
 
-/// "task 12", or the start of its UUID when Taskwarrior gave no number.
+/// "a finding", "task 12", or the start of the task's UUID when Taskwarrior gave no number.
 fn task_label(task: &SavedTask) -> String {
     match (task.id, task.uuid.as_deref()) {
+        _ if task.kind == CommittedKind::Finding => "a finding".to_string(),
         (Some(id), _) => format!("task {id}"),
         (None, Some(uuid)) => format!("task {}", uuid.get(..8).unwrap_or(uuid)),
         (None, None) => "a task".to_string(),

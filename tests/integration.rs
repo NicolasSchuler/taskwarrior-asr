@@ -3306,8 +3306,8 @@ fn yes_json_includes_llm_fallback_warning() {
         warnings
             .iter()
             .filter_map(Value::as_str)
-            .any(|w| w.contains("LLM")),
-        "expected LLM fallback warning in {warnings:?}"
+            .any(|w| w.contains("language model")),
+        "expected a warning about the language model in {warnings:?}"
     );
 }
 

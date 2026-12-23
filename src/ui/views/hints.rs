@@ -224,8 +224,6 @@ pub enum LeavingReview {
     Discards,
     /// It waits in `taskvoice inbox`, where it came from.
     KeepsInInbox,
-    /// It waits for `taskvoice retry`, where it came from.
-    KeepsSaved,
     /// The meeting's note is saved already; only its proposed tasks are not.
     KeepsNote,
 }
@@ -246,12 +244,6 @@ impl LeavingReview {
                 "⚠ Leave in inbox? [y] yes · [Esc] no",
                 SHORTEST_LEAVE_NOTICE,
             ],
-            Self::KeepsSaved => &[
-                "⚠ Leave Review? The capture stays saved. [y] yes · [Esc] keep reviewing",
-                "⚠ Leave? The capture stays saved. [y] yes · [Esc] no",
-                "⚠ Leave it saved? [y] yes · [Esc] no",
-                SHORTEST_LEAVE_NOTICE,
-            ],
             Self::KeepsNote => &[
                 "⚠ Save no tasks? The meeting note stays. [y] yes · [Esc] keep reviewing",
                 "⚠ Save no tasks? The note stays. [y] yes · [Esc] no",
@@ -265,7 +257,7 @@ impl LeavingReview {
     pub(crate) fn verb(self) -> &'static str {
         match self {
             Self::Discards => "discard",
-            Self::KeepsInInbox | Self::KeepsSaved | Self::KeepsNote => "leave",
+            Self::KeepsInInbox | Self::KeepsNote => "leave",
         }
     }
 }

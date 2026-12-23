@@ -174,7 +174,14 @@ fn split_mark(text: &str) -> (&str, &str) {
         None if numbered => digits + 2,
         None => 0,
     };
-    text.split_at(mark)
+    // Models often line up a list with more spaces after the mark.
+    let after = &text[mark..];
+    let aligned = if mark == 0 {
+        0
+    } else {
+        after.len() - after.trim_start().len()
+    };
+    (&text[..mark], &after[aligned..])
 }
 
 /// The text of a line that is one `_note_`, as taskvoice's documents write their side remarks.
@@ -197,6 +204,16 @@ fn inline(line: &str, kind: Text) -> Vec<Span> {
     let mut rest = line;
     while let Some(ch) = rest.chars().next() {
         let before = line[..line.len() - rest.len()].chars().next_back();
+        // An answer may escape a mark (`\\#2`): the mark is meant, not the backslash.
+        if kind == Text::Answer
+            && let Some(mark) = rest.strip_prefix('\\')
+            && mark.starts_with(|c: char| c.is_ascii_punctuation())
+        {
+            let kept = if mark.starts_with('#') { 0 } else { 1 };
+            words.push_str(&mark[..kept]);
+            rest = &mark[kept..];
+            continue;
+        }
         let found = if let Some((code, after)) = enclosed(rest, "`") {
             let span = Span::new(code, stands_out);
             Some((
@@ -394,6 +411,16 @@ mod tests {
     fn rows(line: &str, width: usize) -> Vec<String> {
         let rows = render_answer_line(line, env(width, true));
         rows.iter().map(|row| strip_ansi(row)).collect()
+    }
+
+    /// Models escape marks and line lists up with extra spaces: neither shows in an answer.
+    #[test]
+    fn escaped_marks_and_aligned_lists_read_like_plain_ones() {
+        assert_eq!(
+            rows(r"*   A PDF for the draft [\#2], not \*.docx", 80),
+            ["  • A PDF for the draft [#2], not *.docx"]
+        );
+        assert_eq!(rows(r"1.  First \ second", 80), [r"  1. First \ second"]);
     }
 
     /// `*word*` is shown in italics without its stars; arithmetic, globs, words joined

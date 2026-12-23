@@ -1147,12 +1147,12 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         (press(KeyCode::Char('G')), ReviewKey::SelectLast),
         (press(KeyCode::End), ReviewKey::SelectLast),
         (press(KeyCode::Char(' ')), ReviewKey::ToggleSkip),
-        // `x` deletes in the other views, so it must not mean something else here.
+        // `x` deletes and `d` is done in the other views, so neither means something else here.
         (press(KeyCode::Char('x')), ReviewKey::Nothing),
+        (press(KeyCode::Char('d')), ReviewKey::Nothing),
         (press(KeyCode::Char('t')), ReviewKey::ToggleType),
         (press(KeyCode::Char('P')), ReviewKey::CyclePriority),
         (press(KeyCode::Char('c')), ReviewKey::ToggleCommands),
-        (press(KeyCode::Char('d')), ReviewKey::CommandsMoved),
         (press(KeyCode::Tab), ReviewKey::EditFields),
         (press(KeyCode::Char('a')), ReviewKey::Merge),
         (press(KeyCode::Char('u')), ReviewKey::Undo),

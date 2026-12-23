@@ -289,7 +289,7 @@ pub(super) async fn replay_failed_capture(
     }
     // Answering a question commits nothing, so only captures need a way to confirm.
     if !question {
-        require_confirmation_possible(mode, ui, "retry the saved capture")?;
+        require_confirmation_possible(mode, ui, "open the saved capture")?;
     }
     let clipboard = if question {
         None

@@ -10,7 +10,7 @@
 //! every reload, and the screen draws only when something on it changed.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::{self, Write},
     path::Path,
     time::Duration,
@@ -485,9 +485,8 @@ struct Undoable {
 pub(super) struct Session {
     pub modified: bool,
     warnings: Vec<String>,
-    counts: HashMap<Effect, usize>,
-    /// How many changes this screen made to each task and did not take back.
-    changed: HashMap<String, usize>,
+    /// What was done to which task (its UUID), without the changes taken back.
+    changes: Vec<(Effect, String)>,
     /// Triage: open tasks passed over without a change.
     kept: HashSet<String>,
     /// Changes of this screen still in undo history when it closed.
@@ -495,20 +494,29 @@ pub(super) struct Session {
 }
 
 impl Session {
+    /// How many tasks `effect` happened to: a task whose priority was changed twice counts once.
     fn count(&self, effect: Effect) -> usize {
-        self.counts.get(&effect).copied().unwrap_or(0)
+        let tasks: HashSet<&str> = self
+            .changes
+            .iter()
+            .filter(|(done, _)| *done == effect)
+            .map(|(_, uuid)| uuid.as_str())
+            .collect();
+        tasks.len()
+    }
+
+    fn has_changed(&self, uuid: &str) -> bool {
+        self.changes.iter().any(|(_, changed)| changed == uuid)
     }
 
     /// `entry` was undone: neither its effect nor its task counts as changed by it any more.
     fn took_back(&mut self, entry: &Undoable) {
-        if let Some(n) = self.counts.get_mut(&entry.effect) {
-            *n = n.saturating_sub(1);
-        }
-        if let Some(n) = self.changed.get_mut(&entry.uuid) {
-            *n -= 1;
-            if *n == 0 {
-                self.changed.remove(&entry.uuid);
-            }
+        let made = self
+            .changes
+            .iter()
+            .rposition(|(effect, uuid)| *effect == entry.effect && *uuid == entry.uuid);
+        if let Some(made) = made {
+            self.changes.remove(made);
         }
     }
 
@@ -523,7 +531,7 @@ impl Session {
                 .map(|(effect, noun)| format!("{} {noun}", self.count(*effect)))
                 .collect()
         };
-        let nothing_done = self.kept.is_empty() && self.counts.values().all(|&n| n == 0);
+        let nothing_done = self.kept.is_empty() && self.changes.is_empty();
         let summary = match view {
             _ if nothing_done => None,
             View::Triage => {
@@ -928,7 +936,7 @@ impl Screen<'_> {
         let Some(task) = self.tasks.get(self.selected) else {
             return;
         };
-        if is_open(task) && !self.session.changed.contains_key(&task.uuid) {
+        if is_open(task) && !self.session.has_changed(&task.uuid) {
             self.session.kept.insert(task.uuid.clone());
         }
         self.selected += 1;
@@ -1020,8 +1028,7 @@ impl Screen<'_> {
                 let effect = action.effect(&task);
                 let session = &mut self.session;
                 session.modified = true;
-                *session.counts.entry(effect).or_default() += 1;
-                *session.changed.entry(task.uuid.clone()).or_default() += 1;
+                session.changes.push((effect, task.uuid.clone()));
                 session.kept.remove(&task.uuid);
                 let mut status = action_status(&batch, &report);
                 if batch.items.iter().any(|item| item.warning.is_some()) {

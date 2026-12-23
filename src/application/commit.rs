@@ -83,8 +83,7 @@ impl<'a> CaptureSource<'a> {
     pub(super) fn leaving(self) -> LeavingReview {
         match self {
             Self::Voice | Self::Text => LeavingReview::Discards,
-            Self::Retry(_) => LeavingReview::KeepsSaved,
-            Self::Inbox(_) => LeavingReview::KeepsInInbox,
+            Self::Retry(_) | Self::Inbox(_) => LeavingReview::KeepsInInbox,
         }
     }
 

@@ -64,7 +64,7 @@ disable_thinking = false
 response_format = "off"
 # Advanced. Embedding model on the same server (POST <base_url>/embeddings). When set, `ask` picks
 # the tasks and findings closest in meaning to the question when not all fit in ask.context_chars,
-# and sends their text to that endpoint. Unset (the default) sends nothing more. See
+# and sends their text to that server. Unset (the default) sends nothing more. See
 # docs/privacy.md.
 # embedding_model = "nomic-embed-text"
 
@@ -74,7 +74,7 @@ response_format = "off"
 # Advanced. Recording sample rate in Hz (0 uses 16000; values from 1 to 7999 are raised to 8000).
 sample_rate = 16000
 # Longest single capture in seconds (record, ask, toggle); 0 means no limit. Recording stops
-# there and continues with what was recorded: to Review, answered (`ask`), or committed directly
+# there and continues with what was recorded: to Review, answered (`ask`), or saved at once
 # (`toggle` or `--yes`).
 max_duration_secs = 600
 # Stop recording after this many seconds of quiet, once speech was heard (2 or more; values
@@ -119,9 +119,9 @@ annotate_transcript = true
 record_metrics = true
 # Advanced. Annotate findings logged inside a Git repository with `git: <branch>@<sha>`.
 attach_git_context = true
-# Advanced. Tag added to new tasks and findings committed without review: by the hotkey worker,
-# with --yes, or as words the model could not sort (even when confirmed in Review). Never added by `add`,
-# `note`, MCP tools or changes to existing tasks. Unset adds none.
+# Advanced. Tag added to new tasks and findings saved without Review: by the hotkey worker, with
+# --yes, or as words the model could not sort (even when confirmed in Review). Never added by
+# `add`, `note`, MCP tools or changes to existing tasks. Unset adds none.
 # inbox_tag = "inbox"
 # Advanced. Add the spellings you remembered with `taskvoice spellings add` to the vocabulary of
 # captures in their project. Nothing is remembered without that command.
@@ -141,8 +141,8 @@ max_duration_secs = 14400
 live_transcribe = true
 # Advanced. Keep chunk audio after it was transcribed (chunks that failed are always kept).
 keep_audio = false
-# Advanced. Timeout of the language model in seconds for meeting summaries (the larger of this and llm.timeout_secs
-# is used).
+# Advanced. Timeout of the language model in seconds for meeting summaries (the larger of this
+# and llm.timeout_secs is used).
 llm_timeout_secs = 180
 # Advanced. Parts of a recording at the speech server at once for a --file, a reprocess and the
 # chunks left when a recording stops (1 = one after the other; at most 8; asr.command runs one at a
@@ -171,9 +171,10 @@ context_chars = 16000
 
 [agents]
 # Let `taskvoice harvest`, run by a coding agent's session-end hook (`taskvoice install
-# claude-harvest` or `codex-harvest`), send the end of each session's conversation to your LLM
-# and queue the findings and tasks it proposes in the inbox for Review. Off by default: the
-# conversation leaves your computer when the LLM is remote. Only here, never in .taskvoice.toml.
+# claude-harvest` or `codex-harvest`), send the end of each session's conversation to your
+# language model and queue the findings and tasks it proposes in the inbox for Review. Off by
+# default: the conversation leaves your computer when the model runs elsewhere. Only here, never
+# in .taskvoice.toml.
 harvest_sessions = false
 # Advanced. Characters of conversation sent (1000 to 50000): your and the agent's newest messages,
 # without tool calls or tool output, with known forms of keys and passwords replaced. That list is

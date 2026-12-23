@@ -76,7 +76,13 @@ pub(super) fn review_key_bar(
         hints.push(KeyHint::new("[e] edit", 1));
     }
     if let Some(label) = keys.merge {
-        hints.push(KeyHint::new(format!("[a] {label}"), 1));
+        // The card names the task right above, so its number can go before `[Space] skip` does.
+        let short = match label.split_whitespace().next() {
+            Some("add") => "[a] merge",
+            Some("update") => "[a] update",
+            _ => "[a] separate",
+        };
+        hints.push(KeyHint::new(format!("[a] {label}"), 1).or_short(short));
     }
     if state.spelling_offered {
         hints.push(KeyHint::new("[m] remember spelling", 1).or_short("[m] remember"));
@@ -135,9 +141,7 @@ pub fn render_review_help(
     }
     let (ask, at_once) = match state.leaving {
         LeavingReview::Discards => ("Discard (y confirms)", "Discard at once"),
-        LeavingReview::KeepsInInbox | LeavingReview::KeepsSaved => {
-            ("Leave, keep it (y confirms)", "Leave at once")
-        }
+        LeavingReview::KeepsInInbox => ("Leave, keep it (y confirms)", "Leave at once"),
         LeavingReview::KeepsNote => ("Save no tasks (y confirms)", "Leave at once"),
     };
     save.push(("Esc or q", ask));

@@ -1846,7 +1846,7 @@ fn the_note_tells_saved_tasks_from_actions_only_discussed() {
         actions(&rec, true),
         "## Action Items & Findings\n\n\
          - [ ] Send the  draft · saved as task 12\n\
-         - **[Finding]** Warmup converged · saved as task 13\n\
+         - **[Finding]** Warmup converged · saved as a finding\n\
          - [ ] Book the room · not saved\n\n\
          Saved as changed in Review:\n\n- task 14: Book the big room\n\n"
     );

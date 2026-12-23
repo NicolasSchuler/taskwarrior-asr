@@ -221,13 +221,7 @@ pub(crate) fn is_http_address(url: &str) -> bool {
 }
 
 /// Classify the cause without printing arbitrary error text from the resolver or provider.
-/// `server` names the local server to suggest starting (e.g.
-/// "Whisper/Parakeet") when a local address refused the connection.
-pub fn describe_connect_error(
-    err: &reqwest::Error,
-    url: &str,
-    server: &str,
-) -> (ConnectFailure, String) {
+pub fn describe_connect_error(err: &reqwest::Error, url: &str) -> (ConnectFailure, String) {
     let parsed = reqwest::Url::parse(url).ok();
     let host = parsed
         .as_ref()
@@ -248,12 +242,10 @@ pub fn describe_connect_error(
     }
     if has_io_error(err, |kind| kind == std::io::ErrorKind::ConnectionRefused) {
         let local = is_local_url(url);
-        let details = if local {
-            format!("connection refused by {authority} (is your local {server} server running?)")
-        } else {
-            format!("connection refused by {authority}")
-        };
-        return (ConnectFailure::Refused { local }, details);
+        return (
+            ConnectFailure::Refused { local },
+            format!("connection refused by {authority}"),
+        );
     }
     if err.is_connect() && err.is_timeout() {
         return (
@@ -424,14 +416,13 @@ async fn read_text(mut response: reqwest::Response, limit: usize) -> Result<Stri
 /// One deadline covers sending, receiving the response and all waits between attempts.
 pub(crate) async fn request(
     url: &str,
-    local_server: &str,
     api_key: Option<&str>,
     retry: RetryPolicy,
     deadline: Duration,
     build: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
 ) -> Result<ResponseBody, RequestError> {
     send_with_retries(retry, deadline, |attempts, remaining| {
-        let sent = send_checked(url, local_server, api_key, attempts, remaining, build());
+        let sent = send_checked(url, api_key, attempts, remaining, build());
         async move {
             match sent.await {
                 Attempt::Finished(Ok(response)) => {
@@ -496,14 +487,13 @@ impl StreamingBody {
 /// once the body has started.
 pub(crate) async fn open_stream(
     url: &str,
-    local_server: &str,
     api_key: Option<&str>,
     retry: RetryPolicy,
     deadline: Duration,
     build: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
 ) -> Result<StreamingBody, RequestError> {
     let response = send_with_retries(retry, deadline, |attempts, remaining| {
-        send_checked(url, local_server, api_key, attempts, remaining, build())
+        send_checked(url, api_key, attempts, remaining, build())
     })
     .await?;
     Ok(StreamingBody {
@@ -543,7 +533,6 @@ fn with_bearer_key(req: reqwest::RequestBuilder, key: &str) -> reqwest::RequestB
 /// response (its body unread); failures are final or transient as described on [`request`].
 async fn send_checked(
     url: &str,
-    local_server: &str,
     api_key: Option<&str>,
     attempts: u32,
     remaining: Duration,
@@ -561,7 +550,7 @@ async fn send_checked(
             return Attempt::Finished(Err(RequestError::Timeout));
         }
         Err(err) => {
-            let (failure, details) = describe_connect_error(&err, url, local_server);
+            let (failure, details) = describe_connect_error(&err, url);
             let error = RequestError::Connection {
                 failure,
                 details,
@@ -839,12 +828,8 @@ pub(crate) mod tests {
 
         let refused_url = closed_local_port_url();
         let err = http.get(&refused_url).send().await.unwrap_err();
-        let (failure, details) = describe_connect_error(&err, &refused_url, "Whisper");
+        let (failure, details) = describe_connect_error(&err, &refused_url);
         assert_eq!(failure, ConnectFailure::Refused { local: true });
-        assert!(
-            details.contains("is your local Whisper server running?"),
-            "{details}"
-        );
         assert!(details.to_lowercase().contains("refused"), "{details}");
         // Nothing listens there: sending again within a second would be refused the same way.
         assert!(!is_transient_send_error(&err, failure));
@@ -859,21 +844,20 @@ pub(crate) mod tests {
             .unwrap();
         let unresolvable = "http://taskvoice-endpoint.invalid/v1";
         let err = no_dns.get(unresolvable).send().await.unwrap_err();
-        let (failure, details) = describe_connect_error(&err, unresolvable, "Whisper");
+        let (failure, details) = describe_connect_error(&err, unresolvable);
         assert_eq!(failure, ConnectFailure::NameResolution);
         assert_eq!(
             details,
             "could not resolve host `taskvoice-endpoint.invalid`"
         );
         assert!(!details.contains("no such host"));
-        assert!(!details.contains("running?"), "{details}");
         assert!(!is_transient_send_error(&err, failure));
 
         // `https://` against a plain-HTTP server fails the TLS handshake.
         let plain = wiremock::MockServer::start().await;
         let tls_url = plain.uri().replace("http://", "https://");
         let err = http.get(&tls_url).send().await.unwrap_err();
-        let (failure, details) = describe_connect_error(&err, &tls_url, "Whisper");
+        let (failure, details) = describe_connect_error(&err, &tls_url);
         assert_eq!(failure, ConnectFailure::Tls);
         assert!(
             details.starts_with("TLS handshake with 127.0.0.1:"),

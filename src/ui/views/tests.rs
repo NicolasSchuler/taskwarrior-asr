@@ -1740,7 +1740,6 @@ fn leaving_review_asks_what_becomes_of_the_capture() {
     for (leaving, says) in [
         (LeavingReview::Discards, "Discard"),
         (LeavingReview::KeepsInInbox, "Leave"),
-        (LeavingReview::KeepsSaved, "Leave"),
     ] {
         for width in [30, 40, 80] {
             let asked = fit_notice(leaving.question(), width, false);

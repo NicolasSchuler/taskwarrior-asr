@@ -1684,10 +1684,10 @@ fn ask_about_unstructured_words(
 fn fallback_notice(error: &LlmError, mode: OutputMode, ui: UiContext) -> String {
     let summary = error.summary();
     if mode.yes {
-        format!("{summary}. Your words were saved as one task")
+        format!("{summary}. Your words were saved as one task.")
     } else if ui.is_tty {
-        format!("{summary}. Your words are here as one task: press e to edit it")
+        format!("{summary}. Your words are here as one task: press e to edit it.")
     } else {
-        format!("{summary}. Your words are here as one task")
+        format!("{summary}. Your words are here as one task.")
     }
 }

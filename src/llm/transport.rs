@@ -146,9 +146,6 @@ pub struct LlmClient {
     output_fields: Arc<AtomicU8>,
 }
 
-/// The local servers suggested when a local LLM address refuses the connection.
-const LOCAL_LLM_SERVERS: &str = "llama.cpp/LLM";
-
 /// Sampling temperature of every repair request sent after a reply failed validation.
 const REPAIR_TEMPERATURE: f32 = 0.0;
 /// Sampling temperature of the `taskvoice doctor` probe.
@@ -320,20 +317,13 @@ impl LlmClient {
         let body = self.encode_body(body)?;
         let deadline = Duration::from_secs(self.config.timeout_secs.max(MIN_TIMEOUT_SECS));
         let api_key = self.config.resolve_api_key();
-        let response = request(
-            &url,
-            LOCAL_LLM_SERVERS,
-            api_key.as_deref(),
-            self.retry,
-            deadline,
-            || {
-                Ok(self
-                    .http
-                    .post(&url)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body.clone()))
-            },
-        )
+        let response = request(&url, api_key.as_deref(), self.retry, deadline, || {
+            Ok(self
+                .http
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone()))
+        })
         .await
         .map_err(|err| self.request_error(err, &url, deadline))?;
 
@@ -433,21 +423,14 @@ impl LlmClient {
         let deadline = Duration::from_secs(self.config.timeout_secs.max(MIN_TIMEOUT_SECS));
         let api_key = self.config.resolve_api_key();
         let failed = |err| self.request_error(err, &url, deadline);
-        let mut response = open_stream(
-            &url,
-            LOCAL_LLM_SERVERS,
-            api_key.as_deref(),
-            self.retry,
-            deadline,
-            || {
-                Ok(self
-                    .http
-                    .post(&url)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-                    .body(encoded.clone()))
-            },
-        )
+        let mut response = open_stream(&url, api_key.as_deref(), self.retry, deadline, || {
+            Ok(self
+                .http
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .body(encoded.clone()))
+        })
         .await
         .map_err(failed)?;
 
@@ -677,20 +660,13 @@ impl LlmClient {
         .map_err(|_| invalid("request could not be encoded"))?;
         let deadline = Duration::from_secs(self.config.timeout_secs.max(MIN_TIMEOUT_SECS));
         let api_key = self.config.resolve_api_key();
-        let response = request(
-            &url,
-            LOCAL_LLM_SERVERS,
-            api_key.as_deref(),
-            self.retry,
-            deadline,
-            || {
-                Ok(self
-                    .http
-                    .post(&url)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body.clone()))
-            },
-        )
+        let response = request(&url, api_key.as_deref(), self.retry, deadline, || {
+            Ok(self
+                .http
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone()))
+        })
         .await
         .map_err(|err| match self.request_error(err, &url, deadline) {
             LlmError::NotFound { url, .. } => LlmError::NotFound {

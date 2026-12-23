@@ -17,7 +17,7 @@
 //! 100 ms. Handling it means:
 //! - [`terminal_hung_up`] turns true, and the command ends as if SIGHUP had arrived (which it
 //!   usually does too, when the terminal was the controlling one): every screen takes its
-//!   termination path, which keeps the capture for `taskvoice retry`.
+//!   termination path, which keeps the capture for `taskvoice inbox`.
 //! - Standard output and error, where they are the same terminal, go to `/dev/null`: writing to a
 //!   closed terminal fails with `EIO`, which would make `eprintln!` panic on the way out.
 //! - Then standard input becomes an empty pipe that never delivers data, so reads report

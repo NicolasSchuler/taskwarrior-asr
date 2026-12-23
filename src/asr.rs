@@ -25,9 +25,6 @@ use crate::http::{
     request,
 };
 
-/// The local servers suggested when a local ASR address refuses the connection.
-const LOCAL_ASR_SERVERS: &str = "Whisper/Parakeet";
-
 /// Seconds of deadline added per second of audio. It covers uploading 16 kHz mono 16-bit WAV
 /// (32 kB per second of audio: a quarter of the audio's length over a 1 Mbit/s uplink) plus
 /// transcription at real-time speed (a large model on CPU), with margin.
@@ -464,35 +461,28 @@ impl AsrClient {
         sent.extend(prompt.map(|_| "prompt"));
         sent.extend(speaker_fields.iter().map(|(field, _)| *field));
         let api_key = self.config.resolve_api_key();
-        let response = request(
-            &url,
-            LOCAL_ASR_SERVERS,
-            api_key.as_deref(),
-            self.retry,
-            deadline,
-            || {
-                // Multipart bodies are consumed by sending. Rebuild the form on every attempt.
-                let file = Part::bytes(audio_bytes.clone())
-                    .file_name(filename.to_owned())
-                    .mime_str(mime)?;
-                let mut form = Form::new()
-                    .part("file", file)
-                    .text("model", self.model().to_owned());
-                if let Some(lang) = language {
-                    form = form.text("language", lang.to_string());
-                }
-                if let Some(prompt) = prompt {
-                    form = form.text("prompt", prompt.to_string());
-                }
-                for (field, value) in speaker_fields {
-                    form = form.text(*field, *value);
-                }
-                for (field, value) in extra_form_fields(&self.config.extra_fields, &sent) {
-                    form = form.text(field.to_owned(), value);
-                }
-                Ok(self.http.post(&url).multipart(form))
-            },
-        )
+        let response = request(&url, api_key.as_deref(), self.retry, deadline, || {
+            // Multipart bodies are consumed by sending. Rebuild the form on every attempt.
+            let file = Part::bytes(audio_bytes.clone())
+                .file_name(filename.to_owned())
+                .mime_str(mime)?;
+            let mut form = Form::new()
+                .part("file", file)
+                .text("model", self.model().to_owned());
+            if let Some(lang) = language {
+                form = form.text("language", lang.to_string());
+            }
+            if let Some(prompt) = prompt {
+                form = form.text("prompt", prompt.to_string());
+            }
+            for (field, value) in speaker_fields {
+                form = form.text(*field, *value);
+            }
+            for (field, value) in extra_form_fields(&self.config.extra_fields, &sent) {
+                form = form.text(field.to_owned(), value);
+            }
+            Ok(self.http.post(&url).multipart(form))
+        })
         .await
         .map_err(|err| {
             self.request_error(
@@ -1259,10 +1249,6 @@ mod tests {
         assert_eq!(*attempts, 1);
         let msg = err.to_string();
         assert!(!msg.contains("attempts"), "{msg}");
-        assert!(
-            msg.contains("is your local Whisper/Parakeet server running?"),
-            "{msg}"
-        );
         assert!(msg.to_lowercase().contains("connection refused"), "{msg}");
     }
 

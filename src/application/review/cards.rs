@@ -125,7 +125,7 @@ pub(crate) fn compute_related_hints(
         .collect()
 }
 
-/// What a new item that looks like an open task becomes (P5): a new task of its own, a note on
+/// What a new item that looks like an open task becomes: a new task of its own, a note on
 /// the open task, or a change to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Merge {
@@ -232,7 +232,7 @@ impl ReviewCard {
     }
 
     /// Turn the item into the next of: a new task, a note on the open task it looks like, a
-    /// change to that task (P5). The result is an ordinary item with a pinned target, so commit,
+    /// change to that task. The result is an ordinary item with a pinned target, so commit,
     /// receipt and undo treat it like any other.
     pub(crate) fn cycle_merge(&mut self) -> bool {
         let Some(related) = self.related.clone().filter(|related| related.open) else {

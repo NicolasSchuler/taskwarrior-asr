@@ -15,7 +15,7 @@ use std::process::Command as ProcessCommand;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// The Review `[e]` draft read back after `$EDITOR` exits from `tmp/edit-<uuid>.toml`
+/// The Review `[E]` draft read back after `$EDITOR` exits from `tmp/edit-<uuid>.toml`
 /// ([`format_editable_draft`] writes it). Read as JSON when the saved text starts with `{`, else
 /// as TOML.
 #[derive(Debug, Deserialize)]

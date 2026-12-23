@@ -353,7 +353,7 @@ pub struct UnstructuredWords<'a> {
 }
 
 /// The question asked when the language model could not sort a capture into tasks, or found
-/// nothing to save in it: the transcript (at most two rows), what happened, what helps, and the
+/// nothing to save in it: the transcript (one or two rows), what happened, what helps, and the
 /// answers, all of them at any width.
 pub fn render_unstructured_choice_frame(
     words: &UnstructuredWords<'_>,
@@ -368,7 +368,9 @@ pub fn render_unstructured_choice_frame(
         env,
     )];
     let transcript = sanitize_display_text(words.transcript.trim());
-    rows.extend(quote_rows(&transcript, 2, width, color));
+    // A narrow window is often a short one too: what happened matters more than the whole quote.
+    let quoted = if width < 40 { 1 } else { 2 };
+    rows.extend(quote_rows(&transcript, quoted, width, color));
     let problem = sanitize_display_text(words.problem);
     let runs = [Run::words(&problem, style::muted).gap(0)];
     rows.extend(flow(

@@ -1312,7 +1312,7 @@ fn key_source(
 fn failed_captures_check(state_dir: &Path) -> Verdict {
     match failed_captures_hint(count_failed_captures(state_dir)) {
         Some(hint) => Verdict::new(CheckStatus::Warn, hint).step(
-            "send the saved captures again, or drop the ones you no longer need",
+            "open the waiting captures, or discard the ones you no longer need",
             Some("taskvoice inbox --list".to_string()),
         ),
         None => Verdict::new(CheckStatus::Pass, "none waiting"),
@@ -2375,7 +2375,7 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("Next steps"), "{text}");
         let taskwarrior = text.find("Taskwarrior: ").unwrap();
-        let retry = text.find("Captures to retry: ").unwrap();
+        let retry = text.find("Waiting captures: ").unwrap();
         assert!(taskwarrior < retry, "failures first: {text}");
         assert!(
             lines.iter().any(|line| line.trim() == task_install),

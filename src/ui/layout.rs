@@ -196,11 +196,29 @@ impl MeasuredFrame {
         }
     }
 
-    fn progress(&self) -> Layout {
+    /// The first line of the footer, which stays when a frame without a selection is too long: the
+    /// last line, or every line after the last blank one (a question's answers) when they leave
+    /// half of the window to what is asked.
+    fn footer(&self) -> usize {
         let last = self.lines.len() - 1;
-        let footer_rows = self.heights[last].min(self.max_rows.saturating_sub(1).max(1));
+        let block = self.lines[..last]
+            .iter()
+            .rposition(|line| line.trim().is_empty())
+            .map_or(last, |blank| blank + 1);
+        if self.height(block..last + 1) * 2 <= self.max_rows {
+            block
+        } else {
+            last
+        }
+    }
+
+    fn progress(&self) -> Layout {
+        let footer = self.footer();
+        let footer_rows = self
+            .height(footer..self.lines.len())
+            .min(self.max_rows.saturating_sub(1).max(1));
         let mut out = Layout::default();
-        for (index, &height) in self.heights[..last].iter().enumerate() {
+        for (index, &height) in self.heights[..footer].iter().enumerate() {
             if out.rows + height + 1 + footer_rows > self.max_rows {
                 break;
             }
@@ -211,7 +229,9 @@ impl MeasuredFrame {
                 .push(truncated("  … clipped to fit terminal", self.cols, 1));
             out.rows += 1;
         }
-        self.push(&mut out, last, footer_rows);
+        for index in footer..self.lines.len() {
+            self.push(&mut out, index, footer_rows);
+        }
         out
     }
 
@@ -370,6 +390,22 @@ pub fn visual_rows(line: &str, cols: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A question in a window too short for it keeps every answer, and drops what comes before.
+    #[test]
+    fn a_question_keeps_all_its_answers_in_a_short_window() {
+        let mut lines: Vec<String> = (1..=9).map(|row| format!("why {row}")).collect();
+        lines.push(String::new());
+        lines.extend(["[r] try again", "[s] keep", "[Esc] discard"].map(String::from));
+        let shown = layout(&lines, None, 30, 10).lines;
+        assert_eq!(shown.len(), 10, "{shown:?}");
+        assert_eq!(shown[7..], lines[10..]);
+        assert!(shown[6].contains("clipped"), "{shown:?}");
+        // Where the answers would leave too little of the question, the last one stays.
+        let shown = layout(&lines, None, 30, 5).lines;
+        assert!(shown.contains(&"why 1".to_string()), "{shown:?}");
+        assert_eq!(shown.last().unwrap(), "[Esc] discard");
+    }
 
     #[test]
     fn joined_emoji_variation_selectors_and_combining_marks_use_whole_display_cells() {
