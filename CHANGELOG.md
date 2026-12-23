@@ -4,6 +4,11 @@ This file lists the changes people notice when they upgrade taskvoice. The guide
 
 ## Unreleased
 
+## 0.2.1 (2026-12-23)
+
+- **Reusable coding-agent skill.** Added `skills/taskvoice/SKILL.md` (and embedded it in the binary) covering both MCP and direct CLI workflows without needing a model server in taskvoice. Run `taskvoice install skill` to print it or `taskvoice install skill --apply` (optionally with `--to agents|project|claude|codex|gemini|agy|cursor|vscode` or `--dir DIR`) to install it ([Agent skill](docs/coding-agents.md#agent-skill)). The Claude Code plugin ships the same skill.
+- **Release packaging fixes.** Fixed Linux release builds inside AlmaLinux 8 where `rustup-init` entered proxy mode when downloaded to a random `mktemp` filename, and dropped the redundant explicit `version` line from the rendered Homebrew formula so `brew audit --strict` passes in the tap.
+
 ## 0.2.0 (2026-12-23)
 
 Files written by 0.1.1 (task history, saved captures, meeting sessions and the config file) keep working.
