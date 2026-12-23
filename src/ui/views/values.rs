@@ -39,11 +39,11 @@ pub(super) fn project_text(new: Option<&str>, before: Option<Option<&str>>) -> O
 
 /// A priority's name, after the old one in `before` when it changed.
 pub(super) fn priority_text(new: Option<&str>, before: Option<Option<&str>>) -> Option<String> {
-    change_text(
-        new.map(sanitize_display_text),
-        before.map(|old| old.map(sanitize_display_text)),
-        NONE,
-    )
+    let shown = |raw: &str| match raw {
+        "" => NONE.to_string(),
+        raw => sanitize_display_text(raw),
+    };
+    change_text(new.map(shown), before.map(|old| old.map(shown)), NONE)
 }
 
 /// The text of a date pill (`Fri Dec 25 · in 2d`), after the old date in `before` when it

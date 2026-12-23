@@ -27,7 +27,7 @@
 By default, taskvoice uses your [Git repository’s name](docs/projects.md) as the project. In `paper`, with “Prepare figures” on your list, Review might suggest these changes.
 
 ```text
-+ TODO    Send draft · tomorrow
++ TASK    Send draft · tomorrow
 ◆ FINDING Editor needs a PDF
 ✓ DONE    #5 Prepare figures
 ```

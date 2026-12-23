@@ -331,6 +331,9 @@ pub(super) fn parse_and_validate_items_opt(
     let items = match parse_json_value(&json_text, "response")? {
         list @ Value::Array(_) => Some(list),
         Value::Object(mut obj) => match obj.remove("items") {
+            Some(Value::Null) => {
+                return Err(schema_type_error("items", "an array", &Value::Null));
+            }
             Some(items) => Some(items),
             None => {
                 return Err(LlmError::InvalidSchema(
@@ -668,36 +671,41 @@ fn validate_item(
         return Err(invalid(format!("item[{idx}].description cannot be empty")));
     }
 
-    let target = match raw
-        .target
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("null"))
-    {
-        Some(t) => Some(validate_task_identifier(&t).map_err(|_| {
-            no_open_task(format!(
-                "item[{idx}].target must be a positive task ID or UUID"
-            ))
-        })?),
-        None => None,
-    };
     // With a snapshot, pin the target to the UUID of the snapshot task it names, so an id
     // from another project or one renumbered since the snapshot cannot hit the wrong task.
+    // Only targeting kinds report invalid targets as `NoOpenTask`.
+    let raw_target = raw
+        .target
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("null"));
     let target = if kind.targets_existing() {
-        let raw_t = target.ok_or_else(|| {
+        let raw_t = raw_target.ok_or_else(|| {
             no_open_task(format!(
                 "item[{idx}].target is required for `{}`",
                 kind.prompt_name()
             ))
         })?;
+        let validated = validate_task_identifier(&raw_t).map_err(|_| {
+            no_open_task(format!(
+                "item[{idx}].target must be a positive task ID or UUID"
+            ))
+        })?;
         if let Some(tasks) = open_tasks {
-            let uuid = tasks.resolve(&raw_t).ok_or_else(|| {
+            let uuid = tasks.resolve(&validated).ok_or_else(|| {
                 no_open_task(format!("item[{idx}].target is not in workspace.open_tasks"))
             })?;
             Some(uuid.to_owned())
         } else {
-            Some(raw_t)
+            Some(validated)
         }
     } else {
+        if let Some(t) = raw_target {
+            validate_task_identifier(&t).map_err(|_| {
+                invalid(format!(
+                    "item[{idx}].target must be a positive task ID or UUID"
+                ))
+            })?;
+        }
         None
     };
 

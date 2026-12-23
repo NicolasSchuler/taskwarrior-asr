@@ -524,7 +524,11 @@ mod tests {
         assert!(summary.avg_asr_rtf.unwrap() < 0.2);
         assert!(summary.avg_llm_tok_per_sec.unwrap() > 200.0);
 
-        let report = render_perf_report(&summary, &[680, 700, 730, 690], false);
+        let report = render_perf_report(
+            &summary,
+            &[680, 700, 730, 690],
+            crate::ui::views::RenderEnv::plain(80),
+        );
         assert!(report.contains("◆ taskvoice perf"));
         assert!(report.contains("the recording's length"));
         // Human labels, not field names.

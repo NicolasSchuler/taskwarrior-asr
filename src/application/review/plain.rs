@@ -67,10 +67,10 @@ pub(super) fn confirm_plain_commit(
     let env = RenderEnv::stderr(request.ui);
     let mut cards = ReviewCard::deal(items, &[], request.open_tasks, request.recent_findings);
     if skip_others(&mut cards, request.extras.my_name) {
-        say(&others_skipped_notice(
+        say(&sanitize_display_text(&others_skipped_notice(
             request.extras.my_name,
             "answer e to bring one back.",
-        ));
+        )));
     }
     for line in left_out_lines(request.extras.left_out) {
         say(&sanitize_display_text(&line));
@@ -136,8 +136,24 @@ enum SaveAnswer {
 }
 
 /// `Save 3 items? [Y/n/e]`, saying what each answer does; anything else is asked again, since a
-/// slip must not throw the words away.
+/// slip must not throw the words away. When every item is skipped, only `e` and `n` apply.
 fn ask_to_save(kept: usize) -> anyhow::Result<SaveAnswer> {
+    if kept == 0 {
+        let prompt = "No items selected. [e] go through them, [n] save nothing: ";
+        loop {
+            match ask(prompt)? {
+                Answer::Closed => return Ok(SaveAnswer::Leave),
+                Answer::Text(text) if is_one_of(&text, &["n", "no", "q"]) => {
+                    return Ok(SaveAnswer::Leave);
+                }
+                Answer::Default => return Ok(SaveAnswer::GoThrough),
+                Answer::Text(text) if is_one_of(&text, &["e", "edit"]) => {
+                    return Ok(SaveAnswer::GoThrough);
+                }
+                Answer::Text(_) => eprintln!("Answer e or n."),
+            }
+        }
+    }
     let prompt = format!(
         "Save {}? [Y/n/e] (y = yes, n = save nothing, e = go through them): ",
         count_noun(kept, "item", "items")
@@ -203,11 +219,21 @@ fn walk(
     let env = RenderEnv::stderr(request.ui);
     for (at, card) in cards.iter_mut().enumerate() {
         let line = plain_item_line(&card.item, card.target.as_ref(), None, opts, env.now);
-        eprintln!("{}", env.hanging(&format!("{}/{total} ", at + 1), &line));
+        let skipped = if card.skipped { "(skipped) " } else { "" };
+        eprintln!(
+            "{}",
+            env.hanging(&format!("{}/{total} ", at + 1), &format!("{skipped}{line}"))
+        );
+        let prompt = if card.skipped {
+            "Keep it? [y/N/e] (y = bring it back, n = keep skipped, e = change it): "
+        } else {
+            "Keep it? [Y/n/e] (n = skip it, e = change it): "
+        };
+        let default = if card.skipped { "n" } else { "y" };
         loop {
-            let answer = match ask("Keep it? [Y/n/e] (n = skip it, e = change it): ")? {
+            let answer = match ask(prompt)? {
                 Answer::Closed => return Ok(false),
-                Answer::Default => "y".to_string(),
+                Answer::Default => default.to_string(),
                 Answer::Text(text) => text.to_ascii_lowercase(),
             };
             match answer.as_str() {

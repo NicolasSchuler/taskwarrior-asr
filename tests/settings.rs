@@ -1214,4 +1214,20 @@ fn trust_revoke_works_after_repo_deletion_and_config_set_guards_secrets_and_empt
         assert!(!ok, "{args:?} unexpectedly succeeded");
         assert!(!stderr.is_empty(), "{args:?}");
     }
+
+    // `trust --yes` on piped stdout emits no ANSI escape sequences.
+    let piped_repo = env._tmp.path().join("piped-repo");
+    fs::create_dir_all(&piped_repo).unwrap();
+    fs::write(
+        piped_repo.join(".taskvoice.toml"),
+        "instructions = \"Keep tasks short\"\n",
+    )
+    .unwrap();
+    support::git::init_with_commit(&piped_repo, "README.md", "# piped\n");
+    let (ok, stdout, stderr) = run(&env, &["--yes", "trust", piped_repo.to_str().unwrap()]);
+    assert!(ok, "{stderr}");
+    assert!(
+        !stdout.contains('\x1b'),
+        "ANSI leaked on piped stdout: {stdout:?}"
+    );
 }

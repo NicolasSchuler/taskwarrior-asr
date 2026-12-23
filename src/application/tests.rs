@@ -796,7 +796,7 @@ fn press_cancel_key_at(
 
 /// [`review_key`] as a [`DiscardKey`], for the discard steps.
 fn review_discard_step(key: &KeyEvent, question: bool, since: Option<Duration>) -> DiscardKey {
-    match review_key(key, 2, true, question, since) {
+    match review_key(key, 2, false, true, question, since) {
         ReviewKey::AskDiscard => DiscardKey::Ask,
         ReviewKey::KeepReviewing => DiscardKey::Keep,
         ReviewKey::Discard => DiscardKey::Discard,
@@ -896,7 +896,7 @@ fn a_second_cancel_press_closes_the_question_only_after_the_held_key_gap() {
         DiscardKey::Discard
     );
     assert_eq!(
-        review_key(&ctrl_c(), 2, true, true, Some(ms(10))),
+        review_key(&ctrl_c(), 2, false, true, true, Some(ms(10))),
         ReviewKey::Discard
     );
     // `y` discards whatever the timing; other keys do nothing.
@@ -906,7 +906,7 @@ fn a_second_cancel_press_closes_the_question_only_after_the_held_key_gap() {
         DiscardKey::Discard
     );
     assert_eq!(
-        review_key(&y, 2, true, true, Some(ms(10))),
+        review_key(&y, 2, false, true, true, Some(ms(10))),
         ReviewKey::Discard
     );
     assert_eq!(
@@ -914,7 +914,7 @@ fn a_second_cancel_press_closes_the_question_only_after_the_held_key_gap() {
         DiscardKey::Ignore
     );
     assert_eq!(
-        review_key(&press(KeyCode::Enter), 2, true, true, Some(ms(10))),
+        review_key(&press(KeyCode::Enter), 2, false, true, true, Some(ms(10))),
         ReviewKey::Nothing
     );
 }
@@ -1081,28 +1081,47 @@ fn the_processing_question_carries_its_state_between_key_events() {
     let mut short = ProcessingCancel::new(ProcessingInput::File);
     assert_eq!(short.on_key(&esc, start), DiscardKey::Discard);
     assert!(!short.notice_showing);
+
+    // Held `q` repeats are debounced identically to `Esc`, `Ctrl+q` is ignored, and
+    // `clear_notice` resets the state before a retry.
+    let mut held_q = ProcessingCancel::new(ProcessingInput::Microphone(
+        RECORDING_DISCARD_CONFIRM_AFTER * 2,
+    ));
+    let q = press(KeyCode::Char('q'));
+    let ctrl_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert_eq!(held_q.on_key(&ctrl_q, start), DiscardKey::Other);
+    assert_eq!(held_q.on_key(&q, start), DiscardKey::Ask);
+    assert!(held_q.notice_showing);
+    assert_eq!(held_q.on_key(&q, start + ms(200)), DiscardKey::Ignore);
+    assert_eq!(
+        held_q.on_key(&q, start + ms(200) + HELD_KEY_GAP + ms(1)),
+        DiscardKey::Keep
+    );
+    assert_eq!(held_q.on_key(&q, start + HELD_KEY_GAP * 3), DiscardKey::Ask);
+    held_q.clear_notice();
+    assert!(!held_q.notice_showing);
 }
 
 #[test]
 fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
     // Esc or q opens the question; `y` discards, a separate Esc / q or `n` keeps reviewing.
     assert_eq!(
-        review_key(&press(KeyCode::Esc), 2, true, false, None),
+        review_key(&press(KeyCode::Esc), 2, false, true, false, None),
         ReviewKey::AskDiscard
     );
     assert_eq!(
-        review_key(&press(KeyCode::Char('q')), 2, true, false, None),
+        review_key(&press(KeyCode::Char('q')), 2, false, true, false, None),
         ReviewKey::AskDiscard
     );
     for answer in ['y', 'Y'] {
         assert_eq!(
-            review_key(&press(KeyCode::Char(answer)), 2, true, true, None),
+            review_key(&press(KeyCode::Char(answer)), 2, false, true, true, None),
             ReviewKey::Discard
         );
     }
     for keep in [KeyCode::Char('q'), KeyCode::Esc, KeyCode::Char('n')] {
         assert_eq!(
-            review_key(&press(keep), 2, true, true, None),
+            review_key(&press(keep), 2, false, true, true, None),
             ReviewKey::KeepReviewing,
             "{keep:?}"
         );
@@ -1115,23 +1134,23 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         KeyCode::Down,
     ] {
         assert_eq!(
-            review_key(&press(code), 2, true, true, None),
+            review_key(&press(code), 2, false, true, true, None),
             ReviewKey::Nothing,
             "{code:?}"
         );
     }
     // Ctrl-C discards at once, question or not.
     assert_eq!(
-        review_key(&ctrl_c(), 2, true, false, None),
+        review_key(&ctrl_c(), 2, false, true, false, None),
         ReviewKey::Discard
     );
     assert_eq!(
-        review_key(&ctrl_c(), 2, true, true, None),
+        review_key(&ctrl_c(), 2, false, true, true, None),
         ReviewKey::Discard
     );
     // A held Esc does not answer.
     assert_eq!(
-        review_key(&repeat(KeyCode::Esc), 2, true, true, None),
+        review_key(&repeat(KeyCode::Esc), 2, false, true, true, None),
         ReviewKey::Nothing
     );
 
@@ -1166,19 +1185,28 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         (press(KeyCode::Char('z')), ReviewKey::Nothing),
     ];
     for (key, expected) in cases {
-        assert_eq!(review_key(&key, 2, true, false, None), expected, "{key:?}");
+        assert_eq!(
+            review_key(&key, 2, false, true, false, None),
+            expected,
+            "{key:?}"
+        );
     }
-    // Selection and skipping need several items; re-recording needs a recording.
+    // Selection needs several items; skipping needs several items unless the single item is
+    // already skipped (e.g. a meeting task for someone else); re-recording needs a recording.
     assert_eq!(
-        review_key(&press(KeyCode::Down), 1, true, false, None),
+        review_key(&press(KeyCode::Down), 1, false, true, false, None),
         ReviewKey::Nothing
     );
     assert_eq!(
-        review_key(&press(KeyCode::Char(' ')), 1, true, false, None),
+        review_key(&press(KeyCode::Char(' ')), 1, false, true, false, None),
         ReviewKey::Nothing
     );
     assert_eq!(
-        review_key(&press(KeyCode::Char('r')), 2, false, false, None),
+        review_key(&press(KeyCode::Char(' ')), 1, true, true, false, None),
+        ReviewKey::ToggleSkip
+    );
+    assert_eq!(
+        review_key(&press(KeyCode::Char('r')), 2, false, false, false, None),
         ReviewKey::Nothing
     );
 }

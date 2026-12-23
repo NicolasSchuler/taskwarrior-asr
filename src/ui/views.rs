@@ -52,7 +52,7 @@ pub use lists::{
     render_digest_markdown, render_findings_table, render_today_list, render_today_selection,
     render_triage_selection,
 };
-pub(crate) use markdown::{printed_document, render_answer_line};
+pub(crate) use markdown::{MarkdownBlockState, printed_document, render_answer_line_in};
 pub use review::{
     CardField, CardView, FormView, LEFT_OUT_ROWS, ReviewTargetInfo, ReviewViewState, kind_label,
     plain_item_line, render_review_help, render_review_selection, render_transcript_overlay,

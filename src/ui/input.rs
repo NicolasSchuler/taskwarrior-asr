@@ -100,9 +100,19 @@ pub(crate) fn held_key_press_times(
 #[cfg(test)]
 pub(crate) const HELD_KEY_TIMINGS: [(u64, u64); 4] = [(400, 30), (500, 50), (600, 100), (900, 33)];
 
-/// Whether `key` is Esc or q (the keys that ask before discarding), other than its release.
+/// Whether `key` is Esc or plain `q` (the keys that ask before discarding), other than its
+/// release. Modified `q` chords (`Ctrl+q`, `Alt+q`) are ignored.
 pub(crate) fn is_discard_key(key: &KeyEvent) -> bool {
-    key.kind != KeyEventKind::Release && matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+    if key.kind == KeyEventKind::Release {
+        return false;
+    }
+    match key.code {
+        KeyCode::Esc => true,
+        KeyCode::Char('q') => !key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+        ),
+        _ => false,
+    }
 }
 
 /// Whether a cancel-key press `since_previous` the last cancel-key event is a separate press
@@ -251,8 +261,8 @@ pub(crate) fn processing_discard_key(
     since_previous_esc: Option<Duration>,
 ) -> DiscardKey {
     let confirm = input.asks_before_discard();
-    // Without the question, an Esc reported as an auto-repeat cancels like a press.
-    if !confirm && key.code == KeyCode::Esc && key.kind == KeyEventKind::Repeat {
+    // Without the question, an Esc or q reported as an auto-repeat cancels like a press.
+    if !confirm && is_discard_key(key) && key.kind == KeyEventKind::Repeat {
         return DiscardKey::Discard;
     }
     discard_key(key, question_open, confirm, since_previous_esc)
@@ -304,10 +314,15 @@ impl ProcessingCancel {
         self.input
     }
 
+    /// Clear any open discard prompt before starting another processing attempt.
+    pub(crate) fn clear_notice(&mut self) {
+        self.notice_showing = false;
+    }
+
     /// Apply one key event that arrived at `now`, updating the notice.
     pub(crate) fn on_key(&mut self, key: &KeyEvent, now: Instant) -> DiscardKey {
-        let is_esc = key.code == KeyCode::Esc && key.kind != KeyEventKind::Release;
-        let since_previous = self.last_esc.since_previous(is_esc, now);
+        let cancel_key = is_discard_key(key);
+        let since_previous = self.last_esc.since_previous(cancel_key, now);
         let step = processing_discard_key(key, self.notice_showing, self.input, since_previous);
         match step {
             DiscardKey::Ask => self.notice_showing = true,

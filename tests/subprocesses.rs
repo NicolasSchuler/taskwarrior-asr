@@ -78,7 +78,7 @@ fn a_repeated_status_in_the_cooldown_runs_neither_git_nor_task() {
     assert_eq!(status(&sub, &[]), (String::new(), (0, 0)));
     // Another scope from the same folder is not covered by either stamp.
     let (global, counts) = status(&env.repo, &["--no-project"]);
-    assert!(global.contains("[global]"), "{global}");
+    assert!(global.contains("[all projects]"), "{global}");
     assert_eq!(counts, (0, 1));
     let (other, counts) = status(&env.repo, &["-p", "other"]);
     assert!(other.contains("[other]") || other.is_empty(), "{other}");

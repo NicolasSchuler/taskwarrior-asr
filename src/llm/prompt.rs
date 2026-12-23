@@ -276,7 +276,12 @@ pub(super) fn meeting_prompt<'a>(
         }
     });
     // Only when set, as `workspace.language`.
-    if let Some(name) = &meeting_ctx.my_name {
+    if let Some(name) = meeting_ctx
+        .my_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
         envelope["meeting"]["my_name"] = json!(name);
     }
 

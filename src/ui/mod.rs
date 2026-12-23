@@ -386,7 +386,7 @@ pub mod style {
         paint(color, "1", text)
     }
 
-    /// Least important text (key hints, skipped items, finished steps): faint default foreground.
+    /// Least important decorative text (separators, finished steps, arrows): faint default foreground.
     pub fn dim(color: bool, text: &str) -> String {
         paint(color, "2", text)
     }

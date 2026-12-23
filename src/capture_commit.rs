@@ -335,11 +335,11 @@ impl CaptureCommitFailure {
         }
         match &self.remainder {
             SavedRemainder::Saved(path) => line.push_str(&format!(
-                "; saved for `taskvoice retry` at {}",
+                "; saved for `taskvoice inbox` at {}",
                 path.display()
             )),
             SavedRemainder::SaveFailed(err) => line.push_str(&format!(
-                "; could NOT be saved for `taskvoice retry` ({})",
+                "; could NOT be saved for `taskvoice inbox` ({})",
                 err.kind()
             )),
             SavedRemainder::NotRequested => {}
@@ -1239,7 +1239,7 @@ mod tests {
         assert_eq!(
             failure.log_summary(),
             format!(
-                "commit_partial: 1 of 3 item(s) committed; Taskwarrior refused item 2 of 3; saved for `taskvoice retry` at {}",
+                "commit_partial: 1 of 3 item(s) committed; Taskwarrior refused item 2 of 3; saved for `taskvoice inbox` at {}",
                 saved.display()
             )
         );

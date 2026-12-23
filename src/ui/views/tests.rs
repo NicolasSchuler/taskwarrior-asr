@@ -1615,6 +1615,7 @@ fn a_failed_sorting_keeps_every_answer_in_view_at_any_width() {
         ],
         can_ask_again: true,
         input: CaptureInput::Microphone,
+        leaving: LeavingReview::Discards,
     };
     for width in [30, 40, 60, 80, 120] {
         let frame =
@@ -2718,4 +2719,163 @@ fn today_colours_only_overdue_and_active_tasks() {
         ],
         "{lines:#?}"
     );
+}
+
+#[test]
+fn review_audit_ui_edge_cases() {
+    // 1. Thinking frame redacts API-key-like model names.
+    let key = concat!("sk", "-proj-SECRETKEY0123456789abcdefghij");
+    let frame = render_thinking_frame(
+        Progress::start(key),
+        Some("what is due?"),
+        "paper",
+        RenderEnv::plain(80),
+    )
+    .join("\n");
+    assert!(!frame.contains(key), "{frame}");
+    assert!(frame.contains(crate::config::HIDDEN_MODEL), "{frame}");
+
+    // 2. Colored silence countdown does not paint "Stopping" amber (only leading "⚠ " is amber).
+    let meter = WaveformMeter::new(16);
+    let silence = render_recording_frame(
+        &meter,
+        &RecordingStatus {
+            elapsed: Duration::from_secs(5),
+            paused: false,
+            microphone: "Mic",
+            stream_warning: None,
+            confirm_discard: false,
+            stopping_in_secs: Some(2),
+            then: AfterRecording::Review,
+        },
+        None,
+        RenderEnv {
+            color: true,
+            ..RenderEnv::plain(80)
+        },
+    );
+    let bottom = silence.last().unwrap();
+    assert!(bottom.contains("Stopping in 2s"), "{bottom:?}");
+    assert!(!bottom.contains("\x1b[33m"), "{bottom:?}");
+
+    // 3. Narrow Today sweep (20..=80) with active task & long ID/date never exceeds width and
+    // emits no trailing colored spaces.
+    let now = wednesday(10, 0);
+    let mut active = due_task(12345, at((2026, 12, 10), (9, 0, 0)));
+    active.start = Some(stored(wednesday(8, 0)));
+    active.project = Some("very.long.project".into());
+    active.priority = Some("H".into());
+    let tasks = [active, stale_task(99999)];
+    for width in 20..=80 {
+        let env = RenderEnv {
+            color: true,
+            ..plain_at(now, width)
+        };
+        let lines = render_today_selection(
+            &TodayView {
+                show_project: true,
+                ..today_view(&tasks, 0)
+            },
+            env,
+        )
+        .lines;
+        for row in &lines[..lines.len() - 1] {
+            assert!(
+                display_width(&strip_ansi(row)) <= width,
+                "width {width}: {row:?}"
+            );
+            assert!(!strip_ansi(row).ends_with(' '), "width {width}: {row:?}");
+        }
+    }
+
+    // 4. Empty Triage never shows "1 of 0".
+    let empty_triage = render_triage_frame(&triage_view(&[], 0, None), RenderEnv::plain(80));
+    assert!(
+        !empty_triage.join("\n").contains("1 of 0"),
+        "{empty_triage:#?}"
+    );
+
+    // 5. Unstructured failure screen for an inbox capture omits `[s]` and shows `[Esc] leave`.
+    let inbox_words = UnstructuredWords {
+        transcript: "remember to email Ana",
+        problem: "The language model is not reachable.",
+        details: &[],
+        can_ask_again: true,
+        input: CaptureInput::Text,
+        leaving: LeavingReview::KeepsInInbox,
+    };
+    let inbox_frame =
+        render_unstructured_choice_frame(&inbox_words, Some("paper"), false, RenderEnv::plain(80))
+            .join("\n");
+    assert!(
+        !inbox_frame.contains("[s] keep in the inbox"),
+        "{inbox_frame}"
+    );
+    assert!(inbox_frame.contains("[Esc] leave"), "{inbox_frame}");
+
+    // 6. Edit receipt shows cleared fields & removed tags from UndoEffect and formats newly-set
+    // due/priority without `no ... →`.
+    let env = RenderEnv {
+        now: Local.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap(),
+        ..RenderEnv::plain(usize::MAX)
+    };
+    let cleared = CommittedItem {
+        kind: CommittedKind::Update,
+        id: Some(5),
+        uuid: Some("55555555-5555-4555-8555-555555555555".into()),
+        description: "Send draft".into(),
+        project: None,
+        due: None,
+        wait: None,
+        priority: None,
+        tags: Vec::new(),
+        annotation: None,
+        warning: None,
+        prior_state: Some(PriorTaskState {
+            description: "Send draft".into(),
+            project: Some("thesis".into()),
+            due: None,
+            wait: None,
+            priority: None,
+            tags: vec!["old".into()],
+            was_active: false,
+        }),
+        undo: Some(crate::history::UndoEffect::fixture_cleared(
+            crate::domain::Field::Project,
+            "thesis",
+            Some("old"),
+        )),
+    };
+    let receipt = render_permanent_receipt(&[cleared], "finding", false, env);
+    assert!(receipt.contains("proj:thesis → no project"), "{receipt}");
+    assert!(receipt.contains("−#old"), "{receipt}");
+
+    let newly_set = CommittedItem {
+        kind: CommittedKind::Update,
+        id: Some(6),
+        uuid: Some("66666666-6666-4666-8666-666666666666".into()),
+        description: "Send draft".into(),
+        project: None,
+        due: Some("2026-12-30".into()),
+        wait: None,
+        priority: Some(Priority::H),
+        tags: Vec::new(),
+        annotation: None,
+        warning: None,
+        prior_state: Some(PriorTaskState {
+            description: "Send draft".into(),
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: Vec::new(),
+            was_active: false,
+        }),
+        undo: None,
+    };
+    let receipt = render_permanent_receipt(&[newly_set], "finding", false, env);
+    assert!(receipt.contains("due:Wed Dec 30 · in 7d"), "{receipt}");
+    assert!(receipt.contains("P:H"), "{receipt}");
+    assert!(!receipt.contains("no due"), "{receipt}");
+    assert!(!receipt.contains("no priority"), "{receipt}");
 }

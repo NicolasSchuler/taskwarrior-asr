@@ -70,6 +70,8 @@ pub(super) struct SummaryOptions<'a> {
     pub log_summary: bool,
     pub recommit: bool,
     pub save_on_cancel: bool,
+    /// Set when regenerating only one section (`meeting reprocess --section`).
+    pub section: Option<NoteSection>,
 }
 
 /// What `analyze` resolved: the workspace for Review, and why the model produced no summary.
@@ -84,6 +86,8 @@ struct Reviewing<'a> {
     workspace: &'a PrefetchedWorkspace,
     /// The meeting note, named in each task's provenance annotation.
     md_path: &'a Path,
+    /// Reprocessing with `--recommit`, so leaving Review reminds of that flag too.
+    recommit: bool,
 }
 
 /// How Review of a meeting's tasks ended.
@@ -221,8 +225,12 @@ impl SummaryRun<'_> {
                             session.save(record)?;
                         }
                         if !mode.json {
+                            let section_flag = options
+                                .section
+                                .map(|section| format!(" --section {}", section.name()))
+                                .unwrap_or_default();
                             let stopped = format!(
-                                "Stopped before the summary. The transcript is saved: `taskvoice meeting reprocess {}` goes on.",
+                                "Stopped before the summary. The transcript is saved: `taskvoice meeting reprocess {}{section_flag}` goes on.",
                                 record.id
                             );
                             eprintln!("{}", warning_row(&stopped, ui.color));
@@ -272,6 +280,7 @@ impl SummaryRun<'_> {
             no_tasks,
             recommit,
             save_on_cancel: _,
+            section: _,
         } = options;
         let Some(Analyzed {
             workspace,
@@ -338,6 +347,7 @@ impl SummaryRun<'_> {
                 proposed: proposed_items,
                 workspace: &workspace,
                 md_path: &md_path,
+                recommit,
             };
             match self.review_and_commit(renderer, guard, record, reviewing, &mut metrics)? {
                 Reviewed::Committed(batch) => {
@@ -409,6 +419,7 @@ impl SummaryRun<'_> {
             log_summary: false,
             recommit: false,
             save_on_cancel: false,
+            section: Some(section),
         };
         let Some((outcome, _workspace)) = self
             .summarize(renderer, guard, record, &options, &mut metrics)
@@ -555,6 +566,7 @@ impl SummaryRun<'_> {
             proposed,
             workspace,
             md_path,
+            recommit,
         } = reviewing;
         let md_label = md_path
             .file_name()
@@ -616,8 +628,13 @@ impl SummaryRun<'_> {
                 renderer.clear()?;
                 guard.restore();
                 if !mode.json {
+                    let recommit_flag = if recommit || record.skip_commit(false) {
+                        " --recommit"
+                    } else {
+                        ""
+                    };
                     let said = format!(
-                        "No tasks saved. The meeting note stays. `taskvoice meeting reprocess {}` \
+                        "No tasks saved. The meeting note stays. `taskvoice meeting reprocess {}{recommit_flag}` \
                          proposes its tasks again.",
                         record.id
                     );

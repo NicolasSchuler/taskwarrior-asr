@@ -1556,6 +1556,12 @@ impl Config {
                 bound: Bound::AtMost(MAX_HARVEST_CHARS),
             });
         }
+        if let Some(name) = self.meeting.my_name.take() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                self.meeting.my_name = Some(trimmed.to_string());
+            }
+        }
         raised
     }
 
@@ -4229,5 +4235,11 @@ mod tests {
         let resolved =
             asr.resolve_api_key_with(|k| (k == "MY_KEY").then(|| " sk-trimmed \n".into()));
         assert_eq!(resolved.as_deref(), Some("sk-trimmed"));
+
+        // Blank `meeting.my_name` normalizes to `None`.
+        let mut cfg = Config::default();
+        cfg.meeting.my_name = Some("   ".into());
+        cfg.normalize();
+        assert_eq!(cfg.meeting.my_name, None);
     }
 }

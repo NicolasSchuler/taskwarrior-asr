@@ -150,15 +150,14 @@ pub(crate) fn review_items_interactive(
         }
         let (mine, others) = owners::split_others(items, extras.my_name);
         items = mine;
-        let left_out = left_out_lines(extras.left_out)
-            .into_iter()
-            .filter(|_| !mode.json)
-            .chain(
+        if !mode.json {
+            let left_out = left_out_lines(extras.left_out).into_iter().chain(
                 others
                     .iter()
                     .map(|item| format!("Left out, for someone else: {}", item.description)),
             );
-        print_left_out(renderer, guard, left_out, ui)?;
+            print_left_out(renderer, guard, left_out, ui)?;
+        }
         if items.is_empty() {
             return Ok(ReviewDecision::Cancel);
         }

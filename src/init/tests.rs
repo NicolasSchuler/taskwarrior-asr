@@ -688,3 +688,64 @@ fn mistral_preset_disables_send_prompt() {
         .expect("Mistral preset");
     assert!(!mistral.send_prompt);
 }
+
+#[tokio::test]
+async fn backing_out_of_preset_or_summary_keeps_consistent_server_state() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+
+    // 1. Existing config with Mistral `send_prompt = false`: pick OpenAI preset, Esc back, then
+    // Keep — `send_prompt = false` must be preserved.
+    let mut initial = Config::default();
+    initial.asr.base_url = "https://api.mistral.ai/v1".into();
+    initial.asr.model = "voxtral-mini-latest".into();
+    initial.asr.send_prompt = false;
+    initial.llm.base_url = "http://10.0.0.5:8080/v1".into();
+    initial.llm.model = "my-llm".into();
+    initial.save_to_file(&config).unwrap();
+
+    let openai_asr = 2
+        + PRESETS
+            .iter()
+            .take_while(|p| p.label != "OpenAI")
+            .filter(|p| p.asr_model.is_some())
+            .count()
+        + 1;
+    // Update (y), Voice (1), Keep LLM (1), keep model (\n), keep key (\n), skip test (n),
+    // pick OpenAI ASR, Esc back to ASR menu, Keep ASR (1), keep model (\n), keep key (\n),
+    // skip test (n), save (\n).
+    let script = format!("y\n1\n1\n\n\nn\n{openai_asr}\n{ESC}1\n\n\nn\n\n");
+    let (result, out) = run_scripted(&config, &environment(&tmp, false), &script).await;
+    result.unwrap();
+    let saved = Config::load_from_file(&config).unwrap();
+    assert!(!saved.asr.send_prompt, "{out}");
+    assert_eq!(saved.asr.model, "voxtral-mini-latest");
+
+    // 2. Preset -> Esc -> Other resets abandoned preset model back to default.
+    let fresh = tmp.path().join("fresh.toml");
+    let openai_llm = PRESETS
+        .iter()
+        .take_while(|p| p.label != "OpenAI")
+        .filter(|p| p.llm_model.is_some())
+        .count()
+        + 1;
+    let other = LLM_OTHER + 1;
+    let script = format!("2\n{openai_llm}\n{ESC}{other}\nhttp://10.0.0.9:8080/v1\n\n\nn\n\n");
+    let (result, out) = run_scripted(&fresh, &environment(&tmp, false), &script).await;
+    result.unwrap();
+    let saved = Config::load_from_file(&fresh).unwrap();
+    assert_eq!(saved.llm.model, Config::default().llm.model, "{out}");
+    assert_eq!(saved.llm.reasoning_effort, None);
+
+    // 3. Failed test -> Skip -> Summary -> Esc back keeps the chosen server visible on re-entry.
+    let unreachable = tmp.path().join("unreachable.toml");
+    // Typed (2), Other, local unreachable address (skips key & tests automatically), model,
+    // test fails -> skip (2) -> Summary -> Esc back to test-failed -> save anyway (3) ->
+    // Summary -> save (\n).
+    let script = format!("2\n{LLM_OTHER}\nhttp://127.0.0.1:1/v1\ncustom-llm\n2\n{ESC}3\n\n");
+    let (result, out) = run_scripted(&unreachable, &environment(&tmp, false), &script).await;
+    result.unwrap();
+    let saved = Config::load_from_file(&unreachable).unwrap();
+    assert_eq!(saved.llm.base_url, "http://127.0.0.1:1/v1", "{out}");
+    assert_eq!(saved.llm.model, "custom-llm", "{out}");
+}

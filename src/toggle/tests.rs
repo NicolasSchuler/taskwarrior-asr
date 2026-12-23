@@ -2062,6 +2062,11 @@ async fn a_refused_new_task_waits_beside_the_queued_change() {
     let (notice, result) = harness.run().await;
     assert!(result.is_err());
     assert!(notice.title.contains("nothing saved"), "{}", notice.title);
+    assert!(
+        notice.body.contains("change waits") && notice.body.contains("taskvoice inbox"),
+        "{}",
+        notice.body
+    );
     let entry = only_entry(harness.state());
     assert_eq!(
         entry.items.unwrap()[0].kind,

@@ -196,7 +196,14 @@ impl AsrError {
             Self::Timeout { timeout_secs, .. } => {
                 format!("The speech server did not answer within {timeout_secs}s")
             }
+            Self::ConnectionFailed {
+                failure: ConnectFailure::InvalidAddress,
+                ..
+            } => "`asr.base_url` is not an http:// or https:// address".into(),
             Self::ConnectionFailed { .. } => "The speech server is not reachable".into(),
+            Self::HttpStatus { status: 429, .. } => {
+                "The speech server gets too many requests".into()
+            }
             Self::HttpStatus { status, .. } => {
                 format!("The speech server had an error (HTTP {status})")
             }

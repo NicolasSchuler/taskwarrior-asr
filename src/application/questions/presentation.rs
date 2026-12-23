@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
-use chrono::Local;
+use chrono::{DateTime, Local};
 
 use crate::qa::citations::{QaSource, SentSources, mark_line};
 use crate::qa::{AnswerEvent, QaAnswer, Retrieval};
 use crate::taskwarrior::format_due_pill;
-use crate::ui::views::{RenderEnv, Run, flow, plain, render_answer_header, render_answer_line};
+use crate::ui::views::{
+    MarkdownBlockState, RenderEnv, Run, flow, plain, render_answer_header, render_answer_line_in,
+};
 use crate::ui::{sanitize_display_text, style};
 
 /// Turns a streamed answer into terminal lines as each line completes, styled like
@@ -21,6 +23,7 @@ pub(crate) struct AnswerLines {
     partial: String,
     blank_lines: usize,
     started: bool,
+    markdown: MarkdownBlockState,
     /// What was sent with the question: references to anything else are marked `(unverified)`
     /// on each line, as in the whole answer.
     sent: Option<Arc<SentSources>>,
@@ -34,6 +37,7 @@ impl AnswerLines {
             partial: String::new(),
             blank_lines: 0,
             started: false,
+            markdown: MarkdownBlockState::default(),
             sent: None,
         }
     }
@@ -90,8 +94,12 @@ impl AnswerLines {
         out.extend(std::iter::repeat_n(String::new(), self.blank_lines));
         self.blank_lines = 0;
         match &self.sent {
-            Some(sent) => out.extend(render_answer_line(&mark_line(raw, sent), self.env)),
-            None => out.extend(render_answer_line(raw, self.env)),
+            Some(sent) => out.extend(render_answer_line_in(
+                &mark_line(raw, sent),
+                &mut self.markdown,
+                self.env,
+            )),
+            None => out.extend(render_answer_line_in(raw, &mut self.markdown, self.env)),
         }
     }
 }
@@ -124,7 +132,7 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, env: RenderEnv) -> V
             let lead = format!("  {reference}  ");
             let description = sanitize_display_text(&source.description);
             let description = Run::words(&description, plain).gap(0);
-            let facts = facts(source, full);
+            let facts = facts(source, full, env.now);
             if full {
                 out.extend(row(&lead, &[description], indent.len()));
                 let facts = Run::words(&facts, style::muted).gap(0);
@@ -181,7 +189,7 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, env: RenderEnv) -> V
 }
 
 /// A source's kind and dates; `full` adds its project and UUID.
-fn facts(source: &QaSource, full: bool) -> String {
+fn facts(source: &QaSource, full: bool, now: DateTime<Local>) -> String {
     let day = |date: &Option<String>| {
         date.as_deref()
             .map(|d| d.get(..10).unwrap_or(d).to_string())
@@ -194,7 +202,7 @@ fn facts(source: &QaSource, full: bool) -> String {
         },
     }];
     if let Some(due) = &source.due {
-        let due = format_due_pill(due, Local::now());
+        let due = format_due_pill(due, now);
         parts.push(format!("due:{}", sanitize_display_text(&due)));
     }
     if full {

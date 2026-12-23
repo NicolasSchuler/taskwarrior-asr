@@ -164,10 +164,12 @@ pub(super) fn form_rows(
             if let Some(error) = &form.error {
                 // The error says what may be typed, so the hint gives way to it.
                 let lead = format!("{}{} ", " ".repeat(indent), style::amber(color, "✗"));
-                let runs = [Run::words(error, style::muted).gap(0)];
+                let error = sanitize_display_text(error);
+                let runs = [Run::words(&error, style::muted).gap(0)];
                 rows.extend(flow(&lead, &runs, indent + 2, width, color));
             } else if !form.hint.is_empty() {
-                let runs = [Run::words(&form.hint, style::muted).gap(0)];
+                let hint = sanitize_display_text(&form.hint);
+                let runs = [Run::words(&hint, style::muted).gap(0)];
                 rows.extend(flow(&" ".repeat(indent), &runs, indent, width, color));
             }
             fields.push(start..rows.len());

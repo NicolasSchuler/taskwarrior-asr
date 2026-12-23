@@ -38,6 +38,17 @@ impl<'a> CardKeys<'a> {
     }
 }
 
+/// Whether the Review batch can currently be saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitState {
+    /// At least one active item and the whole batch validates.
+    Ready,
+    /// Every item is skipped; bring one back with Space or leave.
+    AllSkipped,
+    /// At least one active item cannot be planned yet.
+    Invalid,
+}
+
 /// The key bar beneath the cards: Enter (when the items can be saved) and Esc always, `?`
 /// whenever it fits beside them (from [`HELP_KEPT_FROM`] columns), then the most important keys
 /// that apply to the selected card. The keys for the transcript, the commands and the editor are
@@ -45,7 +56,7 @@ impl<'a> CardKeys<'a> {
 pub(super) fn review_key_bar(
     cards: &[CardView<'_>],
     state: &ReviewViewState,
-    can_commit: bool,
+    commit_state: CommitState,
     width: usize,
     color: bool,
 ) -> String {
@@ -53,7 +64,7 @@ pub(super) fn review_key_bar(
     let active = cards.iter().filter(|card| !card.skipped).count();
     let keys = CardKeys::of(cards.get(state.selected));
     let mut hints = Vec::new();
-    if can_commit {
+    if commit_state == CommitState::Ready {
         let commit = if multi && active < cards.len() {
             format!("[Enter] save {active} of {}", cards.len())
         } else {
@@ -63,13 +74,20 @@ pub(super) fn review_key_bar(
     }
     if multi {
         hints.push(KeyHint::new("[↑/↓] select", 5));
+    }
+    if multi || keys.skipped {
+        let priority = if commit_state == CommitState::AllSkipped && keys.skipped {
+            ESSENTIAL
+        } else {
+            2
+        };
         hints.push(KeyHint::new(
             if keys.skipped {
                 "[Space] bring back"
             } else {
                 "[Space] skip"
             },
-            2,
+            priority,
         ));
     }
     if keys.fields {
@@ -97,7 +115,7 @@ pub(super) fn review_key_bar(
         hints.push(KeyHint::new("[t] type", 8));
     }
     // An item that cannot be saved may need a value only the editor reaches.
-    if !can_commit {
+    if commit_state == CommitState::Invalid {
         hints.push(KeyHint::new("[E] editor", ESSENTIAL));
     }
     if state.allow_rerecord {
@@ -152,6 +170,8 @@ pub fn render_review_help(
         moving.push(("↑/↓ or k/j", "Select an item"));
         moving.push(("g/G", "First or last item"));
         moving.push(("Space", "Skip, or bring back"));
+    } else if keys.skipped {
+        moving.push(("Space", "Bring back"));
     }
 
     let mut change = Vec::new();

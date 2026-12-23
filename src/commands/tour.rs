@@ -12,7 +12,7 @@
 
 use super::run_undo_flow;
 use crate::application::commit::CaptureSource;
-use crate::application::retry::run_saved_items_flow;
+use crate::application::retry::{SavedReviewExtras, run_saved_items_flow};
 use crate::application::{CaptureOutput, CaptureRequest, FlowOutcome};
 use crate::cli::UndoArgs;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem};
@@ -267,7 +267,13 @@ pub(crate) fn run_tour(
         items: proposals(),
         transcript: Some(TRANSCRIPT.to_string()),
     };
-    let outcome = run_saved_items_flow(request, output, saved, CaptureSource::Voice, None, None)?;
+    let outcome = run_saved_items_flow(
+        request,
+        output,
+        saved,
+        CaptureSource::Voice,
+        SavedReviewExtras::default(),
+    )?;
     if outcome == FlowOutcome::Committed && !termination_requested() {
         if ask_to_undo(ui)? {
             run_undo_flow(request, output, &UndoArgs::default())?;

@@ -2,7 +2,7 @@
 
 use super::hints::{ESSENTIAL, KeyHint, render_key_hints};
 use super::lists::view_title;
-use super::markdown::render_answer_line;
+use super::markdown::{MarkdownBlockState, render_answer_line_in};
 use super::text::{Run, display_width, fit_width, flow, spinner_glyph};
 use super::{Progress, RenderEnv};
 use crate::ui::{sanitize_display_text, style};
@@ -28,7 +28,7 @@ pub fn render_thinking_frame(
     } = env;
     let spin = style::cyan(color, spinner_glyph(tick, animations));
     let secs = format!("{:.1}s", elapsed.as_secs_f64());
-    let safe_model = sanitize_display_text(model);
+    let safe_model = sanitize_display_text(crate::config::shown_model(model));
     let safe_scope = sanitize_display_text(scope);
     let room = width.saturating_sub(2);
     let question = question.map(|question| {
@@ -63,14 +63,15 @@ pub fn render_thinking_frame(
 }
 
 /// A whole `taskvoice ask` answer: under a header when `env` has colour, its lines as
-/// [`render_answer_line`] draws them.
+/// [`render_answer_line_in`] draws them.
 pub fn render_markdown_answer(markdown: &str, scope: &str, env: RenderEnv) -> String {
     let mut out = Vec::new();
     if env.color {
         out.extend([render_answer_header(scope, env), String::new()]);
     }
+    let mut state = MarkdownBlockState::default();
     for line in markdown.trim().lines() {
-        out.extend(render_answer_line(line, env));
+        out.extend(render_answer_line_in(line, &mut state, env));
     }
     out.join("\n")
 }

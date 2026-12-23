@@ -75,6 +75,7 @@ impl LlmClient {
             },
             |reply, attempt| parse_and_validate_meeting_analysis_opt(reply, &ctx.default_due_time,
                 meeting_ctx.title_hint.as_deref(), Some(&prompt.targets), attempt),
+            |first, repaired| !first.items.is_empty() && repaired.items.is_empty(),
             |err| format!(
                 "Your previous JSON output failed validation: {err}\n\
                  Return ONLY a valid JSON object matching the meeting schema (`title`, `summary`, `key_decisions`, `discussion_topics`, `open_questions`, `items`) with valid ISO dates (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS` or `null`) and targets ONLY from workspace.open_tasks."
@@ -127,6 +128,7 @@ impl LlmClient {
                     shape: Some(ReplyShape::MeetingSegment),
                 },
                 |reply, _| validate_map_segment_reply(reply),
+                |_, _| false,
                 |err| format!(
                     "Your segment summary failed JSON validation: {err}\nReturn ONLY a valid JSON object with `segment_summary`, `key_decisions`, `discussion_topics`, `open_questions`, and `candidate_actions`."
                 ),

@@ -13,7 +13,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 | Complete commands with <kbd>Tab</kbd> and read man pages | [Tab completion and man pages](#tab-completion-and-man-pages) |
 | Change what appears on my desktop | [Notifications](#desktop-notifications) |
 
-`taskvoice install` lists what it can set up. `taskvoice install TARGET` prints one setup, such as `kitty` or `shell`, for you to add. Only `kitty` and the [coding agents](coding-agents.md#connect-your-agent) can write it for you, with `--apply`.
+`taskvoice install` lists what it can set up. `taskvoice install TARGET` prints one setup, such as `kitty` or `shell`, for you to add. Only `kitty`, `skill` and the [coding agents](coding-agents.md#connect-your-agent) (except `zed`, which prints its settings entry) can write it for you, with `--apply`.
 
 ## Global hotkey
 

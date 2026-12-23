@@ -1444,10 +1444,12 @@ async fn run_structure_and_review(
             problem: &problem,
             details: &details,
             can_ask_again: !nothing_to_save,
+            leaving: source.leaving(),
             input,
         };
         match ask_about_unstructured_words(renderer, &words, repo_badge.as_deref(), mode, ui)? {
             UnstructuredChoice::TryAgain => {
+                cancel.clear_notice();
                 started = Instant::now();
                 // Drawn at once, so the key is seen to work also when the server fails at once.
                 let frame = render_structuring_frame(
@@ -1512,7 +1514,9 @@ async fn run_structure_and_review(
                 });
             }
             if mode.yes && !allow_fallback {
-                print_left_out(renderer, guard, left_out_lines(&left_out), ui)?;
+                if !mode.json {
+                    print_left_out(renderer, guard, left_out_lines(&left_out), ui)?;
+                }
                 return Ok(StructureStep::ModelUnavailable(error));
             }
             let notice = if asked {
@@ -1602,7 +1606,7 @@ enum UnstructuredChoice {
 }
 
 /// Ask what to do with words the language model could not structure: on a terminal one key
-/// (r, Enter, s, Esc/q), with `--plain` a line (`r`, empty, `s` or `d`).
+/// (r, Enter, s, Esc/q), with `--plain` a line (`r`, empty, `s` or `d`/`l`).
 fn ask_about_unstructured_words(
     renderer: &mut InlineRenderer,
     words: &UnstructuredWords<'_>,
@@ -1610,38 +1614,69 @@ fn ask_about_unstructured_words(
     mode: OutputMode,
     ui: UiContext,
 ) -> anyhow::Result<UnstructuredChoice> {
+    let in_inbox = words.leaving == crate::ui::views::LeavingReview::KeepsInInbox;
+    let can_save_for_later = words.can_ask_again && !in_inbox;
     if mode.plain || !ui.is_tty {
         let _ = renderer.clear();
         let problem = format!("{} {}", words.problem, words.details.join(" "));
         eprintln!("{}", wrap_for_stderr(&sanitize_display_text(&problem), 0));
-        eprint!(
-            "{}",
-            match words.can_ask_again {
-                true =>
-                    "[r] try again, [Enter] review them as one task, [s] keep them in the inbox, [d] discard: ",
-                false => "[Enter] review them as one task, [d] discard: ",
+        let prompt = match (words.can_ask_again, in_inbox) {
+            (true, false) => {
+                "[r] try again, [Enter] review them as one task, [s] keep them in the inbox, [d] discard: "
             }
-        );
-        let _ = io::Write::flush(&mut io::stderr());
-        let Ok(line) = read_prompt_line() else {
-            return Ok(UnstructuredChoice::SaveForLater);
+            (true, true) => {
+                "[r] try again, [Enter] review them as one task, [l] leave in the inbox: "
+            }
+            (false, false) => "[Enter] review them as one task, [d] discard: ",
+            (false, true) => "[Enter] review them as one task, [l] leave in the inbox: ",
         };
-        eprintln!();
-        if line.is_empty() || termination_requested() {
-            return Ok(UnstructuredChoice::SaveForLater);
+        loop {
+            eprint!("{prompt}");
+            let _ = io::Write::flush(&mut io::stderr());
+            let Ok(line) = read_prompt_line() else {
+                return Ok(if in_inbox {
+                    UnstructuredChoice::Discard
+                } else {
+                    UnstructuredChoice::SaveForLater
+                });
+            };
+            if line.is_empty() || termination_requested() {
+                if line.is_empty() {
+                    eprintln!();
+                }
+                return Ok(if in_inbox {
+                    UnstructuredChoice::Discard
+                } else {
+                    UnstructuredChoice::SaveForLater
+                });
+            }
+            match line.trim().to_ascii_lowercase().as_str() {
+                "r" | "retry" if words.can_ask_again => return Ok(UnstructuredChoice::TryAgain),
+                "" | "y" | "yes" => return Ok(UnstructuredChoice::ReviewAsOneTask),
+                "s" | "save" | "inbox" if can_save_for_later => {
+                    return Ok(UnstructuredChoice::SaveForLater);
+                }
+                "d" | "discard" | "n" | "no" | "l" | "leave" | "q" => {
+                    return Ok(UnstructuredChoice::Discard);
+                }
+                _ => {
+                    let choices = match (words.can_ask_again, in_inbox) {
+                        (true, false) => "Answer r, Enter, s or d.",
+                        (true, true) => "Answer r, Enter or l.",
+                        (false, false) => "Answer Enter or d.",
+                        (false, true) => "Answer Enter or l.",
+                    };
+                    eprintln!("{choices}");
+                }
+            }
         }
-        return Ok(match line.trim().to_ascii_lowercase().as_str() {
-            "r" | "retry" => UnstructuredChoice::TryAgain,
-            "" | "y" | "yes" => UnstructuredChoice::ReviewAsOneTask,
-            "d" | "discard" | "n" | "no" => UnstructuredChoice::Discard,
-            _ => UnstructuredChoice::SaveForLater,
-        });
     }
     // Keys pressed while the words were being structured must not answer the question.
     drain_pending_key_events(ui);
     let mut rendered = false;
     let mut asks_to_discard = false;
     let mut last_cancel = LastCancelKey::default();
+    let confirm_discard = words.can_ask_again && !in_inbox;
     loop {
         if termination_requested() {
             return Ok(UnstructuredChoice::SaveForLater);
@@ -1666,9 +1701,10 @@ fn ask_about_unstructured_words(
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 // Words the screen says are kept go only after a question; there is nothing to
-                // lose where the model found no task in them.
+                // lose where the model found no task in them or the capture already stays in the
+                // inbox.
                 let since = last_cancel.since_previous(is_discard_key(&key), Instant::now());
-                match discard_key(&key, asks_to_discard, words.can_ask_again, since) {
+                match discard_key(&key, asks_to_discard, confirm_discard, since) {
                     DiscardKey::Discard => return Ok(UnstructuredChoice::Discard),
                     answer @ (DiscardKey::Ask | DiscardKey::Keep) => {
                         asks_to_discard = answer == DiscardKey::Ask;
@@ -1686,7 +1722,7 @@ fn ask_about_unstructured_words(
                         return Ok(UnstructuredChoice::TryAgain);
                     }
                     KeyCode::Enter => return Ok(UnstructuredChoice::ReviewAsOneTask),
-                    KeyCode::Char('s' | 'S') if words.can_ask_again => {
+                    KeyCode::Char('s' | 'S') if can_save_for_later => {
                         return Ok(UnstructuredChoice::SaveForLater);
                     }
                     _ => {}

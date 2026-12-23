@@ -2883,7 +2883,7 @@ async fn metrics_match_native_calls_for_automatic_capture_items_retry_and_ask() 
             let timing = String::from_utf8_lossy(&out.stderr);
             assert!(
                 timing.contains("snapshot ")
-                    && timing.contains("llm ")
+                    && timing.contains("model ")
                     && timing.contains("2 task calls"),
                 "{timing}"
             );
@@ -3715,4 +3715,88 @@ async fn phone_recordings_are_imported_once_and_the_folder_is_left_alone() {
     )
     .unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn yes_json_keeps_stderr_quiet_for_left_out_and_other_owners() {
+    if !task_installed() {
+        return;
+    }
+    // 1. `text --yes --json` with a left-out delete request keeps stderr free of left-out prose.
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": r#"{"items":[
+                        {"kind":"todo","description":"Send draft"},
+                        {"kind":"delete","target":"1","description":"remove old task"}
+                    ]}"#
+                }
+            }]
+        })))
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(&format!("{}/v1", llm.uri()), &format!("{}/v1", llm.uri()));
+    let out = env
+        .cmd()
+        .args([
+            "--yes",
+            "--json",
+            "--no-notify",
+            "text",
+            "send draft and delete 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.trim().is_empty(), "stderr was not quiet: {stderr:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["items"].as_array().unwrap().len(), 1);
+
+    // 2. `meeting --yes --json` with `meeting.my_name` skips another owner's task silently on stderr.
+    let meeting_llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": r#"{"title":"Sync","summary":"Short sync.","key_decisions":[],"discussion_topics":[],"open_questions":[],"items":[
+                        {"kind":"todo","description":"[Nicolas] Send draft"},
+                        {"kind":"todo","description":"[Ana] Check split"}
+                    ]}"#
+                }
+            }]
+        })))
+        .mount(&meeting_llm)
+        .await;
+    let menv = IsolatedEnv::new(
+        &format!("{}/v1", meeting_llm.uri()),
+        &format!("{}/v1", meeting_llm.uri()),
+    );
+    let mut cfg = fs::read_to_string(&menv.config_path).unwrap();
+    cfg.push_str("\n[meeting]\nmy_name = \"Nicolas\"\n");
+    fs::write(&menv.config_path, cfg).unwrap();
+    let transcript = menv._tmp.path().join("meeting.txt");
+    fs::write(
+        &transcript,
+        "Nicolas will send draft. Ana will check split.\n",
+    )
+    .unwrap();
+    let out = menv
+        .cmd()
+        .args(["--yes", "--json", "--no-notify", "meeting", "--transcript"])
+        .arg(&transcript)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.trim().is_empty(), "stderr was not quiet: {stderr:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result["committed_batch"]["items"].as_array().unwrap().len(),
+        1
+    );
 }

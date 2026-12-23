@@ -167,6 +167,7 @@ pub fn render_key_hints(hints: &[KeyHint], width: usize, color: bool) -> String 
                     style::muted(color, what)
                 )
             }
+            None if part.starts_with('[') && part.ends_with(']') => style::white_bold(color, part),
             None => style::muted(color, part),
         })
         .collect();
@@ -186,15 +187,15 @@ pub(super) fn first_fitting<'a>(variants: &[&'a str], width: usize) -> &'a str {
         .unwrap_or_else(|| variants.last().copied().unwrap_or_default())
 }
 
-/// A question that replaces a key-hint bar after a first cancel key: the first of `variants`
-/// (longest first, each starting with `⚠ `) that fits `width` columns, indented like the hints,
-/// with a yellow mark and the question in bold.
+/// A notice that replaces a key-hint bar (such as a discard question after a first cancel key,
+/// or a silence countdown): the first of `variants` (longest first) that fits `width` columns,
+/// indented like the hints. A leading `⚠ ` is painted amber and the rest bold.
 pub fn fit_notice(variants: &[&str], width: usize, color: bool) -> String {
     let notice = first_fitting(variants, width);
-    match notice.split_once(' ') {
-        Some((mark, question)) => format!(
+    match notice.strip_prefix("⚠ ") {
+        Some(question) => format!(
             "{HINT_INDENT}{} {}",
-            style::amber(color, mark),
+            style::amber(color, "⚠"),
             style::white_bold(color, question)
         ),
         None => format!("{HINT_INDENT}{}", style::white_bold(color, notice)),

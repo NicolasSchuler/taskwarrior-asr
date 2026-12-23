@@ -1637,3 +1637,89 @@ async fn an_empty_reply_means_there_is_nothing_to_save() {
         "{outcome:?}"
     );
 }
+
+/// A repair that drops everything (`items: []`) must not discard the valid items from the first
+/// reply.
+#[tokio::test]
+async fn an_empty_repair_preserves_valid_items_from_the_first_reply() {
+    let server = MockServer::start().await;
+    for reply in [
+        r#"{"items":[{"kind":"todo","description":"Book the room"},{"kind":"done"}]}"#,
+        r#"{"items":[]}"#,
+    ] {
+        Mock::given(method("POST"))
+            .respond_with(chat_reply(reply))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let outcome = fast_llm_client(&server)
+        .structure_with_fallback("book the room", &WorkspaceSnapshot::default())
+        .await;
+    let StructureOutcome::Structured {
+        items, left_out, ..
+    } = outcome
+    else {
+        panic!("the valid item from the first reply must survive: {outcome:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].description, "Book the room");
+    assert_eq!(left_out.len(), 1);
+}
+
+/// `{"items": null}` is malformed JSON, not "nothing to save", so it triggers repair; and a new
+/// task carrying a bogus `target` is classified as an invalid value rather than a missing task.
+#[tokio::test]
+async fn null_items_triggers_repair_and_target_on_todo_is_invalid_value() {
+    let server = MockServer::start().await;
+    for reply in [
+        r#"{"items":null}"#,
+        r#"{"items":[{"kind":"todo","description":"Send draft"}]}"#,
+    ] {
+        Mock::given(method("POST"))
+            .respond_with(chat_reply(reply))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let outcome = fast_llm_client(&server)
+        .structure_with_fallback("send draft", &WorkspaceSnapshot::default())
+        .await;
+    let StructureOutcome::Structured {
+        items, repaired, ..
+    } = outcome
+    else {
+        panic!("expected repair after null items: {outcome:?}");
+    };
+    assert!(repaired);
+    assert_eq!(items[0].description, "Send draft");
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(chat_reply(
+            r#"{"items":[
+                {"kind":"todo","description":"Keep this"},
+                {"kind":"todo","target":"none","description":"Send draft"}
+            ]}"#,
+        ))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let outcome = fast_llm_client(&server)
+        .structure_with_fallback("keep this and send draft", &WorkspaceSnapshot::default())
+        .await;
+    let StructureOutcome::Structured {
+        items, left_out, ..
+    } = outcome
+    else {
+        panic!("expected valid item kept alongside left_out: {outcome:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(left_out.len(), 1);
+    assert_eq!(
+        left_out[0].reason,
+        crate::domain::LeftOutReason::InvalidValue
+    );
+}

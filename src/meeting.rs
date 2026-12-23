@@ -210,6 +210,7 @@ async fn run_meeting_capture_flow(
         log_summary: args.log_summary,
         recommit: false,
         save_on_cancel: true,
+        section: None,
     };
     SummaryRun {
         request,
@@ -384,7 +385,7 @@ impl Transcribing<'_> {
         if cancelled {
             renderer.clear()?;
             guard.restore();
-            if !mode.json && !mode.plain {
+            if !mode.json {
                 eprintln!("{}", stopped_transcribing(&record.id, ui));
             }
             return Ok(Transcript::Ended);
@@ -545,7 +546,9 @@ impl Transcribing<'_> {
                     renderer.clear()?;
                     guard.restore();
                     session.save(record)?;
-                    eprintln!("{}", stopped_transcribing(&record.id, ui));
+                    if !mode.json {
+                        eprintln!("{}", stopped_transcribing(&record.id, ui));
+                    }
                     return Ok(Transcript::Ended);
                 }
 
@@ -745,6 +748,9 @@ async fn run_meeting_reprocess(
         if cancelled {
             renderer.clear()?;
             guard.restore();
+            if !mode.json {
+                eprintln!("{}", stopped_transcribing(&record.id, ui));
+            }
             return Ok(());
         }
         metrics.ms.asr = Some(asr_t0.elapsed().as_millis() as u64);
@@ -780,6 +786,7 @@ async fn run_meeting_reprocess(
         log_summary: args.log_summary,
         recommit: args.recommit,
         save_on_cancel: has_pending_chunks,
+        section: None,
     };
     SummaryRun {
         request,

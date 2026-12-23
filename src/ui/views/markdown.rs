@@ -22,11 +22,30 @@ enum Text {
     Document,
 }
 
+/// Tracks multi-line block state (currently fenced code blocks) across calls to
+/// [`render_answer_line_in`] so streamed answers and whole documents render identically.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MarkdownBlockState {
+    fence: Option<(char, usize)>,
+}
+
 /// One line of a `taskvoice ask` answer as terminal rows, sanitized, so an answer can be shown
 /// line by line as it arrives. Without colour the Markdown stays as written and only breaks
 /// between words.
+#[cfg(test)]
 pub(crate) fn render_answer_line(line: &str, env: RenderEnv) -> Vec<String> {
-    render_line(line, Text::Answer, env)
+    render_answer_line_in(line, &mut MarkdownBlockState::default(), env)
+}
+
+/// One line of a `taskvoice ask` answer as terminal rows, sanitized, keeping fenced code block
+/// state across lines so streamed answers and whole answers render identically. Without colour
+/// the Markdown stays as written and only breaks between words.
+pub(crate) fn render_answer_line_in(
+    line: &str,
+    state: &mut MarkdownBlockState,
+    env: RenderEnv,
+) -> Vec<String> {
+    render_line_in(line, Text::Answer, state, env)
 }
 
 /// A Markdown document of taskvoice as its command prints it, with the last line break: laid out
@@ -43,27 +62,34 @@ pub(crate) fn printed_document(markdown: &str, ui: UiContext) -> String {
     text
 }
 
-/// A Markdown document for a terminal: its first heading becomes the title row that
-/// every view starts with (`◆ Stand-up …`), the others stand right above their text.
+/// A Markdown document for a terminal: with colour, its first heading becomes the title row that
+/// every view starts with (`◆ Stand-up …`) and other headings stand right above their text;
+/// without colour (`NO_COLOR`), the Markdown marks and spacing stay as written, only wrapped.
 fn render_document(markdown: &str, env: RenderEnv) -> String {
     let RenderEnv { width, color, .. } = env;
     let mut out: Vec<String> = Vec::new();
+    let mut state = MarkdownBlockState::default();
     let mut under_heading = false;
     for line in markdown.trim().lines() {
+        if state.fence.is_some() {
+            under_heading = false;
+            out.extend(render_line_in(line, Text::Document, &mut state, env));
+            continue;
+        }
         if line.trim().is_empty() {
             if !under_heading {
                 out.push(String::new());
             }
             continue;
         }
-        under_heading = !out.is_empty() && heading(line.trim_start()).is_some();
+        under_heading = color && !out.is_empty() && heading(line.trim_start()).is_some();
         match line.strip_prefix("# ") {
-            Some(title) if out.is_empty() => {
+            Some(title) if color && out.is_empty() => {
                 let lead = Lead::new(format!("{} ", style::cyan(color, "◆")), 2);
                 let title = [Span::new(&sanitize_display_text(title), style::white_bold)];
                 out.extend(laid_out(&lead, &title, width, color));
             }
-            _ => out.extend(render_line(line, Text::Document, env)),
+            _ => out.extend(render_line_in(line, Text::Document, &mut state, env)),
         }
     }
     out.join("\n")
@@ -103,18 +129,63 @@ impl Span {
     }
 }
 
-fn render_line(line: &str, kind: Text, env: RenderEnv) -> Vec<String> {
+/// Recognise an opening fenced code block delimiter (three or more `` ` `` or `~`).
+/// Backtick info strings may not contain another backtick (CommonMark).
+fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed[len..];
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+/// Recognise a closing fence matching `(ch, min_len)`.
+fn is_closing_fence(trimmed: &str, (ch, min_len): (char, usize)) -> bool {
+    let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+    len >= min_len && trimmed[len..].trim().is_empty()
+}
+
+fn render_line_in(
+    line: &str,
+    kind: Text,
+    state: &mut MarkdownBlockState,
+    env: RenderEnv,
+) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
     let clean = sanitize_display_text(line);
     let line = clean.trim_end();
     let text = line.trim_start();
-    let depth = line.len() - text.len();
+    let indent_bytes = line.len() - text.len();
+    let depth = line[..indent_bytes].width();
+
+    if let Some(open) = state.fence {
+        if is_closing_fence(text, open) {
+            state.fence = None;
+            return vec![style::dim(color, line)];
+        }
+        // Inside a fenced code block: preserve code verbatim without Markdown parsing or
+        // backslash stripping.
+        return vec![line.to_string()];
+    }
+    if let Some(open) = opening_fence(text) {
+        state.fence = Some(open);
+        return vec![style::dim(color, line)];
+    }
+
     let (mark, rest) = split_mark(text);
     if !color {
         // As written: the marks carry the meaning that style cannot.
         let columns = depth + mark.width();
         let spans = [Span::new(rest, plain)];
-        let lead = Lead::new(line[..depth + mark.len()].to_string(), columns);
+        let lead = Lead::new(line[..indent_bytes + mark.len()].to_string(), columns);
         return laid_out(&lead, &spans, width, color);
     }
     if let Some((level, title)) = heading(text) {
@@ -192,8 +263,36 @@ fn whole_line_emphasis(text: &str) -> Option<&str> {
     (note.contains(' ') && !note.starts_with(edge) && !note.ends_with(edge)).then_some(note)
 }
 
-/// Split `line` into matched inline code (`` `...` ``), bold (`**...**`), emphasis (`*...*`, in
-/// italics), task numbers (`#42`) and the text between them. An unmatched mark stays as written.
+/// Markdown formatting characters that LLMs routinely backslash-escape in answers (`\#2`,
+/// `\*.docx`, `\_foo\_`), excluding path/regex punctuation like `.`, `\`, `|`, `(`, `)`.
+fn is_escaped_markdown_mark(ch: char) -> bool {
+    matches!(ch, '#' | '*' | '_' | '`' | '[' | ']' | '~')
+}
+
+/// Remove Markdown backslash escapes inside an inline bold span of an answer.
+fn clean_answer_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut prev = None;
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && !matches!(prev, Some(':' | '\\'))
+            && let Some(&next) = chars.peek()
+            && is_escaped_markdown_mark(next)
+        {
+            out.push(chars.next().unwrap());
+            prev = Some(next);
+            continue;
+        }
+        out.push(ch);
+        prev = Some(ch);
+    }
+    out
+}
+
+/// Split `line` into matched inline code (`` `...` `` or multi-backtick spans), bold (`**...**`),
+/// emphasis (`*...*`, in italics), task numbers (`#42`) and the text between them. An unmatched
+/// mark stays as written.
 fn inline(line: &str, kind: Text) -> Vec<Span> {
     let stands_out: Paint = match kind {
         Text::Answer => style::white_bold,
@@ -204,33 +303,51 @@ fn inline(line: &str, kind: Text) -> Vec<Span> {
     let mut rest = line;
     while let Some(ch) = rest.chars().next() {
         let before = line[..line.len() - rest.len()].chars().next_back();
-        // An answer may escape a mark (`\\#2`): the mark is meant, not the backslash.
+        // An answer may escape a Markdown mark (`\#2`, `\*.docx`): the mark is meant, not the
+        // backslash. Leave Windows paths (`C:\_build`, `\\server\share`) and regex punctuation
+        // (`\.`, `\|`) untouched.
         if kind == Text::Answer
+            && !matches!(before, Some(':' | '\\'))
             && let Some(mark) = rest.strip_prefix('\\')
-            && mark.starts_with(|c: char| c.is_ascii_punctuation())
+            && mark.starts_with(is_escaped_markdown_mark)
         {
             let kept = if mark.starts_with('#') { 0 } else { 1 };
             words.push_str(&mark[..kept]);
             rest = &mark[kept..];
             continue;
         }
-        let found = if let Some((code, after)) = enclosed(rest, "`") {
-            let span = Span::new(code, stands_out);
-            Some((
-                Span {
-                    whole: true,
-                    ..span
-                },
-                after,
-            ))
-        } else if let Some((bold, after)) =
+        if ch == '`' {
+            match code_span(rest) {
+                Some((code, after)) => {
+                    spans.push(Span::new(&std::mem::take(&mut words), plain));
+                    spans.push(Span {
+                        whole: true,
+                        ..Span::new(code, stands_out)
+                    });
+                    rest = after;
+                }
+                None => {
+                    // Consume the entire unmatched run of backticks verbatim.
+                    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+                    words.push_str(&rest[..ticks]);
+                    rest = &rest[ticks..];
+                }
+            }
+            continue;
+        }
+        let found = if let Some((bold, after)) =
             enclosed(rest, "**").filter(|(bold, _)| !bold.is_empty())
         {
-            Some((Span::new(bold, style::white_bold), after))
+            let cleaned = if kind == Text::Answer {
+                clean_answer_escapes(bold)
+            } else {
+                bold.to_string()
+            };
+            Some((Span::new(&cleaned, style::white_bold), after))
         } else if let Some((emphasis, after)) = single_emphasis(rest, before) {
             Some((Span::new(emphasis, italic), after))
         } else {
-            task_number(rest).map(|(number, after)| (Span::new(number, stands_out), after))
+            task_number(rest, before).map(|(number, after)| (Span::new(number, stands_out), after))
         };
         match found {
             Some((span, after)) => {
@@ -255,6 +372,38 @@ fn inline(line: &str, kind: Text) -> Vec<Span> {
     spans
 }
 
+/// Match a CommonMark inline code span starting at `rest` with `n` backticks up to the next exact
+/// run of `n` backticks.
+fn code_span(rest: &str) -> Option<(&str, &str)> {
+    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+    if ticks == 0 {
+        return None;
+    }
+    let body = &rest[ticks..];
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == ticks {
+                let mut inner = &body[..i];
+                if inner.len() >= 2
+                    && inner.starts_with(' ')
+                    && inner.ends_with(' ')
+                    && inner.bytes().any(|b| b != b' ')
+                {
+                    inner = &inner[1..inner.len() - 1];
+                }
+                return Some((inner, &body[i + run..]));
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn italic(color: bool, text: &str) -> String {
     style::paint(color, "3", text)
 }
@@ -264,8 +413,11 @@ fn enclosed<'a>(rest: &'a str, mark: &str) -> Option<(&'a str, &'a str)> {
     rest.strip_prefix(mark)?.split_once(mark)
 }
 
-/// `#42` and what follows it, when `rest` starts with one.
-fn task_number(rest: &str) -> Option<(&str, &str)> {
+/// `#42` and what follows it, when `rest` starts with one not attached to a URL or identifier.
+fn task_number(rest: &str, before: Option<char>) -> Option<(&str, &str)> {
+    if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '-' | '_')) {
+        return None;
+    }
     let digits = rest
         .strip_prefix('#')?
         .bytes()
@@ -324,6 +476,9 @@ fn laid_out(lead: &Lead, spans: &[Span], width: usize, color: bool) -> Vec<Strin
         .map(|(range, _)| range.clone())
         .collect();
     let rows = text_rows(&text, &whole, width.saturating_sub(lead.columns).max(1));
+    if rows.is_empty() {
+        return vec![lead.first.trim_end().to_string()];
+    }
     rows.into_iter()
         .enumerate()
         .map(|(n, row)| {
@@ -363,7 +518,7 @@ fn words(text: &str, whole: &[Range<usize>], room: usize) -> Vec<Range<usize>> {
     let inside = |at: usize| {
         whole
             .iter()
-            .any(|range| range.start < at && at < range.end && text[range.clone()].width() <= room)
+            .any(|range| range.start <= at && at < range.end && text[range.clone()].width() <= room)
     };
     let mut words: Vec<Range<usize>> = Vec::new();
     let mut start = None;
@@ -375,9 +530,10 @@ fn words(text: &str, whole: &[Range<usize>], room: usize) -> Vec<Range<usize>> {
             Some(from) if space => {
                 let word = &text[from..at];
                 start = None;
-                // A separating dot ends a row, so no row starts with one.
+                // A separating dot ends a row, so no row starts with one, when it fits.
                 if word == "·"
                     && let Some(last) = words.last_mut()
+                    && text[last.start..at].width() <= room
                 {
                     last.end = at;
                     continue;
@@ -575,5 +731,55 @@ mod tests {
         let shown = render_document("# A\u{1b}[2J\n\n- b\u{1b}]0;evil\u{7}c", env(60, true));
         assert_eq!(strip_ansi(&shown), "◆ A\n\n  • bc");
         assert!(!shown.contains("evil") && !shown.contains("[2J"));
+    }
+
+    #[test]
+    fn fenced_code_multi_backticks_escapes_urls_and_no_color_render_cleanly() {
+        // Fenced code blocks preserve code, backslashes, and blank lines verbatim.
+        let fenced = "```rust\nlet path = r\"C:\\_build\\*.rs\";\n\nlet x = 2 * 3;\n```";
+        let mut state = MarkdownBlockState::default();
+        let out: Vec<String> = fenced
+            .lines()
+            .flat_map(|line| render_answer_line_in(line, &mut state, env(80, true)))
+            .map(|row| strip_ansi(&row))
+            .collect();
+        assert_eq!(
+            out,
+            [
+                "```rust",
+                "let path = r\"C:\\_build\\*.rs\";",
+                "",
+                "let x = 2 * 3;",
+                "```",
+            ]
+        );
+        assert_eq!(state, MarkdownBlockState::default());
+
+        // CommonMark multi-backtick spans preserve inner backticks.
+        assert_eq!(rows("run ``a ` b`` now", 80), ["run a ` b now"]);
+
+        // Markdown punctuation escapes are cleaned while regex/Windows paths stay intact.
+        assert_eq!(
+            rows(r"keep C:\_build and \d+ and \. but \*ok\*", 80),
+            [r"keep C:\_build and \d+ and \. but *ok*"]
+        );
+
+        // `#123` inside a URL fragment is not styled as a task number.
+        let url_colored =
+            render_answer_line("See https://example.org/docs#123 now", env(80, true)).join("\n");
+        assert!(!url_colored.contains("\u{1b}[32m#123"), "{url_colored:?}");
+
+        // NO_COLOR documents keep Markdown headings and blank lines intact.
+        let plain_doc = render_document(DOCUMENT, env(60, false));
+        assert!(plain_doc.starts_with("# Stand-up — paper"), "{plain_doc}");
+        assert!(plain_doc.contains("## Done\n\n### Paper"), "{plain_doc}");
+
+        // Wide separator lines and all-space code spans stay within width and never drop rows.
+        for width in [12, 16, 20] {
+            for row in rows("abcdefghijk · tail", width) {
+                assert!(row.width() <= width, "{width}: {row:?}");
+            }
+        }
+        assert!(!rows("`   `", 20).is_empty());
     }
 }

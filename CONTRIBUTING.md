@@ -229,14 +229,14 @@ Repeat steps 3 to 5 after each later release.
 
 The pictures in `docs/assets/` show taskvoice in a terminal 78 columns wide. [demo/record-docs.sh](demo/record-docs.sh) makes all of them again. It never opens a microphone and uses no real servers:
 
-- **Live:** the real taskvoice and Taskwarrior in a [sandbox](#trying-changes-safely) per picture, driven by keystrokes in tmux and recorded with asciinema. [demo/mock-server.py](demo/mock-server.py) stands in for the speech-to-text server and the language model on `127.0.0.1` and returns fixed answers, and captures read a synthetic WAV file.
+- **Live:** the real taskvoice and Taskwarrior in a [sandbox](#trying-changes-safely) per picture, driven by keystrokes in tmux and recorded with asciinema. [demo/mock-server.py](demo/mock-server.py) stands in for the speech server and the language model on `127.0.0.1` and returns fixed answers, and captures read a synthetic WAV file.
 - **Simulated:** the microphone and meeting screens cannot be recorded without a microphone. Test-only code (`src/ui/views/doc_frames.rs` and `src/meeting/doc_frames.rs`) draws them with taskvoice's own view functions from made-up sound levels, words and summary. Say so wherever such a picture appears.
 
 | Picture | Shows | Made | Used in |
 | --- | --- | --- | --- |
 | `hero.gif` | A voice memo, Review with a due date changed by <kbd>Tab</kbd>, the receipt and `task list` | Live | README, [Capture](docs/capture.md) |
-| `recording.gif` | The recording screen, transcribing and structuring | Simulated | [Getting started](docs/getting-started.md#make-your-first-capture) |
-| `review.gif` | <kbd>Tab</kbd> edit, <kbd>u</kbd> undo, <kbd>Space</kbd> skip, commit | Live | [Capture](docs/capture.md#the-review-screen) |
+| `recording.gif` | The recording screen, transcribing and sorting | Simulated | [Getting started](docs/getting-started.md#make-your-first-capture) |
+| `review.gif` | <kbd>Tab</kbd> edit, <kbd>u</kbd> undo, <kbd>Space</kbd> skip, save | Live | [Capture](docs/capture.md#the-review-screen) |
 | `inbox.png` | `import` and `inbox --list` | Live | [Capture](docs/capture.md#review-captures-later-the-inbox) |
 | `today.gif` | Details, start, done and undo in Today | Live | [Tasks and findings](docs/daily-use.md#pick-what-to-work-on) |
 | `triage.png` | A Triage card after raising a priority | Live | [Tasks and findings](docs/daily-use.md#revisit-neglected-tasks) |

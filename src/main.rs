@@ -7,32 +7,33 @@
 //! as a notification and the overlay is held open so it can be read.
 
 use std::io::{ErrorKind, IsTerminal};
-use std::path::Path;
 use std::process::ExitCode;
 
 use taskvoice::{
-    AsrError, AudioError, ConfigError, ConfirmationRequired, LlmError, NewerFormat, Setup,
-    TaskwarriorError, UnavailableTarget, VoiceNotSetUp, asr_advice, config_edit_command,
-    default_config_path, llm_advice, sanitize_display_text, style, wrap_for_stderr,
+    AsrError, AudioError, ConfigError, ConfiguredServers, ConfirmationRequired, LlmError,
+    NewerFormat, Setup, TaskwarriorError, UnavailableTarget, VoiceNotSetUp, asr_advice,
+    config_edit_command, default_config_path, llm_advice, sanitize_display_text, style,
+    wrap_for_stderr,
 };
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = taskvoice::parse_command_line();
-    // Checked before running: `init` is the only command that creates the file.
+    // Fallback when a command fails before loading config (only `init` creates the default file).
     let missing_default_config = match cli.config {
-        Some(_) => None,
-        None => default_config_path().ok().filter(|path| !path.exists()),
+        Some(_) => false,
+        None => default_config_path().is_ok_and(|path| !path.exists()),
     };
     let overlay = cli.overlay;
     let plain = cli.plain || cli.json;
     let mut notify_enabled = !cli.no_notify;
+    let mut configured: Option<ConfiguredServers> = None;
     let use_color = !cli.plain
         && !cli.json
         && std::env::var_os("NO_COLOR").is_none()
         && std::io::stderr().is_terminal();
 
-    match taskvoice::run(cli, &mut notify_enabled).await {
+    match taskvoice::run(cli, &mut notify_enabled, &mut configured).await {
         Ok(()) => ExitCode::SUCCESS,
         // Nobody reads the output any more (`| head -1`), or the command said how it ended: a
         // message helps no one.
@@ -47,7 +48,11 @@ async fn main() -> ExitCode {
             for cause in causes_to_show(&err) {
                 print("  ", "caused by:", style::muted, &cause);
             }
-            if let Some(hint) = actionable_hint(&err, missing_default_config.as_deref()) {
+            let servers = configured.unwrap_or(ConfiguredServers {
+                asr: !missing_default_config,
+                llm: !missing_default_config,
+            });
+            if let Some(hint) = actionable_hint(&err, servers) {
                 print("  ", "hint:", style::cyan, &hint);
             }
             if overlay {
@@ -82,20 +87,29 @@ fn causes_to_show(err: &anyhow::Error) -> Vec<String> {
 /// A next step for the first error in the chain whose type has one. Hints are chosen by error
 /// type and variant, never by taskvoice's own message text, so rewording a message cannot
 /// silently drop its hint (the one text match is on Taskwarrior's own stderr).
-/// `missing_default_config` is the default config path when no file exists there (and none was
-/// given), which explains a connection failure to the built-in localhost endpoints.
-fn actionable_hint(err: &anyhow::Error, missing_default_config: Option<&Path>) -> Option<String> {
-    let setup = Setup {
-        not_set_up: missing_default_config.is_some(),
-        llm: None,
-    };
+/// `configured` says which servers were set up in the config or environment, which explains a
+/// connection failure to the built-in localhost endpoints even after `init` saved a config with
+/// skipped servers.
+fn actionable_hint(err: &anyhow::Error, configured: ConfiguredServers) -> Option<String> {
     err.chain().find_map(|cause| {
         if cause.downcast_ref::<VoiceNotSetUp>().is_some() {
-            Some(voice_hint(missing_default_config.is_some()))
+            Some(voice_hint(!configured.llm))
         } else if let Some(e) = cause.downcast_ref::<AsrError>() {
-            asr_advice(e, setup)
+            asr_advice(
+                e,
+                Setup {
+                    not_set_up: !configured.asr,
+                    llm: None,
+                },
+            )
         } else if let Some(e) = cause.downcast_ref::<LlmError>() {
-            Some(llm_advice(e, setup))
+            Some(llm_advice(
+                e,
+                Setup {
+                    not_set_up: !configured.llm,
+                    llm: None,
+                },
+            ))
         } else if let Some(e) = cause.downcast_ref::<TaskwarriorError>() {
             taskwarrior_hint(e)
         } else if let Some(e) = cause.downcast_ref::<AudioError>() {
@@ -399,11 +413,16 @@ mod tests {
                 "fix the value",
             ),
         ];
+        let both_set_up = ConfiguredServers {
+            asr: true,
+            llm: true,
+        };
         for (case, err, expected) in cases {
             let wrapped = err
                 .context("the recording was saved (recover with `taskvoice inbox a.wav`)")
                 .context("capture failed");
-            let hint = actionable_hint(&wrapped, None).unwrap_or_else(|| panic!("{case}: no hint"));
+            let hint =
+                actionable_hint(&wrapped, both_set_up).unwrap_or_else(|| panic!("{case}: no hint"));
             assert!(hint.contains(expected), "{case}: {hint}");
         }
 
@@ -413,7 +432,7 @@ mod tests {
                 error: std::io::Error::from(std::io::ErrorKind::NotFound),
             }
             .into(),
-            None,
+            both_set_up,
         )
         .unwrap();
         assert!(missing_task.contains("brew install task"), "{missing_task}");
@@ -425,7 +444,7 @@ mod tests {
         assert_eq!(
             actionable_hint(
                 &anyhow::anyhow!("HTTP 401 connection refused pass --yes"),
-                None
+                both_set_up
             ),
             None,
             "hints must come from error types, not message text"
@@ -447,9 +466,13 @@ mod tests {
     /// A newcomer without a server is told what works without one, first.
     #[test]
     fn voice_without_a_server_names_what_works_without_it() {
-        let path = PathBuf::from("/home/me/.config/taskvoice/config.toml");
+        let none = ConfiguredServers::default();
+        let llm_only = ConfiguredServers {
+            asr: false,
+            llm: true,
+        };
         let err: anyhow::Error = VoiceNotSetUp.into();
-        let hint = actionable_hint(&err, Some(&path)).unwrap();
+        let hint = actionable_hint(&err, none).unwrap();
         assert!(
             hint.starts_with("take the tour with `taskvoice try`"),
             "{hint}"
@@ -459,7 +482,7 @@ mod tests {
             "{hint}"
         );
         // With a language model set up, typing works.
-        let hint = actionable_hint(&err, None).unwrap();
+        let hint = actionable_hint(&err, llm_only).unwrap();
         assert!(
             hint.starts_with("type instead with `taskvoice text"),
             "{hint}"
@@ -469,7 +492,11 @@ mod tests {
 
     #[test]
     fn connection_failure_without_a_config_file_points_at_init() {
-        let default_path = PathBuf::from("/home/me/.config/taskvoice/config.toml");
+        let none = ConfiguredServers::default();
+        let both = ConfiguredServers {
+            asr: true,
+            llm: true,
+        };
         let llm_refused: anyhow::Error = LlmError::ConnectionFailed {
             url: "http://127.0.0.1:8080/v1/chat/completions".into(),
             failure: ConnectFailure::Refused { local: true },
@@ -477,7 +504,7 @@ mod tests {
             attempts: 3,
         }
         .into();
-        let hint = actionable_hint(&llm_refused, Some(&default_path)).unwrap();
+        let hint = actionable_hint(&llm_refused, none).unwrap();
         assert!(
             hint.starts_with("No language model is set up yet"),
             "{hint}"
@@ -489,11 +516,11 @@ mod tests {
 
         let asr_refused: anyhow::Error =
             connect_failed(ConnectFailure::Refused { local: true }).into();
-        let hint = actionable_hint(&asr_refused, Some(&default_path)).unwrap();
+        let hint = actionable_hint(&asr_refused, none).unwrap();
         assert!(hint.contains("taskvoice init"), "{hint}");
 
-        // With a config file the usual connection hint stays.
-        let hint = actionable_hint(&asr_refused, None).unwrap();
+        // With servers configured the usual connection hint stays.
+        let hint = actionable_hint(&asr_refused, both).unwrap();
         assert!(hint.contains("Start the speech server"), "{hint}");
     }
 }

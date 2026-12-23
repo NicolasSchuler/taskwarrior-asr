@@ -61,12 +61,17 @@ pub fn render_findings_table(
         let date = f
             .end_iso()
             .or_else(|| f.entry_iso())
-            .map(|s| s.get(..10).unwrap_or(&s).to_string())
+            .map(|s| sanitize_display_text(s.get(..10).unwrap_or(&s)))
             .unwrap_or_else(|| "----------".to_string());
         let mut lead = format!("  {}  ", style::muted(color, &date));
         if show_project {
             let project = sanitize_display_text(f.project.as_deref().unwrap_or("-"));
-            lead.push_str(&style::purple(color, &format!("{project:<14}  ")));
+            let pad = 14usize.saturating_sub(display_width(&project));
+            lead.push_str(&format!(
+                "{}{}  ",
+                style::purple(color, &project),
+                " ".repeat(pad)
+            ));
         }
         let mut indent = display_width(&lead);
         if env.width < indent + 24 {
@@ -520,10 +525,14 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
     } = env;
     let total = tasks.len();
     let selected = index.min(total.saturating_sub(1));
+    let count: Vec<String> = (total > 0)
+        .then(|| format!("{} of {total}", selected + 1))
+        .into_iter()
+        .collect();
     let mut lines = vec![view_title(
         ("Triage", style::amber),
         scope,
-        &[format!("{} of {total}", selected + 1)],
+        &count,
         width,
         color,
     )];
@@ -584,6 +593,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
 
 /// Triage's key hints for `task`, or for the card after the last one.
 fn triage_keys(task: Option<&TwTask>, width: usize, color: bool) -> String {
+    let help = if width >= 27 { ESSENTIAL } else { 1 };
     let hints = match task {
         Some(_) => vec![
             KeyHint::new("[n] keep", ESSENTIAL),
@@ -592,7 +602,7 @@ fn triage_keys(task: Option<&TwTask>, width: usize, color: bool) -> String {
             KeyHint::new("[p] priority", 4),
             KeyHint::new("[x] delete", 3),
             KeyHint::new("[q] quit", ESSENTIAL),
-            KeyHint::more(ESSENTIAL),
+            KeyHint::more(help),
         ],
         None => vec![
             KeyHint::new("[Enter] quit", ESSENTIAL),
@@ -672,7 +682,7 @@ pub fn render_digest_markdown(report: &DigestReport<'_>) -> String {
             let date = f
                 .end_iso()
                 .or_else(|| f.entry_iso())
-                .map(|s| s.get(..10).unwrap_or(&s).to_string())
+                .map(|s| sanitize_display_text(s.get(..10).unwrap_or(&s)))
                 .unwrap_or_default();
             let git_ann = f
                 .annotations
@@ -696,7 +706,7 @@ pub fn render_digest_markdown(report: &DigestReport<'_>) -> String {
         for t in completed {
             let date = t
                 .end_iso()
-                .map(|s| s.get(..10).unwrap_or(&s).to_string())
+                .map(|s| sanitize_display_text(s.get(..10).unwrap_or(&s)))
                 .unwrap_or_default();
             out.push(format!(
                 "- `{date}` {}",

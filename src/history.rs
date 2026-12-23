@@ -43,6 +43,29 @@ impl UndoEffect {
         self.recorded
     }
 
+    pub(crate) fn field_was_cleared(&self, target: Field) -> bool {
+        self.steps.iter().any(|step| {
+            matches!(
+                step,
+                UndoStep::Field {
+                    field,
+                    before: Some(_),
+                    after: None,
+                } if *field == target
+            )
+        })
+    }
+
+    pub(crate) fn removed_tags(&self) -> Vec<&str> {
+        self.steps
+            .iter()
+            .filter_map(|step| match step {
+                UndoStep::Tag { name, added: false } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture() -> Box<Self> {
         Box::new(Self {
@@ -51,6 +74,30 @@ impl UndoEffect {
                 name: "test".into(),
                 added: true,
             }],
+            follow_up_notes: Vec::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_cleared(
+        field: Field,
+        before: &str,
+        removed_tag: Option<&str>,
+    ) -> Box<Self> {
+        let mut steps = vec![UndoStep::Field {
+            field,
+            before: Some(before.into()),
+            after: None,
+        }];
+        if let Some(tag) = removed_tag {
+            steps.push(UndoStep::Tag {
+                name: tag.into(),
+                added: false,
+            });
+        }
+        Box::new(Self {
+            recorded: true,
+            steps,
             follow_up_notes: Vec::new(),
         })
     }

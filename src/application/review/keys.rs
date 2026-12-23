@@ -51,6 +51,7 @@ pub(crate) enum ReviewKey {
 pub(crate) fn review_key(
     key: &KeyEvent,
     item_count: usize,
+    selected_skipped: bool,
     allow_rerecord: bool,
     discard_question_open: bool,
     since_previous_cancel_key: Option<Duration>,
@@ -76,7 +77,7 @@ pub(crate) fn review_key(
         KeyCode::Down | KeyCode::Char('j') if nav && multi => ReviewKey::SelectNext,
         KeyCode::Char('g') | KeyCode::Home if press && multi => ReviewKey::SelectFirst,
         KeyCode::Char('G') | KeyCode::End if press && multi => ReviewKey::SelectLast,
-        KeyCode::Char(' ') if press && multi => ReviewKey::ToggleSkip,
+        KeyCode::Char(' ') if press && (multi || selected_skipped) => ReviewKey::ToggleSkip,
         KeyCode::Tab | KeyCode::Char('e') if press => ReviewKey::EditFields,
         KeyCode::Char('a' | 'A') if press => ReviewKey::Merge,
         KeyCode::Char('t' | 'T') if press => ReviewKey::ToggleType,

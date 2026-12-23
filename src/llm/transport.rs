@@ -518,12 +518,13 @@ impl LlmClient {
 
     /// Send `prompt` and check the reply, asking the model once to repair a reply that fails. The
     /// caller supplies one validator for every reply, so a repair can never widen scope; it says
-    /// itself what [`Attempt::Last`] forgives. A repair that fails altogether does not undo what
-    /// the first reply got right.
+    /// itself what [`Attempt::Last`] forgives. A repair that fails altogether or degrades the result
+    /// (`prefer_first` returns true) does not undo what the first reply got right.
     pub(super) async fn complete_validated<T>(
         &self,
         prompt: ChatPrompt<'_>,
         validate: impl Fn(&str, Attempt) -> Result<T, LlmError>,
+        prefer_first: impl Fn(&T, &T) -> bool,
         repair_prompt: impl FnOnce(LlmError) -> String,
         stats: &mut RequestStats,
     ) -> Result<T, LlmError> {
@@ -548,7 +549,12 @@ impl LlmClient {
             .send_chat(&history, REPAIR_TEMPERATURE, prompt.shape, &mut stats.usage)
             .await
             .and_then(|repaired| validate(&repaired, Attempt::Last));
-        repaired.or_else(|err| validate(&reply, Attempt::Last).map_err(|_| err))
+        match (repaired, validate(&reply, Attempt::Last)) {
+            (Ok(repaired), Ok(first)) if prefer_first(&first, &repaired) => Ok(first),
+            (Ok(repaired), _) => Ok(repaired),
+            (Err(_), Ok(first)) => Ok(first),
+            (Err(err), Err(_)) => Err(err),
+        }
     }
 
     /// Verify LLM reachability and JSON schema compliance for `taskvoice doctor`.

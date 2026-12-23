@@ -54,6 +54,13 @@ impl LlmClient {
                 Some(&prompt.targets),
                 attempt,
             ),
+            |first, repaired| {
+                (!first.items.is_empty() && repaired.items.is_empty())
+                    || (first.items.is_empty()
+                        && !first.left_out.is_empty()
+                        && repaired.items.is_empty()
+                        && repaired.left_out.is_empty())
+            },
             |err| format!(
                 "Your previous JSON output failed validation: {err}\n\
                  Return ONLY a valid JSON object `{{\"items\": [...]}}` matching the schema with valid ISO dates (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS or null) and targets ONLY from workspace.open_tasks."

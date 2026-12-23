@@ -233,7 +233,8 @@ fn top_rows(
         lines.extend(flow(&format!("  {glyph} "), &runs, 4, width, color));
         status.end = lines.len();
         if let Some(fix) = state.warning_hint.as_deref() {
-            let runs = [Run::words(fix, style::muted).gap(0)];
+            let fix = sanitize_display_text(fix);
+            let runs = [Run::words(&fix, style::muted).gap(0)];
             lines.extend(flow(
                 &format!("    {} ", style::dim(color, "↳")),
                 &runs,
@@ -286,6 +287,11 @@ pub fn render_review_selection(
     let plan = (!has_unresolved_active_target)
         .then(|| plan_batch(&active, commit_opts).ok())
         .flatten();
+    let commit_state = match &plan {
+        None => keys::CommitState::Invalid,
+        Some(_) if active.is_empty() => keys::CommitState::AllSkipped,
+        Some(_) => keys::CommitState::Ready,
+    };
     let (warning, informational) = if plan.is_some() {
         (warning, state.informational)
     } else {
@@ -299,7 +305,7 @@ pub fn render_review_selection(
     lines.push(String::new());
 
     // Enter also saves the cards out of sight, so the row that says there are more says it too.
-    let saves = if plan.is_none() {
+    let saves = if commit_state != keys::CommitState::Ready {
         String::new()
     } else if active.len() == cards.len() {
         format!("Enter saves all {}", cards.len())
@@ -355,8 +361,13 @@ pub fn render_review_selection(
 
     lines.push(String::new());
     lines.extend(left_out_rows(&state.left_out, width, color));
-    if let Some(summary) = state.summary.as_deref().filter(|_| plan.is_some()) {
-        let runs = [Run::words(summary, style::muted).gap(0)];
+    if let Some(summary) = state
+        .summary
+        .as_deref()
+        .filter(|_| commit_state == keys::CommitState::Ready)
+    {
+        let summary = sanitize_display_text(summary);
+        let runs = [Run::words(&summary, style::muted).gap(0)];
         lines.extend(flow("  ", &runs, 2, width, color));
     }
     lines.push(if state.confirm_discard {
@@ -364,7 +375,7 @@ pub fn render_review_selection(
     } else if state.form.is_some() {
         form::form_key_bar(width, color)
     } else {
-        keys::review_key_bar(cards, state, plan.is_some(), width, color)
+        keys::review_key_bar(cards, state, commit_state, width, color)
     });
     SelectionFrame {
         lines,

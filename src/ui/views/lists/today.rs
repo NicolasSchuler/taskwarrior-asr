@@ -165,6 +165,8 @@ struct Columns {
     title: usize,
     project: usize,
     date: usize,
+    /// Maximum width allowed for the date column (0 drops dates on ultra-narrow screens).
+    date_room: usize,
     priority: usize,
     /// Before the priority.
     gap: usize,
@@ -178,42 +180,61 @@ impl Columns {
         };
         let mut priority = widest(|cells| &cells.priority);
         // "untouched 25 days" may run on below the priorities, where its own row has none.
-        let date = widest(|cells| {
+        let mut date = widest(|cells| {
             if cells.dated || !cells.priority.is_empty() {
                 &cells.date
             } else {
                 ""
             }
         });
-        let any_date = widest(|cells| &cells.date);
-        let gap = match date {
+        let mut any_date = widest(|cells| &cells.date);
+        let mut gap = match date {
             0 => 0,
             _ if width < COMPACT_COLUMNS => 2,
             _ => 3,
         };
         let mut project = widest(|cells| &cells.project).min(width / 6);
         let id = widest(|cells| &cells.id);
-        let room = |project: usize, priority: usize| {
+        let room = |project: usize, date: usize, any_date: usize, gap: usize, priority: usize| {
             let right = (date + after(gap, priority)).max(any_date);
             width.saturating_sub(POINTER_COLUMNS + id + 2 + after(2, project) + after(2, right))
         };
-        if room(project, priority) < MIN_TITLE_COLUMNS {
+        if room(project, date, any_date, gap, priority) < MIN_TITLE_COLUMNS {
             project = 0;
         }
-        if room(project, priority) < MIN_TITLE_COLUMNS {
+        if room(project, date, any_date, gap, priority) < MIN_TITLE_COLUMNS {
             priority = 0;
+            gap = 0;
         }
+        // Only shrink or drop dates when keeping them intact would leave no column for the title
+        // and overflow `width`.
+        let base_room = width.saturating_sub(POINTER_COLUMNS + id + 2);
+        let mut date_room = any_date;
+        if any_date > 0 && base_room < 1 + after(2, any_date) {
+            let max_date = base_room.saturating_sub(3);
+            if max_date < 4 {
+                date = 0;
+                any_date = 0;
+                date_room = 0;
+            } else {
+                date = date.min(max_date);
+                any_date = any_date.min(max_date);
+                date_room = max_date;
+            }
+        }
+        let avail_title = room(project, date, any_date, gap, priority).clamp(1, MAX_TITLE_COLUMNS);
         let title = cells
             .iter()
             .map(|cells| display_width(&cells.title) + after(2, display_width(&cells.running)))
             .max()
             .unwrap_or(0)
-            .min(room(project, priority).clamp(1, MAX_TITLE_COLUMNS));
+            .min(avail_title);
         Self {
             id,
             title,
             project,
             date,
+            date_room,
             priority,
             gap,
         }
@@ -233,50 +254,82 @@ fn padded(text: &str, width: usize) -> String {
 
 /// A task's row, and whether its title had to be cut.
 fn task_row(cells: &Cells, columns: &Columns, selected: bool, color: bool) -> (String, bool) {
-    let active = !cells.running.is_empty();
     let pointer = match (selected, color) {
         (true, true) => style::white_bold(color, "▸"),
         (true, false) => ">".to_string(),
         (false, _) => " ".to_string(),
     };
+    let active = !cells.running.is_empty();
     let title_paint: Paint = match (selected, active) {
         (true, true) => style::selected_bold,
         (true, false) => style::selected,
         (false, true) => style::white_bold,
         (false, false) => plain,
     };
-    let running = after(2, display_width(&cells.running));
+    // Fit the running badge only when room remains for at least one character of the title.
+    let shown_running = if !active {
+        ""
+    } else if columns.title > after(2, display_width(&cells.running)) {
+        cells.running.as_str()
+    } else if columns.title > after(2, display_width("▶")) {
+        "▶"
+    } else {
+        ""
+    };
+    let running = after(2, display_width(shown_running));
     let title = fit_width(&cells.title, columns.title.saturating_sub(running).max(1));
     let cut = title != cells.title;
     let mut cell = title_paint(color, &title);
-    if active {
+    if !shown_running.is_empty() {
         cell.push_str("  ");
-        cell.push_str(&style::green(color, &cells.running));
+        cell.push_str(&style::green(color, shown_running));
     }
-    let mut row = format!(
-        "{pointer}  {}  {}",
-        style::muted(color, &padded(&cells.id, columns.id)),
+    let has_priority = columns.priority > 0 && !cells.priority.is_empty();
+    let shown_date = if columns.date_room > 0 && !cells.date.is_empty() {
+        fit_width(&cells.date, columns.date_room)
+    } else {
+        String::new()
+    };
+    let has_date = !shown_date.is_empty();
+    let has_project = columns.project > 0 && !cells.project.is_empty();
+    let has_after_title = has_project || has_date || has_priority;
+    let title_cell = if has_after_title {
         padded(&cell, columns.title)
+    } else {
+        cell
+    };
+    let mut row = format!(
+        "{pointer}  {}  {title_cell}",
+        style::muted(color, &padded(&cells.id, columns.id)),
     );
-    if columns.project > 0 {
+    if columns.project > 0 && (has_project || has_date || has_priority) {
         let project = fit_width(&cells.project, columns.project);
-        let project = style::muted(color, &padded(&project, columns.project));
-        row.push_str(&format!("  {project}"));
+        let fill = columns.project.saturating_sub(display_width(&project));
+        row.push_str("  ");
+        if !project.is_empty() {
+            row.push_str(&style::muted(color, &project));
+        }
+        if has_date || has_priority {
+            row.push_str(&" ".repeat(fill));
+        }
     }
-    if !cells.date.is_empty() || columns.priority > 0 {
+    if has_date || has_priority {
         let paint: Paint = if cells.overdue {
             style::red
         } else {
             style::muted
         };
-        let date = padded(&paint(color, &cells.date), columns.date);
-        row.push_str(&format!("  {date}"));
+        let fill = columns.date.saturating_sub(display_width(&shown_date));
+        row.push_str("  ");
+        if !shown_date.is_empty() {
+            row.push_str(&paint(color, &shown_date));
+        }
+        if has_priority {
+            row.push_str(&" ".repeat(fill + columns.gap));
+            row.push_str(&style::muted(color, &cells.priority));
+        }
     }
-    if columns.priority > 0 && !cells.priority.is_empty() {
-        row.push_str(&" ".repeat(columns.gap));
-        row.push_str(&style::muted(color, &cells.priority));
-    }
-    (row.trim_end().to_string(), cut)
+    (row, cut)
 }
 
 /// How long an active task has been running at `now`: `12m`, `1h 05m` or `3d 4h`.
@@ -517,6 +570,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
 
 /// Today's key hints. The other keys, such as a note or another title, are under `?`.
 fn today_keys(task: Option<&TwTask>, width: usize, color: bool) -> String {
+    let help = if width >= 27 { ESSENTIAL } else { 1 };
     let hints = match task {
         Some(task) => vec![
             KeyHint::new("[Enter] details", 3),
@@ -531,12 +585,12 @@ fn today_keys(task: Option<&TwTask>, width: usize, color: bool) -> String {
             KeyHint::new("[d] done", ESSENTIAL),
             KeyHint::new("[w] wait 7 days", 2).or_short("[w] wait"),
             KeyHint::new("[q] quit", ESSENTIAL),
-            KeyHint::more(ESSENTIAL),
+            KeyHint::more(help),
         ],
         None => vec![
             KeyHint::new("[u] undo", 1),
             KeyHint::new("[q] quit", ESSENTIAL),
-            KeyHint::more(ESSENTIAL),
+            KeyHint::more(help),
         ],
     };
     render_key_hints(&hints, width, color)

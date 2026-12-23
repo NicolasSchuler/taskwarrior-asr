@@ -124,7 +124,7 @@ pub use crate::application::{ConfirmationRequired, capture::VoiceNotSetUp};
 pub use crate::asr::AsrError;
 pub use crate::audio::AudioError;
 pub use crate::cli::Cli;
-pub use crate::config::{ConfigError, config_edit_command, default_config_path};
+pub use crate::config::{ConfigError, ConfiguredServers, config_edit_command, default_config_path};
 pub use crate::http::ConnectFailure;
 pub use crate::llm::LlmError;
 pub use crate::notify::{error_notification_body, send_notification};
@@ -255,8 +255,13 @@ fn ask_to_capture_free_text(free: &cli::FreeText) -> io::Result<bool> {
 }
 
 /// Run the command `cli` describes. `notify_out` receives whether notifications are enabled
-/// (config and `--no-notify`), so the caller can notify about an error the same way.
-pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
+/// (config and `--no-notify`) and `configured_out` receives which servers the loaded config sets
+/// up, so the caller can notify and choose setup hints accurately.
+pub async fn run(
+    cli: Cli,
+    notify_out: &mut bool,
+    configured_out: &mut Option<ConfiguredServers>,
+) -> anyhow::Result<()> {
     // Before the config loads: `toggle --stop` compares it with a `--start` still starting.
     let pressed_at = chrono::Utc::now();
     shutdown::begin_run();
@@ -274,6 +279,7 @@ pub async fn run(cli: Cli, notify_out: &mut bool) -> anyhow::Result<()> {
     };
     let session = Session::start(&cli, loaded, pressed_at)?;
     *notify_out = session.output.notify_enabled;
+    *configured_out = Some(session.loaded.configured);
     let sigterm_rx =
         installs_termination_watcher(cli.command.as_ref()).then(install_termination_watcher);
     if policy.asks_about_repository_text {

@@ -7,14 +7,14 @@ use std::time::Duration;
 use chrono::{DateTime, Local};
 
 use super::hints::{
-    ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, WORDS_DISCARD_NOTICE,
-    fit_notice, render_key_choices, render_key_hints,
+    ESSENTIAL, KeyHint, LeavingReview, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE,
+    WORDS_DISCARD_NOTICE, fit_notice, render_key_choices, render_key_hints,
 };
 use super::stepper::{Paint, Step, StepState, fit_stepper};
 use super::text::{Run, display_width, fit_width, flow, format_mm_ss_t, plain, quote_rows};
 use super::values::{date_text, priority_text, project_text};
 use super::{Progress, RenderEnv};
-use crate::domain::CommittedKind;
+use crate::domain::{CommittedKind, Field};
 use crate::history::{CommittedItem, PriorTaskState};
 use crate::taskwarrior::short_id;
 use crate::ui::input::ProcessingInput;
@@ -349,6 +349,8 @@ pub struct UnstructuredWords<'a> {
     pub details: &'a [String],
     /// Offer to ask the model again, now or later. Not when it has answered: it would say the same.
     pub can_ask_again: bool,
+    /// What happens when the user presses Esc: fresh captures are discarded, inbox captures stay.
+    pub leaving: LeavingReview,
     pub input: CaptureInput,
 }
 
@@ -399,15 +401,17 @@ pub fn render_unstructured_choice_frame(
         rows.push(fit_notice(&WORDS_DISCARD_NOTICE, width, color));
         return rows;
     }
-    let answers: &[&str] = if words.can_ask_again {
-        &[
+    let in_inbox = words.leaving == LeavingReview::KeepsInInbox;
+    let answers: &[&str] = match (words.can_ask_again, in_inbox) {
+        (true, false) => &[
             "[r] try again",
             "[Enter] review as one task",
             "[s] keep in the inbox",
             "[Esc] discard",
-        ]
-    } else {
-        &["[Enter] review as one task", "[Esc] discard"]
+        ],
+        (true, true) => &["[r] try again", "[Enter] review as one task", "[Esc] leave"],
+        (false, false) => &["[Enter] review as one task", "[Esc] discard"],
+        (false, true) => &["[Enter] review as one task", "[Esc] leave"],
     };
     let hints: Vec<KeyHint> = answers
         .iter()
@@ -435,7 +439,11 @@ pub fn render_permanent_receipt(
         let id_str = item
             .id
             .map(|n| format!("#{n}"))
-            .or_else(|| item.uuid.as_deref().map(|u| format!("[{}]", short_id(u))))
+            .or_else(|| {
+                item.uuid
+                    .as_deref()
+                    .map(|u| format!("[{}]", sanitize_display_text(short_id(u))))
+            })
             .unwrap_or_else(|| "saved".to_string());
 
         let mark = match item.kind {
@@ -500,27 +508,63 @@ fn edited_from(item: &CommittedItem) -> Option<&PriorTaskState> {
 }
 
 /// What `item` set: project, dates, priority and tags. Of an edit, only what changed: a value
-/// after the old one, and the tags the task did not have.
+/// after the old one, cleared values (`old → none`), and the tags added or removed.
 fn receipt_pills(item: &CommittedItem, finding_tag: &str, now: DateTime<Local>) -> Vec<String> {
     let old = edited_from(item);
+    let cleared = |field: Field| {
+        old.is_some()
+            && item
+                .undo
+                .as_deref()
+                .is_some_and(|undo| undo.field_was_cleared(field))
+    };
     // How a value reads: alone, or after the old one, or not at all when the edit kept it.
-    let value = |new: Option<&str>, field: OldValue, text: &ValueText<'_>| {
+    // For dates and priority, setting a previously unset field shows the new value alone (matching
+    // Review cards); for project, moving out of "no project" keeps `no project → proj:...`.
+    let value = |new: Option<&str>, field: OldValue, show_from_none: bool, text: &ValueText<'_>| {
         new?;
         let Some(old) = old.map(field) else {
             return text(new, None);
         };
+        if old.is_none() && !show_from_none {
+            return text(new, None);
+        }
         let kept = text(new, None) == text(Some(old.unwrap_or_default()), None);
         (!kept).then(|| text(new, Some(old))).flatten()
     };
     let date = |new: Option<&str>, old: Option<Option<&str>>| date_text(new, old, now);
-    let due = value(item.due.as_deref(), |old| old.due.as_deref(), &date);
-    let wait = value(item.wait.as_deref(), |old| old.wait.as_deref(), &date);
-    let priority = item.priority.map(|priority| priority.as_str());
-    let priority = value(priority, |old| old.priority.as_deref(), &priority_text);
+    let project_new = item
+        .project
+        .as_deref()
+        .or_else(|| cleared(Field::Project).then_some(""));
+    let due_new = item
+        .due
+        .as_deref()
+        .or_else(|| cleared(Field::Due).then_some(""));
+    let wait_new = item
+        .wait
+        .as_deref()
+        .or_else(|| cleared(Field::Wait).then_some(""));
+    let priority_new = item
+        .priority
+        .map(|priority| priority.as_str())
+        .or_else(|| cleared(Field::Priority).then_some(""));
+    let due = value(due_new, |old| old.due.as_deref(), false, &date);
+    let wait = value(wait_new, |old| old.wait.as_deref(), false, &date);
+    let priority = value(
+        priority_new,
+        |old| old.priority.as_deref(),
+        false,
+        &priority_text,
+    );
 
     let mut pills = Vec::new();
-    let project = item.project.as_deref();
-    pills.extend(value(project, |old| old.project.as_deref(), &project_text));
+    pills.extend(value(
+        project_new,
+        |old| old.project.as_deref(),
+        true,
+        &project_text,
+    ));
     pills.extend(due.map(|due| format!("due:{due}")));
     pills.extend(wait.map(|wait| format!("wait:{wait}")));
     pills.extend(priority.map(|priority| format!("P:{priority}")));
@@ -530,6 +574,11 @@ fn receipt_pills(item: &CommittedItem, finding_tag: &str, now: DateTime<Local>) 
     };
     let tags = item.tags.iter().filter(|tag| !known(tag));
     pills.extend(tags.map(|tag| format!("#{}", sanitize_display_text(tag))));
+    if let Some(undo) = item.undo.as_deref().filter(|_| old.is_some()) {
+        for tag in undo.removed_tags() {
+            pills.push(format!("−#{}", sanitize_display_text(tag)));
+        }
+    }
     pills
 }
 

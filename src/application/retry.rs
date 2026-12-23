@@ -16,7 +16,7 @@ use crate::capture_commit::{CaptureOrigin, CaptureReview};
 use crate::cli::{AskArgs, RetryArgs};
 use crate::config::Config;
 use crate::context::resolve_context;
-use crate::domain::CommitOptions;
+use crate::domain::{CommitOptions, LeftOut};
 use crate::in_flight::promote_orphaned_captures;
 use crate::meeting::store::lock_session_for_drop;
 use crate::perf::RunMetrics;
@@ -42,17 +42,29 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
+/// Context passed when reopening saved items in Review: sidecar metadata, an optional
+/// changed-targets notice, and any proposals left out when the capture was structured.
+#[derive(Default)]
+pub(crate) struct SavedReviewExtras<'a> {
+    pub(crate) meta: Option<&'a FailedCaptureMeta>,
+    pub(crate) notice: Option<String>,
+    pub(crate) left_out: &'a [LeftOut],
+}
+
 /// Reopen saved items in Review and commit what is confirmed: a retried `.items.json`, or an
-/// inbox entry the model already structured. `source` names the claimed file; `notice` is shown
-/// above the items (an inbox entry's changed targets).
+/// inbox entry the model already structured. `source` names the claimed file.
 pub(crate) fn run_saved_items_flow(
     request: CaptureRequest<'_>,
     output: CaptureOutput,
     saved: FailedItemsPayload,
     source: CaptureSource<'_>,
-    meta: Option<&FailedCaptureMeta>,
-    notice: Option<String>,
+    extras: SavedReviewExtras<'_>,
 ) -> anyhow::Result<FlowOutcome> {
+    let SavedReviewExtras {
+        meta,
+        notice,
+        left_out,
+    } = extras;
     let FailedItemsPayload { items, transcript } = saved;
     let CaptureRequest {
         cfg,
@@ -123,6 +135,7 @@ pub(crate) fn run_saved_items_flow(
                 clipboard: source_annotation
                     .and_then(|note| note.strip_prefix(super::clipboard::PREFIX)),
                 leaving: source.leaving(),
+                left_out,
                 ..ReviewExtras::default()
             },
         },
@@ -329,8 +342,10 @@ pub(super) async fn replay_failed_capture(
             output,
             read_failed_items_payload(path)?,
             CaptureSource::Retry(path),
-            meta,
-            None,
+            SavedReviewExtras {
+                meta,
+                ..SavedReviewExtras::default()
+            },
         ),
     }?;
     match outcome {

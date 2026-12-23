@@ -149,6 +149,22 @@ fn say(out: &mut impl Write, ui: UiContext, text: &str) -> io::Result<()> {
     writeln!(out, "{}", wrap_prose(text, RenderEnv::stdout(ui).width, 0))
 }
 
+/// Print a `# ` comment on stdout: broken between words in a terminal with `# ` on every line,
+/// whole in a pipe.
+fn say_comment(out: &mut impl Write, ui: UiContext, text: &str) -> io::Result<()> {
+    let width = RenderEnv::stdout(ui).width;
+    let wrapped = wrap_prose(text, width.saturating_sub(2).max(1), 0);
+    for (idx, line) in wrapped.lines().enumerate() {
+        let body = if idx == 0 {
+            line
+        } else {
+            line.strip_prefix("  ").unwrap_or(line)
+        };
+        writeln!(out, "# {body}")?;
+    }
+    Ok(())
+}
+
 /// [`say`] for something done.
 fn say_done(out: &mut impl Write, ui: UiContext, text: &str) -> io::Result<()> {
     say(
@@ -250,7 +266,7 @@ fn list_settings(
     };
     let width = RenderEnv::stdout(ui).width;
     if settings.is_empty() {
-        say(&mut out, ui, "# Every setting has its default value.")?;
+        say_comment(&mut out, ui, "Every setting has its default value.")?;
     }
     for (setting, shown) in &settings {
         let line = match shown {
@@ -277,11 +293,11 @@ fn list_settings(
     }
     if listed == Listed::Changed {
         let file = match &loaded.source {
-            ConfigSource::File(path) => format!("# The config file is {}", display_path(path)),
-            _ => "# There is no config file yet: `taskvoice init` creates it".to_string(),
+            ConfigSource::File(path) => format!("The config file is {}", display_path(path)),
+            _ => "There is no config file yet: `taskvoice init` creates it".to_string(),
         };
-        say(&mut out, ui, &file)?;
-        say(&mut out, ui, "# All settings: `taskvoice config get --all`")?;
+        say_comment(&mut out, ui, &file)?;
+        say_comment(&mut out, ui, "All settings: `taskvoice config get --all`")?;
     }
     Ok(())
 }
@@ -606,13 +622,14 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
         return Ok(());
     }
     let width = RenderEnv::stdout(ui).width;
+    let color = ui.stdout_color;
     let decision = if mode.yes {
         if !mode.json {
-            write!(out, "{}", describe_repository_text(&trust, ui, width))?;
+            write!(out, "{}", describe_repository_text(&trust, color, width))?;
         }
         Some(TrustDecision::Approved)
     } else if ui.can_prompt && !mode.json {
-        ask_to_send(&trust, ui, width, &mut out)?
+        ask_to_send(&trust, color, width, &mut out)?
     } else {
         return Err(ConfirmationRequired(format!(
             "approving the text from {} needs a terminal to show it and ask, or --yes to approve it without asking",
@@ -626,7 +643,7 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
     if mode.json {
         writeln!(out, "{}", to_json(&trust_json(&trust, decision))?)?;
     } else {
-        writeln!(out, "{}", decision_receipt(&trust, decision, ui, width))?;
+        writeln!(out, "{}", decision_receipt(&trust, decision, color, width))?;
     }
     Ok(())
 }
@@ -808,7 +825,7 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
 ///
 /// The sentences wrap at `width` columns. The text itself is shown exactly as it is, so the
 /// terminal wraps it.
-fn describe_repository_text(trust: &RepoTrust, ui: UiContext, width: usize) -> String {
+fn describe_repository_text(trust: &RepoTrust, color: bool, width: usize) -> String {
     let prose = |text: &str| format!("{}\n", wrap_prose(text, width, 0));
     let setting = |text: &str| format!("  {}\n", wrap_prose(text, width, 2));
     let file = sanitize_display_text(&display_path(&trust.file));
@@ -834,7 +851,7 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext, width: usize) -> S
         for line in instructions.lines() {
             text.push_str(&format!(
                 "    {} {}\n",
-                style::dim(ui.color, "│"),
+                style::dim(color, "│"),
                 reveal(line)
             ));
         }
@@ -879,7 +896,7 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext, width: usize) -> S
     if any_hidden {
         text.push_str(&format!(
             "{} {}\n",
-            style::amber(ui.color, "⚠"),
+            style::amber(color, "⚠"),
             wrap_prose(
                 "This text contains hidden characters, shown here as codes like \\u{200b}. Your terminal would not show them, but a model reads them.",
                 width,
@@ -899,7 +916,7 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext, width: usize) -> S
 /// termination signal). Anything but yes declines.
 fn ask_to_send(
     trust: &RepoTrust,
-    ui: UiContext,
+    color: bool,
     width: usize,
     out: &mut dyn Write,
 ) -> anyhow::Result<Option<TrustDecision>> {
@@ -911,7 +928,7 @@ fn ask_to_send(
     write!(
         out,
         "{}{} ",
-        describe_repository_text(trust, ui, width),
+        describe_repository_text(trust, color, width),
         wrap_prose(&format!("{question} [y/N]"), width.saturating_sub(1), 0)
     )?;
     out.flush()?;
@@ -932,7 +949,7 @@ fn ask_to_send(
 fn decision_receipt(
     trust: &RepoTrust,
     decision: Option<TrustDecision>,
-    ui: UiContext,
+    color: bool,
     width: usize,
 ) -> String {
     let repo = shell_arg(&trust.repo_root);
@@ -943,7 +960,7 @@ fn decision_receipt(
             );
             format!(
                 "{} {}",
-                style::green(ui.color, "✓"),
+                style::green(color, "✓"),
                 wrap_prose(&text, width, 2)
             )
         }
@@ -993,11 +1010,15 @@ pub(crate) fn confirm_repository_text(
     acknowledge(&trust.file);
     let mut err = io::stderr().lock();
     let width = ui.current_width();
-    let decision = ask_to_send(&trust, ui, width, &mut err)?;
+    let decision = ask_to_send(&trust, ui.color, width, &mut err)?;
     if let Some(decision) = decision {
         decide(state, &trust, decision)?;
     }
-    writeln!(err, "{}", decision_receipt(&trust, decision, ui, width))?;
+    writeln!(
+        err,
+        "{}",
+        decision_receipt(&trust, decision, ui.color, width)
+    )?;
     Ok(())
 }
 

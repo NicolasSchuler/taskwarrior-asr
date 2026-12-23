@@ -34,7 +34,7 @@ use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, Warming};
 use crate::recovery::inbox::InboxSource;
 use crate::recovery::store::{
-    CaptureStage, delete_failed_capture, save_failed_transcript_with_meta,
+    CaptureStage, acquire_retry_lock, delete_failed_capture, save_failed_transcript_with_meta,
 };
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::count_noun;
@@ -719,21 +719,29 @@ impl Pipeline<'_, '_> {
         let commit_t0 = Instant::now();
         let committed =
             commit_capture_saving(tw, state_dir, items, &commit_opts, "toggle", origin, save);
-        let after = resolve_after_commit(committed.as_ref(), Original::InFlight(self.copy.take()));
         self.metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
         match committed {
-            Ok(batch) => self.committed(&batch, after.warnings, transcript, queued),
+            Ok(batch) => {
+                let after = resolve_after_commit(Ok(&batch), Original::InFlight(self.copy.take()));
+                self.committed(&batch, after.warnings, transcript, queued)
+            }
             Err(failure) => {
-                // The original holds everything again, the queued part included.
-                if let (OriginalFate::Requeued(Some(_)), Some((entry, _))) = (&after.fate, queued)
-                    && let Err(err) = delete_failed_capture(entry)
+                // When another part of the capture was already published in `failed/`, requeuing
+                // the full original must coordinate under `retry.lock` so a concurrent `inbox`
+                // cannot race or consume the entry while we also put the whole transcript back.
+                let (after_fate, after_warnings, entry_removed) = if let Some((entry, _)) = queued
+                    && failure.original_after_failure() == OriginalAfterFailure::Keep
                 {
-                    self.log
-                        .error(&format!("could not remove the inbox entry ({err})"));
-                }
-                let note = match after.fate {
+                    self.rollback_with_queued_entry(entry)
+                } else {
+                    let after =
+                        resolve_after_commit(Err(&failure), Original::InFlight(self.copy.take()));
+                    (after.fate, after.warnings, false)
+                };
+                let original_requeued = matches!(after_fate, OriginalFate::Requeued(Some(_)));
+                let note = match after_fate {
                     OriginalFate::HeldForCheck => Some(RECONCILE_NOTE.to_string()),
-                    OriginalFate::Retired => after.warnings.first().map(|warning| {
+                    OriginalFate::Retired => after_warnings.first().map(|warning| {
                         self.log.error(warning);
                         NOT_DELETED.to_string()
                     }),
@@ -751,8 +759,45 @@ impl Pipeline<'_, '_> {
                         OriginalAfterFailure::Keep => Some(NOT_KEPT.to_string()),
                     },
                 };
-                self.commit_failed(failure, note, transcript)
+                let still_queued = queued.filter(|_| !entry_removed);
+                self.commit_failed(failure, note, transcript, still_queued, original_requeued)
             }
+        }
+    }
+
+    /// Requeue the in-flight copy when a split-mode commit failed totally and its remainder could
+    /// not be saved: take `retry.lock`, check that the published inbox entry is still untouched,
+    /// move the full capture to `failed/` without clearing `commit-started` on failure, and delete
+    /// the superseded inbox entry under the same lock.
+    fn rollback_with_queued_entry(&mut self, entry: &Path) -> (OriginalFate, Vec<String>, bool) {
+        let Some(copy) = self.copy.take() else {
+            return (OriginalFate::Untouched, Vec::new(), false);
+        };
+        let Ok(_lock) = acquire_retry_lock(self.job.state_dir) else {
+            drop(copy);
+            return (OriginalFate::HeldForCheck, Vec::new(), false);
+        };
+        if !entry.exists() {
+            // Another taskvoice already opened or consumed the inbox entry: keep the in-flight
+            // copy marked for manual reconciliation rather than proposing it a second time.
+            drop(copy);
+            return (OriginalFate::HeldForCheck, Vec::new(), false);
+        }
+        // Keep `commit-started` intact until `move_to_failed` succeeds: if moving fails, the
+        // inbox entry remains in `failed/` and orphan promotion must not duplicate it.
+        match copy.move_to_failed(CaptureStage::Commit) {
+            Ok(saved) => {
+                let removed = match delete_failed_capture(entry) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        self.log
+                            .error(&format!("could not remove the inbox entry ({err})"));
+                        false
+                    }
+                };
+                (OriginalFate::Requeued(Some(saved)), Vec::new(), removed)
+            }
+            Err(err) => (OriginalFate::NotRequeued(err), Vec::new(), false),
         }
     }
 
@@ -762,6 +807,8 @@ impl Pipeline<'_, '_> {
         failure: CaptureCommitFailure,
         note: Option<String>,
         transcript: &str,
+        queued: Option<(&Path, &str)>,
+        original_requeued: bool,
     ) -> Ended {
         let WorkerJob { ctx, tw, .. } = self.job;
         // Never `failure.reason`: Taskwarrior can name an existing task in it.
@@ -778,13 +825,34 @@ impl Pipeline<'_, '_> {
             self.log
                 .error(&format!("markdown brief sync failed: {}", error_fact(&err)));
         }
-        let (title, summary) = summarize_commit_failure(
+        let (title, mut summary) = summarize_commit_failure(
             &failure,
             ctx.project.as_deref(),
             Some(transcript),
             self.job.cfg.behavior.notify_task_text,
         );
+        if original_requeued {
+            // The original recording/transcript was put back in the inbox, so the remainder is
+            // not lost; let `note` (`KEPT`) say so without contradicting it.
+            let unsaved_note = format!(
+                "{} could NOT be kept",
+                count_noun(failure.not_committed.len(), "item", "items")
+            );
+            summary = summary
+                .split(" · ")
+                .filter(|part| *part != unsaved_note)
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+        if let Some((_, waits)) = queued {
+            summary = if summary.is_empty() {
+                waits.to_string()
+            } else {
+                format!("{waits} · {summary}")
+            };
+        }
         let body = match &note {
+            Some(note) if summary.is_empty() => note.clone(),
             Some(note) => format!("{summary} · {note}"),
             None => summary,
         };

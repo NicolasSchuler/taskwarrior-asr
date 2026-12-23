@@ -26,10 +26,10 @@ use serde_json::json;
 use super::capture::run_text_string_flow;
 use super::commit::CaptureSource;
 use super::retry::{
-    discard_failed_capture, is_saved_question, load_retry_meta, lock_waiting_captures, newer_kind,
-    prepare_retry, replay_failed_capture, retry_scope, run_saved_items_flow,
+    SavedReviewExtras, discard_failed_capture, is_saved_question, load_retry_meta,
+    lock_waiting_captures, newer_kind, prepare_retry, replay_failed_capture, retry_scope,
+    run_saved_items_flow,
 };
-use super::review::left_out_lines;
 use super::workspace::pin_resolvable_targets;
 use super::{CaptureOutput, CaptureRequest, ConfirmationRequired, FlowOutcome};
 use crate::capture_commit::CaptureOrigin;
@@ -286,10 +286,7 @@ async fn open_queued(
     let payload = read_entry(path)?;
     let scope = retry_scope(&request, meta.as_ref());
     say_opening(capture, scope.project, ui);
-    let notice = changed_targets_notice(&TaskwarriorClient::default(), &payload.targets)
-        .into_iter()
-        .chain(left_out_lines(&payload.left_out))
-        .reduce(|notice, line| format!("{notice} {line}"));
+    let notice = changed_targets_notice(&TaskwarriorClient::default(), &payload.targets);
     let replay_cfg = scope.config(request.cfg);
     let captured_at = saved_capture_time(path, meta.as_ref());
     let replay = scope.request(&request, &replay_cfg, captured_at);
@@ -304,8 +301,11 @@ async fn open_queued(
                 transcript: (payload.source != InboxSource::Agent).then_some(payload.transcript),
             },
             source,
-            meta.as_ref(),
-            notice,
+            SavedReviewExtras {
+                meta: meta.as_ref(),
+                notice,
+                left_out: &payload.left_out,
+            },
         )?,
         None => run_text_string_flow(replay, output, &payload.transcript, source).await?,
     };

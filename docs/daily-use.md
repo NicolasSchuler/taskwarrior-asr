@@ -193,7 +193,7 @@ taskvoice ask --sources "Why did we keep the old tokenizer?"
 
 Keywords miss a finding worded differently from your question: “Why did we drop the old tokenizer?” shares no word with “Kept v1 because of BPE merges”. If your language model server also runs an embedding model, name it in `llm.embedding_model` (for example `nomic-embed-text` on Ollama, or the model a llama.cpp server started with `--embeddings` serves). When not everything fits in `ask.context_chars`, taskvoice then sends the tasks and findings closest in meaning to the question after those that share its words, and the line under the sources says so.
 
-- It is off by default. When on, it sends the text of tasks and findings in scope to the server's `/embeddings` endpoint: see [what leaves your machine](privacy.md#what-leaves-your-machine).
+- It is off by default. When on, it sends the text of tasks and findings in scope to the server's `/embeddings` path: see [what leaves your machine](privacy.md#what-leaves-your-machine).
 - The results are kept in `embeddings.bin` in the state directory, so later questions only send the question itself and new or changed tasks. With many tasks, the first few questions send them bit by bit.
 - If the server fails, `ask` chooses by words alone and says why. `findings` always searches exact words.
 

@@ -605,14 +605,16 @@ impl Wizard<'_, '_> {
             })?;
         }
         let mut options: Vec<(String, Choice)> = Vec::new();
-        let current_url = fields(&mut self.d.cfg, s).url.clone();
         let earlier = *self.d.choice.get(s);
-        if *self.d.configured.get(s) || earlier.is_some_and(|choice| choice != Choice::Skip) {
+        let configured = *self.d.configured.get(s);
+        let keep_url = if configured {
+            fields(&mut self.d.initial_cfg, s).url.clone()
+        } else {
+            fields(&mut self.d.cfg, s).url.clone()
+        };
+        if configured || earlier.is_some_and(|choice| choice != Choice::Skip) {
             options.push((
-                format!(
-                    "Keep the current server ({})",
-                    diagnostic_origin(&current_url)
-                ),
+                format!("Keep the current server ({})", diagnostic_origin(&keep_url)),
                 Choice::Keep,
             ));
         }
@@ -686,7 +688,8 @@ impl Wizard<'_, '_> {
             let had_key = f.key.is_some() || f.env.is_some();
             let changed = replace_provider_url(f.url, next_url, f.key, f.env);
             // The provider's own model for this. A server that stays the same keeps its model,
-            // unless the preset itself was chosen.
+            // unless the preset itself was chosen. Moving to a non-preset server restores the
+            // baseline model so an abandoned preset's model name does not leak across servers.
             let preset = match choice {
                 Choice::Preset(k) => Some(&PRESETS[k]),
                 Choice::SameAsLlm if changed => servers::preset_at(f.url),
@@ -694,6 +697,11 @@ impl Wizard<'_, '_> {
             };
             if let Some(model) = preset.and_then(|preset| preset.model(s)) {
                 *f.model = model.to_string();
+            } else if changed {
+                *f.model = match s {
+                    ProviderSection::Asr => self.d.initial_cfg.asr.model.clone(),
+                    ProviderSection::Llm => self.d.initial_cfg.llm.model.clone(),
+                };
             }
             if choice == Choice::SameAsLlm {
                 // Step::Key(Asr) is skipped for SameAsLlm, so always mirror the current LLM key.
@@ -702,8 +710,28 @@ impl Wizard<'_, '_> {
             } else if changed && had_key {
                 self.note("The server changed, so the key saved for the old one is not used.")?;
             }
+            // If the LLM changed after an earlier ASR visit used it, clear that stale ASR choice.
+            if s == ProviderSection::Llm && changed && self.d.choice.asr == Some(Choice::SameAsLlm)
+            {
+                self.d.choice.asr = None;
+                self.d.tests.asr = None;
+                self.d.key_asked.asr = false;
+                self.d.cfg.asr = self.d.initial_cfg.asr.clone();
+            }
         }
         match (choice, s) {
+            (Choice::Keep, ProviderSection::Llm) => {
+                // Returning to "Keep" after trying another server/preset restores the saved
+                // section in full; repeating "Keep" preserves edits made on this server.
+                if configured && earlier != Some(Choice::Keep) {
+                    self.d.cfg.llm = self.d.initial_cfg.llm.clone();
+                }
+            }
+            (Choice::Keep, ProviderSection::Asr) => {
+                if configured && earlier != Some(Choice::Keep) {
+                    self.d.cfg.asr = self.d.initial_cfg.asr.clone();
+                }
+            }
             (Choice::Preset(k), ProviderSection::Llm) => {
                 // Only what the provider documents: its way to turn thinking off, and no
                 // `chat_template_kwargs`, which some cloud servers refuse.
@@ -758,8 +786,24 @@ impl Wizard<'_, '_> {
         };
         let f = fields(&mut self.d.cfg, s);
         let had_key = f.key.is_some() || f.env.is_some();
-        if replace_provider_url(f.url, next, f.key, f.env) && had_key {
-            self.note("The server changed, so the key saved for the old one is not used.")?;
+        let changed = replace_provider_url(f.url, next, f.key, f.env);
+        if changed {
+            *f.model = servers::preset_at(f.url)
+                .and_then(|preset| preset.model(s))
+                .map(str::to_string)
+                .unwrap_or_else(|| match s {
+                    ProviderSection::Asr => self.d.initial_cfg.asr.model.clone(),
+                    ProviderSection::Llm => self.d.initial_cfg.llm.model.clone(),
+                });
+            if had_key {
+                self.note("The server changed, so the key saved for the old one is not used.")?;
+            }
+            if s == ProviderSection::Llm && self.d.choice.asr == Some(Choice::SameAsLlm) {
+                self.d.choice.asr = None;
+                self.d.tests.asr = None;
+                self.d.key_asked.asr = false;
+                self.d.cfg.asr = self.d.initial_cfg.asr.clone();
+            }
         }
         Ok(Nav::Next(Step::Model(s)))
     }
@@ -1083,19 +1127,25 @@ impl Wizard<'_, '_> {
 
     /// Restore the sections of servers left out by the selected mode or skipped from
     /// `initial_cfg`, so edits made before going back or skipping (including pasted API keys) are
-    /// never silently saved.
+    /// never silently saved. Called only once the user confirms saving, so pressing Esc from the
+    /// summary never wipes the server they were configuring.
     fn restore_excluded_sections(&mut self) {
         if !self.d.sets_up(ProviderSection::Llm) {
             self.d.cfg.llm = self.d.initial_cfg.llm.clone();
+            self.d.choice.llm = None;
+            self.d.tests.llm = None;
+            self.d.key_asked.llm = false;
         }
         if !self.d.sets_up(ProviderSection::Asr) {
             self.d.cfg.asr = self.d.initial_cfg.asr.clone();
             self.d.cfg.audio = self.d.initial_cfg.audio.clone();
+            self.d.choice.asr = None;
+            self.d.tests.asr = None;
+            self.d.key_asked.asr = false;
         }
     }
 
     fn summary(&mut self) -> io::Result<Nav> {
-        self.restore_excluded_sections();
         self.heading("Summary")?;
         let mut rows: Vec<(&str, String)> = vec![(
             "Capture",

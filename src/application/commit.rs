@@ -162,7 +162,7 @@ pub(super) fn keep_unstructured_capture(
     // Asked, the user chose to save the words: that needs a confirmation, not an error with
     // advice for captures nobody is asked about.
     if !output.mode.yes
-        && let Some(notice) = kept_in_inbox(state_dir, &kept)
+        && let Some(notice) = kept_in_inbox(state_dir, &kept, &error)
     {
         let ui = output.ui;
         let reason = error.summary();
@@ -196,7 +196,7 @@ pub(super) fn keep_unstructured_capture(
 pub(crate) struct SavedForLater;
 
 /// What to tell a user who kept the words for later, or `None` when they could not be kept.
-fn kept_in_inbox(state_dir: &Path, kept: &KeptWords) -> Option<String> {
+fn kept_in_inbox(state_dir: &Path, kept: &KeptWords, error: &LlmError) -> Option<String> {
     let (KeptWords::Saved(path) | KeptWords::StillQueued(path) | KeptWords::StillInInbox(path)) =
         kept
     else {
@@ -207,9 +207,11 @@ fn kept_in_inbox(state_dir: &Path, kept: &KeptWords) -> Option<String> {
         0 | 1 => "taskvoice inbox".to_string(),
         _ => inbox_command(path),
     };
-    Some(format!(
-        "Kept in the inbox: run `{command}` once the model works."
-    ))
+    Some(if matches!(error, LlmError::NothingToSave) {
+        format!("Kept in the inbox: `{command}` opens them.")
+    } else {
+        format!("Kept in the inbox: run `{command}` once the model works.")
+    })
 }
 
 /// Commit a reviewed capture, then print the receipt, notify and sync.
@@ -437,7 +439,11 @@ fn report_commit_failure(
             failure.context(safety_copy_note(what, &Ok(saved.path().to_path_buf())))
         }
         OriginalFate::NotRequeued(err) if had_in_flight => {
-            failure.context(safety_copy_note("recording", &Err(err)))
+            let what = match execution.source {
+                CaptureSource::Text => "typed text",
+                _ => "recording",
+            };
+            failure.context(safety_copy_note(what, &Err(err)))
         }
         _ => failure,
     };

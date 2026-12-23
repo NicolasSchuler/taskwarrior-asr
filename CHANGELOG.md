@@ -30,7 +30,7 @@ This version follows a usability review of every screen. Fewer things ask for yo
 
 - **Today is grouped** by Active, Overdue, Today, Next 7 days, Later and No date, with one row per task and the dates and priorities in columns. <kbd>Enter</kbd> shows the rest.
 - **Deleting asks with the task's name,** and messages say what happened: `✓ Done: Send draft · [u] undo`.
-- In Triage, <kbd>p</kbd> stays on the card. The closing line leaves out zeros.
+- In Triage, <kbd>p</kbd>, <kbd>a</kbd> and <kbd>e</kbd> stay on the card. The closing line leaves out zeros.
 - **One waiting list.** `taskvoice inbox` numbers the captures, oldest first. `inbox 2` opens number 2 and `inbox 2 --drop` discards it after asking. Today says when captures wait as it opens, and `status` does too.
 
 ### Meetings

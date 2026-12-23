@@ -2352,7 +2352,7 @@ fn the_inbox_refuses_newer_entries_reports_claims_and_survives_a_closed_terminal
 }
 
 /// Words queued without proposals are structured when opened; when the model is still
-/// unavailable, saving them for later keeps them in the inbox, not the retry queue.
+/// unavailable, leaving keeps them in the inbox without duplicating them into the retry queue.
 #[test]
 fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
     if !task_installed() {
@@ -2368,10 +2368,19 @@ fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
         r#""source": "import", "transcript": "email the reviewers", "source_file": "memo.m4a""#,
     );
     let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
-    term.wait_until("[s] keep in the inbox");
-    term.master().write_all(b"s").unwrap();
-    let frame = term.wait_until("Kept in the inbox: run");
-    assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
+    let screen = term.wait_until("[Esc] leave");
+    assert!(!screen.contains("[s] keep in the inbox"), "{screen}");
+    assert!(!screen.contains("[Esc] discard"), "{screen}");
+    term.master().write_all(b"\x1b").unwrap();
+    let (status, output) = term.output_until_exit();
+    assert!(status.success(), "{output:?}");
+    assert!(output.contains(STAYS_IN_THE_INBOX), "{output:?}");
+    assert!(entry.exists());
+    assert!(env.failed_captures().is_empty());
+
+    // Closing the terminal on the same screen also keeps the entry in the inbox without
+    // writing a duplicate failed capture.
+    assert_ends_when_the_terminal_closes(&env, &["--no-notify", "inbox"], "[Esc] leave");
     assert!(entry.exists());
     assert!(env.failed_captures().is_empty());
 }

@@ -1,6 +1,7 @@
 //! Render already-selected performance data for the terminal.
 use super::{PerfRecord, PerfSummary};
 use crate::ui::style;
+use crate::ui::views::{RenderEnv, Run, flow};
 use crate::ui::waveform::level_to_bar;
 
 /// Format a detailed per-stage timing breakdown for `--timings`.
@@ -15,9 +16,9 @@ pub fn format_timings_waterfall(rec: &PerfRecord, color: bool) -> String {
     if let Some(v) = rec.ms.asr {
         let rtf = rec
             .asr_rtf()
-            .map(|r| format!(" (rtf {r:.2}x)"))
+            .map(|r| format!(" ({r:.2}x realtime)"))
             .unwrap_or_default();
-        stages.push(format!("asr {v}ms{rtf}"));
+        stages.push(format!("speech {v}ms{rtf}"));
     }
     if let Some(v) = rec.ms.snapshot {
         stages.push(format!("snapshot {v}ms"));
@@ -25,12 +26,12 @@ pub fn format_timings_waterfall(rec: &PerfRecord, color: bool) -> String {
     if let Some(v) = rec.ms.llm {
         let tps = rec
             .llm_tok_per_sec()
-            .map(|t| format!(" ({t:.0} tok/s)"))
+            .map(|t| format!(" ({t:.0} tokens/s)"))
             .unwrap_or_default();
-        stages.push(format!("llm {v}ms{tps}"));
+        stages.push(format!("model {v}ms{tps}"));
     }
     if let Some(v) = rec.ms.commit {
-        stages.push(format!("commit {v}ms"));
+        stages.push(format!("save {v}ms"));
     }
     if let Some(v) = rec.ms.sync_md {
         stages.push(format!("markdown sync {v}ms"));
@@ -46,9 +47,13 @@ pub fn format_timings_waterfall(rec: &PerfRecord, color: bool) -> String {
     )
 }
 
-pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: bool) -> String {
+pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], env: RenderEnv) -> String {
+    let RenderEnv { width, color, .. } = env;
     if summary.runs == 0 {
-        return "No performance records match this window.".to_string();
+        return env.hanging(
+            "",
+            "No performance records match this window. Make a capture, or widen the window with `--days`.",
+        );
     }
 
     let mut lines = Vec::new();
@@ -75,10 +80,10 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
     for (name, st_opt) in [
         ("total", &summary.total),
         ("encode", &summary.encode),
-        ("asr", &summary.asr),
+        ("speech", &summary.asr),
         ("snapshot", &summary.snapshot),
-        ("llm", &summary.llm),
-        ("commit", &summary.commit),
+        ("model", &summary.llm),
+        ("save", &summary.commit),
     ] {
         if let Some(st) = st_opt {
             lines.push(format!(
@@ -107,7 +112,14 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
         summary.fallback_rate_pct
     ));
     lines.push(String::new());
-    lines.push(format!("  {}", style::muted(color, &extras.join(" · "))));
+    let extras_text = extras.join(" · ");
+    lines.extend(flow(
+        "  ",
+        &[Run::words(&extras_text, style::muted).gap(0)],
+        2,
+        width,
+        color,
+    ));
 
     if !recent_totals.is_empty() {
         let spark = render_sparkline(recent_totals);
@@ -119,7 +131,14 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
     }
 
     if let Some(hint) = &summary.hint {
-        lines.push(format!("  {} {}", style::amber(color, "hint:"), hint));
+        let lead = format!("  {} ", style::amber(color, "hint:"));
+        lines.extend(flow(
+            &lead,
+            &[Run::words(hint, style::muted).gap(0)],
+            8,
+            width,
+            color,
+        ));
     }
 
     lines.join("\n")

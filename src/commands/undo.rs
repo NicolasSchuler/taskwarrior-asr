@@ -290,12 +290,20 @@ fn describe_source(source: Option<&str>) -> String {
         "mcp" => "a coding agent".to_owned(),
         _ => match source.split_once(' ') {
             Some(("mcp", tool)) => format!("a coding agent ({})", sanitize_display_text(tool)),
-            Some(("today", action)) => format!("Today ({})", sanitize_display_text(action)),
-            Some(("triage", action)) => format!("Triage ({})", sanitize_display_text(action)),
+            Some(("today", action)) => format!("Today ({})", view_action_word(action)),
+            Some(("triage", action)) => format!("Triage ({})", view_action_word(action)),
             _ => format!("`{}`", sanitize_display_text(source)),
         },
     };
     format!(" from {phrase}")
+}
+
+/// How a view action's recorded label reads for people (`snooze` → `wait`).
+fn view_action_word(action: &str) -> String {
+    match action {
+        "snooze" => "wait".to_owned(),
+        other => sanitize_display_text(other),
+    }
 }
 
 /// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago" or "on 2026-12-01".
@@ -347,10 +355,7 @@ mod tests {
         assert_eq!(describe_source(Some("text")), " from your typed capture");
         assert_eq!(describe_source(Some("inbox")), " from an inbox capture");
         assert_eq!(describe_source(Some("add")), " from `taskvoice add`");
-        assert_eq!(
-            describe_source(Some("today snooze")),
-            " from Today (snooze)"
-        );
+        assert_eq!(describe_source(Some("today snooze")), " from Today (wait)");
         assert_eq!(
             describe_source(Some("mcp update_todo")),
             " from a coding agent (update_todo)"

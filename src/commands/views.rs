@@ -1181,7 +1181,7 @@ impl Screen<'_> {
     /// Take back the last change this screen made that is still in undo history, and only that
     /// one, whatever was recorded since.
     fn undo_last(&mut self) -> anyhow::Result<()> {
-        let Some(entry) = self.undo.pop() else {
+        let Some(entry) = self.undo.last().cloned() else {
             self.status = Some(StatusMessage::information(
                 "Nothing to undo from this screen.",
             ));
@@ -1193,6 +1193,7 @@ impl Screen<'_> {
         self.status = Some(
             match tw.undo_batch(self.writes.state_dir, &entry.batch_id) {
                 Ok(Some(report)) => {
+                    self.undo.pop();
                     self.session.took_back(&entry);
                     match report
                         .history_warnings
@@ -1204,6 +1205,7 @@ impl Screen<'_> {
                     }
                 }
                 Ok(None) => {
+                    self.undo.pop();
                     StatusMessage::information(format!("Already undone elsewhere: {}", entry.title))
                 }
                 Err(TaskwarriorError::UndoIncomplete { reason, .. }) => {

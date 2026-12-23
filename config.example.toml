@@ -46,14 +46,14 @@ base_url = "http://127.0.0.1:8080/v1"
 # api_key = ""
 # Chat model name.
 model = "qwen3"
-# Request timeout in seconds for structuring, ask and digest --summarize (minimum 5).
+# Request timeout in seconds for sorting into tasks, ask and digest --summarize (minimum 5).
 timeout_secs = 45
 # Advanced. Reasoning effort hint sent as `reasoning_effort` (for example "none" or "low"); unset
 # sends nothing.
 # reasoning_effort = "low"
 # Advanced. Send chat_template_kwargs.enable_thinking = false (llama.cpp / vLLM chat templates).
 disable_thinking = false
-# Standing instructions added to every structuring and meeting pass.
+# Standing instructions added to every sorting and meeting pass.
 # instructions = "Keep task descriptions concise and tag GPU experiments with +gpu"
 # Advanced. Extra top-level fields of every chat request, for server options taskvoice has no
 # setting for. Fields taskvoice sets itself win, and `config get` never shows the values.
@@ -88,7 +88,7 @@ animations = true
 overlay_exit = "notify"
 # Advanced. Show the raw `task` commands in Review from the start (the c key toggles them).
 show_raw_commands = false
-# Always run as with --plain: no animations or colour, and Review as lines of text with prompts
+# Always run as with --plain: no animations or color, and Review as lines of text with prompts
 # (for screen readers and logs).
 plain = false
 

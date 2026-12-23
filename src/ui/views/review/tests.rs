@@ -71,16 +71,48 @@ fn the_key_bar_keeps_help_wherever_it_fits() {
     let views: Vec<CardView<'_>> = items.iter().map(CardView::new).collect();
     let state = ReviewViewState::new(false, false);
     assert_eq!(
-        keys::review_key_bar(&views, &state, true, 30, false),
+        keys::review_key_bar(&views, &state, keys::CommitState::Ready, 30, false),
         "  [Enter] save · [Esc] discard"
     );
     assert_eq!(
-        keys::review_key_bar(&views, &state, true, 36, false),
+        keys::review_key_bar(&views, &state, keys::CommitState::Ready, 36, false),
         "  [Enter] save · [Esc] discard · [?]"
     );
     for width in [50, 80, 120] {
-        let bar = keys::review_key_bar(&views, &state, true, width, false);
+        let bar = keys::review_key_bar(&views, &state, keys::CommitState::Ready, width, false);
         assert!(display_width(&bar) <= width, "{width}: {bar:?}");
         assert!(bar.contains("[?] more"), "{width}: {bar:?}");
     }
+}
+
+/// When every card starts skipped (including a single meeting task for someone else), Review
+/// suppresses `[Enter] save` and shows `[Space] bring back` instead.
+#[test]
+fn all_skipped_review_hides_save_and_offers_bring_back() {
+    let single = [todo("[Ana] Check the split")];
+    let mut views: Vec<CardView<'_>> = single.iter().map(CardView::new).collect();
+    views[0].skipped = true;
+    let state = ReviewViewState::new(false, false);
+
+    let bar = keys::review_key_bar(&views, &state, keys::CommitState::AllSkipped, 80, false);
+    assert!(!bar.contains("[Enter]"), "{bar:?}");
+    assert!(bar.contains("[Space] bring back"), "{bar:?}");
+
+    let frame = render_review_selection(
+        None,
+        &views,
+        &crate::domain::CommitOptions::default(),
+        None,
+        &state,
+        None,
+        RenderEnv::plain(80),
+    );
+    let text = frame.lines.join("\n");
+    assert!(!text.contains("Enter saves 0"), "{text}");
+    assert!(!text.contains("invalid ones"), "{text}");
+    assert!(text.contains("[Space] bring back"), "{text}");
+
+    let mut overlay = HelpOverlay::default();
+    let help = render_review_help(&mut overlay, &state, &views, (80, 24), false).join("\n");
+    assert!(help.contains("Bring back"), "{help}");
 }

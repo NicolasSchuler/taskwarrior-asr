@@ -122,9 +122,14 @@ pub(super) fn run(
         }
         let since_previous = last_cancel_key.since_previous(is_discard_key(&key), Instant::now());
         let visible = renderer.selection_visible();
+        let selected_skipped = session
+            .cards
+            .get(session.view.selected)
+            .is_some_and(|card| card.skipped);
         let action = review_key(
             &key,
             session.cards.len(),
+            selected_skipped,
             session.request.allow_rerecord,
             session.view.confirm_discard,
             since_previous,

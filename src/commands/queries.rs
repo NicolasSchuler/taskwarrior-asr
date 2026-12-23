@@ -390,7 +390,8 @@ pub fn run_status_flow(
     if !args.oneline {
         emit_context_warning(&ctx, mode, ui);
     }
-    let scope_label = scope_project.unwrap_or("global");
+    let json_scope = scope_project.unwrap_or("global");
+    let shown_scope = scope_project.unwrap_or("all projects");
 
     // Another folder of the same scope showed the status within the cooldown: skip `task`.
     // The key includes the complete optional scope even on case-insensitive filesystems.
@@ -440,7 +441,7 @@ pub fn run_status_flow(
             io::stdout().lock(),
             "{}",
             crate::text::to_json_pretty(&json!({
-                "scope": scope_label,
+                "scope": json_scope,
                 "active": active,
                 "overdue": overdue,
                 "ready": ready,
@@ -492,7 +493,7 @@ pub fn run_status_flow(
         writeln!(
             io::stdout().lock(),
             "{} {}",
-            style::purple(ui.stdout_color, &format!("[{scope_label}]")),
+            style::purple(ui.stdout_color, &format!("[{shown_scope}]")),
             parts.join(" · ")
         )?;
         return Ok(());
@@ -502,7 +503,7 @@ pub fn run_status_flow(
         io::stdout().lock(),
         "{} {}",
         style::cyan(ui.stdout_color, "◆ taskvoice status"),
-        style::purple(ui.stdout_color, &format!("[{scope_label}]"))
+        style::purple(ui.stdout_color, &format!("[{shown_scope}]"))
     )?;
     writeln!(io::stdout().lock(), "  active:  {active}")?;
     writeln!(io::stdout().lock(), "  overdue: {overdue}")?;
@@ -733,7 +734,7 @@ pub fn run_perf_flow(
             .rev()
             .map(|r| r.total_machine_ms)
             .collect();
-        render_perf_report(&summary, &recent_totals, ui.stdout_color)
+        render_perf_report(&summary, &recent_totals, RenderEnv::stdout(ui))
     };
     writeln!(io::stdout().lock(), "{text}")?;
     Ok(())

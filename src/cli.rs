@@ -2288,7 +2288,7 @@ fn with_general_usage(
     if err.kind() != ErrorKind::ArgumentConflict {
         return err;
     }
-    let names = named_command(cmd, args);
+    let names = named_command(cmd, args, false);
     let path: Vec<&str> = names.iter().map(String::as_str).collect();
     let usage = subcommand_mut(cmd, &path).render_usage();
     err.insert(ContextKind::Usage, ContextValue::StyledStr(usage));
@@ -2302,15 +2302,23 @@ fn with_install_targets(
     cmd: &mut clap::Command,
     args: &[OsString],
 ) -> clap::Error {
+    use std::io::IsTerminal;
     // The target is the only thing `install` requires.
-    if err.kind() != ErrorKind::MissingRequiredArgument || named_command(cmd, args) != ["install"] {
+    if err.kind() != ErrorKind::MissingRequiredArgument
+        || named_command(cmd, args, true) != ["install"]
+    {
         return err;
     }
-    let width = crate::tty::size().map_or(HELP_WIDTH, |(columns, _)| usize::from(columns));
-    let list: Vec<String> = install_targets(Some(width))
-        .lines()
-        .map(|line| wrap_prose(line, width, 0))
-        .collect();
+    let width = std::io::stderr()
+        .is_terminal()
+        .then(|| crate::tty::size().map_or(HELP_WIDTH, |(columns, _)| usize::from(columns)));
+    let list: Vec<String> = match width {
+        Some(width) => install_targets(Some(width))
+            .lines()
+            .map(|line| wrap_prose(line, width, 0))
+            .collect(),
+        None => install_targets(None).lines().map(str::to_string).collect(),
+    };
     clap::Command::new("taskvoice")
         .override_help(list.join("\n") + "\n")
         .arg_required_else_help(true)
@@ -2319,21 +2327,85 @@ fn with_install_targets(
         .unwrap_or(err)
 }
 
-/// The path of the visible command that `args` name (`["meeting", "list"]`).
-fn named_command(cmd: &mut clap::Command, args: &[OsString]) -> Vec<String> {
+/// Whether `word` is an option on `cmd` (or a global option on `root`) that consumes the next
+/// argv token as its value.
+fn option_takes_next_arg(root: &clap::Command, current: &clap::Command, word: &str) -> bool {
+    let find_long = |name: &str| {
+        current
+            .get_arguments()
+            .chain(root.get_arguments().filter(|arg| arg.is_global_set()))
+            .find(|arg| {
+                arg.get_long() == Some(name)
+                    || arg.get_all_aliases().is_some_and(|a| a.contains(&name))
+            })
+    };
+    let find_short = |ch: char| {
+        current
+            .get_arguments()
+            .chain(root.get_arguments().filter(|arg| arg.is_global_set()))
+            .find(|arg| arg.get_short() == Some(ch))
+    };
+    if let Some(long) = word.strip_prefix("--") {
+        if long.contains('=') {
+            return false;
+        }
+        return find_long(long).is_some_and(|arg| arg.get_action().takes_values());
+    }
+    if let Some(shorts) = word.strip_prefix('-')
+        && !shorts.is_empty()
+    {
+        let mut chars = shorts.chars();
+        while let Some(ch) = chars.next() {
+            if let Some(arg) = find_short(ch)
+                && arg.get_action().takes_values()
+            {
+                // Attached value (`-pfoo`) consumes the rest of this token; otherwise the next.
+                return chars.next().is_none();
+            }
+        }
+    }
+    false
+}
+
+/// The path of the command that `args` name (`["meeting", "list"]`), skipping values of
+/// value-taking options so a flag value like `-p install` or `--title list` is never mistaken for
+/// a subcommand. When `visible_only` is true, hidden subcommands are ignored.
+fn named_command(cmd: &mut clap::Command, args: &[OsString], visible_only: bool) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    let mut expect_value = false;
     for word in args.iter().skip(1).filter_map(|arg| arg.to_str()) {
+        if expect_value {
+            expect_value = false;
+            continue;
+        }
         if word == "--" {
             break;
         }
         let path: Vec<&str> = names.iter().map(String::as_str).collect();
-        let found = subcommand_mut(cmd, &path)
+        if word.starts_with('-') && word.len() > 1 {
+            let current = subcommand_ref(cmd, &path);
+            expect_value = option_takes_next_arg(cmd, current, word);
+            continue;
+        }
+        let found = subcommand_ref(cmd, &path)
             .find_subcommand(word)
-            .filter(|sub| !sub.is_hide_set())
+            .filter(|sub| !visible_only || !sub.is_hide_set())
             .map(|sub| sub.get_name().to_string());
-        names.extend(found);
+        match found {
+            Some(name) => names.push(name),
+            None => break,
+        }
     }
     names
+}
+
+fn subcommand_ref<'a>(mut cmd: &'a clap::Command, path: &[&str]) -> &'a clap::Command {
+    for name in path {
+        cmd = cmd
+            .find_subcommand(name)
+            .unwrap_or_else(|| panic!("subcommand `{name}` missing"));
+    }
+    cmd
 }
 
 impl Cli {
@@ -3614,5 +3686,33 @@ mod tests {
             }
         }
         check(&command());
+    }
+
+    #[test]
+    fn named_command_skips_option_values_and_keeps_hidden_retry_usage() {
+        // `-p install` consumes `install` as the project value; the command is `completions`.
+        let err = Cli::try_parse_validated_from(args(&["-p", "install", "completions"]))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("Start a capture with a key"), "{err}");
+
+        // `--title list` consumes `list` as the title value, not `meeting list`.
+        let err = Cli::try_parse_validated_from(args(&[
+            "meeting",
+            "--title",
+            "list",
+            "--system-audio",
+            "--file",
+            "a.wav",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("cannot be used with"), "{err}");
+
+        // Hidden `retry` keeps its own usage on bad flags.
+        let err = Cli::try_parse_validated_from(args(&["retry", "--list", "--drop"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("retry"), "{err}");
     }
 }
