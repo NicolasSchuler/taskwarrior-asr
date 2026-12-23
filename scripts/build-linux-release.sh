@@ -13,12 +13,16 @@ set -euo pipefail
 # Pinned rustup-init release and SHA-256 digests from https://static.rust-lang.org/rustup/archive/.
 RUSTUP_VERSION="1.29.4"
 
-fix_ownership() {
+rustup_dir=""
+cleanup() {
+  if [[ -n "${rustup_dir}" ]]; then
+    rm -rf "${rustup_dir}"
+  fi
   if [[ -n "${HOST_UID:-}" && -d target ]]; then
     chown -R "${HOST_UID}:${HOST_GID:-${HOST_UID}}" target
   fi
 }
-trap fix_ownership EXIT
+trap cleanup EXIT
 
 dnf -y -q install gcc gcc-c++ make cmake alsa-lib-devel pkgconf-pkg-config >/dev/null
 
@@ -38,14 +42,17 @@ if ! command -v cargo >/dev/null 2>&1; then
       exit 1
       ;;
   esac
-  rustup_init="$(mktemp)"
+  # rustup-init inspects argv[0]'s basename and enters proxy mode unless it is named `rustup-init`.
+  rustup_dir="$(mktemp -d)"
+  rustup_init="${rustup_dir}/rustup-init"
   curl --proto '=https' --tlsv1.2 -sSf \
     "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${rustup_target}/rustup-init" \
     -o "${rustup_init}"
   echo "${rustup_sha256}  ${rustup_init}" | sha256sum -c -
   chmod +x "${rustup_init}"
   "${rustup_init}" -y -q --profile minimal --default-toolchain "${RUST_TOOLCHAIN:-stable}"
-  rm -f "${rustup_init}"
+  rm -rf "${rustup_dir}"
+  rustup_dir=""
   # shellcheck source=/dev/null
   . "${CARGO_HOME:-$HOME/.cargo}/env"
 fi

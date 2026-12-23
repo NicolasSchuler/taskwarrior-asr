@@ -53,10 +53,11 @@ def render_formula(version: str, checksums: dict[str, str]) -> str:
     def sha_for(target: str) -> str:
         return checksums[archive_name(target)]
 
+    # Omit an explicit `version` line: Homebrew infers it from the archive URLs, and
+    # `brew audit --strict` rejects a redundant `version` in the tap.
     return f'''class Taskvoice < Formula
   desc "Voice and text task capture for Taskwarrior, scoped to your Git repo"
   homepage "{DOCS_URL}"
-  version "{version}"
   license "MIT"
 
   livecheck do
