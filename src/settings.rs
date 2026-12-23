@@ -4,8 +4,8 @@
 //! `config set`, `unset` and `edit` write through [`ConfigDocument`], so they change only the
 //! settings involved and keep the file's comments, order and unknown keys; a new file is created
 //! with owner-only permissions. `config get` shows the values in effect (environment overrides
-//! included) and never prints an API key, a key pasted into `api_key_env`, or credentials in an
-//! address. `config` and `trust` run before the configuration is loaded, so they also work while
+//! included; without a name or `--all`, only those that differ from their defaults) and never
+//! prints an API key, a key pasted into `api_key_env`, or credentials in an address. `config` and `trust` run before the configuration is loaded, so they also work while
 //! the file is broken.
 //!
 //! `trust` records the user's decision about the settings of a repository's `.taskvoice.toml`
@@ -25,9 +25,10 @@ use crate::application::OutputMode;
 use crate::application::editor::split_editor_command;
 use crate::cli::{ConfigCommand, TrustArgs};
 use crate::config::{
-    CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, EXAMPLE_CONFIG, PassThrough, SettingDisplay,
-    check_setting_name, clear_keys_of_moved_servers, default_config_path, display_path,
-    looks_like_literal_secret, setting_env_var, shell_arg, state_dir, store_key_hint,
+    CLEAR_ON_BLANK_ENV_VARS, Config, ConfigDocument, ConfigSource, EXAMPLE_CONFIG, LoadedConfig,
+    PassThrough, SettingDisplay, check_setting_name, clear_keys_of_moved_servers,
+    default_config_path, display_path, looks_like_literal_secret, setting_env_var, shell_arg,
+    state_dir, store_key_hint,
 };
 use crate::context::{
     REPO_SETTINGS_FILE, RepoTrust, TrustDecision, TrustStatus, acknowledge, decide, decisions,
@@ -59,7 +60,14 @@ pub fn run_config_command(
             Ok(())
         }
         // The default file need not exist: then the built-in defaults are in effect.
-        ConfigCommand::Get { setting } => show_settings(config_path, setting.as_deref(), mode, ui),
+        ConfigCommand::Get {
+            setting: Some(setting),
+            ..
+        } => show_setting(config_path, setting, mode, ui),
+        ConfigCommand::Get { setting: None, all } => {
+            let listed = if *all { Listed::All } else { Listed::Changed };
+            list_settings(config_path, listed, mode, ui)
+        }
         ConfigCommand::Set { setting, value } if value == "-" => {
             // An unknown name, a bare pass-through table without `.FIELD`, or a name with a value
             // typed into it fails before anything is read from stdin.
@@ -121,15 +129,33 @@ fn value_from_stdin(setting: &str, ui: UiContext) -> anyhow::Result<String> {
 }
 
 fn note(ui: UiContext, message: &str) {
-    eprintln!("{} {message}", style::muted(ui.color, "note:"));
+    eprintln!(
+        "{} {}",
+        style::muted(ui.color, "note:"),
+        wrap_for_stderr(message, "note: ".len())
+    );
 }
 
 fn warn(ui: UiContext, message: &str) {
     eprintln!(
         "{} {}",
         style::amber(ui.color, "⚠"),
-        sanitize_display_text(message)
+        wrap_for_stderr(&sanitize_display_text(message), 2)
     );
+}
+
+/// Print one sentence or row on stdout: broken between words in a terminal, whole in a pipe.
+fn say(out: &mut impl Write, ui: UiContext, text: &str) -> io::Result<()> {
+    writeln!(out, "{}", wrap_prose(text, RenderEnv::stdout(ui).width, 0))
+}
+
+/// [`say`] for something done.
+fn say_done(out: &mut impl Write, ui: UiContext, text: &str) -> io::Result<()> {
+    say(
+        out,
+        ui,
+        &format!("{} {text}", style::green(ui.stdout_color, "✓")),
+    )
 }
 
 fn show_path(path: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Result<()> {
@@ -175,45 +201,95 @@ fn setting_json(setting: &str, shown: &SettingDisplay) -> serde_json::Value {
     })
 }
 
-fn show_settings(
+/// The settings `config get` lists without a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    /// Those that differ from their defaults, each with where it comes from.
+    Changed,
+    All,
+}
+
+/// The configuration in effect, after its warnings (not with `--json`).
+fn load_for_display(
     config_path: Option<&Path>,
-    setting: Option<&str>,
     mode: OutputMode,
     ui: UiContext,
-) -> anyhow::Result<()> {
-    if let Some(setting) = setting {
-        check_setting_name(setting).map_err(anyhow::Error::msg)?;
-    }
+) -> anyhow::Result<LoadedConfig> {
     let loaded = Config::load(config_path)?;
     if !mode.json {
         for warning in &loaded.warnings {
             warn(ui, warning);
         }
     }
+    Ok(loaded)
+}
+
+/// `taskvoice config get`: a row per setting. The hints are comments on stdout, so the output
+/// still reads as settings.
+fn list_settings(
+    config_path: Option<&Path>,
+    listed: Listed,
+    mode: OutputMode,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    let loaded = load_for_display(config_path, mode, ui)?;
     let mut out = io::stdout().lock();
-    let Some(setting) = setting else {
-        let all = loaded.config.display_settings();
-        if mode.json {
-            let rows: Vec<_> = all
-                .iter()
-                .map(|(setting, shown)| setting_json(setting, shown))
-                .collect();
-            writeln!(out, "{}", to_json_pretty(&rows)?)?;
-            return Ok(());
-        }
-        for (setting, shown) in &all {
-            let line = match shown {
-                SettingDisplay::Value(value) => format!("{setting} = {value}"),
-                SettingDisplay::Hidden => format!("{setting} = (set, hidden)"),
-                SettingDisplay::Unset => format!("# {setting} is not set"),
-            };
-            let from = active_override(setting)
-                .map(|var| format!("  # from {var}"))
-                .unwrap_or_default();
-            writeln!(out, "{}{from}", sanitize_display_text(&line))?;
-        }
+    if mode.json {
+        let rows: Vec<_> = loaded
+            .config
+            .display_settings()
+            .iter()
+            .map(|(setting, shown)| setting_json(setting, shown))
+            .collect();
+        writeln!(out, "{}", to_json_pretty(&rows)?)?;
         return Ok(());
+    }
+    let settings = match listed {
+        Listed::All => loaded.config.display_settings(),
+        Listed::Changed => loaded.config.changed_settings(),
     };
+    if settings.is_empty() {
+        say(&mut out, ui, "# Every setting has its default value.")?;
+    }
+    for (setting, shown) in &settings {
+        let line = match shown {
+            SettingDisplay::Value(value) => format!("{setting} = {value}"),
+            SettingDisplay::Hidden => format!("{setting} = (set, hidden)"),
+            // Only a default that is a value can be changed to nothing.
+            SettingDisplay::Unset if listed == Listed::Changed => format!("{setting} = (empty)"),
+            SettingDisplay::Unset => format!("# {setting} is not set"),
+        };
+        let from = match (active_override(setting), listed) {
+            (Some(var), _) => format!("  # from {var}"),
+            (None, Listed::Changed) => "  # from the config file".to_string(),
+            (None, Listed::All) => String::new(),
+        };
+        say(
+            &mut out,
+            ui,
+            &format!("{}{from}", sanitize_display_text(&line)),
+        )?;
+    }
+    if listed == Listed::Changed {
+        let file = match &loaded.source {
+            ConfigSource::File(path) => format!("# The config file is {}", display_path(path)),
+            _ => "# There is no config file yet: `taskvoice init` creates it".to_string(),
+        };
+        say(&mut out, ui, &file)?;
+        say(&mut out, ui, "# All settings: `taskvoice config get --all`")?;
+    }
+    Ok(())
+}
+
+fn show_setting(
+    config_path: Option<&Path>,
+    setting: &str,
+    mode: OutputMode,
+    ui: UiContext,
+) -> anyhow::Result<()> {
+    check_setting_name(setting).map_err(anyhow::Error::msg)?;
+    let loaded = load_for_display(config_path, mode, ui)?;
+    let mut out = io::stdout().lock();
     let shown = loaded
         .config
         .display_setting(setting)
@@ -251,13 +327,12 @@ fn set_setting(
         return report_json(setting, path, "set", &cleared);
     }
     let mut out = io::stdout().lock();
-    writeln!(
-        out,
-        "{} Set {setting} in {}",
-        style::green(ui.stdout_color, "✓"),
-        display_path(path)
+    say_done(
+        &mut out,
+        ui,
+        &format!("Set {setting} in {}", display_path(path)),
     )?;
-    report_cleared(&mut out, &cleared)?;
+    report_cleared(&mut out, ui, &cleared)?;
     if let Some(section) = setting.strip_suffix(".api_key") {
         note(
             ui,
@@ -304,14 +379,18 @@ fn unset_setting(
     let mut out = io::stdout().lock();
     let shown = display_path(path);
     if outcome.is_none() {
-        writeln!(out, "{setting} is not set in {shown}; nothing changed")?;
-    } else {
-        writeln!(
-            out,
-            "{} Removed {setting} from {shown}; its default applies",
-            style::green(ui.stdout_color, "✓")
+        say(
+            &mut out,
+            ui,
+            &format!("{setting} is not set in {shown}; nothing changed"),
         )?;
-        report_cleared(&mut out, cleared)?;
+    } else {
+        say_done(
+            &mut out,
+            ui,
+            &format!("Removed {setting} from {shown}; its default applies"),
+        )?;
+        report_cleared(&mut out, ui, cleared)?;
     }
     report_override(ui, setting);
     Ok(())
@@ -333,15 +412,18 @@ fn report_json(setting: &str, path: &Path, result: &str, cleared: &[String]) -> 
 }
 
 /// Name the key settings removed because a server moved to another address.
-fn report_cleared(out: &mut impl Write, cleared: &[String]) -> io::Result<()> {
+fn report_cleared(out: &mut impl Write, ui: UiContext, cleared: &[String]) -> io::Result<()> {
     let Some(first) = cleared.first() else {
         return Ok(());
     };
     let section = first.split('.').next().unwrap_or_default();
-    writeln!(
+    say(
         out,
-        "  Also removed {}: they were saved for the previous server. To send a key to this one, run `taskvoice config set {section}.api_key_env VARIABLE`.",
-        cleared.join(" and ")
+        ui,
+        &format!(
+            "  Also removed {}: they were saved for the previous server. To send a key to this one, run `taskvoice config set {section}.api_key_env VARIABLE`.",
+            cleared.join(" and ")
+        ),
     )
 }
 
@@ -400,9 +482,9 @@ fn edit_config_file(path: &Path, ui: UiContext) -> anyhow::Result<()> {
         for kept in clear_keys_of_moved_servers(&before, &mut cleared) {
             let section = kept.split('.').next().unwrap_or_default();
             let server = if section == "asr" {
-                "speech-to-text server"
+                "speech server"
             } else {
-                "language-model server"
+                "language model server"
             };
             warn(
                 ui,
@@ -413,10 +495,11 @@ fn edit_config_file(path: &Path, ui: UiContext) -> anyhow::Result<()> {
         }
     }
     if loaded.warnings.is_empty() {
+        let message = format!("{} loads without problems", display_path(path));
         eprintln!(
-            "{} {} loads without problems",
+            "{} {}",
             style::green(ui.color, "✓"),
-            display_path(path)
+            wrap_for_stderr(&message, 2)
         );
     }
     Ok(())
@@ -443,17 +526,22 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
                 to_json(&json!({"file": file, "revoked": removed}))?
             )?;
         } else if removed {
-            writeln!(
-                out,
-                "{} Revoked: taskvoice leaves out the settings from {} that need approval, and interactive captures ask again",
-                style::green(ui.stdout_color, "✓"),
-                display_path(&file)
+            say_done(
+                &mut out,
+                ui,
+                &format!(
+                    "Revoked: taskvoice leaves out the settings from {} that need approval, and interactive captures ask again",
+                    display_path(&file)
+                ),
             )?;
         } else {
-            writeln!(
-                out,
-                "There was no decision about {}; nothing changed",
-                display_path(&file)
+            say(
+                &mut out,
+                ui,
+                &format!(
+                    "There was no decision about {}; nothing changed",
+                    display_path(&file)
+                ),
             )?;
         }
         return Ok(());
@@ -461,18 +549,38 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
     let root = repository_root(&start)?;
     let Some(trust) = repo_trust(&root, &state).map_err(anyhow::Error::msg)? else {
         let file = root.join(REPO_SETTINGS_FILE);
+        let exists = file.is_file();
         if mode.json {
             writeln!(
                 out,
                 "{}",
-                to_json(&json!({"file": file, "status": "nothing_to_approve"}))?
+                to_json(&json!({"file": file, "status": "nothing_to_approve", "exists": exists}))?
+            )?;
+        } else if exists {
+            say(
+                &mut out,
+                ui,
+                &format!(
+                    "{} has no instructions, vocabulary, sync_markdown or meetings_dir: nothing to approve",
+                    display_path(&file)
+                ),
             )?;
         } else {
-            writeln!(
-                out,
-                "{} has no instructions, vocabulary, sync_markdown or meetings_dir: nothing to approve",
-                display_path(&file)
+            say(
+                &mut out,
+                ui,
+                &format!(
+                    "There is no {REPO_SETTINGS_FILE} in {}, so there is nothing to approve. A repository needs one only for settings of its own, such as its project name or its vocabulary.",
+                    display_path(&root)
+                ),
             )?;
+            if !decisions(&state).is_empty() {
+                say(
+                    &mut out,
+                    ui,
+                    "Earlier decisions: `taskvoice trust --list`",
+                )?;
+            }
         }
         return Ok(());
     };
@@ -485,11 +593,13 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
                 to_json(&trust_json(&trust, Some(TrustDecision::Approved)))?
             )?;
         } else {
-            writeln!(
-                out,
-                "{} The settings from {} are already approved; `taskvoice trust --revoke` withdraws them",
-                style::green(ui.stdout_color, "✓"),
-                display_path(&trust.file)
+            say_done(
+                &mut out,
+                ui,
+                &format!(
+                    "The settings from {} are already approved; `taskvoice trust --revoke` withdraws them",
+                    display_path(&trust.file)
+                ),
             )?;
         }
         return Ok(());
@@ -657,9 +767,12 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
         return Ok(());
     }
     if rows.is_empty() {
-        writeln!(
-            out,
-            "No decisions yet. Captures ask (or tell you) when a repository's {REPO_SETTINGS_FILE} has settings that need approval."
+        say(
+            &mut out,
+            ui,
+            &format!(
+                "No decisions yet. Captures ask (or tell you) when a repository's {REPO_SETTINGS_FILE} has settings that need approval."
+            ),
         )?;
         return Ok(());
     }
@@ -675,11 +788,14 @@ fn list_decisions(state: &Path, mode: OutputMode, ui: UiContext) -> anyhow::Resu
             "unreadable" => "  (the file does not load)",
             _ => "  (file is gone)",
         };
-        writeln!(
-            out,
-            "{decision}  {}  {}{note}",
-            entry.decided_at.format("%Y-%m-%d"),
-            sanitize_display_text(&display_path(&entry.path))
+        say(
+            &mut out,
+            ui,
+            &format!(
+                "{decision}  {}  {}{note}",
+                entry.decided_at.format("%Y-%m-%d"),
+                sanitize_display_text(&display_path(&entry.path))
+            ),
         )?;
     }
     Ok(())
@@ -728,7 +844,7 @@ fn describe_repository_text(trust: &RepoTrust, ui: UiContext, width: usize) -> S
             .iter()
             .map(|term| reveal(term))
             .collect();
-        text.push_str("  vocabulary, for speech-to-text and the language model:\n");
+        text.push_str("  vocabulary, for the speech server and the language model:\n");
         text.push_str(&format!("    {}\n", terms.join(", ")));
     }
     if let Some(target) = &settings.sync_markdown {

@@ -198,6 +198,7 @@ but `resume`.";
 const CONFIG_EXAMPLES: &str = "\
 Examples:
   taskvoice config path                      Which file taskvoice reads
+  taskvoice config get                       What you changed; --all for the rest
   taskvoice config get llm.model             The value in effect, keys hidden
   taskvoice config set llm.base_url http://localhost:8080/v1
   taskvoice config set vocabulary \"RoPE, FlashAttention-3\"
@@ -1591,14 +1592,18 @@ pub enum ConfigCommand {
     /// That is `--config`, `TASKVOICE_CONFIG` or the default, whether or not the file exists yet.
     Path,
 
-    /// Print the value in effect of one setting, or of all; never a key.
+    /// Print one setting, or those you changed; never a key.
     ///
-    /// For a setting such as `llm.model`, environment overrides included. API keys are never
+    /// Without a name, lists the settings that differ from their defaults and whether the config
+    /// file or the environment sets each. The values are the ones in effect; API keys are never
     /// shown.
     Get {
         /// The setting, as `table.key` (for example `asr.timeout_secs`), or `vocabulary`.
         #[arg(value_name = "SETTING")]
         setting: Option<String>,
+        /// List every setting, also those at their default (`--json` always does).
+        #[arg(long, conflicts_with = "setting")]
+        all: bool,
     },
 
     /// Change one setting in the config file.
