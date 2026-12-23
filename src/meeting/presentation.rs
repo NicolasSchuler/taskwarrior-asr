@@ -321,7 +321,14 @@ pub fn render_meeting_transcribing_frame(
         let done = completed_chunks.min(total_chunks);
         label.push_str(&format!(" ({done} of {total_chunks} parts done)"));
     }
-    vec![header, progress.row(&label, env)]
+    let keys = stop_key("the recording is kept", env);
+    vec![header, progress.row(&label, env), keys]
+}
+
+/// The key row while a meeting is worked on: Esc stops, and what is `kept` then.
+fn stop_key(kept: &str, env: RenderEnv) -> String {
+    let hint = KeyHint::new(format!("[Esc] stop, {kept}"), ESSENTIAL).or_short("[Esc] stop");
+    render_key_hints(&[hint], env.width, env.color)
 }
 
 /// The meeting stepper at its Review step, the header a meeting's Review keeps.
@@ -346,7 +353,8 @@ pub fn render_meeting_summarizing_frame(
         "Summarizing meeting ({})",
         count_noun(word_count, "word", "words")
     );
-    vec![header, progress.row(&label, env)]
+    let keys = stop_key("the transcript is kept", env);
+    vec![header, progress.row(&label, env), keys]
 }
 
 /// Summary printed to scrollback once a meeting is summarized and saved. Long rows wrap under

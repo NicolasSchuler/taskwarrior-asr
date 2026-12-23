@@ -1,4 +1,4 @@
-"""Loopback stand-in for an OpenAI-compatible speech-to-text and language-model server.
+"""Loopback stand-in for an OpenAI-compatible speech and language model server.
 
 Used by demo/record-docs.sh to record the documentation pictures. Every answer is synthetic and
 fixed: no model runs, nothing leaves the machine, and requests are neither logged nor stored.

@@ -533,7 +533,7 @@ fn print_report(report: &Report, dir: &Path, output: CaptureOutput) -> anyhow::R
         let imported = format!(
             "Imported {} into the inbox: `taskvoice inbox` opens {}",
             count_noun(report.imported.len(), "recording", "recordings"),
-            if one { "it" } else { "them one by one" },
+            if one { "it" } else { "them" },
         );
         let mark = style::cyan(color, "◆");
         writeln!(out, "{}", env.hanging(&format!("{mark} "), &imported))?;

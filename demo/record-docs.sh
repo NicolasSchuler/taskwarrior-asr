@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Record the pictures in docs/assets/ again: live terminal recordings of taskvoice in throwaway
-# sandboxes, with a loopback stand-in for the speech-to-text and language-model servers, plus two
+# sandboxes, with a loopback stand-in for the speech and language model servers, plus two
 # simulated screens drawn by taskvoice's own view functions.
 #
 #   demo/record-docs.sh [OUTPUT_DIR] [SCENE...]
@@ -247,11 +247,11 @@ when() {
 print((datetime.datetime.now() + datetime.timedelta(days=float(sys.argv[1]))).strftime(sys.argv[2]))' "$@"
 }
 
-hero() { # A voice memo -> Review -> change the due date -> commit -> task list
+hero() { # A voice memo -> Review -> change the due date -> save -> task list
   scene hero 19 2 'taskvoice add "Prepare figures" >/dev/null
 task rc.verbose=nothing add project:paper "Book the conference travel" >/dev/null'
   run "taskvoice record --file memo.wav"
-  wait_for "[Enter] commit"; sleep 2.4
+  wait_for "[Enter] save"; sleep 2.4
   key Tab; sleep 0.8
   key Tab; sleep 0.8
   key C-u; sleep 0.3
@@ -263,10 +263,10 @@ task rc.verbose=nothing add project:paper "Book the conference travel" >/dev/nul
   animation hero
 }
 
-review() { # A typed capture: change a title, undo it, skip an item, commit
-  scene review 14 1 ':'
+review() { # A typed capture: change a title, undo it, skip an item, save
+  scene review 16 1 ':'
   run 'taskvoice text "Send the draft tomorrow, buy a birthday present"'
-  wait_for "[Enter] commit"; sleep 2.2
+  wait_for "[Enter] save"; sleep 2.2
   key Tab; sleep 0.9
   type_text " to the editor"; sleep 0.7
   key Enter; sleep 1.8
@@ -289,16 +289,16 @@ task rc.verbose=nothing 2 start >/dev/null"
   key Enter; sleep 2.2
   key Enter; sleep 0.6
   key k; sleep 0.7
-  key s; wait_for "started"; sleep 1.6
+  key s; wait_for "Started"; sleep 1.6
   key j; sleep 0.7
-  key d; wait_for "completed"; sleep 1.8
-  key u; wait_for "undone"; sleep 1.8
+  key d; wait_for "Done:"; sleep 1.8
+  key u; wait_for "Undone"; sleep 1.8
   key q
   finish today fullscreen
   animation today
 }
 
-triage() { # Triage: raise one stale task's priority, the next card is shown
+triage() { # Triage: raise the priority of a task nobody touched for weeks
   scene triage 10 1 "printf '%s\n' \
 '[{\"description\":\"Check related work for 2026 tokenizer papers\",\"project\":\"paper\",\"status\":\"pending\",\"entry\":\"$(when -60 %Y%m%dT090000Z)\",\"modified\":\"$(when -48 %Y%m%dT090000Z)\",\"uuid\":\"6f1d1b9e-4c1a-4d55-9a51-0b1a2c3d4e5f\",\"annotations\":[{\"entry\":\"$(when -48 %Y%m%dT090000Z)\",\"description\":\"Ana suggested the ACL Anthology search\"}]},
 {\"description\":\"Ask the venue about supplementary video\",\"project\":\"paper\",\"status\":\"pending\",\"entry\":\"$(when -40 %Y%m%dT090000Z)\",\"modified\":\"$(when -31 %Y%m%dT090000Z)\",\"uuid\":\"0c9e7a52-8b3d-4f60-9e21-5d4c3b2a1f09\",\"due\":\"$(when 5 %Y%m%dT170000Z)\"},
@@ -306,7 +306,7 @@ triage() { # Triage: raise one stale task's priority, the next card is shown
 | task rc.verbose=nothing import - >/dev/null"
   run "taskvoice triage"
   wait_for "quit"; sleep 1.6
-  key p; wait_for "raised"; sleep 2.0
+  key p; wait_for "Priority H"; sleep 2.0
   key q
   finish triage fullscreen
   still triage 8
@@ -317,8 +317,7 @@ ask() { # A typed question, answered from tasks and findings, with its sources
 taskvoice add "Send draft" --due tomorrow >/dev/null'
   run 'taskvoice ask "What did the editor ask for?"'
   finish ask
-  # Up to the sources: the next rows say how much was searched, a line that wraps mid-word at
-  # 78 columns.
+  # Up to the sources: the next rows only say how much was searched.
   still ask 10
 }
 

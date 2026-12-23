@@ -24,7 +24,9 @@ pub(crate) fn poll_cancel_key(ui: UiContext) -> bool {
             && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && matches!(
                 (key.code, key.modifiers),
-                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                (KeyCode::Esc, _)
+                    | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                    | (KeyCode::Char('q'), KeyModifiers::NONE)
             )
         {
             return true;

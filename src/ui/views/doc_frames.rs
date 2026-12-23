@@ -14,8 +14,9 @@ use chrono::Local;
 use serde_json::{Value, json};
 
 use super::{
-    AfterRecording, CaptureInput, Progress, RecordingStatus, RenderEnv, render_recording_frame,
-    render_structuring_frame, render_transcribing_frame, responsive_waveform_width,
+    AfterRecording, CaptureInput, Progress, RecordingStatus, RenderEnv, render_processing_keys,
+    render_recording_frame, render_structuring_frame, render_transcribing_frame,
+    responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
 
@@ -184,18 +185,23 @@ fn recording_cast() -> Cast {
             elapsed: Duration::from_secs_f64(tick as f64 * FRAME_SECS),
         })
     };
+    let RenderEnv { width, color, .. } = env();
+    let keys = render_processing_keys(false, "discard", width, color);
     for progress in ticks(14, "whisper-large-v3") {
-        let rows = render_transcribing_frame(progress, Some(REPO), CaptureInput::Microphone, env());
+        let mut rows =
+            render_transcribing_frame(progress, Some(REPO), CaptureInput::Microphone, env());
+        rows.push(keys.clone());
         cast.frame(FRAME_SECS, &rows);
     }
     for progress in ticks(18, "qwen3-8b") {
-        let rows = render_structuring_frame(
+        let mut rows = render_structuring_frame(
             progress,
             TRANSCRIPT,
             Some(REPO),
             CaptureInput::Microphone,
             env(),
         );
+        rows.push(keys.clone());
         cast.frame(FRAME_SECS, &rows);
     }
     cast

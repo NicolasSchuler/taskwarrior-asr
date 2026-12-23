@@ -612,7 +612,7 @@ pub fn render_today_list(
         now, width, color, ..
     } = env;
     let active = tasks.iter().filter(|t| t.is_active()).count();
-    let mut meta = format!("· {} ready", tasks.len());
+    let mut meta = format!("· {} open", tasks.len());
     for (count, what) in [(active, "active"), (waiting, "waiting")] {
         if count > 0 {
             meta.push_str(&format!(" · {count} {what}"));

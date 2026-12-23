@@ -1397,7 +1397,7 @@ fn today_plain_renders_15_tasks_and_counts_native_waiting_tasks() {
         String::from_utf8_lossy(&today_plain.stderr)
     );
     let plain_txt = String::from_utf8(today_plain.stdout).unwrap();
-    assert!(plain_txt.contains("15 ready"), "got: {plain_txt}");
+    assert!(plain_txt.contains("15 open"), "got: {plain_txt}");
     assert!(plain_txt.contains("1 waiting"), "got: {plain_txt}");
     for n in 1..=15 {
         assert!(

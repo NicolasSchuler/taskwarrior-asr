@@ -1515,6 +1515,31 @@ async fn closing_the_terminal_on_a_progress_screen_ends_the_command() {
     });
 }
 
+/// While a meeting is summarized the screen says how to stop and what is kept then; `q` stops
+/// like Esc, and the meeting can be picked up again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_meeting_summary_can_be_stopped_and_says_that_the_transcript_is_kept() {
+    if !task_installed() {
+        return;
+    }
+    let llm = slow_llm("{}").await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    write(env.repo.join("notes.txt"), "Ana sends the draft on Friday.").unwrap();
+    tokio::task::block_in_place(|| {
+        for key in [&b"\x1b"[..], b"q"] {
+            let args = ["meeting", "--transcript", "notes.txt"];
+            let mut term = Terminal::launch(env.cmd().args(args));
+            term.wait_until("[Esc] stop, the transcript is kept");
+            term.master().write_all(key).unwrap();
+            term.wait_until("Stopped before the summary. The transcript is saved:");
+            assert!(term.wait_exit().success());
+        }
+        let kept = env.cmd().args(["meeting", "list", "--json"]).output();
+        let kept: Vec<serde_json::Value> = serde_json::from_slice(&kept.unwrap().stdout).unwrap();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+    });
+}
+
 /// Typed words are on disk before the language model gets them, like a recording: closing the
 /// window while it is still thinking loses nothing, and discarding them leaves no copy behind.
 #[tokio::test(flavor = "multi_thread")]

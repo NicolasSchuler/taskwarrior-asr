@@ -488,7 +488,7 @@ mod tests {
 
     fn list_frame(selected: usize) -> Vec<String> {
         let mut lines = vec![
-            "◆ taskvoice today [paper] · 40 ready".to_string(),
+            "◆ taskvoice today [paper] · 40 open".to_string(),
             String::new(),
         ];
         lines.extend((0..40).map(|i| {

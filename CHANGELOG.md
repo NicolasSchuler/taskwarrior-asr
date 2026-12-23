@@ -4,6 +4,54 @@ This file lists the changes people notice when they upgrade taskvoice. The guide
 
 ## Unreleased
 
+This version follows a usability review of every screen. Fewer things ask for your attention at once, a failure says what is safe and what to do next, and a key means the same everywhere. Task history, saved captures, meetings and the config file keep working.
+
+### You may need to do something
+
+- **The hotkey saves less by itself.** New tasks and findings are saved at once, as before. Changes to tasks you already have (done, edit, note, start, stop) and anything the model proposed but taskvoice could not use now wait in the inbox until you look at them. `taskvoice toggle --no-inbox` saves everything at once, as 0.2.2 did; `behavior.hotkey_inbox = true` still queues everything ([Global hotkey](docs/integrations.md#global-hotkey)).
+- **Three keys changed in Review.** <kbd>g</kbd> goes to the first card and <kbd>G</kbd> to the last, as in Today; only <kbd>Space</kbd> skips a card (<kbd>x</kbd> no longer does); and <kbd>e</kbd> changes the card in place, while <kbd>E</kbd> opens your editor. The project is changed with the card's other fields. See the [Keyboard reference](docs/keys.md).
+- **`taskvoice inbox` lists every capture that waits**, queued or failed. A script that reads `inbox --json` now also gets the failed ones: filter on the new `kind` field, and expect `source` to be `null` for them. `taskvoice retry` and its JSON still work, but help and messages point to `inbox` ([JSON output](docs/scripting.md#json-output)).
+- **`taskvoice -h` is shorter.** It shows the seven commands most people need. `taskvoice --help` lists all of them.
+- **`doctor` and `config get` show what needs your attention.** Add `--all` for every check or setting. The JSON output is unchanged.
+- **Messages use other words.** taskvoice says "save", "speech server", "language model" and "untouched for 14 days" where it said "commit", "ASR", "LLM" and "stale". A script that searches the text of a message needs the new wording; JSON fields, exit codes and settings keep their names.
+
+### Captures and Review
+
+- **When something fails,** the screen says what happened, that your words are kept, and how to fix it. <kbd>r</kbd> tries again. Typed text is now kept like a recording while the model works, so closing the window loses nothing.
+- **Usable items are kept** when the model gets another one wrong. Review lists what was left out and why, for captures, the hotkey and meetings.
+- **"No task or finding in these words"** replaces an error when there is nothing to save. Asking to delete a task says where to do it: taskvoice never deletes by voice.
+- **Edits show old → new** in Review and on the receipt, compared with the task as it is.
+- **Review is calmer.** It names a project only when it differs from the one in the header, and mentions the transcript only when it is left off. Key bars show at most six actions; <kbd>?</kbd> lists the rest.
+- **The recording screen** shows one level display, the time and the keys, and names the microphone when it hears nothing.
+- **Notifications** start with what is safe and end with the next command. They contain no paths or server addresses.
+- **`next week` is a date** (in 7 days), and `next friday` means the same as `friday`.
+
+### Today, Triage and lists
+
+- **Today is grouped** by Active, Overdue, Today, Next 7 days, Later and No date, with one row per task and the dates and priorities in columns. <kbd>Enter</kbd> shows the rest.
+- **Deleting asks with the task's name,** and messages say what happened: `✓ Done: Send draft · [u] undo`.
+- In Triage, <kbd>p</kbd> stays on the card. The closing line leaves out zeros.
+- **One waiting list.** `taskvoice inbox` numbers the captures, oldest first. `inbox 2` opens number 2 and `inbox 2 --drop` discards it after asking. `today` and `status` say when captures wait.
+
+### Meetings
+
+- **Tasks for other people start as skipped** once you set `meeting.my_name`; with `--yes` they are left out and named ([Meetings](docs/meetings.md)).
+- **Leaving a meeting's Review** asks "Save no tasks? The meeting note stays." While a meeting is transcribed or summarized, the screen says that <kbd>Esc</kbd> stops it and what is kept.
+- `meeting show` has headings and wrapped text; `--raw` still prints the Markdown.
+
+### Setup and help
+
+- **Setup asks less.** It tests servers on this computer by itself, asks for a key only when one is needed, and no longer asks about the finding tag or the spoken language. Without a server, <kbd>Enter</kbd> skips it and you can add tasks by hand. After a failed test you can choose again, skip or save anyway, and the end says "Not ready yet" with the next step.
+- **`taskvoice install`** without a target lists them. `install hotkey` lists the tools for your system, and `--tool NAME` prints one recipe.
+- `config.example.toml` marks the settings most people never need.
+
+### Text and layout
+
+- **Everything readable is in your normal text color.** Faint text is only used for separators and finished steps; color marks states such as overdue or active.
+- **Printed reports** (`standup`, `digest`, `context`, `meeting show`) are laid out on a terminal, and messages break between words. In a pipe the reports are plain Markdown and each message stays on one line.
+- **Empty lists** name a next step, and a command you stop says what is safe instead of "Cancelled."
+- Fixed: closing the terminal while words were being saved for later could end with a crash message.
+
 ## 0.2.2 (2026-12-23)
 
 - **Linux release build fix.** Avoided a `SIGPIPE` (exit code 141) race on `ldd --version` under `set -euo pipefail` in `scripts/build-linux-release.sh` so both `x86_64` and `aarch64` Linux release artifacts build reliably.
