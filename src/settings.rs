@@ -575,11 +575,7 @@ pub fn run_trust_command(args: &TrustArgs, mode: OutputMode, ui: UiContext) -> a
                 ),
             )?;
             if !decisions(&state).is_empty() {
-                say(
-                    &mut out,
-                    ui,
-                    "Earlier decisions: `taskvoice trust --list`",
-                )?;
+                say(&mut out, ui, "Earlier decisions: `taskvoice trust --list`")?;
             }
         }
         return Ok(());

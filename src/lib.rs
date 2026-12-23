@@ -164,7 +164,7 @@ use application::{CaptureOutput, CaptureRequest, OutputMode};
 use crate::cli::{Command, CommandPolicy, Signals};
 use crate::config::{Config, LoadedConfig, state_dir};
 use crate::context::resolve_context;
-use crate::doctor::DoctorOptions;
+use crate::doctor::{DoctorOptions, DoctorOutput};
 use crate::mcp::{McpOptions, McpServer};
 use crate::shutdown::{
     install_termination_watcher, stopped_by_signal_error, termination_requested,
@@ -546,7 +546,11 @@ impl<'a> Session<'a> {
         let report = doctor::run_doctor_with_options(
             self.cfg(),
             self.output.ui,
-            self.cli.json,
+            match (self.cli.json, args.all) {
+                (true, _) => DoctorOutput::Json,
+                (false, true) => DoctorOutput::AllChecks,
+                (false, false) => DoctorOutput::Problems,
+            },
             DoctorOptions {
                 skip_mic: args.skip_mic || skip_mic_env,
                 skip_asr: args.skip_asr,

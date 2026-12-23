@@ -12,8 +12,9 @@
 //! against `doctor`; every failure and warning comes with a next step, listed under the table.
 //!
 //! Doctor reads state but does not change it: no task is written and no file in the state
-//! directory is created or removed. The live checklist is drawn on stderr; the final table and
-//! its next steps, or the `--json` report, go to stdout. Both are drawn by [`presentation`].
+//! directory is created or removed. The live checklist is drawn on stderr; the final report goes
+//! to stdout: the problems, how many checks passed and the next steps, every check with `--all`,
+//! or the complete `--json` report. Both are drawn by [`presentation`].
 
 mod presentation;
 
@@ -42,10 +43,10 @@ use crate::taskwarrior::{
 };
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::views::RenderEnv;
+use crate::ui::views::{RenderEnv, wrap_prose};
 use crate::ui::{TerminalGuard, UiContext};
 use crate::worker_log::{last_run_error, worker_log_path};
-use presentation::{render_doctor_checks, render_next_steps};
+use presentation::{render_doctor_checks, render_next_steps, render_problems};
 
 /// Row names, in the order the rows appear (also the `name` of each check in `--json`).
 pub const CONFIG_ROW: &str = "Configuration";
@@ -72,6 +73,17 @@ const MIC_PROBE_DURATION: Duration = Duration::from_millis(1600);
 
 /// Peak RMS below which a microphone that delivered a non-zero signal counts as near-silent.
 const QUIET_MIC_RMS: f32 = 0.001;
+
+/// What `doctor` prints when the checks are done. All of them run either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorOutput {
+    /// The problems, how many checks passed, and the next steps.
+    Problems,
+    /// Every check, then the next steps (`--all`).
+    AllChecks,
+    /// The complete report (`--json`).
+    Json,
+}
 
 /// What `doctor` checks besides the configuration itself, and what it reports about it.
 #[derive(Debug, Clone)]
@@ -350,9 +362,10 @@ fn set_row(row: &mut DoctorCheckResult, verdict: Verdict, required: bool) {
 pub async fn run_doctor_with_options(
     cfg: &Config,
     ui: UiContext,
-    json_output: bool,
+    output: DoctorOutput,
     opts: DoctorOptions,
 ) -> anyhow::Result<DoctorReport> {
+    let draws_live = output != DoctorOutput::Json && ui.is_tty;
     let mut rows = Vec::new();
     let config_row = new_row(&mut rows, CONFIG_ROW);
     let tw_row = new_row(&mut rows, TASKWARRIOR_ROW);
@@ -367,13 +380,13 @@ pub async fn run_doctor_with_options(
         .notify
         .map(|send| (new_row(&mut rows, NOTIFICATIONS_ROW), send));
 
-    let mut guard = if !json_output && ui.is_tty {
+    let mut guard = if draws_live {
         Some(TerminalGuard::enter(ui)?)
     } else {
         None
     };
 
-    let mut renderer = if !json_output && ui.is_tty {
+    let mut renderer = if draws_live {
         Some(InlineRenderer::new(ui))
     } else {
         None
@@ -537,20 +550,25 @@ pub async fn run_doctor_with_options(
 
     let report = DoctorReport::finish(rows)?;
     let mut out = io::stdout().lock();
-    if json_output {
-        writeln!(out, "{}", crate::text::to_json_pretty(&report)?)?;
-    } else {
-        let width = ui.current_width();
-        let env = RenderEnv {
-            color: ui.stdout_color,
-            animations: false,
-            ..RenderEnv::new(ui, width)
-        };
-        let table = render_doctor_checks(&report.checks, 0, env);
-        let steps = render_next_steps(&report.checks, ui.stdout_color, width);
-        for line in table.iter().chain(&steps) {
-            writeln!(out, "{line}")?;
+    let env = RenderEnv::stdout(ui);
+    let table = match output {
+        DoctorOutput::Json => {
+            writeln!(out, "{}", crate::text::to_json_pretty(&report)?)?;
+            return Ok(report);
         }
+        DoctorOutput::Problems => render_problems(&report.checks, env),
+        DoctorOutput::AllChecks => render_doctor_checks(&report.checks, 0, env),
+    };
+    let steps = render_next_steps(&report.checks, env);
+    for line in table.iter().chain(&steps) {
+        writeln!(out, "{line}")?;
+    }
+    if output == DoctorOutput::Problems {
+        writeln!(
+            out,
+            "\n{}",
+            wrap_prose("Every check: `taskvoice doctor --all`", env.width, 0)
+        )?;
     }
 
     Ok(report)
@@ -1508,7 +1526,12 @@ mod tests {
             opts.skip_asr = true;
             opts.skip_llm = true;
             opts.notify = notify;
-            run_doctor_with_options(&cfg, UiContext::plain_for_tests(80), true, opts)
+            run_doctor_with_options(
+                &cfg,
+                UiContext::plain_for_tests(80),
+                DoctorOutput::Json,
+                opts,
+            )
         };
         let report = run(None).await.unwrap();
         assert!(report.checks.iter().all(|c| c.name != NOTIFICATIONS_ROW));
@@ -1731,7 +1754,7 @@ mod tests {
         let report = run_doctor_with_options(
             &cfg,
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             options(
                 tmp.path(),
                 TaskwarriorClient::with_isolated_store("task", &taskrc, &data),
@@ -1773,7 +1796,7 @@ mod tests {
         let env_fail = run_doctor_with_options(
             &unset_env_cfg,
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             options(
                 tmp.path(),
                 TaskwarriorClient::with_isolated_store("task", &taskrc, &data),
@@ -1802,7 +1825,7 @@ mod tests {
         let fail_report = run_doctor_with_options(
             &bad_cfg,
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             options(
                 tmp.path(),
                 TaskwarriorClient::with_isolated_store("task", &taskrc, &data),
@@ -1837,7 +1860,7 @@ mod tests {
         let report = run_doctor_with_options(
             &cfg,
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             options(tmp.path(), missing_task(&tmp)),
         )
         .await
@@ -1872,7 +1895,7 @@ mod tests {
         let report = run_doctor_with_options(
             &endpoints(&asr, &llm),
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             options(tmp.path(), missing_task(&tmp)),
         )
         .await
@@ -1936,7 +1959,7 @@ mod tests {
         let report = run_doctor_with_options(
             &endpoints(&asr, &llm),
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             options(tmp.path(), missing_task(&tmp)),
         )
         .await
@@ -2140,9 +2163,14 @@ mod tests {
             llm: true,
         };
 
-        let report = run_doctor_with_options(&cfg, UiContext::plain_for_tests(80), true, opts)
-            .await
-            .unwrap();
+        let report = run_doctor_with_options(
+            &cfg,
+            UiContext::plain_for_tests(80),
+            DoctorOutput::Json,
+            opts,
+        )
+        .await
+        .unwrap();
 
         let asr = row(&report, ASR_ROW);
         assert_eq!(asr.status, CheckStatus::Skip, "{asr:?}");
@@ -2179,9 +2207,14 @@ mod tests {
             ..Default::default()
         };
 
-        let report = run_doctor_with_options(&cfg, UiContext::plain_for_tests(80), true, opts)
-            .await
-            .unwrap();
+        let report = run_doctor_with_options(
+            &cfg,
+            UiContext::plain_for_tests(80),
+            DoctorOutput::Json,
+            opts,
+        )
+        .await
+        .unwrap();
 
         for name in [MICROPHONE_ROW, ASR_ROW, LLM_ROW] {
             assert_eq!(status(&report, name), CheckStatus::Skip, "{report:?}");
@@ -2215,9 +2248,14 @@ mod tests {
             llm: false,
         };
 
-        let report = run_doctor_with_options(&cfg, UiContext::plain_for_tests(80), true, opts)
-            .await
-            .unwrap();
+        let report = run_doctor_with_options(
+            &cfg,
+            UiContext::plain_for_tests(80),
+            DoctorOutput::Json,
+            opts,
+        )
+        .await
+        .unwrap();
 
         let asr = row(&report, ASR_ROW);
         assert_eq!(asr.status, CheckStatus::Fail, "{asr:?}");
@@ -2250,7 +2288,7 @@ mod tests {
         let report = run_doctor_with_options(
             &endpoints(&asr, &llm),
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             opts,
         )
         .await
@@ -2281,7 +2319,7 @@ mod tests {
         let report = run_doctor_with_options(
             &cfg,
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             options(tmp.path(), missing_task(&tmp)),
         )
         .await
@@ -2300,7 +2338,7 @@ mod tests {
         assert_eq!(commands(row(&report, TASKWARRIOR_ROW)), [task_install]);
         assert_eq!(commands(row(&report, RETRY_ROW)), ["taskvoice retry"]);
 
-        let lines = render_next_steps(&report.checks, false, 80);
+        let lines = render_next_steps(&report.checks, RenderEnv::plain(80));
         let text = lines.join("\n");
         assert!(text.contains("Next steps"), "{text}");
         let taskwarrior = text.find("Taskwarrior: ").unwrap();
@@ -2323,7 +2361,7 @@ mod tests {
             CheckStatus::Pass,
             "fine",
         )];
-        assert!(render_next_steps(&quiet, false, 80).is_empty());
+        assert!(render_next_steps(&quiet, RenderEnv::plain(80)).is_empty());
     }
 
     #[test]
@@ -2371,7 +2409,7 @@ mod tests {
         let fresh = run_doctor_with_options(
             &endpoints(&asr, &llm),
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             opts.clone(),
         )
         .await
@@ -2417,7 +2455,7 @@ mod tests {
         let after = run_doctor_with_options(
             &endpoints(&asr, &llm),
             UiContext::plain_for_tests(80),
-            true,
+            DoctorOutput::Json,
             opts,
         )
         .await

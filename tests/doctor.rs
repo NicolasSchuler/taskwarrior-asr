@@ -114,7 +114,7 @@ async fn a_failing_server_ends_with_next_steps_and_its_address_once() {
     let steps = stdout.find("Next steps").expect("a next-steps block");
     let after = &stdout[steps..];
     assert!(
-        after.contains("ASR endpoint: start your local server"),
+        after.contains("Speech server: start your local server"),
         "{stdout}"
     );
     assert!(
@@ -123,8 +123,26 @@ async fn a_failing_server_ends_with_next_steps_and_its_address_once() {
             .any(|line| line.trim() == "taskvoice config set asr.base_url ADDRESS"),
         "{stdout}"
     );
+    // The problem comes first; what is fine is only counted, and `--all` shows it.
+    assert!(
+        stdout.starts_with("◆ taskvoice doctor\n\n  ✗ Speech server "),
+        "{stdout}"
+    );
+    let passed = stdout.find(" checks passed\n").expect("a count");
+    assert!(passed < steps, "{stdout}");
+    assert!(!stdout.contains("Taskwarrior"), "{stdout}");
+    assert!(stdout.contains("`taskvoice doctor --all`"), "{stdout}");
+
     // The config file is named from the home folder, and `TASKVOICE_CONFIG` (which only picks
     // the file) and `TASKVOICE_DOCTOR_SKIP_MIC` are not setting overrides.
+    let out = doctor(&env)
+        .args(["--plain", "doctor", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Taskwarrior"), "{stdout}");
+    assert!(stdout.contains("Next steps"), "{stdout}");
     assert!(stdout.contains("using ~/config.toml"), "{stdout}");
     assert!(stdout.contains("no TASKVOICE_* overrides"), "{stdout}");
     assert!(stdout.contains("skipped (--skip-mic)"), "{stdout}");

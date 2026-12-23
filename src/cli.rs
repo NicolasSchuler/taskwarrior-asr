@@ -351,8 +351,8 @@ pub enum Command {
     /// Check the config, servers, microphone and integrations.
     ///
     /// Checks the config, Taskwarrior, the microphone, saved captures, the hotkey worker and
-    /// integrations, and sends a small test request to each server. A server you have not set
-    /// up is marked as optional instead of failing; each problem ends with a next step.
+    /// integrations, and sends a small test request to each server. It shows the problems, how
+    /// many checks passed and what to do next; a server you have not set up is no problem.
     Doctor(DoctorArgs),
 
     /// Show or change settings, or print the example config file.
@@ -1501,16 +1501,20 @@ pub struct UndoArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct DoctorArgs {
+    /// Show every check, also those that passed or were skipped (`--json` always does).
+    #[arg(long)]
+    pub all: bool,
+
     /// Skip the microphone check (useful in CI or on a machine without a microphone). Setting
     /// `TASKVOICE_DOCTOR_SKIP_MIC` to true, yes, on or 1 does the same.
     #[arg(long)]
     pub skip_mic: bool,
 
-    /// Skip the speech-to-text check: send nothing to that server.
+    /// Skip the speech server: send nothing to it.
     #[arg(long)]
     pub skip_asr: bool,
 
-    /// Skip the language-model check: send nothing to that server.
+    /// Skip the language model: send nothing to its server.
     #[arg(long)]
     pub skip_llm: bool,
 
