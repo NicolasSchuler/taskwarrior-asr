@@ -616,10 +616,12 @@ impl SummaryRun<'_> {
                 renderer.clear()?;
                 guard.restore();
                 if !mode.json {
-                    eprintln!(
-                        "{}",
-                        style::muted(ui.color, "No tasks saved. The meeting note stays.")
+                    let said = format!(
+                        "No tasks saved. The meeting note stays. `taskvoice meeting reprocess {}` \
+                         proposes its tasks again.",
+                        record.id
                     );
+                    eprintln!("{}", style::muted(ui.color, &wrap_for_stderr(&said, 0)));
                 }
                 Ok(Reviewed::Skipped)
             }

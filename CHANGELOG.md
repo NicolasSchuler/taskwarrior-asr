@@ -17,11 +17,11 @@ This version follows a usability review of every screen. Fewer things ask for yo
 
 ### Captures and Review
 
-- **When something fails,** the screen says what happened, that your words are kept, and how to fix it. <kbd>r</kbd> tries again. Typed text is now kept like a recording while the model works, so closing the window loses nothing.
+- **When something fails,** the screen says what happened, that your words are kept, and how to fix it. <kbd>r</kbd> tries again, <kbd>s</kbd> keeps the words in the inbox, and <kbd>Esc</kbd> asks before it discards them. Typed text is now kept like a recording while the model works, so closing the window loses nothing.
 - **Usable items are kept** when the model gets another one wrong. Review lists what was left out and why, for captures, the hotkey and meetings.
 - **"No task or finding in these words"** replaces an error when there is nothing to save. Asking to delete a task says where to do it: taskvoice never deletes by voice.
 - **Edits show old → new** in Review and on the receipt, compared with the task as it is.
-- **Review is calmer.** It names a project only when it differs from the one in the header, and mentions the transcript only when it is left off. Key bars show at most six actions; <kbd>?</kbd> lists the rest.
+- **Review is calmer.** It names a project only when it differs from the one in the header, and mentions the transcript only when it is left off. Key bars show at most six actions; <kbd>?</kbd> lists the rest. When some items do not fit, a line says that <kbd>Enter</kbd> saves them too.
 - **The recording screen** shows one level display, the time and the keys, and names the microphone when it hears nothing.
 - **Notifications** start with what is safe and end with the next command. They contain no paths or server addresses.
 - **`next week` is a date** (in 7 days), and `next friday` means the same as `friday`.
@@ -31,12 +31,12 @@ This version follows a usability review of every screen. Fewer things ask for yo
 - **Today is grouped** by Active, Overdue, Today, Next 7 days, Later and No date, with one row per task and the dates and priorities in columns. <kbd>Enter</kbd> shows the rest.
 - **Deleting asks with the task's name,** and messages say what happened: `✓ Done: Send draft · [u] undo`.
 - In Triage, <kbd>p</kbd> stays on the card. The closing line leaves out zeros.
-- **One waiting list.** `taskvoice inbox` numbers the captures, oldest first. `inbox 2` opens number 2 and `inbox 2 --drop` discards it after asking. `today` and `status` say when captures wait.
+- **One waiting list.** `taskvoice inbox` numbers the captures, oldest first. `inbox 2` opens number 2 and `inbox 2 --drop` discards it after asking. Today says when captures wait as it opens, and `status` does too.
 
 ### Meetings
 
 - **Tasks for other people start as skipped** once you set `meeting.my_name`; with `--yes` they are left out and named ([Meetings](docs/meetings.md)).
-- **Leaving a meeting's Review** asks "Save no tasks? The meeting note stays." While a meeting is transcribed or summarized, the screen says that <kbd>Esc</kbd> stops it and what is kept.
+- **Leaving a meeting's Review** asks "Save no tasks? The meeting note stays." While a meeting is transcribed or summarized, the screen says that <kbd>Esc</kbd> stops it and what is kept. Leaving names the command that proposes the tasks again.
 - `meeting show` has headings and wrapped text; `--raw` still prints the Markdown.
 
 ### Setup and help

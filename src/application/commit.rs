@@ -17,7 +17,7 @@ use crate::notify::{Event, EventKind, emit_event, send_notification, summarize_c
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::{RunMetrics, record_perf};
 use crate::recovery::store::{CaptureStage, FailedCapture, save_failed_transcript_with_meta};
-use crate::recovery::{self, inbox_command};
+use crate::recovery::{self, inbox_command, waiting_captures};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
@@ -162,7 +162,7 @@ pub(super) fn keep_unstructured_capture(
     // Asked, the user chose to save the words: that needs a confirmation, not an error with
     // advice for captures nobody is asked about.
     if !output.mode.yes
-        && let Some(notice) = saved_for_later(&kept)
+        && let Some(notice) = kept_in_inbox(state_dir, &kept)
     {
         let ui = output.ui;
         let reason = error.summary();
@@ -195,17 +195,20 @@ pub(super) fn keep_unstructured_capture(
 #[error("the capture is saved for later")]
 pub(crate) struct SavedForLater;
 
-/// What to tell a user who saved the words for later, or `None` when they could not be kept.
-fn saved_for_later(kept: &KeptWords) -> Option<String> {
-    let (said, path) = match kept {
-        KeptWords::Saved(path) => ("Saved for later", path),
-        KeptWords::StillQueued(path) => ("Still saved for later", path),
-        KeptWords::StillInInbox(path) => ("Kept in the inbox", path),
-        KeptWords::NotKept(_) | KeptWords::Meeting(_) => return None,
+/// What to tell a user who kept the words for later, or `None` when they could not be kept.
+fn kept_in_inbox(state_dir: &Path, kept: &KeptWords) -> Option<String> {
+    let (KeptWords::Saved(path) | KeptWords::StillQueued(path) | KeptWords::StillInInbox(path)) =
+        kept
+    else {
+        return None;
+    };
+    // The long file name is only needed to tell it from others.
+    let command = match waiting_captures(state_dir).len() {
+        0 | 1 => "taskvoice inbox".to_string(),
+        _ => inbox_command(path),
     };
     Some(format!(
-        "{said}: run `{}` once the model works.",
-        inbox_command(path)
+        "Kept in the inbox: run `{command}` once the model works."
     ))
 }
 

@@ -7,8 +7,8 @@ use std::time::Duration;
 use chrono::{DateTime, Local};
 
 use super::hints::{
-    ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_notice,
-    render_key_choices, render_key_hints,
+    ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, WORDS_DISCARD_NOTICE,
+    fit_notice, render_key_choices, render_key_hints,
 };
 use super::stepper::{Paint, Step, StepState, fit_stepper};
 use super::text::{Run, display_width, fit_width, flow, format_mm_ss_t, plain, quote_rows};
@@ -168,7 +168,7 @@ pub(crate) fn render_meter_row(
     } else if meter.is_quiet_warning() && !paused {
         (
             style::amber,
-            format!("No sound from {name}. Choose another: taskvoice config edit"),
+            format!("No sound from {name}. Another microphone: taskvoice init"),
         )
     } else {
         return rows;
@@ -355,9 +355,11 @@ pub struct UnstructuredWords<'a> {
 /// The question asked when the language model could not sort a capture into tasks, or found
 /// nothing to save in it: the transcript (one or two rows), what happened, what helps, and the
 /// answers, all of them at any width.
+/// With `asks_to_discard` the question whether to discard the words takes the answers' place.
 pub fn render_unstructured_choice_frame(
     words: &UnstructuredWords<'_>,
     repo_badge: Option<&str>,
+    asks_to_discard: bool,
     env: RenderEnv,
 ) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
@@ -368,9 +370,10 @@ pub fn render_unstructured_choice_frame(
         env,
     )];
     let transcript = sanitize_display_text(words.transcript.trim());
-    // A narrow window is often a short one too: what happened matters more than the whole quote.
-    let quoted = if width < 40 { 1 } else { 2 };
-    rows.extend(quote_rows(&transcript, quoted, width, color));
+    // A narrow window is often a short one too: what happened matters more there than a quote.
+    if width >= 40 {
+        rows.extend(quote_rows(&transcript, 2, width, color));
+    }
     let problem = sanitize_display_text(words.problem);
     let runs = [Run::words(&problem, style::muted).gap(0)];
     rows.extend(flow(
@@ -392,11 +395,15 @@ pub fn render_unstructured_choice_frame(
         ));
     }
     rows.push(String::new());
+    if asks_to_discard {
+        rows.push(fit_notice(&WORDS_DISCARD_NOTICE, width, color));
+        return rows;
+    }
     let answers: &[&str] = if words.can_ask_again {
         &[
             "[r] try again",
             "[Enter] review as one task",
-            "[s] keep for later",
+            "[s] keep in the inbox",
             "[Esc] discard",
         ]
     } else {
@@ -471,7 +478,13 @@ pub fn render_permanent_receipt(
     }
 
     if word_for_word {
-        out.push(style::muted(color, "  saved word for word"));
+        let dated = committed.iter().any(|item| item.due.is_some());
+        let said = if dated {
+            "  saved word for word"
+        } else {
+            "  saved word for word, without a date"
+        };
+        out.push(style::muted(color, said));
     }
     if !committed.is_empty() && committed.iter().all(CommittedItem::undo_available) {
         out.push(style::muted(color, "  undo: taskvoice undo"));

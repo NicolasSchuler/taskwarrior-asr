@@ -39,7 +39,7 @@ While a meeting is transcribed or summarized, these keys stop the work and keep 
 | <kbd>r</kbd> | Ask the model again |
 | <kbd>Enter</kbd> | Review the words as one task |
 | <kbd>s</kbd> | Keep them in the [inbox](capture.md#review-captures-later-the-inbox) and exit |
-| <kbd>Esc</kbd>, <kbd>q</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Discard them |
+| <kbd>Esc</kbd> or <kbd>q</kbd>, then <kbd>y</kbd> | Discard them. <kbd>Ctrl</kbd>+<kbd>C</kbd> does it at once |
 
 ## Review
 
@@ -176,6 +176,7 @@ This is what <kbd>Esc</kbd> and <kbd>Ctrl</kbd>+<kbd>C</kbd> do on the interacti
 | --- | --- | --- |
 | Recording a capture or a spoken question | Discards a short recording. Asks first for a longer one | Discards at once |
 | Transcribing and sorting | Asks first for a longer microphone capture. Discards anything else at once | Discards at once |
+| The model cannot sort your words | Asks first | Discards at once |
 | Review | Always asks first | Discards or leaves at once |
 | Recording a meeting | Discards a short recording. Asks first for a longer one | Same as <kbd>Esc</kbd> |
 | Transcribing or summarizing a meeting | Stops at once and keeps the recording or the transcript | Same as <kbd>Esc</kbd> |

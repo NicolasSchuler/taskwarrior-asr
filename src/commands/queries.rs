@@ -93,6 +93,7 @@ pub fn run_today_flow(
     let view = View::Today {
         all: scope_project.is_none(),
         waiting: waiting_count,
+        inbox: count_failed_captures(state_dir) + count_entries(state_dir),
     };
     let writes = views::ViewWrites {
         scope: scope_project,

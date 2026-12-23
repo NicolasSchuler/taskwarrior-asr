@@ -6,7 +6,7 @@ use super::super::workspace::{pin_resolvable_targets, pin_review_targets};
 use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
 use super::fields::{apply_field, field_hint, field_input};
 use super::keys::{ReviewKey, is_ctrl_c, review_key};
-use super::owners::skip_others;
+use super::owners::{others_skipped_notice, skip_others};
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts, left_out_lines};
 use crate::capture_commit::CaptureReview;
@@ -185,9 +185,13 @@ impl<'a> Session<'a> {
                 false,
             )
         });
-        let for_others = "Tasks for other people start skipped: Space brings one back.";
         let notice = notice.or_else(|| {
-            (others && request.combined_warning.is_none()).then(|| (for_others.to_string(), true))
+            (others && request.combined_warning.is_none()).then(|| {
+                (
+                    others_skipped_notice(request.extras.my_name, "Space brings one back."),
+                    true,
+                )
+            })
         });
         Self {
             transcript: request.transcript_preview.map(ToString::to_string),

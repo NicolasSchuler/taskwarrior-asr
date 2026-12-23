@@ -509,6 +509,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         first,
         selected,
         total: tasks.len(),
+        unseen_note: String::new(),
         status,
         enabled: true,
     }
@@ -528,7 +529,7 @@ fn today_keys(task: Option<&TwTask>, width: usize, color: bool) -> String {
                 1,
             ),
             KeyHint::new("[d] done", ESSENTIAL),
-            KeyHint::new("[w] wait", 2),
+            KeyHint::new("[w] wait 7 days", 2).or_short("[w] wait"),
             KeyHint::new("[q] quit", ESSENTIAL),
             KeyHint::more(ESSENTIAL),
         ],

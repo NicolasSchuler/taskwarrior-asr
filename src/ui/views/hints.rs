@@ -262,6 +262,15 @@ impl LeavingReview {
     }
 }
 
+/// The question that takes the place of the answers when the model could not sort the words and
+/// Esc would discard them.
+pub(super) const WORDS_DISCARD_NOTICE: [&str; 4] = [
+    "⚠ Discard your words? [y] yes · [Esc] keep them",
+    "⚠ Discard your words? [y] yes · [Esc] no",
+    "⚠ Discard? [y] yes · [Esc] no",
+    SHORTEST_DISCARD_NOTICE,
+];
+
 /// The question shown below the transcribing or structuring progress after the first Esc, while
 /// a long recording is processed.
 pub(super) const PROCESSING_DISCARD_NOTICE: [&str; 5] = [

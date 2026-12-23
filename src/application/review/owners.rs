@@ -71,6 +71,12 @@ pub(super) fn skip_others(cards: &mut [ReviewCard], my_name: Option<&str>) -> bo
     any
 }
 
+/// What Review says when [`skip_others`] skipped a task; `how` brings one back.
+pub(super) fn others_skipped_notice(my_name: Option<&str>, how: &str) -> String {
+    let name = my_name.unwrap_or("you");
+    format!("Tasks for people other than {name} start skipped: {how}")
+}
+
 /// Take other people's tasks out of `items`, for `--yes`, where nobody can bring one back.
 pub(super) fn split_others(
     items: Vec<StructuredItem>,

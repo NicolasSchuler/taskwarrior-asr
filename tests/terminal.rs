@@ -569,17 +569,15 @@ fn review_offers_the_raw_words_as_one_task_when_the_llm_is_unreachable() {
         &support::net::unreachable_url(),
     );
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
-    term.wait_until("[s] keep for later");
+    term.wait_until("[s] keep in the inbox");
     term.master().write_all(b"\r").unwrap();
     let words = words_on(&term.wait_until("[Enter] save"));
-    let unreachable = format!(
-        "The language model is not reachable ({}). Your words are here as one task: press e to \
-         edit it",
-        support::net::unreachable_addr()
+    assert!(
+        words.contains("Your words are here as one task, without a date: press e to change it."),
+        "{words}"
     );
-    assert!(words.contains(&unreachable), "{words}");
     term.master().write_all(b"\r").unwrap();
-    let receipt = term.wait_until("saved word for word");
+    let receipt = term.wait_until("saved word for word, without a date");
     assert!(!receipt.contains("fallback"), "{receipt:?}");
     assert!(term.wait_exit().success());
     let tasks = env.export();
@@ -600,7 +598,7 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
         &support::net::unreachable_url(),
     );
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
-    let words = words_on(&term.wait_until("[s] keep for later"));
+    let words = words_on(&term.wait_until("[s] keep in the inbox"));
     assert!(
         words.contains(&format!(
             "The language model is not reachable ({}). Your words are kept.",
@@ -614,12 +612,14 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
     // The user's own choice is confirmed, not reported as an error with options for `--yes`.
     let saved = env.failed_captures();
     assert_eq!(saved.len(), 1, "{saved:?}");
-    let name = saved[0].file_name().unwrap().to_str().unwrap();
-    let said = words_on(output.split("Saved for later: ").nth(1).unwrap_or_default());
+    let said = words_on(
+        output
+            .split("Kept in the inbox: ")
+            .nth(1)
+            .unwrap_or_default(),
+    );
     assert!(
-        said.starts_with(&format!(
-            "run `taskvoice inbox {name}` once the model works."
-        )),
+        said.starts_with("run `taskvoice inbox` once the model works."),
         "{output:?}"
     );
     assert!(
@@ -636,14 +636,22 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
     assert_eq!(env.failed_meta(&saved[0])["stage"], "llm");
     assert!(env.export().is_empty());
 
+    // The screen says that the words are kept, so Esc asks before it discards them, and any key
+    // but `y` leaves them.
     let mut term = Terminal::launch(env.cmd().args(["text", "Book the room"]));
-    term.wait_until("[s] keep for later");
+    term.wait_until("[s] keep in the inbox");
     term.master().write_all(b"\x1b").unwrap();
+    term.wait_until("Discard your words? [y] yes");
+    term.master().write_all(b"n").unwrap();
+    term.wait_until("[s] keep in the inbox");
+    term.master().write_all(b"q").unwrap();
+    term.wait_until("Discard your words? [y] yes");
+    term.master().write_all(b"y").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(env.failed_captures().len(), 1);
 
     let args = ["text", "Call the printer"];
-    assert_ends_when_the_terminal_closes(&env, &args, "[s] keep for later");
+    assert_ends_when_the_terminal_closes(&env, &args, "[s] keep in the inbox");
     // Each of the helper's three runs (two direct, one under a shell) kept the words.
     assert_eq!(env.failed_captures().len(), 4);
     assert!(env.export().is_empty());
@@ -1639,7 +1647,7 @@ async fn r_sorts_the_same_words_again_once_the_model_answers() {
         .await;
     let mut term = tokio::task::block_in_place(|| {
         let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
-        let asked = words_on(&term.wait_until("[s] keep for later"));
+        let asked = words_on(&term.wait_until("[s] keep in the inbox"));
         assert!(asked.contains("rejected the API key"), "{asked}");
         term
     });
@@ -1769,8 +1777,10 @@ async fn leaving_a_meetings_review_saves_no_tasks_and_keeps_the_note() {
         term.master().write_all(b"y").unwrap();
         let (status, output) = term.output_until_exit();
         assert!(status.success(), "{output:?}");
+        let said = words_on(&output);
         assert!(
-            output.contains("No tasks saved. The meeting note stays."),
+            said.contains("No tasks saved. The meeting note stays. `taskvoice meeting reprocess ")
+                && said.contains("proposes its tasks again."),
             "{output:?}"
         );
     });
@@ -2134,6 +2144,33 @@ async fn a_harvested_session_waits_in_the_inbox_until_review_confirms_it() {
     assert!(note.starts_with("source: Codex session, 20"), "{todo}");
 }
 
+/// Today says as it opens that captures wait in the inbox, and makes room for the next message.
+#[test]
+fn today_mentions_waiting_captures_as_it_opens() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    env.task(&["add", "project:paper.ablation", "Prepare figures"]);
+    queue_in_inbox(
+        &env,
+        "20261222-091500-000-aaaaaa",
+        r#""transcript": "Book the room""#,
+    );
+    let mut term = Terminal::launch(env.cmd().arg("today"));
+    let shown = term.wait_until("[q] quit");
+    assert!(
+        shown.contains("1 capture waits in the inbox: run `taskvoice inbox`"),
+        "{shown}"
+    );
+    term.master().write_all(b"p").unwrap();
+    let changed = term.wait_until("Priority H: Prepare figures");
+    let after = changed.rsplit("Priority H").next().unwrap();
+    assert!(!after.contains("waits in the inbox"), "{after}");
+    term.master().write_all(b"q").unwrap();
+    assert!(term.wait_exit().success());
+}
+
 /// Put an entry in the inbox as the hotkey would: `body` is the payload after `"v": 1`.
 fn queue_in_inbox(env: &IsolatedEnv, name: &str, body: &str) -> std::path::PathBuf {
     let queue = env.state_dir.join("failed");
@@ -2331,7 +2368,7 @@ fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
         r#""source": "import", "transcript": "email the reviewers", "source_file": "memo.m4a""#,
     );
     let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
-    term.wait_until("[s] keep for later");
+    term.wait_until("[s] keep in the inbox");
     term.master().write_all(b"s").unwrap();
     let frame = term.wait_until("Kept in the inbox: run");
     assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
@@ -2981,7 +3018,7 @@ async fn review_says_when_the_transcript_is_left_off_and_a_skip_does_that() {
         let usual = term.wait_until("[Enter] save");
         assert!(!usual.contains("The transcript"), "{usual}");
         term.master().write_all(b" ").unwrap();
-        term.wait_until("The transcript is left off because an item is skipped");
+        term.wait_until("Your words are not attached: they may mention the skipped item.");
         term.master().write_all(b"\r").unwrap();
         assert!(term.wait_exit().success());
     });
@@ -3055,11 +3092,11 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
                 "--clipboard",
                 words,
             ]));
-        term.wait_until("[s] keep for later");
+        term.wait_until("[s] keep in the inbox");
         term.master().write_all(b"s").unwrap();
         let (status, output) = term.output_until_exit();
         assert_eq!(status.code(), Some(1), "{output:?}");
-        assert!(output.contains("Saved for later"), "{output:?}");
+        assert!(output.contains("Kept in the inbox"), "{output:?}");
     };
     tokio::task::block_in_place(|| save_for_later("reply to the reviewers"));
     let saved = env.failed_captures();
@@ -3376,8 +3413,8 @@ fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
     );
 }
 
-/// When the model's reply stays unusable and Review offers the words as one task, it
-/// names the settings that usually fix that.
+/// When the model's reply stays unusable, the question what to do with the words names the
+/// settings that usually fix that.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_single_task_fallback_names_the_settings_that_fix_it() {
     if !task_installed() {
@@ -3398,17 +3435,18 @@ async fn the_single_task_fallback_names_the_settings_that_fix_it() {
         let mut term = Terminal::launch(env.cmd().args(["text", "send the draft"]));
         // First the question what to do with the words; Enter reviews them.
         let asked = words_on(&term.wait_until("[r] try again"));
-        assert!(asked.contains("llm.disable_thinking = true"), "{asked}");
+        for said in [
+            "The language model's reply could not be used",
+            "llm.disable_thinking = true",
+            "llm.response_format = \"json_schema\"",
+        ] {
+            assert!(asked.contains(said), "{asked}");
+        }
         term.master().write_all(b"\r").unwrap();
-        let frame = term.wait_until("[Enter] save");
-        assert!(
-            frame.contains("The language model's reply could not be used"),
-            "{frame}"
-        );
-        assert!(
-            words_on(&frame).contains("llm.response_format = \"json_schema\""),
-            "{frame}"
-        );
+        // Review does not say it a second time.
+        let reviewed = term.wait_until("[Enter] save");
+        let review = reviewed.rsplit("Your words are here").next().unwrap();
+        assert!(!review.contains("llm."), "{review}");
         term.master().write_all(b"\x03").unwrap();
         assert_eq!(term.wait_exit().code(), Some(0));
     });
@@ -3826,6 +3864,10 @@ async fn other_peoples_meeting_tasks_begin_skipped() {
         let mut term = Terminal::launch(&mut meeting());
         let review = words_on(&term.wait_until("[Esc] leave"));
         assert!(review.contains("save 1 of 2"), "{review}");
+        assert!(
+            review.contains("Tasks for people other than Ana start skipped"),
+            "{review}"
+        );
         term.master().write_all(b"\r").unwrap();
         assert!(term.wait_exit().success());
     });

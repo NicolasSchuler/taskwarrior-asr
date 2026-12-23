@@ -298,13 +298,27 @@ pub fn render_review_selection(
         top_rows(transcript, repo_badge, state, (warning, informational), env);
     lines.push(String::new());
 
+    // Enter also saves the cards out of sight, so the row that says there are more says it too.
+    let saves = if plan.is_none() {
+        String::new()
+    } else if active.len() == cards.len() {
+        format!("Enter saves all {}", cards.len())
+    } else {
+        format!("Enter saves {} of {}", active.len(), cards.len())
+    };
+    let more = |arrow: &str, hidden: usize, place: &str, saves: &str| {
+        let mut text = format!("{arrow} {hidden} more {place}");
+        if !saves.is_empty() {
+            text.push_str(&format!(" · {saves}"));
+        }
+        let runs = [Run::words(&text, style::muted).gap(0)];
+        flow("  ", &runs, 4, width, color)
+    };
     let (win_start, win_end) =
         viewport_window(cards.len(), state.selected, state.max_visible_cards);
     if win_start > 0 {
-        lines.push(format!(
-            "  {}",
-            style::muted(color, &format!("↑ {win_start} more above"))
-        ));
+        let saves = if win_end < cards.len() { "" } else { &saves };
+        lines.extend(more("↑", win_start, "above", saves));
     }
     let mut card_rows = Vec::new();
     let mut form_fields = Vec::new();
@@ -336,10 +350,7 @@ pub fn render_review_selection(
         }
     }
     if win_end < cards.len() {
-        lines.push(format!(
-            "  {}",
-            style::muted(color, &format!("↓ {} more below", cards.len() - win_end))
-        ));
+        lines.extend(more("↓", cards.len() - win_end, "below", &saves));
     }
 
     lines.push(String::new());
@@ -362,6 +373,7 @@ pub fn render_review_selection(
         first: win_start,
         selected: state.selected,
         total: cards.len(),
+        unseen_note: saves,
         status,
         enabled: plan.is_some(),
     }

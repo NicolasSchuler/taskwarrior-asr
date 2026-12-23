@@ -1,6 +1,6 @@
 //! Record or load audio, transcribe it, and route text through structuring and Review.
 
-use super::advice::{Setup, llm_advice};
+use super::advice::{Setup, llm_problem_and_advice};
 use super::clipboard;
 use super::commit::{
     CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize, emit_capture_event,
@@ -37,7 +37,7 @@ use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::tty;
 use crate::ui::input::{
-    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll,
+    DiscardKey, LastCancelKey, ProcessingCancel, ProcessingInput, ProcessingPoll, discard_key,
     drain_pending_key_events, is_discard_key, recording_discard_key,
 };
 use crate::ui::input::{poll_prompt_line, read_prompt_line};
@@ -1388,6 +1388,7 @@ async fn run_structure_and_review(
 
     let mut started = started;
     let mut answers_ms = 0;
+    let mut asked = false;
     // Until the model's reply can be used, or the user stops trying again.
     let outcome = loop {
         let llm_t0 = Instant::now();
@@ -1427,13 +1428,14 @@ async fn run_structure_and_review(
             llm: Some(&cfg.llm),
         };
         let nothing_to_save = matches!(error, LlmError::NothingToSave);
+        let (problem, advice) = llm_problem_and_advice(error, setup);
         let problem = if nothing_to_save {
-            format!("{}.", error.summary())
+            format!("{problem}.")
         } else {
-            format!("{}. Your words are kept.", error.summary())
+            format!("{problem}. Your words are kept.")
         };
         let details: Vec<String> = if left_out.is_empty() {
-            vec![llm_advice(error, setup)]
+            vec![advice]
         } else {
             left_out.iter().map(LeftOut::line).collect()
         };
@@ -1457,7 +1459,10 @@ async fn run_structure_and_review(
                 );
                 let _ = renderer.render(&cancel.with_keys(frame, ui));
             }
-            UnstructuredChoice::ReviewAsOneTask => break outcome,
+            UnstructuredChoice::ReviewAsOneTask => {
+                asked = true;
+                break outcome;
+            }
             UnstructuredChoice::SaveForLater => {
                 let StructureOutcome::Fallback { error, .. } = outcome else {
                     unreachable!("asked only about a fallback");
@@ -1510,8 +1515,13 @@ async fn run_structure_and_review(
                 print_left_out(renderer, guard, left_out_lines(&left_out), ui)?;
                 return Ok(StructureStep::ModelUnavailable(error));
             }
-            let notice = fallback_notice(&error, mode, ui);
-            fallback = Some(error);
+            let notice = if asked {
+                // The screen before said what failed and what helps.
+                AS_ONE_TASK_NOTICE.to_string()
+            } else {
+                fallback_notice(&error, mode, ui)
+            };
+            fallback = (!asked).then_some(error);
             (items, left_out, Some(warning), Some(notice))
         }
     };
@@ -1608,7 +1618,7 @@ fn ask_about_unstructured_words(
             "{}",
             match words.can_ask_again {
                 true =>
-                    "[r] try again, [Enter] review them as one task, [s] keep them for later, [d] discard: ",
+                    "[r] try again, [Enter] review them as one task, [s] keep them in the inbox, [d] discard: ",
                 false => "[Enter] review them as one task, [d] discard: ",
             }
         );
@@ -1630,13 +1640,15 @@ fn ask_about_unstructured_words(
     // Keys pressed while the words were being structured must not answer the question.
     drain_pending_key_events(ui);
     let mut rendered = false;
+    let mut asks_to_discard = false;
+    let mut last_cancel = LastCancelKey::default();
     loop {
         if termination_requested() {
             return Ok(UnstructuredChoice::SaveForLater);
         }
         if !rendered {
             let env = RenderEnv::new(ui, ui.current_size().0);
-            let frame = render_unstructured_choice_frame(words, repo_badge, env);
+            let frame = render_unstructured_choice_frame(words, repo_badge, asks_to_discard, env);
             if renderer.render(&frame).is_err() {
                 return Ok(UnstructuredChoice::SaveForLater);
             }
@@ -1653,11 +1665,20 @@ fn ask_about_unstructured_words(
         };
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    // Ctrl+C discards at once, as everywhere else; other chords do nothing.
-                    if key.code == KeyCode::Char('c') {
-                        return Ok(UnstructuredChoice::Discard);
+                // Words the screen says are kept go only after a question; there is nothing to
+                // lose where the model found no task in them.
+                let since = last_cancel.since_previous(is_discard_key(&key), Instant::now());
+                match discard_key(&key, asks_to_discard, words.can_ask_again, since) {
+                    DiscardKey::Discard => return Ok(UnstructuredChoice::Discard),
+                    answer @ (DiscardKey::Ask | DiscardKey::Keep) => {
+                        asks_to_discard = answer == DiscardKey::Ask;
+                        rendered = false;
+                        continue;
                     }
+                    DiscardKey::Ignore => continue,
+                    DiscardKey::Other => {}
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
                     continue;
                 }
                 match key.code {
@@ -1668,7 +1689,6 @@ fn ask_about_unstructured_words(
                     KeyCode::Char('s' | 'S') if words.can_ask_again => {
                         return Ok(UnstructuredChoice::SaveForLater);
                     }
-                    _ if is_discard_key(&key) => return Ok(UnstructuredChoice::Discard),
                     _ => {}
                 }
             }
@@ -1678,6 +1698,10 @@ fn ask_about_unstructured_words(
     }
 }
 
+/// What Review says about words nobody sorted into tasks.
+const AS_ONE_TASK_NOTICE: &str =
+    "Your words are here as one task, without a date: press e to change it.";
+
 /// The one line shown when the LLM could not structure a capture and its words are offered as
 /// one task: in Review (with its edit key), at the plain `[Y/n]` prompt, or on stderr when
 /// `--yes --allow-fallback` saves them unasked.
@@ -1686,7 +1710,7 @@ fn fallback_notice(error: &LlmError, mode: OutputMode, ui: UiContext) -> String 
     if mode.yes {
         format!("{summary}. Your words were saved as one task.")
     } else if ui.is_tty {
-        format!("{summary}. Your words are here as one task: press e to edit it.")
+        format!("{summary}. {AS_ONE_TASK_NOTICE}")
     } else {
         format!("{summary}. Your words are here as one task.")
     }

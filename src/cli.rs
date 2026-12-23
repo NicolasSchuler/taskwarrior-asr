@@ -230,11 +230,8 @@ settings in `.taskvoice.toml` apply without it.";
 #[command(
     name = "taskvoice",
     version,
-    about = concat!(env!("CARGO_PKG_DESCRIPTION"), "."),
-    long_about = concat!(
-        env!("CARGO_PKG_DESCRIPTION"),
-        ".\nRun `taskvoice` without a command to record from the microphone (same as `taskvoice record`)."
-    ),
+    about = "Turn speech or typed text into Taskwarrior tasks and findings (facts to remember), filed under the Git repo you're in.",
+    long_about = "Turn speech or typed text into Taskwarrior tasks and findings (facts to remember), filed under the Git repo you're in.\nRun `taskvoice` without a command to record from the microphone (same as `taskvoice record`).",
     propagate_version = true,
     after_help = MORE_HELP,
     after_long_help = TOP_LEVEL_EXAMPLES
@@ -408,7 +405,7 @@ pub enum Command {
     #[command(after_help = ADD_EXAMPLES)]
     Add(QuickAddArgs),
 
-    /// Log a finding directly, without a model.
+    /// Log a finding (a fact to remember) without a model.
     ///
     /// The finding goes under the current repository's project unless `--global` or `-p` says
     /// otherwise, and is saved at once.

@@ -25,6 +25,7 @@ use crate::domain::{
     TaskUpdate, TwTask,
 };
 use crate::history::{RecordedChange, UndoBatch};
+use crate::recovery::inbox_hint;
 use crate::shutdown::termination_requested;
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, short_id};
 use crate::tty;
@@ -234,17 +235,19 @@ impl ViewAction {
                 ("✎", "New title".to_owned())
             }
             Self::Snooze { until } => {
-                let mut fact = format!("Waits until {}", day(*until));
+                let waits = if task.is_active() {
+                    "Stopped, waits"
+                } else {
+                    "Waits"
+                };
+                let mut fact = format!("{waits} until {}", day(*until));
                 let missed = task
                     .due_iso()
                     .and_then(|due| due.get(..10)?.parse::<NaiveDate>().ok())
                     .filter(|due| due < until);
                 if let Some(due) = missed {
                     late = true;
-                    fact.push_str(&format!(", after its due date {}", day(due)));
-                }
-                if task.is_active() {
-                    fact.push_str(", stopped");
+                    fact.push_str(&format!(", after its due date ({})", day(due)));
                 }
                 ("⏸", fact)
             }
@@ -304,7 +307,12 @@ fn action_status(batch: &UndoBatch, report: &Report) -> StatusMessage {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum View {
-    Today { all: bool, waiting: usize },
+    Today {
+        all: bool,
+        waiting: usize,
+        /// Captures in the inbox, which the screen mentions as it opens.
+        inbox: usize,
+    },
     Triage,
 }
 
@@ -679,6 +687,10 @@ impl<'a> Screen<'a> {
         if !view.is_triage() {
             arrange_today(&mut tasks, Local::now());
         }
+        let inbox = match view {
+            View::Today { inbox, .. } => inbox_hint(inbox),
+            View::Triage => None,
+        };
         Self {
             view,
             label: writes.scope.unwrap_or("all projects"),
@@ -686,7 +698,7 @@ impl<'a> Screen<'a> {
             ui,
             tasks,
             selected: 0,
-            status: None,
+            status: inbox.map(|hint| StatusMessage::information(format!("◆ {hint}"))),
             mode: Mode::Browse,
             details: false,
             undo: Vec::new(),
@@ -749,7 +761,7 @@ impl Screen<'_> {
             _ => Footer::Keys,
         };
         let frame = match self.view {
-            View::Today { waiting, all } => render_today_selection(
+            View::Today { waiting, all, .. } => render_today_selection(
                 &TodayView {
                     tasks: &self.tasks,
                     waiting_count: waiting,
@@ -1227,6 +1239,7 @@ mod tests {
     const TODAY: View = View::Today {
         all: false,
         waiting: 0,
+        inbox: 0,
     };
 
     fn press(c: char) -> KeyEvent {
@@ -1495,7 +1508,7 @@ mod tests {
             ..plain.clone()
         };
         let report = wait(&started, 7);
-        assert_eq!(report.phrase, "Waits until Wed Dec 30, stopped: Send draft");
+        assert_eq!(report.phrase, "Stopped, waits until Wed Dec 30: Send draft");
         assert!(!report.late);
         // The new date is after the due date, which may have passed already; on the day itself it
         // is not.
@@ -1511,7 +1524,7 @@ mod tests {
             assert!(late.late, "{date}");
             assert_eq!(
                 late.phrase,
-                format!("Waits until Wed Dec 30, after its due date {day}: Send draft")
+                format!("Waits until Wed Dec 30, after its due date ({day}): Send draft")
             );
         }
         for on_time in ["20261230T120000Z", "20270115T120000Z"] {
@@ -1712,6 +1725,7 @@ mod tests {
             View::Today {
                 all: false,
                 waiting,
+                inbox: 0,
             },
             w,
             tasks,
@@ -1979,7 +1993,7 @@ mod tests {
         assert!(!changed.is_active() && changed.is_waiting_now());
         assert_eq!(newest_batch(&state).items.len(), 2);
         let status = &today.status.as_ref().unwrap().text;
-        assert!(status.ends_with(", stopped: Plain target"), "{status}");
+        assert!(status.contains("Stopped, waits until "), "{status}");
         today.undo_last().unwrap();
         let restored = get(&tw, &plain);
         assert_eq!((restored.start, restored.wait), (started.start, None));

@@ -1286,6 +1286,11 @@ fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_command
             "{display}"
         );
     }
+    // Enter saves the cards out of sight too, and every size says so.
+    for size in [(80, 40), (80, 24), (40, 12), (30, 10)] {
+        let display = measured_selection(&frame, size);
+        assert!(display.contains("Enter saves all 7"), "{size:?}: {display}");
+    }
     skipped[0] = true;
     let frame = render(&skipped, &items);
     assert!(
@@ -1294,10 +1299,12 @@ fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_command
             .join("\n")
             .contains("transcript: synthetic capture")
     );
+    assert!(measured_selection(&frame, (80, 24)).contains("Enter saves 6 of 7"));
     items[6].project = Some("🎉".into());
     let invalid = render(&skipped, &items);
     assert!(!invalid.layout((80, 24)).can_act);
-    assert!(invalid.lines.join("\n").contains("cannot be saved yet"));
+    let shown = invalid.lines.join("\n");
+    assert!(shown.contains("cannot be saved yet") && !shown.contains("Enter saves"));
     assert!(!invalid.lines.join("\n").contains("[Enter] save"));
 }
 
@@ -1611,7 +1618,7 @@ fn a_failed_sorting_keeps_every_answer_in_view_at_any_width() {
     };
     for width in [30, 40, 60, 80, 120] {
         let frame =
-            render_unstructured_choice_frame(&words, Some("paper"), RenderEnv::plain(width));
+            render_unstructured_choice_frame(&words, Some("paper"), false, RenderEnv::plain(width));
         for row in &frame {
             assert!(display_width(row) <= width, "{width}: {row:?}");
         }
@@ -1619,7 +1626,7 @@ fn a_failed_sorting_keeps_every_answer_in_view_at_any_width() {
         for answer in [
             "[r] try again",
             "[Enter] review as one task",
-            "[s] keep for later",
+            "[s] keep in the inbox",
             "[Esc] discard",
         ] {
             assert!(text.contains(answer), "{width} lacks {answer}: {text}");
@@ -1627,6 +1634,14 @@ fn a_failed_sorting_keeps_every_answer_in_view_at_any_width() {
         let flowing = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flowing.contains("Your words are kept."), "{width}: {text}");
         assert!(flowing.contains("taskvoice doctor"), "{width}: {text}");
+
+        // Esc asks first: the question takes the answers' place, and nothing else moves.
+        let env = RenderEnv::plain(width);
+        let asked = render_unstructured_choice_frame(&words, Some("paper"), true, env);
+        let question = asked.last().unwrap();
+        assert!(question.contains("Discard"), "{width}: {question}");
+        assert!(display_width(question) <= width, "{width}: {question}");
+        assert!(frame.starts_with(&asked[..asked.len() - 1]), "{asked:#?}");
     }
 }
 
@@ -2309,7 +2324,7 @@ fn today_shows_each_group_once_ordered_by_date_and_then_urgency() {
             "   #5   No date, urgent",
             "   #1   No date, calm                    H",
             "",
-            "  [Enter] details · [s] stop · [d] done · [w] wait · [q] quit · [?] more",
+            "  [Enter] details · [s] stop · [d] done · [w] wait 7 days · [q] quit · [?] more",
         ],
         "{frame:#?}"
     );
@@ -2560,7 +2575,7 @@ fn the_delete_question_names_the_task_at_every_width() {
 #[test]
 fn a_status_message_wraps_and_keeps_its_undo_hint() {
     let late = StatusMessage::warning(
-        "Waits until Wed Dec 30, after its due date Fri Dec 25: Send draft to the editor",
+        "Waits until Wed Dec 30, after its due date (Fri Dec 25): Send draft to the editor",
     )
     .with_undo();
     let tasks = [stale_task(1)];
@@ -2576,7 +2591,7 @@ fn a_status_message_wraps_and_keeps_its_undo_hint() {
     assert_eq!(
         rows(60),
         [
-            "  ⚠ Waits until Wed Dec 30, after its due date Fri Dec 25:",
+            "  ⚠ Waits until Wed Dec 30, after its due date (Fri Dec 25):",
             "    Send draft to the editor · [u] undo",
         ]
     );

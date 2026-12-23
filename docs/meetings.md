@@ -160,7 +160,7 @@ taskvoice rewrites or deletes a note only if its header still names the meeting,
 ## Tasks from a meeting
 
 - The language model proposes new tasks, findings and changes to open tasks, for example marking a task done that the meeting reports as finished. They go through the same Review screen as a capture.
-- Leaving Review asks "Save no tasks? The meeting note stays." To review the tasks again later, [reprocess the meeting](#reprocess-a-saved-meeting).
+- Leaving Review asks "Save no tasks? The meeting note stays." To review the tasks again later, [reprocess the meeting](#reprocess-a-saved-meeting); taskvoice names the command as you leave.
 - Each new task and finding gets a note `meeting: TITLE (FILE)`, so you can find the meeting it came from. The transcript is never attached to tasks.
 - `--log-summary` also proposes a one-line summary as a finding tagged `meeting`.
 - If the language model fails, the note holds the transcript and a warning. Reprocess the meeting once the model works again.

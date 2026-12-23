@@ -576,6 +576,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         first: selected,
         selected,
         total,
+        unseen_note: String::new(),
         status,
         enabled: true,
     }

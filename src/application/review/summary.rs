@@ -80,7 +80,7 @@ pub(super) struct Saving {
 
 impl Saving {
     /// What differs from a capture whose transcript simply goes with its tasks:
-    /// `The transcript is left off because an item is skipped (it may mention it).`
+    /// `Your words are not attached: they may mention the skipped item.`
     pub(super) fn line(self) -> Option<String> {
         let unusual = Self {
             transcript: match self.transcript {
@@ -112,10 +112,10 @@ impl Saving {
                 "The transcript is not attached (behavior.annotate_transcript is off)."
             }
             TranscriptFate::Skipped => {
-                "The transcript is left off because an item is skipped (it may mention it)."
+                "Your words are not attached: they may mention the skipped item."
             }
             TranscriptFate::Projects => {
-                "The transcript is left off because the items go to different projects."
+                "Your words are not attached: the items go to different projects."
             }
         };
         let clipboard = match self.clipboard {
@@ -153,7 +153,7 @@ mod tests {
         }
         assert_eq!(
             saving(2, TranscriptFate::Skipped).line().unwrap(),
-            "The transcript is left off because an item is skipped (it may mention it)."
+            "Your words are not attached: they may mention the skipped item."
         );
         assert!(
             saving(3, TranscriptFate::Attached)

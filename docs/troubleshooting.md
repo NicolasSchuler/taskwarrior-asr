@@ -260,7 +260,7 @@ The language model could not sort your words into tasks, and they were saved as 
     ↳ Try again. If it keeps happening, set `llm.response_format = "json_schema"` and
       `llm.disable_thinking = true` with `taskvoice config edit`.
 
-  [r] try again · [Enter] review as one task · [s] keep for later · [Esc] discard
+  [r] try again · [Enter] review as one task · [s] keep in the inbox · [Esc] discard
 ```
 
 1. Press <kbd>s</kbd> to keep the words until the model works. `taskvoice inbox` opens them again.

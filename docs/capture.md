@@ -133,6 +133,7 @@ In this recording, <kbd>Tab</kbd> changes a title, <kbd>u</kbd> takes the change
 - Dates name the day they mean, such as `due:Thu Dec 24 · tomorrow`. “Tomorrow” counts from when you spoke, even if you open the capture days later.
 - A change shows the old and the new value, such as `due:Thu Dec 24 → Sat Dec 26 · in 3d`, whether the model proposed it or you made it in Review. A new title shows the old one beneath it.
 - What the model proposed but taskvoice cannot use is listed as `⊘ Left out`, with the reason. The other items stay usable.
+- When not every item fits, a line such as `↓ 4 more below · Enter saves all 9` says so. <kbd>↓</kbd> shows the rest.
 - A long transcript shows only its start: press <kbd>v</kbd> for all of it. <kbd>c</kbd> shows the changes as `task` commands, and <kbd>?</kbd> lists every key.
 
 ### Save or skip items
@@ -206,14 +207,14 @@ The language model may be unreachable, refuse your API key or answer too late, o
 
   [r] try again
   [Enter] review as one task
-  [s] keep for later
+  [s] keep in the inbox
   [Esc] discard
 ```
 
 - <kbd>r</kbd> asks the model again, for example after you started its server.
-- <kbd>Enter</kbd> opens Review with **all your words as one task**, which you can edit, save or discard. The receipt says `saved word for word`.
+- <kbd>Enter</kbd> opens Review with **all your words as one task**, which you can edit, save or discard. Dates in your words are not read, so set one there if you need it. The receipt says `saved word for word`.
 - <kbd>s</kbd> keeps the words in the [inbox](#review-captures-later-the-inbox) and exits with code 1, because nothing reached Taskwarrior. Closing the terminal does the same. You need not speak or type them again.
-- <kbd>Esc</kbd> discards them.
+- <kbd>Esc</kbd>, then <kbd>y</kbd>, discards them.
 
 When the model answered but found no task or finding in your words, taskvoice says so and offers only <kbd>Enter</kbd> and <kbd>Esc</kbd>. It also says so when all you asked for was to delete a task.
 
@@ -256,7 +257,7 @@ The inbox holds every capture that is not finished. Nothing in it has reached Ta
 - **[`taskvoice import DIR`](integrations.md#import-recordings-from-a-synced-folder)**, for recordings in a folder, such as your phone's voice memos.
 - **[`taskvoice harvest`](coding-agents.md#keep-what-a-session-found)**, for what a coding-agent session found, when you turn it on.
 
-Today and `taskvoice status` say when captures wait. List them, oldest first:
+When captures wait, Today says so as it opens, and so does `taskvoice status`. List them, oldest first:
 
 ```bash
 taskvoice inbox --list
@@ -304,7 +305,7 @@ taskvoice spellings remove LoRA                # forget the one for this project
 
 By default, taskvoice attaches your words to new tasks and findings as a `transcript: …` note. It leaves out empty text and text that only repeats the title.
 
-- If you skip an item in Review, the transcript is left off the other items, since it may mention the skipped one. The same holds when the items go to different projects. The line above the keys says so.
+- If you skip an item in Review, the transcript is not attached to the other items, since it may mention the skipped one. The same holds when the items go to different projects. The line above the keys says so.
 - To attach only part of it, press <kbd>E</kbd> and edit the transcript. Text you edited is attached even when you skip an item. Clear the field to attach nothing.
 - To turn this off, set `annotate_transcript = false` under `[behavior]` in [your config](configuration.md).
 

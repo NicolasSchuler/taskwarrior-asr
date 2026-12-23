@@ -26,6 +26,7 @@ pub fn llm_advice(error: &LlmError, setup: Setup<'_>) -> String {
         LlmError::Timeout { timeout_secs, .. } => late_reply_advice(*timeout_secs, setup.llm),
         LlmError::ConnectionFailed { failure, .. } => connect_advice(*failure, "llm", setup),
         LlmError::InvalidSchema(_) => unusable_reply_advice(setup.llm),
+        LlmError::HttpStatus { status: 429, .. } => "Wait a minute, then try again.".into(),
         LlmError::HttpStatus { .. } | LlmError::Interrupted { .. } => {
             "Try again. `taskvoice doctor` checks the server.".into()
         }
@@ -34,6 +35,22 @@ pub fn llm_advice(error: &LlmError, setup: Setup<'_>) -> String {
         }
     }
 }
+
+/// What went wrong with the language model and what to do about it, for a screen that shows both:
+/// without a setup the address nobody chose says nothing, so the missing setup is the problem.
+pub(crate) fn llm_problem_and_advice(error: &LlmError, setup: Setup<'_>) -> (String, String) {
+    let advice = llm_advice(error, setup);
+    match advice.strip_prefix(NO_MODEL_SET_UP) {
+        Some(fix) => (
+            NO_MODEL_SET_UP.trim_end_matches('.').to_string(),
+            fix.trim_start().to_string(),
+        ),
+        None => (error.summary(), advice),
+    }
+}
+
+/// How the advice starts when the built-in address was tried because no other is set.
+const NO_MODEL_SET_UP: &str = "No language model is set up yet.";
 
 /// What to do about a speech server failure, or `None` when the error says it itself.
 pub fn asr_advice(error: &AsrError, setup: Setup<'_>) -> Option<String> {
@@ -166,6 +183,24 @@ mod tests {
         llm.disable_thinking = true;
         let text = advice(&llm);
         assert!(text.contains("try another `llm.model`"), "{text}");
+    }
+
+    /// Without a setup, a screen names that as the problem and not an address nobody chose.
+    #[test]
+    fn a_missing_setup_is_the_problem_and_not_the_address() {
+        let nobody_chose = Setup {
+            not_set_up: true,
+            ..Setup::default()
+        };
+        let (problem, advice) = llm_problem_and_advice(&refused(true), nobody_chose);
+        assert_eq!(problem, "No language model is set up yet");
+        assert!(
+            advice.starts_with("Set one up with `taskvoice init`"),
+            "{advice}"
+        );
+        let (problem, advice) = llm_problem_and_advice(&refused(true), Setup::default());
+        assert!(problem.contains("not reachable (127.0.0.1:9"), "{problem}");
+        assert!(advice.starts_with("Start the language model"), "{advice}");
     }
 
     #[test]

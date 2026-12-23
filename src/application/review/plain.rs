@@ -5,7 +5,7 @@
 
 use super::cards::{ReviewCard, canonical};
 use super::fields::{field_hint, field_input};
-use super::owners::skip_others;
+use super::owners::{others_skipped_notice, skip_others};
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts, left_out_lines};
 use crate::capture_commit::CaptureReview;
@@ -67,7 +67,10 @@ pub(super) fn confirm_plain_commit(
     let env = RenderEnv::stderr(request.ui);
     let mut cards = ReviewCard::deal(items, &[], request.open_tasks, request.recent_findings);
     if skip_others(&mut cards, request.extras.my_name) {
-        say("Tasks for other people start skipped: answer e to bring one back.");
+        say(&others_skipped_notice(
+            request.extras.my_name,
+            "answer e to bring one back.",
+        ));
     }
     for line in left_out_lines(request.extras.left_out) {
         say(&sanitize_display_text(&line));

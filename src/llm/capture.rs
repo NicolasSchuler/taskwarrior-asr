@@ -123,6 +123,9 @@ impl LlmError {
                 ..
             } => "`llm.base_url` is not an http:// or https:// address".into(),
             Self::ConnectionFailed { .. } => "The language model is not reachable".into(),
+            Self::HttpStatus { status: 429, .. } => {
+                "The language model's server gets too many requests".into()
+            }
             Self::HttpStatus { status, .. } => {
                 format!("The language model's server had an error (HTTP {status})")
             }

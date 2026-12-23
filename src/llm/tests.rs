@@ -688,6 +688,15 @@ fn model_error_summaries_are_one_short_line_without_paths_or_provider_text() {
             },
             "The language model's server had an error (HTTP 500)",
         ),
+        (
+            LlmError::HttpStatus {
+                status: 429,
+                url: "https://api.example.com".into(),
+                body: "PRIVATE".into(),
+                attempts: 3,
+            },
+            "The language model's server gets too many requests",
+        ),
     ];
     for (error, summary) in cases {
         assert_eq!(error.summary(), summary);

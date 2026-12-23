@@ -17,6 +17,8 @@ pub struct SelectionFrame {
     pub(super) first: usize,
     pub(super) selected: usize,
     pub(super) total: usize,
+    /// What the position ("1 of 3") adds when some cards do not fit; empty for nothing.
+    pub(super) unseen_note: String,
     /// The rows of the status line (a warning wraps onto several); empty without one.
     pub(super) status: Range<usize>,
     pub(super) enabled: bool,
@@ -255,7 +257,10 @@ impl MeasuredFrame {
         }
         self.push_cut(&mut out, frame.status.clone(), status_rows);
         if frame.total > 0 {
-            let position = format!("  {} of {}", frame.selected + 1, frame.total);
+            let mut position = format!("  {} of {}", frame.selected + 1, frame.total);
+            if frame.total > 1 && !frame.unseen_note.is_empty() {
+                position.push_str(&format!(" · {}", frame.unseen_note));
+            }
             out.lines.push(truncated(&position, self.cols, 1));
             out.rows += 1;
         }
