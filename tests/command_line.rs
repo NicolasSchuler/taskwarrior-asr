@@ -284,10 +284,10 @@ fn findings_that_match_nothing_name_the_search() {
     for (args, message) in [
         (
             &["findings", "learning", "rate"][..],
-            "matches \"learning rate\".",
+            "matches “learning rate”.",
         ),
         (&["findings", "--tag", "opt"], "matches these filters."),
-        (&["findings"], "No logged +finding entries found"),
+        (&["findings"], "No findings in"),
     ] {
         let out = env.cmd().args(args).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

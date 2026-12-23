@@ -1171,7 +1171,7 @@ fn the_inbox_opens_only_in_review_and_drops_only_what_is_named() {
     let status = env.cmd().args(["status"]).output().unwrap();
     let status = String::from_utf8_lossy(&status.stdout);
     assert!(
-        status.contains("1 capture waits in the inbox — run `taskvoice inbox`"),
+        status.contains("1 capture waits in the inbox: run `taskvoice inbox`"),
         "{status}"
     );
     // Retry never sees an inbox capture.

@@ -171,7 +171,7 @@ use crate::shutdown::{
     termination_signal, work_completed,
 };
 use crate::taskwarrior::TaskwarriorClient;
-use crate::ui::UiContext;
+use crate::ui::{UiContext, warning_row};
 use anyhow::bail;
 use application::capture::{run_text_flow, run_voice_flow};
 use application::commit::CaptureSource;
@@ -713,11 +713,7 @@ fn report_config_warnings(warnings: &[String], cli: &Cli, state_dir: &Path, ui: 
         }
         ConfigWarningDestination::Stderr => {
             for warning in warnings {
-                eprintln!(
-                    "{} {}",
-                    style::amber(ui.color, "⚠"),
-                    sanitize_display_text(warning)
-                );
+                eprintln!("{}", warning_row(warning, ui.color));
             }
         }
         ConfigWarningDestination::NotPrinted => {}
@@ -735,7 +731,7 @@ fn report_notes(cli: &Cli, ui: UiContext) {
         eprintln!(
             "{} {}",
             style::muted(ui.color, "note:"),
-            sanitize_display_text(note)
+            wrap_for_stderr(&sanitize_display_text(note), "note: ".len())
         );
     }
 }

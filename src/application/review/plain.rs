@@ -12,10 +12,14 @@ use crate::capture_commit::CaptureReview;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem};
 use crate::planning::plan_batch;
 use crate::ui::input::read_prompt_line;
-use crate::ui::views::{CardField, plain_item_line};
+use crate::ui::views::{CardField, RenderEnv, plain_item_line};
 use crate::ui::{count_noun, sanitize_display_text, wrap_for_stderr};
-use chrono::{DateTime, Local};
 use std::io::{self, Write};
+
+/// One line on stderr, broken between words on a terminal.
+fn say(line: &str) {
+    eprintln!("{}", wrap_for_stderr(line, 0));
+}
 
 /// An answer to one of the prompts.
 enum Answer {
@@ -28,7 +32,7 @@ enum Answer {
 }
 
 fn ask(prompt: &str) -> anyhow::Result<Answer> {
-    eprint!("{prompt}");
+    eprint!("{}", wrap_for_stderr(prompt, 0));
     let _ = io::stderr().flush();
     let line = read_prompt_line()?;
     if line.is_empty() {
@@ -49,23 +53,24 @@ pub(super) fn confirm_plain_commit(
     request: &ReviewRequest<'_>,
 ) -> anyhow::Result<ReviewDecision> {
     if let Some(w) = request.combined_warning {
-        eprintln!("warning: {}", sanitize_display_text(w));
+        say(&format!("warning: {}", sanitize_display_text(w)));
     }
     if let Some(fix) = request.fallback_advice() {
         eprintln!("  {}", wrap_for_stderr(&fix, 2));
     }
     if let Some(source) = request.extras.proposed_from {
-        eprintln!("Proposed from: {}", sanitize_display_text(source));
+        say(&format!("Proposed from: {}", sanitize_display_text(source)));
     }
     if let Some(clipboard) = request.extras.clipboard {
-        eprintln!("Clipboard: {}", sanitize_display_text(clipboard));
+        say(&format!("Clipboard: {}", sanitize_display_text(clipboard)));
     }
+    let env = RenderEnv::stderr(request.ui);
     let mut cards = ReviewCard::deal(items, &[], request.open_tasks, request.recent_findings);
     if skip_others(&mut cards, request.extras.my_name) {
-        eprintln!("Tasks for other people start skipped: answer e to bring one back.");
+        say("Tasks for other people start skipped: answer e to bring one back.");
     }
     for line in left_out_lines(request.extras.left_out) {
-        eprintln!("{}", wrap_for_stderr(&sanitize_display_text(&line), 2));
+        say(&sanitize_display_text(&line));
     }
     loop {
         let opts = effective_review_commit_opts(
@@ -81,9 +86,9 @@ pub(super) fn confirm_plain_commit(
             .map(|card| card.item.clone())
             .collect();
         let plan = plan_batch(&kept, &opts)?;
-        print_items(&cards, &opts);
+        print_items(&cards, &opts, env);
         if kept.is_empty() {
-            eprintln!("All items are skipped: answer e to bring one back, or n to leave.");
+            say("All items are skipped: answer e to bring one back, or n to leave.");
         } else {
             let saving = Saving {
                 kept: kept.len(),
@@ -96,7 +101,7 @@ pub(super) fn confirm_plain_commit(
                 clipboard: ClipboardFate::of(&plan, request.extras.clipboard),
             };
             if let Some(line) = saving.line() {
-                eprintln!("{line}");
+                say(&line);
             }
         }
         let commit = match ask_to_save(kept.len())? {
@@ -151,11 +156,10 @@ fn ask_to_save(kept: usize) -> anyhow::Result<SaveAnswer> {
 }
 
 /// The numbered items, as on the cards.
-fn print_items(cards: &[ReviewCard], opts: &CommitOptions) {
-    let now = Local::now();
+fn print_items(cards: &[ReviewCard], opts: &CommitOptions, env: RenderEnv) {
     eprintln!("Proposed {}:", count_noun(cards.len(), "item", "items"));
     for (at, card) in cards.iter().enumerate() {
-        for line in card_lines(at, card, opts, now) {
+        for line in card_lines(at, card, opts, env) {
             eprintln!("{line}");
         }
     }
@@ -166,15 +170,21 @@ pub(super) fn card_lines(
     at: usize,
     card: &ReviewCard,
     opts: &CommitOptions,
-    now: DateTime<Local>,
+    env: RenderEnv,
 ) -> Vec<String> {
     let original = card.comparable_original(opts);
     let item = canonical(&card.item, opts).unwrap_or_else(|| card.item.clone());
-    let line = plain_item_line(&item, card.target.as_ref(), original.as_ref(), opts, now);
+    let line = plain_item_line(
+        &item,
+        card.target.as_ref(),
+        original.as_ref(),
+        opts,
+        env.now,
+    );
     let skipped = if card.skipped { "(skipped) " } else { "" };
-    let mut lines = vec![format!("  {}. {skipped}{line}", at + 1)];
+    let mut lines = vec![env.hanging(&format!("  {}. ", at + 1), &format!("{skipped}{line}"))];
     if let Some(hint) = card.hint.as_deref().filter(|_| !card.skipped) {
-        lines.push(format!("     {hint}"));
+        lines.push(env.hanging("     ", hint));
     }
     lines
 }
@@ -187,10 +197,10 @@ fn walk(
     request: &ReviewRequest<'_>,
 ) -> anyhow::Result<bool> {
     let total = cards.len();
-    let now = Local::now();
+    let env = RenderEnv::stderr(request.ui);
     for (at, card) in cards.iter_mut().enumerate() {
-        let line = plain_item_line(&card.item, card.target.as_ref(), None, opts, now);
-        eprintln!("{}/{total} {line}", at + 1);
+        let line = plain_item_line(&card.item, card.target.as_ref(), None, opts, env.now);
+        eprintln!("{}", env.hanging(&format!("{}/{total} ", at + 1), &line));
         loop {
             let answer = match ask("Keep it? [Y/n/e] (n = skip it, e = change it): ")? {
                 Answer::Closed => return Ok(false),
@@ -225,6 +235,7 @@ fn change_fields(
     request: &ReviewRequest<'_>,
 ) -> anyhow::Result<bool> {
     let default_due_time = &request.cfg.behavior.default_due_time;
+    let env = RenderEnv::stderr(request.ui);
     eprintln!("  Enter keeps a value as shown; - clears it.");
     let mut draft = item.clone();
     loop {
@@ -233,7 +244,7 @@ fn change_fields(
             // What may be typed; what an empty field means is said above.
             let hint = field_hint(field, draft.kind, opts);
             if let Some(forms) = hint.split(" · ").next().filter(|forms| !forms.is_empty()) {
-                eprintln!("  {label}: {forms}");
+                eprintln!("{}", env.hanging("  ", &format!("{label}: {forms}")));
             }
             loop {
                 let current = match field_input(field, &draft, default_due_time) {
@@ -249,7 +260,9 @@ fn change_fields(
                 };
                 match super::fields::set_field_only(field, &mut draft, &typed, default_due_time) {
                     Ok(()) => break,
-                    Err(error) => eprintln!("  {}", sanitize_display_text(&error)),
+                    Err(error) => {
+                        eprintln!("{}", env.hanging("  ", &sanitize_display_text(&error)))
+                    }
                 }
             }
         }
@@ -258,7 +271,7 @@ fn change_fields(
                 *item = draft;
                 return Ok(true);
             }
-            Err(error) => eprintln!("  {}", sanitize_display_text(&error)),
+            Err(error) => eprintln!("{}", env.hanging("  ", &sanitize_display_text(&error))),
         }
     }
 }

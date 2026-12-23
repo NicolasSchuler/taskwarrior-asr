@@ -33,7 +33,7 @@ use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{RenderEnv, Run, fit_width, flow, quote_rows};
-use crate::ui::{TerminalGuard, sanitize_display_text, style, wrap_for_stderr};
+use crate::ui::{TerminalGuard, sanitize_display_text, style, warning_row, wrap_for_stderr};
 use anyhow::bail;
 use chrono::{DateTime, FixedOffset, Local};
 use serde_json::json;
@@ -390,10 +390,11 @@ pub(super) fn prepare_retry(
         if lock.is_none() && path.extension().is_some_and(|ext| ext == "committing") {
             continue;
         }
-        eprintln!(
-            "Check Taskwarrior before manually recovering {}. It is excluded from automatic retry.",
+        let check = format!(
+            "A save was interrupted: check in Taskwarrior what of it is there. The words are in {}; the inbox leaves it out, so that nothing is saved twice.",
             path.display()
         );
+        eprintln!("{}", warning_row(&check, output.ui.color));
     }
     // A dry run leaves interrupted captures where they are: it writes nothing.
     let promoted = if output.mode.dry_run {
@@ -403,13 +404,19 @@ pub(super) fn prepare_retry(
     };
     for promoted in promoted {
         match promoted {
-            Ok(capture) if !output.mode.json => eprintln!(
-                "{} Recovered interrupted capture {}",
-                style::cyan(output.ui.color, "↻"),
-                capture.path().display()
-            ),
+            Ok(capture) if !output.mode.json => {
+                let recovered = format!(
+                    "Recovered interrupted capture {}",
+                    sanitize_display_text(&entry_name(capture.path()))
+                );
+                eprintln!(
+                    "{} {}",
+                    style::cyan(output.ui.color, "↻"),
+                    wrap_for_stderr(&recovered, 2)
+                );
+            }
             Ok(_) => {}
-            Err(err) => eprintln!("{} {err}", style::amber(output.ui.color, "⚠")),
+            Err(err) => eprintln!("{}", warning_row(&err.to_string(), output.ui.color)),
         }
     }
     Ok(lock)
@@ -525,7 +532,7 @@ pub(super) fn load_retry_meta(
     let meta = match load_metadata(&meta_path_for(capture.path())) {
         Ok(meta) => meta,
         Err(err) if dropping => {
-            eprintln!("{} {err}", style::amber(output.ui.color, "⚠"));
+            eprintln!("{}", warning_row(&err.to_string(), output.ui.color));
             None
         }
         Err(err) => return Err(metadata_error(err)),
@@ -567,7 +574,7 @@ fn drop_saved_capture(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     if !explicit_selector && !mode.yes && !confirm_drop(capture, meta, output)? {
-        eprintln!("{}", style::muted(ui.color, "Cancelled."));
+        eprintln!("{}", style::muted(ui.color, "Nothing was discarded."));
         return Ok(());
     }
     discard_failed_capture(state_dir, capture, meta)?;

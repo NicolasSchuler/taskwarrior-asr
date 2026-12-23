@@ -31,7 +31,7 @@ use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{Progress, RenderEnv, render_permanent_receipt};
-use crate::ui::{TerminalGuard, count_noun, style};
+use crate::ui::{TerminalGuard, count_noun, style, warning_row, wrap_for_stderr};
 use anyhow::Context;
 use chrono::{Local, Utc};
 use serde_json::json;
@@ -219,11 +219,11 @@ impl SummaryRun<'_> {
                             session.save(record)?;
                         }
                         if !mode.json {
-                            eprintln!(
-                                "{} Cancelled LLM summary. Transcript preserved (reprocess with `taskvoice meeting reprocess {}`).",
-                                style::amber(ui.color, "⚠"),
+                            let stopped = format!(
+                                "Stopped before the summary. The transcript is saved: `taskvoice meeting reprocess {}` goes on.",
                                 record.id
                             );
+                            eprintln!("{}", warning_row(&stopped, ui.color));
                         }
                         return Ok(None);
                     }
@@ -294,9 +294,8 @@ impl SummaryRun<'_> {
         // Clear the spinner before printing the permanent Meeting Summary card.
         renderer.clear()?;
         if let Some(earlier) = note.moved_from {
-            let warning = moved_note_warning(&earlier, &md_path);
-            let mark = style::amber(ui.color, "⚠");
-            guard.without_raw_mode(|| eprintln!("{mark} {warning}"));
+            let warning = warning_row(&moved_note_warning(&earlier, &md_path), ui.color);
+            guard.without_raw_mode(|| eprintln!("{warning}"));
         }
         if !mode.json {
             let card = render_meeting_summary_card(record, &md_path, RenderEnv::stdout(ui));
@@ -320,9 +319,12 @@ impl SummaryRun<'_> {
                 .max(record.committed_uuids.len());
             let note = style::muted(
                 ui.color,
-                &format!(
-                    "  {} already saved from this meeting; `--recommit` saves them again.",
-                    count_noun(saved, "item was", "items were")
+                &wrap_for_stderr(
+                    &format!(
+                        "  {} already saved from this meeting; `--recommit` saves them again.",
+                        count_noun(saved, "item was", "items were")
+                    ),
+                    0,
                 ),
             );
             guard.without_raw_mode(|| eprintln!("{note}"));
@@ -714,10 +716,8 @@ impl SummaryRun<'_> {
     fn note_saved_tasks(&self, record: &MeetingRecord, md_path: &Path) {
         if let Err(err) = notes::update_saved_tasks(self.session, record, md_path, self.request.cfg)
         {
-            eprintln!(
-                "{} The meeting note does not show which tasks were saved: {err:#}",
-                style::amber(self.output.ui.color, "⚠")
-            );
+            let warning = format!("The meeting note does not show which tasks were saved: {err:#}");
+            eprintln!("{}", warning_row(&warning, self.output.ui.color));
         }
     }
 

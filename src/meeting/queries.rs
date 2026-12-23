@@ -17,7 +17,7 @@ use crate::config::{display_path, home_dir};
 use crate::context::resolve_context;
 use crate::state::{Links, open_regular, write_file_atomic_preserving_mode};
 use crate::ui::views::{RenderEnv, printed_document};
-use crate::ui::{count_noun, sanitize_display_text, style};
+use crate::ui::{count_noun, sanitize_display_text, style, warning_row};
 
 pub(super) fn run_meeting_list(
     request: CaptureRequest<'_>,
@@ -52,13 +52,13 @@ pub(super) fn run_meeting_list(
         ),
     ] {
         if !ids.is_empty() {
-            eprintln!(
-                "{} {} {why} {} not listed: {}",
-                style::amber(ui.color, "⚠"),
+            let warning = format!(
+                "{} {why} {} not listed: {}",
                 count_noun(ids.len(), "meeting", "meetings"),
                 if ids.len() == 1 { "is" } else { "are" },
-                sanitize_display_text(&ids.join(", "))
+                ids.join(", ")
             );
+            eprintln!("{}", warning_row(&warning, ui.color));
         }
     }
 
@@ -193,10 +193,7 @@ pub(super) fn run_meeting_share(
         let answer = crate::ui::input::read_prompt_line()?;
         let answer = answer.trim().to_ascii_lowercase();
         if answer != "y" && answer != "yes" {
-            eprintln!(
-                "{}",
-                style::muted(ui.color, "Cancelled. Nothing was written.")
-            );
+            eprintln!("{}", style::muted(ui.color, "Nothing was written."));
             return Ok(());
         }
     }
@@ -213,12 +210,13 @@ pub(super) fn run_meeting_share(
             crate::text::to_json_pretty(&doc)?
         )?;
     } else {
-        writeln!(
-            io::stdout().lock(),
-            "{} Wrote the shareable copy of meeting {id} to {}",
-            style::green(ui.stdout_color, "✓"),
+        let env = RenderEnv::stdout(ui);
+        let mark = format!("{} ", style::green(env.color, "✓"));
+        let wrote = format!(
+            "Wrote the shareable copy of meeting {id} to {}",
             display_path(&target)
-        )?;
+        );
+        writeln!(io::stdout().lock(), "{}", env.hanging(&mark, &wrote))?;
     }
     Ok(())
 }
@@ -291,7 +289,7 @@ pub(super) fn run_meeting_delete(
         let answer = crate::ui::input::read_prompt_line()?;
         let trimmed = answer.trim().to_ascii_lowercase();
         if trimmed != "y" && trimmed != "yes" {
-            eprintln!("{}", style::muted(ui.color, "Cancelled."));
+            eprintln!("{}", style::muted(ui.color, "Nothing was deleted."));
             return Ok(());
         }
     }
@@ -311,13 +309,14 @@ pub(super) fn run_meeting_delete(
             }))?
         )?;
     } else {
-        writeln!(
-            io::stdout().lock(),
-            "{} Deleted meeting {} ({})",
-            style::green(ui.stdout_color, "✓"),
+        let env = RenderEnv::stdout(ui);
+        let mark = format!("{} ", style::green(env.color, "✓"));
+        let deleted = format!(
+            "Deleted meeting {} ({})",
             target.id,
             sanitize_display_text(&target.title)
-        )?;
+        );
+        writeln!(io::stdout().lock(), "{}", env.hanging(&mark, &deleted))?;
     }
     Ok(())
 }

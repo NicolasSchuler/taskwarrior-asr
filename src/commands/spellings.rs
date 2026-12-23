@@ -9,7 +9,7 @@ use crate::application::{CaptureOutput, CaptureRequest};
 use crate::cli::{SpellingsArgs, SpellingsCommand};
 use crate::context::resolve_context;
 use crate::spellings::{self, Spelling};
-use crate::ui::views::display_width;
+use crate::ui::views::{RenderEnv, display_width, wrap_prose};
 use crate::ui::{sanitize_display_text, style};
 
 pub fn run_spellings_flow(
@@ -31,6 +31,13 @@ pub fn run_spellings_flow(
     let here = ctx.project.as_deref();
     let color = ui.stdout_color;
     let mut out = io::stdout().lock();
+    let say = |text: &str| {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            wrap_prose(text, RenderEnv::stdout(ui).width, 0)
+        )
+    };
 
     match &args.action {
         None | Some(SpellingsCommand::List) => {
@@ -52,7 +59,7 @@ pub fn run_spellings_flow(
                     )?
                 )?;
             } else {
-                for line in render_list(&all, here, enabled, color) {
+                for line in render_list(&all, here, enabled, RenderEnv::stdout(ui)) {
                     writeln!(out, "{line}")?;
                 }
             }
@@ -71,17 +78,15 @@ pub fn run_spellings_flow(
                     crate::text::to_json(&json!({"remembered": stored, "enabled": enabled}))?
                 )?;
             } else {
-                writeln!(
-                    out,
+                say(&format!(
                     "{} Remembered {} for {}",
                     style::green(color, "✓"),
                     style::bold(color, &sanitize_display_text(&stored.spelling)),
                     scope(stored.project.as_deref())
-                )?;
+                ))?;
                 if !enabled {
-                    writeln!(
-                        out,
-                        "behavior.remember_spellings is off, so captures do not use it until you turn it on"
+                    say(
+                        "behavior.remember_spellings is off, so captures do not use it until you turn it on",
                     )?;
                 }
             }
@@ -98,31 +103,28 @@ pub fn run_spellings_flow(
                     )?
                 )?;
             } else if removed > 0 {
-                writeln!(
-                    out,
+                say(&format!(
                     "{} Forgot {} for {}",
                     style::green(color, "✓"),
                     style::bold(color, &sanitize_display_text(spelling)),
                     scope(project)
-                )?;
+                ))?;
             } else {
                 let elsewhere: Vec<String> = spellings::list(state_dir)?
                     .iter()
                     .filter(|entry| entry.matches_spelling(spelling))
                     .map(|entry| scope(entry.project.as_deref()))
                     .collect();
-                writeln!(
-                    out,
+                say(&format!(
                     "No spelling {} is remembered for {}; nothing changed",
                     sanitize_display_text(spelling),
                     scope(project)
-                )?;
+                ))?;
                 if !elsewhere.is_empty() {
-                    writeln!(
-                        out,
+                    say(&format!(
                         "It is remembered for {}: pass `-p PROJECT` or `--global` to remove that one",
                         elsewhere.join(", ")
-                    )?;
+                    ))?;
                 }
             }
         }
@@ -139,13 +141,14 @@ fn scope(project: Option<&str>) -> String {
 }
 
 /// The list as text: one line per spelling with where it applies, what it was heard as and when
-/// it was added, newest last.
-fn render_list(all: &[Spelling], here: Option<&str>, enabled: bool, color: bool) -> Vec<String> {
+/// it was added, newest last. When those columns do not fit, the details go below each spelling.
+fn render_list(all: &[Spelling], here: Option<&str>, enabled: bool, env: RenderEnv) -> Vec<String> {
+    let color = env.color;
     if all.is_empty() {
-        return vec![
-            "No spellings remembered. `taskvoice spellings add WORD` remembers one for this project."
-                .to_string(),
-        ];
+        return vec![env.hanging(
+            "",
+            "No spellings remembered. `taskvoice spellings add WORD` remembers one for this project.",
+        )];
     }
     let rows: Vec<[String; 4]> = all
         .iter()
@@ -178,6 +181,8 @@ fn render_list(all: &[Spelling], here: Option<&str>, enabled: bool, color: bool)
             " ".repeat(width.saturating_sub(display_width(text)))
         )
     };
+    // The mark, the date and the spaces between the columns take 18 more.
+    let columns_fit = spelling_width + scope_width + heard_width + 18 <= env.width;
     let mut lines = vec![style::bold(color, "Remembered spellings")];
     for (entry, row) in all.iter().zip(&rows) {
         let marker = if enabled && entry.applies_to(here) {
@@ -185,6 +190,16 @@ fn render_list(all: &[Spelling], here: Option<&str>, enabled: bool, color: bool)
         } else {
             " ".to_string()
         };
+        if !columns_fit {
+            lines.push(format!("{marker} {}", row[0]));
+            let details: Vec<&str> = row[1..]
+                .iter()
+                .map(String::as_str)
+                .filter(|detail| !detail.is_empty())
+                .collect();
+            lines.push(env.hanging("    ", &details.join(" · ")));
+            continue;
+        }
         let line = format!(
             "{marker} {}  {}  {}  {}",
             pad(&row[0], spelling_width),
@@ -195,10 +210,13 @@ fn render_list(all: &[Spelling], here: Option<&str>, enabled: bool, color: bool)
         lines.push(line.trim_end().to_string());
     }
     lines.push(String::new());
-    lines.push(if enabled {
-        "✓ marks the spellings captures here send with the vocabulary.".to_string()
-    } else {
-        "behavior.remember_spellings is off: captures send none of these.".to_string()
-    });
+    lines.push(env.hanging(
+        "",
+        if enabled {
+            "✓ marks the spellings captures here send with the vocabulary."
+        } else {
+            "behavior.remember_spellings is off: captures send none of these."
+        },
+    ));
     lines
 }

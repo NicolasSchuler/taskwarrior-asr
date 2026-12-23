@@ -2955,7 +2955,7 @@ fn status_and_today_point_at_failed_captures_waiting_for_retry() {
     .unwrap();
     let status = run(&["status"]);
     assert!(
-        status.contains("⚠ 3 captures wait in the inbox — run `taskvoice inbox`"),
+        status.contains("⚠ 3 captures wait in the inbox: run `taskvoice inbox`"),
         "{status}"
     );
     assert_eq!(status.matches("capture").count(), 1, "{status}");
@@ -2976,7 +2976,7 @@ fn status_and_today_point_at_failed_captures_waiting_for_retry() {
     assert!(
         today
             .trim_end()
-            .ends_with("2 failed captures waiting — run `taskvoice inbox --list`"),
+            .ends_with("⚠ 2 captures wait in the inbox: run `taskvoice inbox`"),
         "{today}"
     );
     assert_eq!(json_count(&["today", "--json"]), json!(2));

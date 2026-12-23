@@ -299,12 +299,11 @@ fn choose_keyword_target(
     if strong > 1 {
         let strong = &matches[..strong];
         if can_ask {
-            writeln!(
-                io::stderr().lock(),
-                "{} Multiple tasks match `{}`:",
-                style::cyan(ui.color, "?"),
+            let several = format!(
+                "Several open tasks match `{}`:",
                 sanitize_display_text(raw_query)
-            )?;
+            );
+            ask_about(&several, ui)?;
             return select_candidate(strong, query, ui);
         }
         // `--yes` means "do not ask", not "guess": an ambiguous query never completes a task
@@ -317,17 +316,16 @@ fn choose_keyword_target(
     }
 
     if can_ask && !args.first {
-        writeln!(
-            io::stderr().lock(),
-            "{} No open task contains every word of `{}`. Closest {}:",
-            style::cyan(ui.color, "?"),
+        let closest = format!(
+            "No open task contains every word of `{}`. Closest {}:",
             sanitize_display_text(raw_query),
             if matches.len() == 1 {
                 "match"
             } else {
                 "matches"
             }
-        )?;
+        );
+        ask_about(&closest, ui)?;
         return select_candidate(matches, query, ui);
     }
 
@@ -375,6 +373,13 @@ fn choose_keyword_target(
     )
 }
 
+/// What the list of candidates below is about, on stderr.
+fn ask_about(what: &str, ui: UiContext) -> io::Result<()> {
+    let mark = format!("{} ", style::cyan(ui.color, "?"));
+    let row = RenderEnv::stderr(ui).hanging(&mark, what);
+    writeln!(io::stderr().lock(), "{row}")
+}
+
 /// `#ID`, or the full UUID of a task without a working-set ID.
 fn task_label(task: &TwTask) -> String {
     task.id
@@ -390,7 +395,7 @@ fn list_candidates(
 ) -> io::Result<()> {
     let mut err = io::stderr().lock();
     for m in matches.iter().take(SHOWN_CANDIDATES) {
-        for line in render_done_candidate(m, query, ui.color) {
+        for line in render_done_candidate(m, query, RenderEnv::stderr(ui)) {
             writeln!(err, "{line}")?;
         }
     }
@@ -422,7 +427,7 @@ fn select_candidate(
         } else {
             write!(
                 err,
-                "Which one is done? Type its number, such as {} (Enter cancels): ",
+                "Which one is done? Type its number, such as {} (Enter for none): ",
                 task_label(matches[0].task)
             )?;
         }
@@ -449,7 +454,7 @@ fn select_candidate(
             writeln!(
                 io::stderr().lock(),
                 "{}",
-                style::muted(ui.color, "Cancelled.")
+                style::muted(ui.color, "Nothing was completed.")
             )?;
             Ok(None)
         }
@@ -471,12 +476,12 @@ fn is_named(task: &TwTask, typed: &str) -> bool {
 fn render_done_candidate(
     candidate: &TaskMatch<'_>,
     query: &SearchQuery,
-    color: bool,
+    env: RenderEnv,
 ) -> Vec<String> {
+    let color = env.color;
     let task = candidate.task;
-    let mut head = String::from("  ");
-    head.push_str(&style::cyan(color, &task_label(task)));
-    head.push_str("  ");
+    let label = format!("  {}  ", style::cyan(color, &task_label(task)));
+    let mut head = String::new();
     head.push_str(&highlight_matches(
         color,
         &sanitize_display_text(&task.description),
@@ -491,21 +496,16 @@ fn render_done_candidate(
         meta.push(format!("due:{}", format_due_pill(&due, Local::now())));
     }
     if !meta.is_empty() {
-        head.push_str(&style::muted(color, &format!("  · {}", meta.join(" · "))));
+        head.push_str(&format!("  · {}", meta.join(" · ")));
     }
-    let mut lines = vec![head];
+    let mut lines = vec![env.hanging(&label, &head)];
     if candidate.strength == MatchStrength::Weak {
-        lines.push(format!(
-            "    {}",
-            style::muted(
-                color,
-                &format!(
-                    "matched: {} · missing: {}",
-                    sanitize_display_text(&candidate.matched.join(", ")),
-                    sanitize_display_text(&candidate.missing.join(", "))
-                )
-            )
-        ));
+        let words = format!(
+            "matched: {} · missing: {}",
+            sanitize_display_text(&candidate.matched.join(", ")),
+            sanitize_display_text(&candidate.missing.join(", "))
+        );
+        lines.push(env.hanging("    ", &words));
     }
     lines
 }
@@ -540,24 +540,38 @@ mod tests {
         assert_eq!(matches[0].strength, MatchStrength::Weak);
 
         let due = format_due_pill(&tasks[0].due_iso().unwrap(), Local::now());
-        let listed = render_done_candidate(&matches[0], &query, false);
+        let listed = render_done_candidate(&matches[0], &query, RenderEnv::plain(usize::MAX));
         assert_eq!(
             listed[0],
             format!("  #3  Send manuscript  · paper · due:{due}")
         );
         assert_eq!(listed[1], "    matched: send · missing: invoice");
 
-        let styled = render_done_candidate(&matches[0], &query, true);
+        let styled = render_done_candidate(
+            &matches[0],
+            &query,
+            RenderEnv {
+                color: true,
+                ..RenderEnv::plain(usize::MAX)
+            },
+        );
         let highlighted = format!("{} manuscript", style::paint(true, "1;4", "Send"));
         assert!(styled[0].contains(&highlighted), "{styled:?}");
         assert_eq!(crate::text::strip_ansi(&styled[0]), listed[0]);
+
+        // A narrow window continues the title under its start.
+        let narrow = render_done_candidate(&matches[0], &query, RenderEnv::plain(20));
+        assert!(
+            narrow[0].starts_with("  #3  Send\n      manuscript"),
+            "{narrow:?}"
+        );
 
         // A strong match needs no explanation line; a task without project or due shows neither.
         let strong = vec![task(4, "Send the invoice", None, None)];
         let matches = rank_task_matches(&strong, &query);
         assert_eq!(matches[0].strength, MatchStrength::Strong);
         assert_eq!(
-            render_done_candidate(&matches[0], &query, false),
+            render_done_candidate(&matches[0], &query, RenderEnv::plain(usize::MAX)),
             ["  #4  Send the invoice"]
         );
     }

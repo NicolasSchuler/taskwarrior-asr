@@ -37,7 +37,12 @@ pub fn render_findings_table(
     let safe_scope = sanitize_display_text(scope);
     let safe_ftag = sanitize_display_text(finding_tag);
     if findings.is_empty() {
-        return format!("No logged +{safe_ftag} entries found in {safe_scope}.");
+        return env.hanging(
+            "",
+            &format!(
+                "No findings in {safe_scope}. Say or type what you learned, or log one with `taskvoice note \"…\"`."
+            ),
+        );
     }
 
     let mut lines = Vec::new();

@@ -236,7 +236,7 @@ fn perf_says_how_many_records_a_newer_taskvoice_wrote() {
     assert_eq!(doc["newer_records_not_included"], 1, "{doc}");
     let out = env.cmd().args(["perf"]).output().unwrap();
     assert!(
-        stderr(&out).contains("1 record(s) written by a newer taskvoice"),
+        stderr(&out).contains("1 record written by a newer taskvoice"),
         "{}",
         stderr(&out)
     );

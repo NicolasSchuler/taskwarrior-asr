@@ -535,7 +535,10 @@ fn drop_capture(state_dir: &Path, pick: &Pick<'_>, output: CaptureOutput) -> any
     };
     let entry = Entry::read(&capture);
     if !confirm_drop(&entry, pick, output)? {
-        eprintln!("{}", style::muted(ui.color, "Cancelled. It still waits."));
+        eprintln!(
+            "{}",
+            style::muted(ui.color, "Kept. It still waits in the inbox.")
+        );
         return Ok(());
     }
     if crate::shutdown::termination_requested() {

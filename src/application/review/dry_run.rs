@@ -11,8 +11,8 @@ use crate::domain::{StructuredItem, TwTask};
 use crate::planning::{BatchPlan, plan_batch};
 use crate::taskwarrior::preview_operation;
 use crate::ui::renderer::InlineRenderer;
-use crate::ui::{TerminalGuard, count_noun, sanitize_display_text, style};
-use chrono::Local;
+use crate::ui::views::RenderEnv;
+use crate::ui::{TerminalGuard, count_noun, sanitize_display_text, warning_row};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
@@ -67,20 +67,15 @@ pub(super) fn print_preview(
             return Ok(());
         }
         for warning in &warnings {
-            eprintln!(
-                "{} {}",
-                style::amber(ui.color, "⚠"),
-                sanitize_display_text(warning)
-            );
+            eprintln!("{}", warning_row(warning, ui.color));
         }
-        let now = Local::now();
         writeln!(
             out,
             "Dry run, nothing was written. Proposed {}:",
             count_noun(cards.len(), "item", "items")
         )?;
         for (at, (card, operation)) in cards.iter().zip(plan.operations()).enumerate() {
-            for line in card_lines(at, card, plan.options(), now) {
+            for line in card_lines(at, card, plan.options(), RenderEnv::stdout(ui)) {
                 writeln!(out, "{line}")?;
             }
             for command in preview_operation(operation) {

@@ -27,7 +27,7 @@ use crate::ui::views::{
     AfterRecording, Progress, RenderEnv, render_markdown_answer, render_spoken_question,
     render_thinking_frame,
 };
-use crate::ui::{TerminalGuard, sanitize_display_text, style};
+use crate::ui::{TerminalGuard, style, warning_row};
 use presentation::{AnswerLines, render_sources};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -225,7 +225,7 @@ impl Ask<'_> {
                 stopped_by_signal: true,
                 ..
             } => {
-                self.cancelled("Cancelled.");
+                self.cancelled("Stopped before the question was asked.");
                 return Ok(None);
             }
             CaptureStageOutput::RawMic { raw, .. } => raw,
@@ -236,7 +236,7 @@ impl Ask<'_> {
             Err(err) => return Err(self.failed(err)),
         };
         if crate::shutdown::termination_requested() {
-            self.cancelled("Cancelled.");
+            self.cancelled("Stopped before the question was asked.");
             return Ok(None);
         }
         self.metrics.ms.encode = Some(enc_t0.elapsed().as_millis() as u64);
@@ -256,11 +256,8 @@ impl Ask<'_> {
         {
             self.renderer.clear()?;
             // Raw mode is on: end the line with an explicit carriage return.
-            eprint!(
-                "{} {}\r\n",
-                style::amber(ui.color, "⚠"),
-                sanitize_display_text(&note)
-            );
+            let row = warning_row(&note, ui.color).replace('\n', "\r\n");
+            eprint!("{row}\r\n");
         }
 
         if heard_nothing(encoded.duration, encoded.peak_rms) {
@@ -311,7 +308,7 @@ impl Ask<'_> {
                 Ok(Some(text))
             }
             Ok(StageResult::Cancelled) => {
-                self.cancelled("Cancelled.");
+                self.cancelled("Stopped before the question was asked.");
                 Ok(None)
             }
             Err(err) => Err(self.transcription_failed(ctx, &audio, err)),
@@ -436,7 +433,7 @@ impl Ask<'_> {
                         if shown {
                             print_raw_lines(&lines.finish())?;
                         }
-                        self.cancelled(if shown { "Stopped." } else { "Cancelled." });
+                        self.cancelled(if shown { "Stopped." } else { "Stopped before the answer." });
                         return Ok(None);
                     }
                     if ui.animations && !lines.started() {
@@ -526,7 +523,7 @@ fn print_answer(
         }
     }
     if let Some(note) = &answer.retrieval_note {
-        eprintln!("{} {note}", style::amber(ui.color, "⚠"));
+        eprintln!("{}", warning_row(note, ui.color));
     }
     Ok(())
 }

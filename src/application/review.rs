@@ -32,9 +32,7 @@ use crate::domain::{CommitOptions, ItemKind, LeftOut, StructuredItem, TwTask};
 use crate::llm::LlmError;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{LeavingReview, RenderEnv};
-use crate::ui::{
-    TerminalGuard, UiContext, count_noun, sanitize_display_text, style, wrap_for_stderr,
-};
+use crate::ui::{TerminalGuard, UiContext, count_noun, warning_row};
 use std::path::Path;
 
 pub(crate) enum ReviewDecision {
@@ -147,11 +145,7 @@ pub(crate) fn review_items_interactive(
         {
             // A permanent line, so the progress frame goes first and the line ends as usual.
             renderer.clear()?;
-            let warning = format!(
-                "{} {}",
-                style::amber(ui.color, "⚠"),
-                sanitize_display_text(w)
-            );
+            let warning = warning_row(w, ui.color);
             guard.without_raw_mode(|| eprintln!("{warning}"));
         }
         let (mine, others) = owners::split_others(items, extras.my_name);
@@ -205,8 +199,7 @@ pub(crate) fn print_left_out(
 ) -> std::io::Result<()> {
     for line in lines {
         renderer.clear()?;
-        let line = wrap_for_stderr(&sanitize_display_text(&line), 2);
-        let line = format!("{} {line}", style::amber(ui.color, "⚠"));
+        let line = warning_row(&line, ui.color);
         guard.without_raw_mode(|| eprintln!("{line}"));
     }
     Ok(())

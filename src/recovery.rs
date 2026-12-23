@@ -149,20 +149,20 @@ pub(crate) fn pending_checks(state: &Path) -> Vec<PathBuf> {
 pub(crate) fn failed_captures_hint(count: usize) -> Option<String> {
     match count {
         0 => None,
-        1 => Some("1 failed capture waiting — run `taskvoice inbox --list`".to_string()),
+        1 => Some("1 failed capture waits: run `taskvoice inbox --list`".to_string()),
         n => Some(format!(
-            "{n} failed captures waiting — run `taskvoice inbox --list`"
+            "{n} failed captures wait: run `taskvoice inbox --list`"
         )),
     }
 }
 
-/// The line `status` shows while captures wait, queued and failed ones counted together.
+/// The line `status` and `today` show while captures wait, queued and failed ones counted together.
 pub(crate) fn inbox_hint(count: usize) -> Option<String> {
     match count {
         0 => None,
-        1 => Some("1 capture waits in the inbox — run `taskvoice inbox`".to_string()),
+        1 => Some("1 capture waits in the inbox: run `taskvoice inbox`".to_string()),
         n => Some(format!(
-            "{n} captures wait in the inbox — run `taskvoice inbox`"
+            "{n} captures wait in the inbox: run `taskvoice inbox`"
         )),
     }
 }

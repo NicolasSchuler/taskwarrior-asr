@@ -35,6 +35,7 @@ use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::state::{
     Links, RegularFileError, open_regular, read_to_limit, try_acquire_exclusive_lock,
 };
+use crate::ui::views::RenderEnv;
 use crate::ui::{count_noun, sanitize_display_text, style};
 
 /// A file changed more recently than this may still be syncing.
@@ -507,65 +508,59 @@ fn print_report(report: &Report, dir: &Path, output: CaptureOutput) -> anyhow::R
         writeln!(out, "{}", crate::text::to_json_pretty(&doc)?)?;
         return Ok(());
     }
-    let color = ui.stdout_color;
+    let env = RenderEnv::stdout(ui);
+    let color = env.color;
+    let row = |mark: String, text: &str| {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            env.hanging(&format!("  {mark} "), text)
+        )
+    };
     if report.imported.is_empty() {
         let what = if report.failed.is_empty() {
             "Nothing new to import from"
         } else {
             "Nothing imported from"
         };
-        writeln!(
-            out,
+        let nothing = format!(
             "{what} {}.",
             sanitize_display_text(&dir.display().to_string())
-        )?;
+        );
+        writeln!(out, "{}", env.hanging("", &nothing))?;
     } else {
-        writeln!(
-            out,
-            "{} {} into the inbox: `taskvoice inbox` reviews {}",
-            style::cyan(color, "◆ Imported"),
+        let one = report.imported.len() == 1;
+        let imported = format!(
+            "Imported {} into the inbox: `taskvoice inbox` opens {}",
             count_noun(report.imported.len(), "recording", "recordings"),
-            if report.imported.len() == 1 {
-                "it"
-            } else {
-                "them"
-            },
-        )?;
+            if one { "it" } else { "them one by one" },
+        );
+        let mark = style::cyan(color, "◆");
+        writeln!(out, "{}", env.hanging(&format!("{mark} "), &imported))?;
     }
     for (file, entry) in &report.imported {
-        writeln!(
-            out,
-            "  {} {} → {}",
-            style::green(color, "✓"),
+        let imported = format!(
+            "{} → {}",
             sanitize_display_text(file),
             sanitize_display_text(entry)
-        )?;
+        );
+        row(style::green(color, "✓"), &imported)?;
     }
     for file in &report.silent {
-        writeln!(
-            out,
-            "  {} {}: nothing heard, not queued",
-            style::dim(color, "·"),
-            sanitize_display_text(file)
-        )?;
+        let silent = format!("{}: nothing heard, not queued", sanitize_display_text(file));
+        row(style::dim(color, "·"), &silent)?;
     }
     for (file, why) in &report.skipped {
-        writeln!(
-            out,
-            "  {} {}: {}",
-            style::dim(color, "·"),
-            sanitize_display_text(file),
-            why.reason()
-        )?;
+        let skipped = format!("{}: {}", sanitize_display_text(file), why.reason());
+        row(style::dim(color, "·"), &skipped)?;
     }
     for (file, error) in &report.failed {
-        writeln!(
-            out,
-            "  {} {}: {}, left for the next import",
-            style::amber(color, "⚠"),
+        let failed = format!(
+            "{}: {}, left for the next import",
             sanitize_display_text(file),
             sanitize_display_text(error)
-        )?;
+        );
+        row(style::amber(color, "⚠"), &failed)?;
     }
     if report.already > 0 {
         writeln!(

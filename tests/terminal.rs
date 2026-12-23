@@ -895,7 +895,7 @@ fn the_done_picker_takes_the_number_of_the_task_itself() {
     }
     let answer = |typed: &str| {
         let mut term = Terminal::launch(env.cmd().args(["done", "draft"]));
-        let shown = term.wait_until("(Enter cancels): ");
+        let shown = term.wait_until("(Enter for none): ");
         assert!(shown.contains("  #2  Send draft 2"), "{shown}");
         assert!(shown.contains("… and 2 more"), "{shown}");
         assert!(!shown.contains("[1]"), "{shown}");
@@ -916,7 +916,7 @@ fn the_done_picker_takes_the_number_of_the_task_itself() {
     for cancel in ["\n", "\u{1b}\n"] {
         let (status, output) = answer(cancel);
         assert!(status.success(), "{output}");
-        assert!(output.contains("Cancelled."), "{output}");
+        assert!(output.contains("Nothing was completed."), "{output}");
     }
     assert!(done().is_empty(), "{:?}", done());
 
@@ -936,7 +936,7 @@ fn the_done_picker_takes_a_match_it_did_not_list() {
         env.task(&["add", "project:paper.ablation", &format!("Send draft {n}")]);
     }
     let mut term = Terminal::launch(env.cmd().args(["done", "draft"]));
-    let shown = term.wait_until("(Enter cancels): ");
+    let shown = term.wait_until("(Enter for none): ");
     let hidden = (1..=9)
         .find(|n| !shown.contains(&format!("  #{n}  ")))
         .unwrap();
@@ -2165,7 +2165,7 @@ fn the_inbox_refuses_newer_entries_reports_claims_and_survives_a_closed_terminal
     let mut term = Terminal::launch(env.cmd().args(["--plain", "inbox"]));
     let frame = term.wait_until("The inbox is empty.");
     assert!(
-        frame.contains("Check Taskwarrior before manually recovering"),
+        frame.contains("A save was interrupted: check in Taskwarrior what of it is there."),
         "{frame}"
     );
     assert!(term.wait_exit().success());
@@ -2349,7 +2349,7 @@ fn discarding_by_number_shows_the_words_and_asks() {
             let asked = term.wait_until("Discard it for good? [y/N]: ");
             assert!(asked.contains(&format!("“{words}”")), "{asked}");
             term.master().write_all(answer).unwrap();
-            assert!(term.wait_until("It still waits.").contains("Cancelled"));
+            term.wait_until("Kept. It still waits in the inbox.");
             assert!(term.wait_exit().success());
             assert!(queued.exists() && failed.exists());
         }
@@ -3334,8 +3334,32 @@ fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
     assert_eq!(tasks[0]["description"], "Email reviewers by Friday");
 }
 
-/// What the settings, setup and check commands say breaks between words in a narrow window and
-/// keeps one line per message in a pipe. Lines to copy (a command, a path) stay whole.
+/// `args` say `sentence` on one line in a pipe, and broken between words in a narrow window.
+/// Lines to copy (a command, a path) stay whole.
+fn assert_wraps_only_in_a_terminal(env: &IsolatedEnv, args: &[&str], sentence: &str) {
+    let piped = env.cmd().args(args).output().unwrap();
+    let text = [piped.stdout, piped.stderr].concat();
+    let text = String::from_utf8_lossy(&text).into_owned();
+    assert!(text.contains(sentence), "{args:?}: {text}");
+
+    let mut cmd = env.cmd();
+    cmd.env("NO_COLOR", "1").args(args);
+    let shown = Terminal::launch_sized(&mut cmd, true, 40, 24).read_to_end();
+    // `doctor` draws its progress first and shows the cursor again before its report.
+    let shown = shown.rsplit("\x1b[?25h").next().unwrap();
+    assert!(!shown.contains(sentence), "{args:?}: {shown}");
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words(shown).contains(sentence), "{args:?}: {shown}");
+    for line in shown.lines() {
+        assert!(
+            line.chars().count() <= 40
+                || line.contains(['/', '`'])
+                || line.trim_start().starts_with("taskvoice "),
+            "{args:?}: {line:?}"
+        );
+    }
+}
+
 #[test]
 fn settings_checks_and_setups_wrap_at_words_only_in_a_terminal() {
     let env = IsolatedEnv::new(
@@ -3365,27 +3389,59 @@ fn settings_checks_and_setups_wrap_at_words_only_in_a_terminal() {
             "start your local server, or correct the port in",
         ),
     ] {
-        let piped = env.cmd().args(args).output().unwrap();
-        let text = [piped.stdout, piped.stderr].concat();
-        let text = String::from_utf8_lossy(&text).into_owned();
-        assert!(text.contains(sentence), "{args:?}: {text}");
+        assert_wraps_only_in_a_terminal(&env, args, sentence);
+    }
+}
 
-        let mut cmd = env.cmd();
-        cmd.env("NO_COLOR", "1").args(args);
-        let shown = Terminal::launch_sized(&mut cmd, true, 40, 24).read_to_end();
-        // `doctor` draws its progress first and shows the cursor again before its report.
-        let shown = shown.rsplit("\x1b[?25h").next().unwrap();
-        assert!(!shown.contains(sentence), "{args:?}: {shown}");
-        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(words(shown).contains(sentence), "{args:?}: {shown}");
-        for line in shown.lines() {
-            assert!(
-                line.chars().count() <= 40
-                    || line.contains(['/', '`'])
-                    || line.trim_start().starts_with("taskvoice "),
-                "{args:?}: {line:?}"
-            );
-        }
+/// So do the reports about tasks.
+#[test]
+fn reports_about_tasks_wrap_at_words_only_in_a_terminal() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let title = "Compare the tokenizer outputs on the held-out split";
+    let run = |args: &[&str]| assert!(env.cmd().args(args).status().unwrap().success(), "{args:?}");
+    run(&["add", title]);
+    run(&["pause", "Baseline passed; next, look at the rare words"]);
+    run(&[
+        "spellings",
+        "add",
+        "FlashAttention",
+        "--heard",
+        "flash a tension",
+    ]);
+    let undone = format!("delete task: {title}");
+    for (args, sentence) in [
+        (
+            &["undo", "--dry-run"][..],
+            "Preview: undo would revert 1 change from `taskvoice add`",
+        ),
+        (&["undo", "--dry-run"], &undone),
+        (&["resume"], "Baseline passed; next, look at the rare words"),
+        (
+            &["spellings"],
+            "✓ marks the spellings captures here send with the vocabulary.",
+        ),
+        (
+            &["findings", "warm-up"],
+            "No finding in paper.ablation matches “warm-up”.",
+        ),
+        (
+            &["findings"],
+            "No findings in paper.ablation. Say or type what you learned",
+        ),
+        (
+            &["triage"],
+            "No open task in paper.ablation has been untouched for",
+        ),
+        (
+            &["meeting", "list"],
+            "No meetings recorded in paper.ablation. Start one with",
+        ),
+        (&["done", "compare", "invoice", "--yes"], title),
+    ] {
+        assert_wraps_only_in_a_terminal(&env, args, sentence);
     }
 }
 

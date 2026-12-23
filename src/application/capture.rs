@@ -49,7 +49,8 @@ use crate::ui::views::{
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{
-    TerminalGuard, UiContext, sanitize_display_text, style, usable_size, wrap_for_stderr,
+    TerminalGuard, UiContext, sanitize_display_text, style, usable_size, warning_row,
+    wrap_for_stderr,
 };
 use anyhow::bail;
 use chrono::{DateTime, FixedOffset, Local};
@@ -90,11 +91,7 @@ pub(super) fn report_nothing_heard(
 ) {
     let message = nothing_heard_message(device);
     if !mode.json {
-        eprintln!(
-            "{} {}",
-            style::amber(ui.color, "⚠"),
-            sanitize_display_text(&message)
-        );
+        eprintln!("{}", warning_row(&message, ui.color));
     }
     if mode.overlay && !termination_requested() {
         send_notification(notify_enabled, NOTHING_HEARD_TITLE, &message);
@@ -809,7 +806,7 @@ fn warn_unless_json(warning: Option<String>, mode: OutputMode, ui: UiContext) {
     if let Some(warning) = warning
         && !mode.json
     {
-        eprintln!("{} {warning}", style::amber(ui.color, "⚠"));
+        eprintln!("{}", warning_row(&warning, ui.color));
     }
 }
 

@@ -22,6 +22,7 @@ use crate::context::{ResolvedContext, commits_since, resolve_context};
 use crate::domain::{TW_UTC_FORMAT, TwTask};
 use crate::pause::{self, PauseNote, PausedTask};
 use crate::taskwarrior::TaskwarriorClient;
+use crate::ui::views::{RenderEnv, wrap_prose};
 use crate::ui::{sanitize_display_text, style};
 
 /// Most tasks named per kind of change in `resume`'s text; JSON has them all.
@@ -75,29 +76,23 @@ pub fn run_pause_flow(
         return Ok(());
     }
     let color = ui.stdout_color;
-    writeln!(
-        out,
+    let env = RenderEnv::stdout(ui);
+    let header = format!(
         "{} {}{}",
         style::bold(color, "Paused"),
         style::purple(color, &sanitize_display_text(&record.project)),
         style::muted(color, &git_label(&record))
-    )?;
+    );
+    writeln!(out, "{}", wrap_prose(&header, env.width, 0))?;
     for line in record.note.lines() {
-        writeln!(out, "  {}", sanitize_display_text(line))?;
+        writeln!(out, "{}", env.hanging("  ", &sanitize_display_text(line)))?;
     }
     for task in &record.active {
-        writeln!(
-            out,
-            "  {} {}",
-            style::muted(color, "You were on"),
-            sanitize_display_text(&task.description)
-        )?;
+        let task = format!("You were on {}", sanitize_display_text(&task.description));
+        writeln!(out, "{}", env.hanging("  ", &task))?;
     }
-    writeln!(
-        out,
-        "  {}",
-        style::muted(color, "`taskvoice resume` shows this when you come back.")
-    )?;
+    let next = "`taskvoice resume` shows this when you come back.";
+    writeln!(out, "{}", env.hanging("  ", next))?;
     Ok(())
 }
 
@@ -127,11 +122,11 @@ pub fn run_resume_flow(
                 crate::text::to_json(&json!({ "project": project, "pause": null }))?
             )?;
         } else {
-            writeln!(
-                out,
+            let nothing = format!(
                 "Nothing paused in {}. Before you switch, save a note with `taskvoice pause \"what comes next\"`.",
                 sanitize_display_text(project)
-            )?;
+            );
+            writeln!(out, "{}", RenderEnv::stdout(ui).hanging("", &nothing))?;
         }
         return Ok(());
     };
@@ -152,7 +147,7 @@ pub fn run_resume_flow(
         )?;
         return Ok(());
     }
-    for line in render_resume(&note, &report, cleared, ui.stdout_color, Utc::now()) {
+    for line in render_resume(&note, &report, cleared, RenderEnv::stdout(ui)) {
         writeln!(out, "{line}")?;
     }
     Ok(())
@@ -318,20 +313,21 @@ fn render_resume(
     note: &PauseNote,
     report: &ResumeReport,
     cleared: bool,
-    color: bool,
-    now: DateTime<Utc>,
+    env: RenderEnv,
 ) -> Vec<String> {
-    let mut lines = vec![format!(
+    let color = env.color;
+    let header = format!(
         "{} {} in {}{}",
         style::bold(color, "Paused"),
-        time_ago(note.paused_at, now),
+        time_ago(note.paused_at, env.now.to_utc()),
         style::purple(color, &sanitize_display_text(&note.project)),
         style::muted(color, &git_label(note))
-    )];
+    );
+    let mut lines = vec![wrap_prose(&header, env.width, 0)];
     lines.extend(
         note.note
             .lines()
-            .map(|line| format!("  {}", sanitize_display_text(line))),
+            .map(|line| env.hanging("  ", &sanitize_display_text(line))),
     );
     if !report.tasks.is_empty() {
         lines.push(String::new());
@@ -346,23 +342,20 @@ fn render_resume(
                 "deleted" => "deleted since",
                 _ => "no longer in Taskwarrior",
             };
-            lines.push(format!(
-                "  {}{} {}",
-                style::cyan(color, &number),
-                sanitize_display_text(&task.description),
-                style::muted(color, &format!("· {state}"))
-            ));
+            let task = format!("{} · {state}", sanitize_display_text(&task.description));
+            lines.push(env.hanging(&format!("  {}", style::cyan(color, &number)), &task));
         }
     }
     lines.push(String::new());
-    lines.extend(render_since(&report.since, note, color));
+    lines.extend(render_since(&report.since, note, env));
     if cleared {
         lines.push(style::muted(color, "The pause note is deleted."));
     }
     lines
 }
 
-fn render_since(since: &Since, note: &PauseNote, color: bool) -> Vec<String> {
+fn render_since(since: &Since, note: &PauseNote, env: RenderEnv) -> Vec<String> {
+    let color = env.color;
     let named = |tasks: &[Changed]| {
         let mut text = tasks
             .iter()
@@ -375,6 +368,7 @@ fn render_since(since: &Since, note: &PauseNote, color: bool) -> Vec<String> {
         }
         text
     };
+    let row = |text: &str| env.hanging("  ", text);
     let mut lines = Vec::new();
     let findings = if since.findings.len() == 1 {
         "new finding"
@@ -387,53 +381,39 @@ fn render_since(since: &Since, note: &PauseNote, color: bool) -> Vec<String> {
         (findings, &since.findings),
     ] {
         if !tasks.is_empty() {
-            lines.push(format!(
-                "  {} {label}: {}",
-                style::green(color, &tasks.len().to_string()),
-                named(tasks)
-            ));
+            let count = style::green(color, &tasks.len().to_string());
+            lines.push(row(&format!("{count} {label}: {}", named(tasks))));
         }
     }
     if since.other_changes > 0 {
-        lines.push(format!(
-            "  {} other {}",
+        lines.push(row(&format!(
+            "{} other {}",
             since.other_changes,
             if since.other_changes == 1 {
                 "change"
             } else {
                 "changes"
             }
-        ));
+        )));
     }
     let branch_now = since.branch.as_deref();
     match since.commits {
-        Some(n) if n > 0 => lines.push(format!(
-            "  {n} {} since {}",
+        Some(n) if n > 0 => lines.push(row(&format!(
+            "{n} {} since {}",
             if n == 1 { "commit" } else { "commits" },
             note.commit.as_deref().unwrap_or_default()
-        )),
+        ))),
         _ => {}
     }
     if note.branch.is_some() && branch_now != note.branch.as_deref() {
-        lines.push(format!(
-            "  {}",
-            style::amber(
-                color,
-                &format!(
-                    "Now on {}",
-                    branch_now.map_or_else(
-                        || "a detached HEAD".to_owned(),
-                        |b| format!("branch {}", sanitize_display_text(b))
-                    )
-                )
-            )
-        ));
+        let now_on = branch_now.map_or_else(
+            || "a detached HEAD".to_owned(),
+            |b| format!("branch {}", sanitize_display_text(b)),
+        );
+        lines.push(row(&style::amber(color, &format!("Now on {now_on}"))));
     }
     if lines.is_empty() {
-        return vec![style::muted(
-            color,
-            "Nothing changed in the project since then.",
-        )];
+        return vec![env.hanging("", "Nothing changed in the project since then.")];
     }
     lines.insert(0, style::bold(color, "Since then"));
     lines
@@ -518,8 +498,12 @@ mod tests {
                 ..Since::default()
             },
         };
-        let now = "2026-12-23T09:00:00Z".parse().unwrap();
-        let text = render_resume(&note, &report, false, false, now).join("\n");
+        let now: DateTime<Utc> = "2026-12-23T09:00:00Z".parse().unwrap();
+        let env = RenderEnv {
+            now: now.into(),
+            ..RenderEnv::plain(usize::MAX)
+        };
+        let text = render_resume(&note, &report, false, env).join("\n");
         assert!(
             !text.contains('\u{1b}') && !text.contains('\u{7}'),
             "{text}"

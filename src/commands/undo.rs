@@ -12,7 +12,8 @@ use crate::domain::CommittedKind;
 use crate::history::{CommittedItem, UndoBatchReport, UndoOutcome, UndoRequest};
 use crate::shutdown::termination_requested;
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, project_matches_scope};
-use crate::ui::{UiContext, sanitize_display_text, style};
+use crate::ui::views::{RenderEnv, wrap_prose};
+use crate::ui::{UiContext, sanitize_display_text, style, warning_row};
 
 pub fn run_undo_flow(
     request: CaptureRequest<'_>,
@@ -116,7 +117,7 @@ fn write_undo_report(
         };
         writeln!(out, "{}", crate::text::to_json_pretty(&value)?).map_err(map_write_err)?;
     } else {
-        let text = render_report(report, view, ui);
+        let text = render_report(report, view, RenderEnv::stdout(ui));
         out.write_all(text.as_bytes()).map_err(map_write_err)?;
     }
     Ok(())
@@ -139,7 +140,7 @@ struct ReportView<'a> {
 
 /// The human report: a header naming where the batch came from, which other project it was in and
 /// when, then one line per change with a verb saying what undo does (or did) to it, and a note when it was not reverted.
-fn render_report(report: &UndoBatchReport, view: ReportView<'_>, ui: UiContext) -> String {
+fn render_report(report: &UndoBatchReport, view: ReportView<'_>, env: RenderEnv) -> String {
     let ReportView {
         preview,
         incomplete,
@@ -184,7 +185,7 @@ fn render_report(report: &UndoBatchReport, view: ReportView<'_>, ui: UiContext) 
         }
         (false, false) => format!(
             "{} Reverted {amount}{origin} ({when})",
-            style::green(ui.stdout_color, "✓")
+            style::green(env.color, "✓")
         ),
         (false, true) => format!("Reverted {amount}{origin} ({when})"),
     };
@@ -195,14 +196,18 @@ fn render_report(report: &UndoBatchReport, view: ReportView<'_>, ui: UiContext) 
             changes(dropped)
         ));
     }
-    text.push_str(":\n");
+    text = wrap_prose(&format!("{text}:"), env.width, 0);
+    text.push('\n');
+    let mut row = |lead: &str, words: &str| {
+        text.push_str(&env.hanging(lead, &sanitize_display_text(words)));
+        text.push('\n');
+    };
     for (item, outcome) in batch.items.iter().zip(&report.reversals) {
         let done = matches!(outcome, UndoOutcome::Reverted);
-        text.push_str(&format!(
-            "  - {}: {}\n",
-            action(item, done),
-            sanitize_display_text(&item.description)
-        ));
+        row(
+            "  - ",
+            &format!("{}: {}", action(item, done), item.description),
+        );
         let note = match outcome {
             UndoOutcome::Ready | UndoOutcome::Reverted => None,
             UndoOutcome::AlreadyReverted if item.changed_nothing() => {
@@ -218,14 +223,11 @@ fn render_report(report: &UndoBatchReport, view: ReportView<'_>, ui: UiContext) 
             UndoOutcome::Dropped { reason } => Some(format!("dropped from undo history: {reason}")),
         };
         if let Some(note) = note {
-            text.push_str(&format!("    {}\n", sanitize_display_text(&note)));
+            row("    ", &note);
         }
     }
     if verbose {
-        text.push_str(&format!(
-            "  batch {}\n",
-            sanitize_display_text(&batch.batch_id)
-        ));
+        row("  ", &format!("batch {}", batch.batch_id));
     }
     text
 }
@@ -318,20 +320,11 @@ fn emit_warnings(report: &UndoBatchReport, mode: OutputMode, ui: UiContext) {
     }
     let mut err = io::stderr().lock();
     for warn in &report.history_warnings {
-        let _ = writeln!(
-            err,
-            "{} {}",
-            style::amber(ui.color, "⚠ undo history:"),
-            sanitize_display_text(warn)
-        );
+        let warning = format!("undo history: {warn}");
+        let _ = writeln!(err, "{}", warning_row(&warning, ui.color));
     }
     for warn in &report.warnings {
-        let _ = writeln!(
-            err,
-            "{} {}",
-            style::amber(ui.color, "⚠"),
-            sanitize_display_text(warn)
-        );
+        let _ = writeln!(err, "{}", warning_row(warn, ui.color));
     }
 }
 

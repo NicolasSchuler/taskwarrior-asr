@@ -41,8 +41,6 @@ pub use spellings::run_spellings_flow;
 pub use standup::run_standup_flow;
 pub use undo::run_undo_flow;
 
-use crate::recovery::failed_captures_hint;
-
 /// Refresh the repository's Markdown brief after a change ([`sync_markdown_warn`]). When the
 /// repository's settings are not approved, the brief is left alone and the notice about them is
 /// printed now, on stderr and also with `--json`: these commands send no repository text, so

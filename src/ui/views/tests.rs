@@ -896,7 +896,7 @@ fn findings_table_today_triage_and_digest_views_render_cleanly() {
             None,
             RenderEnv::plain(200)
         ),
-        "No logged +note entries found in my-repo."
+        "No findings in my-repo. Say or type what you learned, or log one with `taskvoice note \"…\"`."
     );
 
     let sample = vec![TwTask {
@@ -1775,6 +1775,10 @@ fn wrap_prose_keeps_commands_and_paths_whole() {
         wrap_prose("in ~/notes/paper/ablation.md now", 12, 7),
         "in\n  ~/notes/paper/ablation.md\n  now"
     );
+    // A row continues under the start of its text, past its mark; a pipe keeps one line.
+    let row = |width| RenderEnv::plain(width).hanging("  ✓ ", "one two three");
+    assert_eq!(row(12), "  ✓ one two\n    three");
+    assert_eq!(row(usize::MAX), "  ✓ one two three");
 }
 
 #[test]

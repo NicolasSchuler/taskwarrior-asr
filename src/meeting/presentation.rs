@@ -447,8 +447,9 @@ pub fn render_meetings_table(
     let color = env.color;
     let safe_scope = sanitize_display_text(scope);
     if entries.is_empty() {
-        return format!(
-            "No meetings recorded in {safe_scope}. Start one with `taskvoice meeting`."
+        return env.hanging(
+            "",
+            &format!("No meetings recorded in {safe_scope}. Start one with `taskvoice meeting`."),
         );
     }
 

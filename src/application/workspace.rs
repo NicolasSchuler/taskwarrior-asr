@@ -7,7 +7,7 @@ use crate::llm::WorkspaceSnapshot;
 use crate::taskwarrior;
 use crate::taskwarrior::{TaskwarriorClient, retry_alone};
 use crate::ui::views::ReviewTargetInfo;
-use crate::ui::{UiContext, sanitize_display_text, style, wrap_for_stderr};
+use crate::ui::{UiContext, warning_row};
 use chrono::{DateTime, Local};
 use std::io::{self, Write};
 use std::time::Instant;
@@ -16,13 +16,12 @@ pub fn emit_context_warning(ctx: &ResolvedContext, mode: OutputMode, ui: UiConte
     if !mode.json
         && let Some(ref warn) = ctx.config_warning
     {
-        let mut text = wrap_for_stderr(&sanitize_display_text(warn), 2);
+        let mut text = warning_row(warn, ui.color);
         text.push('\n');
         if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
             text = text.replace('\n', "\r\n");
         }
-        let mark = style::amber(ui.color, "⚠");
-        let _ = write!(io::stderr().lock(), "{mark} {text}");
+        let _ = write!(io::stderr().lock(), "{text}");
     }
 }
 
@@ -36,12 +35,8 @@ pub fn sync_markdown_warn(
     if let Err(err) = sync_markdown_if_configured(ctx, tw)
         && !mode.json
     {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "{} markdown brief sync failed: {}",
-            style::amber(ui.color, "⚠"),
-            sanitize_display_text(&err.to_string())
-        );
+        let warning = format!("markdown brief sync failed: {err}");
+        let _ = writeln!(io::stderr().lock(), "{}", warning_row(&warning, ui.color));
     }
 }
 

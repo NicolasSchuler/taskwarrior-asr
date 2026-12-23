@@ -116,6 +116,18 @@ impl RenderEnv {
         }
     }
 
+    /// Like [`Self::stdout`] for messages on stderr, which wrap only when it is a terminal.
+    pub(crate) fn stderr(ui: UiContext) -> Self {
+        Self::new(ui, super::stderr_columns())
+    }
+
+    /// `lead` (a mark, or spaces), then `text` broken between words with its later lines under
+    /// its start. In a pipe it stays one line.
+    pub(crate) fn hanging(&self, lead: &str, text: &str) -> String {
+        let used = display_width(lead);
+        format!("{lead}{}", text::wrap_hanging(text, self.width, used, used))
+    }
+
     /// A frame drawn now without colour or animations, for tests.
     #[cfg(test)]
     pub fn plain(width: usize) -> Self {

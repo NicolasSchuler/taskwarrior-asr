@@ -2494,7 +2494,7 @@ mod tests {
         assert_eq!(status(&after, RETRY_ROW), CheckStatus::Warn);
         assert_eq!(
             detail(&after, RETRY_ROW),
-            "2 failed captures waiting — run `taskvoice inbox --list`"
+            "2 failed captures wait: run `taskvoice inbox --list`"
         );
         assert_eq!(status(&after, WORKER_ROW), CheckStatus::Warn);
         let worker = detail(&after, WORKER_ROW);

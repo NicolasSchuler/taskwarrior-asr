@@ -22,7 +22,7 @@ use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{LeavingReview, RenderEnv, render_permanent_receipt};
-use crate::ui::{sanitize_display_text, style, wrap_for_stderr};
+use crate::ui::{sanitize_display_text, style, warning_row, wrap_for_stderr};
 use serde_json::json;
 use std::io::{self, Write};
 use std::path::Path;
@@ -440,11 +440,7 @@ fn report_commit_failure(
         _ => failure,
     };
     for warning in warnings {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "{} {warning}",
-            style::amber(ui.color, "⚠")
-        );
+        let _ = writeln!(io::stderr().lock(), "{}", warning_row(&warning, ui.color));
     }
     metrics.task_calls += tw.call_count();
     record_perf(
@@ -511,11 +507,7 @@ fn deliver_receipt(
     };
     let delivered = writeln!(io::stdout().lock(), "{receipt}");
     for warning in warnings {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "{} {warning}",
-            style::amber(ui.color, "⚠")
-        );
+        let _ = writeln!(io::stderr().lock(), "{}", warning_row(&warning, ui.color));
     }
 
     let (title, body) = summarize_committed_items(

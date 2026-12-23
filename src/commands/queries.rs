@@ -10,7 +10,7 @@ use anyhow::bail;
 use chrono::{Local, Utc};
 use serde_json::json;
 
-use super::{export_open_tasks_split, failed_captures_hint, load_today_tasks, views};
+use super::{export_open_tasks_split, load_today_tasks, views};
 use crate::application::workspace::emit_context_warning;
 use crate::application::{CaptureOutput, CaptureRequest};
 use crate::cli::{
@@ -33,9 +33,9 @@ use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
 use crate::toggle::{RecordingNow, current_recording};
 use crate::ui::views::{
     DigestReport, RenderEnv, printed_document, render_digest_markdown, render_findings_table,
-    render_today_list, wrap_prose,
+    render_today_list,
 };
-use crate::ui::{count_noun, sanitize_display_text, style};
+use crate::ui::{UiContext, count_noun, sanitize_display_text, style, warning_row};
 use views::View;
 
 pub fn run_today_flow(
@@ -85,13 +85,7 @@ pub fn run_today_flow(
             RenderEnv::stdout(ui),
         );
         writeln!(io::stdout().lock(), "{}", lines.join("\n"))?;
-        if let Some(hint) = failed_captures_hint(count_failed_captures(state_dir)) {
-            writeln!(
-                io::stdout().lock(),
-                "{} {hint}",
-                style::amber(ui.stdout_color, "⚠")
-            )?;
-        }
+        print_inbox_hint(state_dir, "", ui)?;
         return Ok(());
     }
 
@@ -115,7 +109,24 @@ pub fn run_today_flow(
         super::sync_markdown_and_report(&ctx, &tw, mode, ui);
     }
     finished?;
+    print_inbox_hint(state_dir, "", ui)?;
     Ok(())
+}
+
+/// Say on stdout that captures wait in the inbox, if any do; amber when one of them failed.
+fn print_inbox_hint(state_dir: &Path, indent: &str, ui: UiContext) -> io::Result<()> {
+    let failed = count_failed_captures(state_dir);
+    let Some(hint) = inbox_hint(failed + count_entries(state_dir)) else {
+        return Ok(());
+    };
+    let env = RenderEnv::stdout(ui);
+    let mark = if failed > 0 {
+        style::amber(env.color, "⚠")
+    } else {
+        style::cyan(env.color, "◆")
+    };
+    let row = env.hanging(&format!("{indent}{mark} "), &hint);
+    writeln!(io::stdout().lock(), "{row}")
 }
 
 pub fn run_triage_flow(
@@ -165,18 +176,20 @@ pub fn run_triage_flow(
     }
 
     if stale.is_empty() {
-        writeln!(
-            io::stdout().lock(),
-            "No open task in {} has been untouched for {} or more.\n\
-             See every open task with `taskvoice today{}`.",
-            scope_project.unwrap_or("any project"),
+        let nothing = format!(
+            "No open task in {} has been untouched for {} or more.",
+            sanitize_display_text(scope_project.unwrap_or("any project")),
             count_noun(usize::try_from(args.stale_days)?, "day", "days"),
-            if scope_project.is_none() {
-                " --all"
-            } else {
-                ""
-            }
-        )?;
+        );
+        let all = if scope_project.is_none() {
+            " --all"
+        } else {
+            ""
+        };
+        let next = format!("See every open task with `taskvoice today{all}`.");
+        let env = RenderEnv::stdout(ui);
+        let (nothing, next) = (env.hanging("", &nothing), env.hanging("", &next));
+        writeln!(io::stdout().lock(), "{nothing}\n{next}")?;
         return Ok(());
     }
 
@@ -268,17 +281,22 @@ pub fn run_findings_flow(
             crate::text::to_json_pretty(&findings)?
         )?;
     } else if findings.is_empty() && (query.is_some() || filter != FindingFilter::default()) {
-        writeln!(
-            io::stdout().lock(),
-            "No +{} entry in {} matches{}.",
-            sanitize_display_text(&ctx.finding_tag),
+        let nothing = format!(
+            "No finding in {} matches{}. `taskvoice findings{}` lists all of them.",
             sanitize_display_text(scope_label),
             if query.is_some() {
-                format!(" \"{}\"", sanitize_display_text(&args.query.join(" ")))
+                format!(" “{}”", sanitize_display_text(&args.query.join(" ")))
             } else {
                 " these filters".to_string()
+            },
+            if scope_project.is_none() {
+                " --all"
+            } else {
+                ""
             }
-        )?;
+        );
+        let nothing = RenderEnv::stdout(ui).hanging("", &nothing);
+        writeln!(io::stdout().lock(), "{nothing}")?;
     } else {
         writeln!(
             io::stdout().lock(),
@@ -503,15 +521,7 @@ pub fn run_status_flow(
             style::red(ui.stdout_color, "●")
         )?;
     }
-    if let Some(hint) = inbox_hint(captures) {
-        let icon = if failed_captures > 0 {
-            style::amber(ui.stdout_color, "⚠")
-        } else {
-            style::cyan(ui.stdout_color, "◆")
-        };
-        let hint = wrap_prose(&hint, RenderEnv::stdout(ui).width, 4);
-        writeln!(io::stdout().lock(), "  {icon} {hint}")?;
-    }
+    print_inbox_hint(state_dir, "  ", ui)?;
     Ok(())
 }
 
@@ -663,11 +673,7 @@ pub async fn run_digest_flow(
         });
         write!(io::stdout().lock(), "{}", printed_document(&digest, ui))?;
         if let Some(warning) = &summary_warning {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "{} {warning}",
-                style::amber(ui.color, "⚠")
-            );
+            let _ = writeln!(io::stderr().lock(), "{}", warning_row(warning, ui.color));
         }
     }
     Ok(())
@@ -702,10 +708,11 @@ pub fn run_perf_flow(
     let selected = select_perf_records(&records, cutoff, (args.last > 0).then_some(args.last));
     let summary = summarize_selected(&selected);
     if newer > 0 && !mode.json {
-        eprintln!(
-            "{} {newer} record(s) written by a newer taskvoice are not included",
-            style::amber(ui.color, "⚠")
+        let missing = format!(
+            "{} by a newer taskvoice not included",
+            count_noun(newer, "record written", "records written")
         );
+        eprintln!("{}", warning_row(&missing, ui.color));
     }
     let text = if mode.json {
         let mut doc = json!({

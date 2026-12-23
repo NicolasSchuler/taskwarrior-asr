@@ -82,7 +82,7 @@ use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::poll_cancel_key;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{CaptureInput, Progress, RenderEnv};
-use crate::ui::{TerminalGuard, UiContext, style};
+use crate::ui::{TerminalGuard, UiContext, style, warning_row};
 use presentation::render_meeting_transcribing_frame;
 
 fn meeting_clients(cfg: &Config) -> anyhow::Result<(AsrClient, LlmClient)> {
@@ -385,16 +385,7 @@ impl Transcribing<'_> {
             renderer.clear()?;
             guard.restore();
             if !mode.json && !mode.plain {
-                eprintln!(
-                    "{}",
-                    style::muted(
-                        ui.color,
-                        &format!(
-                            "Cancelled. Partial session saved (`taskvoice meeting reprocess {}`).",
-                            record.id
-                        )
-                    )
-                );
+                eprintln!("{}", stopped_transcribing(&record.id, ui));
             }
             return Ok(Transcript::Ended);
         }
@@ -534,11 +525,7 @@ impl Transcribing<'_> {
                     renderer.clear()?;
                     guard.restore();
                     if !mode.json {
-                        eprintln!(
-                            "{} Interrupted while transcribing. Retry available audio with `taskvoice meeting reprocess {}`.",
-                            style::amber(ui.color, "⚠"),
-                            record.id
-                        );
+                        eprintln!("{}", stopped_transcribing(&record.id, ui));
                     }
                     return Ok(Transcript::Ended);
                 }
@@ -558,11 +545,7 @@ impl Transcribing<'_> {
                     renderer.clear()?;
                     guard.restore();
                     session.save(record)?;
-                    eprintln!(
-                        "{} Cancelled during transcription. Resume with `taskvoice meeting reprocess {}`.",
-                        style::amber(ui.color, "⚠"),
-                        record.id
-                    );
+                    eprintln!("{}", stopped_transcribing(&record.id, ui));
                     return Ok(Transcript::Ended);
                 }
 
@@ -580,9 +563,19 @@ impl Transcribing<'_> {
 /// What `meeting --system-audio` says before it opens anything: the others in a call will be in
 /// the recording, so they should know and agree.
 fn system_audio_reminder(color: bool) -> String {
-    format!(
-        "{} Recording what this computer plays as well as your microphone: the other people in the call will be in the recording. Tell them, and record only with their consent.",
-        style::amber(color, "⚠")
+    warning_row(
+        "Recording what this computer plays as well as your microphone: the other people in the call will be in the recording. Tell them, and record only with their consent.",
+        color,
+    )
+}
+
+/// The last line of a meeting stopped before all of it was turned into words.
+fn stopped_transcribing(id: &str, ui: UiContext) -> String {
+    warning_row(
+        &format!(
+            "Stopped before the whole recording was turned into words. It is saved: `taskvoice meeting reprocess {id}` goes on."
+        ),
+        ui.color,
     )
 }
 

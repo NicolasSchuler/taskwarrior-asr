@@ -142,7 +142,11 @@ pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
 /// in backquotes and a path or address longer than a line are never broken, so they can be
 /// copied whole: the terminal wraps those. Only the spaces at a break go; every other one stays.
 pub(crate) fn wrap_prose(text: &str, width: usize, used: usize) -> String {
-    const INDENT: &str = "  ";
+    wrap_hanging(text, width, used, 2)
+}
+
+/// [`wrap_prose`] with the lines after the first indented by `indent`.
+pub(super) fn wrap_hanging(text: &str, width: usize, used: usize, indent: usize) -> String {
     let mut pieces: Vec<String> = Vec::new();
     let mut in_quotes = false;
     for word in text.split(' ') {
@@ -161,8 +165,8 @@ pub(crate) fn wrap_prose(text: &str, width: usize, used: usize) -> String {
         let piece_width = display_width(piece);
         if at > 0 && column + 1 + piece_width > width {
             out.push('\n');
-            out.push_str(INDENT);
-            column = INDENT.len();
+            out.push_str(&" ".repeat(indent));
+            column = indent;
         } else if at > 0 {
             out.push(' ');
             column += 1;

@@ -201,11 +201,24 @@ pub fn sanitize_display_text(raw: &str) -> String {
 /// broken between words ([`views::wrap_prose`]), elsewhere unchanged, so a log keeps one line per
 /// message.
 pub fn wrap_for_stderr(message: &str, used: usize) -> String {
+    views::wrap_prose(message, stderr_columns(), used)
+}
+
+/// The width messages on stderr wrap at: the terminal's, or none when stderr is not one.
+fn stderr_columns() -> usize {
     if !io::stderr().is_terminal() {
-        return message.to_string();
+        return usize::MAX;
     }
-    let columns = tty::size().map_or(80, |(cols, rows)| usable_size(cols, rows).0);
-    views::wrap_prose(message, columns, used)
+    tty::size().map_or(80, |(cols, rows)| usable_size(cols, rows).0)
+}
+
+/// A warning for stderr: its mark, then `message` as [`wrap_for_stderr`] breaks it.
+pub(crate) fn warning_row(message: &str, color: bool) -> String {
+    format!(
+        "{} {}",
+        style::amber(color, "⚠"),
+        wrap_for_stderr(&sanitize_display_text(message), 2)
+    )
 }
 
 /// `raw` for a preview that must hide nothing, such as text the user approves for a model: every

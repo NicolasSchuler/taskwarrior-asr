@@ -35,7 +35,7 @@ use crate::ui::views::{
     Footer, HelpGroup, HelpOverlay, PromptLine, RenderEnv, StatusMessage, TodayView, TriageView,
     arrange_today, fit_width, render_today_selection, render_triage_selection,
 };
-use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
+use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style, warning_row};
 
 /// A change the `today` or `triage` view applies to the selected task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,12 +514,7 @@ impl Session {
 
     pub fn finish(self, view: View, ui: UiContext) -> io::Result<()> {
         for warning in &self.warnings {
-            writeln!(
-                io::stderr().lock(),
-                "{} {}",
-                style::amber(ui.color, "⚠"),
-                sanitize_display_text(warning)
-            )?;
+            writeln!(io::stderr().lock(), "{}", warning_row(warning, ui.color))?;
         }
         let counted = |effects: &[(Effect, &str)]| -> Vec<String> {
             effects
