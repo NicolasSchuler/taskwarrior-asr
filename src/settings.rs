@@ -121,7 +121,7 @@ fn value_from_stdin(setting: &str, ui: UiContext) -> anyhow::Result<String> {
 }
 
 fn note(ui: UiContext, message: &str) {
-    eprintln!("{} {message}", style::dim(ui.color, "note:"));
+    eprintln!("{} {message}", style::muted(ui.color, "note:"));
 }
 
 fn warn(ui: UiContext, message: &str) {

@@ -162,7 +162,7 @@ pub(super) fn keep_unstructured_capture(
         eprintln!(
             "{}\n  {}",
             wrap_for_stderr(notice, 0),
-            style::dim(
+            style::muted(
                 ui.color,
                 &wrap_for_stderr(&sanitize_display_text(&reason), 2)
             )

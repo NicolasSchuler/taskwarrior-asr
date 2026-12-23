@@ -1,11 +1,14 @@
 //! Record or load audio, transcribe it, and route text through structuring and Review.
 
+use super::advice::{Setup, llm_advice};
 use super::clipboard;
 use super::commit::{
     CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize, emit_capture_event,
     keep_unstructured_capture,
 };
-use super::review::{ReviewDecision, ReviewExtras, ReviewRequest, review_items_interactive};
+use super::review::{
+    Fallback, ReviewDecision, ReviewExtras, ReviewRequest, review_items_interactive,
+};
 use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
     CaptureOutput, CaptureRequest, FlowOutcome, capture_clock, capture_origin, preserve_in_flight,
@@ -39,12 +42,14 @@ use crate::ui::input::{
 use crate::ui::input::{poll_prompt_line, read_prompt_line};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    CaptureInput, Progress, RecordingStatus, RenderEnv, render_recording_frame,
-    render_structuring_frame, render_transcribing_frame, render_unstructured_choice_frame,
-    responsive_waveform_width,
+    AfterRecording, CaptureInput, Progress, RecordingStatus, RenderEnv, UnstructuredWords,
+    render_recording_frame, render_structuring_frame, render_transcribing_frame,
+    render_unstructured_choice_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
-use crate::ui::{TerminalGuard, UiContext, sanitize_display_text, style, usable_size};
+use crate::ui::{
+    TerminalGuard, UiContext, sanitize_display_text, style, usable_size, wrap_for_stderr,
+};
 use anyhow::bail;
 use chrono::{DateTime, FixedOffset, Local};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -182,6 +187,7 @@ pub(crate) async fn run_voice_flow(
         allow_fallback,
         clipboard,
         captured_at,
+        llm_set_up,
         ..
     } = request;
     let CaptureOutput {
@@ -236,7 +242,7 @@ pub(crate) async fn run_voice_flow(
             CaptureStageOutput::Cancelled => {
                 end_before_transcription(&mut renderer, &mut guard, &prefetch);
                 if !mode.json && !mode.plain {
-                    eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                    eprintln!("{}", style::muted(ui.color, "Cancelled."));
                 }
                 return Ok(FlowOutcome::Cancelled);
             }
@@ -311,6 +317,7 @@ pub(crate) async fn run_voice_flow(
                 recording,
                 allow_rerecord: audio_file.is_none(),
                 allow_fallback,
+                llm_set_up,
                 clipboard,
             },
             metrics,
@@ -396,7 +403,12 @@ impl VoiceRun<'_> {
         // Blocking loop: `block_in_place` keeps other runtime tasks (the prefetch) running.
         let silence = SilenceStop::from_setting(cfg.audio.stop_after_silence_secs);
         let out = tokio::task::block_in_place(|| {
-            capture_microphone_loop(renderer, capture, &mut level_rx, &ctx, ui, silence)
+            let then = if self.output.mode.yes {
+                AfterRecording::Save
+            } else {
+                AfterRecording::Review
+            };
+            capture_microphone_loop(renderer, capture, &mut level_rx, &ctx, ui, then, silence)
         });
         emit_event(&cfg.behavior.on_event, &event(EventKind::RecordingStopped));
         let captured = Captured {
@@ -577,6 +589,8 @@ pub(super) struct RecordingInput<'a> {
     pub(super) allow_rerecord: bool,
     /// `--allow-fallback`, see [`CaptureRequest::allow_fallback`].
     pub(super) allow_fallback: bool,
+    /// See [`CaptureRequest::llm_set_up`].
+    pub(super) llm_set_up: bool,
     /// `--clipboard`, see [`CaptureRequest::clipboard`].
     pub(super) clipboard: Option<&'a str>,
 }
@@ -604,6 +618,7 @@ pub(super) async fn process_recording(
         recording,
         allow_rerecord,
         allow_fallback,
+        llm_set_up,
         clipboard,
     } = input;
     let Recording {
@@ -614,7 +629,7 @@ pub(super) async fn process_recording(
         mut warning,
         input,
     } = recording;
-    let mut cancel = ProcessingCancel::new(input);
+    let mut cancel = ProcessingCancel::new(input).leaving(source.leaving());
 
     let asr_t0 = Instant::now();
     let transcribed = run_transcribing_stage(
@@ -684,6 +699,7 @@ pub(super) async fn process_recording(
             allow_rerecord,
             audio_stages: true,
             allow_fallback,
+            llm_set_up,
             clipboard,
             source,
         },
@@ -778,8 +794,8 @@ fn end_before_commit(
     guard.restore();
     warn_unless_json(removal_warning, mode, ui);
     // A dry run ends here after printing its preview.
-    if !mode.json && !mode.plain && !mode.dry_run {
-        eprintln!("{}", style::dim(ui.color, "Cancelled."));
+    if !mode.json && !mode.dry_run {
+        eprintln!("{}", style::muted(ui.color, "Cancelled."));
     }
     Ok(RecordingOutcome::Cancelled)
 }
@@ -829,6 +845,7 @@ pub(super) async fn run_text_string_flow(
         allow_fallback,
         captured_at,
         clipboard,
+        llm_set_up,
         ..
     } = request;
     let CaptureOutput { mode, ui, .. } = output;
@@ -857,6 +874,21 @@ pub(super) async fn run_text_string_flow(
         ui.is_tty && !mode.yes,
     );
     let providers = Providers::new(cfg)?;
+    let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
+    // Typed words are kept on disk like a recording, so closing the window cannot lose them; a
+    // saved capture that is opened again still has its own copy.
+    let keep_copy = matches!(source, CaptureSource::Text) && !mode.dry_run;
+    let (in_flight, no_safety_copy) = match keep_copy.then(|| {
+        let meta = origin.failed_meta_with_clipboard(CaptureStage::Processing, clipboard);
+        InFlightCapture::begin_with_transcript(state_dir, trimmed, &meta)
+    }) {
+        None => (None, None),
+        Some(Ok(capture)) => (Some(capture), None),
+        Some(Err(err)) => (
+            None,
+            Some(format!("the typed text has no safety copy ({err})")),
+        ),
+    };
 
     let mut renderer = InlineRenderer::new(ui);
     let mut guard = TerminalGuard::enter(ui)?;
@@ -871,20 +903,20 @@ pub(super) async fn run_text_string_flow(
             state_dir,
             ctx: &ctx,
             transcript: trimmed,
-            prior_warning: None,
+            prior_warning: no_safety_copy.as_deref(),
             allow_rerecord: false,
             audio_stages: false,
             allow_fallback,
+            llm_set_up,
             clipboard,
             source,
         },
         output,
         &mut metrics,
-        &mut ProcessingCancel::new(ProcessingInput::Text),
+        &mut ProcessingCancel::new(ProcessingInput::Text).leaving(source.leaving()),
     )
     .await;
 
-    let origin = capture_origin(&ctx, cwd, explicit_instructions, captured_at);
     let execution = CaptureExecution {
         cfg,
         ctx: &ctx,
@@ -899,7 +931,7 @@ pub(super) async fn run_text_string_flow(
             let _ = renderer.clear();
             guard.restore();
             Err(keep_unstructured_capture(
-                error, None, execution, trimmed, clipboard, output, metrics,
+                error, in_flight, execution, trimmed, clipboard, output, metrics,
             ))
         }
         Ok(StructureStep::Reviewed(
@@ -919,7 +951,7 @@ pub(super) async fn run_text_string_flow(
                     review,
                     annotation_transcript: edited_transcript.as_deref(),
                     fallback_transcript: matches!(source, CaptureSource::Text).then_some(trimmed),
-                    in_flight: None,
+                    in_flight,
                     source_annotation: clipboard.map(clipboard::annotation).as_deref(),
                     warnings: &capture_warnings,
                 },
@@ -929,17 +961,21 @@ pub(super) async fn run_text_string_flow(
             Ok(FlowOutcome::Committed)
         }
         Ok(StructureStep::Reviewed(ReviewDecision::Cancel | ReviewDecision::ReRecord, _)) => {
-            renderer.clear()?;
-            guard.restore();
-            if !mode.json && !mode.dry_run {
-                eprintln!("{}", style::dim(ui.color, "Cancelled."));
-            }
+            end_before_commit(
+                &mut renderer,
+                &mut guard,
+                in_flight,
+                no_safety_copy,
+                mode,
+                ui,
+            )?;
             Ok(FlowOutcome::Cancelled)
         }
         Err(err) => {
-            renderer.clear()?;
+            let failure = preserve_in_flight(in_flight, CaptureStage::Review, no_safety_copy, err);
+            let _ = renderer.clear();
             guard.restore();
-            Err(err)
+            Err(failure)
         }
     }
 }
@@ -1002,6 +1038,7 @@ pub(super) fn capture_microphone_loop(
     level_rx: &mut tokio::sync::mpsc::UnboundedReceiver<audio::AudioLevel>,
     ctx: &ResolvedContext,
     ui: UiContext,
+    then: AfterRecording,
     mut silence: Option<SilenceStop>,
 ) -> anyhow::Result<CaptureStageOutput> {
     let (mut cols, _) = ui.current_size();
@@ -1116,9 +1153,11 @@ pub(super) fn capture_microphone_loop(
                 &RecordingStatus {
                     elapsed: active_elapsed,
                     paused,
+                    microphone: &capture.device_name,
                     stream_warning: stream_warn.as_deref(),
                     confirm_discard,
                     stopping_in_secs: stopping_in,
+                    then,
                 },
                 repo_badge.as_deref(),
                 RenderEnv::new(ui, cols),
@@ -1200,7 +1239,7 @@ pub(super) async fn run_transcribing_stage(
         input,
         RenderEnv::current(ui),
     );
-    let _ = renderer.render(&cancel.with_notice(initial, ui));
+    let _ = renderer.render(&cancel.with_keys(initial, ui));
 
     if cancel.poll(ui) == ProcessingPoll::Cancel {
         return Ok(StageResult::Cancelled);
@@ -1225,7 +1264,7 @@ pub(super) async fn run_transcribing_stage(
                         tick = tick.wrapping_add(1);
                     }
                     let frame = render_transcribing_frame(Progress { tick, model, elapsed: started.elapsed() }, repo_badge.as_deref(), input, RenderEnv::current(ui));
-                    let _ = renderer.render(&cancel.with_notice(frame, ui));
+                    let _ = renderer.render(&cancel.with_keys(frame, ui));
                 }
             }
         }
@@ -1245,6 +1284,8 @@ struct StructureRequest<'a> {
     audio_stages: bool,
     /// `--allow-fallback`: with `--yes`, save words the model could not structure as one task.
     allow_fallback: bool,
+    /// Someone set up a language model ([`CaptureRequest::llm_set_up`]).
+    llm_set_up: bool,
     /// `--clipboard`: shown in Review and attached to the new tasks.
     clipboard: Option<&'a str>,
     source: CaptureSource<'a>,
@@ -1278,6 +1319,7 @@ async fn run_structure_and_review(
         allow_rerecord,
         audio_stages,
         allow_fallback,
+        llm_set_up,
         clipboard,
         source,
     } = request;
@@ -1294,7 +1336,7 @@ async fn run_structure_and_review(
         input,
         RenderEnv::current(ui),
     );
-    let _ = renderer.render(&cancel.with_notice(initial_frame, ui));
+    let _ = renderer.render(&cancel.with_keys(initial_frame, ui));
 
     let wait_snap_t0 = Instant::now();
     let mut interval = tokio::time::interval(Duration::from_millis(80));
@@ -1316,7 +1358,7 @@ async fn run_structure_and_review(
                         tick = tick.wrapping_add(1);
                     }
                     let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), input, RenderEnv::current(ui));
-                    let _ = renderer.render(&cancel.with_notice(frame, ui));
+                    let _ = renderer.render(&cancel.with_keys(frame, ui));
                 }
             }
         }
@@ -1341,31 +1383,83 @@ async fn run_structure_and_review(
         ));
     }
 
-    let llm_t0 = Instant::now();
-    let mut fut = Box::pin(llm.structure_with_fallback(transcript, &snapshot));
-
+    let mut started = started;
+    let mut answers_ms = 0;
+    // Until the model's reply can be used, or the user stops trying again.
     let outcome = loop {
-        tokio::select! {
-            res = &mut fut => break res,
-            _ = interval.tick() => {
-                let polled = cancel.poll(ui);
-                if polled == ProcessingPoll::Cancel {
-                    return Ok(StructureStep::Reviewed(
-                        ReviewDecision::Cancel,
-                        workspace_warning.into_iter().collect(),
-                    ));
-                }
-                if ui.animations || polled == ProcessingPoll::NoticeChanged {
-                    if ui.animations {
-                        tick = tick.wrapping_add(1);
+        let llm_t0 = Instant::now();
+        let mut fut = Box::pin(llm.structure_with_fallback(transcript, &snapshot));
+        let outcome = loop {
+            tokio::select! {
+                res = &mut fut => break res,
+                _ = interval.tick() => {
+                    let polled = cancel.poll(ui);
+                    if polled == ProcessingPoll::Cancel {
+                        return Ok(StructureStep::Reviewed(
+                            ReviewDecision::Cancel,
+                            workspace_warning.into_iter().collect(),
+                        ));
                     }
-                    let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), input, RenderEnv::current(ui));
-                    let _ = renderer.render(&cancel.with_notice(frame, ui));
+                    if ui.animations || polled == ProcessingPoll::NoticeChanged {
+                        if ui.animations {
+                            tick = tick.wrapping_add(1);
+                        }
+                        let frame = render_structuring_frame(Progress { tick, model: &cfg.llm.model, elapsed: started.elapsed() }, transcript, repo_badge.as_deref(), input, RenderEnv::current(ui));
+                        let _ = renderer.render(&cancel.with_keys(frame, ui));
+                    }
                 }
+            }
+        };
+        drop(fut);
+        answers_ms += llm_t0.elapsed().as_millis() as u64;
+        metrics.ms.llm = Some(answers_ms);
+        let error = match &outcome {
+            StructureOutcome::Fallback { error, .. }
+                if !allow_fallback && !mode.dry_run && !mode.yes =>
+            {
+                error
+            }
+            _ => break outcome,
+        };
+        let setup = Setup {
+            not_set_up: !llm_set_up,
+            llm: Some(&cfg.llm),
+        };
+        let words = UnstructuredWords {
+            transcript,
+            summary: &error.summary(),
+            fix: &llm_advice(error, setup),
+            input,
+        };
+        match ask_about_unstructured_words(renderer, &words, repo_badge.as_deref(), mode, ui)? {
+            UnstructuredChoice::TryAgain => {
+                started = Instant::now();
+                // Drawn at once, so the key is seen to work also when the server fails at once.
+                let frame = render_structuring_frame(
+                    Progress::start(&cfg.llm.model),
+                    transcript,
+                    repo_badge.as_deref(),
+                    input,
+                    RenderEnv::current(ui),
+                );
+                let _ = renderer.render(&cancel.with_keys(frame, ui));
+            }
+            UnstructuredChoice::ReviewAsOneTask => break outcome,
+            UnstructuredChoice::SaveForLater => {
+                let StructureOutcome::Fallback { error, .. } = outcome else {
+                    unreachable!("asked only about a fallback");
+                };
+                metrics.llm_fallback = true;
+                return Ok(StructureStep::ModelUnavailable(error));
+            }
+            UnstructuredChoice::Discard => {
+                return Ok(StructureStep::Reviewed(
+                    ReviewDecision::Cancel,
+                    workspace_warning.into_iter().collect(),
+                ));
             }
         }
     };
-    metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
 
     // A fallback keeps the detailed warning for `--json` and shows one line to people.
     let mut fallback = None;
@@ -1394,29 +1488,6 @@ async fn run_structure_and_review(
             }
             if mode.yes && !allow_fallback {
                 return Ok(StructureStep::ModelUnavailable(error));
-            }
-            if !allow_fallback && !mode.dry_run {
-                let choice = ask_about_unstructured_words(
-                    renderer,
-                    &error,
-                    transcript,
-                    repo_badge.as_deref(),
-                    input,
-                    mode,
-                    ui,
-                )?;
-                match choice {
-                    UnstructuredChoice::ReviewAsOneTask => {}
-                    UnstructuredChoice::SaveForLater => {
-                        return Ok(StructureStep::ModelUnavailable(error));
-                    }
-                    UnstructuredChoice::Discard => {
-                        return Ok(StructureStep::Reviewed(
-                            ReviewDecision::Cancel,
-                            workspace_warning.into_iter().collect(),
-                        ));
-                    }
-                }
             }
             let notice = fallback_notice(&error, mode, ui);
             fallback = Some(error);
@@ -1466,7 +1537,10 @@ async fn run_structure_and_review(
             allow_rerecord,
             audio_stages,
             extras: ReviewExtras {
-                fallback: fallback.as_ref(),
+                fallback: fallback.as_ref().map(|error| Fallback {
+                    error,
+                    not_set_up: !llm_set_up,
+                }),
                 from_file: input == CaptureInput::File,
                 clipboard,
                 leaving: source.leaving(),
@@ -1483,6 +1557,8 @@ async fn run_structure_and_review(
 /// What to do with words the language model could not structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnstructuredChoice {
+    /// Ask the model once more (r).
+    TryAgain,
     /// Go on to Review with the words as one task (Enter).
     ReviewAsOneTask,
     /// Keep the transcript for `taskvoice retry`, which starts again at structuring (s). Also
@@ -1493,21 +1569,20 @@ enum UnstructuredChoice {
 }
 
 /// Ask what to do with words the language model could not structure: on a terminal one key
-/// (Enter, s, Esc/q), with `--plain` a line (empty, `s` or `d`).
+/// (r, Enter, s, Esc/q), with `--plain` a line (`r`, empty, `s` or `d`).
 fn ask_about_unstructured_words(
     renderer: &mut InlineRenderer,
-    error: &LlmError,
-    transcript: &str,
+    words: &UnstructuredWords<'_>,
     repo_badge: Option<&str>,
-    input: CaptureInput,
     mode: OutputMode,
     ui: UiContext,
 ) -> anyhow::Result<UnstructuredChoice> {
-    let summary = error.summary();
     if mode.plain || !ui.is_tty {
         let _ = renderer.clear();
+        let problem = format!("{}. Your words are kept. {}", words.summary, words.fix);
+        eprintln!("{}", wrap_for_stderr(&problem, 0));
         eprint!(
-            "{summary}: your words are not structured. [Enter] review them as one task, [s] save them for `taskvoice retry`, [d] discard: "
+            "[r] try again, [Enter] review them as one task, [s] keep them for later, [d] discard: "
         );
         let _ = io::Write::flush(&mut io::stderr());
         let Ok(line) = read_prompt_line() else {
@@ -1518,6 +1593,7 @@ fn ask_about_unstructured_words(
             return Ok(UnstructuredChoice::SaveForLater);
         }
         return Ok(match line.trim().to_ascii_lowercase().as_str() {
+            "r" | "retry" => UnstructuredChoice::TryAgain,
             "" | "y" | "yes" => UnstructuredChoice::ReviewAsOneTask,
             "d" | "discard" | "n" | "no" => UnstructuredChoice::Discard,
             _ => UnstructuredChoice::SaveForLater,
@@ -1532,8 +1608,7 @@ fn ask_about_unstructured_words(
         }
         if !rendered {
             let env = RenderEnv::new(ui, ui.current_size().0);
-            let frame =
-                render_unstructured_choice_frame(&summary, transcript, repo_badge, input, env);
+            let frame = render_unstructured_choice_frame(words, repo_badge, env);
             if renderer.render(&frame).is_err() {
                 return Ok(UnstructuredChoice::SaveForLater);
             }
@@ -1558,6 +1633,7 @@ fn ask_about_unstructured_words(
                     continue;
                 }
                 match key.code {
+                    KeyCode::Char('r' | 'R') => return Ok(UnstructuredChoice::TryAgain),
                     KeyCode::Enter => return Ok(UnstructuredChoice::ReviewAsOneTask),
                     KeyCode::Char('s' | 'S') => return Ok(UnstructuredChoice::SaveForLater),
                     _ if is_discard_key(&key) => return Ok(UnstructuredChoice::Discard),
@@ -1576,10 +1652,10 @@ fn ask_about_unstructured_words(
 fn fallback_notice(error: &LlmError, mode: OutputMode, ui: UiContext) -> String {
     let summary = error.summary();
     if mode.yes {
-        format!("{summary}: saved your words as one task")
+        format!("{summary}. Your words were saved as one task")
     } else if ui.is_tty {
-        format!("{summary}: kept your words as one task · [e] edit")
+        format!("{summary}. Your words are here as one task: press e to edit it")
     } else {
-        format!("{summary}: kept your words as one task")
+        format!("{summary}. Your words are here as one task")
     }
 }

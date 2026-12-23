@@ -48,7 +48,7 @@ pub fn render_findings_table(
         "{} {} {}",
         style::amber(color, &format!("◆ Findings (+{safe_ftag})")),
         style::purple(color, &format!("[{safe_scope}]")),
-        style::dim(
+        style::muted(
             color,
             &format!("· {}", count_noun(findings.len(), "entry", "entries"))
         )
@@ -61,7 +61,7 @@ pub fn render_findings_table(
             .or_else(|| f.entry_iso())
             .map(|s| s.get(..10).unwrap_or(&s).to_string())
             .unwrap_or_else(|| "----------".to_string());
-        let mut lead = format!("  {}  ", style::dim(color, &date));
+        let mut lead = format!("  {}  ", style::muted(color, &date));
         if show_project {
             let project = sanitize_display_text(f.project.as_deref().unwrap_or("-"));
             lead.push_str(&style::purple(color, &format!("{project:<14}  ")));
@@ -97,7 +97,7 @@ pub fn render_findings_table(
                 let base = if note.starts_with("git:") {
                     style::cyan
                 } else {
-                    style::dim
+                    style::muted
                 };
                 let rows = rows_within(&note, env.width.saturating_sub(6));
                 for (n, row) in rows.iter().enumerate() {
@@ -217,7 +217,7 @@ pub fn fit_status_line(msg: &StatusMessage, width: usize, color: bool) -> String
         // As in the key-hint bars: the key in the default foreground, the rest faint.
         line.push_str(&style::dim(color, " · "));
         line.push('u');
-        line.push_str(&style::dim(color, " undo"));
+        line.push_str(&style::muted(color, " undo"));
     }
     line
 }
@@ -247,7 +247,7 @@ fn render_prompt_line(prompt: PromptLine<'_>, width: usize, color: bool) -> Stri
     );
     if keys_fit {
         line.push_str("  ");
-        line.push_str(&style::dim(color, KEYS));
+        line.push_str(&style::muted(color, KEYS));
     }
     line
 }
@@ -286,7 +286,7 @@ fn view_title(
         row.push_str(&style::purple(color, &scope));
         if fits(&[name, &scope, meta]) {
             row.push(' ');
-            row.push_str(&style::dim(color, meta));
+            row.push_str(&style::muted(color, meta));
         }
     }
     row
@@ -319,7 +319,7 @@ fn today_pills(task: &TwTask, show_project: bool, now: DateTime<Local>) -> Vec<(
         let paint: Paint = match prio {
             "H" => style::red,
             "M" => style::amber,
-            _ => style::dim,
+            _ => style::muted,
         };
         pills.push((format!("P:{}", sanitize_display_text(prio)), paint));
     }
@@ -351,7 +351,7 @@ fn link_rows(task: &TwTask, pad: &str, width: usize, color: bool) -> Vec<String>
         let url = link.url.as_deref().map(sanitize_display_text);
         let mut runs = vec![Run::words(&name, style::muted).gap(0)];
         if let Some(url) = &url {
-            runs.push(Run::words(url, style::dim).gap(2));
+            runs.push(Run::words(url, style::muted).gap(2));
         }
         rows.extend(flow(
             &format!("{pad}{}", style::cyan(color, "↗ ")),
@@ -398,7 +398,7 @@ fn task_details(
         let note = sanitize_display_text(&ann.description);
         rows.extend(flow(
             &format!("{pad}{}", style::dim(color, "↳ ")),
-            &[Run::words(&note, style::dim).gap(0)],
+            &[Run::words(&note, style::muted).gap(0)],
             indent + 2,
             width,
             color,
@@ -426,7 +426,7 @@ fn task_details(
     let facts = facts.join(" · ");
     let mut runs: Vec<Run<'_>> = tags.iter().map(|t| Run::pill(t, style::muted)).collect();
     if !facts.is_empty() {
-        runs.push(Run::words(&facts, style::dim).gap(2));
+        runs.push(Run::words(&facts, style::muted).gap(2));
     }
     if let Some(first) = runs.first_mut() {
         first.gap = 0;
@@ -506,7 +506,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         if win_start > 0 {
             lines.push(format!(
                 "  {}",
-                style::dim(color, &format!("↑ {win_start} more above"))
+                style::muted(color, &format!("↑ {win_start} more above"))
             ));
         }
 
@@ -560,7 +560,7 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
         if win_end < tasks.len() {
             lines.push(format!(
                 "  {}",
-                style::dim(color, &format!("↓ {} more below", tasks.len() - win_end))
+                style::muted(color, &format!("↓ {} more below", tasks.len() - win_end))
             ));
         }
     }
@@ -569,17 +569,17 @@ pub fn render_today_selection(view: &TodayView<'_>, env: RenderEnv) -> Selection
     match prompt {
         Some(prompt) => lines.push(render_prompt_line(prompt, width, color)),
         None => {
+            // The other keys, such as a note or another title, are under `?`.
+            let active = selected
+                .and_then(|at| tasks.get(at))
+                .is_some_and(TwTask::is_active);
             let hints = [
-                KeyHint::new("[↑/↓] select", 1),
-                KeyHint::new("[s] start/stop", 2).or_short("[s] start"),
-                KeyHint::new("[d] done", ESSENTIAL).or_short("d done"),
-                KeyHint::new("[w] wait +7d", 3).or_short("[w] wait"),
-                KeyHint::new("[a] note", 4),
-                KeyHint::new("[p] priority", 6),
-                KeyHint::new("[e] edit", 7),
-                KeyHint::new("[x] delete", 5).or_short("[x] del"),
-                KeyHint::new("[?] help", ESSENTIAL).or_short("? help"),
-                KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
+                KeyHint::new("[Enter] details", 3),
+                KeyHint::new(if active { "[s] stop" } else { "[s] start" }, 1),
+                KeyHint::new("[d] done", ESSENTIAL),
+                KeyHint::new("[w] wait", 2),
+                KeyHint::new("[q] quit", ESSENTIAL),
+                KeyHint::more(ESSENTIAL),
             ];
             lines.push(render_key_hints(&hints, width, color));
         }
@@ -667,10 +667,10 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         let end = lines.len();
         lines.push(String::new());
         let hints = [
-            KeyHint::new("[Enter] finish", ESSENTIAL).or_short("Enter finish"),
+            KeyHint::new("[Enter] finish", ESSENTIAL),
             KeyHint::new("[k] back", 1),
             KeyHint::new("[u] undo", 2),
-            KeyHint::new("[?] help", 3),
+            KeyHint::more(3),
         ];
         lines.push(render_key_hints(&hints, width, color));
         let last = total.saturating_sub(1);
@@ -717,7 +717,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
     }
     if let Some(wait) = task.wait_iso().filter(|_| task.is_waiting_at(now.into())) {
         let pill = sanitize_display_text(&format_due_pill(&wait, now));
-        pills.push((format!("wait:{pill}"), style::dim));
+        pills.push((format!("wait:{pill}"), style::muted));
     }
     if let Some(prio) = task.priority.as_deref() {
         pills.push((format!("P:{}", sanitize_display_text(prio)), style::muted));
@@ -739,7 +739,7 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         let note = sanitize_display_text(&ann.description);
         lines.extend(flow(
             &format!("{pad}{}", style::dim(color, "↳ ")),
-            &[Run::words(&note, style::dim).gap(0)],
+            &[Run::words(&note, style::muted).gap(0)],
             TRIAGE_INDENT + 2,
             width,
             color,
@@ -752,14 +752,13 @@ pub fn render_triage_selection(view: &TriageView<'_>, env: RenderEnv) -> Selecti
         Some(prompt) => lines.push(render_prompt_line(prompt, width, color)),
         None => {
             let hints = [
-                KeyHint::new("[d] done", ESSENTIAL).or_short("d done"),
-                KeyHint::new("[n] keep", ESSENTIAL).or_short("n keep"),
-                KeyHint::new("[w] wait +7d", 2).or_short("[w] +7d"),
-                KeyHint::new("[W] wait +30d", 5).or_short("[W] +30d"),
-                KeyHint::new("[p] priority", 4).or_short("[p] prio"),
-                KeyHint::new("[x] delete", 3).or_short("[x] del"),
-                KeyHint::new("[?] help", 1),
-                KeyHint::new("[q] quit", ESSENTIAL).or_short("q quit"),
+                KeyHint::new("[n] keep", ESSENTIAL),
+                KeyHint::new("[d] done", 1),
+                KeyHint::new("[w] wait 7 days", 2).or_short("[w] wait"),
+                KeyHint::new("[p] priority", 4),
+                KeyHint::new("[x] delete", 3),
+                KeyHint::new("[q] quit", ESSENTIAL),
+                KeyHint::more(ESSENTIAL),
             ];
             lines.push(render_key_hints(&hints, width, color));
         }

@@ -48,7 +48,7 @@ pub fn render_inbox_list(
         let details = row_details(row, now);
         let runs: Vec<_> = details
             .iter()
-            .map(|part| Run::pill(part, style::dim).gap(1))
+            .map(|part| Run::pill(part, style::muted).gap(1))
             .collect();
         lines.extend(flow(&lead, &runs, 6, width, color));
         let words = match (row.problem, row.preview) {
@@ -67,7 +67,7 @@ pub fn render_inbox_list(
         };
         lines.push(format!("      {words}"));
     }
-    lines.push(style::dim(
+    lines.push(style::muted(
         color,
         &fit_width(
             "  `taskvoice inbox` opens the oldest, `taskvoice inbox NAME` a given one",

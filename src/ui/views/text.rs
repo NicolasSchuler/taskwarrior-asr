@@ -296,7 +296,7 @@ pub(crate) fn quote_rows(text: &str, max_rows: usize, width: usize, color: bool)
         .enumerate()
         .map(|(n, row)| {
             let indent = if n == 0 { "  " } else { "   " };
-            format!("{indent}{}", style::dim(color, row))
+            format!("{indent}{}", style::muted(color, row))
         })
         .collect()
 }

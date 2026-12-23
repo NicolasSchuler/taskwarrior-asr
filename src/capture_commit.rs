@@ -938,7 +938,7 @@ mod tests {
         let saved = failure(KeptWords::Saved(PathBuf::from("/state/failed/a.txt")));
         let terminal = saved.to_string();
         let notice = saved.notice_body();
-        let shared = "LLM rejected the API key, so nothing was written to Taskwarrior. Your words are kept for `taskvoice retry`";
+        let shared = "The language model rejected the API key, so nothing was written to Taskwarrior. Your words are kept for `taskvoice retry`";
         assert!(terminal.starts_with(shared), "{terminal}");
         assert!(terminal.contains("/state/failed/a.txt"), "{terminal}");
         assert_eq!(notice, format!("{shared}."));

@@ -156,7 +156,7 @@ async fn a_failed_summary_is_never_logged_as_a_finding_or_allowed_to_block_recov
         "{first}"
     );
     assert!(
-        String::from_utf8_lossy(&failed.stderr).contains("hint: check `llm.base_url`"),
+        String::from_utf8_lossy(&failed.stderr).contains("hint: Check `llm.base_url`"),
         "{failed:?}"
     );
     assert!(env.export().is_empty());

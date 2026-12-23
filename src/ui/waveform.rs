@@ -1,5 +1,5 @@
-//! The live input-level display shown while recording: a scrolling bar waveform, a VU meter, and
-//! the "microphone seems quiet" warning. It only turns the RMS and peak values from the audio
+//! The live input-level display shown while recording: a scrolling bar waveform, and whether the
+//! microphone gives no sound. It only turns the RMS and peak values from the audio
 //! callback into text; it never touches the audio stream. Red means the input is close to
 //! clipping (a sample peak near full scale), never just loud speech.
 
@@ -9,30 +9,27 @@ use std::time::{Duration, Instant};
 use crate::ui::style;
 
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-/// RMS (linear, full scale 1.0) below which unpaused input counts as quiet.
 /// The fewest and most bars the waveform shows.
 const MIN_BARS: usize = 4;
 const MAX_BARS: usize = 64;
+/// RMS (linear, full scale 1.0) below which unpaused input counts as quiet.
 const QUIET_RMS_THRESHOLD: f32 = 0.004;
-/// How long input must stay quiet before [`WaveformMeter::is_quiet_warning`] reports it.
+/// How long a microphone that has given no sound yet may stay quiet before
+/// [`WaveformMeter::is_quiet_warning`] reports it.
 const QUIET_WARNING_AFTER: Duration = Duration::from_secs(2);
+/// The same once it was heard: it works, so a pause to think must not raise a warning.
+const QUIET_WARNING_AFTER_SPEECH: Duration = Duration::from_secs(30);
 /// Sample peak (full scale 1.0, about -1 dBFS) from which a level block counts as close to
 /// clipping and is drawn red.
 const NEAR_CLIP_PEAK: f32 = 0.89;
-/// How many level blocks (1/30 s each) the VU meter stays red after one close to clipping.
-const CLIP_HOLD_BLOCKS: u32 = 15;
 
-/// Rolling waveform and VU meter fed with microphone RMS values. Holds between 4 and 64
+/// Rolling waveform fed with microphone RMS values. Holds between 4 and 64
 /// samples, one per bar.
 #[derive(Debug, Clone)]
 pub struct WaveformMeter {
     width: usize,
     /// Per bar: the normalized level, and whether that block came close to clipping.
     samples: VecDeque<(f32, bool)>,
-    smoothed_vu: f32,
-    /// Blocks left during which the VU meter shows a recent near-clip in red.
-    clip_hold: u32,
-    peak_hold: f32,
     quiet_since: Option<Instant>,
     heard_signal: bool,
 }
@@ -47,9 +44,6 @@ impl WaveformMeter {
         Self {
             width: cap,
             samples,
-            smoothed_vu: 0.0,
-            clip_hold: 0,
-            peak_hold: 0.0,
             quiet_since: Some(Instant::now()),
             heard_signal: false,
         }
@@ -87,23 +81,6 @@ impl WaveformMeter {
             self.samples.pop_front();
         }
         self.samples.push_back((normalized, near_clip));
-        self.clip_hold = if near_clip {
-            CLIP_HOLD_BLOCKS
-        } else {
-            self.clip_hold.saturating_sub(1)
-        };
-
-        // Smooth attack / gentle release for VU indicator.
-        if normalized > self.smoothed_vu {
-            self.smoothed_vu = self.smoothed_vu * 0.35 + normalized * 0.65;
-        } else {
-            self.smoothed_vu = self.smoothed_vu * 0.78 + normalized * 0.22;
-        }
-        if normalized > self.peak_hold {
-            self.peak_hold = normalized;
-        } else {
-            self.peak_hold = (self.peak_hold - 0.025).max(0.0);
-        }
 
         if paused {
             self.quiet_since = None;
@@ -116,16 +93,19 @@ impl WaveformMeter {
     }
 
     /// Returns true if unpaused input has stayed below `QUIET_RMS_THRESHOLD` for at least
-    /// `QUIET_WARNING_AFTER`.
+    /// `QUIET_WARNING_AFTER`, or for `QUIET_WARNING_AFTER_SPEECH` once something was heard.
     pub fn is_quiet_warning(&self) -> bool {
         self.is_quiet_warning_at(Instant::now())
     }
 
     pub fn is_quiet_warning_at(&self, now: Instant) -> bool {
-        match self.quiet_since {
-            Some(since) => now.saturating_duration_since(since) >= QUIET_WARNING_AFTER,
-            None => false,
-        }
+        let allowed = if self.heard_signal {
+            QUIET_WARNING_AFTER_SPEECH
+        } else {
+            QUIET_WARNING_AFTER
+        };
+        self.quiet_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= allowed)
     }
 
     /// Render the rolling bar waveform as a Unicode string (e.g. `▁▂▄▆█▅▃▂▁`): red where the
@@ -147,29 +127,6 @@ impl WaveformMeter {
                 out.push_str(&style::cyan(true, &s));
             } else {
                 out.push_str(&style::dim(true, &s));
-            }
-        }
-        out
-    }
-
-    /// Render a compact 8-slot VU meter bar (`▰▰▰▰▱▱▱▱`): green, amber in the top two slots,
-    /// and red there for half a second after the input came close to clipping.
-    pub fn render_vu(&self, color: bool, paused: bool) -> String {
-        const SLOTS: usize = 8;
-        let filled = ((self.smoothed_vu * (SLOTS as f32)).round() as usize).min(SLOTS);
-        let mut out = String::new();
-        for idx in 0..SLOTS {
-            let glyph = if idx < filled { "▰" } else { "▱" };
-            if !color {
-                out.push_str(glyph);
-            } else if paused || idx >= filled {
-                out.push_str(&style::dim(true, glyph));
-            } else if idx >= 6 && self.clip_hold > 0 {
-                out.push_str(&style::red(true, glyph));
-            } else if idx >= 6 {
-                out.push_str(&style::amber(true, glyph));
-            } else {
-                out.push_str(&style::green(true, glyph));
             }
         }
         out
@@ -197,10 +154,6 @@ mod tests {
         let bars = meter.render_bars(false, false);
         assert_eq!(bars.chars().count(), 16);
         assert_eq!(bars.chars().last().unwrap(), '█');
-
-        let vu = meter.render_vu(false, false);
-        assert_eq!(vu.chars().count(), 8);
-        assert!(vu.contains('▰'));
     }
 
     #[test]
@@ -220,8 +173,7 @@ mod tests {
         assert_eq!(meter.render_bars(false, false).chars().count(), 12);
     }
 
-    /// Loud speech stays cyan; only a block whose peak nears full scale is red, and the
-    /// VU meter's top slots turn red for a moment after it.
+    /// Loud speech stays cyan; only a block whose peak nears full scale is red.
     #[test]
     fn only_input_close_to_clipping_is_red() {
         let t0 = Instant::now();
@@ -231,27 +183,8 @@ mod tests {
             meter.push_at(0.2, 0.6, false, t0 + Duration::from_millis(33 * i));
         }
         assert!(!meter.render_bars(true, false).contains(&red));
-        assert!(
-            !meter
-                .render_vu(true, false)
-                .contains(&style::red(true, "▰"))
-        );
         meter.push_at(0.3, 0.95, false, t0 + Duration::from_secs(1));
         assert!(meter.render_bars(true, false).ends_with(&red));
-        assert!(
-            meter
-                .render_vu(true, false)
-                .contains(&style::red(true, "▰"))
-        );
-        for i in 0..CLIP_HOLD_BLOCKS {
-            let at = t0 + Duration::from_secs(2) + Duration::from_millis(33 * u64::from(i));
-            meter.push_at(0.2, 0.6, false, at);
-        }
-        assert!(
-            !meter
-                .render_vu(true, false)
-                .contains(&style::red(true, "▰"))
-        );
         // A near-full peak while paused is not shown as clipping.
         meter.push_at(0.3, 0.95, true, t0 + Duration::from_secs(3));
         assert!(!meter.render_bars(true, false).ends_with(&red));
@@ -270,6 +203,11 @@ mod tests {
         // Speech clears warning immediately.
         meter.push_at(0.05, 0.0, false, t0 + Duration::from_millis(2200));
         assert!(!meter.is_quiet_warning_at(t0 + Duration::from_millis(2200)));
+
+        // Once heard, the microphone works: only a long silence is worth a warning.
+        meter.push_at(0.001, 0.0, false, t0 + Duration::from_secs(3));
+        assert!(!meter.is_quiet_warning_at(t0 + Duration::from_secs(20)));
+        assert!(meter.is_quiet_warning_at(t0 + Duration::from_secs(34)));
 
         // Paused state never triggers quiet mic warning.
         meter.push_at(0.0, 0.0, true, t0 + Duration::from_millis(5000));

@@ -201,7 +201,7 @@ pub(crate) async fn run_inbox_flow(
     match outcome {
         FlowOutcome::Committed if waiting > 0 => eprintln!(
             "  {}",
-            style::dim(
+            style::muted(
                 ui.color,
                 &format!(
                     "{} in the inbox (`taskvoice inbox`)",
@@ -216,7 +216,7 @@ pub(crate) async fn run_inbox_flow(
                 "Kept in the inbox: `taskvoice inbox {name}` opens it again, `taskvoice inbox {name} --drop` deletes it."
             );
             let kept = wrap_for_stderr(&sanitize_display_text(&kept), 2);
-            eprintln!("  {}", style::dim(ui.color, &kept));
+            eprintln!("  {}", style::muted(ui.color, &kept));
         }
     }
     Ok(())
@@ -420,7 +420,7 @@ fn drop_entry(state_dir: &Path, args: &InboxArgs, output: CaptureOutput) -> anyh
         let _ = io::stderr().flush();
         let answer = crate::ui::input::read_prompt_line()?;
         if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            eprintln!("{}", style::dim(ui.color, "Cancelled."));
+            eprintln!("{}", style::muted(ui.color, "Cancelled."));
             return Ok(());
         }
     }

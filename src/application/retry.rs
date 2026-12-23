@@ -160,7 +160,7 @@ pub(crate) fn run_saved_items_flow(
             renderer.clear()?;
             guard.restore();
             if !mode.json && !mode.dry_run {
-                eprintln!("{}", style::dim(ui.color, "Cancelled."));
+                eprintln!("{}", style::muted(ui.color, "Cancelled."));
             }
             Ok(FlowOutcome::Cancelled)
         }
@@ -339,7 +339,7 @@ pub(crate) async fn run_retry_flow(
                     "Kept the saved capture: `taskvoice retry {name}` opens it again, `taskvoice retry {name} --drop` deletes it."
                 );
                 let kept = wrap_for_stderr(&sanitize_display_text(&kept), 2);
-                eprintln!("  {}", style::dim(ui.color, &kept));
+                eprintln!("  {}", style::muted(ui.color, &kept));
             }
             Ok(())
         }
@@ -443,7 +443,7 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
             sanitize_display_text(&file_name(c.path()))
         );
         let detail = sanitize_display_text(&detail);
-        let runs = [Run::words(&detail, style::dim).gap(0)];
+        let runs = [Run::words(&detail, style::muted).gap(0)];
         for row in flow(&lead, &runs, 6, width, ui.stdout_color) {
             writeln!(out, "{row}")?;
         }
@@ -459,7 +459,7 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
     writeln!(
         out,
         "{}",
-        style::dim(
+        style::muted(
             ui.stdout_color,
             "  `taskvoice retry` takes the newest, `taskvoice retry NAME` a given one"
         )
@@ -557,7 +557,7 @@ fn drop_saved_capture(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     if !explicit_selector && !mode.yes && !confirm_drop(saved, output)? {
-        eprintln!("{}", style::dim(ui.color, "Cancelled."));
+        eprintln!("{}", style::muted(ui.color, "Cancelled."));
         return Ok(());
     }
     let session = meta
@@ -775,6 +775,7 @@ mod tests {
             no_project: false,
             explicit_instructions: None,
             allow_fallback: false,
+            llm_set_up: true,
             captured_at: None,
             clipboard: None,
         }

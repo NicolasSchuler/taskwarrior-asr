@@ -7,7 +7,6 @@
 
 mod cards;
 mod dry_run;
-mod fallback;
 mod fields;
 mod keys;
 mod plain;
@@ -21,6 +20,7 @@ pub(super) use cards::{
 #[cfg(test)]
 pub(crate) use keys::{ReviewKey, review_key};
 
+use super::advice::{Setup, llm_advice};
 use super::workspace::pin_review_targets;
 use crate::application::ConfirmationRequired;
 use crate::application::OutputMode;
@@ -62,12 +62,32 @@ pub(crate) struct ReviewRequest<'a> {
     pub(crate) extras: ReviewExtras<'a>,
 }
 
+impl ReviewRequest<'_> {
+    /// What usually fixes the failure that left only the words as one task, if one did.
+    fn fallback_advice(&self) -> Option<String> {
+        let fallback = self.extras.fallback?;
+        let setup = Setup {
+            not_set_up: fallback.not_set_up,
+            llm: Some(&self.cfg.llm),
+        };
+        Some(llm_advice(fallback.error, setup))
+    }
+}
+
+/// Why the items are only the words as one task, and the setup that failed.
+#[derive(Clone, Copy)]
+pub(crate) struct Fallback<'a> {
+    pub(crate) error: &'a LlmError,
+    /// Nobody set up a language model.
+    pub(crate) not_set_up: bool,
+}
+
 /// What a workflow adds to Review besides the items.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct ReviewExtras<'a> {
     /// The model could not structure the capture: the items are its words as one task, and
-    /// Review names the settings that usually fix that under the warning.
-    pub(crate) fallback: Option<&'a LlmError>,
+    /// Review names what usually fixes that under the warning.
+    pub(crate) fallback: Option<Fallback<'a>>,
     /// The audio came from a file (`record --file`), so the header starts with `File`, not `Rec`.
     pub(crate) from_file: bool,
     /// The workflow's own header row, drawn at the frame's width, instead of the capture stepper

@@ -11,9 +11,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use taskvoice::{
-    AsrError, AudioError, ConfigError, ConfirmationRequired, ConnectFailure, LlmError, NewerFormat,
-    TaskwarriorError, UnavailableTarget, VoiceNotSetUp, config_edit_command, default_config_path,
-    sanitize_display_text, style, wrap_for_stderr,
+    AsrError, AudioError, ConfigError, ConfirmationRequired, LlmError, NewerFormat, Setup,
+    TaskwarriorError, UnavailableTarget, VoiceNotSetUp, asr_advice, config_edit_command,
+    default_config_path, llm_advice, sanitize_display_text, style, wrap_for_stderr,
 };
 
 #[tokio::main]
@@ -45,7 +45,7 @@ async fn main() -> ExitCode {
             };
             print("", "error:", style::red, &err.to_string());
             for cause in causes_to_show(&err) {
-                print("  ", "caused by:", style::dim, &cause);
+                print("  ", "caused by:", style::muted, &cause);
             }
             if let Some(hint) = actionable_hint(&err, missing_default_config.as_deref()) {
                 print("  ", "hint:", style::cyan, &hint);
@@ -85,13 +85,17 @@ fn causes_to_show(err: &anyhow::Error) -> Vec<String> {
 /// `missing_default_config` is the default config path when no file exists there (and none was
 /// given), which explains a connection failure to the built-in localhost endpoints.
 fn actionable_hint(err: &anyhow::Error, missing_default_config: Option<&Path>) -> Option<String> {
+    let setup = Setup {
+        not_set_up: missing_default_config.is_some(),
+        llm: None,
+    };
     err.chain().find_map(|cause| {
         if cause.downcast_ref::<VoiceNotSetUp>().is_some() {
             Some(voice_hint(missing_default_config.is_some()))
         } else if let Some(e) = cause.downcast_ref::<AsrError>() {
-            asr_hint(e, missing_default_config)
+            asr_advice(e, setup)
         } else if let Some(e) = cause.downcast_ref::<LlmError>() {
-            llm_hint(e, missing_default_config)
+            Some(llm_advice(e, setup))
         } else if let Some(e) = cause.downcast_ref::<TaskwarriorError>() {
             taskwarrior_hint(e)
         } else if let Some(e) = cause.downcast_ref::<AudioError>() {
@@ -138,89 +142,6 @@ fn config_hint(err: &ConfigError) -> Option<String> {
             config_edit_command(path)
         )),
         _ => None,
-    }
-}
-
-fn asr_hint(err: &AsrError, missing_default_config: Option<&Path>) -> Option<String> {
-    match err {
-        AsrError::Unauthorized { .. } => Some(api_key_hint()),
-        AsrError::NotFound { .. } => Some(
-            "check `asr.base_url` (OpenAI-compatible servers usually end in `/v1`) and `asr.model`"
-                .to_string(),
-        ),
-        AsrError::Timeout { .. } => Some(
-            "raise `asr.timeout_secs` (long recordings already get proportionally more time) or check the server's load; `taskvoice retry` re-sends a saved capture"
-                .to_string(),
-        ),
-        AsrError::ConnectionFailed { failure, .. } => {
-            Some(connect_hint(*failure, "asr", missing_default_config))
-        }
-        AsrError::Command { .. } => Some(
-            "run `asr.command` in a terminal with a WAV file in place of {file} to see its own messages; `taskvoice retry` re-sends a saved capture"
-                .to_string(),
-        ),
-        _ => None,
-    }
-}
-
-fn llm_hint(err: &LlmError, missing_default_config: Option<&Path>) -> Option<String> {
-    match err {
-        LlmError::Unauthorized { .. } => Some(api_key_hint()),
-        LlmError::NotFound { .. } => Some(
-            "check `llm.base_url` (OpenAI-compatible servers usually end in `/v1`) and `llm.model`"
-                .to_string(),
-        ),
-        LlmError::Timeout { .. } => Some(
-            "raise `llm.timeout_secs` (`meeting.llm_timeout_secs` for meeting summaries) or use a faster model"
-                .to_string(),
-        ),
-        LlmError::ConnectionFailed { failure, .. } => {
-            Some(connect_hint(*failure, "llm", missing_default_config))
-        }
-        _ => None,
-    }
-}
-
-fn api_key_hint() -> String {
-    "check your API key environment variable or run `taskvoice init`".to_string()
-}
-
-fn connect_hint(
-    failure: ConnectFailure,
-    section: &str,
-    missing_default_config: Option<&Path>,
-) -> String {
-    if let Some(path) = missing_default_config
-        && failure != ConnectFailure::InvalidAddress
-    {
-        return format!(
-            "no config file was found at {}, so taskvoice used its built-in endpoints (local servers on 127.0.0.1) unless `TASKVOICE_*` variables override them; run `taskvoice init` to configure your ASR and LLM servers",
-            path.display()
-        );
-    }
-    match failure {
-        ConnectFailure::InvalidAddress => format!(
-            "give `{section}.base_url` a whole address, such as `http://127.0.0.1:8080/v1`, with `taskvoice config set {section}.base_url ADDRESS`"
-        ),
-        ConnectFailure::Refused { local: true } => {
-            "start your local ASR/LLM server or run `taskvoice doctor` to inspect endpoints"
-                .to_string()
-        }
-        ConnectFailure::Refused { local: false } => format!(
-            "check the host and port in `{section}.base_url` and that the server is up; `taskvoice doctor` tests both endpoints"
-        ),
-        ConnectFailure::NameResolution => format!(
-            "check the host name in `{section}.base_url` for typos, and your network connection"
-        ),
-        ConnectFailure::Tls => format!(
-            "use `http://` in `{section}.base_url` if the server does not speak TLS; otherwise check its certificate"
-        ),
-        ConnectFailure::TimedOut => format!(
-            "the server did not accept a connection in time; check `{section}.base_url`, your network or VPN, and any firewall"
-        ),
-        ConnectFailure::Other => {
-            "run `taskvoice doctor` to inspect the ASR and LLM endpoints".to_string()
-        }
     }
 }
 
@@ -287,6 +208,7 @@ fn audio_hint(err: &AudioError) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use taskvoice::ConnectFailure;
 
     fn connect_failed(failure: ConnectFailure) -> AsrError {
         AsrError::ConnectionFailed {
@@ -338,7 +260,7 @@ mod tests {
             (
                 "local server refused",
                 connect_failed(ConnectFailure::Refused { local: true }).into(),
-                "start your local ASR/LLM server",
+                "Start the speech server on this computer",
             ),
             (
                 "remote server refused",
@@ -359,12 +281,12 @@ mod tests {
             (
                 "TLS handshake",
                 connect_failed(ConnectFailure::Tls).into(),
-                "use `http://` in `asr.base_url`",
+                "Use `http://` in `asr.base_url`",
             ),
             (
                 "connect timeout",
                 connect_failed(ConnectFailure::TimedOut).into(),
-                "did not accept a connection",
+                "VPN and firewall",
             ),
             (
                 "ASR deadline",
@@ -556,9 +478,14 @@ mod tests {
         }
         .into();
         let hint = actionable_hint(&llm_refused, Some(&default_path)).unwrap();
-        assert!(hint.contains("no config file was found at"), "{hint}");
-        assert!(hint.contains(&default_path.display().to_string()), "{hint}");
-        assert!(hint.contains("taskvoice init"), "{hint}");
+        assert!(
+            hint.starts_with("No language model is set up yet"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("taskvoice init") && hint.contains("taskvoice add"),
+            "{hint}"
+        );
 
         let asr_refused: anyhow::Error =
             connect_failed(ConnectFailure::Refused { local: true }).into();
@@ -567,6 +494,6 @@ mod tests {
 
         // With a config file the usual connection hint stays.
         let hint = actionable_hint(&asr_refused, None).unwrap();
-        assert!(hint.contains("start your local ASR/LLM server"), "{hint}");
+        assert!(hint.contains("Start the speech server"), "{hint}");
     }
 }

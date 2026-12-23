@@ -56,6 +56,17 @@ enum ViewAction {
     Delete,
 }
 
+impl ViewAction {
+    /// Whether the change settles what Triage asks about a task, so the next card follows. A
+    /// note, a new title or another priority only describes it better.
+    fn decides(&self) -> bool {
+        match self {
+            Self::Complete | Self::ToggleActive | Self::Snooze { .. } | Self::Delete => true,
+            Self::Annotate(_) | Self::Rename(_) | Self::CyclePriority => false,
+        }
+    }
+}
+
 /// What a recorded change did, for the session summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Effect {
@@ -529,7 +540,7 @@ impl Session {
             writeln!(
                 io::stdout().lock(),
                 "{}",
-                style::dim(
+                style::muted(
                     ui.stdout_color,
                     "  undo: taskvoice undo (reverts the most recent change)"
                 )
@@ -999,7 +1010,10 @@ impl Screen<'_> {
                         if let (Some(after), Some(at)) = (after, self.position(&task.uuid)) {
                             self.tasks[at] = after;
                         }
-                        self.selected += 1;
+                        // A change to the card leaves it to be decided; the others decide it.
+                        if action.decides() {
+                            self.selected += 1;
+                        }
                     }
                 }
             }

@@ -172,6 +172,7 @@ impl RecordingHarness {
                 prefetch_handle: prefetch,
                 allow_rerecord: true,
                 allow_fallback: cli.allow_fallback,
+                llm_set_up: true,
                 clipboard: None,
                 recording: Recording {
                     bytes: wav,
@@ -608,8 +609,16 @@ fn a_lost_microphone_ends_the_recording_and_keeps_what_was_captured() {
     let (_level_tx, mut level_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let t0 = Instant::now();
-    let out =
-        capture_microphone_loop(&mut renderer, capture, &mut level_rx, &ctx, ui, None).unwrap();
+    let out = capture_microphone_loop(
+        &mut renderer,
+        capture,
+        &mut level_rx,
+        &ctx,
+        ui,
+        crate::ui::views::AfterRecording::Review,
+        None,
+    )
+    .unwrap();
     assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     let CaptureStageOutput::RawMic {
         raw,
@@ -927,8 +936,18 @@ fn processing_a_long_recording_asks_first_and_only_y_discards() {
         processing_discard_key(&press(KeyCode::Esc), true, long, after_gap),
         DiscardKey::Keep
     );
-    // Any other key does nothing while the question is open, q and Enter included.
-    for other in [KeyCode::Char('x'), KeyCode::Char('q'), KeyCode::Enter] {
+    // q asks and answers like Esc.
+    let q = press(KeyCode::Char('q'));
+    assert_eq!(
+        processing_discard_key(&q, false, long, None),
+        DiscardKey::Ask
+    );
+    assert_eq!(
+        processing_discard_key(&q, true, long, after_gap),
+        DiscardKey::Keep
+    );
+    // Any other key does nothing while the question is open, Enter included.
+    for other in [KeyCode::Char('x'), KeyCode::Enter] {
         assert_eq!(
             processing_discard_key(&press(other), true, long, after_gap),
             DiscardKey::Ignore,
@@ -1010,10 +1029,10 @@ fn processing_a_short_recording_a_file_or_text_cancels_on_one_esc() {
             DiscardKey::Discard,
             "{input:?}"
         );
-        // q is not a cancel key while processing.
+        // q leaves here as it does everywhere else.
         assert_eq!(
             processing_discard_key(&press(KeyCode::Char('q')), false, input, None),
-            DiscardKey::Other,
+            DiscardKey::Discard,
             "{input:?}"
         );
     }
@@ -1123,10 +1142,14 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         (press(KeyCode::Char('k')), ReviewKey::SelectPrevious),
         (repeat(KeyCode::Down), ReviewKey::SelectNext),
         (press(KeyCode::Char('j')), ReviewKey::SelectNext),
-        (press(KeyCode::Char('x')), ReviewKey::ToggleSkip),
+        (press(KeyCode::Char('g')), ReviewKey::SelectFirst),
+        (press(KeyCode::Home), ReviewKey::SelectFirst),
+        (press(KeyCode::Char('G')), ReviewKey::SelectLast),
+        (press(KeyCode::End), ReviewKey::SelectLast),
         (press(KeyCode::Char(' ')), ReviewKey::ToggleSkip),
+        // `x` deletes in the other views, so it must not mean something else here.
+        (press(KeyCode::Char('x')), ReviewKey::Nothing),
         (press(KeyCode::Char('t')), ReviewKey::ToggleType),
-        (press(KeyCode::Char('g')), ReviewKey::ToggleGlobal),
         (press(KeyCode::Char('P')), ReviewKey::CyclePriority),
         (press(KeyCode::Char('c')), ReviewKey::ToggleCommands),
         (press(KeyCode::Char('d')), ReviewKey::CommandsMoved),
@@ -1136,7 +1159,8 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         (press(KeyCode::Char('m')), ReviewKey::RememberSpelling),
         (press(KeyCode::Char('v')), ReviewKey::ShowTranscript),
         (press(KeyCode::Char('?')), ReviewKey::Help),
-        (press(KeyCode::Char('e')), ReviewKey::Edit),
+        (press(KeyCode::Char('e')), ReviewKey::EditFields),
+        (press(KeyCode::Char('E')), ReviewKey::Edit),
         (press(KeyCode::Char('r')), ReviewKey::ReRecord),
         (repeat(KeyCode::Enter), ReviewKey::Nothing),
         (press(KeyCode::Char('z')), ReviewKey::Nothing),
@@ -1150,7 +1174,7 @@ fn review_asks_before_discarding_and_ignores_every_other_key_meanwhile() {
         ReviewKey::Nothing
     );
     assert_eq!(
-        review_key(&press(KeyCode::Char('x')), 1, true, false, None),
+        review_key(&press(KeyCode::Char(' ')), 1, true, false, None),
         ReviewKey::Nothing
     );
     assert_eq!(
@@ -1513,7 +1537,7 @@ fn the_editor_draft_names_targets_and_marks_skipped_items() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("# 2. TODO Buy a present (skipped)\n"),
+        rendered.contains("# 2. TASK Buy a present (skipped)\n"),
         "{rendered}"
     );
     assert!(rendered.contains("skip = true"), "{rendered}");

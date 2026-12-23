@@ -90,7 +90,7 @@ impl HelpOverlay {
             if body.len() <= height {
                 (self.first, self.last) = (0, 0);
                 body.insert(0, format!("  {heading}"));
-                let close = style::dim(color, first_fitting(&CLOSE_HINTS, cols));
+                let close = style::muted(color, first_fitting(&CLOSE_HINTS, cols));
                 body.push(format!("  {close}"));
                 return body;
             }
@@ -110,12 +110,12 @@ impl HelpOverlay {
         );
         let mut lines = vec![format!("  {heading}")];
         if display_width(&title) + display_width(&position) <= room {
-            lines[0].push_str(&style::dim(color, &position));
+            lines[0].push_str(&style::muted(color, &position));
         }
         lines.extend_from_slice(shown);
         lines.push(format!(
             "  {}",
-            style::dim(color, first_fitting(&SCROLL_HINTS, cols))
+            style::muted(color, first_fitting(&SCROLL_HINTS, cols))
         ));
         lines
     }

@@ -1,10 +1,9 @@
 //! Review on a terminal: the cards, the keys that change them, the fields opened in place with
-//! Tab, undo with `u`, and the round trip through the editor with `e`.
+//! `e` or Tab, undo with `u`, and the round trip through the editor with `E`.
 
 use super::super::editor::{DraftEntry, EditorOutcome, KeptDraft, edit_items_in_editor};
 use super::super::workspace::{pin_resolvable_targets, pin_review_targets};
 use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
-use super::fallback::fallback_fix;
 use super::fields::{apply_field, field_hint, field_input};
 use super::keys::{ReviewKey, is_ctrl_c, review_key};
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
@@ -61,7 +60,7 @@ struct Session<'a> {
     draft: Option<StructuredItem>,
     /// A spelling the last edit corrected, which `m` remembers.
     spelling: Option<Correction>,
-    /// An editor draft with a mistake in it, which the next `e` opens again.
+    /// An editor draft with a mistake in it, which the next `E` opens again.
     kept_draft: Option<KeptDraft>,
 }
 
@@ -177,8 +176,8 @@ impl<'a> Session<'a> {
         view.leaving = request.extras.leaving;
         let notice = (!unresolved.is_empty()).then(|| {
             (
-                "Some targets are no longer open in this workspace: skip them with Space or \
-                 change them with e before committing."
+                "Some of these tasks are no longer open: skip them with Space or change them \
+                 with E before saving."
                     .to_string(),
                 false,
             )
@@ -238,7 +237,6 @@ impl<'a> Session<'a> {
             self.cards.iter().any(|card| card.skipped) && !self.transcript_edited,
         );
         Some(Saving {
-            total: self.cards.len(),
             kept: plan.items().len(),
             transcript,
             clipboard: ClipboardFate::of(&plan, self.request.extras.clipboard),
@@ -253,7 +251,7 @@ impl<'a> Session<'a> {
         self.view.can_undo = !self.undo.is_empty();
         self.view.spelling_offered = self.spelling.is_some();
         self.view.transcript_cut = review_transcript_is_cut(self.transcript.as_deref(), cols);
-        self.view.summary = self.saving(&opts).map(Saving::line);
+        self.view.summary = self.saving(&opts).and_then(Saving::line);
         self.view.header = self
             .request
             .extras
@@ -266,11 +264,10 @@ impl<'a> Session<'a> {
         self.view.informational = informational;
         // The fix goes under the fallback warning, not under a notice that replaced it.
         self.view.warning_hint = self
-            .request
-            .extras
-            .fallback
-            .filter(|_| self.notice.is_none())
-            .and_then(|error| fallback_fix(error, &self.request.cfg.llm));
+            .notice
+            .is_none()
+            .then(|| self.request.fallback_advice())
+            .flatten();
 
         let extras: Vec<CardExtras> = self
             .cards
@@ -373,7 +370,7 @@ impl<'a> Session<'a> {
             .map(|card| card.item.clone())
             .collect();
         if selected.is_empty() {
-            self.warn("All items skipped: bring one back with Space, or press Esc to cancel.");
+            self.warn("All items are skipped: bring one back with Space, or press Esc to leave.");
             return None;
         }
         if let Err(error) = pin_review_targets(&mut selected, self.request.open_tasks) {
@@ -405,6 +402,14 @@ impl<'a> Session<'a> {
                 self.view.select_next(count);
                 self.notice = None;
             }
+            ReviewKey::SelectFirst => {
+                self.view.select_first();
+                self.notice = None;
+            }
+            ReviewKey::SelectLast => {
+                self.view.select_last(count);
+                self.notice = None;
+            }
             ReviewKey::ToggleSkip => {
                 self.remember();
                 if let Some(card) = self.cards.get_mut(self.view.selected) {
@@ -415,7 +420,6 @@ impl<'a> Session<'a> {
             ReviewKey::EditFields => self.open_form(),
             ReviewKey::Merge => self.merge(),
             ReviewKey::ToggleType => self.toggle_type(),
-            ReviewKey::ToggleGlobal => self.toggle_global(),
             ReviewKey::CyclePriority => self.cycle_priority(),
             ReviewKey::Undo => self.undo(),
             ReviewKey::RememberSpelling => self.remember_spelling(),
@@ -470,37 +474,17 @@ impl<'a> Session<'a> {
             | ItemKind::Start
             | ItemKind::Stop => {
                 self.inform(
-                    "Only a new task or finding switches type; press e to change this item.",
+                    "Only a new task or finding switches type; press E to change this item.",
                 );
                 return;
             }
         };
         self.remember();
         self.cards[at].item.kind = next;
-        self.notice = None;
-    }
-
-    fn toggle_global(&mut self) {
-        let Some(at) = self.changeable() else {
-            return;
-        };
-        let kind = self.cards[at].item.kind;
-        if !kind.creates_task() {
-            self.inform(if kind.accepts_project() {
-                "g is for new tasks; press Tab to move this task to another project.".to_string()
-            } else {
-                format!("{} has no project.", kind_phrase(kind))
-            });
-            return;
-        }
-        self.remember();
-        let item = &mut self.cards[at].item;
-        item.project = if item.project.as_deref() == Some("") {
-            None
-        } else {
-            Some(String::new())
-        };
-        self.notice = None;
+        self.inform(match next {
+            ItemKind::Finding => "Now a finding, not a task.",
+            _ => "Now a task, not a finding.",
+        });
     }
 
     fn cycle_priority(&mut self) {
@@ -520,7 +504,8 @@ impl<'a> Session<'a> {
             Some(Priority::M) => Some(Priority::L),
             Some(Priority::L) => None,
         };
-        self.notice = None;
+        let now = item.priority.map_or("none", Priority::word);
+        self.inform(format!("Priority: {now}."));
     }
 
     fn merge(&mut self) {
@@ -578,7 +563,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Tab: open the selected card's fields, the first one focused.
+    /// `e` or Tab: open the selected card's fields, the first one focused.
     fn open_form(&mut self) {
         let Some(at) = self.changeable() else {
             return;
@@ -587,7 +572,7 @@ impl<'a> Session<'a> {
         let fields = CardField::offered(item.kind);
         if fields.is_empty() {
             self.inform(format!(
-                "{} has nothing to fill in; press e to change it.",
+                "{} has nothing to fill in; press E to change it.",
                 kind_phrase(item.kind)
             ));
             return;
@@ -682,7 +667,7 @@ impl<'a> Session<'a> {
         self.offer_spelling(&before.description, &after);
     }
 
-    /// `e`: every item, its skip mark and the transcript in the editor, or the draft that could
+    /// `E`: every item, its skip mark and the transcript in the editor, or the draft that could
     /// not be used last time. Cards that come back unchanged keep what Review knew about them.
     fn edit_in_editor(&mut self) {
         let cfg = self.request.cfg;
@@ -755,7 +740,7 @@ impl<'a> Session<'a> {
             }
             Ok(EditorOutcome::Rejected { reason, kept }) => {
                 self.warn(format!(
-                    "Edit error: {reason}. Press e to open your draft again; it is kept at {}",
+                    "Edit error: {reason}. Press E to open your draft again; it is kept at {}",
                     display_path(&kept.path)
                 ));
                 self.kept_draft = Some(kept);

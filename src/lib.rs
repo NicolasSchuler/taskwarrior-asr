@@ -119,6 +119,7 @@ pub(crate) mod test_wait;
 
 /// What the binary needs: the entry point and argument parser, the error types it picks hints for,
 /// and how it prints and notifies an error.
+pub use crate::application::advice::{Setup, asr_advice, llm_advice};
 pub use crate::application::{ConfirmationRequired, capture::VoiceNotSetUp};
 pub use crate::asr::AsrError;
 pub use crate::audio::AudioError;
@@ -365,6 +366,7 @@ impl<'a> Session<'a> {
             allow_fallback: cli.allow_fallback,
             captured_at: None,
             clipboard,
+            llm_set_up: self.loaded.configured.llm,
         };
         match &cli.command {
             None => self.record(request, None).await,
@@ -727,7 +729,7 @@ fn report_notes(cli: &Cli, ui: UiContext) {
     for note in &cli.notes {
         eprintln!(
             "{} {}",
-            style::dim(ui.color, "note:"),
+            style::muted(ui.color, "note:"),
             sanitize_display_text(note)
         );
     }

@@ -14,7 +14,7 @@ use chrono::Local;
 use serde_json::{Value, json};
 
 use super::{
-    CaptureInput, Progress, RecordingStatus, RenderEnv, render_recording_frame,
+    AfterRecording, CaptureInput, Progress, RecordingStatus, RenderEnv, render_recording_frame,
     render_structuring_frame, render_transcribing_frame, responsive_waveform_width,
 };
 use crate::ui::waveform::WaveformMeter;
@@ -167,9 +167,11 @@ fn recording_cast() -> Cast {
         let status = RecordingStatus {
             elapsed: Duration::from_secs_f64(frame as f64 * FRAME_SECS),
             paused: false,
+            microphone: "MacBook Pro Microphone",
             stream_warning: None,
             confirm_discard: false,
             stopping_in_secs: None,
+            then: AfterRecording::Review,
         };
         let rows = render_recording_frame(&meter, &status, Some(REPO), env());
         cast.frame(if frame == 0 { 0.05 } else { FRAME_SECS }, &rows);
@@ -213,11 +215,16 @@ fn the_simulated_recording_shows_every_stage_before_review() {
     assert!(cast.events.len() > 60, "{} events", cast.events.len());
     assert!(cast.drawn_rows <= ROWS);
     let text = cast.text();
-    for stage in ["REC", "Transcribing", "Structuring", "editor needs a PDF"] {
+    for stage in [
+        "Recording",
+        "Transcribing",
+        "Sorting into tasks",
+        "editor needs a PDF",
+    ] {
         assert!(text.contains(stage), "missing {stage}");
     }
     assert!(
-        !text.contains("quiet mic"),
+        !text.contains("No sound"),
         "the simulated speech must not look quiet"
     );
 }

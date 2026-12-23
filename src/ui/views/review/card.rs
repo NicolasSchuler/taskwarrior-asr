@@ -58,23 +58,25 @@ impl<'a> CardView<'a> {
     }
 }
 
-/// The badge of a kind, padded to one width: `+ TODO   `.
+/// The badge of a kind, padded to one width: `+ TASK   `. Only its mark is coloured, so the word
+/// stays readable on any background.
 pub(super) fn badge(kind: ItemKind, color: bool) -> String {
-    match kind {
-        ItemKind::Todo => style::green(color, "+ TODO   "),
-        ItemKind::Finding => style::amber(color, "◆ FINDING"),
-        ItemKind::Complete => style::cyan(color, "✓ DONE   "),
-        ItemKind::Update => style::cyan(color, "✎ EDIT   "),
-        ItemKind::Annotate => style::cyan(color, "✎ NOTE   "),
-        ItemKind::Start => style::green(color, "▶ START  "),
-        ItemKind::Stop => style::amber(color, "■ STOP   "),
-    }
+    let (paint, mark): (Paint, &str) = match kind {
+        ItemKind::Todo => (style::green, "+"),
+        ItemKind::Finding => (style::amber, "◆"),
+        ItemKind::Complete => (style::cyan, "✓"),
+        ItemKind::Update | ItemKind::Annotate => (style::cyan, "✎"),
+        ItemKind::Start => (style::green, "▶"),
+        ItemKind::Stop => (style::amber, "■"),
+    };
+    let label = format!("{:<7}", kind_label(kind));
+    format!("{} {}", paint(color, mark), style::muted(color, &label))
 }
 
 /// The label of a kind in words, as the badges and plain Review write it.
 pub fn kind_label(kind: ItemKind) -> &'static str {
     match kind {
-        ItemKind::Todo => "TODO",
+        ItemKind::Todo => "TASK",
         ItemKind::Finding => "FINDING",
         ItemKind::Complete => "DONE",
         ItemKind::Update => "EDIT",
@@ -184,7 +186,7 @@ pub(super) fn body_rows(
     };
     let mut rows = Vec::new();
     if let Some(detail) = detail {
-        rows.extend(marked("↳ ", style::dim, &detail, style::dim));
+        rows.extend(marked("↳ ", style::dim, &detail, style::muted));
     }
     if let Some(original) = card.original
         && original.description.trim() != item.description.trim()
@@ -201,9 +203,15 @@ pub(super) fn body_rows(
             (what, true) => format!("{what} removed (was “{old}”)"),
             (what, false) => format!("{what} was “{old}”"),
         };
-        rows.extend(marked("↳ ", style::dim, &was, style::dim));
+        rows.extend(marked("↳ ", style::dim, &was, style::muted));
     }
-    let pills = metadata_pills(item, card.original, opts, now);
+    let mut pills = metadata_pills(item, card.original, opts, now);
+    // The header names the default project already.
+    let default = opts.default_project.as_deref().map(sanitize_display_text);
+    if let Some(default) = default {
+        let header = format!("proj:{default}");
+        pills.retain(|(text, _)| *text != header);
+    }
     if !pills.is_empty() {
         let runs: Vec<Run<'_>> = pills
             .iter()
@@ -232,15 +240,18 @@ pub(super) fn body_rows(
                 "$ ",
                 style::dim,
                 &sanitize_display_text(&cmd),
-                style::dim,
+                style::muted,
             ));
         }
     }
     rows
 }
 
-/// The project a card shows: an item's own, or for a new task the default one. `None` when the
-/// kind has no project or an update leaves it alone.
+/// How a card names a task without a project.
+const NO_PROJECT: &str = "no project";
+
+/// The project a card shows (`proj:paper`, or [`NO_PROJECT`]): an item's own, or for a new task
+/// the default one. `None` when the kind has no project or an update leaves it alone.
 fn shown_project(item: &StructuredItem, opts: &CommitOptions) -> Option<String> {
     if !item.kind.accepts_project() {
         return None;
@@ -251,9 +262,8 @@ fn shown_project(item: &StructuredItem, opts: &CommitOptions) -> Option<String> 
         .then_some(opts.default_project.as_deref())
         .flatten())?;
     Some(match project {
-        "" if item.kind.creates_task() => "global".to_string(),
-        "" => "(clear)".to_string(),
-        name => sanitize_display_text(name),
+        "" => NO_PROJECT.to_string(),
+        name => format!("proj:{}", sanitize_display_text(name)),
     })
 }
 
@@ -300,36 +310,32 @@ pub(super) fn metadata_pills(
     let old_project = original.map(|original| shown_project(original, opts));
     match (old_project, project) {
         (Some(old), new) if old != new => {
-            let old = old.unwrap_or_else(|| "none".into());
-            let new = new.unwrap_or_else(|| "none".into());
-            pills.push((format!("proj:{old} → {new}"), style::purple as Paint));
+            let old = old.unwrap_or_else(|| NO_PROJECT.into());
+            let new = new.unwrap_or_else(|| NO_PROJECT.into());
+            pills.push((format!("{old} → {new}"), style::muted as Paint));
         }
-        (_, Some(name)) if name == "global" || name == "(clear)" => {
-            pills.push((format!("proj:{name}"), style::cyan));
-        }
-        (_, Some(name)) => pills.push((format!("proj:{name}"), style::purple)),
+        (_, Some(project)) => pills.push((project, style::muted)),
         (_, None) => {}
     }
 
     if item.kind.accepts_schedule() {
         let before = |pick: fn(&StructuredItem) -> Option<&str>| original.map(pick);
         if let Some(text) = date_text(item.due.as_deref(), before(|i| i.due.as_deref()), now) {
-            pills.push((format!("due:{text}"), style::cyan));
+            pills.push((format!("due:{text}"), style::muted));
         }
         if let Some(text) = date_text(item.wait.as_deref(), before(|i| i.wait.as_deref()), now) {
-            pills.push((format!("wait:{text}"), style::amber));
+            pills.push((format!("wait:{text}"), style::muted));
         }
         let old_priority = original.map(|original| original.priority);
         match (old_priority, item.priority) {
             (Some(old), new) if old != new => {
                 let name = |p: Option<Priority>| p.map_or("none", |p| p.as_str());
-                pills.push((format!("P:{} → {}", name(old), name(new)), style::amber));
+                pills.push((format!("P:{} → {}", name(old), name(new)), style::muted));
             }
             (_, Some(prio)) => {
                 let paint: Paint = match prio {
                     Priority::H => style::red,
-                    Priority::M => style::amber,
-                    Priority::L => style::dim,
+                    Priority::M | Priority::L => style::muted,
                 };
                 pills.push((format!("P:{}", prio.as_str()), paint));
             }
@@ -370,7 +376,7 @@ pub(super) fn metadata_pills(
     }
     if let Some(original) = original.filter(|_| item.kind.accepts_tags()) {
         for tag in original.tags.iter().filter(|tag| !item.tags.contains(tag)) {
-            pills.push((format!("−#{}", sanitize_display_text(tag)), style::dim));
+            pills.push((format!("−#{}", sanitize_display_text(tag)), style::muted));
         }
     }
     pills

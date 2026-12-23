@@ -387,7 +387,7 @@ impl Transcribing<'_> {
             if !mode.json && !mode.plain {
                 eprintln!(
                     "{}",
-                    style::dim(
+                    style::muted(
                         ui.color,
                         &format!(
                             "Cancelled. Partial session saved (`taskvoice meeting reprocess {}`).",
@@ -490,7 +490,7 @@ impl Transcribing<'_> {
                 renderer.clear()?;
                 guard.restore();
                 if !mode.json && !mode.plain {
-                    eprintln!("{}", style::dim(ui.color, "Meeting recording discarded."));
+                    eprintln!("{}", style::muted(ui.color, "Meeting recording discarded."));
                 }
                 Ok(Transcript::Ended)
             }

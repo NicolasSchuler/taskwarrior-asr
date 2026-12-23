@@ -80,7 +80,7 @@ pub fn run_pause_flow(
         "{} {}{}",
         style::bold(color, "Paused"),
         style::purple(color, &sanitize_display_text(&record.project)),
-        style::dim(color, &git_label(&record))
+        style::muted(color, &git_label(&record))
     )?;
     for line in record.note.lines() {
         writeln!(out, "  {}", sanitize_display_text(line))?;
@@ -89,14 +89,14 @@ pub fn run_pause_flow(
         writeln!(
             out,
             "  {} {}",
-            style::dim(color, "You were on"),
+            style::muted(color, "You were on"),
             sanitize_display_text(&task.description)
         )?;
     }
     writeln!(
         out,
         "  {}",
-        style::dim(color, "`taskvoice resume` shows this when you come back.")
+        style::muted(color, "`taskvoice resume` shows this when you come back.")
     )?;
     Ok(())
 }
@@ -326,7 +326,7 @@ fn render_resume(
         style::bold(color, "Paused"),
         time_ago(note.paused_at, now),
         style::purple(color, &sanitize_display_text(&note.project)),
-        style::dim(color, &git_label(note))
+        style::muted(color, &git_label(note))
     )];
     lines.extend(
         note.note
@@ -350,14 +350,14 @@ fn render_resume(
                 "  {}{} {}",
                 style::cyan(color, &number),
                 sanitize_display_text(&task.description),
-                style::dim(color, &format!("· {state}"))
+                style::muted(color, &format!("· {state}"))
             ));
         }
     }
     lines.push(String::new());
     lines.extend(render_since(&report.since, note, color));
     if cleared {
-        lines.push(style::dim(color, "The pause note is deleted."));
+        lines.push(style::muted(color, "The pause note is deleted."));
     }
     lines
 }
@@ -430,7 +430,7 @@ fn render_since(since: &Since, note: &PauseNote, color: bool) -> Vec<String> {
         ));
     }
     if lines.is_empty() {
-        return vec![style::dim(
+        return vec![style::muted(
             color,
             "Nothing changed in the project since then.",
         )];

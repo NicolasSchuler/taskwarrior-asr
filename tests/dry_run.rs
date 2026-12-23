@@ -204,7 +204,7 @@ async fn text_dry_run_prints_the_checked_proposals_and_writes_nothing() {
     assert!(out.status.success(), "{stdout}\n{stderr}");
     assert!(
         stdout.starts_with(
-            "Dry run, nothing was written. Proposed 2 items:\n  1. TODO  Send the draft"
+            "Dry run, nothing was written. Proposed 2 items:\n  1. TASK  Send the draft"
         ),
         "{stdout}"
     );
@@ -221,9 +221,7 @@ async fn text_dry_run_prints_the_checked_proposals_and_writes_nothing() {
         "{stdout}"
     );
     assert!(
-        stdout.ends_with(
-            "A commit would save 2 items. The transcript is attached to each new task.\n"
-        ),
+        stdout.ends_with("Would save 2 items. The transcript is attached to each new task.\n"),
         "{stdout}"
     );
     assert!(!stderr.contains("Cancelled"), "{stderr}");
@@ -354,10 +352,7 @@ fn retry_dry_run_previews_a_saved_capture_and_keeps_it_and_interrupted_ones_queu
         "{stdout}"
     );
     // A saved batch has no transcript to attach.
-    assert!(
-        stdout.ends_with("\nA commit would save 2 items.\n"),
-        "{stdout}"
-    );
+    assert!(stdout.ends_with("\nWould save 2 items.\n"), "{stdout}");
     for unsaid in ["Kept saved capture", "Cancelled", "Recovered interrupted"] {
         assert!(!stderr.contains(unsaid), "{stderr}");
     }

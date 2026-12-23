@@ -63,7 +63,7 @@ fn help_for_several_cards_fits_half_a_terminal_window() {
     assert!(lines.last().unwrap().contains("any key"), "{lines:#?}");
 }
 
-/// `?` lists every other key, so the bar keeps it wherever it fits beside commit and cancel;
+/// `?` lists every other key, so the bar keeps it wherever it fits beside save and discard;
 /// at 30 columns only those two remain.
 #[test]
 fn the_key_bar_keeps_help_wherever_it_fits() {
@@ -72,15 +72,15 @@ fn the_key_bar_keeps_help_wherever_it_fits() {
     let state = ReviewViewState::new(false, false);
     assert_eq!(
         keys::review_key_bar(&views, &state, true, 30, false),
-        "  Enter commit · Esc cancel"
+        "  [Enter] save · [Esc] discard"
     );
     assert_eq!(
         keys::review_key_bar(&views, &state, true, 36, false),
-        "  Enter commit · ? help · Esc cancel"
+        "  [Enter] save · [Esc] discard · [?]"
     );
     for width in [50, 80, 120] {
         let bar = keys::review_key_bar(&views, &state, true, width, false);
         assert!(display_width(&bar) <= width, "{width}: {bar:?}");
-        assert!(bar.contains("[?] help"), "{width}: {bar:?}");
+        assert!(bar.contains("[?] more"), "{width}: {bar:?}");
     }
 }

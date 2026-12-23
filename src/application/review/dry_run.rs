@@ -3,7 +3,6 @@
 //! printed on stdout, as text or with `--json` as one document. Nothing is written.
 
 use super::cards::ReviewCard;
-use super::fallback::fallback_fix;
 use super::plain::card_lines;
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewRequest, effective_review_commit_opts};
@@ -26,7 +25,6 @@ pub(super) fn print_preview(
     request: &ReviewRequest<'_>,
 ) -> anyhow::Result<()> {
     let ReviewRequest {
-        cfg,
         commit_opts,
         open_tasks,
         recent_findings,
@@ -49,7 +47,6 @@ pub(super) fn print_preview(
     let all: Vec<StructuredItem> = cards.iter().map(|card| card.item.clone()).collect();
     let plan = plan_batch(&all, &opts)?;
     let saving = Saving {
-        total: cards.len(),
         kept: cards.len(),
         transcript: TranscriptFate::of(&plan, commit_opts, transcript_preview, false),
         clipboard: ClipboardFate::of(&plan, extras.clipboard),
@@ -57,11 +54,7 @@ pub(super) fn print_preview(
     let warnings: Vec<String> = combined_warning
         .map(ToString::to_string)
         .into_iter()
-        .chain(
-            extras
-                .fallback
-                .and_then(|error| fallback_fix(error, &cfg.llm)),
-        )
+        .chain(request.fallback_advice())
         .collect();
 
     renderer.clear()?;

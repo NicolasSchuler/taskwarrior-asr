@@ -1,4 +1,4 @@
-//! The row of stages at the top of the capture and meeting screens (`✓ Rec ▸ ● Transcribe ▸ …`),
+//! The row of stages at the top of the capture and meeting screens (`✓ Record ▸ ● Transcribe ▸ …`),
 //! shrunk one step at a time until it fits the width.
 
 use super::text::{display_width, fit_width};
@@ -29,7 +29,6 @@ pub struct Step<'a> {
 /// How much of the stepper is drawn. [`Fit::shrink`] gives up one piece at a time.
 #[derive(Debug, Clone, Copy)]
 struct Fit {
-    badge_label: bool,
     done_labels: bool,
     done_kept: usize,
     upcoming_kept: usize,
@@ -38,17 +37,16 @@ struct Fit {
     badge: bool,
 }
 
-/// The stepper for `steps`, then a badge naming the `project` items land in (`[proj:paper]`,
+/// The stepper for `steps`, then a badge naming the `project` items land in (`[paper]`,
 /// sanitized here), in at most `width` columns.
 ///
-/// When the full row is too wide it shrinks in this order: the badge drops its label
-/// (`[paper]`), finished stages become bare check marks, upcoming stages go from the last one
+/// When the full row is too wide it shrinks in this order: finished stages become bare check
+/// marks, upcoming stages go from the last one
 /// back, finished stages go from the first one on, the badge name is shortened and then dropped.
 /// The active stage always stays.
 pub fn fit_stepper(steps: &[Step<'_>], project: Option<&str>, width: usize, color: bool) -> String {
     let count = |wanted: fn(&StepState) -> bool| steps.iter().filter(|s| wanted(&s.state)).count();
     let mut fit = Fit {
-        badge_label: true,
         done_labels: true,
         done_kept: count(|s| matches!(s, StepState::Done)),
         upcoming_kept: count(|s| matches!(s, StepState::Upcoming)),
@@ -67,9 +65,7 @@ pub fn fit_stepper(steps: &[Step<'_>], project: Option<&str>, width: usize, colo
 impl Fit {
     /// Give up the next piece; false once only the active stage is left.
     fn shrink(&mut self, steps: &[Step<'_>], name: Option<&str>, width: usize) -> bool {
-        if self.badge && self.badge_label {
-            self.badge_label = false;
-        } else if self.done_labels && self.done_kept > 0 {
+        if self.done_labels && self.done_kept > 0 {
             self.done_labels = false;
         } else if self.upcoming_kept > 0 {
             self.upcoming_kept -= 1;
@@ -130,13 +126,8 @@ fn draw(steps: &[Step<'_>], safe_name: Option<&str>, fit: Fit, color: bool) -> S
         let name = fit
             .name_columns
             .map_or_else(|| name.to_string(), |cols| fit_width(name, cols));
-        let text = if fit.badge_label {
-            format!("[proj:{name}]")
-        } else {
-            format!("[{name}]")
-        };
         line.push_str("  ");
-        line.push_str(&style::purple(color, &text));
+        line.push_str(&style::muted(color, &format!("[{name}]")));
     }
     line
 }

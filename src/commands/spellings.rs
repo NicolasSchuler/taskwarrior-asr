@@ -190,7 +190,7 @@ fn render_list(all: &[Spelling], here: Option<&str>, enabled: bool, color: bool)
             pad(&row[0], spelling_width),
             pad(&row[1], scope_width),
             pad(&row[2], heard_width),
-            style::dim(color, &row[3])
+            style::muted(color, &row[3])
         );
         lines.push(line.trim_end().to_string());
     }

@@ -36,7 +36,6 @@ struct Moment {
     secs: f64,
     chunks_saved: usize,
     chunks_transcribed: usize,
-    words: usize,
     bookmarks: usize,
     snippet: &'static str,
     flash: Option<String>,
@@ -50,12 +49,10 @@ fn recording_frame(meter: &WaveformMeter, at: &Moment) -> Vec<String> {
         live_transcribe: true,
         chunks_saved: at.chunks_saved,
         chunks_transcribed: at.chunks_transcribed,
-        chunks_failed: 0,
-        in_flight: at.chunks_transcribed < at.chunks_saved,
-        word_count: at.words,
         bookmark_count: at.bookmarks,
         last_snippet: Some(at.snippet),
         last_error: None,
+        microphone: "MacBook Pro Microphone",
         stream_warning: None,
         disk_writer_behind: false,
         system_source: None,
@@ -132,11 +129,6 @@ fn meeting_cast() -> Cast {
             secs,
             chunks_saved: if frame >= chunk_at { 12 } else { 11 },
             chunks_transcribed: if frame >= transcribed_at { 12 } else { 11 },
-            words: if frame >= transcribed_at {
-                words + 196
-            } else {
-                words
-            },
             bookmarks: if frame >= bookmark_at { 2 } else { 1 },
             snippet: SNIPPETS[usize::from(frame >= transcribed_at)],
             flash: (frame >= bookmark_at)
@@ -205,8 +197,7 @@ fn write_simulated_meeting_cast() {
 fn the_simulated_meeting_ends_on_its_summary_card() {
     let text = meeting_cast().text();
     for part in [
-        "MEETING",
-        "chunks: 11/12 (transcribing…)",
+        "Recording meeting",
         "★ Bookmarked 24:02",
         "Transcribing chunks (13/13)",
         "Summarizing meeting",

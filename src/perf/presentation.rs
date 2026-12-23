@@ -19,7 +19,7 @@ pub fn format_receipt_perf_badge(
     color: bool,
 ) -> String {
     let total_secs = (current.total_machine_ms as f64) / 1000.0;
-    let mut parts = vec![style::dim(color, &format!("{total_secs:.1}s"))];
+    let mut parts = vec![style::muted(color, &format!("{total_secs:.1}s"))];
 
     let recent = &history[history.len().saturating_sub(super::BADGE_HISTORY)..];
 
@@ -132,7 +132,7 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
     lines.push(format!(
         "{} {}",
         style::cyan(color, "◆ taskvoice perf"),
-        style::dim(
+        style::muted(
             color,
             &format!("· {}", crate::ui::count_noun(summary.runs, "run", "runs"))
         )
@@ -140,7 +140,7 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
     lines.push(String::new());
     lines.push(format!(
         "  {}",
-        style::dim(
+        style::muted(
             color,
             &format!(
                 "{:<12} {:>8} {:>8} {:>8}  {:>5}",
@@ -188,7 +188,7 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
         let spark = render_sparkline(recent_totals);
         lines.push(format!(
             "  {} {}",
-            style::dim(color, "recent trend:"),
+            style::muted(color, "recent trend:"),
             style::cyan(color, &spark)
         ));
     }

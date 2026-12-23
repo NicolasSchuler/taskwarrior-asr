@@ -236,7 +236,7 @@ pub(super) fn format_editable_draft(
 }
 
 /// A draft whose saved text Review could not use. The file stays, so no edit is lost, and the
-/// next `e` opens it again.
+/// next `E` opens it again.
 #[derive(Debug, Clone)]
 pub(super) struct KeptDraft {
     pub(super) path: PathBuf,

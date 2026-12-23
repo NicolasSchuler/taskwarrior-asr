@@ -233,6 +233,15 @@ impl Priority {
         }
     }
 
+    /// The priority in words, for a sentence.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::H => "high",
+            Self::M => "medium",
+            Self::L => "low",
+        }
+    }
+
     pub fn parse_loose(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_uppercase().as_str() {
             "H" | "HIGH" => Some(Self::H),

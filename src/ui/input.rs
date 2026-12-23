@@ -5,7 +5,7 @@
 use crate::shutdown::termination_requested;
 use crate::tty;
 use crate::ui::UiContext;
-use crate::ui::views::render_processing_discard_notice;
+use crate::ui::views::{LeavingReview, render_processing_keys};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io;
 use std::time::{Duration, Instant};
@@ -238,9 +238,8 @@ impl ProcessingInput {
     }
 }
 
-/// [`discard_key`] while a capture is transcribed or structured. The cancel keys are Esc and
-/// Ctrl-C; q is an ordinary key here (ignored while the question is open). Ctrl-C discards at
-/// once. Esc discards at once unless `input` [asks first](ProcessingInput::asks_before_discard),
+/// [`discard_key`] while a capture is transcribed or structured. Ctrl-C discards at once. Esc
+/// and q discard at once unless `input` [asks first](ProcessingInput::asks_before_discard),
 /// in which case it opens the question as during the recording. `since_previous_esc` is the time
 /// since the previous Esc event ([`LastCancelKey`]).
 pub(crate) fn processing_discard_key(
@@ -249,13 +248,6 @@ pub(crate) fn processing_discard_key(
     input: ProcessingInput,
     since_previous_esc: Option<Duration>,
 ) -> DiscardKey {
-    if key.code == KeyCode::Char('q') {
-        return if question_open {
-            DiscardKey::Ignore
-        } else {
-            DiscardKey::Other
-        };
-    }
     let confirm = input.asks_before_discard();
     // Without the question, an Esc reported as an auto-repeat cancels like a press.
     if !confirm && key.code == KeyCode::Esc && key.kind == KeyEventKind::Repeat {
@@ -271,6 +263,8 @@ pub(crate) fn processing_discard_key(
 #[derive(Debug)]
 pub(crate) struct ProcessingCancel {
     input: ProcessingInput,
+    /// What becomes of the capture when it is stopped now.
+    leaving: LeavingReview,
     pub(crate) notice_showing: bool,
     last_esc: LastCancelKey,
 }
@@ -291,9 +285,16 @@ impl ProcessingCancel {
     pub(crate) fn new(input: ProcessingInput) -> Self {
         Self {
             input,
+            leaving: LeavingReview::default(),
             notice_showing: false,
             last_esc: LastCancelKey::default(),
         }
+    }
+
+    /// Say what becomes of the capture when it is stopped now, which names the key.
+    pub(crate) fn leaving(mut self, leaving: LeavingReview) -> Self {
+        self.leaving = leaving;
+        self
     }
 
     /// What is being processed.
@@ -342,14 +343,20 @@ impl ProcessingCancel {
         }
     }
 
-    /// `frame` with the discard notice below it while the notice shows, fitted to the terminal.
-    pub(crate) fn with_notice(&self, mut frame: Vec<String>, ui: UiContext) -> Vec<String> {
-        if self.notice_showing {
-            frame.push(render_processing_discard_notice(
-                ui.current_size().0,
-                ui.color,
-            ));
-        }
+    /// `frame` with the row below it that says how to stop, or asks whether to discard the
+    /// recording, fitted to the terminal.
+    pub(crate) fn with_keys(&self, mut frame: Vec<String>, ui: UiContext) -> Vec<String> {
+        // A question is not kept, but neither is anything of it lost.
+        let verb = match self.input {
+            ProcessingInput::Question => "leave",
+            _ => self.leaving.verb(),
+        };
+        frame.push(render_processing_keys(
+            self.notice_showing,
+            verb,
+            ui.current_size().0,
+            ui.color,
+        ));
         frame
     }
 }

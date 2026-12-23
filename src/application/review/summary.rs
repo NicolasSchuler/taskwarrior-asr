@@ -1,5 +1,5 @@
-//! The line above Review's keys that says what a commit saves: how many items, and whether the
-//! transcript and the clipboard text go with the new tasks, and why not.
+//! The line above Review's keys about what goes with the new tasks: the transcript when it is left
+//! off and why, and the clipboard text. Nothing unusual is no line.
 
 use crate::domain::CommitOptions;
 use crate::planning::BatchPlan;
@@ -73,34 +73,37 @@ impl ClipboardFate {
 /// What a commit would save.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Saving {
-    pub(super) total: usize,
     pub(super) kept: usize,
     pub(super) transcript: TranscriptFate,
     pub(super) clipboard: ClipboardFate,
 }
 
 impl Saving {
-    /// `Saves 2 of 3 items. The transcript is left off because an item is skipped.`
-    pub(super) fn line(self) -> String {
-        self.sentence("Saves")
-    }
-
-    /// The same for a dry run, which saves nothing: `A commit would save 2 items. …`
-    pub(super) fn would_line(self) -> String {
-        self.sentence("A commit would save")
-    }
-
-    fn sentence(self, verb: &str) -> String {
-        let count = if self.kept == self.total {
-            format!("{verb} {}.", count_noun(self.kept, "item", "items"))
-        } else {
-            format!("{verb} {} of {} items.", self.kept, self.total)
+    /// What differs from a capture whose transcript simply goes with its tasks:
+    /// `The transcript is left off because an item is skipped (it may mention it).`
+    pub(super) fn line(self) -> Option<String> {
+        let unusual = Self {
+            transcript: match self.transcript {
+                TranscriptFate::Attached | TranscriptFate::SettingOff => TranscriptFate::Silent,
+                left_off => left_off,
+            },
+            ..self
         };
+        let line = unusual.attachments();
+        (!line.is_empty()).then_some(line)
+    }
+
+    /// Everything a dry run saves nothing of: `Would save 2 items. The transcript is …`
+    pub(super) fn would_line(self) -> String {
+        let count = format!("Would save {}.", count_noun(self.kept, "item", "items"));
+        [count, self.attachments()].join(" ").trim_end().to_string()
+    }
+
+    fn attachments(self) -> String {
         if self.transcript == TranscriptFate::Attached && self.clipboard == ClipboardFate::Attached
         {
-            return format!(
-                "{count} The transcript and the clipboard text are attached to each new task."
-            );
+            return "The transcript and the clipboard text are attached to each new task."
+                .to_string();
         }
         let transcript = match self.transcript {
             TranscriptFate::Silent => "",
@@ -122,7 +125,7 @@ impl Saving {
                 "The clipboard text is not attached: no item is a new task."
             }
         };
-        [count.as_str(), transcript, clipboard]
+        [transcript, clipboard]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -135,22 +138,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_line_names_the_count_and_why_the_transcript_is_left_off() {
+    fn the_line_says_why_the_transcript_is_left_off_and_nothing_usual() {
         let saving = |kept, transcript| Saving {
-            total: 3,
             kept,
             transcript,
             clipboard: ClipboardFate::Absent,
         };
-        assert_eq!(saving(3, TranscriptFate::Silent).line(), "Saves 3 items.");
+        for usual in [
+            TranscriptFate::Silent,
+            TranscriptFate::Attached,
+            TranscriptFate::SettingOff,
+        ] {
+            assert_eq!(saving(3, usual).line(), None);
+        }
         assert_eq!(
-            saving(2, TranscriptFate::Skipped).line(),
-            "Saves 2 of 3 items. The transcript is left off because an item is skipped (it may \
-             mention it)."
+            saving(2, TranscriptFate::Skipped).line().unwrap(),
+            "The transcript is left off because an item is skipped (it may mention it)."
         );
         assert!(
             saving(3, TranscriptFate::Attached)
-                .line()
+                .would_line()
                 .ends_with("attached to each new task.")
         );
         let with_clipboard = |clipboard| Saving {
@@ -159,19 +166,19 @@ mod tests {
         };
         assert_eq!(
             with_clipboard(ClipboardFate::Attached).would_line(),
-            "A commit would save 3 items. The clipboard text is attached to each new task."
+            "Would save 3 items. The clipboard text is attached to each new task."
         );
         assert_eq!(
-            with_clipboard(ClipboardFate::NoNewTask).line(),
-            "Saves 3 items. The clipboard text is not attached: no item is a new task."
+            with_clipboard(ClipboardFate::NoNewTask).line().unwrap(),
+            "The clipboard text is not attached: no item is a new task."
         );
         assert_eq!(
             Saving {
                 clipboard: ClipboardFate::Attached,
                 ..saving(3, TranscriptFate::Attached)
             }
-            .line(),
-            "Saves 3 items. The transcript and the clipboard text are attached to each new task."
+            .would_line(),
+            "Would save 3 items. The transcript and the clipboard text are attached to each new task."
         );
     }
 }

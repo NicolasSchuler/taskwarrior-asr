@@ -10,6 +10,7 @@ use chrono::{DateTime, FixedOffset, Local, LocalResult, TimeZone};
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod advice;
 pub(crate) mod capture;
 pub(crate) mod clipboard;
 pub(crate) mod commit;
@@ -44,6 +45,9 @@ pub(crate) struct CaptureRequest<'a> {
     /// `--clipboard`: the clipboard's text, read when the command started ([`clipboard::read`]).
     /// Review shows it and the new tasks get it as a note; the capture never sends it to a model.
     pub(crate) clipboard: Option<&'a str>,
+    /// The config file or a variable sets up a language model; without one, a failure says that
+    /// none is set up yet.
+    pub(crate) llm_set_up: bool,
 }
 
 /// How results are shown and confirmed, chosen once from the command line.

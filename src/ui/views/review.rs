@@ -111,6 +111,14 @@ impl ReviewViewState {
         };
     }
 
+    pub fn select_first(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn select_last(&mut self, card_count: usize) {
+        self.selected = card_count.saturating_sub(1);
+    }
+
     pub fn select_next(&mut self, card_count: usize) {
         if card_count == 0 {
             return;
@@ -143,7 +151,7 @@ pub fn render_transcript_overlay(transcript: &str, width: usize, color: bool) ->
     let runs = [Run::words(&text, style::muted).gap(0)];
     lines.extend(flow("  ", &runs, 2, width, color));
     lines.push(String::new());
-    lines.push(format!("  {}", style::dim(color, "Any key closes")));
+    lines.push(format!("  {}", style::muted(color, "Any key closes")));
     lines
 }
 
@@ -184,9 +192,12 @@ fn top_rows(
     env: RenderEnv,
 ) -> (Vec<String>, Range<usize>) {
     let RenderEnv { width, color, .. } = env;
-    let mut lines = vec![state.header.clone().unwrap_or_else(|| {
-        render_header(PipelineStage::Review, repo_badge, false, state.input, env)
-    })];
+    let mut lines = vec![
+        state
+            .header
+            .clone()
+            .unwrap_or_else(|| render_header(PipelineStage::Review, repo_badge, state.input, env)),
+    ];
     if let Some(raw) = transcript.filter(|s| !s.trim().is_empty()) {
         let safe_raw = sanitize_display_text(raw.trim());
         lines.extend(quote_rows(&safe_raw, TRANSCRIPT_ROWS, width, color));
@@ -199,7 +210,7 @@ fn top_rows(
     if let Some(clipboard) = state.clipboard.as_deref() {
         let lead = format!("  {} ", style::cyan(color, "⧉ clipboard:"));
         let text = sanitize_display_text(clipboard);
-        let runs = [Run::words(&text, style::dim).gap(0)];
+        let runs = [Run::words(&text, style::muted).gap(0)];
         let mut rows = flow(&lead, &runs, 4, width, color);
         rows.truncate(TRANSCRIPT_ROWS);
         lines.extend(rows);
@@ -216,7 +227,7 @@ fn top_rows(
         lines.extend(flow(&format!("  {glyph} "), &runs, 4, width, color));
         status.end = lines.len();
         if let Some(fix) = state.warning_hint.as_deref() {
-            let runs = [Run::words(fix, style::dim).gap(0)];
+            let runs = [Run::words(fix, style::muted).gap(0)];
             lines.extend(flow(
                 &format!("    {} ", style::dim(color, "↳")),
                 &runs,
@@ -253,7 +264,7 @@ pub fn render_review_selection(
         (warning, state.informational)
     } else {
         (
-            Some("Cannot commit these items. Edit or skip invalid entries."),
+            Some("These items cannot be saved yet: edit or skip the invalid ones."),
             false,
         )
     };
@@ -266,7 +277,7 @@ pub fn render_review_selection(
     if win_start > 0 {
         lines.push(format!(
             "  {}",
-            style::dim(color, &format!("↑ {win_start} more above"))
+            style::muted(color, &format!("↑ {win_start} more above"))
         ));
     }
     let mut card_rows = Vec::new();
@@ -301,7 +312,7 @@ pub fn render_review_selection(
     if win_end < cards.len() {
         lines.push(format!(
             "  {}",
-            style::dim(color, &format!("↓ {} more below", cards.len() - win_end))
+            style::muted(color, &format!("↓ {} more below", cards.len() - win_end))
         ));
     }
 
@@ -352,9 +363,9 @@ fn card_lines(
         " ".to_string()
     };
     let (badge, label_paint, title_paint): (String, super::Paint, super::Paint) = if card.skipped {
-        (style::dim(color, "⊘ SKIP   "), style::dim, style::dim)
+        (style::muted(color, "⊘ SKIP   "), style::muted, style::muted)
     } else {
-        (badge(item.kind, color), style::cyan, style::white_bold)
+        (badge(item.kind, color), style::muted, style::white_bold)
     };
     let label = target_label(item, card.target);
     let (title, detail) = title_and_detail(item, card.target);

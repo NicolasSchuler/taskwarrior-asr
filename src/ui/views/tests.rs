@@ -32,7 +32,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         CaptureInput::Text,
         RenderEnv::plain(80),
     );
-    assert_eq!(typed[0], "● Structure ▸ Review");
+    assert_eq!(typed[0], "● Sort ▸ Review");
     let spoken = render_structuring_frame(
         Progress {
             tick: 0,
@@ -44,7 +44,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         CaptureInput::Microphone,
         RenderEnv::plain(80),
     );
-    assert_eq!(spoken[0], "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Review");
+    assert_eq!(spoken[0], "✓ Record ▸ ✓ Transcribe ▸ ● Sort ▸ Review");
     // An audio file is not a recording.
     let from_file = render_structuring_frame(
         Progress {
@@ -57,7 +57,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         CaptureInput::File,
         RenderEnv::plain(80),
     );
-    assert_eq!(from_file[0], "✓ File ▸ ✓ Transcribe ▸ ● Structure ▸ Review");
+    assert_eq!(from_file[0], "✓ File ▸ ✓ Transcribe ▸ ● Sort ▸ Review");
 
     let mut state = ReviewViewState::new(false, false);
     state.input = CaptureInput::File;
@@ -70,7 +70,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         None,
         RenderEnv::plain(160),
     );
-    assert_eq!(review[0], "✓ File ▸ ✓ Transcribe ▸ ✓ Structure ▸ ● Review");
+    assert_eq!(review[0], "✓ File ▸ ✓ Transcribe ▸ ✓ Sort ▸ ● Review");
     state.header = Some("● MEETING ▸ Review".into());
     let review = render_review_frame(
         Some("fix bug"),
@@ -93,7 +93,7 @@ fn typed_input_header_shows_only_the_stages_that_happen() {
         None,
         RenderEnv::plain(160),
     );
-    assert_eq!(review[0], "✓ Structure ▸ ● Review");
+    assert_eq!(review[0], "✓ Sort ▸ ● Review");
 }
 
 /// The stepper gives up one piece at a time as the terminal narrows, and the active
@@ -104,27 +104,19 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
         render_header(
             stage,
             Some("taskvoice"),
-            false,
             CaptureInput::Microphone,
             RenderEnv::plain(width),
         )
     };
     let structuring = [
-        (
-            61,
-            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Review  [proj:taskvoice]",
-        ),
-        (
-            60,
-            "✓ Rec ▸ ✓ Transcribe ▸ ● Structure ▸ Review  [taskvoice]",
-        ),
-        (55, "✓ ▸ ✓ ▸ ● Structure ▸ Review  [taskvoice]"),
-        (40, "✓ ▸ ✓ ▸ ● Structure  [taskvoice]"),
-        (31, "✓ ▸ ● Structure  [taskvoice]"),
-        (27, "● Structure  [taskvoice]"),
-        (23, "● Structure  [taskvoi…]"),
-        (20, "● Structure  [task…]"),
-        (18, "● Structure"),
+        (55, "✓ Record ▸ ✓ Transcribe ▸ ● Sort ▸ Review  [taskvoice]"),
+        (53, "✓ ▸ ✓ ▸ ● Sort ▸ Review  [taskvoice]"),
+        (35, "✓ ▸ ✓ ▸ ● Sort  [taskvoice]"),
+        (26, "✓ ▸ ● Sort  [taskvoice]"),
+        (22, "● Sort  [taskvoice]"),
+        (18, "● Sort  [taskvoi…]"),
+        (15, "● Sort  [task…]"),
+        (13, "● Sort"),
     ];
     for (width, expected) in structuring {
         assert_eq!(
@@ -134,21 +126,11 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
         );
     }
     assert_eq!(
-        header(PipelineStage::Recording, 120),
-        "● REC ▸ Transcribe ▸ Structure ▸ Review  [proj:taskvoice]"
-    );
-    assert_eq!(
-        header(PipelineStage::Recording, 50),
-        "● REC ▸ Transcribe ▸ Structure  [taskvoice]"
-    );
-    assert_eq!(header(PipelineStage::Recording, 30), "● REC  [taskvoice]");
-    assert_eq!(
         header(PipelineStage::Review, 30),
         "✓ ▸ ✓ ▸ ● Review  [taskvoice]"
     );
 
     for stage in [
-        PipelineStage::Recording,
         PipelineStage::Transcribing,
         PipelineStage::Structuring,
         PipelineStage::Review,
@@ -160,7 +142,7 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
                     color,
                     ..RenderEnv::plain(width)
                 };
-                let line = render_header(stage, Some("taskvoice"), true, CaptureInput::File, env);
+                let line = render_header(stage, Some("taskvoice"), CaptureInput::File, env);
                 assert!(
                     display_width(&line) <= width,
                     "{stage:?} at {width}: {line:?}"
@@ -174,9 +156,38 @@ fn headers_shrink_one_step_at_a_time_to_the_width() {
     }
 }
 
+/// While the microphone records, the first row says only that, and where the tasks go.
+#[test]
+fn the_recording_header_names_only_the_recording() {
+    let header = |paused, width| {
+        render_recording_header(
+            "Recording",
+            Some("taskvoice"),
+            paused,
+            RenderEnv::plain(width),
+        )
+    };
+    assert_eq!(header(false, 80), "● Recording  [taskvoice]");
+    assert_eq!(header(true, 80), "❚❚ Paused  [taskvoice]");
+    for width in 20..=40 {
+        assert!(display_width(&header(false, width)) <= width, "{width}");
+    }
+}
+
+/// The steps of a spoken question: it is answered, not sorted into tasks and reviewed.
+#[test]
+fn a_question_has_its_own_steps() {
+    let header = |stage| render_header(stage, None, CaptureInput::Question, RenderEnv::plain(80));
+    assert_eq!(header(PipelineStage::Transcribing), "● Transcribe ▸ Answer");
+    assert_eq!(
+        header(PipelineStage::Structuring),
+        "✓ Transcribe ▸ ● Answer"
+    );
+}
+
 /// Every row of the recording, transcribing, structuring and `ask` frames apart from the
 /// key hints (which fit from 30 columns) fits the terminal from 20 columns, with or without
-/// colour, and the VU meter makes room for the waveform below 50 columns.
+/// colour, and the waveform leaves the timer its room.
 #[test]
 fn capture_progress_rows_fit_narrow_terminals() {
     for width in [20, 30, 40, 50, 80, 120] {
@@ -196,9 +207,11 @@ fn capture_progress_rows_fit_narrow_terminals() {
                 &RecordingStatus {
                     elapsed: Duration::from_secs(75),
                     paused: false,
+                    microphone: "MacBook Pro Microphone",
                     stream_warning: Some("the input device went away"),
                     confirm_discard: false,
                     stopping_in_secs: None,
+                    then: AfterRecording::Review,
                 },
                 Some("taskvoice"),
                 env,
@@ -228,7 +241,6 @@ fn capture_progress_rows_fit_narrow_terminals() {
                 assert!(display_width(row) <= width, "{width}: {row:?}");
             }
             let wave = strip_ansi(&rows[1]);
-            assert_eq!(wave.contains('▱'), width >= 50, "{width}: {wave:?}");
             assert!(wave.contains("01:15.0"), "{width}: {wave:?}");
             // The microphone error has a row of its own, below the waveform.
             assert!(!wave.contains("mic"), "{width}: {wave:?}");
@@ -297,12 +309,12 @@ fn long_review_cards_wrap_under_their_own_text() {
     );
     let title = frame
         .iter()
-        .position(|l| l.starts_with("▸ + TODO"))
+        .position(|l| l.starts_with("▸ + TASK"))
         .unwrap();
     assert_eq!(
         frame[title..title + 3],
         [
-            "▸ + TODO     Write the related work section for",
+            "▸ + TASK     Write the related work section for",
             "             the workshop paper draft",
             "             proj:paper  P:H  #writing",
         ]
@@ -345,7 +357,7 @@ fn long_review_cards_wrap_under_their_own_text() {
             let plain_rows: Vec<String> = frame.iter().map(|r| strip_ansi(r)).collect();
             let first = plain_rows
                 .iter()
-                .position(|l| l.starts_with("▸ + TODO"))
+                .position(|l| l.starts_with("▸ + TASK"))
                 .unwrap();
             assert!(
                 plain_rows[first + 1].starts_with(&" ".repeat(13)),
@@ -633,17 +645,18 @@ fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
         RenderEnv::plain(160),
     )
     .join("\n");
-    assert!(plain_closed.contains("+ TODO"));
+    assert!(plain_closed.contains("+ TASK"));
     assert!(plain_closed.contains("◆ FINDING"));
     assert!(plain_closed.contains("✓ DONE"));
     assert!(plain_closed.contains("#42 Send rebuttal"));
-    assert!(plain_closed.contains("proj:my-paper"));
-    assert!(plain_closed.contains("proj:global"));
+    // The header names the repository's project; a card only one that differs.
+    assert_eq!(plain_closed.matches("my-paper").count(), 1);
+    assert!(plain_closed.contains("no project"));
     assert!(plain_closed.contains("wait:"));
     assert!(plain_closed.contains("P:H"));
     assert!(plain_closed.contains("similar to #11"));
-    assert!(plain_closed.contains("[g] global"));
-    assert!(plain_closed.contains("[p] prio"));
+    assert!(plain_closed.contains("[e] edit"));
+    assert!(plain_closed.contains("[?] more"));
     assert!(!plain_closed.contains("$ task add"));
 
     // Skip second item and open command drawer.
@@ -666,7 +679,7 @@ fn review_frame_renders_badges_pills_hints_global_and_command_drawer() {
             .contains("$ task <new> annotate -- 'transcript: benchmark rope and lr diverged'")
     );
     assert!(plain_open.contains("⊘ SKIP"));
-    assert!(plain_open.contains("[Enter] commit (2/3)"));
+    assert!(plain_open.contains("[Enter] save 2 of 3"));
 }
 
 #[test]
@@ -960,9 +973,6 @@ fn findings_table_today_triage_and_digest_views_render_cleanly() {
     assert!(digest.contains("# Digest — paper (last 7d)"));
     assert!(digest.contains("Good progress on ablation runs."));
     assert!(digest.contains("git: main@abc1234"));
-
-    assert_eq!(responsive_waveform_width(50), 12);
-    assert_eq!(responsive_waveform_width(120), 36);
 }
 
 #[test]
@@ -1231,8 +1241,8 @@ fn expanded_review_keeps_the_selected_card_and_uses_the_active_batch_for_command
     items[6].project = Some("🎉".into());
     let invalid = render(&skipped, &items);
     assert!(!invalid.layout((80, 24)).can_act);
-    assert!(invalid.lines.join("\n").contains("Cannot commit"));
-    assert!(!invalid.lines.join("\n").contains("[Enter] commit"));
+    assert!(invalid.lines.join("\n").contains("cannot be saved yet"));
+    assert!(!invalid.lines.join("\n").contains("[Enter] save"));
 }
 
 /// The key-hint bar of each view at `width`, with the texts that must always be in it.
@@ -1248,14 +1258,16 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
                 &RecordingStatus {
                     elapsed: Duration::from_secs(3),
                     paused,
+                    microphone: "MacBook Pro Microphone",
                     stream_warning: None,
                     confirm_discard: false,
                     stopping_in_secs: None,
+                    then: AfterRecording::Review,
                 },
                 Some("paper"),
                 RenderEnv::plain(width),
             )),
-            vec!["Enter send", "Esc", "cancel"],
+            vec!["[Enter]", "[Esc] discard"],
         ));
     }
     let items = [todo("one"), todo("two"), todo("three")];
@@ -1277,7 +1289,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
                 None,
                 RenderEnv::plain(width),
             )),
-            vec!["Enter", "commit", "Esc", "cancel"],
+            vec!["[Enter] save", "[Esc] discard"],
         ));
     }
     let tasks: Vec<TwTask> = (1..=3).map(stale_task).collect();
@@ -1296,7 +1308,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
             },
             RenderEnv::plain(width),
         )),
-        vec!["done", "quit"],
+        vec!["[d] done", "[q] quit", "[?]"],
     ));
     bars.push((
         "triage",
@@ -1304,7 +1316,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
             &triage_view(&tasks, 0, None),
             RenderEnv::plain(width),
         )),
-        vec!["done", "keep", "quit"],
+        vec!["[n] keep", "[q] quit", "[?]"],
     ));
     bars
 }
@@ -1324,23 +1336,36 @@ fn key_hint_bars_fit_one_row_and_keep_the_primary_action_and_cancel() {
             }
         }
     }
-    // At 30 columns the bars keep only their essential keys, in the short form.
+    // At 30 columns the bars keep only their essential keys, always written `[key]`.
     let narrow: Vec<String> = hint_bars(30).into_iter().map(|(_, bar, _)| bar).collect();
     assert_eq!(
         narrow,
         [
-            "  Enter send · Esc cancel · …",
-            "  Enter send · Esc cancel · …",
-            "  Enter commit · Esc cancel",
-            "  Enter commit · Esc cancel",
-            "  d done · ? help · q quit · …",
-            "  d done · n keep · q quit · …",
+            "  [Enter] next · [Esc] discard",
+            "  [Enter] next · [Esc] discard",
+            "  [Enter] save · [Esc] discard",
+            "  [Enter] save · [Esc] discard",
+            "  [d] done · [q] quit · [?]",
+            "  [n] keep · [q] quit · [?]",
         ]
     );
-    // At 120 columns the recording, Today and Triage bars show every hint.
-    for (view, bar, _) in hint_bars(120) {
-        if !view.starts_with("review") {
-            assert!(!bar.ends_with(MORE_KEYS), "{view}: {bar:?}");
+}
+
+/// No bar offers more than six actions; every view with more keys names `?`, which lists them.
+#[test]
+fn key_bars_offer_at_most_six_actions_and_the_key_for_more() {
+    for width in [80, 120, 200] {
+        for (view, bar, _) in hint_bars(width) {
+            let actions = bar
+                .split(" · ")
+                .filter(|hint| !hint.contains("[?]") && !hint.contains(MORE_KEYS))
+                .count();
+            assert!(actions <= 6, "{view} at {width}: {bar:?}");
+            assert_eq!(
+                bar.contains("[?] more"),
+                view != "recording",
+                "{view} at {width}: {bar:?}"
+            );
         }
     }
 }
@@ -1406,9 +1431,11 @@ fn the_silence_countdown_replaces_the_hints_and_fits_the_width() {
     let status = |paused| RecordingStatus {
         elapsed: Duration::from_secs(9),
         paused,
+        microphone: "MacBook Pro Microphone",
         stream_warning: None,
         confirm_discard: false,
         stopping_in_secs: Some(2),
+        then: AfterRecording::Review,
     };
     for width in [20, 30, 40, 60, 80, 120] {
         let frame = render_recording_frame(&meter, &status(false), None, RenderEnv::plain(width));
@@ -1422,10 +1449,10 @@ fn the_silence_countdown_replaces_the_hints_and_fits_the_width() {
     let wide = render_recording_frame(&meter, &status(false), None, RenderEnv::plain(120));
     assert_eq!(
         wide.last().unwrap(),
-        "  Stopping in 2s · speak to keep recording · Enter send now"
+        "  Stopping in 2s · speak to keep recording · [Enter] review now"
     );
     let paused = render_recording_frame(&meter, &status(true), None, RenderEnv::plain(120));
-    assert!(paused.last().unwrap().contains("Space resume"));
+    assert!(paused.last().unwrap().contains("[Space] resume"));
 }
 
 #[test]
@@ -1437,21 +1464,23 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
             &RecordingStatus {
                 elapsed: Duration::from_secs(30),
                 paused: false,
+                microphone: "MacBook Pro Microphone",
                 stream_warning: None,
                 confirm_discard: true,
                 stopping_in_secs: None,
+                then: AfterRecording::Review,
             },
             None,
             RenderEnv::plain(width),
         );
         let notice = recording.last().unwrap();
         assert!(
-            notice.contains("Discard") && notice.contains("y yes") || notice.contains("[y] yes"),
+            notice.contains("Discard") && notice.contains("[y] yes"),
             "{notice}"
         );
         assert!(notice.contains("Esc"), "{notice}");
         assert!(display_width(notice) <= width, "{width}: {notice:?}");
-        assert!(!notice.contains("Space pause"));
+        assert!(!notice.contains("[Space] pause"));
 
         let mut state = ReviewViewState::new(false, false);
         state.confirm_discard = true;
@@ -1467,62 +1496,90 @@ fn discard_notices_replace_the_hints_and_fit_the_width() {
         );
         let notice = review.last().unwrap();
         assert!(
-            notice.contains("Discard") && notice.contains("y yes") || notice.contains("[y] yes"),
+            notice.contains("Discard") && notice.contains("[y] yes"),
             "{notice}"
         );
         assert!(notice.contains("Esc"), "{notice}");
         assert!(display_width(notice) <= width, "{width}: {notice:?}");
-        assert!(!notice.contains("[Enter] commit"));
+        assert!(!notice.contains("[Enter] save"));
     }
     let wide = render_recording_frame(
         &meter,
         &RecordingStatus {
             elapsed: Duration::from_secs(30),
             paused: false,
+            microphone: "MacBook Pro Microphone",
             stream_warning: None,
             confirm_discard: true,
             stopping_in_secs: None,
+            then: AfterRecording::Review,
         },
         None,
         RenderEnv::plain(120),
     );
     assert_eq!(
         wide.last().unwrap(),
-        "  ⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it"
+        "  ⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] save it"
     );
 }
 
 #[test]
-fn the_processing_discard_question_fits_the_width_and_names_only_esc() {
+fn processing_names_the_key_that_stops_it_and_asks_before_losing_a_recording() {
     for width in [30, 40, 60, 80, 120] {
-        let notice = render_processing_discard_notice(width, false);
+        assert_eq!(
+            render_processing_keys(false, "discard", width, false),
+            "  [Esc] discard"
+        );
+        let notice = render_processing_keys(true, "discard", width, false);
         assert!(
-            notice.contains("Discard") && notice.contains("yes") && notice.contains("Esc"),
+            notice.contains("Discard") && notice.contains("yes") && notice.contains("[Esc]"),
             "{notice}"
         );
         assert!(display_width(&notice) <= width, "{width}: {notice:?}");
-        assert!(!notice.contains('q'), "q does not cancel here: {notice}");
     }
+    let asked = |width| render_processing_keys(true, "discard", width, false);
     assert_eq!(
-        render_processing_discard_notice(80, false),
+        asked(80),
         "  ⚠ Discard the recording? [y] yes · [Esc] keep it (processing continues)"
     );
     assert_eq!(
-        render_processing_discard_notice(60, false),
+        asked(60),
         "  ⚠ Discard the recording? [y] yes · [Esc] keep it"
     );
-    assert_eq!(
-        render_processing_discard_notice(45, false),
-        "  ⚠ Discard recording? [y] yes · [Esc] no"
-    );
-    assert_eq!(
-        render_processing_discard_notice(40, false),
-        "  ⚠ Discard? [y] yes · [Esc] no"
-    );
-    assert_eq!(
-        render_processing_discard_notice(30, false),
-        "  ⚠ Discard? y yes · Esc no"
-    );
+    assert_eq!(asked(45), "  ⚠ Discard recording? [y] yes · [Esc] no");
+    assert_eq!(asked(40), "  ⚠ Discard? [y] yes · [Esc] no");
+    assert_eq!(asked(30), "  ⚠ Discard? [y] yes, [Esc] no");
+}
+
+/// When the model is away, the question says what happened, that the words are safe and what
+/// helps, and all four answers stay readable in the narrowest window.
+#[test]
+fn a_failed_sorting_keeps_every_answer_in_view_at_any_width() {
+    let words = UnstructuredWords {
+        transcript: "remind me to send the plots to Ana before the meeting on Friday morning",
+        summary: "The language model is not reachable (127.0.0.1:8080)",
+        fix: "Start the language model on this computer. `taskvoice doctor` shows what is missing.",
+        input: CaptureInput::Microphone,
+    };
+    for width in [30, 40, 60, 80, 120] {
+        let frame =
+            render_unstructured_choice_frame(&words, Some("paper"), RenderEnv::plain(width));
+        for row in &frame {
+            assert!(display_width(row) <= width, "{width}: {row:?}");
+        }
+        let text = frame.join("\n");
+        for answer in [
+            "[r] try again",
+            "[Enter] review as one task",
+            "[s] keep for later",
+            "[Esc] discard",
+        ] {
+            assert!(text.contains(answer), "{width} lacks {answer}: {text}");
+        }
+        let flowing = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flowing.contains("Your words are kept."), "{width}: {text}");
+        assert!(flowing.contains("taskvoice doctor"), "{width}: {text}");
+    }
 }
 
 #[test]
@@ -1533,12 +1590,10 @@ fn layout_follows_the_terminal_size() {
     assert_eq!(today_viewport_rows(10), 3);
     assert_eq!(today_viewport_rows(24), 16);
     assert_eq!(today_viewport_rows(50), 42);
-    // Below 50 columns the VU meter is left out and the waveform takes its room.
     assert_eq!(responsive_waveform_width(20), 4);
-    assert_eq!(responsive_waveform_width(30), 4);
-    assert_eq!(responsive_waveform_width(40), 14);
-    assert_eq!(responsive_waveform_width(50), 12);
-    assert_eq!(responsive_waveform_width(60), 22);
+    assert_eq!(responsive_waveform_width(40), 22);
+    assert_eq!(responsive_waveform_width(60), 42);
+    assert_eq!(responsive_waveform_width(200), 48);
 
     // The Today view shows as many tasks as its viewport holds, and fits the terminal.
     let tasks: Vec<TwTask> = (1..=60).map(stale_task).collect();
@@ -1612,7 +1667,7 @@ fn status_line_severity_shows_without_colour() {
 /// On a light background bright yellow, green and cyan are hard to read, and terminals that
 /// draw bold text in the bright colours make every bold accent bright. So accents are never
 /// bold, a warning or question colours only its mark, and a key-hint bar draws its keys in the
-/// default foreground with only the descriptions faint.
+/// default foreground, bold, and what they do in the normal one: faint text is lost on many screens.
 #[test]
 fn accents_are_never_bold_and_sentences_keep_the_default_foreground() {
     for paint in [
@@ -1632,8 +1687,8 @@ fn accents_are_never_bold_and_sentences_keep_the_default_foreground() {
     ];
     assert_eq!(
         render_key_hints(&hints, 80, true),
-        "  \x1b[39m[Enter]\x1b[0m \x1b[2mcommit\x1b[0m\x1b[2m · \x1b[0m\x1b[39m[x]\x1b[0m \
-         \x1b[2mskip\x1b[0m\x1b[2m · \x1b[0m\x1b[39m[Esc/q]\x1b[0m \x1b[2mcancel\x1b[0m"
+        "  \x1b[1;39m[Enter]\x1b[0m \x1b[39mcommit\x1b[0m\x1b[2m · \x1b[0m\x1b[1;39m[x]\x1b[0m \
+         \x1b[39mskip\x1b[0m\x1b[2m · \x1b[0m\x1b[1;39m[Esc/q]\x1b[0m \x1b[39mcancel\x1b[0m"
     );
     assert_eq!(
         render_key_hints(&hints, 80, false),
@@ -1665,6 +1720,16 @@ fn leaving_review_asks_what_becomes_of_the_capture() {
     }
     let at_40 = fit_notice(LeavingReview::KeepsInInbox.question(), 40, false);
     assert!(at_40.contains("inbox"), "{at_40}");
+    // Leaving a meeting's Review saves no tasks, which the question says; the note stays.
+    let note = LeavingReview::KeepsNote.question();
+    let whole = fit_notice(note, 80, false);
+    assert!(
+        whole.contains("Save no tasks? The meeting note stays."),
+        "{whole}"
+    );
+    for width in [30, 40, 80] {
+        assert!(display_width(&fit_notice(note, width, false)) <= width);
+    }
 }
 
 /// Messages break between words; a command in backquotes and a long path stay whole.

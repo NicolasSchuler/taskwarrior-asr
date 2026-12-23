@@ -315,17 +315,14 @@ impl SummaryRun<'_> {
             && !record.progress.pending_retry
             && !record.progress.commit_pending
         {
-            let note = style::dim(
+            let saved = record
+                .committed_task_count
+                .max(record.committed_uuids.len());
+            let note = style::muted(
                 ui.color,
                 &format!(
-                    "  Skipped Taskwarrior commit ({} already committed for this meeting; pass `--recommit` to re-run).",
-                    count_noun(
-                        record
-                            .committed_task_count
-                            .max(record.committed_uuids.len()),
-                        "item",
-                        "items"
-                    )
+                    "  {} already saved from this meeting; `--recommit` saves them again.",
+                    count_noun(saved, "item was", "items were")
                 ),
             );
             guard.without_raw_mode(|| eprintln!("{note}"));
@@ -586,6 +583,7 @@ impl SummaryRun<'_> {
                 audio_stages: record.source != "transcript",
                 extras: crate::application::review::ReviewExtras {
                     header: Some(&header),
+                    leaving: crate::ui::views::LeavingReview::KeepsNote,
                     ..Default::default()
                 },
             },
@@ -610,10 +608,7 @@ impl SummaryRun<'_> {
                 if !mode.json {
                     eprintln!(
                         "{}",
-                        style::dim(
-                            ui.color,
-                            "Skipped Taskwarrior commit (meeting summary Markdown remains saved)."
-                        )
+                        style::muted(ui.color, "No tasks saved. The meeting note stays.")
                     );
                 }
                 Ok(Reviewed::Skipped)

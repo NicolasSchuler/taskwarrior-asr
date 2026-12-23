@@ -35,10 +35,11 @@ pub use answer::{
 };
 pub(crate) use capture::render_meter_row;
 pub use capture::{
-    CaptureInput, RecordingStatus, render_permanent_receipt, render_processing_discard_notice,
-    render_recording_frame, render_structuring_frame, render_transcribing_frame,
-    render_unstructured_choice_frame, responsive_waveform_width,
+    AfterRecording, CaptureInput, RecordingStatus, UnstructuredWords, render_permanent_receipt,
+    render_processing_keys, render_recording_frame, render_structuring_frame,
+    render_transcribing_frame, render_unstructured_choice_frame, responsive_waveform_width,
 };
+pub(crate) use capture::{MicrophoneStatus, pause_hint, render_recording_header};
 pub use help::{HelpGroup, HelpOverlay};
 pub use hints::LeavingReview;
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};

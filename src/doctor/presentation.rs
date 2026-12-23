@@ -41,7 +41,7 @@ pub(crate) fn render_doctor_checks(
             // The ⚠ carries the colour; the sentence stays readable on any background.
             CheckStatus::Warn => style::muted(color, text),
             CheckStatus::Pass | CheckStatus::Skip => style::muted(color, text),
-            _ => style::dim(color, text),
+            _ => style::muted(color, text),
         };
         let detail_width = width.saturating_sub(DOCTOR_DETAIL_COLUMN).max(16);
         let wrapped = wrap_words(&sanitize_display_text(&row.summary), detail_width);

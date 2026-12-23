@@ -1,5 +1,6 @@
 //! `taskvoice ask`: the thinking spinner and the lightly styled Markdown answer.
 
+use super::hints::{ESSENTIAL, KeyHint, render_key_hints};
 use super::text::{Run, display_width, fit_width, flow, spinner_glyph};
 use super::{Progress, RenderEnv};
 use crate::ui::{sanitize_display_text, style};
@@ -30,16 +31,16 @@ pub fn render_thinking_frame(
     let room = width.saturating_sub(2);
     let question = question.map(|question| {
         let text = format!("? {}", sanitize_display_text(question));
-        format!("  {}", style::dim(color, &fit_width(&text, room)))
+        format!("  {}", style::muted(color, &fit_width(&text, room)))
     });
     // Narrow: the scope goes first, then the model name.
-    let querying = format!("Querying {safe_model} · {secs}");
+    let querying = format!("Answering · {safe_model} · {secs}");
     let scope_badge = format!("[{safe_scope}]");
     let status = if display_width(&format!("  · {querying}  {scope_badge}")) <= width {
         format!(
             "  {spin} {}  {}",
             style::muted(color, &querying),
-            style::purple(color, &scope_badge)
+            style::muted(color, &scope_badge)
         )
     } else if display_width(&format!("  · {querying}")) <= width {
         format!("  {spin} {}", style::muted(color, &querying))
@@ -48,11 +49,15 @@ pub fn render_thinking_frame(
             "  {spin} {}",
             style::muted(
                 color,
-                &fit_width(&format!("Querying · {secs}"), room.saturating_sub(2))
+                &fit_width(&format!("Answering · {secs}"), room.saturating_sub(2))
             )
         )
     };
-    question.into_iter().chain([status]).collect()
+    let leave = KeyHint::new("[Esc] leave", ESSENTIAL);
+    question
+        .into_iter()
+        .chain([status, render_key_hints(&[leave], width, color)])
+        .collect()
 }
 
 /// A `taskvoice ask` answer for the terminal: Markdown lightly styled when `color` is set,
@@ -87,7 +92,7 @@ pub fn render_answer_header(scope: &str) -> String {
 pub(crate) fn render_spoken_question(question: &str, env: RenderEnv) -> Vec<String> {
     let text = sanitize_display_text(question.trim());
     let lead = format!("  {} ", style::dim(env.color, "?"));
-    let runs = [Run::words(&text, style::dim).gap(0)];
+    let runs = [Run::words(&text, style::muted).gap(0)];
     flow(&lead, &runs, 4, env.width, env.color)
 }
 

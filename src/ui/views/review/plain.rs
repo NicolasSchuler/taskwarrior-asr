@@ -6,7 +6,7 @@ use chrono::{DateTime, Local};
 use super::card::{ReviewTargetInfo, kind_label, metadata_pills, target_label, title_and_detail};
 use crate::domain::{CommitOptions, StructuredItem};
 
-/// One item as a line of text: `TODO  Send the plots  proj:paper  due:Fri Dec 25 · in 3d  P:H`,
+/// One item as a line of text: `TASK  Send the plots  proj:paper  due:Fri Dec 25 · in 3d  P:H`,
 /// or for a change to an existing task `DONE  #5 Prepare figures  note: ran it again`. Fields that
 /// changed in Review read `old → new` against `original`.
 pub fn plain_item_line(

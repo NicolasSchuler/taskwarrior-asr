@@ -449,7 +449,7 @@ fn select_candidate(
             writeln!(
                 io::stderr().lock(),
                 "{}",
-                style::dim(ui.color, "Cancelled.")
+                style::muted(ui.color, "Cancelled.")
             )?;
             Ok(None)
         }
@@ -491,13 +491,13 @@ fn render_done_candidate(
         meta.push(format!("due:{}", format_due_pill(&due, Local::now())));
     }
     if !meta.is_empty() {
-        head.push_str(&style::dim(color, &format!("  · {}", meta.join(" · "))));
+        head.push_str(&style::muted(color, &format!("  · {}", meta.join(" · "))));
     }
     let mut lines = vec![head];
     if candidate.strength == MatchStrength::Weak {
         lines.push(format!(
             "    {}",
-            style::dim(
+            style::muted(
                 color,
                 &format!(
                     "matched: {} · missing: {}",

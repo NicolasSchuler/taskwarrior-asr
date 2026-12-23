@@ -127,7 +127,7 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, env: RenderEnv) -> V
             let facts = facts(source, full);
             if full {
                 out.extend(row(&lead, &[description], indent.len()));
-                let facts = Run::words(&facts, style::dim).gap(0);
+                let facts = Run::words(&facts, style::muted).gap(0);
                 out.extend(row(&indent, &[facts], indent.len()));
                 for note in &source.annotations {
                     let note = sanitize_display_text(note);
@@ -135,12 +135,12 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, env: RenderEnv) -> V
                     out.extend(row(&format!("{indent}› "), &[note], indent.len() + 2));
                 }
             } else {
-                let facts = Run::pill(&facts, style::dim);
+                let facts = Run::pill(&facts, style::muted);
                 out.extend(row(&lead, &[description, facts], indent.len()));
             }
         }
         if full {
-            out.push(style::dim(
+            out.push(style::muted(
                 color,
                 "Open one in Taskwarrior with `task UUID info`.",
             ));
@@ -176,7 +176,7 @@ pub(crate) fn render_sources(answer: &QaAnswer, full: bool, env: RenderEnv) -> V
             Retrieval::Everything | Retrieval::Keywords => "",
         },
     );
-    out.extend(row("", &[Run::words(&searched, style::dim).gap(0)], 2));
+    out.extend(row("", &[Run::words(&searched, style::muted).gap(0)], 2));
     out
 }
 

@@ -40,7 +40,6 @@ pub(crate) struct LiveProgress {
     pub(crate) chunks_silent: usize,
     pub(crate) chunks_failed: usize,
     pub(crate) in_flight: bool,
-    pub(crate) word_count: usize,
     pub(crate) last_snippet: Option<String>,
     pub(crate) last_error: Option<String>,
     pub(crate) total_asr_ms: u64,
@@ -414,7 +413,6 @@ fn spawn_live_asr(
                         match &reply.result {
                             ChunkResult::Transcribed(reply) => {
                                 p.chunks_transcribed += 1;
-                                p.word_count += reply.text.split_whitespace().count();
                                 p.last_snippet = Some(last_chars(&reply.text, 72));
                                 p.last_error = None;
                             }
@@ -513,12 +511,14 @@ pub(super) fn live_capture_warnings(
     warns
 }
 
-/// Esc or Ctrl-C, the keys that ask before discarding a meeting recording, other than a release.
+/// Esc, q or Ctrl-C, the keys that ask before discarding a meeting recording, other than a release.
 pub(super) fn is_meeting_cancel_key(key: &KeyEvent) -> bool {
     key.kind != KeyEventKind::Release
         && matches!(
             (key.code, key.modifiers),
-            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+            (KeyCode::Esc, _)
+                | (KeyCode::Char('q'), KeyModifiers::NONE)
+                | (KeyCode::Char('c'), KeyModifiers::CONTROL)
         )
 }
 
@@ -529,7 +529,7 @@ pub(super) enum ConfirmDiscardKey {
     Discard,
     /// Enter: finish and save, as without the question.
     Finish,
-    /// `n`, or a separate Esc / Ctrl-C press: close the question and keep recording.
+    /// `n`, or a separate Esc / q / Ctrl-C press: close the question and keep recording.
     Keep,
     /// Anything else, including the cancel key that opened the question still held down: the
     /// question stays open and nothing happens.
@@ -537,7 +537,7 @@ pub(super) enum ConfirmDiscardKey {
 }
 
 /// Decide a key press while the discard question shows, following
-/// [`answer_discard_question`] with Esc and Ctrl-C as the cancel keys
+/// [`answer_discard_question`] with Esc, q and Ctrl-C as the cancel keys
 /// (`since_previous_cancel_key` is the time since the previous one); Enter finishes and saves.
 pub(super) fn confirm_discard_key(
     key: &KeyEvent,
@@ -757,12 +757,10 @@ impl LiveRecording {
                 live_transcribe: screen.live_transcribe,
                 chunks_saved: p.chunks_saved,
                 chunks_transcribed: p.chunks_transcribed,
-                chunks_failed: p.chunks_failed,
-                in_flight: p.in_flight,
-                word_count: p.word_count,
                 bookmark_count: self.bookmarks.len(),
                 last_snippet: p.last_snippet.as_deref(),
                 last_error: p.last_error.as_deref(),
+                microphone: &capture.device_name,
                 stream_warning: stream_warn.as_deref(),
                 disk_writer_behind: capture.handoff_overrun(),
                 system_source: capture.system_audio_source(),
@@ -801,7 +799,7 @@ impl LiveRecording {
             return KeyOutcome::Continue;
         }
 
-        // Recordings of 10 s or more need a second, separate Esc / Ctrl-C to discard.
+        // Recordings of 10 s or more need a second key to discard.
         if self.confirm_discard {
             match confirm_discard_key(key, since_previous_cancel_key) {
                 ConfirmDiscardKey::Discard => {
@@ -849,7 +847,7 @@ impl LiveRecording {
                 self.bookmark_input = Some((active_elapsed.as_secs_f64(), String::new()));
                 self.rendered_static = false;
             }
-            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            _ if is_meeting_cancel_key(key) => {
                 if active_elapsed < Duration::from_secs(10) {
                     return KeyOutcome::Discard;
                 }

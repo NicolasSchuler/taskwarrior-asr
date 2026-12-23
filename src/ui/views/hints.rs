@@ -4,19 +4,25 @@
 use super::text::display_width;
 use crate::ui::style;
 
-/// One entry of a view's key-hint bar.
+/// One entry of a view's key-hint bar, written `[key] what it does`.
 #[derive(Debug, Clone)]
 pub struct KeyHint {
     text: String,
     /// Shorter text used when the bar does not fit.
     short: Option<String>,
-    /// [`ESSENTIAL`] for the hints a bar always keeps (the primary action and cancel); hints
+    /// [`ESSENTIAL`] for the hints a bar always keeps (the primary action and leaving); hints
     /// with larger numbers are shortened and then dropped first.
     priority: u8,
+    /// The `?` hint, which leads to every key the bar leaves out ([`KeyHint::more`]).
+    more: bool,
 }
 
 /// Priority of a hint that is never dropped.
 pub const ESSENTIAL: u8 = 0;
+
+/// The most actions a bar offers at once, besides `?`: more are hard to take in at a glance, so
+/// the least important ones are only in the `?` overlay.
+pub const MAX_ACTIONS: usize = 6;
 
 impl KeyHint {
     pub fn new(text: impl Into<String>, priority: u8) -> Self {
@@ -24,6 +30,15 @@ impl KeyHint {
             text: text.into(),
             short: None,
             priority,
+            more: false,
+        }
+    }
+
+    /// `[?] more`, for a view whose `?` overlay lists every key. It does not count as an action.
+    pub fn more(priority: u8) -> Self {
+        Self {
+            more: true,
+            ..Self::new("[?] more", priority).or_short("[?]")
         }
     }
 
@@ -35,18 +50,18 @@ impl KeyHint {
 
 pub(super) const HINT_INDENT: &str = "  ";
 pub(super) const HINT_SEPARATOR: &str = " · ";
-/// Ends a key-hint bar that had to leave hints out.
+/// Ends a key-hint bar that had to leave hints out and shows no `?`.
 pub(super) const MORE_KEYS: &str = "…";
 
 /// Lay out `hints` (in display order) on one row of at most `width` columns, indented by two.
-/// While the bar is too wide it gives up, in this order: the long form of each non-essential
-/// hint, least important first; each non-essential hint, least important first (ending the bar
-/// with `…`); the long forms of all essential hints at once; and finally the `…`. Essential
-/// hints always stay, so a bar can still be wider than a very narrow `width`. Returns plain
-/// text.
+/// It starts with the [`MAX_ACTIONS`] most important ones. While the bar is too wide it gives
+/// up, in this order: the long form of each non-essential hint, least important first; each
+/// non-essential hint, least important first (ending the bar with `…` unless it shows `?`); the
+/// long forms of all essential hints at once; and finally the `…`. Essential hints always stay,
+/// so a bar can still be wider than a very narrow `width`. Returns plain text.
 pub fn fit_key_hints(hints: &[KeyHint], width: usize) -> String {
     let mut shortened = vec![false; hints.len()];
-    let mut shown = vec![true; hints.len()];
+    let mut shown = most_important(hints);
     let mut marker = true;
     let layout = |shortened: &[bool], shown: &[bool], marker: bool| {
         let mut parts: Vec<&str> = hints
@@ -58,7 +73,11 @@ pub fn fit_key_hints(hints: &[KeyHint], width: usize) -> String {
                 _ => h.text.as_str(),
             })
             .collect();
-        if marker && shown.iter().any(|s| !s) {
+        let shows_more = hints
+            .iter()
+            .zip(shown)
+            .any(|(hint, shown)| hint.more && *shown);
+        if marker && !shows_more && shown.iter().any(|s| !s) {
             parts.push(MORE_KEYS);
         }
         format!("{HINT_INDENT}{}", parts.join(HINT_SEPARATOR))
@@ -104,8 +123,34 @@ pub fn fit_key_hints(hints: &[KeyHint], width: usize) -> String {
     line
 }
 
-/// [`fit_key_hints`] drawn for the terminal: each hint's key (its first word) in the default
-/// foreground, so it stays readable on a light background, and the rest faint.
+/// Which of `hints` a bar offers at all: the [`MAX_ACTIONS`] most important actions (among
+/// equals the earlier one) and `?`.
+fn most_important(hints: &[KeyHint]) -> Vec<bool> {
+    let mut actions: Vec<usize> = (0..hints.len()).filter(|&i| !hints[i].more).collect();
+    actions.sort_by_key(|&i| (hints[i].priority, i));
+    let mut shown: Vec<bool> = hints.iter().map(|hint| hint.more).collect();
+    for &i in actions.iter().take(MAX_ACTIONS) {
+        shown[i] = true;
+    }
+    shown
+}
+
+/// `hints` as one bar where they all fit `width` in full, else one below the other: for a
+/// question whose answers must all stay visible and explained.
+pub fn render_key_choices(hints: &[KeyHint], width: usize, color: bool) -> Vec<String> {
+    let whole: Vec<&str> = hints.iter().map(|hint| hint.text.as_str()).collect();
+    let bar = format!("{HINT_INDENT}{}", whole.join(HINT_SEPARATOR));
+    if display_width(&bar) <= width {
+        return vec![render_key_hints(hints, width, color)];
+    }
+    hints
+        .iter()
+        .map(|hint| render_key_hints(std::slice::from_ref(hint), width, color))
+        .collect()
+}
+
+/// [`fit_key_hints`] drawn for the terminal: each hint's key (its first word) in bold and what it
+/// does in the default foreground, so both stay readable on any background.
 pub fn render_key_hints(hints: &[KeyHint], width: usize, color: bool) -> String {
     let bar = fit_key_hints(hints, width);
     if !color {
@@ -116,9 +161,13 @@ pub fn render_key_hints(hints: &[KeyHint], width: usize, color: bool) -> String 
         .split(HINT_SEPARATOR)
         .map(|part| match part.split_once(' ') {
             Some((key, what)) => {
-                format!("{} {}", style::muted(color, key), style::dim(color, what))
+                format!(
+                    "{} {}",
+                    style::white_bold(color, key),
+                    style::muted(color, what)
+                )
             }
-            None => style::dim(color, part),
+            None => style::muted(color, part),
         })
         .collect();
     format!(
@@ -152,13 +201,15 @@ pub fn fit_notice(variants: &[&str], width: usize, color: bool) -> String {
     }
 }
 
-/// The last variant of every discard question, written like the short key hints so it fits 30
-/// columns.
-pub const SHORTEST_DISCARD_NOTICE: &str = "⚠ Discard? y yes · Esc no";
+/// The last variant of every discard question, which fits 30 columns.
+pub const SHORTEST_DISCARD_NOTICE: &str = "⚠ Discard? [y] yes, [Esc] no";
+
+/// The last variant of the questions about leaving something that stays.
+const SHORTEST_LEAVE_NOTICE: &str = "⚠ Leave? [y] yes, [Esc] no";
 
 /// The question that replaces the recording's key hints after the first cancel key.
 pub(super) const RECORDING_DISCARD_NOTICE: [&str; 5] = [
-    "⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] send it",
+    "⚠ Discard this recording? [y] yes · [Esc] keep recording · [Enter] save it",
     "⚠ Discard this recording? [y] yes · [Esc] keep recording",
     "⚠ Discard recording? [y] yes · [Esc] no",
     "⚠ Discard? [y] yes · [Esc] no",
@@ -175,6 +226,8 @@ pub enum LeavingReview {
     KeepsInInbox,
     /// It waits for `taskvoice retry`, where it came from.
     KeepsSaved,
+    /// The meeting's note is saved already; only its proposed tasks are not.
+    KeepsNote,
 }
 
 impl LeavingReview {
@@ -190,15 +243,29 @@ impl LeavingReview {
             Self::KeepsInInbox => &[
                 "⚠ Leave Review? It stays in the inbox. [y] yes · [Esc] keep reviewing",
                 "⚠ Leave? It stays in the inbox. [y] yes · [Esc] no",
-                "⚠ Leave it in inbox? y yes · Esc no",
-                "⚠ Leave it? y yes · Esc no",
+                "⚠ Leave in inbox? [y] yes · [Esc] no",
+                SHORTEST_LEAVE_NOTICE,
             ],
             Self::KeepsSaved => &[
                 "⚠ Leave Review? The capture stays saved. [y] yes · [Esc] keep reviewing",
                 "⚠ Leave? The capture stays saved. [y] yes · [Esc] no",
-                "⚠ Leave it saved? y yes · Esc no",
-                "⚠ Leave it? y yes · Esc no",
+                "⚠ Leave it saved? [y] yes · [Esc] no",
+                SHORTEST_LEAVE_NOTICE,
             ],
+            Self::KeepsNote => &[
+                "⚠ Save no tasks? The meeting note stays. [y] yes · [Esc] keep reviewing",
+                "⚠ Save no tasks? The note stays. [y] yes · [Esc] no",
+                "⚠ Save no tasks? [y] yes · [Esc] no",
+                SHORTEST_LEAVE_NOTICE,
+            ],
+        }
+    }
+
+    /// What Esc does, for the key bar: `discard` only where something is lost.
+    pub(crate) fn verb(self) -> &'static str {
+        match self {
+            Self::Discards => "discard",
+            Self::KeepsInInbox | Self::KeepsSaved | Self::KeepsNote => "leave",
         }
     }
 }

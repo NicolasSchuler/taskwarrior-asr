@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::hints::{
     ESSENTIAL, KeyHint, PROCESSING_DISCARD_NOTICE, RECORDING_DISCARD_NOTICE, fit_notice,
-    render_key_hints,
+    render_key_choices, render_key_hints,
 };
 use super::stepper::{Paint, Step, StepState, fit_stepper};
 use super::text::{Run, display_width, fit_width, flow, format_mm_ss_t, plain, quote_rows};
@@ -21,7 +21,7 @@ use crate::ui::{sanitize_display_text, style};
 /// Where a capture's words came from, which decides the stepper's first steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureInput {
-    /// Recorded from the microphone: `Rec ▸ Transcribe ▸ …`.
+    /// Recorded from the microphone: `Record ▸ Transcribe ▸ …`.
     Microphone,
     /// An audio file (`record --file`, or a saved recording `retry` runs again):
     /// `File ▸ Transcribe ▸ …`.
@@ -43,147 +43,174 @@ impl From<ProcessingInput> for CaptureInput {
     }
 }
 
-/// The capture stages in the order they run.
+/// The stages after the recording, in the order they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PipelineStage {
-    Recording,
     Transcribing,
     Structuring,
     Review,
 }
 
-/// The capture stepper (`● REC ▸ Transcribe ▸ Structure ▸ Review  [proj:name]`), shrunk to
-/// fit `env.width` as [`fit_stepper`] describes. An audio file starts with `File` instead of
-/// `Rec`; typed input leaves the recording and transcription stages out, and a question has only
-/// its own two.
+/// The first row of a capture's frames: the stage at work among the others
+/// (`✓ Record ▸ ● Transcribe ▸ Sort ▸ Review  [paper]`), shrunk to fit `env.width` as
+/// [`fit_stepper`] describes. Only the stages a capture goes through are listed: an audio file
+/// starts with `File`, typed input with `Sort`, and a question has two of its own.
 pub(super) fn render_header(
     stage: PipelineStage,
     repo_badge: Option<&str>,
-    paused: bool,
     input: CaptureInput,
     env: RenderEnv,
 ) -> String {
-    let step = |own: PipelineStage, label, active, paint| {
-        let state = match stage.cmp(&own) {
-            Ordering::Less => StepState::Upcoming,
-            Ordering::Equal => StepState::Active(paint),
-            Ordering::Greater => StepState::Done,
-        };
-        let label = if matches!(state, StepState::Active(_)) {
-            active
-        } else {
-            label
-        };
-        Step { label, state }
-    };
-    let (rec, rec_paint): (&str, Paint) = if paused {
-        ("❚❚ PAUSED", style::amber)
-    } else {
-        ("● REC", style::red)
-    };
-    let mut steps = Vec::with_capacity(4);
-    let first = match input {
-        CaptureInput::Microphone => Some(step(PipelineStage::Recording, "Rec", rec, rec_paint)),
-        CaptureInput::File => Some(step(
-            PipelineStage::Recording,
-            "File",
-            "● File",
-            style::cyan,
-        )),
+    use PipelineStage::{Review, Structuring, Transcribing};
+    let recorded = match input {
+        CaptureInput::Microphone => Some("Record"),
+        CaptureInput::File => Some("File"),
         CaptureInput::Text | CaptureInput::Question => None,
     };
-    steps.extend(first);
+    let mut steps = Vec::with_capacity(4);
+    steps.extend(recorded.map(|label| Step {
+        label,
+        state: StepState::Done,
+    }));
+    let mut push = |own: PipelineStage, label, active, paint| {
+        steps.push(match stage.cmp(&own) {
+            Ordering::Less => Step {
+                label,
+                state: StepState::Upcoming,
+            },
+            Ordering::Equal => Step {
+                label: active,
+                state: StepState::Active(paint),
+            },
+            Ordering::Greater => Step {
+                label,
+                state: StepState::Done,
+            },
+        });
+    };
     if input != CaptureInput::Text {
-        steps.push(step(
-            PipelineStage::Transcribing,
+        push(
+            Transcribing,
             "Transcribe",
             "● Transcribe",
-            style::cyan,
-        ));
+            style::cyan as Paint,
+        );
     }
     if input == CaptureInput::Question {
-        steps.push(step(
-            PipelineStage::Structuring,
-            "Answer",
-            "● Answer",
-            style::cyan,
-        ));
+        push(Structuring, "Answer", "● Answer", style::cyan);
     } else {
-        steps.push(step(
-            PipelineStage::Structuring,
-            "Structure",
-            "● Structure",
-            style::cyan,
-        ));
-        steps.push(step(
-            PipelineStage::Review,
-            "Review",
-            "● Review",
-            style::green,
-        ));
+        push(Structuring, "Sort", "● Sort", style::cyan);
+        push(Review, "Review", "● Review", style::green);
     }
     fit_stepper(&steps, repo_badge, env.width, env.color)
 }
 
-/// The row added below the transcribing or structuring progress after the first Esc on a long
-/// recording, asking whether to discard it. Fits `width` columns.
-pub fn render_processing_discard_notice(width: usize, color: bool) -> String {
-    fit_notice(&PROCESSING_DISCARD_NOTICE, width, color)
+/// The first row while the microphone records: that it does (`● Recording`, or `❚❚ Paused`),
+/// without the stages that follow, so nothing competes with the level and the timer.
+pub(crate) fn render_recording_header(
+    recording: &str,
+    repo_badge: Option<&str>,
+    paused: bool,
+    env: RenderEnv,
+) -> String {
+    let active = format!("● {recording}");
+    let (label, paint): (&str, Paint) = if paused {
+        ("❚❚ Paused", style::amber)
+    } else {
+        (&active, style::red)
+    };
+    let steps = [Step {
+        label,
+        state: StepState::Active(paint),
+    }];
+    fit_stepper(&steps, repo_badge, env.width, env.color)
 }
 
-/// Below this many columns the recording row leaves the VU meter out and gives its room to the
-/// waveform.
-const VU_MIN_WIDTH: usize = 50;
+/// The row below the transcribing or structuring progress: how to stop, or after the first Esc
+/// on a long recording (`asking`), whether to discard it. `verb` names what Esc does with the
+/// capture. Fits `width` columns.
+pub fn render_processing_keys(asking: bool, verb: &str, width: usize, color: bool) -> String {
+    if asking {
+        return fit_notice(&PROCESSING_DISCARD_NOTICE, width, color);
+    }
+    let hint = KeyHint::new(format!("[Esc] {verb}"), ESSENTIAL);
+    render_key_hints(&[hint], width, color)
+}
 
 /// How many waveform bars the recording row has room for in `term_cols` columns, next to the
-/// timer and a short microphone warning (and the VU meter from 50 columns).
+/// timer.
 pub fn responsive_waveform_width(term_cols: usize) -> usize {
-    if term_cols >= VU_MIN_WIDTH {
-        term_cols.saturating_sub(38).clamp(12, 36)
-    } else {
-        term_cols.saturating_sub(26).max(4)
-    }
+    term_cols.saturating_sub(18).clamp(4, 48)
 }
 
-/// The meter rows of the recording frames: waveform, VU meter (from 50 columns), `timer` and a
-/// short "quiet mic?" hint, then a microphone error on a row of its own (cut to `env.width`),
-/// so it never wraps onto the waveform.
+/// The rows every recording screen shares: the level and `timer`, then at most one row about the
+/// microphone, an error it reported or, when nothing is heard, which one is listening.
 pub(crate) fn render_meter_row(
     meter: &WaveformMeter,
     timer: &str,
     paused: bool,
-    stream_warning: Option<&str>,
+    microphone: MicrophoneStatus<'_>,
     env: RenderEnv,
 ) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
-    let mut row = format!("  {}", meter.render_bars(color, paused));
-    if width >= VU_MIN_WIDTH {
-        row.push_str("  ");
-        row.push_str(&meter.render_vu(color, paused));
-    }
-    row.push_str("  ");
-    row.push_str(&if paused {
+    let timer = if paused {
         style::amber(color, timer)
     } else {
         style::white_bold(color, timer)
-    });
-    if stream_warning.is_none() && meter.is_quiet_warning() && !paused {
-        let room = width.saturating_sub(display_width(&row) + 2);
-        if room > 0 {
-            row.push_str("  ");
-            row.push_str(&style::amber(color, &fit_width("quiet mic?", room)));
+    };
+    let mut rows = vec![format!("  {}  {timer}", meter.render_bars(color, paused))];
+    let name = sanitize_display_text(microphone.name);
+    let (paint, text): (Paint, String) = if let Some(err) = microphone.error {
+        (style::red, format!("mic: {}", sanitize_display_text(err)))
+    } else if meter.is_quiet_warning() && !paused {
+        (
+            style::amber,
+            format!("No sound from {name}. Choose another: taskvoice config edit"),
+        )
+    } else {
+        return rows;
+    };
+    let short = format!("No sound from {name}");
+    let room = width.saturating_sub(4);
+    let text = if microphone.error.is_none() && display_width(&text) > room {
+        fit_width(&short, room)
+    } else {
+        fit_width(&text, room)
+    };
+    rows.push(format!(
+        "  {} {}",
+        paint(color, "⚠"),
+        style::muted(color, &text)
+    ));
+    rows
+}
+
+/// The microphone a recording screen listens to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MicrophoneStatus<'a> {
+    pub(crate) name: &'a str,
+    /// The problem its stream reported.
+    pub(crate) error: Option<&'a str>,
+}
+
+/// What Enter leads to once the recording ends, which names the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterRecording {
+    Review,
+    /// `--yes`: saved without Review.
+    Save,
+    /// A spoken question.
+    Answer,
+}
+
+impl AfterRecording {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Save => "save",
+            Self::Answer => "ask",
         }
     }
-    let mut rows = vec![row];
-    if let Some(err) = stream_warning {
-        let text = format!("mic: {}", sanitize_display_text(err));
-        rows.push(format!(
-            "  {} {}",
-            style::red(color, "⚠"),
-            style::red(color, &fit_width(&text, width.saturating_sub(4)))
-        ));
-    }
-    rows
 }
 
 /// What the recording frame shows besides the meter.
@@ -191,6 +218,8 @@ pub(crate) fn render_meter_row(
 pub struct RecordingStatus<'a> {
     pub elapsed: Duration,
     pub paused: bool,
+    /// The name of the microphone in use.
+    pub microphone: &'a str,
     /// The microphone stream reported a problem.
     pub stream_warning: Option<&'a str>,
     /// The first cancel key was pressed: the key hints ask whether to discard the recording.
@@ -198,10 +227,12 @@ pub struct RecordingStatus<'a> {
     /// Quiet after speech with `audio.stop_after_silence_secs` set: the recording stops in this
     /// many seconds unless speech resumes. Replaces the key hints.
     pub stopping_in_secs: Option<u64>,
+    pub then: AfterRecording,
 }
 
-/// Recording frame with live waveform, VU meter, timer, quiet-mic warning, and key hints (or,
-/// after a first cancel key, the notice asking for a second press). Fits `env.width` columns.
+/// Recording frame: that it records, the live level, the timer, a microphone problem, and the
+/// keys (or, after a first cancel key, the question whether to discard the recording). Fits
+/// `env.width` columns.
 pub fn render_recording_frame(
     meter: &WaveformMeter,
     status: &RecordingStatus<'_>,
@@ -211,25 +242,37 @@ pub fn render_recording_frame(
     let RecordingStatus {
         elapsed,
         paused,
+        microphone,
         stream_warning,
         confirm_discard,
         stopping_in_secs,
+        then,
     } = *status;
     let RenderEnv { width, color, .. } = env;
-    let header = render_header(
-        PipelineStage::Recording,
+    let mut rows = vec![render_recording_header(
+        "Recording",
         repo_badge,
         paused,
-        CaptureInput::Microphone,
         env,
-    );
-    let meter_rows = render_meter_row(meter, &format_mm_ss_t(elapsed), paused, stream_warning, env);
+    )];
+    let microphone = MicrophoneStatus {
+        name: microphone,
+        error: stream_warning,
+    };
+    rows.extend(render_meter_row(
+        meter,
+        &format_mm_ss_t(elapsed),
+        paused,
+        microphone,
+        env,
+    ));
 
-    let hints = if confirm_discard {
+    rows.push(if confirm_discard {
         fit_notice(&RECORDING_DISCARD_NOTICE, width, color)
     } else if let Some(secs) = stopping_in_secs.filter(|_| !paused) {
+        let now = then.verb();
         let notices = [
-            format!("Stopping in {secs}s · speak to keep recording · Enter send now"),
+            format!("Stopping in {secs}s · speak to keep recording · [Enter] {now} now"),
             format!("Stopping in {secs}s · speak to keep recording"),
             format!("Stopping in {secs}s · speak to continue"),
             format!("Stopping in {secs}s"),
@@ -237,23 +280,30 @@ pub fn render_recording_frame(
         let notices: Vec<&str> = notices.iter().map(String::as_str).collect();
         fit_notice(&notices, width, color)
     } else {
-        let pause = if paused {
-            "Space resume"
-        } else {
-            "Space pause"
-        };
         let hints = [
-            KeyHint::new("Enter send", ESSENTIAL),
-            KeyHint::new(pause, 1),
-            KeyHint::new("Esc/q cancel", ESSENTIAL).or_short("Esc cancel"),
+            // `next` still says that Review follows where `review` does not fit.
+            KeyHint::new(format!("[Enter] {}", then.verb()), ESSENTIAL).or_short(match then {
+                AfterRecording::Review => "[Enter] next".to_string(),
+                other => format!("[Enter] {}", other.verb()),
+            }),
+            pause_hint(paused),
+            KeyHint::new("[Esc] discard", ESSENTIAL),
         ];
         render_key_hints(&hints, width, color)
-    };
-
-    let mut rows = vec![header];
-    rows.extend(meter_rows);
-    rows.push(hints);
+    });
     rows
+}
+
+/// `[Space] pause`, or `resume` while a recording is paused.
+pub(crate) fn pause_hint(paused: bool) -> KeyHint {
+    KeyHint::new(
+        if paused {
+            "[Space] resume"
+        } else {
+            "[Space] pause"
+        },
+        1,
+    )
 }
 
 /// Transcription progress frame (`⠋ Transcribing · whisper-large-v3 · 0.4s`) for a recording or
@@ -264,11 +314,11 @@ pub fn render_transcribing_frame(
     input: CaptureInput,
     env: RenderEnv,
 ) -> Vec<String> {
-    let header = render_header(PipelineStage::Transcribing, repo_badge, false, input, env);
+    let header = render_header(PipelineStage::Transcribing, repo_badge, input, env);
     vec![header, progress.row("Transcribing", env)]
 }
 
-/// Structuring progress frame: the transcript (at most two rows, dimmed) above the spinner.
+/// Structuring progress frame: the transcript (at most two rows) above the spinner.
 /// `input` decides the header's first steps.
 pub fn render_structuring_frame(
     progress: Progress<'_>,
@@ -278,48 +328,71 @@ pub fn render_structuring_frame(
     env: RenderEnv,
 ) -> Vec<String> {
     let color = env.color;
-    let header = render_header(PipelineStage::Structuring, repo_badge, false, input, env);
+    let header = render_header(PipelineStage::Structuring, repo_badge, input, env);
     let safe_raw = sanitize_display_text(transcript.trim());
     let mut rows = vec![header];
     rows.extend(quote_rows(&safe_raw, 2, env.width, color));
-    rows.push(progress.row("Structuring", env));
+    rows.push(progress.row("Sorting into tasks", env));
     rows
 }
 
-/// The question asked when the language model could not structure a capture: the transcript (at
-/// most two rows, dimmed), why (`summary`, such as `LLM unreachable (host)`), and the three
-/// answers: Review the words as one task, save them for `taskvoice retry`, or discard them.
+/// Words the language model could not sort into tasks, for the question what to do with them.
+#[derive(Debug, Clone, Copy)]
+pub struct UnstructuredWords<'a> {
+    pub transcript: &'a str,
+    /// What went wrong, such as `The language model is not reachable (host)`.
+    pub summary: &'a str,
+    /// What usually fixes it.
+    pub fix: &'a str,
+    pub input: CaptureInput,
+}
+
+/// The question asked when the language model could not sort a capture into tasks: the
+/// transcript (at most two rows), what went wrong, that the words are safe, what fixes it, and
+/// the answers, all of them at any width.
 pub fn render_unstructured_choice_frame(
-    summary: &str,
-    transcript: &str,
+    words: &UnstructuredWords<'_>,
     repo_badge: Option<&str>,
-    input: CaptureInput,
     env: RenderEnv,
 ) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
-    let header = render_header(PipelineStage::Structuring, repo_badge, false, input, env);
-    let mut rows = vec![header];
-    rows.extend(quote_rows(
-        &sanitize_display_text(transcript.trim()),
-        2,
+    let mut rows = vec![render_header(
+        PipelineStage::Structuring,
+        repo_badge,
+        words.input,
+        env,
+    )];
+    let transcript = sanitize_display_text(words.transcript.trim());
+    rows.extend(quote_rows(&transcript, 2, width, color));
+    let why = format!(
+        "{}. Your words are kept.",
+        sanitize_display_text(words.summary)
+    );
+    let runs = [Run::words(&why, style::muted).gap(0)];
+    rows.extend(flow(
+        &format!("  {} ", style::amber(color, "⚠")),
+        &runs,
+        4,
         width,
         color,
     ));
-    let why = format!(
-        "{}: your words are not structured",
-        sanitize_display_text(summary)
-    );
-    rows.push(format!(
-        "  {} {}",
-        style::amber(color, "⚠"),
-        fit_width(&why, width.saturating_sub(4))
+    let fix = sanitize_display_text(words.fix);
+    let runs = [Run::words(&fix, style::muted).gap(0)];
+    rows.extend(flow(
+        &format!("    {} ", style::dim(color, "↳")),
+        &runs,
+        6,
+        width,
+        color,
     ));
+    rows.push(String::new());
     let hints = [
-        KeyHint::new("Enter review as one task", ESSENTIAL).or_short("Enter review"),
-        KeyHint::new("s save for later", ESSENTIAL).or_short("s save"),
-        KeyHint::new("Esc discard", ESSENTIAL),
+        KeyHint::new("[r] try again", ESSENTIAL),
+        KeyHint::new("[Enter] review as one task", ESSENTIAL),
+        KeyHint::new("[s] keep for later", ESSENTIAL),
+        KeyHint::new("[Esc] discard", ESSENTIAL),
     ];
-    rows.push(render_key_hints(&hints, width, color));
+    rows.extend(render_key_choices(&hints, width, color));
     rows
 }
 
@@ -397,9 +470,9 @@ pub fn render_permanent_receipt(
     match (undo, perf_badge.filter(|s| !s.trim().is_empty())) {
         (true, Some(badge)) => out.push(format!(
             "{}{badge}",
-            style::dim(color, "  undo: taskvoice undo · ")
+            style::muted(color, "  undo: taskvoice undo · ")
         )),
-        (true, None) => out.push(style::dim(color, "  undo: taskvoice undo")),
+        (true, None) => out.push(style::muted(color, "  undo: taskvoice undo")),
         (false, Some(badge)) => out.push(format!("  {badge}")),
         (false, None) => {}
     }

@@ -258,7 +258,7 @@ pub(crate) fn run_tour(
         )
         .context("could not create the practice tasks")?;
     eprintln!(
-        "  Suppose you just said the words below about your practice tasks,\n  #1 {} and #2 {}.\n  Review shows what taskvoice proposes: Enter commits it all to your\n  practice tasks, and the keys at the bottom skip or edit an item first.\n",
+        "  Suppose you just said the words below about your practice tasks,\n  #1 {} and #2 {}.\n  Review shows what taskvoice proposes: Enter saves it all to your\n  practice tasks, and the keys at the bottom skip or edit an item first.\n",
         style::bold(ui.color, "Fix the tokenizer test"),
         style::bold(ui.color, "Write the related-work section"),
     );
@@ -273,7 +273,7 @@ pub(crate) fn run_tour(
         } else if !termination_requested() {
             eprintln!(
                 "  {}",
-                style::dim(
+                style::muted(
                     ui.color,
                     "Kept. Outside the tour, `taskvoice undo` takes back the newest change."
                 )
@@ -308,11 +308,11 @@ fn say_hello(dir: &Path, ui: UiContext) {
         "{} {}\n  Your own tasks and settings stay untouched, and nothing is sent anywhere.\n  {}\n  {}\n",
         style::cyan(ui.color, "◆"),
         style::bold(ui.color, "taskvoice try · a tour with practice tasks"),
-        style::dim(
+        style::muted(
             ui.color,
             "The practice tasks are kept in a folder that is deleted when the tour ends:"
         ),
-        style::dim(ui.color, &dir.display().to_string()),
+        style::muted(ui.color, &dir.display().to_string()),
     );
 }
 

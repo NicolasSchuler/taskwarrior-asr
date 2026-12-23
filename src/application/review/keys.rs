@@ -10,14 +10,17 @@ pub(crate) enum ReviewKey {
     Commit,
     SelectPrevious,
     SelectNext,
-    /// Space, or `x` as before: skip the selected card, or bring it back.
+    /// `g` or Home.
+    SelectFirst,
+    /// `G` or End.
+    SelectLast,
+    /// Space: skip the selected card, or bring it back.
     ToggleSkip,
-    /// Tab: open the selected card's fields in place.
+    /// `e` or Tab: open the selected card's fields in place.
     EditFields,
     /// `a`: merge a new item into the open task it looks like, or keep it separate.
     Merge,
     ToggleType,
-    ToggleGlobal,
     CyclePriority,
     /// `u`: undo the last change made in Review.
     Undo,
@@ -29,6 +32,7 @@ pub(crate) enum ReviewKey {
     ToggleCommands,
     /// `d`, which showed the commands before they moved to `c` (`d` is done elsewhere).
     CommandsMoved,
+    /// `E`: open every item in the editor.
     Edit,
     ReRecord,
     /// `?`: show every key in an overlay until the next key press.
@@ -72,18 +76,19 @@ pub(crate) fn review_key(
         KeyCode::Enter if press => ReviewKey::Commit,
         KeyCode::Up | KeyCode::Char('k') if nav && multi => ReviewKey::SelectPrevious,
         KeyCode::Down | KeyCode::Char('j') if nav && multi => ReviewKey::SelectNext,
-        KeyCode::Char('x' | 'X' | ' ') if press && multi => ReviewKey::ToggleSkip,
-        KeyCode::Tab if press => ReviewKey::EditFields,
+        KeyCode::Char('g') | KeyCode::Home if press && multi => ReviewKey::SelectFirst,
+        KeyCode::Char('G') | KeyCode::End if press && multi => ReviewKey::SelectLast,
+        KeyCode::Char(' ') if press && multi => ReviewKey::ToggleSkip,
+        KeyCode::Tab | KeyCode::Char('e') if press => ReviewKey::EditFields,
         KeyCode::Char('a' | 'A') if press => ReviewKey::Merge,
         KeyCode::Char('t' | 'T') if press => ReviewKey::ToggleType,
-        KeyCode::Char('g' | 'G') if press => ReviewKey::ToggleGlobal,
         KeyCode::Char('p' | 'P') if press => ReviewKey::CyclePriority,
         KeyCode::Char('u' | 'U') if press => ReviewKey::Undo,
         KeyCode::Char('m' | 'M') if press => ReviewKey::RememberSpelling,
         KeyCode::Char('v' | 'V') if press => ReviewKey::ShowTranscript,
         KeyCode::Char('c' | 'C') if press => ReviewKey::ToggleCommands,
         KeyCode::Char('d' | 'D') if press => ReviewKey::CommandsMoved,
-        KeyCode::Char('e' | 'E') if press => ReviewKey::Edit,
+        KeyCode::Char('E') if press => ReviewKey::Edit,
         KeyCode::Char('r' | 'R') if press && allow_rerecord => ReviewKey::ReRecord,
         KeyCode::Char('?') if press => ReviewKey::Help,
         _ => ReviewKey::Nothing,

@@ -683,7 +683,7 @@ fn yes_text_with_an_unreachable_model_keeps_the_words_for_retry_and_fails() {
     assert!(stderr.contains("taskvoice retry"), "{stderr}");
     assert!(stderr.contains("--allow-fallback"), "{stderr}");
     assert!(
-        stderr.contains("hint: start your local ASR/LLM server"),
+        stderr.contains("hint: Start the language model on this computer."),
         "the connection hint must stay: {stderr}"
     );
 }
@@ -741,7 +741,7 @@ async fn yes_text_with_a_rejected_key_or_unusable_output_keeps_the_words_and_say
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("hint: check your API key"), "{stderr}");
+    assert!(stderr.contains("hint: Check the API key"), "{stderr}");
     assert!(env.export().is_empty());
     assert_eq!(only_saved_transcript(&env).2["stage"], "llm");
 
@@ -758,7 +758,7 @@ async fn yes_text_with_a_rejected_key_or_unusable_output_keeps_the_words_and_say
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("unusable"), "{stderr}");
+    assert!(stderr.contains("could not be used"), "{stderr}");
     assert!(stderr.contains("taskvoice retry"), "{stderr}");
     assert_eq!(babbling.received_requests().await.unwrap().len(), 2);
     assert!(env.export().is_empty());
@@ -919,7 +919,7 @@ fn yes_meeting_with_an_unreachable_model_saves_the_notes_and_fails() {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("taskvoice meeting reprocess"), "{stderr}");
     assert!(
-        stderr.contains("hint: start your local ASR/LLM server"),
+        stderr.contains("hint: Start the language model on this computer."),
         "{stderr}"
     );
     assert!(env.export().is_empty());

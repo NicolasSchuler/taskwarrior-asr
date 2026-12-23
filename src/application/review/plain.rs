@@ -1,10 +1,9 @@
 //! Review as lines of text (`--plain`, or `ui.plain`, on a terminal): the items with the same
-//! labels and dates as the cards, what a commit saves, then `Commit? [Y/n/e]` on stderr. Enter
-//! commits everything as it always did; `e` walks through the items one by one (keep, skip or
+//! labels and dates as the cards, what would be saved, then `Save 3 items? [Y/n/e]` on stderr.
+//! Enter saves everything; `e` walks through the items one by one (keep, skip or
 //! change each field), then asks again.
 
 use super::cards::{ReviewCard, canonical};
-use super::fallback::fallback_fix;
 use super::fields::{field_hint, field_input};
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
 use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
@@ -13,7 +12,7 @@ use crate::domain::{CommitOptions, ItemKind, StructuredItem};
 use crate::planning::plan_batch;
 use crate::ui::input::read_prompt_line;
 use crate::ui::views::{CardField, plain_item_line};
-use crate::ui::{count_noun, sanitize_display_text};
+use crate::ui::{count_noun, sanitize_display_text, wrap_for_stderr};
 use chrono::{DateTime, Local};
 use std::io::{self, Write};
 
@@ -51,12 +50,8 @@ pub(super) fn confirm_plain_commit(
     if let Some(w) = request.combined_warning {
         eprintln!("warning: {}", sanitize_display_text(w));
     }
-    if let Some(fix) = request
-        .extras
-        .fallback
-        .and_then(|error| fallback_fix(error, &request.cfg.llm))
-    {
-        eprintln!("  {fix}");
+    if let Some(fix) = request.fallback_advice() {
+        eprintln!("  {}", wrap_for_stderr(&fix, 2));
     }
     if let Some(source) = request.extras.proposed_from {
         eprintln!("Proposed from: {}", sanitize_display_text(source));
@@ -84,7 +79,6 @@ pub(super) fn confirm_plain_commit(
             eprintln!("All items are skipped: answer e to bring one back, or n to leave.");
         } else {
             let saving = Saving {
-                total: cards.len(),
                 kept: kept.len(),
                 transcript: TranscriptFate::of(
                     &plan,
@@ -94,18 +88,19 @@ pub(super) fn confirm_plain_commit(
                 ),
                 clipboard: ClipboardFate::of(&plan, request.extras.clipboard),
             };
-            eprintln!("{}", saving.line());
+            if let Some(line) = saving.line() {
+                eprintln!("{line}");
+            }
         }
-        let commit = match ask("Commit? [Y/n/e]: ")? {
-            Answer::Default => true,
-            Answer::Text(text) if is_one_of(&text, &["y", "yes"]) => true,
-            Answer::Text(text) if is_one_of(&text, &["e", "edit"]) => {
+        let commit = match ask_to_save(kept.len())? {
+            SaveAnswer::Save => true,
+            SaveAnswer::GoThrough => {
                 if !walk(&mut cards, &opts, request)? {
                     return Ok(ReviewDecision::Cancel);
                 }
                 false
             }
-            Answer::Text(_) | Answer::Closed => return Ok(ReviewDecision::Cancel),
+            SaveAnswer::Leave => return Ok(ReviewDecision::Cancel),
         };
         if commit && !kept.is_empty() {
             return Ok(ReviewDecision::Commit {
@@ -113,6 +108,37 @@ pub(super) fn confirm_plain_commit(
                 transcript: plan.options.raw_transcript,
                 review: CaptureReview::Confirmed,
             });
+        }
+    }
+}
+
+/// The answer to the question whether to save the items.
+enum SaveAnswer {
+    Save,
+    /// Keep, skip or change each item, then ask again.
+    GoThrough,
+    Leave,
+}
+
+/// `Save 3 items? [Y/n/e]`, saying what each answer does; anything else is asked again, since a
+/// slip must not throw the words away.
+fn ask_to_save(kept: usize) -> anyhow::Result<SaveAnswer> {
+    let prompt = format!(
+        "Save {}? [Y/n/e] (y = yes, n = save nothing, e = go through them): ",
+        count_noun(kept, "item", "items")
+    );
+    loop {
+        match ask(&prompt)? {
+            Answer::Default => return Ok(SaveAnswer::Save),
+            Answer::Closed => return Ok(SaveAnswer::Leave),
+            Answer::Text(text) if is_one_of(&text, &["y", "yes"]) => return Ok(SaveAnswer::Save),
+            Answer::Text(text) if is_one_of(&text, &["n", "no", "q"]) => {
+                return Ok(SaveAnswer::Leave);
+            }
+            Answer::Text(text) if is_one_of(&text, &["e", "edit"]) => {
+                return Ok(SaveAnswer::GoThrough);
+            }
+            Answer::Text(_) => eprintln!("Answer y, n or e."),
         }
     }
 }
@@ -159,7 +185,7 @@ fn walk(
         let line = plain_item_line(&card.item, card.target.as_ref(), None, opts, now);
         eprintln!("{}/{total} {line}", at + 1);
         loop {
-            let answer = match ask("Keep? [Y/n/e]: ")? {
+            let answer = match ask("Keep it? [Y/n/e] (n = skip it, e = change it): ")? {
                 Answer::Closed => return Ok(false),
                 Answer::Default => "y".to_string(),
                 Answer::Text(text) => text.to_ascii_lowercase(),

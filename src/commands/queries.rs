@@ -466,7 +466,7 @@ pub fn run_status_flow(
             parts.push(style::amber(ui.stdout_color, &format!("{stale} stale")));
         }
         if waiting > 0 {
-            parts.push(style::dim(ui.stdout_color, &format!("{waiting} waiting")));
+            parts.push(style::muted(ui.stdout_color, &format!("{waiting} waiting")));
         }
         if failed_captures > 0 {
             parts.push(style::amber(

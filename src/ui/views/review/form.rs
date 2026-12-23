@@ -167,7 +167,7 @@ pub(super) fn form_rows(
                 let runs = [Run::words(error, style::muted).gap(0)];
                 rows.extend(flow(&lead, &runs, indent + 2, width, color));
             } else if !form.hint.is_empty() {
-                let runs = [Run::words(&form.hint, style::dim).gap(0)];
+                let runs = [Run::words(&form.hint, style::muted).gap(0)];
                 rows.extend(flow(&" ".repeat(indent), &runs, indent, width, color));
             }
             fields.push(start..rows.len());
@@ -190,11 +190,11 @@ pub(super) fn form_rows(
 /// The key bar while a field is open.
 pub(super) fn form_key_bar(width: usize, color: bool) -> String {
     let hints = [
-        KeyHint::new("[Enter] save", ESSENTIAL).or_short("Enter save"),
+        KeyHint::new("[Enter] apply", ESSENTIAL),
         KeyHint::new("[Tab/↓] next field", 1).or_short("[Tab] next"),
         KeyHint::new("[⇧Tab/↑] previous", 3),
         KeyHint::new("[Ctrl+U] clear", 2),
-        KeyHint::new("[Esc] cancel", ESSENTIAL).or_short("Esc cancel"),
+        KeyHint::new("[Esc] back", ESSENTIAL),
     ];
     render_key_hints(&hints, width, color)
 }

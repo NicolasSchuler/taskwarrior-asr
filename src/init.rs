@@ -233,7 +233,7 @@ pub async fn run_init_with(
     writeln!(
         p.out,
         "  {}\n",
-        style::dim(color, &format!("Config path: {}", config_path.display()))
+        style::muted(color, &format!("Config path: {}", config_path.display()))
     )?;
 
     if existing_file {
@@ -251,7 +251,7 @@ pub async fn run_init_with(
     let taskwarrior_needs_setup = report_taskwarrior(p, &env.taskwarrior)?;
     p.say(
         "Enter keeps the value in [brackets] · Esc goes back · Ctrl+C cancels without saving",
-        style::dim,
+        style::muted,
     )?;
 
     let configured = PerServer {
@@ -361,7 +361,7 @@ fn next_steps(p: &mut Prompter<'_>, env: &InitEnvironment, mode: Mode) -> io::Re
             writeln!(
                 p.out,
                 "   {}",
-                style::dim(
+                style::muted(
                     color,
                     "(or codex, gemini, cursor, vscode, zed, claude-desktop, agy)"
                 )
@@ -378,7 +378,7 @@ fn next_steps(p: &mut Prompter<'_>, env: &InitEnvironment, mode: Mode) -> io::Re
     }
     p.say(
         "More: `taskvoice install shell`, `install hotkey`, `install kitty`, `install tmux`.",
-        style::dim,
+        style::muted,
     )
 }
 
@@ -447,7 +447,7 @@ impl Wizard<'_, '_> {
     }
 
     fn note(&mut self, text: &str) -> io::Result<()> {
-        self.p.say(text, style::dim)
+        self.p.say(text, style::muted)
     }
 
     fn taskwarrior(&mut self) -> io::Result<Nav> {
@@ -1078,7 +1078,7 @@ fn report_taskwarrior(p: &mut Prompter<'_>, tw: &TaskwarriorClient) -> io::Resul
                 Ok(()) => {
                     p.say(
                         &format!("Taskwarrior: task {version}{at} (ready)"),
-                        style::dim,
+                        style::muted,
                     )?;
                     return Ok(false);
                 }
@@ -1242,7 +1242,7 @@ fn ask_auth(
         &format!(
             "Key: the name of an environment variable that holds it, or the key itself (not shown as you type). {blank}; 'none' removes it."
         ),
-        style::dim,
+        style::muted,
     )?;
     let Some(answer) = p.ask_secret("   API key", &default)? else {
         return Ok(None);
@@ -1294,7 +1294,7 @@ fn describe_auth(
     } else {
         return Ok(());
     };
-    writeln!(p.out, "   {}", style::dim(p.color, &note))
+    writeln!(p.out, "   {}", style::muted(p.color, &note))
 }
 
 #[cfg(test)]

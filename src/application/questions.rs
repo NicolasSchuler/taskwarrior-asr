@@ -24,7 +24,8 @@ use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::{ProcessingCancel, ProcessingInput, poll_cancel_key};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    Progress, RenderEnv, render_markdown_answer, render_spoken_question, render_thinking_frame,
+    AfterRecording, Progress, RenderEnv, render_markdown_answer, render_spoken_question,
+    render_thinking_frame,
 };
 use crate::ui::{TerminalGuard, sanitize_display_text, style};
 use presentation::{AnswerLines, render_sources};
@@ -114,7 +115,7 @@ impl Ask<'_> {
         let _ = self.renderer.clear();
         self.guard.restore();
         if !self.output.mode.json {
-            eprintln!("{}", style::dim(self.output.ui.color, note));
+            eprintln!("{}", style::muted(self.output.ui.color, note));
         }
     }
 
@@ -179,7 +180,15 @@ impl Ask<'_> {
             let ui = self.output.ui;
             // Blocking loop: `block_in_place` keeps other runtime tasks running.
             let out = tokio::task::block_in_place(|| {
-                capture_microphone_loop(&mut self.renderer, capture, &mut level_rx, &ctx, ui, None)
+                capture_microphone_loop(
+                    &mut self.renderer,
+                    capture,
+                    &mut level_rx,
+                    &ctx,
+                    ui,
+                    AfterRecording::Answer,
+                    None,
+                )
             })?;
             (ctx, out, Some(device_name), warming)
         };

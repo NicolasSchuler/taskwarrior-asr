@@ -199,7 +199,7 @@ pub(super) fn run_meeting_share(
         if answer != "y" && answer != "yes" {
             eprintln!(
                 "{}",
-                style::dim(ui.color, "Cancelled. Nothing was written.")
+                style::muted(ui.color, "Cancelled. Nothing was written.")
             );
             return Ok(());
         }
@@ -295,7 +295,7 @@ pub(super) fn run_meeting_delete(
         let answer = crate::ui::input::read_prompt_line()?;
         let trimmed = answer.trim().to_ascii_lowercase();
         if trimmed != "y" && trimmed != "yes" {
-            eprintln!("{}", style::dim(ui.color, "Cancelled."));
+            eprintln!("{}", style::muted(ui.color, "Cancelled."));
             return Ok(());
         }
     }

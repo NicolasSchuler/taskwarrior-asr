@@ -302,7 +302,7 @@ fn review_in_editor(env: &IsolatedEnv, replacement: &str) -> (Terminal, std::pat
     .unwrap();
     let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
     term.wait_until("Draft two");
-    term.master().write_all(b"e").unwrap();
+    term.master().write_all(b"E").unwrap();
     (term, path)
 }
 
@@ -317,7 +317,7 @@ fn review_commits_only_the_selected_edited_items_and_removes_the_draft() {
         r#"{"items":[{"kind":"todo","description":"Edited first"},{"kind":"todo","description":"Edited second"}]}"#,
     );
     term.wait_until("Edited second");
-    term.master().write_all(b"jx\r").unwrap();
+    term.master().write_all(b"j \r").unwrap();
     assert!(term.wait_exit().success());
     let tasks = env.export();
     assert_eq!(tasks.len(), 1);
@@ -384,7 +384,7 @@ cat new > "$1"
         r#"{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"}"#,
         "Draft two",
     );
-    term.master().write_all(b"e").unwrap();
+    term.master().write_all(b"E").unwrap();
     let refused = term.wait_until_all(&["open your draft again", "Draft two"]);
     let kept: Vec<_> = std::fs::read_dir(env.state_dir.join("tmp"))
         .unwrap()
@@ -406,13 +406,12 @@ cat new > "$1"
 
     // Skip the first card, then open the draft again: it holds the first edit, not the skip.
     term.master().write_all(b" ").unwrap();
-    term.wait_until("Saves 1 of 2 items.");
-    term.master().write_all(b"e").unwrap();
-    let back = term.wait_until_all(&["Your draft replaced the changes", "Saves 2 items."]);
-    assert!(back.contains("Draft one, reworded"), "{back}");
+    term.wait_until("save 1 of 2");
+    term.master().write_all(b"E").unwrap();
+    term.wait_until_all(&["Your draft replaced the changes", "Draft one, reworded"]);
     assert!(!kept[0].exists());
     term.master().write_all(b"u").unwrap();
-    term.wait_until("Saves 1 of 2 items.");
+    term.wait_until("save 1 of 2");
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     let tasks = env.export();
@@ -440,11 +439,11 @@ fn a_draft_saved_empty_leaves_the_cards_and_the_next_e_starts_over() {
         r#"{"kind":"todo","description":"Draft one"}"#,
         "Draft one",
     );
-    term.master().write_all(b"e").unwrap();
+    term.master().write_all(b"E").unwrap();
     term.wait_until("Edit error: line 1, column ");
-    term.master().write_all(b"e").unwrap();
+    term.master().write_all(b"E").unwrap();
     term.wait_until("The draft was empty, so nothing changed.");
-    term.master().write_all(b"e").unwrap();
+    term.master().write_all(b"E").unwrap();
     term.wait_until("Final one");
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
@@ -457,11 +456,10 @@ fn a_draft_saved_empty_leaves_the_cards_and_the_next_e_starts_over() {
     );
 }
 
-/// When the LLM is down, Review still offers the raw words as one task, explained in one
-/// line that fits an 80-column terminal, and the receipt says the task holds them word for word.
-/// (P4b: Enter at the question before it chooses Review.)
+/// When the language model is down, Review still offers the raw words as one task and says what
+/// happened and how to change it, and the receipt says the task holds them word for word.
 #[test]
-fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
+fn review_offers_the_raw_words_as_one_task_when_the_llm_is_unreachable() {
     if !task_installed() {
         return;
     }
@@ -470,15 +468,15 @@ fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
         &support::net::unreachable_url(),
     );
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
-    term.wait_until("s save for later");
+    term.wait_until("[s] keep for later");
     term.master().write_all(b"\r").unwrap();
-    let notice = format!(
-        "LLM unreachable ({}): kept your words as one task · [e] edit",
+    let words = words_on(&term.wait_until("[Enter] save"));
+    let unreachable = format!(
+        "The language model is not reachable ({}). Your words are here as one task: press e to \
+         edit it",
         support::net::unreachable_addr()
     );
-    let screen = term.wait_until(&notice);
-    assert!(!screen.contains("LLM structuring failed"), "{screen:?}");
-    assert!("  ⚠ ".chars().count() + notice.chars().count() <= 80);
+    assert!(words.contains(&unreachable), "{words}");
     term.master().write_all(b"\r").unwrap();
     let receipt = term.wait_until("saved word for word");
     assert!(!receipt.contains("fallback"), "{receipt:?}");
@@ -489,8 +487,8 @@ fn review_offers_the_raw_words_in_one_line_when_the_llm_is_unreachable() {
     assert!(env.failed_captures().is_empty());
 }
 
-/// P4b: with the LLM down, `s` keeps the words for `taskvoice retry` (which starts again at
-/// structuring), Esc discards them, and a closed terminal keeps them too.
+/// With the language model down, `s` keeps the words for `taskvoice retry` (which sorts them into
+/// tasks again), Esc discards them, and a closed terminal keeps them too.
 #[test]
 fn unstructured_words_can_be_saved_for_later_or_discarded() {
     if !task_installed() {
@@ -501,13 +499,13 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
         &support::net::unreachable_url(),
     );
     let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
-    let screen = term.wait_until("Esc discard");
+    let words = words_on(&term.wait_until("[s] keep for later"));
     assert!(
-        screen.contains(&format!(
-            "LLM unreachable ({}): your words are not structured",
+        words.contains(&format!(
+            "The language model is not reachable ({}). Your words are kept.",
             support::net::unreachable_addr()
-        )),
-        "{screen}"
+        )) && words.contains("taskvoice doctor"),
+        "{words}"
     );
     term.master().write_all(b"s").unwrap();
     let (status, output) = term.output_until_exit();
@@ -518,7 +516,10 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
         said.starts_with("run `taskvoice retry` once the model works.\r\n"),
         "{output:?}"
     );
-    assert!(said.contains("LLM unreachable"), "{output:?}");
+    assert!(
+        said.contains("The language model is not reachable"),
+        "{output:?}"
+    );
     for unwanted in ["error:", "caused by:", "hint:", "--allow-fallback"] {
         assert!(!output.contains(unwanted), "{unwanted}: {output:?}");
     }
@@ -532,12 +533,13 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
     assert!(env.export().is_empty());
 
     let mut term = Terminal::launch(env.cmd().args(["text", "Book the room"]));
-    term.wait_until("Esc discard");
+    term.wait_until("[s] keep for later");
     term.master().write_all(b"\x1b").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(env.failed_captures().len(), 1);
 
-    assert_ends_when_the_terminal_closes(&env, &["text", "Call the printer"], "s save for later");
+    let args = ["text", "Call the printer"];
+    assert_ends_when_the_terminal_closes(&env, &args, "[s] keep for later");
     // Each of the helper's three runs (two direct, one under a shell) kept the words.
     assert_eq!(env.failed_captures().len(), 4);
     assert!(env.export().is_empty());
@@ -577,7 +579,7 @@ fn a_capture_refused_after_review_is_kept_as_reviewed_items() {
         "text",
         "please buy oat milk",
     ]));
-    term.wait_until("Commit?");
+    term.wait_until("[Y/n/e]");
     term.master().write_all(b"y\n").unwrap();
     assert_eq!(term.wait_exit().code(), Some(1));
     let saved = env.failed_captures();
@@ -611,7 +613,7 @@ fn a_capture_refused_after_review_is_kept_as_reviewed_items() {
     assert!(listed.contains("\n      please buy oat milk\n"), "{listed}");
 
     let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "retry"]));
-    let frame = term.wait_until("Commit?");
+    let frame = term.wait_until("[Y/n/e]");
     assert!(frame.contains("Buy oat milk"), "{frame}");
     assert!(frame.contains(&format!("Retrying {name}")), "{frame}");
     term.master().write_all(b"y\n").unwrap();
@@ -657,9 +659,9 @@ fn a_retry_refused_after_edits_keeps_the_edited_items() {
             .env("TASKVOICE_TASK_BIN", &refusing),
     );
     term.wait_until("Draft two");
-    term.master().write_all(b"e").unwrap();
+    term.master().write_all(b"E").unwrap();
     term.wait_until("Edited second");
-    term.master().write_all(b"jx\r").unwrap();
+    term.master().write_all(b"j \r").unwrap();
     assert_eq!(term.wait_exit().code(), Some(1));
     assert!(env.export().is_empty());
     assert!(
@@ -701,6 +703,10 @@ fn triage_raises_the_priority_reports_the_action_and_allows_undo() {
     let mut term = Terminal::launch(env.cmd().args(["triage", "--stale-days", "0"]));
     term.wait_until("Revisit baseline");
     term.master().write_all(b"p").unwrap();
+    // Another priority does not settle the task: its card stays until it is kept.
+    let same = term.wait_until("raised");
+    assert!(!same.contains("That was the last"), "{same}");
+    term.master().write_all(b"n").unwrap();
     // After the last task Triage waits on its end card instead of closing.
     term.wait_until("That was the last stale task");
     term.master().write_all(b"\r").unwrap();
@@ -729,7 +735,7 @@ fn triage_sums_up_what_is_left_after_an_undo() {
     let mut term = Terminal::launch(env.cmd().args(args));
     term.wait_until("Revisit baseline");
     term.master().write_all(b"p").unwrap();
-    term.wait_until("That was the last stale task");
+    term.wait_until("raised");
     term.master().write_all(b"u").unwrap();
     term.wait_until("undone: raised");
     term.master().write_all(b"\r").unwrap();
@@ -950,7 +956,7 @@ fn termination_at_plain_review_preserves_the_saved_capture() {
     )
     .unwrap();
     let mut term = Terminal::launch(env.cmd().args(["--plain", "retry"]));
-    let frame = term.wait_until("Commit?");
+    let frame = term.wait_until("[Y/n/e]");
     assert!(frame.contains("Proposed 1 item:"), "{frame}");
     // SAFETY: signal only our unreaped child.
     let result = unsafe { libc::kill(term.child.id() as i32, libc::SIGTERM) };
@@ -1084,7 +1090,7 @@ fn interactive_capture_asks_once_about_the_repository_text() {
             );
             term.master().write_all(answer).unwrap();
         }
-        let frame = term.wait_until("Commit?");
+        let frame = term.wait_until("[Y/n/e]");
         term.master().write_all(b"n\n").unwrap();
         assert!(term.wait_exit().success());
         frame
@@ -1116,7 +1122,7 @@ fn interactive_capture_asks_once_about_the_repository_text() {
     let words = frame.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(words.contains("changed since you last decided"), "{frame}");
     term.master().write_all(b"n\n").unwrap();
-    let frame = term.wait_until("Commit?");
+    let frame = term.wait_until("[Y/n/e]");
     assert!(frame.contains("Declined"), "{frame}");
     term.master().write_all(b"n\n").unwrap();
     assert!(term.wait_exit().success());
@@ -1176,7 +1182,7 @@ fn a_capture_from_an_audio_file_starts_at_file_and_goes_through_review() {
             .args(["--no-notify", "record", "--file"])
             .arg(&wav),
     );
-    let shown = term.wait_until_all(&["Buy oat milk", "commit"]);
+    let shown = term.wait_until_all(&["Buy oat milk", "[Enter] save"]);
     assert!(shown.contains("File ▸"), "{shown}");
     assert!(!shown.contains("Rec ▸"), "{shown}");
     term.master().write_all(b"\r").unwrap();
@@ -1351,9 +1357,94 @@ async fn closing_the_terminal_on_a_progress_screen_ends_the_command() {
     let llm = slow_llm(r#"{"items":[]}"#).await;
     let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
     tokio::task::block_in_place(|| {
-        assert_ends_when_the_terminal_closes(&env, &["text", "send the draft"], "Structuring");
-        assert_ends_when_the_terminal_closes(&env, &["ask", "what is due"], "Querying");
+        assert_ends_when_the_terminal_closes(
+            &env,
+            &["text", "send the draft"],
+            "Sorting into tasks",
+        );
+        assert_ends_when_the_terminal_closes(&env, &["ask", "what is due"], "Answering");
     });
+}
+
+/// Typed words are on disk before the language model gets them, like a recording: closing the
+/// window while it is still thinking loses nothing, and discarding them leaves no copy behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_words_survive_a_closed_terminal_and_leave_nothing_when_discarded() {
+    if !task_installed() {
+        return;
+    }
+    let llm = slow_llm(r#"{"items":[]}"#).await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let in_flight = || {
+        std::fs::read_dir(env.state_dir.join("processing"))
+            .map(|dir| dir.count())
+            .unwrap_or_default()
+    };
+    tokio::task::block_in_place(|| {
+        // `q` leaves this screen as it leaves every other one.
+        for key in [&b"\x1b"[..], b"q"] {
+            let mut term = Terminal::launch(env.cmd().args(["text", "Book the room"]));
+            term.wait_until("[Esc] discard");
+            assert_eq!(in_flight(), 1, "the words are not on disk yet");
+            term.master().write_all(key).unwrap();
+            assert!(term.wait_exit().success());
+            assert_eq!((in_flight(), env.failed_captures().len()), (0, 0));
+        }
+        let args = ["text", "Email reviewers by Friday"];
+        assert_ends_when_the_terminal_closes(&env, &args, "Sorting into tasks");
+    });
+    // Each of the helper's three runs kept the words.
+    let saved = env.failed_captures();
+    assert_eq!((in_flight(), saved.len()), (0, 3), "{saved:?}");
+    for capture in saved {
+        assert_eq!(
+            std::fs::read_to_string(&capture).unwrap(),
+            "Email reviewers by Friday"
+        );
+    }
+    assert!(env.export().is_empty());
+}
+
+/// `r` sends the same words to the language model again, so a server that was only starting costs
+/// one key instead of saying it all again.
+#[tokio::test(flavor = "multi_thread")]
+async fn r_sorts_the_same_words_again_once_the_model_answers() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
+    let rejects = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(401))
+        .mount_as_scoped(&llm)
+        .await;
+    let mut term = tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(env.cmd().args(["text", "Email reviewers by Friday"]));
+        let asked = words_on(&term.wait_until("[s] keep for later"));
+        assert!(asked.contains("rejected the API key"), "{asked}");
+        term
+    });
+    drop(rejects);
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(support::chat_reply(
+                r#"{"items":[{"kind":"todo","description":"Email the reviewers"}]}"#,
+            )),
+        )
+        .mount(&llm)
+        .await;
+    tokio::task::block_in_place(|| {
+        term.master().write_all(b"r").unwrap();
+        term.wait_until_all(&["Email the reviewers", "[Enter] save"]);
+        term.master().write_all(b"\r").unwrap();
+        let (status, output) = term.output_until_exit();
+        assert!(status.success(), "{output:?}");
+        assert!(!output.contains("word for word"), "{output:?}");
+    });
+    let tasks = env.export();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0]["description"], "Email the reviewers");
+    assert!(env.failed_captures().is_empty());
 }
 
 /// Whether every line feed in `output` returns to the first column (`\r\n`), as on a terminal in
@@ -1398,7 +1489,7 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         let review = &shown[shown.rfind("Ship the parser first").expect("card printed")..];
         assert!(review.contains("● Review"), "{review:?}");
         assert!(review.contains("Summarize"), "{review:?}");
-        assert!(!review.contains("Structure"), "{review:?}");
+        assert!(!review.contains("Sort"), "{review:?}");
         // A transcript was neither recorded nor transcribed here.
         for step in ["Record", "Transcribe"] {
             assert!(!shown.contains(step), "{shown:?}");
@@ -1420,12 +1511,54 @@ async fn the_meeting_summary_card_is_printed_in_line_mode() {
         assert!(status.success(), "{output:?}");
         let printed = &output[output.find("Design discussion").expect("card printed")..];
         assert!(
-            printed.contains("Skipped Taskwarrior commit"),
+            printed.contains("1 item was already saved from this meeting"),
             "{printed:?}"
         );
-        assert!(printed.contains("1 item already committed"), "{printed:?}");
+        assert!(printed.contains("`--recommit`"), "{printed:?}");
         assert!(lines_start_at_column_zero(printed), "{printed:?}");
     });
+}
+
+/// A meeting's note is saved before its tasks are reviewed: leaving Review says that it stays
+/// and does not talk of discarding.
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_meetings_review_saves_no_tasks_and_keeps_the_note() {
+    if !task_installed() {
+        return;
+    }
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(support::chat_reply(
+                r#"{"title":"Design discussion","summary":"We will meet next week.","items":[{"kind":"todo","description":"Schedule the next meeting"}]}"#,
+            )),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
+    write(env.repo.join("notes.txt"), "Schedule the next meeting.").unwrap();
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(env.cmd().args(["meeting", "--transcript", "notes.txt"]));
+        let review = term.wait_until("[Esc] leave");
+        assert!(review.contains("Schedule the next meeting"), "{review}");
+        term.master().write_all(b"\x1b").unwrap();
+        let asked = term.wait_until("Save no tasks? The meeting note stays. [y] yes");
+        assert!(!asked.contains("Discard"), "{asked}");
+        term.master().write_all(b"y").unwrap();
+        let (status, output) = term.output_until_exit();
+        assert!(status.success(), "{output:?}");
+        assert!(
+            output.contains("No tasks saved. The meeting note stays."),
+            "{output:?}"
+        );
+    });
+    assert!(env.export().is_empty());
+    let notes = env.cmd().args(["meeting", "show", "latest"]).output();
+    let shown = String::from_utf8_lossy(&notes.unwrap().stdout).into_owned();
+    assert!(shown.contains("We will meet next week."), "{shown}");
 }
 
 #[test]
@@ -1447,7 +1580,7 @@ fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
     term.wait_until("Draft two");
     // Esc, a quick second Esc (taken for the same key held down), then keys that would edit,
     // skip and commit: while the question is open none of them acts on Review.
-    for keys in [&b"\x1b"[..], b"\x1b", b"e", b"x", b"\r", b"q"] {
+    for keys in [&b"\x1b"[..], b"\x1b", b"E", b" ", b"\r", b"q"] {
         term.master().write_all(keys).unwrap();
         std::thread::sleep(Duration::from_millis(60));
     }
@@ -1473,6 +1606,23 @@ fn a_quick_double_esc_in_review_asks_and_only_y_discards() {
     );
     assert!(env.export().is_empty());
     assert!(path.exists(), "a discarded retry keeps its saved capture");
+}
+
+/// The words on a screen without cursor movement and line breaks, so that a sentence can be
+/// looked for wherever it wrapped.
+fn words_on(screen: &str) -> String {
+    let mut text = String::new();
+    let mut chars = screen.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // A control sequence ends at its first letter.
+            chars.by_ref().find(char::is_ascii_alphabetic);
+            text.push(' ');
+        } else {
+            text.push(c);
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A chat server that streams `first` at once and the rest of the answer only when `release`
@@ -1594,7 +1744,7 @@ async fn a_spoken_question_stays_above_its_answer() {
         let (status, plain) = Terminal::launch(&mut command).output_until_exit();
         assert!(status.success(), "{plain:?}");
         assert!(plain.contains("● Transcribe ▸ Answer"), "{plain:?}");
-        assert!(!plain.contains("Structure"), "{plain:?}");
+        assert!(!plain.contains("Sort"), "{plain:?}");
         // Written once, for good: no later frame repeats it, and the answer follows below.
         assert_eq!(plain.matches("auditor").count(), 1, "{plain:?}");
         assert!(
@@ -1671,7 +1821,7 @@ fn correcting_a_misheard_term_in_the_editor_offers_to_remember_it() {
     .unwrap();
     let mut term = Terminal::launch(env.cmd().arg("retry").env("VISUAL", "sh ./editor.sh"));
     term.wait_until("Fine-tune Laura");
-    term.master().write_all(b"e").unwrap();
+    term.master().write_all(b"E").unwrap();
     term.wait_until("Corrected “Laura” to “LoRA”: press m to remember the spelling.");
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
@@ -1734,7 +1884,7 @@ async fn a_harvested_session_waits_in_the_inbox_until_review_confirms_it() {
         "{listed}"
     );
     let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
-    let frame = term.wait_until("Saves 2 items.");
+    let frame = term.wait_until("[Enter] save");
     assert!(
         frame.contains("Proposed from: Codex session, 20"),
         "{frame}"
@@ -1744,7 +1894,7 @@ async fn a_harvested_session_waits_in_the_inbox_until_review_confirms_it() {
     term.wait_until("Kept in the inbox");
     term.wait_exit();
     let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
-    let frame = term.wait_until("Commit?");
+    let frame = term.wait_until("[Y/n/e]");
     assert!(frame.contains("Report the BPE change upstream"), "{frame}");
     assert!(
         frame.contains("Proposed from: Codex session, 20"),
@@ -1836,7 +1986,7 @@ fn the_inbox_reviews_the_oldest_capture_and_lets_the_rest_wait() {
     assert_eq!(status["inbox"], 2);
 
     let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
-    let frame = term.wait_until("Commit?");
+    let frame = term.wait_until("[Y/n/e]");
     assert!(
         frame.contains("Opening 20261222-091500-000-aaaaaa"),
         "{frame}"
@@ -1873,7 +2023,7 @@ fn the_inbox_reviews_the_oldest_capture_and_lets_the_rest_wait() {
         ),
     );
     let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
-    let frame = term.wait_until("Commit?");
+    let frame = term.wait_until("[Y/n/e]");
     assert!(
         frame.contains("changed since this was captured: #1 was edited"),
         "{frame}"
@@ -1968,7 +2118,7 @@ fn unstructured_words_in_the_inbox_stay_there_while_the_model_is_down() {
         r#""source": "import", "transcript": "email the reviewers", "source_file": "memo.m4a""#,
     );
     let mut term = Terminal::launch(env.cmd().args(["--no-notify", "inbox"]));
-    term.wait_until("s save for later");
+    term.wait_until("[s] keep for later");
     term.master().write_all(b"s").unwrap();
     let frame = term.wait_until("Kept in the inbox: run `taskvoice inbox`");
     assert_eq!(term.wait_exit().code(), Some(1), "{frame}");
@@ -2044,12 +2194,78 @@ fn question_mark_shows_the_review_keys_and_the_next_key_only_closes_them() {
     let help = term.wait_until("any key to close");
     assert!(help.contains("Review · keys"), "{help}");
     assert!(help.contains("Skip, or bring back"), "{help}");
-    // `x` closes the overlay without skipping anything.
-    term.master().write_all(b"x").unwrap();
+    // Space closes the overlay without skipping anything.
+    term.master().write_all(b" ").unwrap();
     term.wait_until("Draft two");
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     assert_eq!(env.export().len(), 2);
+}
+
+/// Keys mean in Review what they mean in the lists: `g` and `G` jump, Space skips, `e` edits in
+/// place, and `x`, which deletes there, does nothing here. `p` and `t` say what they changed.
+#[test]
+fn review_keys_mean_the_same_as_in_the_lists() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let mut term = review_saved_items(
+        &env,
+        r#"{"kind":"todo","description":"Draft one"},{"kind":"todo","description":"Draft two"},{"kind":"todo","description":"Draft three"}"#,
+        "Draft three",
+    );
+    term.master().write_all(b"xGp").unwrap();
+    term.wait_until("Priority: high.");
+    term.master().write_all(b"gt").unwrap();
+    term.wait_until("Now a finding, not a task.");
+    term.master().write_all(b"G ").unwrap();
+    term.wait_until("save 2 of 3");
+    term.master().write_all(b" ge").unwrap();
+    // The project changes with the other fields.
+    term.wait_until("project");
+    term.master().write_all(b"\x15Finding one\r").unwrap();
+    term.wait_until("FINDING  Finding one");
+    term.master().write_all(b"\r").unwrap();
+    assert!(term.wait_exit().success());
+    let tasks = env.export();
+    let of = |title: &str| {
+        tasks
+            .iter()
+            .find(|task| task["description"] == title)
+            .unwrap_or_else(|| panic!("no {title}: {tasks:?}"))
+    };
+    assert_eq!(tasks.len(), 3, "{tasks:?}");
+    assert_eq!(of("Draft three")["priority"], "H");
+    assert_ne!(of("Finding one")["status"], "pending");
+    assert_eq!(of("Draft two")["status"], "pending");
+}
+
+/// An unclear answer to plain Review's question is asked again: only `n` saves nothing.
+#[test]
+fn plain_review_asks_again_after_an_unclear_answer() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let queue = env.state_dir.join("failed");
+    create_dir_all(&queue).unwrap();
+    write(
+        queue.join("plain.items.json"),
+        r#"{"items":[{"kind":"todo","description":"Send the plots"}]}"#,
+    )
+    .unwrap();
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "retry"]));
+    let asked = term.wait_until("go through them): ");
+    assert!(
+        asked.contains("Save 1 item? [Y/n/e] (y = yes, n = save nothing, e = go through them): "),
+        "{asked}"
+    );
+    term.master().write_all(b"yess\n").unwrap();
+    term.wait_until("Answer y, n or e.");
+    term.master().write_all(b"y\n").unwrap();
+    assert!(term.wait_exit().success());
+    assert_eq!(env.export().len(), 1);
 }
 
 /// In a window with room for only half of the keys, ↓ reaches the rest; every other key closes
@@ -2217,7 +2433,7 @@ fn the_field_being_typed_in_stays_on_a_small_screen() {
     assert!(last.contains("camera-ready"), "{shown:?}");
     assert!(shown.contains("Write to the editor"), "{shown:?}");
     term.master().write_all(b"\r").unwrap();
-    term.wait_until("Enter commit");
+    term.wait_until("[Enter] save");
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
     let task = &env.export()[0];
@@ -2243,14 +2459,14 @@ fn skips_and_card_edits_survive_each_other_and_u_takes_back_the_last() {
     );
     // Skip the first card, then retitle the second and the third.
     term.master().write_all(b" ").unwrap();
-    term.wait_until("Saves 2 of 3 items.");
+    term.wait_until("save 2 of 3");
     term.master().write_all(b"j\t\x15Second plan\r").unwrap();
     term.wait_until("was “Second draft”");
     term.master().write_all(b"j\t\x15Third plan\r").unwrap();
     term.wait_until("was “Third draft”");
     term.master().write_all(b"u").unwrap();
-    // The renderer rewrites only rows that changed, and the summary still reads "Saves 2 of 3
-    // items.", so it is not sent again; the commit below shows that the skip survived.
+    // The renderer rewrites only rows that changed, and the key bar still reads "save 2 of 3", so
+    // it is not sent again; the tasks saved below show that the skip survived.
     term.wait_until_all(&["Undid the last change.", "Third draft"]);
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
@@ -2318,10 +2534,10 @@ fn closing_the_terminal_with_a_card_open_or_help_showing_ends_review() {
     }
 }
 
-/// The line above the keys says what a commit saves and whether the transcript goes with
-/// it; after a skip the whole transcript stays off the other tasks, as the commit then does.
+/// The transcript goes with new tasks without a word; after a skip it stays off the other tasks,
+/// which Review then says, and so it is in Taskwarrior.
 #[tokio::test(flavor = "multi_thread")]
-async fn review_says_whether_the_transcript_is_attached_and_a_skip_leaves_it_off() {
+async fn review_says_when_the_transcript_is_left_off_and_a_skip_does_that() {
     if !task_installed() {
         return;
     }
@@ -2343,11 +2559,10 @@ async fn review_says_whether_the_transcript_is_attached_and_a_skip_leaves_it_off
             env.cmd()
                 .args(["text", "send the draft and book the room for friday"]),
         );
-        term.wait_until("The transcript is attached to each new task.");
+        let usual = term.wait_until("[Enter] save");
+        assert!(!usual.contains("The transcript"), "{usual}");
         term.master().write_all(b" ").unwrap();
-        term.wait_until(
-            "Saves 1 of 2 items. The transcript is left off because an item is skipped",
-        );
+        term.wait_until("The transcript is left off because an item is skipped");
         term.master().write_all(b"\r").unwrap();
         assert!(term.wait_exit().success());
     });
@@ -2376,7 +2591,7 @@ async fn the_clipboard_is_shown_in_review_then_attached_and_never_sent_to_the_mo
             ]));
         term.wait_until_all(&[
             "clipboard: see https://example.org/review-42 second line",
-            "The transcript and the clipboard text are attached",
+            "The clipboard text is attached",
         ]);
         term.master().write_all(b"\r").unwrap();
         assert!(term.wait_exit().success());
@@ -2421,7 +2636,7 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
                 "--clipboard",
                 words,
             ]));
-        term.wait_until("s save for later");
+        term.wait_until("[s] keep for later");
         term.master().write_all(b"s").unwrap();
         let (status, output) = term.output_until_exit();
         assert_eq!(status.code(), Some(1), "{output:?}");
@@ -2443,7 +2658,7 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
             Terminal::launch(env.cmd().env("TASKVOICE_LLM_BASE_URL", &model).arg("retry"));
         term.wait_until_all(&[
             "clipboard: see https://example.org/review-42",
-            "The transcript and the clipboard text are attached",
+            "The clipboard text is attached",
         ]);
         term.master().write_all(b"\r").unwrap();
         assert!(term.wait_exit().success());
@@ -2487,7 +2702,7 @@ async fn words_saved_for_retry_keep_their_clipboard_text_until_review_shows_it()
                 .env("TASKVOICE_LLM_BASE_URL", &model)
                 .args(["retry", name]),
         );
-        term.wait_until("The transcript and the clipboard text are attached");
+        term.wait_until("The clipboard text is attached");
         term.master().write_all(b"\r").unwrap();
         assert!(term.wait_exit().success());
     });
@@ -2533,15 +2748,12 @@ async fn plain_review_shows_the_clipboard_before_it_is_attached() {
                 .env("TASKVOICE_PLAIN", "1")
                 .args(["text", "--clipboard", "reply to the reviewers"]),
         );
-        let frame = term.wait_until("Commit? [Y/n/e]");
+        let frame = term.wait_until("[Y/n/e]");
         assert!(
             frame.contains("Clipboard: see https://example.org/review-42 second line"),
             "{frame}"
         );
-        assert!(
-            frame.contains("The transcript and the clipboard text are attached"),
-            "{frame}"
-        );
+        assert!(frame.contains("The clipboard text is attached"), "{frame}");
         assert!(
             !frame.contains('\x1b'),
             "no colour or cursor codes: {frame:?}"
@@ -2645,16 +2857,15 @@ fn the_editor_round_trip_keeps_skips_and_card_changes() {
         "Third draft",
     );
     term.master().write_all(b" ").unwrap();
-    term.wait_until("Saves 2 of 3 items.");
+    term.wait_until("save 2 of 3");
     term.master().write_all(b"j\t\x15Second plan\r").unwrap();
     term.wait_until("was “Second draft”");
-    term.master().write_all(b"e").unwrap();
-    // The second card comes before the third, and the summary after it.
-    let back = term.wait_until_all(&["Third final", "Saves 2 of 3 items."]);
+    term.master().write_all(b"E").unwrap();
+    let back = term.wait_until("Third final");
     assert!(back.contains("was “Second draft”"), "{back}");
     term.master().write_all(b"u").unwrap();
     term.wait_until("Third draft");
-    term.master().write_all(b"e").unwrap();
+    term.master().write_all(b"E").unwrap();
     term.wait_until("Third final");
     term.master().write_all(b"\r").unwrap();
     assert!(term.wait_exit().success());
@@ -2683,12 +2894,12 @@ fn plain_review_reads_like_the_cards_and_enter_still_commits_everything() {
     )
     .unwrap();
     let mut term = Terminal::launch(env.cmd().arg("retry").env("TASKVOICE_PLAIN", "1"));
-    let frame = term.wait_until("Commit? [Y/n/e]");
-    assert!(frame.contains("1. TODO  Send the plots"), "{frame}");
+    let frame = term.wait_until("[Y/n/e]");
+    assert!(frame.contains("1. TASK  Send the plots"), "{frame}");
     assert!(frame.contains("due:Mon Dec 28"), "{frame}");
     assert!(!frame.contains("2026-12-28"), "{frame}");
     assert!(frame.contains("2. FINDING  Rank 16 matched"), "{frame}");
-    assert!(frame.contains("Saves 2 items."), "{frame}");
+    assert!(frame.contains("Save 2 items?"), "{frame}");
     assert!(
         !frame.contains('\x1b'),
         "no colour or cursor codes: {frame:?}"
@@ -2714,9 +2925,9 @@ fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
     )
     .unwrap();
     let mut term = Terminal::launch(env.cmd().args(["--plain", "retry"]));
-    term.wait_until("Commit? [Y/n/e]");
+    term.wait_until("[Y/n/e]");
     term.master().write_all(b"e\n").unwrap();
-    term.wait_until("Keep? [Y/n/e]");
+    term.wait_until("Keep it? [Y/n/e]");
     term.master().write_all(b"e\n").unwrap();
     term.wait_until("title [Send the plots]");
     term.master().write_all(b"\n").unwrap();
@@ -2728,14 +2939,13 @@ fn e_in_plain_review_walks_the_items_to_skip_or_change_them() {
         term.wait_until(field);
         term.master().write_all(b"\n").unwrap();
     }
-    term.wait_until("2/2 TODO  Book a room");
+    term.wait_until("2/2 TASK  Book a room");
     term.master().write_all(b"n\n").unwrap();
-    let summary = term.wait_until("Commit? [Y/n/e]");
+    let summary = term.wait_until("Save 1 item? [Y/n/e]");
     assert!(
-        summary.contains("2. (skipped) TODO  Book a room"),
+        summary.contains("2. (skipped) TASK  Book a room"),
         "{summary}"
     );
-    assert!(summary.contains("Saves 1 of 2 items."), "{summary}");
     term.master().write_all(b"y\n").unwrap();
     assert!(term.wait_exit().success());
     let tasks = env.export();
@@ -2767,13 +2977,17 @@ async fn the_single_task_fallback_names_the_settings_that_fix_it() {
     let env = IsolatedEnv::new("unused", &format!("{}/v1", llm.uri()));
     tokio::task::block_in_place(|| {
         let mut term = Terminal::launch(env.cmd().args(["text", "send the draft"]));
-        // First the question what to do with the unstructured words (P4b); Enter reviews them.
-        term.wait_until("your words are not structured");
+        // First the question what to do with the words; Enter reviews them.
+        let asked = words_on(&term.wait_until("[r] try again"));
+        assert!(asked.contains("llm.disable_thinking = true"), "{asked}");
         term.master().write_all(b"\r").unwrap();
-        let frame = term.wait_until("llm.disable_thinking = true");
-        assert!(frame.contains("LLM reply was unusable"), "{frame}");
+        let frame = term.wait_until("[Enter] save");
         assert!(
-            frame.contains("llm.response_format = \"json_schema\""),
+            frame.contains("The language model's reply could not be used"),
+            "{frame}"
+        );
+        assert!(
+            words_on(&frame).contains("llm.response_format = \"json_schema\""),
             "{frame}"
         );
         term.master().write_all(b"\x03").unwrap();
@@ -2822,9 +3036,9 @@ fn words_typed_as_a_command_become_a_text_capture_only_after_yes() {
     let mut term = Terminal::launch(env.cmd().arg("Email reviewers by Friday"));
     term.wait_until("[Y/n]");
     term.master().write_all(b"\r").unwrap();
-    term.wait_until("Enter review as one task");
+    term.wait_until("[Enter] review as one task");
     term.master().write_all(b"\r").unwrap();
-    term.wait_until("kept your words as one task");
+    term.wait_until("Your words are here");
     term.master().write_all(b"\r").unwrap();
     term.wait_until("saved word for word");
     assert!(term.wait_exit().success());
@@ -2864,8 +3078,8 @@ fn try_tours_review_and_undo_on_practice_tasks_and_leaves_nothing_behind() {
         "Your own tasks and settings stay untouched",
         "Fix the tokenizer test",
         // The word the key bar uses.
-        "Enter commits it all",
-        "Saves 3 items",
+        "Enter saves it all",
+        "[Enter] save",
     ]);
     assert_eq!(practice_folders(temp.path()), 1);
     term.master().write_all(b"\r").unwrap();
@@ -2904,7 +3118,7 @@ fn try_ends_on_ctrl_c_or_a_closed_terminal_without_leaving_its_practice_folder()
     };
 
     let mut term = Terminal::launch(&mut command());
-    term.wait_until("Saves 3 items");
+    term.wait_until("[Enter] save");
     term.master().write_all(b"\x03").unwrap();
     term.wait_until("That was the tour");
     assert!(term.wait_exit().success());
@@ -2912,7 +3126,7 @@ fn try_ends_on_ctrl_c_or_a_closed_terminal_without_leaving_its_practice_folder()
 
     for controlling in [true, false] {
         let mut term = Terminal::launch_with(&mut command(), controlling);
-        term.wait_until("Saves 3 items");
+        term.wait_until("[Enter] save");
         term.hang_up();
         let status = term
             .exit_within(HANG_UP_EXIT)
@@ -2922,7 +3136,7 @@ fn try_ends_on_ctrl_c_or_a_closed_terminal_without_leaving_its_practice_folder()
     }
 
     let (mut term, ended) = Terminal::launch_in_shell(&command());
-    term.wait_until("Saves 3 items");
+    term.wait_until("[Enter] save");
     term.hang_up();
     let mut fd = libc::pollfd {
         fd: ended.as_raw_fd(),

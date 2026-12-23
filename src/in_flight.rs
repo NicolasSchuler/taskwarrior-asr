@@ -5,8 +5,8 @@
 //! - `meta.json`: the [`FailedCaptureMeta`] it will be saved with if processing fails (its
 //!   `stage` replaced by the stage that failed). Older captures may lack metadata. A damaged
 //!   file stops promotion so the original project and capture type are not lost.
-//! - `audio.wav`: the recording;
-//! - `transcript.txt`: the transcript, once transcription succeeded.
+//! - `audio.wav`: the recording (none for typed text);
+//! - `transcript.txt`: the transcript, once transcription succeeded, or the typed text.
 //! - `commit-started`: the owner may have issued an external write.
 //!
 //! The owner deletes the directory when the capture is committed or the user discards it, and
@@ -76,6 +76,25 @@ impl InFlightCapture {
         wav_bytes: &[u8],
         meta: &FailedCaptureMeta,
     ) -> io::Result<Self> {
+        Self::begin(state_dir, AUDIO_FILE, wav_bytes, meta)
+    }
+
+    /// Save typed text as a new in-flight capture owned by this process, as if it had been
+    /// transcribed already.
+    pub fn begin_with_transcript(
+        state_dir: &Path,
+        text: &str,
+        meta: &FailedCaptureMeta,
+    ) -> io::Result<Self> {
+        Self::begin(state_dir, TRANSCRIPT_FILE, text.as_bytes(), meta)
+    }
+
+    fn begin(
+        state_dir: &Path,
+        file: &str,
+        contents: &[u8],
+        meta: &FailedCaptureMeta,
+    ) -> io::Result<Self> {
         let meta_bytes = meta.to_json()?;
         let root = processing_dir(state_dir);
         ensure_private_dir(&root)?;
@@ -85,7 +104,7 @@ impl InFlightCapture {
         ensure_private_dir(&dir)?;
         let written = acquire_blocking_lock(&dir.join(LOCK_FILE)).and_then(|lock| {
             write_private_file_atomic(&dir.join(META_FILE), &meta_bytes, true)?;
-            write_private_file_atomic(&dir.join(AUDIO_FILE), wav_bytes, true)?;
+            write_private_file_atomic(&dir.join(file), contents, true)?;
             Ok(lock)
         });
         match written {

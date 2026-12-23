@@ -170,7 +170,7 @@ pub(crate) async fn run_import_flow(
         if output.ui.is_tty {
             eprintln!(
                 "{}",
-                style::dim(
+                style::muted(
                     output.ui.color,
                     &format!(
                         "  Transcribing {} ({} of {total})…",
@@ -570,7 +570,7 @@ fn print_report(report: &Report, dir: &Path, output: CaptureOutput) -> anyhow::R
         writeln!(
             out,
             "  {}",
-            style::dim(
+            style::muted(
                 color,
                 &format!(
                     "{} imported before",

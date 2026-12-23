@@ -91,10 +91,10 @@ impl LlmError {
     /// stays available for `--json` and `caused by:`.
     pub fn summary(&self) -> String {
         match self {
-            Self::Unauthorized { .. } => "LLM rejected the API key".into(),
-            Self::NotFound { model, .. } => format!("LLM model `{model}` or endpoint not found"),
+            Self::Unauthorized { .. } => "The language model rejected the API key".into(),
+            Self::NotFound { model, .. } => format!("The server has no language model `{model}`"),
             Self::Timeout { timeout_secs, .. } => {
-                format!("LLM did not answer within {timeout_secs}s")
+                format!("The language model did not answer within {timeout_secs}s")
             }
             Self::ConnectionFailed {
                 failure: ConnectFailure::InvalidAddress,
@@ -102,11 +102,15 @@ impl LlmError {
             } => "`llm.base_url` is not an http:// or https:// address".into(),
             Self::ConnectionFailed { url, .. } => {
                 let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-                format!("LLM unreachable ({host})")
+                format!("The language model is not reachable ({host})")
             }
-            Self::HttpStatus { status, .. } => format!("LLM server error (HTTP {status})"),
-            Self::Interrupted { .. } => "LLM stopped before the answer was complete".into(),
-            Self::InvalidSchema(_) => "LLM reply was unusable".into(),
+            Self::HttpStatus { status, .. } => {
+                format!("The language model's server had an error (HTTP {status})")
+            }
+            Self::Interrupted { .. } => {
+                "The language model stopped before its answer was complete".into()
+            }
+            Self::InvalidSchema(_) => "The language model's reply could not be used".into(),
         }
     }
 }

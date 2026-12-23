@@ -198,6 +198,8 @@ pub struct ChunkedCaptureSummary {
 /// A temporary disk stall may extend a chunk up to twice that length. An [`AudioLevel`] is sent for
 /// every 1/30 s of input frames (at most one per callback).
 pub struct ChunkedAudioCapture {
+    /// The microphone's name, for the user.
+    pub device_name: String,
     stream: Option<InputStream>,
     /// What the computer plays, mixed in (`meeting --system-audio`).
     system: Option<SystemAudio>,
@@ -242,6 +244,7 @@ impl ChunkedAudioCapture {
             max_duration,
         );
 
+        capture.device_name = device.name().to_string();
         let stream = device.start(Arc::clone(&capture.stream_errors), callback)?;
         capture.stream = Some(stream);
 
@@ -281,6 +284,7 @@ impl ChunkedAudioCapture {
             device.channels(),
             device.sample_rate(),
         );
+        capture.device_name = device.name().to_string();
         let stream = device.start(Arc::clone(&capture.stream_errors), mixing)?;
         capture.stream = Some(stream);
         capture.system = Some(SystemAudio {
@@ -380,6 +384,7 @@ impl ChunkedAudioCapture {
             chunk_tx: chunk_tx.clone(),
         };
         let capture = Self {
+            device_name: "the microphone".to_string(),
             stream: None,
             system: None,
             state,

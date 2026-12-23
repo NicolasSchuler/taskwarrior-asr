@@ -8,7 +8,7 @@ use super::ReviewViewState;
 use super::card::CardView;
 use super::form::CardField;
 
-/// The narrowest bar that holds `Enter commit · ? help · Esc cancel`.
+/// The narrowest bar that holds `[Enter] save · [Esc] discard · [?]`.
 const HELP_KEPT_FROM: usize = 36;
 
 /// What the selected card lets the keys do.
@@ -38,9 +38,10 @@ impl<'a> CardKeys<'a> {
     }
 }
 
-/// The key bar beneath the cards: Enter (when the batch can be committed) and Esc always, `?`
-/// whenever it fits beside them (from [`HELP_KEPT_FROM`] columns), then by importance the keys
-/// that apply to the selected card.
+/// The key bar beneath the cards: Enter (when the items can be saved) and Esc always, `?`
+/// whenever it fits beside them (from [`HELP_KEPT_FROM`] columns), then the most important keys
+/// that apply to the selected card. The keys for the transcript, the commands and the editor are
+/// under `?`.
 pub(super) fn review_key_bar(
     cards: &[CardView<'_>],
     state: &ReviewViewState,
@@ -54,17 +55,17 @@ pub(super) fn review_key_bar(
     let mut hints = Vec::new();
     if can_commit {
         let commit = if multi && active < cards.len() {
-            format!("[Enter] commit ({active}/{})", cards.len())
+            format!("[Enter] save {active} of {}", cards.len())
         } else {
-            "[Enter] commit".to_string()
+            "[Enter] save".to_string()
         };
-        hints.push(KeyHint::new(commit, ESSENTIAL).or_short("Enter commit"));
+        hints.push(KeyHint::new(commit, ESSENTIAL).or_short("[Enter] save"));
     }
     if multi {
         hints.push(KeyHint::new("[↑/↓] select", 5));
         hints.push(KeyHint::new(
             if keys.skipped {
-                "[Space] unskip"
+                "[Space] bring back"
             } else {
                 "[Space] skip"
             },
@@ -72,7 +73,7 @@ pub(super) fn review_key_bar(
         ));
     }
     if keys.fields {
-        hints.push(KeyHint::new("[Tab] edit", 1));
+        hints.push(KeyHint::new("[e] edit", 1));
     }
     if let Some(label) = keys.merge {
         hints.push(KeyHint::new(format!("[a] {label}"), 1));
@@ -84,27 +85,17 @@ pub(super) fn review_key_bar(
         hints.push(KeyHint::new("[u] undo", 3));
     }
     if keys.priority {
-        hints.push(KeyHint::new("[p] prio", 6));
+        hints.push(KeyHint::new("[p] priority", 6));
     }
     if keys.kind_switch {
         hints.push(KeyHint::new("[t] type", 8));
-        hints.push(KeyHint::new("[g] global", 8));
     }
-    hints.push(if can_commit {
-        KeyHint::new("[e] editor", 4)
-    } else {
-        KeyHint::new("[e] editor", ESSENTIAL).or_short("e editor")
-    });
-    if state.transcript_cut {
-        hints.push(KeyHint::new("[v] transcript", 9));
+    // An item that cannot be saved may need a value only the editor reaches.
+    if !can_commit {
+        hints.push(KeyHint::new("[E] editor", ESSENTIAL));
     }
-    hints.push(if state.show_raw_commands {
-        KeyHint::new("[c] hide cmds", 9).or_short("[c] cmds")
-    } else {
-        KeyHint::new("[c] cmds", 9)
-    });
     if state.allow_rerecord {
-        hints.push(KeyHint::new("[r] re-record", 7));
+        hints.push(KeyHint::new("[r] record again", 7));
     }
     // `?` lists every other key, so it outranks the card's own keys wherever it fits.
     let help = if width >= HELP_KEPT_FROM {
@@ -112,8 +103,11 @@ pub(super) fn review_key_bar(
     } else {
         1
     };
-    hints.push(KeyHint::new("[?] help", help).or_short("? help"));
-    hints.push(KeyHint::new("[Esc] cancel", ESSENTIAL).or_short("Esc cancel"));
+    hints.push(KeyHint::new(
+        format!("[Esc] {}", state.leaving.verb()),
+        ESSENTIAL,
+    ));
+    hints.push(KeyHint::more(help));
     render_key_hints(&hints, width, color)
 }
 
@@ -131,9 +125,9 @@ pub fn render_review_help(
     let mut save = vec![(
         "Enter",
         if multi {
-            "Commit unskipped items"
+            "Save the items not skipped"
         } else {
-            "Commit the item"
+            "Save the item"
         },
     )];
     if state.allow_rerecord {
@@ -144,6 +138,7 @@ pub fn render_review_help(
         LeavingReview::KeepsInInbox | LeavingReview::KeepsSaved => {
             ("Leave, keep it (y confirms)", "Leave at once")
         }
+        LeavingReview::KeepsNote => ("Save no tasks (y confirms)", "Leave at once"),
     };
     save.push(("Esc or q", ask));
     save.push(("Ctrl+C", at_once));
@@ -151,12 +146,13 @@ pub fn render_review_help(
     let mut moving = Vec::new();
     if multi {
         moving.push(("↑/↓ or k/j", "Select an item"));
-        moving.push(("Space or x", "Skip, or bring back"));
+        moving.push(("g/G", "First or last item"));
+        moving.push(("Space", "Skip, or bring back"));
     }
 
     let mut change = Vec::new();
     if keys.fields {
-        change.push(("Tab", "Edit its fields here"));
+        change.push(("e or Tab", "Edit its fields here"));
     }
     let merge_help;
     if let Some(label) = keys.merge {
@@ -170,13 +166,12 @@ pub fn render_review_help(
     }
     if keys.kind_switch {
         change.push(("t", "Task or finding"));
-        change.push(("g", "No project or this one"));
     }
     change.push(("u", "Undo the last change"));
     if state.spelling_offered {
         change.push(("m", "Remember the spelling"));
     }
-    change.push(("e", "Open all in your editor"));
+    change.push(("E", "Open all in your editor"));
 
     let mut show = Vec::new();
     if state.transcript_cut {

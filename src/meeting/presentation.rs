@@ -14,9 +14,10 @@ use super::store::{
     MeetingListEntry, MeetingRecord, MeetingStatus, format_human_duration, format_offset_ts,
 };
 use crate::ui::views::{
-    CaptureInput, ESSENTIAL, KeyHint, Paint, Progress, RenderEnv, Run, SHORTEST_DISCARD_NOTICE,
-    Step, StepState, display_width, fit_notice, fit_stepper, fit_width, flow, plain,
-    render_key_hints, render_meter_row, truncate_chars,
+    CaptureInput, ESSENTIAL, KeyHint, MicrophoneStatus, Paint, Progress, RenderEnv, Run,
+    SHORTEST_DISCARD_NOTICE, Step, StepState, display_width, fit_notice, fit_stepper, fit_width,
+    flow, pause_hint, plain, render_key_hints, render_meter_row, render_recording_header,
+    truncate_chars,
 };
 use crate::ui::waveform::WaveformMeter;
 use crate::ui::{count_noun, sanitize_display_text, style};
@@ -38,12 +39,11 @@ pub struct MeetingRecordingStatus<'a> {
     pub live_transcribe: bool,
     pub chunks_saved: usize,
     pub chunks_transcribed: usize,
-    pub chunks_failed: usize,
-    pub in_flight: bool,
-    pub word_count: usize,
     pub bookmark_count: usize,
     pub last_snippet: Option<&'a str>,
     pub last_error: Option<&'a str>,
+    /// The name of the microphone in use.
+    pub microphone: &'a str,
     pub stream_warning: Option<&'a str>,
     /// Writing audio chunks to disk fell behind at least once; the audio was held in memory.
     pub disk_writer_behind: bool,
@@ -58,28 +58,22 @@ pub struct MeetingRecordingStatus<'a> {
     pub flash_message: Option<&'a str>,
 }
 
-/// The meeting stepper (`● MEETING ▸ Transcribe ▸ Summarize ▸ Review  [proj:name]`) at stage
+/// The meeting stepper (`✓ Record ▸ ● Transcribe ▸ Summarize ▸ Review  [name]`) at stage
 /// `active_step`, counted from 0, shrunk to fit `env.width`. As in the capture stepper, an audio
 /// file starts with `File` and a transcript has neither of the first two stages.
 fn render_meeting_header(
     active_step: usize,
     input: CaptureInput,
     repo_badge: Option<&str>,
-    paused: bool,
     env: RenderEnv,
 ) -> String {
-    let (rec, rec_paint): (&str, Paint) = if paused {
-        ("❚❚ PAUSED", style::amber)
-    } else {
-        ("● MEETING", style::red)
-    };
     let first = match input {
         CaptureInput::File => "File",
         _ => "Record",
     };
     let skipped = if input == CaptureInput::Text { 2 } else { 0 };
     let stages: [(&str, &str, Paint); 4] = [
-        (first, rec, rec_paint),
+        (first, first, style::muted),
         ("Transcribe", "● Transcribe", style::cyan),
         ("Summarize", "● Summarize", style::cyan),
         ("Review", "● Review", style::green),
@@ -132,15 +126,19 @@ pub(super) fn system_silence_notice(silent_secs: Option<f64>) -> Option<String> 
 
 /// The question that replaces the meeting recording's key hints after the first cancel key.
 const MEETING_DISCARD_NOTICE: [&str; 5] = [
-    "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording · [Enter] finish & save",
+    "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording · [Enter] save it",
     "⚠ Discard this meeting recording? [y] yes · [Esc] keep recording",
     "⚠ Discard recording? [y] yes · [Esc] no",
     "⚠ Discard? [y] yes · [Esc] no",
     SHORTEST_DISCARD_NOTICE,
 ];
 
-/// Live inline recording frame for `taskvoice meeting`: header, meter and timer, chunk and
-/// bookmark counts, the latest words heard, and key hints fitting `env.width` columns (or,
+/// Audio parts waiting for transcription from which the live screen says it is behind: one or two
+/// are always on their way.
+const CHUNKS_BEHIND: usize = 3;
+
+/// Live inline recording frame for `taskvoice meeting`: header, meter and timer, what is behind
+/// and the bookmarks, the latest words heard, and key hints fitting `env.width` columns (or,
 /// after a first cancel key, the question whether to discard the recording).
 pub fn render_meeting_recording_frame(
     meter: &WaveformMeter,
@@ -150,9 +148,8 @@ pub fn render_meeting_recording_frame(
 ) -> Vec<String> {
     let RenderEnv { width, color, .. } = env;
     let mut lines = Vec::new();
-    lines.push(render_meeting_header(
-        0,
-        CaptureInput::Microphone,
+    lines.push(render_recording_header(
+        "Recording meeting",
         repo_badge,
         st.paused,
         env,
@@ -162,33 +159,25 @@ pub fn render_meeting_recording_frame(
         meter,
         &format_hh_mm_ss(st.elapsed),
         st.paused,
-        st.stream_warning,
+        MicrophoneStatus {
+            name: st.microphone,
+            error: st.stream_warning,
+        },
         env,
     ));
 
-    // Compact live chunk + bookmark status line
+    // What differs from a recording where all goes well: nothing to say is no row.
     let mut stats = Vec::new();
-    if st.live_transcribe {
-        let chunk_str = if st.in_flight {
-            format!(
-                "chunks: {}/{} (transcribing…)",
-                st.chunks_transcribed, st.chunks_saved
-            )
-        } else {
-            format!("chunks: {}/{}", st.chunks_transcribed, st.chunks_saved)
-        };
-        stats.push(chunk_str);
-        if st.word_count > 0 {
-            stats.push(count_noun(st.word_count, "word", "words"));
-        }
-    } else {
-        stats.push(format!("chunks saved: {} (offline mode)", st.chunks_saved));
-    }
-    if st.chunks_failed > 0 {
-        stats.push(format!("{} retry-queued", st.chunks_failed));
+    let behind = st.chunks_saved.saturating_sub(st.chunks_transcribed);
+    if !st.live_transcribe {
+        stats.push("transcribed after the meeting".to_string());
+    } else if behind >= CHUNKS_BEHIND {
+        stats.push(format!(
+            "transcription is {behind} parts behind, it catches up later"
+        ));
     }
     if st.disk_writer_behind {
-        stats.push("⚠ chunk writes fell behind (audio kept)".to_string());
+        stats.push("⚠ saving fell behind (audio kept)".to_string());
     }
     if st.bookmark_count > 0 {
         stats.push(format!(
@@ -199,7 +188,9 @@ pub fn render_meeting_recording_frame(
     // The live rows keep their height while recording, so long text is cut to the width.
     let room = width.saturating_sub(2);
     let row = |paint: Paint, text: &str| format!("  {}", paint(color, &fit_width(text, room)));
-    lines.push(row(style::muted, &stats.join(" · ")));
+    if !stats.is_empty() {
+        lines.push(row(style::muted, &stats.join(" · ")));
+    }
 
     // The computer's side, one row: an error of its stream, else a long silence (not while
     // paused), else where it comes from.
@@ -221,13 +212,17 @@ pub fn render_meeting_recording_frame(
             ));
         } else {
             let source = sanitize_display_text(source);
-            lines.push(row(style::dim, &format!("+ computer sound from {source}")));
+            lines.push(row(
+                style::muted,
+                &format!("+ computer sound from {source}"),
+            ));
         }
     }
 
     if let Some(err) = st.last_error {
         let safe = truncate_chars(&sanitize_display_text(err), 92);
-        let text = fit_width(&format!("ASR retry queued: {safe}"), room.saturating_sub(2));
+        let text = format!("A part is not transcribed yet, it is tried again: {safe}");
+        let text = fit_width(&text, room.saturating_sub(2));
         lines.push(format!(
             "  {} {}",
             style::amber(color, "⚠"),
@@ -235,10 +230,10 @@ pub fn render_meeting_recording_frame(
         ));
     } else if let Some(snippet) = st.last_snippet {
         let safe = truncate_chars(&sanitize_display_text(snippet), 92);
-        lines.push(row(style::dim, &format!("“{safe}”")));
+        lines.push(row(style::muted, &format!("“{safe}”")));
     } else if !st.title.trim().is_empty() {
         let safe_title = truncate_chars(&sanitize_display_text(st.title), 80);
-        lines.push(row(style::dim, &safe_title));
+        lines.push(row(style::muted, &safe_title));
     }
 
     if let Some(flash) = st.flash_message {
@@ -254,17 +249,12 @@ pub fn render_meeting_recording_frame(
     } else if st.confirm_discard {
         lines.push(fit_notice(&MEETING_DISCARD_NOTICE, width, color));
     } else {
-        let pause = if st.paused {
-            "Space resume"
-        } else {
-            "Space pause"
-        };
         let hints = [
-            KeyHint::new("Enter finish", ESSENTIAL),
-            KeyHint::new(pause, 1),
-            KeyHint::new("m bookmark", 2),
-            KeyHint::new("b note bookmark", 3).or_short("b note"),
-            KeyHint::new("Esc cancel", ESSENTIAL),
+            KeyHint::new("[Enter] save", ESSENTIAL),
+            pause_hint(st.paused),
+            KeyHint::new("[m] bookmark", 2),
+            KeyHint::new("[b] bookmark with a note", 3).or_short("[b] with note"),
+            KeyHint::new("[Esc] discard", ESSENTIAL),
         ];
         lines.push(render_key_hints(&hints, width, color));
     }
@@ -275,7 +265,7 @@ pub fn render_meeting_recording_frame(
 /// The bookmark note being typed: the label, the end of the draft that fits with the cursor,
 /// and the keys while there is room for them.
 fn render_bookmark_input(draft: &str, width: usize, color: bool) -> String {
-    const KEYS: &str = "(Enter save · Esc cancel)";
+    const KEYS: &str = "([Enter] save · [Esc] leave)";
     // The indent, the space after the label and the cursor.
     let room_after = |label: &str| width.saturating_sub(display_width(label) + 4);
     let label = if room_after("★ Bookmark note:") >= 12 {
@@ -310,7 +300,7 @@ fn render_bookmark_input(draft: &str, width: usize, color: bool) -> String {
         style::white_bold(color, &shown)
     );
     if keys_fit {
-        row.push_str(&format!("  {}", style::dim(color, KEYS)));
+        row.push_str(&format!("  {}", style::muted(color, KEYS)));
     }
     row
 }
@@ -324,7 +314,7 @@ pub fn render_meeting_transcribing_frame(
     repo_badge: Option<&str>,
     env: RenderEnv,
 ) -> Vec<String> {
-    let header = render_meeting_header(1, input, repo_badge, false, env);
+    let header = render_meeting_header(1, input, repo_badge, env);
     let label = format!(
         "Transcribing chunks ({}/{})",
         completed_chunks.min(total_chunks),
@@ -339,7 +329,7 @@ pub(crate) fn render_meeting_review_header(
     repo_badge: Option<&str>,
     env: RenderEnv,
 ) -> String {
-    render_meeting_header(3, input, repo_badge, false, env)
+    render_meeting_header(3, input, repo_badge, env)
 }
 
 /// Meeting LLM summarization spinner frame.
@@ -350,7 +340,7 @@ pub fn render_meeting_summarizing_frame(
     repo_badge: Option<&str>,
     env: RenderEnv,
 ) -> Vec<String> {
-    let header = render_meeting_header(2, input, repo_badge, false, env);
+    let header = render_meeting_header(2, input, repo_badge, env);
     let label = format!(
         "Summarizing meeting ({})",
         count_noun(word_count, "word", "words")
@@ -377,7 +367,7 @@ pub fn render_meeting_summary_card(
     }
     meta.push(format!("id:{}", record.id));
     let mut runs = vec![Run::words(&title, style::cyan).gap(0)];
-    runs.extend(meta.iter().map(|m| Run::pill(m, style::dim)));
+    runs.extend(meta.iter().map(|m| Run::pill(m, style::muted)));
     lines.extend(flow("", &runs, 2, width, color));
 
     // A row of text after `mark`, wrapping beneath its own start.
@@ -434,7 +424,7 @@ pub fn render_meeting_summary_card(
     lines.push(String::new());
     // The path stays whole to be copied, on a row of its own when it does not fit beside its
     // label.
-    let label = format!("  {}", style::dim(color, "saved:"));
+    let label = format!("  {}", style::muted(color, "saved:"));
     let path = sanitize_display_text(&crate::config::display_path(markdown_path));
     let gap = if display_width(&label) + 1 + display_width(&path) > width {
         "\n  "
@@ -466,7 +456,7 @@ pub fn render_meetings_table(
         "{} {} {}",
         style::cyan(color, "◆ Meetings"),
         style::purple(color, &format!("[{safe_scope}]")),
-        style::dim(
+        style::muted(
             color,
             &format!("· {}", count_noun(entries.len(), "session", "sessions"))
         )
@@ -492,7 +482,7 @@ pub fn render_meetings_table(
         let status_paint: Paint = match entry.status {
             MeetingStatus::Summarized => style::green,
             MeetingStatus::PartialAsrError | MeetingStatus::LlmFallback => style::amber,
-            _ => style::dim,
+            _ => style::muted,
         };
         // Findings and changes to tasks are among the items, so they are not all tasks.
         let saved = match (entry.extracted_item_count, entry.committed_task_count) {
@@ -509,13 +499,13 @@ pub fn render_meetings_table(
         let duration = format!("{dur:>7}");
         let title = truncate_chars(&sanitize_display_text(&entry.title), 46);
         let runs = [
-            Run::pill(&id, style::dim),
-            Run::pill(&date, style::dim),
+            Run::pill(&id, style::muted),
+            Run::pill(&date, style::muted),
             Run::pill(&duration, style::muted),
             Run::pill(&project, style::purple),
             Run::words(&title, style::white_bold).gap(2),
             Run::pill(entry.status.label(), status_paint),
-            Run::pill(&item_info, style::dim),
+            Run::pill(&item_info, style::muted),
         ];
         lines.extend(flow("  ", &runs, 6, env.width, color));
     }
@@ -524,9 +514,9 @@ pub fn render_meetings_table(
     let hints = [
         Run::words(
             "inspect: taskvoice meeting show <id|latest> [--transcript] ·",
-            style::dim,
+            style::muted,
         ),
-        Run::words("reprocess: taskvoice meeting reprocess <id>", style::dim),
+        Run::words("reprocess: taskvoice meeting reprocess <id>", style::muted),
     ];
     lines.extend(flow("  ", &hints, 2, env.width, color));
     lines.join("\n")
@@ -546,12 +536,10 @@ mod tests {
             live_transcribe: true,
             chunks_saved: 4,
             chunks_transcribed: 3,
-            chunks_failed: 0,
-            in_flight: true,
-            word_count: 2412,
             bookmark_count: 2,
             last_snippet: None,
             last_error: None,
+            microphone: "MacBook Pro Microphone",
             stream_warning: None,
             disk_writer_behind: false,
             system_source: None,
@@ -568,7 +556,7 @@ mod tests {
     #[test]
     fn meeting_recording_hints_fit_the_width() {
         let meter = WaveformMeter::new(12);
-        for width in [30, 40, 50, 80, 120] {
+        for width in [30, 40, 60, 80, 120] {
             for paused in [false, true] {
                 let frame = render_meeting_recording_frame(
                     &meter,
@@ -579,13 +567,13 @@ mod tests {
                 let hints = frame.last().unwrap();
                 assert!(display_width(hints) <= width, "{width}: {hints:?}");
                 assert!(
-                    hints.contains("Enter finish") && hints.contains("Esc cancel"),
+                    hints.contains("[Enter] save") && hints.contains("[Esc] discard"),
                     "{width}: {hints:?}"
                 );
                 let pause = if paused {
-                    "Space resume"
+                    "[Space] resume"
                 } else {
-                    "Space pause"
+                    "[Space] pause"
                 };
                 assert_eq!(hints.contains(pause), width >= 50, "{width}: {hints:?}");
             }
@@ -610,7 +598,7 @@ mod tests {
         );
         assert_eq!(
             wide.last().unwrap(),
-            "  Enter finish · Space pause · m bookmark · b note bookmark · Esc cancel"
+            "  [Enter] save · [Space] pause · [m] bookmark · [b] bookmark with a note · [Esc] discard"
         );
         let narrow = render_meeting_recording_frame(
             &meter,
@@ -618,7 +606,7 @@ mod tests {
             None,
             RenderEnv::plain(30),
         );
-        assert_eq!(narrow.last().unwrap(), "  Enter finish · Esc cancel");
+        assert_eq!(narrow.last().unwrap(), "  [Enter] save · [Esc] discard");
     }
 
     /// With `--system-audio` the recording says the computer is recorded too, and says so when
@@ -709,7 +697,7 @@ mod tests {
                 Some("paper"),
                 RenderEnv::plain(120)
             )[0],
-            "✓ Record ▸ ● Transcribe ▸ Summarize ▸ Review  [proj:paper]"
+            "✓ Record ▸ ● Transcribe ▸ Summarize ▸ Review  [paper]"
         );
         // As for a capture: a file is not recorded, and a transcript not transcribed either.
         assert_eq!(
@@ -721,7 +709,7 @@ mod tests {
                 Some("paper"),
                 RenderEnv::plain(120)
             )[0],
-            "✓ File ▸ ● Transcribe ▸ Summarize ▸ Review  [proj:paper]"
+            "✓ File ▸ ● Transcribe ▸ Summarize ▸ Review  [paper]"
         );
         assert_eq!(
             render_meeting_review_header(CaptureInput::Text, None, RenderEnv::plain(120)),
@@ -814,12 +802,10 @@ mod tests {
             live_transcribe: true,
             chunks_saved: 3,
             chunks_transcribed: 2,
-            chunks_failed: 0,
-            in_flight: true,
-            word_count: 412,
             bookmark_count: 1,
             last_snippet: Some("…run the RoPE ablation by Friday"),
             last_error: None,
+            microphone: "MacBook Pro Microphone",
             stream_warning: None,
             disk_writer_behind: false,
             system_source: None,
@@ -832,10 +818,24 @@ mod tests {
         let frame =
             render_meeting_recording_frame(&meter, &status, Some("paper"), RenderEnv::plain(120))
                 .join("\n");
-        assert!(frame.contains("MEETING"));
+        assert!(frame.contains("● Recording meeting"));
         assert!(frame.contains("01:01:05"));
-        assert!(frame.contains("chunks: 2/3 (transcribing…)"));
-        assert!(frame.contains("412 words"));
+        // One part on its way to the server is how it always is: nothing to report.
+        assert!(
+            !frame.contains("behind") && !frame.contains("chunk"),
+            "{frame}"
+        );
+        let slow = MeetingRecordingStatus {
+            chunks_saved: 9,
+            ..status
+        };
+        let frame_behind =
+            render_meeting_recording_frame(&meter, &slow, Some("paper"), RenderEnv::plain(120))
+                .join("\n");
+        assert!(
+            frame_behind.contains("transcription is 7 parts behind, it catches up later"),
+            "{frame_behind}"
+        );
         assert!(frame.contains("★ 1 bookmark"));
         assert!(!frame.contains("bookmark(s)"), "{frame}");
         assert!(frame.contains("RoPE ablation"));

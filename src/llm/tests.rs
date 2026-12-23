@@ -623,7 +623,10 @@ async fn failed_repair_keeps_usage_and_excludes_private_data_from_the_warning() 
     assert_eq!(items[0].description, "PRIVATE transcript");
     assert!(!warning.contains("PRIVATE"));
     assert!(matches!(error, LlmError::InvalidSchema(_)), "{error:?}");
-    assert_eq!(error.summary(), "LLM reply was unusable");
+    assert_eq!(
+        error.summary(),
+        "The language model's reply could not be used"
+    );
 }
 
 #[test]
@@ -636,27 +639,27 @@ fn model_error_summaries_are_one_short_line_without_paths_or_provider_text() {
                 details: "connection refused".into(),
                 attempts: 2,
             },
-            "LLM unreachable (127.0.0.1:9)",
+            "The language model is not reachable (127.0.0.1:9)",
         ),
         (
             LlmError::Unauthorized {
                 hint: "PRIVATE key source".into(),
             },
-            "LLM rejected the API key",
+            "The language model rejected the API key",
         ),
         (
             LlmError::Timeout {
                 url: "https://api.example.com".into(),
                 timeout_secs: 30,
             },
-            "LLM did not answer within 30s",
+            "The language model did not answer within 30s",
         ),
         (
             LlmError::NotFound {
                 url: "https://api.example.com".into(),
                 model: "qwen3".into(),
             },
-            "LLM model `qwen3` or endpoint not found",
+            "The server has no language model `qwen3`",
         ),
         (
             LlmError::HttpStatus {
@@ -665,7 +668,7 @@ fn model_error_summaries_are_one_short_line_without_paths_or_provider_text() {
                 body: "PRIVATE".into(),
                 attempts: 3,
             },
-            "LLM server error (HTTP 500)",
+            "The language model's server had an error (HTTP 500)",
         ),
     ];
     for (error, summary) in cases {
