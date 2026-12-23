@@ -253,31 +253,31 @@ table.insert(config.keys, {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::install::{InstallTarget, run_install};
+    use crate::install::{InstallOptions, InstallTarget, run_install};
 
     #[test]
     fn install_snippets_contain_expected_commands() {
-        let kitty = run_install(InstallTarget::Kitty, false, None, &[]).unwrap();
+        let kitty = run_install(InstallTarget::Kitty, InstallOptions::default(), &[]).unwrap();
         assert!(kitty.contains("launch --type=overlay --cwd=current taskvoice --overlay"));
         assert!(
             kitty.contains("launch --type=overlay --cwd=current taskvoice --overlay --no-project")
         );
         assert!(kitty.contains("taskvoice ask --overlay"));
 
-        let tmux = run_install(InstallTarget::Tmux, false, None, &[]).unwrap();
+        let tmux = run_install(InstallTarget::Tmux, InstallOptions::default(), &[]).unwrap();
         assert!(
             tmux.contains(
                 "display-popup -E -w 80% -h 70% -d '#{pane_current_path}' 'taskvoice --overlay'"
             ),
             "{tmux}"
         );
-        let zellij = run_install(InstallTarget::Zellij, false, None, &[]).unwrap();
+        let zellij = run_install(InstallTarget::Zellij, InstallOptions::default(), &[]).unwrap();
         assert!(
             zellij.contains("Run \"taskvoice\" \"--overlay\""),
             "{zellij}"
         );
         assert!(zellij.contains("close_on_exit true"), "{zellij}");
-        let wezterm = run_install(InstallTarget::Wezterm, false, None, &[]).unwrap();
+        let wezterm = run_install(InstallTarget::Wezterm, InstallOptions::default(), &[]).unwrap();
         assert!(
             wezterm.contains("args = { 'taskvoice', '--overlay' }"),
             "{wezterm}"
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn kitty_binding_text_uses_keys_kitty_leaves_free() {
         assert_eq!(
-            run_install(InstallTarget::Kitty, false, None, &[]).unwrap(),
+            run_install(InstallTarget::Kitty, InstallOptions::default(), &[]).unwrap(),
             "# Add to ~/.config/kitty/kitty.conf (or run `taskvoice install kitty --apply`):\n\n\
              # taskvoice overlays: capture, capture without the repository's project, and ask\n\
              map ctrl+shift+d launch --type=overlay --cwd=current taskvoice --overlay\n\

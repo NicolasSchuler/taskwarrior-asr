@@ -581,7 +581,16 @@ impl<'a> Session<'a> {
 /// `taskvoice install TARGET`: print the setup, or with `--apply` write it.
 fn install_command(args: &cli::InstallArgs) -> anyhow::Result<()> {
     let read_tools: Vec<&str> = mcp::auto_approved_tool_names().collect();
-    let output = install::run_install(args.target, args.apply, args.shell, &read_tools)?;
+    let output = install::run_install(
+        args.target,
+        install::InstallOptions {
+            apply: args.apply,
+            shell: args.shell,
+            skill_destination: args.to,
+            skill_dir: args.dir.as_deref(),
+        },
+        &read_tools,
+    )?;
     write!(io::stdout().lock(), "{output}")?;
     Ok(())
 }

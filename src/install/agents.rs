@@ -627,6 +627,9 @@ fn extras(agent: &Agent, read_tools: &[&str]) -> String {
         }
         _ => {}
     }
+    out.push_str(
+        "\n# Optional: install the reusable agent skill (SKILL.md; add --to AGENT for an agent-specific folder):\ntaskvoice install skill --apply\n",
+    );
     out.push_str(&format!(
         "\n# Optional: lines for your AGENTS.md (or CLAUDE.md, GEMINI.md):\n{AGENTS_MD_SNIPPET}\n"
     ));
@@ -814,9 +817,10 @@ mod tests {
         );
         let skill = include_str!("../../plugins/taskvoice/skills/taskvoice/SKILL.md");
         assert!(skill.starts_with("---\nname: taskvoice\ndescription: "));
-        assert!(
-            skill.ends_with(&format!("{AGENTS_MD_SNIPPET}\n")),
-            "{skill}"
+        assert_eq!(
+            skill,
+            super::super::skill::SKILL_MD,
+            "plugins/taskvoice/skills/taskvoice/SKILL.md must match skills/taskvoice/SKILL.md"
         );
         let manifest: Value = serde_json::from_str(include_str!(
             "../../plugins/taskvoice/.claude-plugin/plugin.json"
@@ -865,6 +869,8 @@ mod tests {
             agy.contains("agy mcp add taskvoice /b/taskvoice mcp\n"),
             "{agy}"
         );
+        assert!(text.contains("taskvoice install skill --apply"), "{text}");
+        assert!(agy.contains("taskvoice install skill --apply"), "{agy}");
         assert_eq!(AGENTS_MD_SNIPPET.lines().count(), 4);
     }
 }

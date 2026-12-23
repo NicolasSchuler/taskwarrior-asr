@@ -328,3 +328,152 @@ fn writeln_stderr(line: &str) -> std::io::Result<()> {
     use std::io::Write;
     writeln!(std::io::stderr(), "{line}")
 }
+
+#[test]
+fn skill_target_prints_and_installs_with_destinations_backups_and_validation() {
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &support::net::unreachable_url(),
+    );
+    let home = env._tmp.path();
+    let expected_skill = include_str!("../skills/taskvoice/SKILL.md");
+
+    // Without --apply: prints the exact raw SKILL.md and writes nothing.
+    let printed = install(&env, "/usr/bin:/bin", &["skill"]);
+    assert!(printed.status.success(), "{printed:?}");
+    assert!(printed.stderr.is_empty(), "{printed:?}");
+    assert_eq!(text(&printed.stdout), expected_skill);
+    assert!(!home.join(".agents/skills/taskvoice/SKILL.md").exists());
+
+    // Default --apply installs to ~/.agents/skills/taskvoice/SKILL.md without a backup.
+    let default_path = home.join(".agents/skills/taskvoice/SKILL.md");
+    let applied = install(&env, "/usr/bin:/bin", &["skill", "--apply"]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(
+        text(&applied.stdout).contains("✓ Installed taskvoice skill to "),
+        "{applied:?}"
+    );
+    assert_eq!(fs::read_to_string(&default_path).unwrap(), expected_skill);
+    assert!(
+        !home
+            .join(".agents/skills/taskvoice/SKILL.md.taskvoice.bak")
+            .exists()
+    );
+
+    // Repeating --apply is a no-op.
+    let again = install(&env, "/usr/bin:/bin", &["skill", "--apply"]);
+    assert!(again.status.success(), "{again:?}");
+    assert!(
+        text(&again.stdout).contains("already up to date"),
+        "{again:?}"
+    );
+    assert!(
+        !home
+            .join(".agents/skills/taskvoice/SKILL.md.taskvoice.bak")
+            .exists()
+    );
+
+    // Modifying the file and re-applying backs up the previous content privately.
+    fs::write(&default_path, "# local override\n").unwrap();
+    let updated = install(&env, "/usr/bin:/bin", &["skill", "--apply"]);
+    assert!(updated.status.success(), "{updated:?}");
+    assert!(
+        text(&updated.stdout).contains("the previous version is in "),
+        "{updated:?}"
+    );
+    assert_eq!(fs::read_to_string(&default_path).unwrap(), expected_skill);
+    let backup = home.join(".agents/skills/taskvoice/SKILL.md.taskvoice.bak");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "# local override\n");
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Built-in `--to` destinations.
+    for (dest, expected_path) in [
+        (
+            "project",
+            env.repo.join(".agents/skills/taskvoice/SKILL.md"),
+        ),
+        ("claude", home.join(".claude/skills/taskvoice/SKILL.md")),
+        ("gemini", home.join(".gemini/skills/taskvoice/SKILL.md")),
+        ("agy", home.join(".gemini/config/skills/taskvoice/SKILL.md")),
+        ("cursor", home.join(".cursor/skills/taskvoice/SKILL.md")),
+    ] {
+        let out = install(&env, "/usr/bin:/bin", &["skill", "--apply", "--to", dest]);
+        assert!(out.status.success(), "{dest}: {out:?}");
+        assert_eq!(
+            fs::read_to_string(&expected_path).unwrap(),
+            expected_skill,
+            "{dest}"
+        );
+    }
+
+    // CODEX_HOME and COPILOT_HOME overrides are honored.
+    let codex_home = home.join("custom-codex");
+    let codex_out = env
+        .cmd()
+        .env("PATH", "/usr/bin:/bin")
+        .env("CODEX_HOME", &codex_home)
+        .args(["install", "skill", "--apply", "--to", "codex"])
+        .output()
+        .unwrap();
+    assert!(codex_out.status.success(), "{codex_out:?}");
+    assert_eq!(
+        fs::read_to_string(codex_home.join("skills/taskvoice/SKILL.md")).unwrap(),
+        expected_skill
+    );
+
+    let copilot_home = home.join("custom-copilot");
+    let vscode_out = env
+        .cmd()
+        .env("PATH", "/usr/bin:/bin")
+        .env("COPILOT_HOME", &copilot_home)
+        .args(["install", "skill", "--apply", "--to", "vscode"])
+        .output()
+        .unwrap();
+    assert!(vscode_out.status.success(), "{vscode_out:?}");
+    assert_eq!(
+        fs::read_to_string(copilot_home.join("skills/taskvoice/SKILL.md")).unwrap(),
+        expected_skill
+    );
+
+    // Custom `--dir` installs to <DIR>/taskvoice/SKILL.md.
+    let custom_dir = home.join("custom-skills");
+    let custom_out = install(
+        &env,
+        "/usr/bin:/bin",
+        &["skill", "--apply", "--dir", custom_dir.to_str().unwrap()],
+    );
+    assert!(custom_out.status.success(), "{custom_out:?}");
+    assert_eq!(
+        fs::read_to_string(custom_dir.join("taskvoice/SKILL.md")).unwrap(),
+        expected_skill
+    );
+
+    // Invalid flag combinations exit with usage code 2.
+    let custom_str = custom_dir.to_str().unwrap();
+    for (args, expected_err) in [
+        (vec!["skill", "--to", "claude"], "`--to` only applies"),
+        (
+            vec!["claude", "--apply", "--to", "claude"],
+            "`--to` only applies",
+        ),
+        (vec!["skill", "--dir", custom_str], "`--dir` only applies"),
+        (
+            vec!["claude", "--apply", "--dir", custom_str],
+            "`--dir` only applies",
+        ),
+        (
+            vec!["skill", "--apply", "--to", "claude", "--dir", custom_str],
+            "cannot be used with",
+        ),
+    ] {
+        let out = install(&env, "/usr/bin:/bin", &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(
+            text(&out.stderr).contains(expected_err),
+            "{args:?}: {out:?}"
+        );
+    }
+}

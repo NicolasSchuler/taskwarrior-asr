@@ -2,7 +2,7 @@
 
 Give a coding agent a project brief, or connect it over the Model Context Protocol (MCP) to read and update Taskwarrior.
 
-[Connect](#connect-your-agent) · [Check access](#check-the-connection) · [Tools](#tools) · [Limit access](#limit-what-an-agent-can-do) · [Project scope](#how-tool-calls-behave) · [Use a brief instead](#agents-without-mcp)
+[Connect](#connect-your-agent) · [Agent skill](#agent-skill) · [Check access](#check-the-connection) · [Tools](#tools) · [Limit access](#limit-what-an-agent-can-do) · [Project scope](#how-tool-calls-behave) · [Use a brief instead](#agents-without-mcp)
 
 ## Try it without any speech or LLM server
 
@@ -36,13 +36,13 @@ Each method starts `taskvoice mcp` as a local process communicating over standar
 - `--apply` changes nothing when the agent already runs taskvoice's server, and refuses to replace a different server named `taskvoice`: remove or rename it first. Running it again is safe.
 - A JSON file keeps its comments, order and other entries; the previous version is saved next to it as `FILE.taskvoice.bak`.
 - If the agent's command is not installed, `--apply` stops and prints the command to run yourself.
-- `install claude` also prints an optional allowlist for the read-only task tools and a `SessionStart` hook that adds `taskvoice context --repo-only --limit 30 --findings-limit 10` to each session; `install agy` prints the Antigravity allowlist. The allowlists leave out `list_meetings` and `get_meeting`, so the agent asks before it reads your meetings. Both print lines for your `AGENTS.md`.
+- `install claude` also prints an optional allowlist for the read-only task tools and a `SessionStart` hook that adds `taskvoice context --repo-only --limit 30 --findings-limit 10` to each session; `install agy` prints the Antigravity allowlist. The allowlists leave out `list_meetings` and `get_meeting`, so the agent asks before it reads your meetings. Every agent target also points to `taskvoice install skill --apply` and prints lines for your `AGENTS.md`.
 
 Formats and commands were checked against each agent's documentation in December 2026 ([Claude Code](https://code.claude.com/docs/en/mcp), [Codex](https://learn.chatgpt.com/docs/extend/mcp), [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/), [Antigravity](https://antigravity.google/docs/mcp), [Cursor](https://cursor.com/docs/mcp), [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration), [Zed](https://zed.dev/docs/ai/mcp), [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)). **The project's tests use fake agent commands and temporary files; none of these setups has been tried with the real agent.**
 
 ### Claude Code plugin
 
-Instead of `install claude`, Claude Code can install taskvoice as a plugin: the MCP server, the session brief and a skill with the agent instructions. `taskvoice` must be on your `PATH`.
+Instead of `install claude`, Claude Code can install taskvoice as a plugin: the MCP server, the session brief and the reusable [agent skill](#agent-skill). `taskvoice` must be on your `PATH`.
 
 ```bash
 claude plugin marketplace add NicolasSchuler/taskwarrior-asr
@@ -67,6 +67,21 @@ Set the command to `taskvoice` and give it one argument, `mcp`. If your client u
 ```
 
 If a desktop client cannot find `taskvoice` on its `PATH`, use the absolute path printed by `command -v taskvoice`. To set a default project such as `paper`, use `"args": ["-p", "paper", "mcp"]`. To [limit what the agent can do](#limit-what-an-agent-can-do), add `--read-only` or `--lock-project paper` after `mcp`.
+
+## Agent skill
+
+[skills/taskvoice/SKILL.md](../skills/taskvoice/SKILL.md) is a reusable coding-agent skill (following the Agent Skills format) embedded in the `taskvoice` binary. It guides any coding agent through both the MCP tools (preferred when connected) and the direct CLI commands when MCP is not connected, without needing a model server in taskvoice.
+
+```bash
+taskvoice install skill                         # print SKILL.md
+taskvoice install skill --apply                 # install to ~/.agents/skills/taskvoice/SKILL.md
+taskvoice install skill --apply --to claude     # or codex, gemini, agy, cursor, vscode, project
+taskvoice install skill --apply --dir DIR       # install to DIR/taskvoice/SKILL.md
+```
+
+Replace `DIR` with your agent's skills directory. `--to project` writes `.agents/skills/taskvoice/SKILL.md` in the current working directory so a repository can share the skill. Repeating `--apply` leaves an unchanged file alone, and backs up a modified file next to it as `SKILL.md.taskvoice.bak`.
+
+Repository-based skill installers can also load `skills/taskvoice/SKILL.md` directly from GitHub (`NicolasSchuler/taskwarrior-asr`), and the [Claude Code plugin](#claude-code-plugin) ships the same file. See `taskvoice install --help` for every `--to` destination.
 
 ## Check the connection
 

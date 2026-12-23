@@ -1,18 +1,20 @@
 //! `taskvoice install TARGET`: snippets that connect taskvoice to terminals (Kitty, tmux,
-//! Zellij, WezTerm), the shell, global hotkey tools and coding agents over MCP, and the
-//! detection `doctor` uses to report which of them are set up ([`detect_integrations`]).
+//! Zellij, WezTerm), the shell, global hotkey tools, coding agents over MCP, and the reusable
+//! coding-agent skill (`skill`), plus the detection `doctor` uses to report which of them are
+//! set up ([`detect_integrations`]).
 //!
 //! `InstallTarget::apply` is the one place that decides what `--apply` does for a target:
 //! nothing for the targets that only print text (the command line refuses `--apply` for them),
-//! append the free Kitty keys to `kitty.conf`, run a coding agent's own registration command, or
+//! append the free Kitty keys to `kitty.conf`, run a coding agent's own registration command,
 //! add one entry to an agent's JSON settings file, keeping the rest of it (see `json_edit`):
-//! an MCP server, or the session-end hook of `taskvoice harvest` (`harvest`).
+//! an MCP server, or the session-end hook of `taskvoice harvest` (`harvest`), or install the
+//! embedded `SKILL.md` into an agent's skills folder (`skill`).
 //! Without `--apply` nothing is changed. Every change can be repeated: an entry that already
 //! runs taskvoice is left alone, and a different entry under taskvoice's name is never replaced.
 //! Older versions suggested Kitty's own paste and background-opacity keys; those mappings are
 //! pointed out (by `doctor` and by `install kitty --apply`) but never rewritten.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
@@ -24,11 +26,13 @@ mod hotkeys;
 mod json_edit;
 mod kitty_conf;
 mod shell;
+mod skill;
 mod terminals;
 
 pub use hotkeys::{HotkeyPlatform, hotkey_snippet};
 pub(crate) use kitty_conf::read_mappings as read_kitty_mappings;
 pub use shell::ShellKind;
+pub use skill::SkillDestination;
 pub(crate) use terminals::old_kitty_key_advice;
 pub use terminals::{install_kitty, kitty_keys};
 
@@ -72,6 +76,18 @@ pub enum InstallTarget {
     /// Codex's session-end hook for `taskvoice harvest` (`--apply` adds it to
     /// ~/.codex/hooks.json).
     CodexHarvest,
+    /// Reusable coding-agent skill (prints `SKILL.md`; `--apply` installs it to
+    /// ~/.agents/skills/taskvoice/SKILL.md or `--to`/`--dir`).
+    Skill,
+}
+
+/// Options for [`run_install`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InstallOptions<'a> {
+    pub apply: bool,
+    pub shell: Option<ShellKind>,
+    pub skill_destination: Option<SkillDestination>,
+    pub skill_dir: Option<&'a Path>,
 }
 
 /// What `--apply` does for a target.
@@ -85,6 +101,8 @@ pub(crate) enum Apply {
     AgentCommand,
     /// Add one entry to the agent's JSON settings file.
     JsonEntry,
+    /// Write the embedded `SKILL.md` into the chosen skills folder.
+    SkillFile,
 }
 
 impl InstallTarget {
@@ -111,6 +129,7 @@ impl InstallTarget {
                 "`install zed` only prints the entry, so there is nothing to `--apply`: run `taskvoice install zed` and add it to Zed's settings.json",
             ),
             Self::ClaudeHarvest | Self::CodexHarvest => Apply::JsonEntry,
+            Self::Skill => Apply::SkillFile,
             agent => agents::agent(agent).map_or(
                 Apply::PrintOnly("nothing to apply for this target"),
                 agents::Agent::apply,
@@ -127,38 +146,48 @@ pub fn print_only_note(target: InstallTarget) -> Option<&'static str> {
     }
 }
 
-/// The text `taskvoice install TARGET` prints, after doing what `apply` asks for. `shell` picks
-/// the shell of `install shell`; `read_tools` names the MCP tools an agent may run without asking
-/// (`mcp::auto_approved_tool_names`).
+/// The text `taskvoice install TARGET` prints, after doing what `options.apply` asks for.
+/// `options.shell` picks the shell of `install shell`; `options.skill_destination` and
+/// `options.skill_dir` select where `install skill --apply` writes; `read_tools` names the MCP
+/// tools an agent may run without asking (`mcp::auto_approved_tool_names`).
 pub fn run_install(
     target: InstallTarget,
-    apply: bool,
-    shell: Option<ShellKind>,
+    options: InstallOptions<'_>,
     read_tools: &[&str],
 ) -> anyhow::Result<String> {
     let exe = taskvoice_exe();
     let mut out = match target {
-        InstallTarget::Kitty => install_kitty(apply)?,
+        InstallTarget::Kitty => install_kitty(options.apply)?,
         InstallTarget::Tmux => terminals::tmux_snippet(),
         InstallTarget::Zellij => terminals::zellij_snippet(),
         InstallTarget::Wezterm => terminals::wezterm_snippet(),
-        InstallTarget::Shell => shell::shell_snippet(shell),
+        InstallTarget::Shell => shell::shell_snippet(options.shell),
         InstallTarget::Hotkey => hotkey_snippet(HotkeyPlatform::current(), &exe),
         InstallTarget::ClaudeHarvest => harvest::install(
             harvest::HookAgent::Claude,
-            apply,
+            options.apply,
             &IntegrationPaths::from_env(),
             &exe,
         )?,
         InstallTarget::CodexHarvest => harvest::install(
             harvest::HookAgent::Codex,
-            apply,
+            options.apply,
             &IntegrationPaths::from_env(),
             &exe,
         )?,
+        InstallTarget::Skill => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            skill::install(
+                options.apply,
+                options.skill_destination,
+                options.skill_dir,
+                &IntegrationPaths::from_env(),
+                &cwd,
+            )?
+        }
         agent => agents::install(
             agent,
-            apply,
+            options.apply,
             &IntegrationPaths::from_env(),
             &exe,
             read_tools,
@@ -320,6 +349,7 @@ mod tests {
         assert_eq!(InstallTarget::Kitty.apply(), Apply::AppendFile);
         assert_eq!(InstallTarget::Claude.apply(), Apply::AgentCommand);
         assert_eq!(InstallTarget::Cursor.apply(), Apply::JsonEntry);
+        assert_eq!(InstallTarget::Skill.apply(), Apply::SkillFile);
         assert!(matches!(InstallTarget::Zed.apply(), Apply::PrintOnly(_)));
     }
 
@@ -329,7 +359,7 @@ mod tests {
             if *target == InstallTarget::Kitty {
                 continue; // Reads the real kitty.conf only with --apply; covered separately.
             }
-            let text = run_install(*target, false, None, &[]).unwrap();
+            let text = run_install(*target, InstallOptions::default(), &[]).unwrap();
             assert!(
                 text.ends_with('\n') && !text.trim().is_empty(),
                 "{target:?}: {text}"

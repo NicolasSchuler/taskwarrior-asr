@@ -63,7 +63,7 @@ taskvoice today --plain                     # the project's open tasks
 - [Manage tasks directly](docs/daily-use.md#quick-commands-no-ai-needed) with `taskvoice add`, `note`, `done` and `today`. They need no model.
 - [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. A language model proposes changes for Review.
 - [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. `taskvoice init` finds speech-to-text and language model servers on this computer or sets up a provider, and tests the connection. You can also [summarize meetings](docs/meetings.md).
-- [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), or print a project brief with `taskvoice context`. Neither needs a model server in taskvoice.
+- [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), install the reusable agent skill with `taskvoice install skill --apply`, or print a project brief with `taskvoice context`. None of these needs a model server in taskvoice.
 - [Keep what an agent session found](docs/coding-agents.md#keep-what-a-session-found): an opt-in session-end hook proposes its findings and open tasks in the inbox for Review.
 
 Before typing or speaking captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` save without Review.

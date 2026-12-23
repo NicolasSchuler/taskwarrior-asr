@@ -17,7 +17,7 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
 
 use crate::config::SpeakerLabels;
 use crate::domain::{InputError, Priority, normalize_due, sanitize_project, sanitize_tag};
-use crate::install::{InstallTarget, ShellKind, print_only_note};
+use crate::install::{InstallTarget, ShellKind, SkillDestination, print_only_note};
 use crate::text::search::parse_date_bound;
 
 /// Heading under which every subcommand's help lists the options shared by all commands, so they
@@ -521,8 +521,10 @@ pub enum Command {
 
     /// Print or install hotkey, shell, terminal and agent setups.
     ///
-    /// Prints the setup for a terminal, your shell, a global hotkey or a coding agent; with
-    /// `--apply`, where offered, writes it after showing what changes.
+    /// Prints the setup for a terminal, your shell, a global hotkey, a coding agent or the
+    /// reusable agent skill (`skill`); with `--apply`, where offered, writes it after showing
+    /// what changes.
+    #[command(after_help = INSTALL_EXAMPLES)]
     Install(InstallArgs),
 
     /// A short tour on practice tasks; needs no server.
@@ -569,6 +571,14 @@ Examples:
 Only messages of you and the agent are sent, without tool calls or tool output.
 Known forms of keys and passwords are replaced; one written in prose is not.
 See docs/coding-agents.md.";
+
+const INSTALL_EXAMPLES: &str = "\
+Examples:
+  taskvoice install claude --apply          Register the MCP server
+  taskvoice install skill                   Print the reusable SKILL.md
+  taskvoice install skill --apply           Install to ~/.agents/skills/
+  taskvoice install skill --apply --to claude
+  taskvoice install shell --shell zsh       Ready-to-eval shell hook";
 
 const COMPLETIONS_EXAMPLES: &str = "\
 Examples:
@@ -1647,10 +1657,10 @@ pub struct InstallArgs {
     pub target: InstallTarget,
 
     /// Make the change instead of printing it: append free keys to kitty.conf (`kitty`), run the
-    /// agent's own `mcp add` command (`claude`, `codex`, `gemini`, `agy`) or add one entry to its
-    /// JSON settings, keeping the rest and a backup (`cursor`, `vscode`, `claude-desktop`), or
-    /// add the session-end hook the same way (`claude-harvest`, `codex-harvest`). The other
-    /// targets only print text.
+    /// agent's own `mcp add` command (`claude`, `codex`, `gemini`, `agy`), add one entry to its
+    /// JSON settings, keeping the rest and a backup (`cursor`, `vscode`, `claude-desktop`), add
+    /// the session-end hook the same way (`claude-harvest`, `codex-harvest`), or write the
+    /// reusable agent skill (`skill`). The other targets only print text.
     #[arg(long)]
     pub apply: bool,
 
@@ -1658,6 +1668,16 @@ pub struct InstallArgs {
     /// `eval "$(taskvoice install shell --shell zsh)"` in ~/.zshrc.
     #[arg(long, value_enum, value_name = "SHELL")]
     pub shell: Option<ShellKind>,
+
+    /// With `install skill --apply`: destination for `taskvoice/SKILL.md` (defaults to `agents`,
+    /// i.e. ~/.agents/skills/taskvoice/SKILL.md).
+    #[arg(long, value_enum, value_name = "DESTINATION")]
+    pub to: Option<SkillDestination>,
+
+    /// With `install skill --apply`: install `taskvoice/SKILL.md` inside this skills folder
+    /// instead of a built-in destination.
+    #[arg(long, value_name = "DIR", conflicts_with = "to")]
+    pub dir: Option<PathBuf>,
 }
 
 /// The date forms `--due` / `--wait` accept, for error messages.
@@ -2394,6 +2414,16 @@ impl Cli {
             if args.shell.is_some() && args.target != InstallTarget::Shell {
                 return Some("`--shell` only applies to `taskvoice install shell`".to_string());
             }
+            if args.to.is_some() && (args.target != InstallTarget::Skill || !args.apply) {
+                return Some(
+                    "`--to` only applies to `taskvoice install skill --apply`".to_string(),
+                );
+            }
+            if args.dir.is_some() && (args.target != InstallTarget::Skill || !args.apply) {
+                return Some(
+                    "`--dir` only applies to `taskvoice install skill --apply`".to_string(),
+                );
+            }
         }
 
         None
@@ -2767,9 +2797,37 @@ mod tests {
                 &["meet", "--title", "X", "reprocess", "latest"],
                 "options of `meeting reprocess` go after it",
             ),
-            // `install --apply` for print-only targets.
+            // `install --apply` for print-only targets, and `--to`/`--dir` misuse.
             (&["install", "shell", "--apply"], "~/.zshrc"),
             (&["install", "hotkey", "--apply"], "only prints"),
+            (
+                &["install", "skill", "--to", "claude"],
+                "`--to` only applies to `taskvoice install skill --apply`",
+            ),
+            (
+                &["install", "claude", "--apply", "--to", "claude"],
+                "`--to` only applies to `taskvoice install skill --apply`",
+            ),
+            (
+                &["install", "skill", "--dir", "/tmp/skills"],
+                "`--dir` only applies to `taskvoice install skill --apply`",
+            ),
+            (
+                &["install", "claude", "--apply", "--dir", "/tmp/skills"],
+                "`--dir` only applies to `taskvoice install skill --apply`",
+            ),
+            (
+                &[
+                    "install",
+                    "skill",
+                    "--apply",
+                    "--to",
+                    "claude",
+                    "--dir",
+                    "/tmp/skills",
+                ],
+                "cannot be used with",
+            ),
         ];
         for (args, expected) in cases {
             let err = rejection(args);
@@ -2857,6 +2915,10 @@ mod tests {
             &["install", "kitty", "--apply"],
             &["install", "agy"],
             &["install", "shell"],
+            &["install", "skill"],
+            &["install", "skill", "--apply"],
+            &["install", "skill", "--apply", "--to", "claude"],
+            &["install", "skill", "--apply", "--dir", "/tmp/skills"],
             &["-p", "override.proj", "mcp"],
             &["done", "benchmark", "--first", "--json"],
             &["text", "--timings", "--plain", "--yes", "x"],

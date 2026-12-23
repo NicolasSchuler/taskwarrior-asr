@@ -153,7 +153,7 @@ complete_words taskvoice meeting ''
     for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
         assert!(lines[2].split(' ').any(|w| w == shell), "{stdout}");
     }
-    for target in ["kitty", "shell", "hotkey", "agy"] {
+    for target in ["kitty", "shell", "hotkey", "agy", "skill"] {
         assert!(lines[3].split(' ').any(|w| w == target), "{stdout}");
     }
     for sub in ["list", "show", "reprocess", "delete"] {
