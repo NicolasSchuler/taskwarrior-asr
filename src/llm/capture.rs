@@ -83,7 +83,9 @@ impl LlmClient {
             ),
             Err(err) => fallback(
                 Vec::new(),
-                format!("LLM structuring failed ({err}). Kept raw transcript as a todo."),
+                format!(
+                    "Your words could not be sorted into tasks: {err}. They are kept word for word as one task."
+                ),
                 err,
             ),
         }

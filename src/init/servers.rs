@@ -156,7 +156,7 @@ pub(crate) fn default_local_servers() -> Vec<LocalServer> {
             8080,
             "llama.cpp (older builds), LocalAI, whisper.cpp or similar",
         ),
-        (8081, "speech-to-text server (taskvoice's default port)"),
+        (8081, "speech server (taskvoice's default port)"),
         (8000, "vLLM, speaches or similar"),
         (1337, "Jan"),
     ]

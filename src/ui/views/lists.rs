@@ -636,7 +636,7 @@ pub fn render_digest_markdown(report: &DigestReport<'_>) -> String {
     out.push(format!("# Digest — {safe_scope} (last {since_days}d)"));
     out.push(String::new());
     out.push(format!(
-        "_Completed: {} · Findings (+{}): {} · Active: {} · Open ready: {} · Stale (≥14d): {}_",
+        "_Completed: {} · Findings (+{}): {} · Active: {} · Open: {} · Untouched for 14 days or more: {}_",
         completed.len(),
         sanitize_display_text(finding_tag),
         findings.len(),

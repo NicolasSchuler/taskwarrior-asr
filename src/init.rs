@@ -305,7 +305,7 @@ pub async fn run_init_with(
 
     let taskwarrior_needs_setup = report_taskwarrior(p, &env.taskwarrior)?;
     p.say(
-        "[Enter] take the answer shown · [Esc] back · [Ctrl+C] cancel, save nothing",
+        "[Enter] take the answer shown · [Esc] back · [Ctrl+C] leave, nothing is saved",
         style::muted,
     )?;
 
@@ -477,7 +477,7 @@ impl Wizard<'_, '_> {
                     Some(previous) => step = previous,
                     None => writeln!(
                         self.p.out,
-                        "   This is the first question; Ctrl+C cancels without saving."
+                        "   This is the first question; Ctrl+C leaves without saving."
                     )?,
                 },
                 Nav::Rewind(target) => {
@@ -924,7 +924,7 @@ impl Wizard<'_, '_> {
                 return Ok(Nav::Next(next));
             }
         }
-        self.note(&format!("Testing {origin}… (Ctrl+C cancels)"))?;
+        self.note(&format!("Testing {origin}… (Ctrl+C leaves)"))?;
         self.p.out.flush()?;
         let Some(result) =
             servers::run_test(&self.d.cfg, s, crate::shutdown::termination_requested).await

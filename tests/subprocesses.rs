@@ -67,7 +67,7 @@ fn a_repeated_status_in_the_cooldown_runs_neither_git_nor_task() {
     };
     // Outside the window: one `git rev-parse` (no separate short-SHA call) and one export.
     let (shown, counts) = status(&env.repo, &[]);
-    assert!(shown.contains("1 ready"), "{shown}");
+    assert!(shown.contains("1 open"), "{shown}");
     assert_eq!(counts, (1, 1));
     // Again in the same folder: nothing runs.
     assert_eq!(status(&env.repo, &[]), (String::new(), (0, 0)));

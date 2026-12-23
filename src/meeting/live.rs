@@ -224,7 +224,7 @@ fn spawn_spooler(
                 rec.updated_at = Utc::now();
                 spool_session
                     .save(&rec)
-                    .context("could not save the chunk index")?;
+                    .context("could not save the list of recorded parts")?;
             }
 
             if live_transcribe && let Some(wav_name) = asr_job {
@@ -390,7 +390,7 @@ fn spawn_live_asr(
                 let mut rec = rec_asr
                     .lock()
                     .ok()
-                    .context("meeting ASR lost its session")?;
+                    .context("the meeting's transcription lost its session")?;
                 let MeetingRecord {
                     chunks, attendees, ..
                 } = &mut *rec;
@@ -430,7 +430,7 @@ fn spawn_live_asr(
                     let mut rec = rec_asr
                         .lock()
                         .ok()
-                        .context("meeting ASR lost its session")?;
+                        .context("the meeting's transcription lost its session")?;
                     runner.apply(&mut rec.chunks, reply);
                     rec.transcript = assemble_chunks_transcript(&rec.chunks);
                     rec.updated_at = Utc::now();
@@ -500,12 +500,12 @@ pub(super) fn live_capture_warnings(
     }
     if capture.lost_secs > 0.0 {
         warns.push(format!(
-            "{:.1}s of audio could not be saved because the chunk writer had stopped",
+            "{:.1}s of audio could not be saved because writing to disk had stopped",
             capture.lost_secs
         ));
     } else if capture.handoff_overrun && !capture.buffer_limit_hit {
         warns.push(
-            "writing audio chunks to disk fell behind during the recording; the audio was held in memory until it caught up, and none was lost".to_string(),
+            "writing the recording to disk fell behind; the audio was held in memory until it caught up, and none was lost".to_string(),
         );
     }
     warns

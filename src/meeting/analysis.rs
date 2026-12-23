@@ -23,6 +23,7 @@ use crate::domain::{CommitOptions, ItemKind, StructuredItem};
 use crate::history::UndoBatch;
 use crate::llm::{
     LlmClient, LlmError, MeetingAnalysis, MeetingAnalysisContext, MeetingAnalysisOutcome,
+    NO_SUMMARY_YET,
 };
 use crate::notify::{send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
@@ -40,9 +41,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn is_fallback_meeting_analysis(analysis: &MeetingAnalysis) -> bool {
-    analysis
-        .summary
-        .contains("LLM summarization was unavailable.")
+    // Meetings saved up to taskvoice 0.2.2 carry the second sentence.
+    [NO_SUMMARY_YET, "LLM summarization was unavailable."]
+        .iter()
+        .any(|sentence| analysis.summary.contains(sentence))
         && analysis.key_decisions.is_empty()
         && analysis.discussion_topics.is_empty()
         && analysis.open_questions.is_empty()
@@ -510,7 +512,7 @@ impl SummaryRun<'_> {
         let CaptureRequest { cfg, cwd, .. } = self.request;
         let session = self.session;
         if record.progress.commit_pending && !recommit {
-            record.add_warning("An earlier Taskwarrior write has an unknown outcome. Check Taskwarrior before using `--recommit`");
+            record.add_warning("An earlier save to Taskwarrior may be incomplete. Check Taskwarrior before saving again with `--recommit`");
         }
         if record.progress.pending_retry {
             record.add_warning("Some tasks were not saved: `taskvoice inbox` opens them");
@@ -661,7 +663,7 @@ impl SummaryRun<'_> {
         record.updated_at = Utc::now();
         session
             .save(record)
-            .context("could not mark the meeting for commit. No tasks were written")?;
+            .context("could not prepare the meeting for saving. No tasks were written")?;
         if crate::shutdown::termination_requested() {
             record.progress.commit_pending = previous_pending;
             session.save(record)?;
@@ -855,15 +857,15 @@ impl SummaryRun<'_> {
         let n = committed.len();
         let recovery = match session_saved {
             Err(e) => format!(
-                "meeting `{id}` could not save the commit outcome ({e}). Check Taskwarrior before recommitting"
+                "meeting `{id}`: what was saved could not be recorded ({e}). Check Taskwarrior before saving again"
             ),
             Ok(()) if failure.uncertain() => {
                 format!(
-                    "meeting `{id}` has an unconfirmed task write. Automatic recommit is disabled"
+                    "meeting `{id}`: it is not known whether the last task was written, so taskvoice saves none of them again by itself"
                 )
             }
             Ok(()) if committed.is_empty() => format!(
-                "meeting `{id}`: no tasks were committed; the summary is saved (run `taskvoice meeting reprocess {id}` to propose the tasks again)"
+                "meeting `{id}`: no tasks were saved; the summary is (run `taskvoice meeting reprocess {id}` to propose the tasks again)"
             ),
             Ok(()) => {
                 let (tasks, were, them) = if n == 1 {
@@ -872,7 +874,7 @@ impl SummaryRun<'_> {
                     ("tasks", "were", "them")
                 };
                 format!(
-                    "meeting `{id}`: {n} {tasks} {were} committed and recorded in the session, so `taskvoice meeting reprocess {id}` will not create {them} again"
+                    "meeting `{id}`: {n} {tasks} {were} saved, so `taskvoice meeting reprocess {id}` will not save {them} again"
                 )
             }
         };

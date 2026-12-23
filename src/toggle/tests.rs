@@ -727,7 +727,7 @@ fn a_press_without_a_speech_to_text_server_starts_nothing_but_still_stops() {
     for intent in [ToggleIntent::Toggle, ToggleIntent::Start] {
         let err = run_toggle(unset_up(intent)).unwrap_err();
         assert!(
-            format!("{err:#}").contains("no speech-to-text server is set up"),
+            format!("{err:#}").contains("no speech server is set up"),
             "{err:#}"
         );
         assert!(!default_pid_file(state).exists());
@@ -743,7 +743,7 @@ fn a_press_without_a_speech_to_text_server_starts_nothing_but_still_stops() {
     })
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("address is not usable"),
+        format!("{err:#}").contains("the address of the speech server is not usable"),
         "{err:#}"
     );
     assert!(!default_pid_file(state).exists());

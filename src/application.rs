@@ -122,7 +122,7 @@ pub(crate) fn require_confirmation_possible(
         return Ok(());
     };
     Err(ConfirmationRequired(format!(
-        "refusing to {what}: {reason}, so the proposed items could not be confirmed (pass --yes to commit them without review)"
+        "refusing to {what}: {reason}, so the proposed items could not be confirmed (pass --yes to save them without Review)"
     )))
 }
 

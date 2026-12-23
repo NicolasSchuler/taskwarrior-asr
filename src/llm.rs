@@ -23,6 +23,8 @@ use thiserror::Error;
 use crate::domain::{LeftOut, StructuredItem, TwTask};
 use crate::http::{ConnectFailure, attempts_note};
 
+pub(crate) use meeting::NO_SUMMARY_YET;
+
 #[cfg(test)]
 pub use meeting::split_transcript_segments;
 #[cfg(test)]
@@ -42,21 +44,23 @@ pub use validation::{
 pub enum LlmError {
     /// The server answered HTTP 401 or 403. `hint` says where the API key was expected to come
     /// from, without revealing it.
-    #[error("LLM authentication failed (HTTP 401/403): {hint}")]
+    #[error("the language model server refused the API key (HTTP 401/403): {hint}")]
     Unauthorized { hint: String },
 
     /// The server answered HTTP 404 for the chat-completions URL.
-    #[error("LLM endpoint or model not found (HTTP 404) at `{url}` (model `{model}`)")]
+    #[error(
+        "the language model server has no such address or model (HTTP 404): `{url}` (model `{model}`)"
+    )]
     NotFound { url: String, model: String },
 
     /// The overall deadline (`llm.timeout_secs`, at least 5 s, covering all attempts) ran out
     /// while sending or reading the response. Not retried.
-    #[error("LLM request timed out after {timeout_secs}s against `{url}`")]
+    #[error("the language model at `{url}` did not answer within {timeout_secs}s")]
     Timeout { url: String, timeout_secs: u64 },
 
     /// The request could not be delivered (connection refused, DNS, TLS, connect timeout, broken
     /// send), or the HTTP client could not be built. `attempts` counts the sends made.
-    #[error("could not connect to LLM server at `{url}`{}: {details}", attempts_note(*attempts))]
+    #[error("could not connect to the language model server at `{url}`{}: {details}", attempts_note(*attempts))]
     ConnectionFailed {
         url: String,
         failure: ConnectFailure,
@@ -65,7 +69,7 @@ pub enum LlmError {
     },
 
     /// Any other non-success status. `body` is a fixed diagnostic, never provider text.
-    #[error("LLM server returned HTTP {status} from `{url}`{}: {body}", attempts_note(*attempts))]
+    #[error("the language model server at `{url}` answered HTTP {status}{}: {body}", attempts_note(*attempts))]
     HttpStatus {
         status: u16,
         url: String,
@@ -75,13 +79,13 @@ pub enum LlmError {
 
     /// A streamed answer stopped before its end: the connection broke, or the server reported an
     /// error in the stream. What arrived before was already shown.
-    #[error("the LLM server at `{url}` stopped before the answer was complete")]
+    #[error("the language model server at `{url}` stopped before the answer was complete")]
     Interrupted { url: String },
 
     /// The reply was unusable: unreadable body, malformed envelope, empty content, no JSON
     /// found, or JSON that fails validation. The message names the field but never quotes
     /// model-written strings.
-    #[error("LLM returned invalid JSON structure: {0}")]
+    #[error("the language model's reply was not usable: {0}")]
     InvalidSchema(String),
 
     /// The reply was usable, and it holds nothing to save: the words name no task, finding or

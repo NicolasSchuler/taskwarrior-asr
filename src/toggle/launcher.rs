@@ -182,9 +182,9 @@ pub fn run_toggle(request: ToggleRequest<'_>) -> anyhow::Result<ToggleOutcome> {
     // server set up this costs nothing; otherwise one local connection attempt.
     if let Err(err) = check_speech_to_text_is_set_up(cfg, asr_configured) {
         let body = if err.is::<VoiceNotSetUp>() {
-            "No speech-to-text server is set up, so nothing was recorded. Run `taskvoice init` in a terminal to set one up."
+            "No speech server is set up, so nothing was recorded. Run `taskvoice init` in a terminal to set one up."
         } else {
-            "The address of the speech-to-text server is not a whole http:// or https:// address, so nothing was recorded. Run `taskvoice doctor` in a terminal."
+            "The address of the speech server is not a whole http:// or https:// address, so nothing was recorded. Run `taskvoice doctor` in a terminal."
         };
         send_notification(notify_enabled, NOT_RECORDING, body);
         return Err(err);

@@ -257,7 +257,7 @@ pub(crate) async fn run_retry_flow(
         eprintln!(
             "{} {doing} {name}{}",
             style::cyan(ui.color, "↻"),
-            project.map(|p| format!(" [proj:{p}]")).unwrap_or_default()
+            project.map(|p| format!(" [{p}]")).unwrap_or_default()
         );
     })
     .await
@@ -505,9 +505,11 @@ fn list_entry(capture: &FailedCapture) -> (&'static str, String) {
             let detail = meta
                 .map(|m| {
                     format!(
-                        "{} · proj:{}",
+                        "{} · {}",
                         m.stage.failed_step(),
-                        m.project.as_deref().unwrap_or("global")
+                        m.project
+                            .as_deref()
+                            .map_or_else(|| "no project".to_string(), |p| format!("proj:{p}"))
                     )
                 })
                 .unwrap_or_else(|| "no metadata".to_string());
@@ -677,7 +679,7 @@ fn drop_summary(capture: &FailedCapture, meta: Option<&FailedCaptureMeta>) -> St
         .unwrap_or_else(|| capture.path().display().to_string());
     let mut details = vec![capture.kind_label().to_string()];
     if let Some(m) = meta {
-        details.push(format!("stage:{}", sanitize_display_text(m.stage.as_str())));
+        details.push(sanitize_display_text(m.stage.failed_step()));
         if let Some(ref p) = m.project {
             details.push(format!("proj:{}", sanitize_display_text(p)));
         }

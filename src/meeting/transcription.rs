@@ -383,18 +383,14 @@ pub(super) fn finalize_chunks_and_cleanup(
         record.status = MeetingStatus::PartialAsrError;
         if missing > 0 {
             record.add_warning(format!(
-                "{} cannot be recovered because no recording is available",
-                count_noun(missing, "audio chunk", "audio chunks")
+                "{} could not be transcribed, and no audio of it is left",
+                count_noun(missing, "part of the recording", "parts of the recording")
             ));
         }
         if retryable > 0 {
-            let (chunks, remain) = if retryable == 1 {
-                ("audio chunk", "remains")
-            } else {
-                ("audio chunks", "remain")
-            };
+            let parts = count_noun(retryable, "part of the recording", "parts of the recording");
             record.add_warning(format!(
-                "{retryable} {chunks} failed transcription and {remain} on disk. Run `taskvoice meeting reprocess {}` to retry",
+                "{parts} could not be transcribed. The audio is kept: `taskvoice meeting reprocess {}` tries again",
                 record.id
             ));
         }
@@ -404,7 +400,7 @@ pub(super) fn finalize_chunks_and_cleanup(
                 .chunks
                 .iter()
                 .find_map(|c| c.error.as_deref())
-                .unwrap_or("ASR failed");
+                .unwrap_or("the speech server failed");
             bail!(
                 "transcription failed for meeting `{}` ({reason}). {}",
                 record.id,
@@ -418,7 +414,7 @@ pub(super) fn finalize_chunks_and_cleanup(
     // The durable transcript must exist before its source can be removed.
     session.save(record)?;
     if record.transcript.trim().is_empty() {
-        bail!("nothing heard (all recorded audio chunks were silent)");
+        bail!("nothing heard: the whole recording was silent");
     }
 
     if keep_audio || record.keep_audio.unwrap_or(true) {
@@ -445,8 +441,8 @@ pub(super) fn finalize_chunks_and_cleanup(
     }
     if retained > 0 {
         record.add_warning(format!(
-            "Could not remove {}. Check the session audio directory",
-            count_noun(retained, "audio chunk", "audio chunks")
+            "Could not delete the audio of {}. Look in the meeting's audio folder",
+            count_noun(retained, "part of the recording", "parts of the recording")
         ));
     } else {
         let _ = fs::remove_dir(&chunks_dir);

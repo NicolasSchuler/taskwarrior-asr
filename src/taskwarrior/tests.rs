@@ -1545,10 +1545,7 @@ fn partial_batch_error_carries_the_committed_items() {
     else {
         panic!("expected PartialBatch, got {err:?}");
     };
-    assert!(
-        err.to_string().contains("after committing 2 item(s)"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("after saving 2 item(s)"), "{err}");
     assert!(reason.contains("simulated failure"), "{reason}");
     assert_eq!(history_warning, &None);
     assert_eq!(remaining.as_slice(), &items[2..]);

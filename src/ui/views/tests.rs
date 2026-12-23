@@ -495,7 +495,7 @@ fn flow_keeps_pills_whole_and_starts_after_a_lead_that_leaves_no_room() {
     assert_eq!(flow("lead", &[], 2, 10, false), ["lead"]);
 }
 
-/// P4a: Review names the resolved day, so a capture retried days later shows which date
+/// Review names the resolved day, so a capture retried days later shows which date
 /// "tomorrow" became.
 #[test]
 fn review_cards_name_the_day_even_for_today_and_tomorrow() {

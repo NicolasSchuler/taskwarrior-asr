@@ -200,7 +200,7 @@ fn the_simulated_meeting_ends_on_its_summary_card() {
     for part in [
         "Recording meeting",
         "★ Bookmarked 24:02",
-        "Transcribing chunks (13/13)",
+        "Transcribing the recording (13 of 13 parts done)",
         "Summarizing meeting",
         "Key Decisions",
         "[05:12]",

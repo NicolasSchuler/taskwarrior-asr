@@ -305,9 +305,7 @@ impl LlmClient {
                 .message
                 .content
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    LlmError::InvalidSchema("LLM returned empty choices or null content".into())
-                });
+                .ok_or_else(|| LlmError::InvalidSchema("it was empty".into()));
         }
     }
 
@@ -350,9 +348,11 @@ impl LlmClient {
         if let Some(reported) = parsed.usage {
             usage.add(reported);
         }
-        parsed.choices.into_iter().next().ok_or_else(|| {
-            LlmError::InvalidSchema("LLM returned empty choices or null content".into())
-        })
+        parsed
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| LlmError::InvalidSchema("it was empty".into()))
     }
 
     /// `body` as JSON, with the fields of `llm.extra_body` added when there are any (without
@@ -470,9 +470,7 @@ impl LlmClient {
                 .next()
                 .and_then(|choice| choice.message.content)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    LlmError::InvalidSchema("LLM returned empty choices or null content".into())
-                })?;
+                .ok_or_else(|| LlmError::InvalidSchema("it was empty".into()))?;
             on_text(&content);
             return Ok(content);
         }
@@ -530,9 +528,7 @@ impl LlmClient {
             return Err(interrupted());
         }
         if content.trim().is_empty() {
-            return Err(LlmError::InvalidSchema(
-                "LLM returned empty choices or null content".into(),
-            ));
+            return Err(LlmError::InvalidSchema("it was empty".into()));
         }
         Ok(content)
     }

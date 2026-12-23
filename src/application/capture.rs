@@ -128,7 +128,7 @@ const SETUP_PROBE_WAIT: Duration = Duration::from_millis(500);
 /// No speech-to-text server is set up and none answers at the built-in address, so a recording
 /// was not started.
 #[derive(Debug, thiserror::Error)]
-#[error("no speech-to-text server is set up, so taskvoice did not start recording")]
+#[error("no speech server is set up, so taskvoice did not start recording")]
 pub struct VoiceNotSetUp;
 
 /// Before the microphone opens for a new recording, refuse when neither the config file
@@ -152,7 +152,7 @@ pub(crate) fn check_speech_to_text_is_set_up(
             attempts: 1,
         };
         return Err(anyhow::Error::new(invalid).context(
-            "the speech-to-text address is not usable, so taskvoice did not start recording",
+            "the address of the speech server is not usable, so taskvoice did not start recording",
         ));
     }
     if asr_configured {
@@ -826,7 +826,7 @@ pub(crate) async fn run_text_flow(
     };
     // Without any text there is nothing to confirm, so that problem is named first.
     if !input.trim().is_empty() {
-        require_confirmation_possible(output.mode, output.ui, "structure the text")?;
+        require_confirmation_possible(output.mode, output.ui, "sort the text into tasks")?;
     }
 
     run_text_string_flow(request, output, &input, CaptureSource::Text).await
@@ -1052,7 +1052,7 @@ pub(super) fn capture_microphone_loop(
     let mut pause_started: Option<Instant> = None;
 
     if !ui.is_tty {
-        eprintln!("Recording… press Ctrl+C to cancel or Enter to stop.");
+        eprintln!("Recording… press Enter to stop, or Ctrl+C to discard it.");
         if silence.is_none() {
             level_rx.close();
         }

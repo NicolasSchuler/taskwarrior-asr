@@ -585,7 +585,7 @@ fn printed_pills(task: &TwTask, show_project: bool, now: DateTime<Local>) -> Vec
         pills.push((format!("P:{}", sanitize_display_text(prio)), style::muted));
     }
     if let Some(stale) = task.untouched_days(now.into()).filter(|&d| d >= 14) {
-        pills.push((format!("{stale}d stale"), style::muted));
+        pills.push((format!("untouched {stale} days"), style::muted));
     }
     for tag in tag_labels(task).into_iter().take(3) {
         pills.push((tag, style::muted));

@@ -8,7 +8,7 @@
 # `taskvoice init` changes only the settings you answer differently and keeps your comments.
 # Settings marked "Advanced" are for special setups: most people never need them.
 
-# Domain terms sent to the ASR server as a prompt and to the LLM (names, jargon, acronyms),
+# Domain terms sent to the speech server as a prompt and to the language model (names, jargon, acronyms),
 # for example ["Taskwarrior", "LoRA", "FlashAttention"].
 vocabulary = []
 
@@ -120,7 +120,7 @@ record_metrics = true
 # Advanced. Annotate findings logged inside a Git repository with `git: <branch>@<sha>`.
 attach_git_context = true
 # Advanced. Tag added to new tasks and findings committed without review: by the hotkey worker,
-# with --yes, or as LLM-fallback output (even when confirmed in Review). Never added by `add`,
+# with --yes, or as words the model could not sort (even when confirmed in Review). Never added by `add`,
 # `note`, MCP tools or changes to existing tasks. Unset adds none.
 # inbox_tag = "inbox"
 # Advanced. Add the spellings you remembered with `taskvoice spellings add` to the vocabulary of
@@ -141,17 +141,17 @@ max_duration_secs = 14400
 live_transcribe = true
 # Advanced. Keep chunk audio after it was transcribed (chunks that failed are always kept).
 keep_audio = false
-# Advanced. LLM timeout in seconds for meeting summaries (the larger of this and llm.timeout_secs
+# Advanced. Timeout of the language model in seconds for meeting summaries (the larger of this and llm.timeout_secs
 # is used).
 llm_timeout_secs = 180
-# Advanced. Audio chunks at the speech-to-text server at once for a --file, a reprocess and the
+# Advanced. Parts of a recording at the speech server at once for a --file, a reprocess and the
 # chunks left when a recording stops (1 = one after the other; at most 8; asr.command runs one at a
 # time).
 asr_concurrency = 2
 # Your name as others say it. Tasks the summary gives to someone else (`[Ben] Check the split`)
 # then start as skipped in Review, and `--yes` leaves them out. Unset proposes them all alike.
 # my_name = "Ana"
-# Advanced. Ask the speech-to-text server to tell speakers apart: "off", "diarized_json" (OpenAI
+# Advanced. Ask the speech server to tell speakers apart: "off", "diarized_json" (OpenAI
 # style, sent without the vocabulary hint) or "diarize" (Mistral style, sent without language or
 # prompt hints). Speaker labels a server returns unasked are kept either way. `meeting --speakers`
 # and `meeting reprocess --speakers` override it for one meeting.

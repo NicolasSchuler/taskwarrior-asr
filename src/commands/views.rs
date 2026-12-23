@@ -527,19 +527,19 @@ impl Session {
         let summary = match view {
             _ if nothing_done => None,
             View::Triage => {
-                let mut parts = vec![
-                    format!("{} done", self.count(Effect::Done)),
-                    format!("{} waiting", self.count(Effect::Deferred)),
-                    format!("{} reprioritized", self.count(Effect::Reprioritized)),
-                    format!("{} deleted", self.count(Effect::Deleted)),
-                    format!("{} kept", self.kept.len()),
-                ];
-                parts.extend(counted(&[
+                let mut parts = counted(&[
+                    (Effect::Done, "done"),
+                    (Effect::Deferred, "waiting"),
+                    (Effect::Reprioritized, "with a new priority"),
+                    (Effect::Deleted, "deleted"),
                     (Effect::Started, "started"),
                     (Effect::Stopped, "stopped"),
                     (Effect::Noted, "noted"),
                     (Effect::Renamed, "renamed"),
-                ]));
+                ]);
+                if !self.kept.is_empty() {
+                    parts.push(format!("{} kept", self.kept.len()));
+                }
                 Some(format!("Triage: {}", parts.join(" · ")))
             }
             View::Today { .. } => {
@@ -548,7 +548,7 @@ impl Session {
                     (Effect::Started, "started"),
                     (Effect::Stopped, "stopped"),
                     (Effect::Deferred, "waiting"),
-                    (Effect::Reprioritized, "reprioritized"),
+                    (Effect::Reprioritized, "with a new priority"),
                     (Effect::Noted, "noted"),
                     (Effect::Renamed, "renamed"),
                     (Effect::Deleted, "deleted"),
@@ -1230,7 +1230,7 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    /// D1: the same keys in both screens; Enter is each screen's main action, and Triage keeps
+    /// The same keys in both screens; Enter is each screen's main action, and Triage keeps
     /// a task with `n` too. Keys that changed meaning since 0.1.1 are asserted here as well.
     #[test]
     fn both_screens_take_the_same_keys() {

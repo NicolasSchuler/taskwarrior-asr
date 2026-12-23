@@ -354,7 +354,7 @@ pub(crate) fn diagnostic_origin(url: &str) -> String {
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
         .map(|url| url.origin().ascii_serialization())
-        .unwrap_or_else(|| "configured endpoint".to_string())
+        .unwrap_or_else(|| "configured server".to_string())
 }
 
 /// A fixed label for a provider's error body: never an excerpt of it. A server may repeat
@@ -654,7 +654,7 @@ pub(crate) mod tests {
             diagnostic_origin("https://user:PRIVATE@example.com:8000/PRIVATE?auth=PRIVATE"),
             "https://example.com:8000"
         );
-        assert_eq!(diagnostic_origin("PRIVATE"), "configured endpoint");
+        assert_eq!(diagnostic_origin("PRIVATE"), "configured server");
         assert_eq!(error_body_category("PRIVATE"), "response body omitted");
         assert_eq!(
             error_body_category("invalid MODEL PRIVATE"),

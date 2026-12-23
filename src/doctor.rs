@@ -432,7 +432,7 @@ pub async fn run_doctor_with_options(
     .await
     else {
         cleanup_doctor(&mut renderer, &mut guard);
-        anyhow::bail!("doctor cancelled");
+        anyhow::bail!("stopped before every check was done");
     };
     let (tw_check, hooks) = match tw_check {
         Ok((probe, hooks)) => (Ok(probe), hooks),
@@ -465,7 +465,7 @@ pub async fn run_doctor_with_options(
         .await
         else {
             cleanup_doctor(&mut renderer, &mut guard);
-            anyhow::bail!("doctor cancelled");
+            anyhow::bail!("stopped before every check was done");
         };
         unless_not_set_up(
             verdict,
@@ -497,7 +497,7 @@ pub async fn run_doctor_with_options(
         .await
         else {
             cleanup_doctor(&mut renderer, &mut guard);
-            anyhow::bail!("doctor cancelled");
+            anyhow::bail!("stopped before every check was done");
         };
         match mic_res {
             Ok(Ok(probe)) => microphone_verdict(&probe, cfg!(target_os = "macos")),
@@ -536,7 +536,7 @@ pub async fn run_doctor_with_options(
         .await
         else {
             cleanup_doctor(&mut renderer, &mut guard);
-            anyhow::bail!("doctor cancelled");
+            anyhow::bail!("stopped before every check was done");
         };
         unless_not_set_up(
             verdict,
@@ -671,12 +671,14 @@ fn configuration_check(opts: &DoctorOptions) -> Verdict {
         status = CheckStatus::Warn;
         if matches!(opts.config_source, ConfigSource::File(_)) {
             parts.push(
-                "no speech-to-text or language-model server is set up, so built-in defaults are in use (local servers on 127.0.0.1)"
+                "no speech or language model server is set up, so built-in defaults are in use (local servers on 127.0.0.1)"
                     .to_string(),
             );
         }
         steps.push(NextStep {
-            text: "to capture by voice or typed text, set up your speech-to-text and language-model servers".to_string(),
+            text:
+                "to capture by voice or typed text, set up your speech and language model servers"
+                    .to_string(),
             command: Some("taskvoice init".to_string()),
         });
     }
@@ -2151,7 +2153,7 @@ mod tests {
         assert!(
             verdict
                 .summary
-                .contains("no speech-to-text or language-model server is set up"),
+                .contains("no speech or language model server is set up"),
             "{}",
             verdict.summary
         );

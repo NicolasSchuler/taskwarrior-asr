@@ -93,7 +93,7 @@ fn a_delete_request_never_becomes_an_item_and_an_unknown_kind_is_rejected() {
     let err = parse_and_validate_items(&payload("snooze"), "23:59:59").unwrap_err();
     assert_eq!(
         err.to_string(),
-        "LLM returned invalid JSON structure: item[0].kind is invalid \
+        "the language model's reply was not usable: item[0].kind is invalid \
          (expected todo, finding, done, update, annotate, start, or stop)"
     );
 }

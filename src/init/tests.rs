@@ -157,7 +157,7 @@ async fn cancelling_or_declining_leaves_the_old_file_byte_identical() {
         result
             .unwrap_err()
             .to_string()
-            .contains("no changes written")
+            .contains("nothing was changed")
     );
     assert_eq!(fs::read_to_string(&config).unwrap(), original);
     let declined = format!("y\n\n{other}\nhttp://10.0.0.9/v1\n\n\nn\nn\n");

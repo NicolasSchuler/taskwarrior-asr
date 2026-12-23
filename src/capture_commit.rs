@@ -714,41 +714,41 @@ impl fmt::Display for CaptureCommitFailure {
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
                     f,
-                    ". Only the {} are available for retry at {}",
-                    count_noun(n, "unattempted item", "unattempted items"),
+                    ". Only the {} are kept, at {}",
+                    count_noun(n, "item not tried yet", "items not tried yet"),
                     path.display()
                 )?,
                 SavedRemainder::SaveFailed(err) => write!(
                     f,
                     ". Could not preserve {}: {err}",
-                    count_noun(n, "unattempted item", "unattempted items")
+                    count_noun(n, "item not tried yet", "items not tried yet")
                 )?,
                 SavedRemainder::NotRequested => {}
             }
         } else if self.committed.is_some() {
             write!(
                 f,
-                "committed {}, {n} remaining failed: {reason}",
-                count_noun(self.committed_items().len(), "item", "items"),
+                "saved only {} of {}: {}",
+                self.committed_items().len(),
+                count_noun(self.committed_items().len() + n, "item", "items"),
+                reason.trim_end_matches('.'),
             )?;
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
                     f,
-                    "; the {} {} saved to {} (run `{}` to save only those)",
-                    count_noun(n, "uncommitted item", "uncommitted items"),
-                    if n == 1 { "was" } else { "were" },
+                    "; what is not saved yet is kept at {}: run `{}` to open only that",
                     path.display(),
                     inbox_command(path)
                 )?,
                 SavedRemainder::SaveFailed(err) => write!(
                     f,
-                    "; the {} could NOT be saved: {err}",
-                    count_noun(n, "uncommitted item", "uncommitted items")
+                    "; the {} could NOT be kept: {err}",
+                    count_noun(n, "unsaved item", "unsaved items")
                 )?,
                 SavedRemainder::NotRequested => {}
             }
         } else {
-            write!(f, "failed to commit items to Taskwarrior: {reason}")?;
+            write!(f, "Taskwarrior did not save the items: {reason}")?;
             match &self.remainder {
                 SavedRemainder::Saved(path) => {
                     let kind = if path
@@ -1104,7 +1104,7 @@ mod tests {
         );
         let msg = failure.to_string();
         assert!(
-            msg.starts_with("failed to commit items to Taskwarrior"),
+            msg.starts_with("Taskwarrior did not save the items"),
             "{msg}"
         );
         assert!(msg.contains(&saved.display().to_string()), "{msg}");
@@ -1233,10 +1233,7 @@ mod tests {
             "the remainder keeps the original capture time"
         );
         let msg = failure.to_string();
-        assert!(
-            msg.contains("committed 1 item, 2 remaining failed"),
-            "{msg}"
-        );
+        assert!(msg.contains("saved only 1 of 3 items: "), "{msg}");
         assert!(msg.contains("simulated failure"), "{msg}");
         // The worker log gets the facts only: no task text, no Taskwarrior message.
         assert_eq!(
@@ -1266,7 +1263,7 @@ mod tests {
         assert!(matches!(failure.remainder, SavedRemainder::SaveFailed(_)));
         let msg = failure.to_string();
         assert!(
-            msg.contains("the 2 uncommitted items could NOT be saved"),
+            msg.contains("the 2 unsaved items could NOT be kept"),
             "{msg}"
         );
     }

@@ -268,7 +268,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(secs + 60));
             assert_eq!(
                 err.to_string(),
-                format!("speech-to-text command `fake-asr` did not finish within {secs}s")
+                format!("the speech command `fake-asr` did not finish within {secs}s")
             );
             let pids = pids(dir.path());
             wait_until_gone(&pids);
@@ -331,7 +331,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 err.to_string(),
-                format!("speech-to-text command `fake-asr` {problem}")
+                format!("the speech command `fake-asr` {problem}")
             );
         }
         let silent = script(dir.path(), "echo '   '");
@@ -352,17 +352,14 @@ mod tests {
         let err = transcribe(&missing, b"RIFF", "a.wav", Duration::from_secs(5))
             .await
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "speech-to-text command `absent` was not found"
-        );
+        assert_eq!(err.to_string(), "the speech command `absent` was not found");
         let no_file = argv("/bin/echo".into(), &["hello"]);
         let err = transcribe(&no_file, b"RIFF", "a.wav", Duration::from_secs(5))
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "speech-to-text command `echo` needs an argument {file}, which becomes the audio file's path"
+            "the speech command `echo` needs an argument {file}, which becomes the audio file's path"
         );
     }
 

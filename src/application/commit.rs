@@ -251,9 +251,9 @@ pub(super) fn commit_and_finalize(
     };
     let commit_opts = CommitOptions::for_capture(cfg, ctx, review, annotation_transcript)
         .with_source_annotation(source_annotation.map(ToString::to_string));
-    // After Review, nothing committed keeps the items with every edit (P4b), in place of the
+    // After Review, nothing committed keeps the items with every edit, in place of the
     // recording or saved capture they came from; unreviewed (`--yes`) keeps the words, which
-    // `retry` structures again, or leaves a retried capture as it was.
+    // `retry` sends to the model again, or leaves a retried capture as it was.
     let save = match fallback_transcript {
         _ if !output.mode.yes => SaveOnTotalFailure::ReviewedItems {
             transcript: annotation_transcript,

@@ -295,7 +295,7 @@ fn kind_phrase(kind: CommittedKind, n: usize) -> String {
         CommittedKind::Annotate => "note added",
         CommittedKind::Start => "started",
         CommittedKind::Stop => "stopped",
-        CommittedKind::Snooze => "snoozed",
+        CommittedKind::Snooze => "waiting",
         CommittedKind::Delete => "deleted",
     };
     format!("{n} {noun}")
@@ -489,9 +489,7 @@ fn describe_error(cause: &(dyn std::error::Error + 'static)) -> Option<String> {
                 AudioError::StreamError(_) => "failed to open the audio input stream",
                 AudioError::EncodeError(_) => "failed to encode or decode WAV audio",
                 AudioError::ReadFile { .. } => "failed to read the audio file",
-                AudioError::TooLongToConvert { .. } => {
-                    "the audio file is too long to convert for speech-to-text"
-                }
+                AudioError::TooLongToConvert { .. } => "the audio file is too long to convert",
                 AudioError::LongerThanMeetingLimit { .. } => {
                     "the audio file is longer than `meeting.max_duration_secs` allows"
                 }

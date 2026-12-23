@@ -315,11 +315,12 @@ pub fn render_meeting_transcribing_frame(
     env: RenderEnv,
 ) -> Vec<String> {
     let header = render_meeting_header(1, input, repo_badge, env);
-    let label = format!(
-        "Transcribing chunks ({}/{})",
-        completed_chunks.min(total_chunks),
-        total_chunks
-    );
+    let mut label = "Transcribing the recording".to_string();
+    // One short recording is sent whole, so it has no steps to count.
+    if total_chunks > 1 {
+        let done = completed_chunks.min(total_chunks);
+        label.push_str(&format!(" ({done} of {total_chunks} parts done)"));
+    }
     vec![header, progress.row(&label, env)]
 }
 

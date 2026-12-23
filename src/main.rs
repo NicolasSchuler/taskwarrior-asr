@@ -121,7 +121,7 @@ fn voice_hint(nothing_set_up: bool) -> String {
     if nothing_set_up {
         "take the tour with `taskvoice try`, which needs no server, save a task as you type it with `taskvoice add \"…\"`, or set up your servers with `taskvoice init`".to_string()
     } else {
-        "type instead with `taskvoice text \"…\"`, or add a speech-to-text server with `taskvoice init`; `taskvoice try` is a short tour".to_string()
+        "type instead with `taskvoice text \"…\"`, or add a speech server with `taskvoice init`; `taskvoice try` is a short tour".to_string()
     }
 }
 

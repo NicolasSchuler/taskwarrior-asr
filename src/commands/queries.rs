@@ -198,9 +198,9 @@ pub fn run_triage_flow(
     if !ui.interactive_lists {
         writeln!(
             io::stdout().lock(),
-            "Stale tasks (≥{}d untouched) in [{scope_label}] ({} total):",
-            args.stale_days,
-            stale.len()
+            "{} untouched for {} or more in {scope_label}:",
+            count_noun(stale.len(), "open task", "open tasks"),
+            count_noun(usize::try_from(args.stale_days)?, "day", "days"),
         )?;
         for (days, t) in &stale {
             let id_str =
@@ -473,9 +473,9 @@ pub fn run_status_flow(
         if overdue > 0 {
             parts.push(style::red(ui.stdout_color, &format!("{overdue} overdue")));
         }
-        parts.push(style::cyan(ui.stdout_color, &format!("{ready} ready")));
+        parts.push(style::cyan(ui.stdout_color, &format!("{ready} open")));
         if stale > 0 {
-            parts.push(style::amber(ui.stdout_color, &format!("{stale} stale")));
+            parts.push(style::amber(ui.stdout_color, &format!("{stale} untouched")));
         }
         if waiting > 0 {
             parts.push(style::muted(ui.stdout_color, &format!("{waiting} waiting")));
@@ -505,9 +505,12 @@ pub fn run_status_flow(
     )?;
     writeln!(io::stdout().lock(), "  active:  {active}")?;
     writeln!(io::stdout().lock(), "  overdue: {overdue}")?;
-    writeln!(io::stdout().lock(), "  ready:   {ready}")?;
-    writeln!(io::stdout().lock(), "  stale:   {stale} (≥14d untouched)")?;
+    writeln!(io::stdout().lock(), "  open:    {ready}")?;
     writeln!(io::stdout().lock(), "  waiting: {waiting}")?;
+    writeln!(
+        io::stdout().lock(),
+        "  untouched for 14 days or more: {stale}"
+    )?;
     if let Some(rec) = &recording {
         let since = rec.since.with_timezone(&Local).format("%H:%M");
         let project = rec
@@ -618,30 +621,29 @@ pub async fn run_digest_flow(
         .count();
 
     // The digest is useful without its summary: an unavailable LLM costs only the summary.
-    let (summary, summary_warning) = if args.summarize
-        && (!completed.is_empty() || !findings.is_empty())
-    {
-        let payload = serde_json::to_string(&json!({
-            "scope": scope_label,
-            "since_days": args.since,
-            "completed": completed.iter().take(40).map(|t| &t.description).collect::<Vec<_>>(),
-            "findings": findings.iter().take(40).map(|t| &t.description).collect::<Vec<_>>(),
-            "open_ready": ready_count,
-            "stale": stale_count,
-        }))?;
-        match summarize_digest(cfg, &payload, scope_label).await {
-            Ok(text) => (Some(text), None),
-            Err(err) => (
-                None,
-                Some(format!(
-                    "no summary: the LLM could not be reached or failed ({}); showing the digest without it",
-                    sanitize_display_text(&format!("{err:#}"))
-                )),
-            ),
-        }
-    } else {
-        (None, None)
-    };
+    let (summary, summary_warning) =
+        if args.summarize && (!completed.is_empty() || !findings.is_empty()) {
+            let payload = serde_json::to_string(&json!({
+                "scope": scope_label,
+                "since_days": args.since,
+                "completed": completed.iter().take(40).map(|t| &t.description).collect::<Vec<_>>(),
+                "findings": findings.iter().take(40).map(|t| &t.description).collect::<Vec<_>>(),
+                "open_ready": ready_count,
+                "stale": stale_count,
+            }))?;
+            match summarize_digest(cfg, &payload, scope_label).await {
+                Ok(text) => (Some(text), None),
+                Err(err) => (
+                    None,
+                    Some(format!(
+                        "no summary: {}. The digest is shown without it",
+                        sanitize_display_text(&format!("{err:#}"))
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
 
     if mode.json {
         writeln!(

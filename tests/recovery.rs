@@ -434,7 +434,7 @@ async fn partial_text_commit_prints_the_receipt_of_what_was_saved_then_the_error
     assert!(stdout.contains("First committed task"), "{stdout}");
     assert!(!stdout.contains("Second remaining task"), "{stdout}");
     assert!(
-        stderr.contains("Task 2 'Second remaining task' is locked by policy."),
+        stderr.contains("Task 2 'Second remaining task' is locked by policy;"),
         "Taskwarrior's reason must be shown: {stderr}"
     );
     let saved = env.failed_captures();
@@ -880,7 +880,7 @@ async fn yes_file_capture_with_an_unreachable_model_keeps_the_transcript() {
     let (_, text, meta) = only_saved_transcript(&env);
     assert_eq!(text, "Email reviewers by Friday");
     assert_eq!(meta["stage"], "llm");
-    // P4a: a retry resolves "by Friday" from when the file was captured.
+    // A retry resolves "by Friday" from when the file was captured.
     assert!(meta["captured_at"].is_string(), "{meta}");
     assert!(wav.exists(), "the user's own file is untouched");
 }
@@ -966,7 +966,7 @@ fn yes_meeting_with_an_unreachable_model_saves_the_notes_and_fails() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// P4a: relative dates in a retried capture are resolved from when it was captured.
+// Relative dates in a retried capture are resolved from when it was captured.
 // ---------------------------------------------------------------------------------------------
 
 /// Save `words` as `failed/<name>` with this raw `.meta.json` (`None`: no sidecar, as very old

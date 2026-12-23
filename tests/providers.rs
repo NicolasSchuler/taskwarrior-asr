@@ -677,7 +677,7 @@ async fn a_failing_command_is_reported_without_anything_it_printed() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        shown.contains("speech-to-text command `fake-asr` exited with status 3"),
+        shown.contains("the speech command `fake-asr` exited with status 3"),
         "{shown}"
     );
     assert!(!shown.contains("secret"), "{shown}");

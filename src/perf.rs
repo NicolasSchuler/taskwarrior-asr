@@ -423,19 +423,19 @@ pub(crate) fn summarize_selected(filtered: &[&PerfRecord]) -> PerfSummary {
         && u128::from(l.p50_ms) * 100 >= u128::from(t.p50_ms) * 65
     {
         Some(
-            "LLM dominates median latency (>65%) — consider `llm.disable_thinking = true` for local reasoning models."
+            "The language model takes most of the time. For a local model that reasons first, try `taskvoice config set llm.disable_thinking true`."
                 .to_string(),
         )
     } else if repair_rate_pct >= 15.0 {
         Some(
-            "High LLM JSON repair rate (>=15%) — check model prompt adherence or configure a stronger structuring model."
+            "The language model often had to correct its reply (15% or more). A stronger model may help."
                 .to_string(),
         )
     } else if let Some(c) = &commit
         && c.p50_ms > 500
     {
         Some(
-            "Taskwarrior commit p50 > 500ms — check slow Taskwarrior hooks or sync overhead."
+            "Saving to Taskwarrior is slow (over 500 ms). Slow Taskwarrior hooks or its sync may be the cause."
                 .to_string(),
         )
     } else {
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(record.total_machine_ms, u64::MAX);
         let summary = summarize_perf(&[record], Some(i64::MAX), None);
         assert_eq!(summary.total.unwrap().p50_ms, u64::MAX);
-        assert!(summary.hint.unwrap().contains("LLM"));
+        assert!(summary.hint.unwrap().contains("language model"));
     }
 
     #[test]
@@ -526,7 +526,7 @@ mod tests {
 
         let report = render_perf_report(&summary, &[680, 700, 730, 690], false);
         assert!(report.contains("◆ taskvoice perf"));
-        assert!(report.contains("ASR RTF"));
+        assert!(report.contains("the recording's length"));
         // Human labels, not field names.
         assert!(report.contains("replies repaired"), "{report}");
         assert!(report.contains("kept as one task"), "{report}");

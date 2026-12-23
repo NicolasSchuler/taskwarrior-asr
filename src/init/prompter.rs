@@ -25,7 +25,7 @@ pub struct Prompter<'a> {
 pub(crate) fn aborted() -> io::Error {
     io::Error::new(
         io::ErrorKind::UnexpectedEof,
-        "setup cancelled (no changes written)",
+        "setup stopped; nothing was changed",
     )
 }
 

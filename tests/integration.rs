@@ -278,7 +278,7 @@ fn researcher_cli_workflows_add_note_done_today_status_digest_and_findings() {
     assert!(status1.status.success());
     let s1 = String::from_utf8(status1.stdout).unwrap();
     assert!(
-        s1.contains("[paper.ablation]") && s1.contains("1 ready"),
+        s1.contains("[paper.ablation]") && s1.contains("1 open"),
         "got: {s1}"
     );
 
@@ -2263,10 +2263,7 @@ async fn meeting_partial_commit_keeps_the_tasks_before_the_failure_and_points_at
     let (_llm_server, env, partial) = partially_committed_meeting().await;
     let stderr = String::from_utf8_lossy(&partial.stderr);
     assert!(!partial.status.success(), "partial commit must fail");
-    assert!(
-        stderr.contains("1 task was committed and recorded in the session"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("1 task was saved, so"), "{stderr}");
     let saved = env.failed_captures();
     let name = saved[0].file_name().unwrap().to_string_lossy();
     assert!(
@@ -2666,8 +2663,11 @@ async fn retrying_a_failed_spoken_question_answers_it_and_never_creates_tasks() 
     let list = env.cmd().args(["retry", "--list"]).output().unwrap();
     let listed = String::from_utf8_lossy(&list.stdout);
     assert!(listed.contains("[question]"), "{listed}");
-    // P4b: the step that failed in words (the stage is in `--json`).
-    assert!(listed.contains("speech-to-text failed"), "{listed}");
+    // The step that failed is in words (the stage is in `--json`).
+    assert!(
+        listed.contains("the speech server could not transcribe it"),
+        "{listed}"
+    );
 
     // A failed attempt keeps the question. Answering needs no confirmation: without `--yes` it
     // still reaches transcription.

@@ -137,16 +137,16 @@ pub struct ChunkOptions<'a> {
 pub enum AsrError {
     /// The server answered HTTP 401 or 403. `hint` says where the API key was expected to come
     /// from, without revealing it.
-    #[error("ASR authentication failed (HTTP 401/403): {hint}")]
+    #[error("the speech server refused the API key (HTTP 401/403): {hint}")]
     Unauthorized { hint: String },
 
     /// The server answered HTTP 404 for the transcription URL.
-    #[error("ASR endpoint or model not found (HTTP 404) at `{url}` (model `{model}`)")]
+    #[error("the speech server has no such address or model (HTTP 404): `{url}` (model `{model}`)")]
     NotFound { url: String, model: String },
 
     /// The overall deadline ran out while sending or reading the response. `timeout_secs` is
     /// that deadline rounded up; `basis` explains how it was derived. Not retried.
-    #[error("ASR request timed out after {timeout_secs}s against `{url}` ({basis})")]
+    #[error("the speech server at `{url}` did not answer within {timeout_secs}s ({basis})")]
     Timeout {
         url: String,
         timeout_secs: u64,
@@ -155,7 +155,7 @@ pub enum AsrError {
 
     /// The request could not be delivered (connection refused, DNS, TLS, connect timeout, broken
     /// send), or the HTTP client could not be built. `attempts` counts the sends made.
-    #[error("could not connect to ASR server at `{url}`{}: {details}", attempts_note(*attempts))]
+    #[error("could not connect to the speech server at `{url}`{}: {details}", attempts_note(*attempts))]
     ConnectionFailed {
         url: String,
         failure: ConnectFailure,
@@ -164,7 +164,7 @@ pub enum AsrError {
     },
 
     /// Any other non-success status. `body` is a fixed diagnostic, never provider text.
-    #[error("ASR server returned HTTP {status} from `{url}`{}: {body}", attempts_note(*attempts))]
+    #[error("the speech server at `{url}` answered HTTP {status}{}: {body}", attempts_note(*attempts))]
     HttpStatus {
         status: u16,
         url: String,
@@ -173,19 +173,19 @@ pub enum AsrError {
     },
 
     /// The server succeeded but the transcript is empty or whitespace only (for example, silence).
-    #[error("ASR returned an empty transcript")]
+    #[error("the speech server heard no words")]
     EmptyTranscript,
 
     /// A success response that is not a transcript (HTML page, JSON without `text`, unsupported
     /// content type), a response body that could not be read, or a request that could not be
     /// built.
-    #[error("failed to parse ASR response: {0}")]
+    #[error("the speech server's reply was not a transcript: {0}")]
     InvalidResponse(String),
 
     /// `asr.command` failed. `program` is the program's file name only and `problem` a fixed
     /// reason (an exit status, the deadline, too much output); what the command printed is never
     /// part of it.
-    #[error("speech-to-text command `{program}` {problem}")]
+    #[error("the speech command `{program}` {problem}")]
     Command { program: String, problem: String },
 }
 
@@ -628,9 +628,7 @@ fn parse_asr_body(body: &str, content_type: &str) -> Result<ChunkTranscript, Asr
         });
     }
 
-    Err(AsrError::InvalidResponse(
-        "unsupported ASR content-type".into(),
-    ))
+    Err(AsrError::InvalidResponse("unsupported content type".into()))
 }
 
 /// The segments of a diarized reply: `speaker` (OpenAI `diarized_json`) or `speaker_id` (Mistral

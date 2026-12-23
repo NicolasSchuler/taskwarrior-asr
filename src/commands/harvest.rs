@@ -281,7 +281,9 @@ async fn harvest(
         StructureOutcome::Structured { items, .. } => items,
         // `LlmError` never quotes the provider's reply or the text sent.
         StructureOutcome::Fallback { error, .. } => {
-            anyhow::bail!("the LLM could not propose anything ({error}); nothing was queued")
+            anyhow::bail!(
+                "the language model could not propose anything ({error}); nothing was queued"
+            )
         }
     };
     let proposed = items.len();

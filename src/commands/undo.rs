@@ -268,7 +268,7 @@ fn action(item: &CommittedItem, done: bool) -> String {
         CommittedKind::Start => ("stop", "stopped", task),
         CommittedKind::Stop => ("resume", "resumed", task),
         CommittedKind::Annotate => ("remove", "removed", format!("note from {task}")),
-        CommittedKind::Snooze => ("unsnooze", "unsnoozed", task),
+        CommittedKind::Snooze => ("bring back", "brought back", task),
         CommittedKind::Update => ("revert", "reverted", format!("edit to {task}")),
     };
     format!("{} {object}", if done { past } else { verb })

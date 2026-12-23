@@ -103,7 +103,7 @@ fn value_from_stdin(setting: &str, ui: UiContext) -> anyhow::Result<String> {
             terminal: true,
             color: ui.color,
         };
-        let cancelled = || anyhow::anyhow!("cancelled; `{setting}` is unchanged");
+        let cancelled = || anyhow::anyhow!("nothing was entered; `{setting}` is unchanged");
         return match prompter.ask_secret(&format!("Value for {setting} (not shown)"), "") {
             Ok(Some(value)) => Ok(value),
             Ok(None) => Err(cancelled()),

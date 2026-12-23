@@ -636,7 +636,7 @@ mod tests {
             runner.apply(&mut chunks, reply);
         }
         let error = chunks[0].error.as_deref().unwrap();
-        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("did not answer within"), "{error}");
         assert_eq!(chunks[2].transcript.as_deref(), Some("words"));
 
         // Without offsets the file's size tells the length.

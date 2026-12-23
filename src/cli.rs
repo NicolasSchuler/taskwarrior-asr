@@ -376,7 +376,7 @@ pub enum Command {
     /// Remember spellings, such as LoRA for what is heard as "Laura".
     ///
     /// List, add or remove the spellings captures send with your vocabulary, such as `LoRA` for
-    /// what speech-to-text hears as "Laura".
+    /// what the speech server hears as "Laura".
     #[command(after_help = SPELLINGS_EXAMPLES)]
     Spellings(SpellingsArgs),
 
@@ -674,7 +674,7 @@ pub(crate) struct CommandPolicy {
     /// `config`, `trust`).
     pub(crate) before_config: bool,
     pub(crate) signals: Signals,
-    /// Runs the LLM pass that structures a capture or summarizes a meeting, the only one
+    /// Runs the language model that sorts a capture into tasks or summarizes a meeting, the only one
     /// `-i/--instructions` and `--allow-fallback` affect.
     pub(crate) runs_model_pass: bool,
     /// Sends a repository's `.taskvoice.toml` text (`instructions`, `vocabulary`) to a model, so
@@ -707,7 +707,7 @@ impl CommandPolicy {
         signals: Signals::Stop,
         ..Self::PLAIN
     };
-    /// Records or reads a capture and structures it with the model in the foreground.
+    /// Records or reads a capture and has the model sort it into tasks in the foreground.
     const CAPTURE: Self = Self {
         signals: Signals::Stop,
         runs_model_pass: true,
@@ -837,7 +837,7 @@ impl Command {
 
 #[derive(Debug, Args, Default)]
 pub struct RecordArgs {
-    /// Transcribe an existing audio file (any format your ASR server accepts) instead of
+    /// Transcribe an existing audio file (any format your speech server accepts) instead of
     /// recording from the microphone.
     #[arg(long, value_name = "AUDIO_PATH")]
     pub file: Option<PathBuf>,
@@ -938,9 +938,9 @@ pub enum MeetingCommand {
     /// Show a saved meeting's summary (`latest` or an ID prefix).
     Show(MeetingShowArgs),
 
-    /// Transcribe failed chunks again and re-summarize a meeting.
+    /// Transcribe what failed again and summarize a meeting anew.
     ///
-    /// Speech-to-text runs again only on chunks that failed or were never transcribed; then the
+    /// Only the parts of the recording that failed or were never transcribed are sent again; then the
     /// saved meeting is summarized again.
     Reprocess(MeetingReprocessArgs),
 
@@ -1019,7 +1019,7 @@ pub struct MeetingReprocessArgs {
     #[arg(long)]
     pub log_summary: bool,
 
-    /// Ask the speech-to-text server to tell speakers apart on any chunks still to transcribe:
+    /// Ask the speech server to tell speakers apart in any parts still to transcribe:
     /// `off`, `diarized_json` (OpenAI style), or `diarize` (Mistral style). Defaults to the
     /// meeting's original mode, else `meeting.speakers`.
     #[arg(long, value_name = "MODE", value_parser = parse_speaker_labels)]
@@ -1260,7 +1260,7 @@ pub struct ToggleArgs {
 
     /// Stop the recording if one runs, and save it (bind it to the key going up). Without a
     /// recording it does nothing, and a `--start` pressed before it but still starting is
-    /// cancelled.
+    /// stopped too.
     #[arg(long)]
     pub stop: bool,
 
@@ -1570,7 +1570,7 @@ pub enum SpellingsCommand {
         #[arg(value_name = "SPELLING")]
         spelling: String,
 
-        /// What speech-to-text wrote instead, kept for the list (never sent).
+        /// What the speech server wrote instead, kept for the list (never sent).
         #[arg(long, value_name = "WORDS")]
         heard: Option<String>,
 
@@ -2440,12 +2440,12 @@ impl Cli {
             };
             if self.instructions.is_some() {
                 return Some(format!(
-                    "`-i/--instructions` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `inbox`, `toggle`)"
+                    "`-i/--instructions` has no effect on `{shown}`: only commands that sort a capture into tasks or summarize a meeting use it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `inbox`, `toggle`)"
                 ));
             }
             if self.allow_fallback {
                 return Some(format!(
-                    "`--allow-fallback` has no effect on `{shown}`: only the LLM pass that structures a capture or summarizes a meeting uses it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `inbox`, `toggle`)"
+                    "`--allow-fallback` has no effect on `{shown}`: only commands that sort a capture into tasks or summarize a meeting use it (bare `taskvoice`, `record`, `text`, `meeting`, `meeting reprocess`, `inbox`, `toggle`)"
                 ));
             }
         }
@@ -3407,6 +3407,44 @@ mod tests {
             let err = Cli::try_parse_validated_from(args).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
             assert!(err.to_string().contains(usage), "{err}");
+        }
+    }
+
+    /// The help says "save", "speech server" and "language model" like the screens do (see
+    /// "Vocabulary" in CONTRIBUTING.md); flags and settings keep their names.
+    #[test]
+    fn the_help_uses_the_words_the_screens_use() {
+        let mut paths = vec![Vec::new()];
+        all_command_paths(&command(), &mut Vec::new(), &mut paths);
+        let mut cmd = command();
+        for path in &paths {
+            let names: Vec<&str> = path.iter().map(String::as_str).collect();
+            let help = subcommand_mut(&mut cmd, &names)
+                .render_long_help()
+                .to_string();
+            for word in help.split(|c: char| !(c.is_alphanumeric() || "_-.".contains(c))) {
+                let word = word.trim_matches('.');
+                assert!(
+                    ![
+                        "LLM",
+                        "ASR",
+                        "endpoint",
+                        "speech-to-text",
+                        "structured",
+                        "structures",
+                        "committed",
+                        "uncommitted",
+                        "snoozed",
+                        "deferred",
+                        "cancelled",
+                        "cancels",
+                        "stale",
+                        "chunks",
+                    ]
+                    .contains(&word),
+                    "`{word}` in the help of {path:?}: {help}"
+                );
+            }
         }
     }
 

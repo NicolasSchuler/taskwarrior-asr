@@ -89,7 +89,7 @@ impl CaptureStage {
     pub fn failed_step(&self) -> &str {
         match self {
             Self::Processing => "still being processed",
-            Self::Asr | Self::AskAsr => "speech-to-text failed",
+            Self::Asr | Self::AskAsr => "the speech server could not transcribe it",
             Self::Llm => "the language model could not sort it into tasks",
             Self::Review => "Review failed",
             Self::Commit => "Taskwarrior refused it",

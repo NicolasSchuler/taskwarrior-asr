@@ -214,8 +214,8 @@ pub(super) fn format_editable_draft(
     let mut out = format!(
         "# Edit proposed Taskwarrior items below (TOML or JSON accepted).\n\
          # kind = {kinds}\n\
-         # priority = \"H\" | \"M\" | \"L\" | due = \"YYYY-MM-DD\" | wait = \"YYYY-MM-DD\" | project = \"\" (global)\n\
-         # target = \"#5\" names open task 5 | skip = true leaves an item out of the commit\n\
+         # priority = \"H\" | \"M\" | \"L\" | due = \"YYYY-MM-DD\" | wait = \"YYYY-MM-DD\" | project = \"\" for no project\n\
+         # target = \"#5\" names open task 5 | skip = true leaves an item out\n\
          {transcript_note}\n"
     );
     if let Some(text) = transcript {

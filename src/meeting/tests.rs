@@ -580,10 +580,10 @@ async fn an_unwritten_chunk_cannot_be_recovered_by_reprocessing() {
             .contains("failed writing audio chunk")
     );
     let err = finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap_err();
-    assert!(err.to_string().contains("cannot be recovered"), "{err}");
     assert!(
-        err.to_string()
-            .contains("1 audio chunk cannot be recovered because no recording is available"),
+        err.to_string().contains(
+            "1 part of the recording could not be transcribed, and no audio of it is left"
+        ),
         "{err}"
     );
     assert!(!err.to_string().contains("audio preserved"));
@@ -614,7 +614,9 @@ fn failed_audio_cleanup_keeps_the_chunk_association() {
     assert!(rec.chunks[0].audio_filename.is_some());
     assert_eq!(
         rec.warning.as_deref(),
-        Some("Could not remove 1 audio chunk. Check the session audio directory")
+        Some(
+            "Could not delete the audio of 1 part of the recording. Look in the meeting's audio folder"
+        )
     );
     fs::remove_dir(&path).unwrap();
     fs::write(&path, "audio").unwrap();
@@ -1291,11 +1293,13 @@ fn chunk_warnings_count_in_words_one_chunk_or_several() {
     finalize_chunks_and_cleanup(&session, &mut rec, false).unwrap();
     let warning = rec.warning.as_deref().unwrap();
     assert!(
-        warning.contains("1 audio chunk cannot be recovered because no recording is available"),
+        warning.contains(
+            "1 part of the recording could not be transcribed, and no audio of it is left"
+        ),
         "{warning}"
     );
     assert!(
-        warning.contains("2 audio chunks failed transcription and remain on disk"),
+        warning.contains("2 parts of the recording could not be transcribed. The audio is kept"),
         "{warning}"
     );
     assert!(!warning.contains("(s)"), "{warning}");

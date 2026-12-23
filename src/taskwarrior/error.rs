@@ -8,7 +8,7 @@ use crate::history::{UndoBatch, UndoBatchReport};
 
 #[derive(Debug, Error)]
 pub enum TaskwarriorError {
-    #[error("cancelled before writing to Taskwarrior")]
+    #[error("stopped before writing to Taskwarrior")]
     Cancelled,
 
     /// Spawning `bin` failed with `ErrorKind::NotFound`: no such executable (see
@@ -54,7 +54,7 @@ pub enum TaskwarriorError {
     Input(#[from] InputError),
 
     #[error(
-        "partial batch failure after committing {} item(s): {reason}",
+        "Taskwarrior stopped after saving {} item(s): {reason}",
         .committed_batch.items.len()
     )]
     /// An item of a batch failed after earlier items were committed. Items are committed in
@@ -237,7 +237,7 @@ impl TaskwarriorError {
             Self::PartialBatch {
                 committed_batch, ..
             } => format!(
-                "partial batch failure after committing {} item(s)",
+                "Taskwarrior stopped after saving {} item(s)",
                 committed_batch.items.len()
             ),
             Self::MutationUnknown { .. } | Self::UnknownWrite { .. } => {

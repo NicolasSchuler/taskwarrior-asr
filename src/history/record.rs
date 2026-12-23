@@ -708,8 +708,9 @@ impl TaskwarriorClient {
             for item in &mut batch.items {
                 item.undo.as_mut().unwrap().recorded = false;
             }
-            let message =
-                format!("Committed to Taskwarrior but the undo history write failed ({error})");
+            let message = format!(
+                "Saved in Taskwarrior, but it cannot be undone: the undo history could not be written ({error})"
+            );
             batch.items[0].warn(&message);
             warning = Some(message);
         }

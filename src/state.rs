@@ -86,7 +86,7 @@ pub(crate) fn acquire_interruptible_lock(
         if cancelled() {
             return Err(std::io::Error::new(
                 ErrorKind::Interrupted,
-                "cancelled before acquiring the lock",
+                "stopped while waiting for another taskvoice",
             ));
         }
         if let Some(lock) = try_acquire_exclusive_lock(path)? {

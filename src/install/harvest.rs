@@ -171,7 +171,7 @@ pub(crate) fn install(
         );
     }
     out.push_str(
-        "\n# Nothing is read or sent until you allow it in your own config. It then sends the end of\n# each session (your and the agent's messages, no tool output) to your LLM:\ntaskvoice config set agents.harvest_sessions true\n\n# What it proposes waits for Review in the inbox:\ntaskvoice inbox\n",
+        "\n# Nothing is read or sent until you allow it in your own config. It then sends the end of\n# each session (your and the agent's messages, no tool output) to your language model:\ntaskvoice config set agents.harvest_sessions true\n\n# What it proposes waits for Review in the inbox:\ntaskvoice inbox\n",
     );
     Ok(out)
 }

@@ -94,10 +94,12 @@ pub fn render_perf_report(summary: &PerfSummary, recent_totals: &[u64], color: b
 
     let mut extras = Vec::new();
     if let Some(rtf) = summary.avg_asr_rtf {
-        extras.push(format!("ASR RTF {rtf:.2}x"));
+        extras.push(format!(
+            "transcribing takes {rtf:.2}× the recording's length"
+        ));
     }
     if let Some(tps) = summary.avg_llm_tok_per_sec {
-        extras.push(format!("LLM {tps:.0} tok/s"));
+        extras.push(format!("language model {tps:.0} tokens/s"));
     }
     extras.push(format!("replies repaired {:.0}%", summary.repair_rate_pct));
     extras.push(format!(

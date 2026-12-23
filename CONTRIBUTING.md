@@ -127,6 +127,24 @@ Give each kind of fact one home.
 - Use the glossary terms in `docs/README.md` (capture, task, finding, project, Review), American spelling, sentence-case headings and `<kbd>` for keys. Do not hard-wrap prose.
 - Link between pages with relative `.md` links, and to files at the repository root with `../`. Do not use mdBook preprocessor syntax such as `{{#include}}`, because GitHub shows it as plain text.
 
+### Vocabulary
+
+Each thing has one name in screens, messages, `--help` and the guides.
+
+| Say | For | Not |
+| --- | --- | --- |
+| save | write tasks and findings to Taskwarrior | commit, send, finish |
+| discard | drop words, a recording or edits that are then gone | cancel, quit |
+| leave | close a screen that loses nothing | cancel |
+| wait, waiting | hide a task until a date; a capture in the inbox | defer, snooze |
+| speech server | what turns a recording into words | ASR, speech-to-text server, endpoint |
+| language model, language model server | what sorts words into tasks, summarizes and answers | LLM, endpoint |
+| sort into tasks | what the model does with a capture | structure |
+| untouched for N days | open tasks nobody changed lately | stale |
+| no project | a task outside every project | global |
+
+Setting, flag, JSON field and MCP tool names keep their spelling (`asr.base_url`, `--stale-days`, `snooze_todo`), and so do logs and files on disk. Tests check the help and every screen the terminal tests open for the old words.
+
 Document a user-visible change in the same commit. For changes to setup or the first capture, also update [README.md](README.md) and [Getting started](docs/getting-started.md). A test checks that paths in `config.example.toml` exist.
 
 ## Releasing

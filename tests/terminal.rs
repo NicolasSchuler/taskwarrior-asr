@@ -19,6 +19,57 @@ struct Terminal {
     child: Child,
     /// The child is a shell that started the program (see [`Terminal::launch_in_shell`]).
     in_shell: bool,
+    /// Everything the program showed that a test read, for [`old_words`].
+    shown: Vec<u8>,
+}
+
+/// Words taskvoice once used for one of its own things, each with its replacement (see
+/// "Vocabulary" in CONTRIBUTING.md). Names of settings, flags and commands are not words here:
+/// `asr.model`, `--stale-days`.
+const OLD_WORDS: [(&str, &str); 16] = [
+    ("LLM", "language model"),
+    ("ASR", "speech server"),
+    ("endpoint", "server"),
+    ("speech-to-text", "speech server"),
+    ("structured", "sorted into tasks"),
+    ("structuring", "sorting into tasks"),
+    ("committed", "saved"),
+    ("uncommitted", "not saved"),
+    ("Commit", "Save"),
+    ("snoozed", "waiting"),
+    ("deferred", "waiting"),
+    ("cancel", "discard, leave or stop"),
+    ("cancelled", "discarded, left or stopped"),
+    ("stale", "untouched for N days"),
+    ("TODO", "TASK"),
+    ("proj:global", "no project"),
+];
+
+/// The old words in what a program showed, each with what to say instead.
+fn old_words(shown: &[u8]) -> Vec<String> {
+    let mut text = String::new();
+    let shown = String::from_utf8_lossy(shown);
+    let mut chars = shown.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            text.push(c);
+            continue;
+        }
+        // A control sequence moves the cursor or sets a colour, so it ends a word or does not
+        // touch it; only colours (`m`) stay inside one.
+        if chars.next() == Some('[') {
+            let end = chars.find(|c| ('@'..='~').contains(c));
+            if end != Some('m') {
+                text.push('\n');
+            }
+        }
+    }
+    let name = |c: char| c.is_alphanumeric() || "_-.:".contains(c);
+    text.split(|c| !name(c))
+        .map(|word| word.trim_matches(['.', ':']))
+        .filter_map(|word| OLD_WORDS.iter().find(|(old, _)| *old == word))
+        .map(|(old, new)| format!("`{old}`: say {new}"))
+        .collect()
 }
 
 impl Terminal {
@@ -92,6 +143,7 @@ impl Terminal {
             master: Some(master),
             child,
             in_shell: false,
+            shown: Vec::new(),
         }
     }
 
@@ -163,7 +215,10 @@ impl Terminal {
             let mut buf = [0; 4096];
             match self.master().read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => output.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    output.extend_from_slice(&buf[..n]);
+                    self.shown.extend_from_slice(&buf[..n]);
+                }
             }
             let frame = String::from_utf8_lossy(&output);
             if frame.contains(needle) {
@@ -197,7 +252,10 @@ impl Terminal {
             let mut buf = [0; 4096];
             match self.master().read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => output.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    output.extend_from_slice(&buf[..n]);
+                    self.shown.extend_from_slice(&buf[..n]);
+                }
             }
         }
         String::from_utf8_lossy(&output).replace("\r\n", "\n")
@@ -248,7 +306,9 @@ impl Terminal {
         let ready = unsafe { libc::poll(&mut fd, 1, wait.as_millis() as i32) };
         if ready > 0 && (fd.revents & libc::POLLIN) != 0 {
             let mut buf = [0; 4096];
-            let _ = master.read(&mut buf);
+            if let Ok(n) = master.read(&mut buf) {
+                self.shown.extend_from_slice(&buf[..n]);
+            }
         }
     }
 
@@ -280,6 +340,7 @@ impl Terminal {
                 match self.master().read(&mut buf) {
                     Ok(n) if n > 0 => {
                         output.extend_from_slice(&buf[..n]);
+                        self.shown.extend_from_slice(&buf[..n]);
                         continue;
                     }
                     _ => {}
@@ -323,6 +384,10 @@ impl Drop for Terminal {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Every screen a test here shows is also checked for words taskvoice no longer uses.
+        if !std::thread::panicking() {
+            assert_eq!(old_words(&self.shown), Vec::<String>::new());
+        }
     }
 }
 
@@ -584,7 +649,7 @@ fn unstructured_words_can_be_saved_for_later_or_discarded() {
     assert!(env.export().is_empty());
 }
 
-/// P4b: when Taskwarrior refuses a capture after Review, the reviewed items are kept with their
+/// When Taskwarrior refuses a capture after Review, the reviewed items are kept with their
 /// transcript; `retry --list` names the file, the failed step and the words, and `retry`
 /// reopens Review with the items and annotates them as the first attempt would have.
 #[test]
@@ -668,7 +733,7 @@ fn a_capture_refused_after_review_is_kept_as_reviewed_items() {
     assert!(env.failed_captures().is_empty());
 }
 
-/// P4b: a retried capture that Taskwarrior refuses again after Review is kept as Review left it
+/// A retried capture that Taskwarrior refuses again after Review is kept as Review left it
 /// (edited, without the item that was unselected) in place of the original, so the next retry
 /// starts from those edits.
 #[test]
@@ -749,7 +814,7 @@ fn triage_raises_the_priority_reports_the_action_and_allows_undo() {
     // After the last task Triage waits on its end card instead of closing.
     term.wait_until("That was the last task.");
     term.master().write_all(b"\r").unwrap();
-    term.wait_until("1 reprioritized");
+    term.wait_until("1 with a new priority");
     assert!(term.wait_exit().success());
     assert_eq!(env.export()[0]["priority"], "H");
     let undo = env
@@ -782,10 +847,7 @@ fn triage_sums_up_what_is_left_after_an_undo() {
     term.master().write_all(b"\r").unwrap();
     let (status, left) = term.output_until_exit();
     assert!(status.success());
-    assert!(
-        left.contains("0 reprioritized · 0 deleted · 1 kept"),
-        "{left:?}"
-    );
+    assert!(left.contains("Triage: 1 kept"), "{left:?}");
 
     let mut term = Terminal::launch(env.cmd().args(args));
     term.wait_until("Revisit baseline");
@@ -1039,7 +1101,7 @@ fn termination_at_plain_review_preserves_the_saved_capture() {
     let path = queue.join("plain.items.json");
     write(
         &path,
-        r#"{"items":[{"kind":"todo","description":"cancel this"}]}"#,
+        r#"{"items":[{"kind":"todo","description":"Email the reviewers"}]}"#,
     )
     .unwrap();
     let mut term = Terminal::launch(env.cmd().args(["--plain", "retry"]));

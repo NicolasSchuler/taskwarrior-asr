@@ -6,7 +6,7 @@
 //! no file is moved, renamed or changed. A file is imported once, known by its contents
 //! ([`crate::recovery::imported`]); one that may still be syncing (a temporary or hidden name,
 //! empty, or changed in the last [`SETTLE_TIME`]) waits for the next import, as does one the
-//! speech-to-text server could not transcribe. Symbolic links and pipes are not followed, and
+//! speech server could not transcribe. Symbolic links and pipes are not followed, and
 //! files above [`MAX_IMPORT_BYTES`] are left alone. Each file is read through one handle that is
 //! checked again before and after the read (see [`read_recording`]), so a file that changed
 //! since the scan is caught.
@@ -439,7 +439,7 @@ async fn import_file(
             digest,
             modified,
         }),
-        Err(err) => FileOutcome::Failed(format!("speech-to-text failed: {err}")),
+        Err(err) => FileOutcome::Failed(err.to_string()),
     }
 }
 

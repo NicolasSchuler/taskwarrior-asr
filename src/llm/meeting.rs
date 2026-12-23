@@ -11,6 +11,10 @@ use super::{
     WorkspaceSnapshot,
 };
 
+/// How the summary of a meeting starts while the language model has not written one. Saved with
+/// the meeting, so `reprocess` can tell this text from a real summary.
+pub(crate) const NO_SUMMARY_YET: &str = "No summary yet: the language model was not available.";
+
 /// Longest meeting transcript, in characters, sent to the LLM in one prompt; longer ones are
 /// summarized segment by segment first (map-reduce).
 pub(super) const MEETING_DIRECT_MAX_CHARS: usize = 32_000;
@@ -49,7 +53,7 @@ impl LlmClient {
                     return MeetingAnalysisOutcome::Fallback {
                         analysis: fallback_meeting_analysis(trimmed, meeting_ctx, ctx),
                         warning: format!(
-                            "LLM analysis failed on segment {segment} ({err}). Kept transcript and bookmarks without a summary."
+                            "No summary (part {segment} of the transcript): {err}. The transcript and your marks are kept."
                         ),
                         usage: stats.usage,
                         error: err,
@@ -86,9 +90,7 @@ impl LlmClient {
             },
             Err(err) => MeetingAnalysisOutcome::Fallback {
                 analysis: fallback_meeting_analysis(trimmed, meeting_ctx, ctx),
-                warning: format!(
-                    "LLM meeting analysis failed ({err}). Kept transcript and bookmarks without a summary."
-                ),
+                warning: format!("No summary: {err}. The transcript and your marks are kept."),
                 usage: stats.usage,
                 error: err,
             },
@@ -155,7 +157,7 @@ fn fallback_meeting_analysis(
     MeetingAnalysis {
         title,
         summary: format!(
-            "Raw transcript preserved ({word_count} words); LLM summarization was unavailable. Re-run `taskvoice meeting reprocess` once your LLM is online."
+            "{NO_SUMMARY_YET} The transcript ({word_count} words) is kept; `taskvoice meeting reprocess` tries again."
         ),
         key_decisions: Vec::new(),
         discussion_topics: Vec::new(),
