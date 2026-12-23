@@ -4,6 +4,8 @@ This file lists the changes people notice when they upgrade taskvoice. The guide
 
 ## Unreleased
 
+## 0.3.0 (2026-12-23)
+
 This version follows a usability review of every screen. Fewer things ask for your attention at once, a failure says what is safe and what to do next, and a key means the same everywhere. Task history, saved captures, meetings and the config file keep working.
 
 ### You may need to do something
