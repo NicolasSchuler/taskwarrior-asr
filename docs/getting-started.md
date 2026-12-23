@@ -1,6 +1,6 @@
 # Getting started
 
-Install taskvoice on macOS or Linux, take a tour on practice tasks, add a first task without any model server, then choose whether to type or speak your captures.
+Install taskvoice on macOS or Linux, take a tour on practice tasks and add a first task. None of that needs a server. Then choose whether to type or speak your captures.
 
 [Quick start](#quick-start) · [Tour](#take-the-tour) · [Type](#no-microphone) · [Speak](#run-the-setup-wizard) · [Other ways to install](#other-ways-to-install) · [Connect an agent](coding-agents.md)
 
@@ -10,7 +10,7 @@ Install taskvoice on macOS or Linux, take a tour on practice tasks, add a first 
 
 ## Quick start
 
-You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x. Homebrew installs Taskwarrior for you. None of these steps needs a microphone or a model server.
+You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 3.x. Homebrew installs Taskwarrior for you. None of these steps needs a microphone or a server.
 
 1. Install taskvoice and Taskwarrior. For packages, Cargo, Nix or a build from source, see [Other ways to install](#other-ways-to-install).
 
@@ -18,13 +18,13 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
    brew install NicolasSchuler/tap/taskvoice
    ```
 
-2. <a name="take-the-tour"></a>Take the tour. It shows Review, the receipt and undo on two practice tasks, in a terminal, before you set anything up.
+2. <a name="take-the-tour"></a>Take the tour. It shows Review, the receipt and undo on practice tasks.
 
    ```bash
    taskvoice try
    ```
 
-   Press <kbd>Enter</kbd> to save what it proposes, then <kbd>Enter</kbd> again to undo it. The tour never reads or changes your own tasks, settings or `TASKVOICE_*` variables, and sends nothing anywhere. Its practice tasks live in a folder in the system's temporary directory, deleted when the tour ends, also after <kbd>Ctrl</kbd>+<kbd>C</kbd> or a closed terminal; if the tour is killed first, the next `taskvoice try` deletes it.
+   Press <kbd>Enter</kbd> to save what it proposes, then <kbd>Enter</kbd> again to undo it. The tour never touches your own tasks or settings, sends nothing, and deletes its practice tasks when it ends. It closes with two commands that work on your own tasks right away, `taskvoice add` and `taskvoice today`. The next steps use them.
 
 3. Run Taskwarrior once. If it asks to create `~/.taskrc`, answer `yes`. Until that file exists, neither Taskwarrior nor taskvoice can save anything.
 
@@ -38,7 +38,7 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
    cd REPOSITORY
    ```
 
-5. Add a task. `add` saves it at once, without a model.
+5. Add your first task. `add` saves it at once.
 
    ```bash
    taskvoice add "Send the draft" --due tomorrow
@@ -47,17 +47,17 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
    In the demo repository `paper`, the receipt reads:
 
    ```text
-   ✓ #5  Send the draft  proj:paper  due:Wed Dec 23 · tomorrow
+   ✓ #5  Send the draft  proj:paper  due:Thu Dec 24 · tomorrow
      undo: taskvoice undo
    ```
 
-6. List the tasks you can work on now. The heading names the project in brackets, such as `[paper] · 5 ready`, and the new task is in the list. Outside Git the list covers all projects.
+6. See your open tasks. The heading names the project, such as `[paper] · 5 open`. Outside Git the list covers all projects. Press <kbd>q</kbd> to leave.
 
    ```bash
-   taskvoice today --plain
+   taskvoice today
    ```
 
-7. Optional: take the task back. `taskvoice undo` reverts the newest change taskvoice recorded, in any project, without asking ([Undo and retry](undo-and-retry.md#preview-and-undo)).
+7. Optional: take the task back. `taskvoice undo` reverts the newest change made with taskvoice, in any project, without asking ([Undo and retry](undo-and-retry.md#preview-and-undo)).
 
    ```bash
    taskvoice undo
@@ -70,28 +70,28 @@ You need macOS or Linux, Git and [Taskwarrior](https://taskwarrior.org/) 2.x or 
 | I want to… | What I need | Start here |
 | --- | --- | --- |
 | Turn a typed sentence into proposed tasks | A language model | [No microphone?](#no-microphone) |
-| Speak and review a capture | A microphone, speech-to-text and a language model | [Run the setup wizard](#run-the-setup-wizard) |
+| Speak and review a capture | A microphone, a speech server and a language model | [Run the setup wizard](#run-the-setup-wizard) |
 | Let a coding agent read and change my tasks | An MCP client | [Connect your agent](coding-agents.md#connect-your-agent) |
 | Plan my day and find saved notes | Nothing more | [Tasks and findings](daily-use.md) |
 
 ## No microphone?
 
-Typed capture uses a language model to interpret a sentence. It skips speech-to-text.
+Typed capture needs a language model that sorts a sentence into tasks. It needs no speech server.
 
-1. Run `taskvoice init` and choose typed text only, or [connect the language model by hand](connect-servers.md#text-only-setup). If it is already configured, continue below.
-2. Run this in an interactive terminal.
+1. Run `taskvoice init` and choose typed text only, or [set up the language model by hand](connect-servers.md#text-only-setup).
+2. Type a capture in a terminal.
 
    ```bash
    taskvoice text "Email the reviewers by Friday. The editor needs a PDF."
    ```
 
-3. [Review the suggestions](#review-your-capture). If you see the whole sentence as one task with a warning, [check the model response](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
+3. [Review the suggestions](#review-your-capture). If taskvoice says that the language model's reply could not be used, [check the model](troubleshooting.md#every-capture-becomes-one-task-with-your-raw-words).
 
-> **`taskvoice doctor` passes without speech-to-text.** With only `[llm]` set up, it marks the speech-to-text server and the microphone ○ as not set up instead of failing. Piped text needs `--yes`, which skips Review. See [running without a terminal](scripting.md#running-without-a-terminal).
+`taskvoice doctor` passes without a speech server: it leaves out what you have not set up. For text from a pipe or script, see [running without a terminal](scripting.md#running-without-a-terminal).
 
 ## Run the setup wizard
 
-For voice capture you need a microphone, speech-to-text and a language model that can return JSON. [Choose compatible servers](connect-servers.md) and [check what they receive](privacy.md#what-leaves-your-machine) before recording.
+`taskvoice init` sets up the servers and the microphone. Its answers are ready to accept: <kbd>Enter</kbd> takes the one shown, <kbd>Esc</kbd> goes back one question, and <kbd>Ctrl</kbd>+<kbd>C</kbd> leaves. Nothing is written before the last question. Not sure which servers to use? [Connect your servers](connect-servers.md) describes some, and [Privacy](privacy.md#what-leaves-your-machine) says what each one receives.
 
 1. Start the wizard.
 
@@ -99,46 +99,50 @@ For voice capture you need a microphone, speech-to-text and a language model tha
    taskvoice init
    ```
 
-2. Choose how you will capture: voice and typed text, typed text only (no speech-to-text server), or coding agents only (no server at all).
-3. Choose the language model's server. The menu lists servers that answer on this computer's usual ports (Ollama, LM Studio, llama.cpp, vLLM, speaches, Jan and others), common local and cloud providers, and "Another server" for any address. The wizard looks only at `127.0.0.1`, only once it reaches this question, and sends no key. See [Presets](connect-servers.md#presets-in-taskvoice-init) for what each provider fills in.
-4. Choose the model. For a server found on this computer, pick one from the list it reports.
-5. Enter the key, if the server needs one: the name of an environment variable that holds it, or the key itself (input is hidden). <kbd>Enter</kbd> keeps the shown value and `none` removes it. Choosing another server never keeps the old server's key.
-6. Test the connection. A server found on this computer is tested at once; any other only after you agree. The test sends a fixed one-line prompt (or one second of silence for speech-to-text) and none of your text. If it fails, you can keep the settings anyway or choose the server again.
-7. For voice, do the same for speech-to-text ("The language model's server" reuses the address and key), then the language hint and the microphone.
-8. Choose the finding tag. Keeping `finding` makes the examples below work unchanged. In Kitty, the wizard also offers [overlay shortcuts](integrations.md#kitty-overlay).
-9. Check the summary and save. Nothing is written before this step; <kbd>Esc</kbd> goes back one question and <kbd>Ctrl</kbd>+<kbd>C</kbd> leaves without saving.
+2. Choose how you will capture: voice and typed text, typed text only (no speech server), or coding agents only (no servers at all).
+3. Choose the server of the language model. The menu starts with servers already running on this computer. Common providers follow, then "Another server" for any address. If you have none yet, choose "Skip for now and add tasks by hand"; when nothing runs on this computer, <kbd>Enter</kbd> does that.
+4. Choose the model. A server running on this computer lists the ones it has.
+5. For a server elsewhere, enter its key: the name of an environment variable that holds it, or the key itself, which is not shown. For a server on this computer, the wizard asks only if the server wants a key.
+6. The wizard tests the server: at once on this computer, elsewhere after you agree. The test sends none of your text. If it fails, choose the server again, skip it, or save it anyway.
+7. For voice, do the same for the speech server. "The language model's server" reuses that address and key. Then choose the microphone.
+8. Check the summary and press <kbd>Enter</kbd> to save.
 
-If you named an environment variable, set it in the shell that will run taskvoice. [Connect your servers](connect-servers.md#where-api-keys-go) explains how. When Taskwarrior has no configuration file yet, the wizard says so and, if you agree, lets `task` create it after saving.
+The wizard ends with the command to try next. "Not ready yet" means that a server you saved failed its test. It names what to change, and `taskvoice doctor` checks again.
 
-The wizard writes a private [configuration file](configuration.md#the-config-file). On an existing file it asks first and then changes only the settings you answered differently, keeping comments and other settings. It refuses to rewrite an unparseable file.
+- If you named an environment variable for a key, [set it in the shell](connect-servers.md#where-api-keys-go) that runs taskvoice.
+- If Taskwarrior has no configuration file yet, the wizard offers to let `task` create it after saving.
+- In Kitty, it also offers [overlay shortcuts](integrations.md#kitty-overlay).
+- You can run it again at any time. It asks before it updates an existing [configuration file](configuration.md#the-config-file), changes only the settings you answer differently, and keeps your comments.
+- Other settings, such as the language you speak or the tag for findings, are in [`taskvoice config`](configuration.md#create-or-edit-the-file).
 
 ## Check your setup
 
-1. Run the checklist and say a few words during the microphone check. On macOS, allow your terminal to access the microphone when prompted.
+1. Run the checks and say a few words when the microphone is tested. On macOS, allow your terminal to use the microphone when asked.
 
    ```bash
    taskvoice doctor
    ```
 
-2. Check any row marked ✗. **Next steps** under the table says what to do about each one, with the command to run. A ⚠ marks a warning, and ○ a part that was skipped or that you have not set up. [Troubleshooting](troubleshooting.md) covers common causes.
+2. If there are problems, follow **Next steps** at the end. Each step names the command to run. [Troubleshooting](troubleshooting.md) covers common causes.
 
-The microphone check measures your input locally. The server checks send a short silent clip and a small test prompt. They make no task changes.
-
-<details>
-<summary>What does a successful check look like?</summary>
-
-This excerpt from a run with `--skip-mic` omits the server address and shortens the details.
+`doctor` shows only what needs attention and counts the rest. A ✗ is a failure and a ⚠ a warning; ○ counts parts that were skipped or that you have not set up. In this example output, the language model is not running:
 
 ```text
-✓ Configuration       …
-✓ Taskwarrior         task 3.6.0 (ready) …
-○ Microphone          skipped (--skip-mic)
-✓ ASR endpoint        transcribed …
-✓ LLM + JSON          reachable & JSON-compliant …
-✓ Captures to retry   none waiting
+◆ taskvoice doctor
+
+  ✗ Language model      connection refused by 127.0.0.1:8080
+
+  ✓ 5 checks passed
+  ○ 3 skipped or not set up
+
+Next steps
+  • Language model: start your local server, or correct the port in `llm.base_url`
+    taskvoice config set llm.base_url ADDRESS
+
+Every check: `taskvoice doctor --all`
 ```
 
-</details>
+The microphone check stays on your computer. The server checks send a short silent clip and a one-line test prompt. No tasks change.
 
 ## Make your first capture
 
@@ -150,19 +154,19 @@ This excerpt from a run with `--skip-mic` omits the server address and shortens 
    ```
 
 3. Say something like “Email the reviewers by Friday. The editor needs a PDF.”
-4. Press <kbd>Enter</kbd> to stop recording and send the audio for transcription. The language model proposes changes based on the transcript and your task context.
+4. Press <kbd>Enter</kbd> to stop. The speech server turns the recording into words, and the language model sorts them into tasks and findings.
 
-![taskvoice in the paper repository: the recording screen shows a moving waveform, a level meter, a timer and the keys Enter send, Space pause and Esc/q cancel. After about five seconds it moves on to Transcribing with whisper-large-v3, then shows the transcript, Send the draft tomorrow. The editor needs a PDF. I finished the figures., above Structuring with qwen3-8b.](assets/recording.gif)
+![taskvoice in the paper repository: the recording screen shows moving bars for the sound level, the time and the keys Enter review, Space pause and Esc discard. After about five seconds it moves on to Transcribing with whisper-large-v3, then shows the words, Send the draft tomorrow. The editor needs a PDF. I finished the figures., above Sorting into tasks with qwen3-8b.](assets/recording.gif)
 
-The recording shows these steps with simulated microphone input. The steps at the top move from `REC` to `Transcribe` and `Structure`, with the repository on the right, and Review opens next.
+The recording shows these steps with simulated microphone input. The line at the top names the step, with the repository on the right, and Review opens next.
 
 ### Review your capture
 
-1. Check the task, due date and project on each card. A finding is a note you can look up later.
-2. Optional: use <kbd>↑</kbd> and <kbd>↓</kbd> to select a card. With several cards, <kbd>Space</kbd> skips one. Press <kbd>Tab</kbd> to [change a card's title, dates, priority, project or tags](capture.md#change-an-item) in place, <kbd>u</kbd> to undo, or <kbd>e</kbd> to [edit the draft](capture.md#edit-everything-in-your-editor). <kbd>?</kbd> lists every key.
+1. Check the text and due date on each card. A finding is a note you can look up later. A card names a project only when it is not this repository's.
+2. Optional: select a card with <kbd>↑</kbd> and <kbd>↓</kbd>. <kbd>Space</kbd> skips it and <kbd>e</kbd> [changes it in place](capture.md#change-an-item). <kbd>?</kbd> lists every key.
 3. Press <kbd>Enter</kbd> to save every unskipped item. To leave without saving, press <kbd>Esc</kbd>, then <kbd>y</kbd> ([Discarding](keys.md#discarding)).
 
-By default, new tasks and findings can include your original words as an [annotation](capture.md#transcript-annotations). You can edit or remove that text in the draft before saving.
+By default, new tasks and findings can include your original words as an [annotation](capture.md#transcript-annotations). Press <kbd>E</kbd> to edit or remove that text before saving.
 
 ## See the result
 
@@ -177,7 +181,7 @@ Check the receipt for the task ID, project and any warnings. This example output
 1. List your tasks again.
 
    ```bash
-   taskvoice today --plain
+   taskvoice today
    ```
 
 2. Optional: check your open tasks in Taskwarrior itself. Replace `PROJECT` with the name after `proj:` on your receipt.
@@ -194,7 +198,7 @@ Check the receipt for the task ID, project and any warnings. This example output
 
 ## Undo it
 
-1. Preview what undo would reverse: the newest recorded change in any project.
+1. Preview what undo would reverse: the newest change in any project.
 
    ```bash
    taskvoice undo --dry-run
@@ -328,7 +332,7 @@ Building needs [Rust](https://rustup.rs) 1.89 or newer, as listed in [Cargo.toml
 
 ## Update
 
-Your settings, tasks and saved captures carry over between versions. Read [what changed](../CHANGELOG.md) first: some keys and defaults are different from 0.1.1.
+Your settings, tasks and saved captures carry over between versions. Read [what changed](../CHANGELOG.md) first.
 
 - **Homebrew:** `brew upgrade NicolasSchuler/tap/taskvoice`
 - **Cargo:** `cargo install --locked taskvoice` (or `cargo binstall taskvoice`)

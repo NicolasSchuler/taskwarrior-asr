@@ -34,7 +34,7 @@ By default, taskvoice uses your [Git repository’s name](docs/projects.md) as t
 
 [Edit or skip suggestions](docs/capture.md#the-review-screen), then press <kbd>Enter</kbd> to save. A **finding** is a searchable note that stays out of your open tasks. Later, `taskvoice findings editor` brings back the editor’s request.
 
-The recording at the top shows this example from a voice memo of the sentence. In Review, <kbd>Tab</kbd> opens the task's fields to move its due date to three days from now. It ran in a [sandbox](CONTRIBUTING.md#re-recording-the-documentation-pictures) with a stand-in for the speech-to-text server and the language model, which return fixed answers.
+The recording at the top shows this example from a voice memo of the sentence. In Review, <kbd>Tab</kbd> opens the task's fields to move its due date to three days from now. It ran in a [sandbox](CONTRIBUTING.md#re-recording-the-documentation-pictures) with stand-ins for the speech server and the language model, which return fixed answers.
 
 <a name="what-you-need"></a>
 <a name="install"></a>
@@ -62,18 +62,18 @@ taskvoice today --plain                     # the project's open tasks
 
 - [Manage tasks directly](docs/daily-use.md#quick-commands-no-ai-needed) with `taskvoice add`, `note`, `done` and `today`. They need no model.
 - [Type a capture](docs/getting-started.md#no-microphone) with `taskvoice text`. A language model proposes changes for Review.
-- [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. `taskvoice init` finds speech-to-text and language model servers on this computer or sets up a provider, and tests the connection. You can also [summarize meetings](docs/meetings.md).
+- [Speak a capture](docs/getting-started.md#run-the-setup-wizard) with `taskvoice`. `taskvoice init` finds speech and language model servers on this computer or sets up a provider, and tests the connection. You can also [summarize meetings](docs/meetings.md).
 - [Connect a coding agent](docs/coding-agents.md) over MCP with `taskvoice install claude` (or `codex`, `gemini`, `cursor`, `vscode`, `zed`, …), install the reusable agent skill with `taskvoice install skill --apply`, or print a project brief with `taskvoice context`. None of these needs a model server in taskvoice.
 - [Keep what an agent session found](docs/coding-agents.md#keep-what-a-session-found): an opt-in session-end hook proposes its findings and open tasks in the inbox for Review.
 
-Before typing or speaking captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). The [global hotkey](docs/integrations.md#global-hotkey) and `--yes` save without Review.
+Before typing or speaking captures, [choose local or cloud servers](docs/connect-servers.md) and [check what they receive](docs/privacy.md#what-leaves-your-machine). With `--yes`, a capture is saved without Review. The [global hotkey](docs/integrations.md#global-hotkey) saves new tasks and findings at once, and changes to existing tasks wait in `taskvoice inbox`.
 
 ---
 
 <a name="documentation"></a>
 <a name="contributing-and-license"></a>
 
-[Guides on the web](https://nicolasschuler.github.io/taskwarrior-asr/) (searchable) · [Guides in this repository](docs/README.md) · [Troubleshooting](docs/troubleshooting.md) · [What changed](CHANGELOG.md) · [LLM guide](llms.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Guides on the web](https://nicolasschuler.github.io/taskwarrior-asr/) (searchable) · [Guides in this repository](docs/README.md) · [Troubleshooting](docs/troubleshooting.md) · [What changed](CHANGELOG.md) · [Guide for language models](llms.txt) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 MCP Registry name: `mcp-name: io.github.NicolasSchuler/taskvoice`
 

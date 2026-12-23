@@ -5,7 +5,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 | I want to… | Use |
 | --- | --- |
 | Review changes in the current terminal directory | [Kitty overlay](#kitty-overlay), or [tmux, Zellij or WezTerm](#tmux-zellij-and-wezterm) |
-| Capture in the background without Review | [Global hotkey](#global-hotkey) |
+| Capture from any app, in the background | [Global hotkey](#global-hotkey) |
 | Capture on my phone and review at my desk | [Phone recordings](#phone-recordings) |
 | Remember the last repository and see a reminder | [Shell hook](#shell-aliases-and-the-repository-hook) |
 | See a repository's open tasks in my prompt or status bar | [Prompt and status bar](#show-tasks-in-your-prompt-or-status-bar) |
@@ -13,48 +13,61 @@ Choose how to start a capture from your keyboard and where to see the result.
 | Complete commands with <kbd>Tab</kbd> and read man pages | [Tab completion and man pages](#tab-completion-and-man-pages) |
 | Change what appears on my desktop | [Notifications](#desktop-notifications) |
 
-`taskvoice install TARGET` prints the current snippet. Replace `TARGET` with `hotkey`, `kitty`, `tmux`, `zellij`, `wezterm` or `shell` to preview it. Only `kitty` (and the [coding agents](coding-agents.md#connect-your-agent)) can `--apply`; the others print text for you to add.
+`taskvoice install` lists what it can set up. `taskvoice install TARGET` prints one setup, such as `kitty` or `shell`, for you to add. Only `kitty` and the [coding agents](coding-agents.md#connect-your-agent) can write it for you, with `--apply`.
 
 ## Global hotkey
 
-> **The hotkey saves without Review.** The first `taskvoice toggle` starts recording in the background. The next stops recording and sends the capture for transcription and automatic task changes. Check the project in the start notification. To review hotkey captures before anything changes, use [the inbox](capture.md#review-captures-later-the-inbox) (`behavior.hotkey_inbox = true` or `taskvoice toggle --inbox`).
+Press the key to start recording in the background, and press it again to stop and save. It runs `taskvoice toggle`.
 
-- Desktop notifications tell you when recording starts (with the project), when it stops, what was saved, and what went wrong.
-- To reverse a capture, [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run` first.
-- The project is the Git repository of the directory `toggle` runs in. Hotkey daemons usually run outside any repository, so it then falls back to the last repository you used ([How the project is chosen](projects.md#how-the-project-is-chosen)). The [shell hook](#shell-aliases-and-the-repository-hook) keeps that up to date as you `cd`.
-- New tasks and findings get your `behavior.inbox_tag`, if you set one, because nobody reviewed them ([Captures without review](capture.md#captures-without-review)).
+> **New tasks and findings are saved at once, without Review.** Changes to existing tasks (done, edit, note, start, stop) wait in [the inbox](capture.md#review-captures-later-the-inbox), so a misheard word never closes a task. So does anything taskvoice could not save. Open what waits with `taskvoice inbox`.
+
+| To… | Use |
+| --- | --- |
+| Save nothing before Review | `behavior.hotkey_inbox = true` in your [config](configuration.md), or `taskvoice toggle --inbox` for one capture |
+| Save everything at once, changes included | `taskvoice toggle --no-inbox` |
+| Give one capture extra instructions | `taskvoice toggle -i TEXT` when you start it |
+
+- Notifications say when recording starts (with the project) and stops, then what was saved, what waits and what went wrong. If something failed, they first say what is safe and which command opens it.
+- To reverse a capture, [preview undo](undo-and-retry.md#preview-and-undo) with `taskvoice undo --dry-run` first. Undo leaves what waits in the inbox alone.
+- The project is the Git repository of the directory `toggle` runs in. Hotkey tools usually run outside any repository, so it then falls back to the last repository you used ([How the project is chosen](projects.md#how-the-project-is-chosen)). The [shell hook](#shell-aliases-and-the-repository-hook) keeps that up to date as you `cd`.
+- New tasks and findings get your `behavior.inbox_tag`, if you set one ([Captures without review](capture.md#captures-without-review)).
 - A silent recording sends a "Nothing heard" notification and saves nothing.
-- A recording that reaches `audio.max_duration_secs` stops and is committed like any other.
-- When the LLM cannot structure the capture, nothing is written: a notification says why, and the words wait for `taskvoice retry`. `taskvoice toggle --allow-fallback` saves them as one task instead ([details](capture.md#when-the-llm-cannot-structure-a-capture)).
-- `taskvoice toggle -i TEXT` adds instructions to the capture that this press starts.
+- A recording that reaches `audio.max_duration_secs` stops and is saved like any other.
+- When the language model cannot sort the words into tasks, nothing is saved and the words wait in the inbox. `taskvoice toggle --allow-fallback` saves them as one task instead ([details](capture.md#when-the-llm-cannot-structure-a-capture)).
 
 ### Set up the hotkey
 
-1. Preview the bindings for your platform.
+1. List the tools that can listen for the key on your system.
 
    ```bash
    taskvoice install hotkey
    ```
 
-   - **macOS:** the Shortcuts app, a Raycast script command (which also takes typed text for `taskvoice add`), skhd (and skhd.zig), Hammerspoon and Karabiner-Elements, bound to <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Cmd</kbd>+<kbd>V</kbd>.
-   - **Linux:** GNOME, KDE Plasma, Hyprland (Lua and the older `hyprland.conf`) and Sway/i3, bound to <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>.
+   - **macOS:** `shortcuts` (the Shortcuts app), `raycast` (also takes typed text for `taskvoice add`), `skhd`, `hammerspoon` and `karabiner`. The recipes use <kbd>Ctrl</kbd>+<kbd>Option</kbd>+<kbd>Cmd</kbd>+<kbd>V</kbd>.
+   - **Linux:** `gnome`, `kde`, `hyprland` and `sway` (also for i3). The recipes use <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>.
 
-   Each recipe calls taskvoice by its absolute path, because hotkey daemons do not use your shell's `PATH`. The recipes follow each tool's documentation ([skhd](https://github.com/koekeishiya/skhd), [Hammerspoon](https://www.hammerspoon.org/docs/hs.hotkey.html), [Raycast](https://github.com/raycast/script-commands/blob/master/documentation/ARGUMENTS.md), [Karabiner](https://karabiner-elements.pqrs.org/docs/json/complex-modifications-manipulator-definition/to/shell-command/), [Hyprland](https://wiki.hypr.land/configuring/core/binds/)); **the project has not tried them with the real tools**.
+2. Print the recipe for yours, for example `skhd`. It says where the text goes.
 
-2. Copy the binding into your hotkey tool's config file and reload the tool.
-3. Give the daemon the environment taskvoice needs. Hotkey daemons may not read your shell’s startup files.
-   - If your API keys come from environment variables (the one named by `api_key_env`, or `TASKVOICE_ASR_API_KEY` and `TASKVOICE_LLM_API_KEY`), set them in the daemon's own environment. See [API keys](configuration.md#api-keys).
+   ```bash
+   taskvoice install hotkey --tool skhd
+   ```
+
+   A recipe calls taskvoice by its absolute path, because hotkey tools do not use your shell's `PATH`. The recipes follow each tool's documentation ([skhd](https://github.com/koekeishiya/skhd), [Hammerspoon](https://www.hammerspoon.org/docs/hs.hotkey.html), [Raycast](https://github.com/raycast/script-commands/blob/master/documentation/ARGUMENTS.md), [Karabiner](https://karabiner-elements.pqrs.org/docs/json/complex-modifications-manipulator-definition/to/shell-command/), [Hyprland](https://wiki.hypr.land/configuring/core/binds/)); **the project has not tried them with the real tools**.
+
+3. Add the recipe to your tool and reload the tool.
+4. Give the tool the environment taskvoice needs. Hotkey tools may not read your shell’s startup files.
+   - If your API keys come from environment variables (the one named by `api_key_env`, or `TASKVOICE_ASR_API_KEY` and `TASKVOICE_LLM_API_KEY`), set them in the tool's own environment. See [API keys](configuration.md#api-keys).
    - Do the same for `TASKVOICE_TASK_BIN` if you use it.
-4. Optional: set up the [shell hook](#shell-aliases-and-the-repository-hook), so hotkey captures go to the repository you last worked in.
-5. Press the hotkey, speak, and press it again.
+5. Optional: set up the [shell hook](#shell-aliases-and-the-repository-hook), so hotkey captures go to the repository you last worked in.
+6. Press the hotkey, speak, and press it again.
 
-If a hotkey capture fails, [check for a saved capture](undo-and-retry.md#when-something-fails) before repeating it. `taskvoice doctor` shows the last error the hotkey worker logged.
+If a hotkey capture fails, check `taskvoice inbox --list` before repeating it ([When something fails](undo-and-retry.md#when-something-fails)). `taskvoice doctor` shows the last error.
 
 ### Hold to talk
 
 For push-to-talk, bind `taskvoice toggle --start` to the key going down and `taskvoice toggle --stop` to it going up. Both are safe to repeat: `--start` leaves a running recording alone (`already_recording`), and `--stop` without a recording does nothing (`not_recording`). If the key-up arrives before the key-down's `--start` got going, that `--start` records nothing.
 
-Hammerspoon and Karabiner-Elements can run a command when a key is released. For example in Hammerspoon (with taskvoice's absolute path, as `taskvoice install hotkey` prints it):
+Hammerspoon and Karabiner-Elements can run a command when a key is released. For example in Hammerspoon (with taskvoice's absolute path, as `taskvoice install hotkey --tool hammerspoon` prints it):
 
 ```lua
 local tv = "/opt/homebrew/bin/taskvoice"
@@ -69,13 +82,13 @@ In Karabiner-Elements, put the `--start` command in `to` and the `--stop` comman
 
 `taskvoice status --json` has a `recording` object: `{"active": false}`, or while a hotkey recording runs `active`, its `project`, `since` (when it started) and `mic_open`. `status --oneline` starts with `● recording` then.
 
-To react at once instead of polling, set `behavior.on_event` in [your config file](configuration.md) to a command. taskvoice runs it, without a shell and without waiting for it, when a recording starts or stops, when a capture is committed or fails, and when captures are queued in [the inbox](capture.md#review-captures-later-the-inbox), with these variables:
+To react at once instead of polling, set `behavior.on_event` in [your config file](configuration.md) to a command. taskvoice runs it, without a shell and without waiting for it, when a recording starts or stops, when a capture is saved or fails, and when one is queued in [the inbox](capture.md#review-captures-later-the-inbox), with these variables:
 
 | Variable | Value |
 | --- | --- |
 | `TASKVOICE_EVENT` | `recording_started`, `recording_stopped`, `committed`, `failed` or `queued` |
 | `TASKVOICE_PROJECT` | The capture's project, empty when it has none |
-| `TASKVOICE_COUNT` | How many changes were committed, or for `queued` how many proposals wait (0 when the words are not structured yet) or how many recordings an import queued; empty for the other events |
+| `TASKVOICE_COUNT` | For `committed`, how many changes were saved. For `queued`, how many proposals wait (0 while the words are not sorted into tasks) or how many recordings an import queued. Empty for the other events |
 | `TASKVOICE_SOURCE` | `hotkey`, `voice` (`taskvoice` or `record`), `text`, `retry`, `inbox`, `import` or `agent` |
 
 ```toml
@@ -83,7 +96,7 @@ To react at once instead of polling, set `behavior.on_event` in [your config fil
 on_event = ["sketchybar", "--trigger", "taskvoice"]
 ```
 
-The command gets nothing else from taskvoice: never task text, your words or an error message, and none of the other `TASKVOICE_*` variables of the environment taskvoice runs in ([privacy](privacy.md#your-event-command)). A command that is missing, slow or fails changes nothing about the capture. A silent recording sends only the two recording events.
+The command gets nothing else from taskvoice: never task text, your words or an error message, and none of the other `TASKVOICE_*` variables of the environment taskvoice runs in ([privacy](privacy.md#your-event-command)). A command that is missing, slow or fails changes nothing about the capture. A silent recording sends only the two recording events. When the hotkey saves new tasks and queues the rest, you get one `committed` event, which counts only what was saved.
 
 ## Kitty overlay
 
@@ -104,7 +117,7 @@ In the [Kitty](https://sw.kovidgoyal.net/kitty/) terminal, a key can open taskvo
    This appends to `$XDG_CONFIG_HOME/kitty/kitty.conf` (by default `~/.config/kitty/kitty.conf`). It reads that file and the files it includes, and skips any key you already mapped (also as the start of a sequence, with `kitty_mod` taken into account). It names each skipped key with the line that maps it and shows the line to add for another key. It does nothing if a taskvoice overlay mapping exists already. `taskvoice init` offers the same step when you run it inside Kitty.
 3. Kitty reloads `kitty.conf` by itself when the file existed at its start (`auto_reload_config`). Otherwise reload it with <kbd>Ctrl</kbd>+<kbd>Cmd</kbd>+<kbd>,</kbd> on macOS or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd> elsewhere.
 
-> **Set up the overlay with an earlier taskvoice?** Earlier versions suggested <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd>, which are Kitty's paste and the start of its background-opacity keys. taskvoice never rewrites your `kitty.conf`. `taskvoice install kitty --apply` and the Integrations row of `taskvoice doctor` name the lines that still use those keys. Change `ctrl+shift+v` to `ctrl+shift+d` and `ctrl+shift+a` to `ctrl+shift+i` on them, then reload Kitty.
+> **Set up the overlay with an earlier taskvoice?** Earlier versions suggested <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd>, which are Kitty's paste and the start of its background-opacity keys. taskvoice never rewrites your `kitty.conf`. `taskvoice install kitty --apply` and `taskvoice doctor` name the lines that still use those keys. Change `ctrl+shift+v` to `ctrl+shift+d` and `ctrl+shift+a` to `ctrl+shift+i` on them, then reload Kitty.
 
 `--overlay` makes taskvoice close the overlay according to `ui.overlay_exit` after a successful capture, question or meeting.
 
@@ -152,14 +165,14 @@ Without `--shell`, `taskvoice install shell` prints the zsh and bash setup to pa
 For a reminder when you enter a repository, uncomment the `taskvoice status --oneline --cooldown 60m` line inside the hook (for nushell, add it to the hook), or call that command from your prompt. The reminder prints one line, at most once per cooldown per project, and nothing when there is nothing to do. Here’s a reminder from a fresh demo repository.
 
 ```text
-[paper] 4 ready
+[paper] 4 open
 ```
 
 [Daily commands](daily-use.md) explains what the counts mean.
 
 ## Show tasks in your prompt or status bar
 
-`taskvoice status --oneline` prints one line for the repository of the directory it runs in, such as `[paper] ▶ 1 active · 1 overdue · 4 ready`, and starts with `● recording` while a [hotkey recording](#show-the-recording-in-a-status-bar) runs. It has no colors when its output goes to another program. It asks Taskwarrior once each time it runs, so let the tool run it when the prompt or bar is drawn rather than every second. Leave out `--cooldown` here: it is for the shell hook's one-time reminder and makes the line disappear.
+`taskvoice status --oneline` prints one line for the repository of the directory it runs in, such as `[paper] ▶ 1 active · 1 overdue · 4 open`, and starts with `● recording` while a [hotkey recording](#show-the-recording-in-a-status-bar) runs. It has no colors when its output goes to another program. It asks Taskwarrior once each time it runs, so let the tool run it when the prompt or bar is drawn rather than every second. Leave out `--cooldown` here: it is for the shell hook's one-time reminder and makes the line disappear.
 
 These recipes follow each tool's documentation. Starship and tmux were tried in a sandbox; the Claude Code recipe was tried by giving the command the input Claude Code documents, not inside Claude Code.
 
@@ -203,13 +216,13 @@ Claude Code runs it again when a new answer arrives. To refresh it on a timer as
 [Timewarrior](https://timewarrior.net/docs/taskwarrior/) tracks time through a Taskwarrior hook, `on-modify.timewarrior`, which comes with Timewarrior. Taskwarrior runs its hooks for every change taskvoice makes, so once the hook is installed, time tracking follows taskvoice too:
 
 - Starting a task (<kbd>s</kbd> in [Today and Triage](keys.md#today), a `START` item in Review, or the MCP tool `start_todo`) starts tracking, with the task's description, project and tags as Timewarrior tags.
-- Stopping, completing or deferring it with <kbd>w</kbd> in Today stops tracking.
+- Stopping it, completing it or hiding it with <kbd>w</kbd> in Today stops tracking.
 
 1. Install the hook as [Timewarrior's guide](https://timewarrior.net/docs/taskwarrior/) describes: copy `on-modify.timewarrior` into Taskwarrior's hook folder (usually `~/.task/hooks`) and make it executable.
-2. Check it. The "Timewarrior hook" row of `taskvoice doctor` says whether the hook is in Taskwarrior's hook folder (`hooks.location`, or `hooks` inside the data folder) and whether Taskwarrior will run it. taskvoice looks for the file and never runs it.
+2. Check it. The "Timewarrior hook" row of `taskvoice doctor --all` says whether the hook is in Taskwarrior's hook folder (`hooks.location`, or `hooks` inside the data folder) and whether Taskwarrior will run it. taskvoice looks for the file and never runs it.
 
    ```bash
-   taskvoice doctor --skip-mic --skip-asr --skip-llm
+   taskvoice doctor --all --skip-mic --skip-asr --skip-llm
    ```
 
 When tried by hand with a stand-in hook in place of Timewarrior's, the hook saw the start from `start_todo` and the completion from `taskvoice done`. taskvoice has not been tried with Timewarrior itself.
@@ -266,7 +279,7 @@ Record on the phone, let a sync tool you already use (iCloud Drive, Syncthing, N
 taskvoice import ~/Sync/voice-memos
 ```
 
-- Each new recording (WAV, M4A, MP3, AAC, FLAC, Ogg, Opus, WebM, CAF, AMR, 3GP or AIFF) goes to your speech-to-text server, and its words wait in the inbox. `taskvoice inbox` asks the model when you open one, then shows it in Review. Nothing changes your tasks before you confirm.
+- Each new recording (WAV, M4A, MP3, AAC, FLAC, Ogg, Opus, WebM, CAF, AMR, 3GP or AIFF) goes to your speech server, and its words wait in the inbox. When you open one with `taskvoice inbox`, the language model sorts it into tasks and Review shows them. Nothing changes your tasks before you confirm.
 - The folder is only read: no file is moved, renamed or deleted. Remove recordings yourself once you reviewed them.
 - Each file is imported once. taskvoice knows a file by its contents, so a file synced again or renamed is not imported twice ([`imported.json`](privacy.md#what-is-stored-on-your-machine)).
 - A file that may still be syncing waits for the next import: a temporary or hidden name (`memo.m4a.part`, `.memo.m4a.icloud`), an empty file, or one changed less than 15 seconds ago. A recording the server could not transcribe is tried again next time, and the import exits with code 1.
@@ -278,7 +291,7 @@ On an iPhone, a shortcut with the actions **Record Audio** and **Save File** (to
 
 ### Send typed or dictated words over SSH
 
-The iOS Shortcuts actions **Dictate Text** and **Run Script Over SSH** can send words to your computer, where `taskvoice text` structures them. Pass the dictated text as the action's input, which reaches the command on standard input, so quotes in what you said cannot break the command. Without a terminal there is no Review, so the command needs `--yes` and writes at once; set `behavior.inbox_tag` to find these tasks later ([Captures without review](capture.md#captures-without-review)). SSH sessions often do not use your shell's `PATH`, so call taskvoice by its absolute path:
+The iOS Shortcuts actions **Dictate Text** and **Run Script Over SSH** can send words to your computer, where `taskvoice text` sorts them into tasks. Pass the dictated text as the action's input, which reaches the command on standard input, so quotes in what you said cannot break the command. Without a terminal there is no Review, so the command needs `--yes` and saves at once; set `behavior.inbox_tag` to find these tasks later ([Captures without review](capture.md#captures-without-review)). SSH sessions often do not use your shell's `PATH`, so call taskvoice by its absolute path:
 
 ```bash
 /opt/homebrew/bin/taskvoice text --yes -p home
@@ -292,7 +305,7 @@ Taskwarrior 3 syncs through a TaskChampion sync server. Phone apps that sync wit
 
 Notifications name the project and say what kind of change was saved with its task number, never the task text ([why](privacy.md#notifications)); `behavior.notify_task_text = true` shows the descriptions too. Use `--no-notify` for one run or set `behavior.notify = false` in your [config](configuration.md) to turn them off.
 
-taskvoice sends notifications after task commits and saved meeting summaries (including `--no-tasks`). The hotkey also reports starts, stops, failures and silence. With `--overlay` you’ll hear about failed commands and silent recordings.
+taskvoice sends a notification when it has saved a capture or a meeting summary (also with `--no-tasks`). The hotkey also reports starts, stops, failures and silence. With `--overlay` you’ll hear about failed commands and silent recordings.
 
 | Where you are | How it notifies |
 | --- | --- |
@@ -306,6 +319,6 @@ If a notifier is missing or fails, taskvoice continues silently. To check, run `
 
 `taskvoice install claude`, `codex`, `gemini`, `agy`, `cursor`, `vscode`, `claude-desktop` and `zed` register taskvoice's MCP server with a coding agent. See [Connect your agent](coding-agents.md#connect-your-agent).
 
-`taskvoice doctor` lists the agents whose configuration registers taskvoice's MCP server in its Integrations row. It reads the user-level files of Claude Code (`~/.claude.json`, for all projects or one), Codex (`~/.codex/config.toml`, or `$CODEX_HOME`), Gemini CLI (`~/.gemini/settings.json`), Antigravity (`~/.gemini/config/mcp_config.json`), Cursor (`~/.cursor/mcp.json`), VS Code (`~/.copilot/mcp-config.json` or `$COPILOT_HOME`, and its older user `mcp.json`), Claude Desktop and Zed (`~/.config/zed/settings.json`). A server counts when it is named `taskvoice` or its command is `taskvoice`. A project's own `.mcp.json` is not read. Kitty keys and agents are optional, so nothing set up is shown as ○, never as a warning.
+`taskvoice doctor --all` lists the agents whose configuration registers taskvoice's MCP server in its Integrations row. It reads the user-level files of Claude Code (`~/.claude.json`, for all projects or one), Codex (`~/.codex/config.toml`, or `$CODEX_HOME`), Gemini CLI (`~/.gemini/settings.json`), Antigravity (`~/.gemini/config/mcp_config.json`), Cursor (`~/.cursor/mcp.json`), VS Code (`~/.copilot/mcp-config.json` or `$COPILOT_HOME`, and its older user `mcp.json`), Claude Desktop and Zed (`~/.config/zed/settings.json`). A server counts when it is named `taskvoice` or its command is `taskvoice`. A project's own `.mcp.json` is not read. Kitty keys and agents are optional, so having none is never a problem.
 
 Next: [How taskvoice picks a project](projects.md) · [Daily commands](daily-use.md) · [Share tasks with your coding agent](coding-agents.md)

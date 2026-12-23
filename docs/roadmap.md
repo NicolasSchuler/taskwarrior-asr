@@ -22,7 +22,7 @@ Where part of an idea exists, the entry says what and links to it.
 
 ## Work from the daily list
 
-In [`today`](daily-use.md#plan-your-day), pressing <kbd>/</kbd> would filter the list as you type. A key would set a deadline or defer a task to a date you choose. Filters would show waiting tasks or only the work due today, and the screen would show the active filter and how to clear it.
+In [`today`](daily-use.md#plan-your-day), pressing <kbd>/</kbd> would filter the list as you type. A key would set a deadline or hide a task until a date you choose. Filters would show waiting tasks or only the work due today, and the screen would show the active filter and how to clear it.
 
 Exists: <kbd>Enter</kbd> shows a task's notes, tags and dates, and the selection stays on the task you were reading when the list is reordered ([Today keys](keys.md#today)).
 
@@ -30,7 +30,7 @@ Exists: <kbd>Enter</kbd> shows a task's notes, tags and dates, and the selection
 
 You moved a deadline in the wrong project, then added two useful findings elsewhere. A history view would let you find the change by project, time or source and undo only the deadline. The findings and any later tag changes would stay. If someone changed the deadline again since, the preview would show both dates and leave the conflict to you.
 
-Exists: `taskvoice undo` reverts the newest change first, and `--skip-conflicts` reverts what it still can ([Undo and retry](undo-and-retry.md#preview-and-undo)).
+Exists: `taskvoice undo` reverts the newest change first, and `--skip-conflicts` reverts what it still can ([Undo](undo-and-retry.md#preview-and-undo)).
 
 ## Correct a proposal by voice
 
@@ -60,13 +60,13 @@ Exists: `taskvoice findings --branch` lists the findings logged on a branch ([Se
 
 ## Check what the microphone heard
 
-A short playback would let you hear a recording before it is sent. An optional spoken test in `doctor` would show how your speech-to-text server transcribes a sentence you know.
+A short playback would let you hear a recording before it is sent. An optional spoken test in `doctor` would show how your speech server transcribes a sentence you know.
 
 Exists: the recording screen warns about a quiet microphone, turns red when the input comes close to clipping and, with `audio.stop_after_silence_secs` set, shows when it will stop ([Capture from the microphone](capture.md#capture-from-the-microphone)).
 
 ## Find work that fits your time
 
-You could add “about 15 minutes” when capturing a task, then ask “What fits before my meeting in 20 minutes?” taskvoice would show ready tasks within that budget, with your estimates beside them. Tasks without an estimate would be listed separately, so you would not need to estimate your whole backlog. `today` would offer the same filter.
+You could add “about 15 minutes” when capturing a task, then ask “What fits before my meeting in 20 minutes?” taskvoice would show open tasks within that budget, with your estimates beside them. Tasks without an estimate would be listed separately, so you would not need to estimate your whole backlog. `today` would offer the same filter.
 
 ## Review a capture hands-free
 
@@ -88,7 +88,7 @@ Exists: [`pause` and `resume`](daily-use.md#pause-and-resume-a-project) with a t
 
 These three changes were measured while improving speed and left out. They are listed so nobody repeats the work without new evidence.
 
-- **Transcribing while you speak.** A long dictation would go to the speech-to-text server in parts while you still speak, so the wait after you stop would not grow with its length. [Meetings](meetings.md) already work this way; captures send the whole recording after you stop.
+- **Transcribing while you speak.** A long dictation would go to the speech server in parts while you still speak, so the wait after you stop would not grow with its length. [Meetings](meetings.md) already work this way; captures send the whole recording after you stop.
 - **A cache for `status --oneline`.** A copy of the open tasks, keyed by the size and time of Taskwarrior's files, would let the shell hook skip Taskwarrior. With `--cooldown`, as the [shell hook](integrations.md#shell-aliases-and-the-repository-hook) runs it, a repeat in the same folder already starts no process, so the cache would save only the first call in each window. It would also have to follow Taskwarrior 3's write-ahead log and Taskwarrior 2's separate files. The numbers are in [Performance measurements](../docs/contributing/performance-and-test-plan.md#writes-git-and-the-shell-hook).
 - **Downsampling while recording.** A recording would be kept at 16 kHz while it is made instead of at the microphone's own rate, which would use less memory and skip a conversion when you stop. `audio.max_duration_secs` already caps a recording's length and so its memory.
 
@@ -100,8 +100,8 @@ Ask someone new to taskvoice to try these scenarios without telling them which k
 | --- | --- |
 | Skip a personal reminder, then correct a work deadline in Review. | The user can predict the saved task and its note. The personal reminder appears in neither. |
 | Try to complete “Send invoice” when the only task is “Send manuscript.” | The user spots the mismatch and leaves the manuscript task open. |
-| Capture a task with the hotkey while busy. | The user can tell whether it is queued or already saved and can find it later. |
-| Retry Monday’s “tomorrow” capture on Wednesday. | The user recognizes Tuesday as the intended deadline and can decide whether to move it. |
+| Capture a task with the hotkey while busy. | The user can tell what is saved and what waits in the inbox, and can find both later. |
+| Open Monday’s “tomorrow” capture from the inbox on Wednesday. | The user recognizes Tuesday as the intended deadline and can decide whether to move it. |
 | Undo a deadline change after adding a tag. | The user can identify the field being restored and verify that the tag survives. |
 | Check why a team made a decision. | The user can reach the original passage and tell whether it supports the answer. |
 

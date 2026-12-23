@@ -4,7 +4,7 @@ Give a coding agent a project brief, or connect it over the Model Context Protoc
 
 [Connect](#connect-your-agent) · [Agent skill](#agent-skill) · [Check access](#check-the-connection) · [Tools](#tools) · [Limit access](#limit-what-an-agent-can-do) · [Project scope](#how-tool-calls-behave) · [Use a brief instead](#agents-without-mcp)
 
-## Try it without any speech or LLM server
+## Try it without any server
 
 [Install taskvoice and Taskwarrior](getting-started.md), then run this in the repository you want to share.
 
@@ -14,7 +14,7 @@ taskvoice context
 
 Check the heading, ready tasks and recent findings. You can [share a smaller brief](#agents-without-mcp) without connecting anything. Both the brief and the MCP server work without `taskvoice init`, a microphone or a model server in taskvoice.
 
-> **Before connecting**, check your client’s tool permissions. Agents can see returned data, including annotations and requested meeting transcripts. A cloud agent may send it to its provider. Write tools change Taskwarrior directly, without Review. Choosing a default project still allows requests for other projects unless you [lock the server to one project](#limit-what-an-agent-can-do). See [agent privacy](privacy.md#coding-agents).
+> **Before connecting**, check your client’s tool permissions. Agents can see returned data, including annotations and requested meeting transcripts. A cloud agent may send it to its provider. Write tools save to Taskwarrior directly, without Review. Choosing a default project still allows requests for other projects unless you [lock the server to one project](#limit-what-an-agent-can-do). See [agent privacy](privacy.md#coding-agents).
 
 ## Connect your agent
 
@@ -125,7 +125,7 @@ Your MCP client shows each tool's full argument schema, which comes from the ser
 | `get_project_context` | The project's 30 most urgent open tasks that are ready now (`limit` changes it) and its 10 newest findings (`findings_limit`). `todo_count` and `finding_count` count everything; `has_more_todos` and `has_more_findings` say when more exist |
 | `list_todos` | Tasks filtered by status (pending, completed or all), tag and `query` (words in the text, as in `search_findings`). Findings are left out unless the tag filter is the finding tag |
 | `search_findings` | Findings (matched using the active project's `finding_tag`) that contain every word of `query`, newest first, in one project or all. Filter with `tags`, `since`, `until` and `branch`, as with [`taskvoice findings`](daily-use.md#search-findings) |
-| `list_projects_summary` | Every project that has open or waiting tasks, with its counts of open, active, overdue, waiting and stale tasks |
+| `list_projects_summary` | Every project that has open or waiting tasks, with its counts of open, active, overdue and waiting tasks, and of those untouched for 14 days or more (`stale`) |
 | `list_meetings` | Recorded meetings with date, duration and attendees, optionally searched by words |
 | `get_meeting` | One meeting's summary, decisions, open questions, bookmarks and tasks, as data and as Markdown. The full transcript only when asked for, in its own field |
 
@@ -147,7 +147,7 @@ A search is exact and ignores letter case. Every word must appear in the descrip
 | `stop_todo` | Stops a started task |
 | `snooze_todo` | Hides a task until a date by setting its wait date |
 
-A successful write returns `undo_available`. When it is false, check the warning on the result or its `item`. The change reached Taskwarrior, but undo could affect an earlier change. Avoid repeating the write. The server has no delete tool.
+A successful write returns `undo_available`. When it is false, check the warning on the result or its `item`. The change reached Taskwarrior, so do not repeat it. An undo could revert an earlier change instead. The server has no delete tool.
 
 ## Prompts and resources
 
@@ -204,16 +204,16 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 - **Arguments.** Use the fields and types in `tools/list`. Unknown fields, `null`, unsupported enum values and limits outside the published range fail before a write. Omit optional fields to use their defaults. `id_or_uuid` accepts a number or a string; prefer the UUID, because numeric IDs change. Priorities accept any letter case (`h`, `M`) and the words `high`, `medium` and `low`.
 - **Choosing a repository or project.** Every tool except `list_projects_summary` accepts `cwd`, a folder inside a repository. The other read tools, `add_todo` and `log_finding` also accept `project`. In `update_todo`, `project` sets the task's new project instead. `complete_todo`, `start_todo`, `stop_todo` and `snooze_todo` do not accept `project` (pass `cwd` or `any_project: true`).
 - **Unresolved scope.** An explicit `cwd` must be an existing directory and bypasses the server’s `-p` default. If a repository name cannot supply a project, scoped operations fail. Set `project` in `.taskvoice.toml`, omit `cwd` to use a pinned project, or request access across projects where supported.
-- **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (in global scope, with no active project, any task can be changed). For reads and new items, a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`. A [locked server](#limit-what-an-agent-can-do) refuses all of these.
-- **Dates.** Due and wait dates take the same forms as `taskvoice add`: `today`, `tomorrow`, a weekday such as `friday` (the next one, never today), `+3d`, `+2w`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. A due date without a time gets `behavior.default_due_time`, a wait date 09:00. A wait date in the past is accepted, but the result has a `wait_warning`, because it hides nothing. `since` and `until` in `search_findings` take `YYYY-MM-DD`, `today`, `yesterday` or a number of days back.
+- **Other projects.** When a project is active, changing an existing task outside it is refused unless the call passes `any_project: true` (without an active project, any task can be changed). For reads and new items, a call can name any `project`, and `search_findings`, `list_meetings` and `get_meeting` accept `all_projects: true`. A [locked server](#limit-what-an-agent-can-do) refuses all of these.
+- **Dates.** Due and wait dates take the same forms as `taskvoice add`: `today`, `tomorrow`, a weekday such as `friday` or `next friday` (the next one, never today), `next week` (in 7 days), `+3d`, `+2w`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS`, or RFC 3339 with a time zone. A due date without a time gets `behavior.default_due_time`, a wait date 09:00. A wait date in the past is accepted, but the result has a `wait_warning`, because it hides nothing. `since` and `until` in `search_findings` take `YYYY-MM-DD`, `today`, `yesterday` or a number of days back.
 - **Clearing a field.** In `update_todo`, an empty string (`""`) clears the project, due date, wait date or priority. In `add_todo` and `log_finding`, `project: ""` saves the item without a project.
 - **Errors.** A tool error has `isError: true` and a message the agent can act on. Malformed requests and unknown tool or prompt names receive a JSON-RPC error; an unknown resource, including a task or meeting that does not exist, is error `-32002` before MCP 2026-07-28 and `-32602` from it. No result or error carries terminal escape sequences, other control characters except line breaks and tabs, or characters that reorder text: they are removed, also from task text and from messages that Taskwarrior or its hooks print. Here is an example of a tool error.
 
   ```text
-  invalid date `next week`: expected `today`, `tomorrow`, a weekday such as `fri` or `friday` (the next one, never today), `+Nd` (in N days), `+Nw` (in N weeks), `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`
+  invalid date `next month`: expected `tomorrow`, a weekday such as `fri`, `next week`, `+3d`, `+2w`, `2027-01-15` or `2027-01-15T14:30`
   ```
 
-- **Repository files.** [Markdown sync](projects.md#file-and-path-rules) requires a matching repository project. Explicitly global additions skip it. `synced_markdown` is the path written, or `null` when sync is off or skipped. When writing the file fails, the change is still saved and the result has a `sync_warning` saying why.
+- **Repository files.** [Markdown sync](projects.md#file-and-path-rules) requires a matching repository project. Items saved without a project skip it. `synced_markdown` is the path written, or `null` when sync is off or skipped. When writing the file fails, the change is still saved and the result has a `sync_warning` saying why.
 - **No inbox tag.** `behavior.inbox_tag` is never added to tasks or findings created through MCP.
 - **Order and speed.** The server answers calls one at a time, in the order they arrive, so two writes never overlap and a read sent after a write sees it. It remembers each folder's Git repository between calls and notices a commit, a branch switch or a change to `.taskvoice.toml`.
 
@@ -221,7 +221,7 @@ The lock is not a sandbox. An agent that can run shell commands can still run `t
 
 A long agent session finds things worth keeping: why an approach failed, which setting fixed a test, what is still left to do. `taskvoice harvest` reads the end of the session when it ends and proposes those as findings and tasks in the [inbox](capture.md#review-captures-later-the-inbox). Nothing reaches Taskwarrior until you open them with `taskvoice inbox` and confirm in Review.
 
-It is off by default, because it sends the conversation to your LLM. Allow it in your own config (a repository's `.taskvoice.toml` cannot), then add the hook:
+It is off by default, because it sends the conversation to your language model. Allow it in your own config (a repository's `.taskvoice.toml` cannot), then add the hook:
 
 ```bash
 taskvoice config set agents.harvest_sessions true
@@ -236,7 +236,7 @@ When a session ends, the hook returns at once and a background process does the 
 
 - It reads at most the last 4 MB of the agent's transcript and keeps the newest messages you and the agent wrote, up to `agents.harvest_max_chars` characters (12,000 by default). Tool calls, tool output, the agent's reasoning, context the agent inserted and a subagent's messages are left out.
 - Known forms of keys and passwords are replaced by `[redacted]`: the value after a name such as `password`, `api_key`, `DB_PASS` or `--token`, quoted or not; `Authorization` and `Cookie` headers; a password in a URL (`postgres://user:pass@host`); private key blocks; and keys that look like one, such as `sk-…`, `ghp_…` or a long random string. This is a list of known forms, and no such list is complete: a key or password in a form it doesn't know, such as one written in ordinary prose ("the password is hunter2", "log in with hunter2"), is sent as written. Don't type secrets into a session you harvest.
-- It sends that text to your LLM the way a capture is sent, with the project's open tasks, and asks only for findings and follow-up tasks worth keeping.
+- It sends that text to your language model the way a capture is sent, with the project's open tasks, and asks only for findings and follow-up tasks worth keeping.
 - It queues new findings and tasks in the inbox as `Claude Code session`, and each task you save gets the note `source: Claude Code session` with the date and time; a proposal to complete or change an existing task is left out. An empty or unhelpful session queues nothing.
 - Every step and problem goes to `worker.log` in the state directory, never to the agent's screen, and never with the conversation or the proposals.
 
@@ -244,7 +244,7 @@ Neither agent promises that its transcript format stays the same, so a later ver
 
 ## Agents without MCP
 
-`taskvoice context` prints the same kind of brief as plain Markdown without colors. An agent that can run shell commands can call it, or you can paste its output into a chat.
+`taskvoice context` prints the same kind of brief, as plain Markdown when its output goes to a program or a file. An agent that can run shell commands can call it, or you can paste its output into a chat.
 
 ```bash
 taskvoice context

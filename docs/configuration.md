@@ -29,16 +29,18 @@ To change a single setting, use `taskvoice config`. It writes only that setting,
 ```bash
 taskvoice config path                       # the file taskvoice reads
 taskvoice config set llm.base_url http://localhost:8080/v1
-taskvoice config get llm.base_url           # the value in effect
+taskvoice config get                        # what differs from the defaults
+taskvoice config get llm.base_url           # one value in effect
 taskvoice config unset llm.base_url         # back to the default
 taskvoice config edit                       # open it in $VISUAL or $EDITOR, then check it
 ```
 
-- `config get` without a setting lists every setting in effect and marks those an environment variable sets. It never shows an API key, a key pasted into `api_key_env` or a model setting, or a user name, password, query or key in the path of a server address. Add `--json` for scripts.
+- `config get` without a setting lists what differs from the defaults and where each value comes from: the config file or an environment variable. `config get --all` lists every setting, and so does `--json` for scripts.
+- `config get` never shows an API key, a key pasted into `api_key_env` or a model setting, or a user name, password, query or key in the path of a server address.
 - `config set` checks the value as the file is checked and refuses one that would not load. `vocabulary` takes comma-separated terms (`"RoPE, FlashAttention-3"`).
 - `config set SETTING -` reads the value from standard input, not shown on a terminal, so a key stays out of your shell history: `taskvoice config set llm.api_key -`, then paste it. A setting name with a value typed into it (`llm.api_key=…`) is refused without repeating the value.
 - Pointing a server at another scheme, host or port with `config set`, or returning it to the default address with `config unset`, removes the `api_key` and `api_key_env` saved for the old server, so its key is not sent elsewhere. The command names what it removed.
-- `config edit` keeps what you write. If you point a server at another address and leave its key in place, it warns that the key will now be sent there.
+- `config edit` keeps what you write. If you point a server at another address and leave its key in place, it warns that the key will be sent to the new address.
 - `config` works while the file does not load, so you can use it to fix the file.
 - A config file that is a symbolic link (into a dotfiles folder, say) stays one: `config set`, `config unset` and the setup wizard change the file it points to, or create it when only its folder exists.
 
@@ -54,36 +56,36 @@ For [typed text only](connect-servers.md#text-only-setup), `[llm]` is all you ne
 
 ## All settings
 
-`taskvoice config example` prints every setting with its default and a comment (the same as [config.example.toml](../config.example.toml) in the repository). You can omit any key to use its default. The table covers common changes.
+`taskvoice config example` prints every setting with its default and a comment (the same as [config.example.toml](../config.example.toml) in the repository). You can omit any key to use its default. Settings marked "Advanced" there are for special setups: most people never need them. The table covers common changes.
 
 | Setting | Change it to |
 | --- | --- |
 | `asr.base_url`, `asr.model`, `llm.base_url`, `llm.model` | Use other servers or models. See [Connect your servers](connect-servers.md) |
 | `asr.api_key_env`, `llm.api_key_env` | Name the environment variable that holds a server's key. See [API keys](#api-keys) |
-| `asr.language` | Tell the speech-to-text server which language you speak instead of letting it guess |
+| `asr.language` | Tell the speech server which language you speak instead of letting it guess |
 | `asr.command` | Transcribe with a program on your computer instead of a server. See [Transcribe with a local command](connect-servers.md#transcribe-with-a-local-command) |
 | `asr.extra_fields`, `llm.extra_body`, `asr.send_prompt` | Send server options taskvoice has no setting for, or leave the vocabulary prompt out. See [Server options without a setting](connect-servers.md#server-options-without-a-setting) |
 | `vocabulary` | List names and jargon so they are recognized and spelled correctly |
-| `llm.instructions` | Give the LLM standing instructions. See [Custom instructions](#custom-instructions) |
+| `llm.instructions` | Give the language model standing instructions. See [Custom instructions](#custom-instructions) |
 | `llm.disable_thinking`, `llm.reasoning_effort` | Make a reasoning model answer directly when its replies are slow or unusable |
 | `llm.response_format` | Ask the server for JSON in the shape taskvoice expects. See [Reasoning models and JSON](connect-servers.md#reasoning-models-and-json) |
 | `asr.timeout_secs`, `llm.timeout_secs`, `meeting.llm_timeout_secs` | Give slow servers more time |
 | `meeting.my_name` | Your name as others say it. Tasks the summary gives to someone else then start as skipped in Review, and `--yes` leaves them out |
-| `meeting.asr_concurrency` | Send meeting chunks one at a time (`1`) to a server that cannot hold two requests, or more at once to a fast one. See [Live transcription and chunks](meetings.md#live-transcription-and-chunks) |
-| `meeting.speakers` | Ask the speech-to-text server to tell speakers apart in meetings (off by default). See [Speakers](meetings.md#speakers) |
+| `meeting.asr_concurrency` | Send meeting chunks one at a time (`1`) to a speech server that cannot hold two requests, or more at once to a fast one. See [Live transcription and chunks](meetings.md#live-transcription-and-chunks) |
+| `meeting.speakers` | Ask the speech server to tell speakers apart in meetings (off by default). See [Speakers](meetings.md#speakers) |
 | `meeting.system_audio_device` | Take what the computer plays from another output (macOS) or a monitor input (Linux) when a meeting records it with `--system-audio`. See [Record what the computer plays](meetings.md#record-what-the-computer-plays) |
 | `ask.context_chars` | Send more or less task data with an [`ask` question](daily-use.md#ask-questions): more covers more tasks, less answers sooner on a slow local model |
-| `llm.embedding_model` | Let `ask` find tasks and findings [by meaning](daily-use.md#search-by-meaning) with an embedding model on your LLM server (off by default) |
-| `agents.harvest_sessions`, `agents.harvest_max_chars` | Let a coding agent's session-end hook propose findings and tasks from the end of each session in the inbox (off by default; only in your own config). See [Keep what a session found](coding-agents.md#keep-what-a-session-found) |
+| `llm.embedding_model` | Let `ask` find tasks and findings [by meaning](daily-use.md#search-by-meaning) with an embedding model on your language model server (off by default) |
+| `agents.harvest_sessions`, `agents.harvest_max_chars` | Let a coding agent's session-end hook put findings and tasks from the end of each session in the inbox (off by default; never read from a `.taskvoice.toml`). See [Keep what a session found](coding-agents.md#keep-what-a-session-found) |
 | `audio.device` | Record from a microphone other than the system default |
 | `audio.stop_after_silence_secs` | End a recording by itself after this many seconds of quiet once you have spoken (off by default). See [Stop after silence](capture.md#stop-after-silence) |
 | `behavior.finding_tag` | Mark findings with another tag |
-| `behavior.inbox_tag` | Tag what unreviewed captures save, so you can check it later. See [Captures without review](capture.md#captures-without-review) |
+| `behavior.inbox_tag` | Tag the tasks and findings that captures save without Review, so you can check them later. See [Captures without review](capture.md#captures-without-review) |
 | `behavior.annotate_transcript` | Stop adding the raw transcript to new tasks and findings from captures |
 | `behavior.notify` | Turn desktop notifications off |
 | `behavior.notify_task_text` | Show task descriptions in notifications, not only task numbers and counts. See [Notifications](privacy.md#notifications) |
-| `behavior.hotkey_inbox` | Save nothing from the hotkey without a Review: whole captures wait in [the inbox](capture.md#review-captures-later-the-inbox). Off, only changes to existing tasks wait there. For one capture, `toggle --inbox` queues everything and `toggle --no-inbox` saves everything |
-| `behavior.on_event` | Run your own command when a recording starts or stops, when a capture is committed or fails, and when captures are queued in the inbox, for a status bar. Only in your config file. See [Show the recording in a status bar](integrations.md#show-the-recording-in-a-status-bar) |
+| `behavior.hotkey_inbox` | Save nothing from the hotkey without Review: with `true`, whole captures wait in [the inbox](capture.md#review-captures-later-the-inbox). Off (the default), new tasks and findings are saved at once and only changes to existing tasks wait there. For one capture, `toggle --inbox` and `toggle --no-inbox` override it |
+| `behavior.on_event` | Run your own command when a recording starts or stops, when a capture is saved or fails, and when one starts to wait in the inbox, for a status bar. Only in your config file. See [Show the recording in a status bar](integrations.md#show-the-recording-in-a-status-bar) |
 | `ui.plain` | Always run as with `--plain`: no animations or color, and Review as lines of text with prompts ([Plain mode](keys.md#plain-mode)). `init`, `config` and `trust` run before the file is read, so they still need `--plain` |
 | `behavior.remember_spellings` | Stop sending the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add`, without deleting them |
 | `behavior.single_active` | Keep one task active at a time: starting a task in [Today or Triage](keys.md#today) stops the others of the list in the same change (off by default) |
@@ -127,15 +129,15 @@ api_key_env = "OPENAI_API_KEY"
 api_key_env = "OPENAI_API_KEY"
 ```
 
-- In `taskvoice init`, type a variable name, paste a key, or type `none` to remove a saved key. Pressing <kbd>Enter</kbd> accepts the displayed default. If no default is shown, the file will have no key for that server.
-- In the wizard, changing the scheme, host or port clears the saved key and variable name for that server. Enter a credential again to use it there. Changing only the path or spelling out the default port keeps the same server.
+- When `taskvoice init` asks for a key, type a variable name, paste a key, or type `none` to remove a saved key. <kbd>Enter</kbd> takes the answer shown; if none is shown, no key is saved for that server.
+- In the wizard, changing the scheme, host or port drops the saved key and variable name for that server, so the old key is not sent to the new one. Changing only the path or spelling out the default port keeps the same server.
 - A different server selected through `TASKVOICE_ASR_BASE_URL` or `TASKVOICE_LLM_BASE_URL` also ignores credentials saved for the original server. Explicit runtime key overrides still apply, even after choosing `none` in the wizard. Unset the matching `TASKVOICE_*_API_KEY` and `TASKVOICE_*_API_KEY_ENV` variables to disable those overrides.
 - An `api_key_env` value that is not a valid variable name is ignored, with a warning when the config loads. If the server then rejects the request, the error (also shown by `taskvoice doctor`) says the value looks like a pasted key.
 - Hotkey daemons do not read your shell's startup files, so the variable must also be set in the daemon's environment. See [Global hotkey](integrations.md#global-hotkey).
 
 ## Custom instructions
 
-Instructions steer the LLM pass that structures a capture or summarizes a meeting. They do not affect `ask` or `digest --summarize`. They come from three places, merged in this order with duplicates removed.
+Instructions tell the language model how to sort a capture into tasks or summarize a meeting. They do not affect `ask` or `digest --summarize`. They come from three places, merged in this order with duplicates removed.
 
 1. `llm.instructions` in the config file, for every capture and meeting.
 2. `instructions` in a repository's `.taskvoice.toml`, for that repository, once you approve them. See [Approve text for your models](projects.md#approve-text-for-your-models).
@@ -151,7 +153,7 @@ taskvoice text -i "only deadlines" "email the reviewers by Friday and maybe tidy
 ```
 
 - `TASKVOICE_LLM_INSTRUCTIONS` replaces `llm.instructions`. Set it to an empty string to clear the configured instructions.
-- `-i` works with bare `taskvoice`, `record`, `text`, `toggle`, `meeting`, `meeting reprocess`, `retry` (but not `retry --list` or `retry --drop`) and `inbox` (but not `inbox --list` or `inbox --drop`). With `toggle` it applies to the press that starts a recording. Every other command rejects it with an error, because nothing would use it.
+- `-i` works with bare `taskvoice`, `record`, `text`, `toggle`, `meeting`, `meeting reprocess` and `inbox` (but not `inbox --list` or `inbox --drop`). With `toggle` it applies to the press that starts a recording. Every other command rejects it with an error, because nothing would use it.
 
 ## Environment variables
 
@@ -189,7 +191,7 @@ Some variables have special behavior or control paths.
 | --- | --- |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | Base folders for the config file, the state directory and, for `taskvoice install kitty --apply`, `kitty.conf` |
 | `NO_COLOR` | Turns off colors |
-| `VISUAL`, then `EDITOR` | The editor that <kbd>e</kbd> opens on the Review screen and `taskvoice config edit` opens (`vi` when neither is set) |
+| `VISUAL`, then `EDITOR` | The editor that <kbd>E</kbd> opens on the Review screen and `taskvoice config edit` opens (`vi` when neither is set) |
 | `TASKRC`, `TASKDATA` | Read by Taskwarrior itself. taskvoice passes them through to `task`, so they select which Taskwarrior database it uses |
 | `KITTY_WINDOW_ID`, `TERM`, `TMUX` | Detecting Kitty. Inside tmux, notifications go through the system notifier instead of Kitty |
 

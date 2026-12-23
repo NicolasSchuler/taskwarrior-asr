@@ -4,13 +4,13 @@
 
 Taskwarrior stores the tasks. A finding is a searchable note stored as a completed task tagged `+finding` by default. It stays out of the open task list. A capture is one voice or text input. Review is the screen for checking proposals before saving them.
 
-Start with `taskvoice today --plain` or `taskvoice context` in the intended repository. The latter prints ready tasks and recent findings. The Git repository normally selects the default project. A proposal can name its own project, even with `-p` or `--no-project`. Outside a repository, CLI listings can include all projects. Taskwarrior's active context filter is ignored. A repository's `.taskvoice.toml` instructions and vocabulary reach the models only after the user approves them with `taskvoice trust`.
+Start with `taskvoice today --plain` or `taskvoice context` in the intended repository. The latter prints open tasks and recent findings. The Git repository normally selects the default project. A proposal can name its own project, even with `-p` or `--no-project`. Outside a repository, CLI listings can include all projects. Taskwarrior's active context filter is ignored. A repository's `.taskvoice.toml` instructions and vocabulary reach the models only after the user approves them with `taskvoice trust`.
 
 `taskvoice mcp` starts the MCP server. Use `get_project_context` with an explicit `cwd` for a repository. A supplied `cwd` bypasses a pinned project default. Clients can request other projects unless the server runs with `--lock-project`; `--read-only` refuses writes. Each result's `scope` says which project was used and why. Lists are capped; check `has_more`. Prefer UUIDs for existing tasks. Consult `tools/list` for current tool arguments and `taskvoice COMMAND --help` for CLI flags. Coding agents can also load the reusable skill at `skills/taskvoice/SKILL.md` (`taskvoice install skill --apply`) for both MCP and direct CLI workflows.
 
-`add`, `note`, `done` and MCP writes change Taskwarrior directly. A CLI `done` by ID or UUID can complete a task in another project. They need no model server. `taskvoice text` uses a language model to propose changes. Voice capture also uses speech-to-text. Interactive captures normally open Review. The hotkey and `--yes` bypass Review. Use them only when automatic writes are intended.
+`add`, `note`, `done` and MCP writes change Taskwarrior directly. A CLI `done` by ID or UUID can complete a task in another project. They need no model server. `taskvoice text` uses a language model to propose changes. Voice capture also uses a speech server. Interactive captures open Review before saving. `--yes` saves without Review, so use it only when that is intended. The global hotkey saves new tasks and findings at once, while changes to existing tasks wait for Review in `taskvoice inbox`, together with captures that failed.
 
-Check what providers and connected agents receive before sharing project data or transcripts. When editing a server URL manually, remove old credentials and check environment overrides. Meeting notes contain the full transcript. A missing receipt may mean a write already succeeded. Inspect Taskwarrior before repeating it. `taskvoice undo --dry-run` previews the newest recorded batch across all projects.
+Check what providers and connected agents receive before sharing project data or transcripts. When editing a server URL manually, remove old credentials and check environment overrides. Meeting notes contain the full transcript. A missing receipt may mean a write already succeeded. Inspect Taskwarrior before repeating it. `taskvoice undo --dry-run` previews taking back the newest change across all projects.
 
 The guides are published at https://nicolasschuler.github.io/taskwarrior-asr/ with search; the links below point to the same pages.
 
@@ -31,5 +31,5 @@ The guides are published at https://nicolasschuler.github.io/taskwarrior-asr/ wi
 - [Coding agents, MCP tools and project briefs](docs/coding-agents.md)
 - [Scripting, receipts and exit codes](docs/scripting.md)
 - [Privacy, storage and data sent to providers](docs/privacy.md)
-- [Undo, retries and uncertain writes](docs/undo-and-retry.md)
+- [Undo, failed captures and uncertain writes](docs/undo-and-retry.md)
 - [Troubleshooting and limitations](docs/troubleshooting.md)
