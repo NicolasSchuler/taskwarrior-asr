@@ -189,6 +189,27 @@ pub enum AsrError {
     Command { program: String, problem: String },
 }
 
+impl AsrError {
+    /// What went wrong, in one short line for a notification: no address, key or server text. The
+    /// full error stays in the terminal and `--json`.
+    pub fn brief(&self) -> String {
+        match self {
+            Self::Unauthorized { .. } => "The speech server rejected the API key".into(),
+            Self::NotFound { model, .. } => format!("The server has no speech model `{model}`"),
+            Self::Timeout { timeout_secs, .. } => {
+                format!("The speech server did not answer within {timeout_secs}s")
+            }
+            Self::ConnectionFailed { .. } => "The speech server is not reachable".into(),
+            Self::HttpStatus { status, .. } => {
+                format!("The speech server had an error (HTTP {status})")
+            }
+            Self::EmptyTranscript => "The speech server heard no words".into(),
+            Self::InvalidResponse(_) => "The speech server's reply was not a transcript".into(),
+            Self::Command { program, .. } => format!("The speech command `{program}` failed"),
+        }
+    }
+}
+
 /// JSON body of a successful transcription response (`response_format=json`, the API default).
 /// Extra fields are ignored; `text` is optional when `segments` carries the spoken words (as on
 /// some WhisperX diarization servers); `segments` is read leniently (see [`speaker_segments`]).

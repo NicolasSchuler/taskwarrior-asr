@@ -151,6 +151,7 @@ fn session_persistence_lookup_markdown_and_delete_roundtrip() {
         }],
         transcript: "Alice will run the ablation by Friday.".into(),
         analysis: Some(MeetingAnalysis {
+            left_out: Vec::new(),
             title: "ICML Architecture Sync".into(),
             summary: "Aligned on cosine LR schedule and Friday ablation deadline.".into(),
             key_decisions: vec!["Adopt cosine LR schedule for all 7B runs".into()],
@@ -972,6 +973,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
 
     // Real summary with Summarized, PartialAsrError, or recovered Transcribed status.
     rec.analysis = Some(MeetingAnalysis {
+        left_out: Vec::new(),
         title: "Sprint Sync".into(),
         summary: "Aligned on release scope.".into(),
         key_decisions: vec!["Ship Friday".into()],
@@ -999,6 +1001,7 @@ fn has_prior_good_summary_protects_partial_asr_and_recovered_sessions() {
 
     rec.status = MeetingStatus::PartialAsrError;
     rec.analysis = Some(MeetingAnalysis {
+        left_out: Vec::new(),
         title: "Meeting Notes (2026-12-10 10:00)".into(),
         summary: "Raw transcript preserved (42 words); LLM summarization was unavailable. Re-run `taskvoice meeting reprocess` once your LLM is online.".into(),
         key_decisions: vec![],
@@ -1031,7 +1034,7 @@ fn retry_and_delete_respect_the_session_lock_and_unsaved_remainders() {
     assert!(save_meeting_session(state, &record).is_err());
     drop(owner);
     let err = delete_meeting_session(state, "latest", false).unwrap_err();
-    assert!(err.to_string().contains("awaiting retry"));
+    assert!(err.to_string().contains("taskvoice inbox"));
     let retry = lock_session(state, &record.id).unwrap();
     retry.record_retry_outcome(&[], true, true).unwrap();
     retry.record_committed(&[], false).unwrap();
@@ -1081,6 +1084,7 @@ fn old_sessions_without_progress_and_new_analysis_outcomes_remain_distinct() {
 
     // The words in the summary must not affect a typed outcome.
     old.analysis = Some(MeetingAnalysis {
+        left_out: Vec::new(),
         title: "Incident review".into(),
         summary: "LLM summarization was unavailable.".into(),
         key_decisions: vec![],
@@ -1314,6 +1318,7 @@ fn listing_reads_only_meta_names_damaged_and_newer_sessions_and_stops_at_the_lim
         rec.updated_at = created;
         rec.transcript = "one two three four ".repeat(1 + hour as usize);
         rec.analysis = Some(MeetingAnalysis {
+            left_out: Vec::new(),
             title: format!("Meeting {hour}"),
             summary: "Summary.".into(),
             key_decisions: vec!["Ship it".into()],
@@ -1780,6 +1785,7 @@ fn saved(
 fn record_with_actions() -> MeetingRecord {
     let mut rec = live_test_record("20261222-100000-abcdef");
     rec.analysis = Some(MeetingAnalysis {
+        left_out: Vec::new(),
         title: "Sync".into(),
         summary: "We met.".into(),
         key_decisions: vec![],

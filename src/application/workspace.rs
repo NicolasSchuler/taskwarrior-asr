@@ -281,12 +281,7 @@ pub(super) fn resolve_review_targets(
 ) -> Vec<Option<ReviewTargetInfo>> {
     items
         .iter()
-        .map(|item| {
-            review_target(item, open_tasks).map(|task| ReviewTargetInfo {
-                id: task.id.filter(|&id| id > 0),
-                description: task.description.clone(),
-            })
-        })
+        .map(|item| review_target(item, open_tasks).map(ReviewTargetInfo::of))
         .collect()
 }
 

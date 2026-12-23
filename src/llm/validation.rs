@@ -3,14 +3,30 @@
 
 use serde_json::Value;
 
-use super::prompt::AllowedTargets;
+use super::prompt::{AllowedTargets, DELETE_REQUEST};
 use super::{LlmError, MeetingAnalysis, MeetingTopic, SpeakerName, parse_recording_time};
 #[cfg(test)]
 use crate::domain::TwTask;
 use crate::domain::{
-    DEFAULT_WAIT_TIME, ItemKind, Priority, StructuredItem, normalize_due, sanitize_project,
-    sanitize_tag, validate_task_identifier,
+    DEFAULT_WAIT_TIME, ItemKind, LeftOut, LeftOutReason, Priority, StructuredItem, normalize_due,
+    sanitize_project, sanitize_tag, validate_task_identifier,
 };
+
+/// What a reply proposes: the items that can be saved, and what had to be left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Validated {
+    pub items: Vec<StructuredItem>,
+    pub left_out: Vec<LeftOut>,
+}
+
+/// Which reply is checked, and so what one unusable item does to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Attempt {
+    /// It fails the reply, so that the model can repair it.
+    First,
+    /// It is left out and the others are kept: there is no further request.
+    Last,
+}
 
 /// One item as the model wrote it, before its values are validated. Built by
 /// [`RawStructuredItem::from_json`], which accepts the harmless type variations small models
@@ -32,7 +48,7 @@ impl RawStructuredItem {
     /// with a default (empty description, no tags, ...), a JSON number as `target` (the prompt
     /// shows open-task ids as numbers), and a single string where the tag list is expected.
     /// Whether the values themselves are valid (kind, dates, priority, target in scope) is
-    /// checked afterwards by `validate_raw_items`.
+    /// checked afterwards by `validate_item`.
     fn from_json(idx: usize, value: Value) -> Result<Self, LlmError> {
         let path = format!("item[{idx}]");
         let Value::Object(mut obj) = value else {
@@ -140,14 +156,6 @@ fn string_list(value: Option<Value>, path: &str) -> Result<Vec<String>, LlmError
                 &other,
             )),
         })
-        .collect()
-}
-
-fn raw_items_from_list(value: Option<Value>) -> Result<Vec<RawStructuredItem>, LlmError> {
-    list_values(value)
-        .into_iter()
-        .enumerate()
-        .map(|(idx, item)| RawStructuredItem::from_json(idx, item))
         .collect()
 }
 
@@ -288,7 +296,8 @@ pub fn parse_and_validate_items(
     raw_output: &str,
     default_due_time: &str,
 ) -> Result<Vec<StructuredItem>, LlmError> {
-    parse_and_validate_items_opt(raw_output, default_due_time, None)
+    parse_and_validate_items_opt(raw_output, default_due_time, None, Attempt::First)
+        .map(|valid| valid.items)
 }
 
 /// Parse, clean, and validate LLM JSON against the exact scoped `open_tasks` snapshot,
@@ -303,38 +312,26 @@ pub fn parse_and_validate_items_in_snapshot(
         raw_output,
         default_due_time,
         Some(&AllowedTargets::from_tasks(open_tasks)),
+        Attempt::First,
     )
+    .map(|valid| valid.items)
 }
 
+/// The items of a capture's reply. No items is a valid reply: the words hold nothing to save.
+/// A last reply of which no item can be read is an error, so its words are kept as a whole.
 pub(super) fn parse_and_validate_items_opt(
     raw_output: &str,
     default_due_time: &str,
     open_tasks: Option<&AllowedTargets<'_>>,
-) -> Result<Vec<StructuredItem>, LlmError> {
-    parse_and_validate_items_with_empty(raw_output, default_due_time, open_tasks, false)
-}
-
-pub(super) fn parse_and_validate_items_allowing_empty(
-    raw_output: &str,
-    default_due_time: &str,
-    open_tasks: Option<&AllowedTargets<'_>>,
-) -> Result<Vec<StructuredItem>, LlmError> {
-    parse_and_validate_items_with_empty(raw_output, default_due_time, open_tasks, true)
-}
-
-fn parse_and_validate_items_with_empty(
-    raw_output: &str,
-    default_due_time: &str,
-    open_tasks: Option<&AllowedTargets<'_>>,
-    allow_empty: bool,
-) -> Result<Vec<StructuredItem>, LlmError> {
+    attempt: Attempt,
+) -> Result<Validated, LlmError> {
     let json_text = extract_json_object(raw_output)
         .ok_or_else(|| LlmError::InvalidSchema("no JSON object found in model response".into()))?;
 
-    let raw_items = match parse_json_value(&json_text, "response")? {
-        list @ Value::Array(_) => raw_items_from_list(Some(list))?,
+    let items = match parse_json_value(&json_text, "response")? {
+        list @ Value::Array(_) => Some(list),
         Value::Object(mut obj) => match obj.remove("items") {
-            Some(items) => raw_items_from_list(Some(items))?,
+            Some(items) => Some(items),
             None => {
                 return Err(LlmError::InvalidSchema(
                     "expected a JSON object with an `items` array".into(),
@@ -343,17 +340,19 @@ fn parse_and_validate_items_with_empty(
         },
         other => return Err(schema_type_error("the response", "a JSON object", &other)),
     };
-
-    if raw_items.is_empty() {
-        if allow_empty {
-            return Ok(Vec::new());
-        }
+    let valid = validate_items(items, default_due_time, open_tasks, attempt)?;
+    let unreadable = valid.items.is_empty()
+        && !valid.left_out.is_empty()
+        && valid
+            .left_out
+            .iter()
+            .all(|left| left.reason == LeftOutReason::InvalidValue);
+    if unreadable {
         return Err(LlmError::InvalidSchema(
-            "`items` array must contain at least one item".into(),
+            "none of the items could be used".into(),
         ));
     }
-
-    validate_raw_items(raw_items, default_due_time, open_tasks)
+    Ok(valid)
 }
 
 /// Check a map-stage segment summary (read with the same leniency as the meeting payload) and
@@ -430,7 +429,8 @@ struct RawMeetingPayload {
     key_decisions: Vec<String>,
     discussion_topics: Vec<RawMeetingTopic>,
     open_questions: Vec<String>,
-    items: Vec<RawStructuredItem>,
+    /// Checked one by one by `validate_items`.
+    items: Option<Value>,
     speakers: Vec<SpeakerName>,
 }
 
@@ -445,7 +445,7 @@ impl RawMeetingPayload {
             key_decisions: string_list(obj.remove("key_decisions"), "key_decisions")?,
             discussion_topics: meeting_topics(obj.remove("discussion_topics"))?,
             open_questions: string_list(obj.remove("open_questions"), "open_questions")?,
-            items: raw_items_from_list(obj.remove("items"))?,
+            items: obj.remove("items"),
             speakers: speaker_names(obj.remove("speakers")),
         })
     }
@@ -478,7 +478,13 @@ pub fn parse_and_validate_meeting_analysis(
     default_due_time: &str,
     title_hint: Option<&str>,
 ) -> Result<MeetingAnalysis, LlmError> {
-    parse_and_validate_meeting_analysis_opt(raw_output, default_due_time, title_hint, None)
+    parse_and_validate_meeting_analysis_opt(
+        raw_output,
+        default_due_time,
+        title_hint,
+        None,
+        Attempt::First,
+    )
 }
 
 /// Parse, clean, and validate meeting LLM JSON while pinning mutation targets to `open_tasks` UUIDs.
@@ -494,6 +500,7 @@ pub fn parse_and_validate_meeting_analysis_in_snapshot(
         default_due_time,
         title_hint,
         Some(&AllowedTargets::from_tasks(open_tasks)),
+        Attempt::First,
     )
 }
 
@@ -502,6 +509,7 @@ pub(super) fn parse_and_validate_meeting_analysis_opt(
     default_due_time: &str,
     title_hint: Option<&str>,
     open_tasks: Option<&AllowedTargets<'_>>,
+    attempt: Attempt,
 ) -> Result<MeetingAnalysis, LlmError> {
     let json_text = extract_json_object(raw_output)
         .ok_or_else(|| LlmError::InvalidSchema("no JSON object found in model response".into()))?;
@@ -553,7 +561,15 @@ pub(super) fn parse_and_validate_meeting_analysis_opt(
         })
         .collect();
 
-    let items = validate_raw_items(raw.items, default_due_time, open_tasks)?;
+    let Validated {
+        mut items,
+        left_out,
+    } = validate_items(raw.items, default_due_time, open_tasks, attempt)?;
+    for item in &mut items {
+        if let Some(own) = without_self_prefix(&item.description) {
+            item.description = own.to_string();
+        }
+    }
 
     Ok(MeetingAnalysis {
         title,
@@ -562,6 +578,7 @@ pub(super) fn parse_and_validate_meeting_analysis_opt(
         discussion_topics,
         open_questions: clean_list(raw.open_questions),
         items,
+        left_out,
         decision_times: Vec::new(),
         speakers: raw.speakers,
     })
@@ -575,150 +592,196 @@ fn expected_kinds() -> String {
     format!("{}, or {}", first.join(", "), last.prompt_name())
 }
 
-fn validate_raw_items(
-    raw_items: Vec<RawStructuredItem>,
+/// `[Self] Rerun the baseline` without its prefix: models mark the user's own tasks that way,
+/// though a task without a name is already theirs.
+fn without_self_prefix(description: &str) -> Option<&str> {
+    let (owner, rest) = description
+        .trim_start()
+        .strip_prefix('[')?
+        .split_once(']')?;
+    ["self", "me", "myself"]
+        .contains(&owner.trim().to_ascii_lowercase().as_str())
+        .then(|| rest.trim_start())
+        .filter(|rest| !rest.is_empty())
+}
+
+/// Check each item of a reply's `items` list. A request to delete is always left out; any other
+/// item that cannot be used fails the first attempt and is left out of the last one.
+fn validate_items(
+    items: Option<Value>,
     default_due_time: &str,
     open_tasks: Option<&AllowedTargets<'_>>,
-) -> Result<Vec<StructuredItem>, LlmError> {
-    let mut validated = Vec::with_capacity(raw_items.len());
-    for (idx, raw) in raw_items.into_iter().enumerate() {
-        let Some(kind) = ItemKind::parse_loose(&raw.kind) else {
-            return Err(LlmError::InvalidSchema(format!(
-                "item[{idx}].kind is invalid (expected {})",
-                expected_kinds()
-            )));
+    attempt: Attempt,
+) -> Result<Validated, LlmError> {
+    let mut valid = Validated::default();
+    for (idx, value) in list_values(items).into_iter().enumerate() {
+        let text = |field: &str| {
+            value
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
         };
-
-        let description = raw.description.trim().to_string();
-        if kind.requires_description() && description.is_empty() {
-            return Err(LlmError::InvalidSchema(format!(
-                "item[{idx}].description cannot be empty"
-            )));
+        let words = text("description");
+        let left_out = |reason| LeftOut {
+            words: words.clone(),
+            reason,
+        };
+        if text("kind").eq_ignore_ascii_case(DELETE_REQUEST) {
+            valid
+                .left_out
+                .push(left_out(LeftOutReason::DeleteUnsupported));
+            continue;
         }
+        let checked = RawStructuredItem::from_json(idx, value.clone())
+            .map_err(|error| (LeftOutReason::InvalidValue, error))
+            .and_then(|raw| validate_item(idx, raw, default_due_time, open_tasks));
+        match checked {
+            Ok(item) => valid.items.push(item),
+            Err((reason, _)) if attempt == Attempt::Last => valid.left_out.push(left_out(reason)),
+            Err((_, error)) => return Err(error),
+        }
+    }
+    Ok(valid)
+}
 
-        let target = match raw
-            .target
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("null"))
-        {
-            Some(t) => Some(validate_task_identifier(&t).map_err(|_| {
-                LlmError::InvalidSchema(format!(
-                    "item[{idx}].target must be a positive task ID or UUID"
-                ))
-            })?),
-            None => None,
-        };
-        // With a snapshot, pin the target to the UUID of the snapshot task it names, so an id
-        // from another project or one renumbered since the snapshot cannot hit the wrong task.
-        let target = if kind.targets_existing() {
-            let raw_t = target.ok_or_else(|| {
-                LlmError::InvalidSchema(format!(
-                    "item[{idx}].target is required for `{}`",
-                    kind.prompt_name()
-                ))
+/// Check the values of item `idx`: the item in canonical form, or why it cannot be used, for
+/// people and for the model that repairs it.
+fn validate_item(
+    idx: usize,
+    raw: RawStructuredItem,
+    default_due_time: &str,
+    open_tasks: Option<&AllowedTargets<'_>>,
+) -> Result<StructuredItem, (LeftOutReason, LlmError)> {
+    let invalid = |why: String| (LeftOutReason::InvalidValue, LlmError::InvalidSchema(why));
+    let no_open_task = |why: String| (LeftOutReason::NoOpenTask, LlmError::InvalidSchema(why));
+    let Some(kind) = ItemKind::parse_loose(&raw.kind) else {
+        return Err(invalid(format!(
+            "item[{idx}].kind is invalid (expected {})",
+            expected_kinds()
+        )));
+    };
+
+    let description = raw.description.trim().to_string();
+    if kind.requires_description() && description.is_empty() {
+        return Err(invalid(format!("item[{idx}].description cannot be empty")));
+    }
+
+    let target = match raw
+        .target
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("null"))
+    {
+        Some(t) => Some(validate_task_identifier(&t).map_err(|_| {
+            no_open_task(format!(
+                "item[{idx}].target must be a positive task ID or UUID"
+            ))
+        })?),
+        None => None,
+    };
+    // With a snapshot, pin the target to the UUID of the snapshot task it names, so an id
+    // from another project or one renumbered since the snapshot cannot hit the wrong task.
+    let target = if kind.targets_existing() {
+        let raw_t = target.ok_or_else(|| {
+            no_open_task(format!(
+                "item[{idx}].target is required for `{}`",
+                kind.prompt_name()
+            ))
+        })?;
+        if let Some(tasks) = open_tasks {
+            let uuid = tasks.resolve(&raw_t).ok_or_else(|| {
+                no_open_task(format!("item[{idx}].target is not in workspace.open_tasks"))
             })?;
-            if let Some(tasks) = open_tasks {
-                let uuid = tasks.resolve(&raw_t).ok_or_else(|| {
-                    LlmError::InvalidSchema(format!(
-                        "item[{idx}].target is not in workspace.open_tasks"
-                    ))
-                })?;
-                Some(uuid.to_owned())
-            } else {
-                Some(raw_t)
-            }
+            Some(uuid.to_owned())
         } else {
-            None
-        };
+            Some(raw_t)
+        }
+    } else {
+        None
+    };
 
-        // Preserve explicit `""` as global/no-project override, while `"null"` means inherit.
-        let project = match raw.project {
+    // Preserve explicit `""` as global/no-project override, while `"null"` means inherit.
+    let project =
+        match raw.project {
             Some(p) if p.trim().eq_ignore_ascii_case("null") => None,
             Some(p) if p.trim().is_empty() => Some(String::new()),
             Some(p) => Some(sanitize_project(&p).ok_or_else(|| {
-                LlmError::InvalidSchema(format!("item[{idx}].project is not a usable project name"))
+                invalid(format!("item[{idx}].project is not a usable project name"))
             })?),
             None => None,
         };
 
-        let due = match raw
-            .due
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("null"))
-        {
-            Some(d) => {
-                let normalized = normalize_due(&d, default_due_time).map_err(|_| {
-                    LlmError::InvalidSchema(format!(
-                        "item[{idx}].due must be an ISO date or datetime"
-                    ))
-                })?;
-                Some(normalized)
-            }
-            None => None,
-        };
-
-        let wait = match raw
-            .wait
-            .map(|w| w.trim().to_string())
-            .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("null"))
-        {
-            Some(w) => {
-                let normalized = normalize_due(&w, DEFAULT_WAIT_TIME).map_err(|_| {
-                    LlmError::InvalidSchema(format!(
-                        "item[{idx}].wait must be an ISO date or datetime"
-                    ))
-                })?;
-                Some(normalized)
-            }
-            None => None,
-        };
-
-        let priority = match raw
-            .priority
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("null"))
-        {
-            Some(p) => Some(Priority::parse_loose(&p).ok_or_else(|| {
-                LlmError::InvalidSchema(format!(
-                    "item[{idx}].priority is invalid (expected H, M, L, or null)"
-                ))
-            })?),
-            None => None,
-        };
-
-        let mut tags = Vec::new();
-        for t in raw.tags {
-            if let Some(clean) = sanitize_tag(&t)
-                && !tags.contains(&clean)
-            {
-                tags.push(clean);
-            }
+    let due = match raw
+        .due
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("null"))
+    {
+        Some(d) => {
+            let normalized = normalize_due(&d, default_due_time)
+                .map_err(|_| invalid(format!("item[{idx}].due must be an ISO date or datetime")))?;
+            Some(normalized)
         }
+        None => None,
+    };
 
-        if kind == ItemKind::Update
-            && description.is_empty()
-            && project.is_none()
-            && due.is_none()
-            && wait.is_none()
-            && priority.is_none()
-            && tags.is_empty()
-        {
-            return Err(LlmError::InvalidSchema(format!(
-                "item[{idx}] update has no modified fields (description, project, due, wait, priority, or tags)"
-            )));
+    let wait = match raw
+        .wait
+        .map(|w| w.trim().to_string())
+        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("null"))
+    {
+        Some(w) => {
+            let normalized = normalize_due(&w, DEFAULT_WAIT_TIME).map_err(|_| {
+                invalid(format!("item[{idx}].wait must be an ISO date or datetime"))
+            })?;
+            Some(normalized)
         }
+        None => None,
+    };
 
-        validated.push(StructuredItem {
-            kind,
-            description,
-            target,
-            project,
-            due,
-            wait,
-            priority,
-            tags,
-        });
+    let priority = match raw
+        .priority
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("null"))
+    {
+        Some(p) => Some(Priority::parse_loose(&p).ok_or_else(|| {
+            invalid(format!(
+                "item[{idx}].priority is invalid (expected H, M, L, or null)"
+            ))
+        })?),
+        None => None,
+    };
+
+    let mut tags = Vec::new();
+    for t in raw.tags {
+        if let Some(clean) = sanitize_tag(&t)
+            && !tags.contains(&clean)
+        {
+            tags.push(clean);
+        }
     }
 
-    Ok(validated)
+    if kind == ItemKind::Update
+        && description.is_empty()
+        && project.is_none()
+        && due.is_none()
+        && wait.is_none()
+        && priority.is_none()
+        && tags.is_empty()
+    {
+        return Err(invalid(format!(
+            "item[{idx}] update has no modified fields (description, project, due, wait, priority, or tags)"
+        )));
+    }
+
+    Ok(StructuredItem {
+        kind,
+        description,
+        target,
+        project,
+        due,
+        wait,
+        priority,
+        tags,
+    })
 }

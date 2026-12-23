@@ -1514,6 +1514,7 @@ fn the_editor_draft_names_targets_and_marks_skipped_items() {
     let figures = crate::ui::views::ReviewTargetInfo {
         id: Some(5),
         description: "Prepare figures".into(),
+        ..Default::default()
     };
     let entries = [
         DraftEntry {

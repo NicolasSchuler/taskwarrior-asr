@@ -5,20 +5,60 @@ use chrono::{DateTime, Local};
 
 use super::super::stepper::Paint;
 use super::super::text::{Run, flow};
-use crate::domain::{CommitOptions, ItemKind, Operation, Priority, StructuredItem};
+use crate::domain::{CommitOptions, ItemKind, Operation, Priority, StructuredItem, TwTask};
 use crate::taskwarrior::{format_due_pill, preview_operation};
 use crate::ui::{sanitize_display_text, style};
 
 /// Where a card's text starts, after the pointer and the kind badge; its rows wrap back to here.
 pub(super) const CARD_INDENT: usize = 13;
 
-/// Resolved display metadata for an existing task targeted by a Review card (`Complete`,
-/// `Update`, `Annotate`, `Start`, `Stop`). Keeps Review human-readable without mutating the
-/// item's pinned UUID (`target`) or its note/rename text (`description`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The existing task a Review card acts on (`Complete`, `Update`, `Annotate`, `Start`, `Stop`), as
+/// it is now: the card names it, and an edit shows its values as `old → new`. Keeps Review
+/// human-readable without mutating the item's pinned UUID (`target`) or its note/rename text
+/// (`description`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewTargetInfo {
     pub id: Option<u64>,
     pub description: String,
+    pub project: Option<String>,
+    pub due: Option<String>,
+    pub wait: Option<String>,
+    pub priority: Option<Priority>,
+}
+
+impl ReviewTargetInfo {
+    pub fn of(task: &TwTask) -> Self {
+        Self {
+            id: task.id.filter(|&id| id > 0),
+            description: task.description.clone(),
+            project: task.project.clone(),
+            due: task.due_iso(),
+            wait: task.wait_iso(),
+            priority: task.priority.as_deref().and_then(Priority::parse_loose),
+        }
+    }
+
+    /// The task's values of the fields that `update` changes, in the form the pills compare
+    /// against. A field the task has no value for yet counts as unchanged: it shows the new value
+    /// alone.
+    fn before(&self, update: &StructuredItem) -> StructuredItem {
+        StructuredItem {
+            project: update
+                .project
+                .as_ref()
+                .map(|_| self.project.clone().unwrap_or_default()),
+            due: update
+                .due
+                .as_ref()
+                .map(|new| self.due.as_ref().unwrap_or(new).clone()),
+            wait: update
+                .wait
+                .as_ref()
+                .map(|new| self.wait.as_ref().unwrap_or(new).clone()),
+            priority: update.priority.map(|new| self.priority.unwrap_or(new)),
+            ..update.clone()
+        }
+    }
 }
 
 /// One Review card as the view draws it: the proposed item, whether it is skipped, the existing
@@ -205,7 +245,7 @@ pub(super) fn body_rows(
         };
         rows.extend(marked("↳ ", style::dim, &was, style::muted));
     }
-    let mut pills = metadata_pills(item, card.original, opts, now);
+    let mut pills = metadata_pills(item, card.target, card.original, opts, now);
     // The header names the default project already.
     let default = opts.default_project.as_deref().map(sanitize_display_text);
     if let Some(default) = default {
@@ -298,13 +338,19 @@ fn date_text(
 }
 
 /// The metadata pills of `item`: project, due, wait, priority and tags, each only for kinds that
-/// use it. Against `original`, a changed value reads `old → new` and a removed tag `−#tag`.
+/// use it. Against `original`, a changed value reads `old → new` and a removed tag `−#tag`. An
+/// edit is read against the task it changes (`target`), whoever wrote it: the model or the user.
 pub(super) fn metadata_pills(
     item: &StructuredItem,
+    target: Option<&ReviewTargetInfo>,
     original: Option<&StructuredItem>,
     opts: &CommitOptions,
     now: DateTime<Local>,
 ) -> Vec<(String, Paint)> {
+    let before = target
+        .filter(|_| item.kind == ItemKind::Update)
+        .map(|task| task.before(item));
+    let original = before.as_ref().or(original);
     let mut pills = Vec::new();
     let project = shown_project(item, opts);
     let old_project = original.map(|original| shown_project(original, opts));

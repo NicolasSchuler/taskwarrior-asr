@@ -10,6 +10,10 @@ use super::{LlmClient, MeetingAnalysisContext, WorkspaceSnapshot};
 use crate::domain::{ItemKind, TwTask};
 use crate::text::rank_relevant_tasks;
 
+/// The kind the structuring prompt asks for when the user wants a task deleted. No [`ItemKind`]:
+/// taskvoice says that it does not delete by voice instead of proposing something else.
+pub(super) const DELETE_REQUEST: &str = "delete";
+
 /// System prompt for structuring. It is identical on every call, so servers that cache prompt
 /// prefixes (such as llama.cpp) can reuse it; all workspace data and the transcript go into the
 /// user message.
@@ -60,6 +64,8 @@ Rules:
 - Split multi-part thoughts into separate items.
 - Use kind="todo" for new actionable tasks and kind="finding" for experimental observations, measurements, dead ends, or notes to remember.
 - Use kind="done" / "annotate" / "update" / "start" / "stop" ONLY when the user clearly refers to an existing open task listed in workspace.open_tasks (set "target" to its numeric id string like "12").
+- taskvoice never deletes tasks. When the user asks to delete or remove a task, return kind="delete" with the request as "description" and "target": null; never turn it into another kind.
+- If the note holds nothing to do, change or remember, return "items": [].
 - Clean filler words ("uh", "like", false starts) while preserving exact technical terms, numbers, flags, and model/library names from workspace.vocabulary.
 - Write each description in the language of the utterance; do not translate it unless workspace.language or the custom instructions name another language.
 - Resolve all relative dates ("by Friday", "tomorrow", "end of next week") using workspace.calendar_14d. Output YYYY-MM-DD unless a specific clock time was stated; never append "Z".
@@ -84,7 +90,7 @@ Return ONLY a single valid JSON object matching this exact schema (no markdown f
   "items": [
     {
       "kind": {KIND_UNION},
-      "description": "Actionable task or logged technical finding (prefix owner like `[Alice] ...` when clearly assigned to someone from attendees)",
+      "description": "Actionable task or logged technical finding (start with the owner like `[Alice] ...` only when clearly assigned to someone from attendees; never `[Self]`, `[Me]` or meeting.my_name)",
       "target": "existing task #ID or UUID ONLY for {TARGETING_KINDS}, else null",
       "project": "optional project override, empty string \"\" for explicit personal/global task, or null to inherit active repo",
       "due": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS (local wall time, NEVER append Z) or null",
@@ -260,7 +266,7 @@ pub(super) fn meeting_prompt<'a>(
         })
         .collect();
 
-    let envelope = json!({
+    let mut envelope = json!({
     "workspace":data,
         "meeting": {
             "title_hint": meeting_ctx.title_hint,
@@ -269,6 +275,10 @@ pub(super) fn meeting_prompt<'a>(
             "bookmarks": bookmarks_json,
         }
     });
+    // Only when set, as `workspace.language`.
+    if let Some(name) = &meeting_ctx.my_name {
+        envelope["meeting"]["my_name"] = json!(name);
+    }
 
     let user = format!(
         "Workspace & Meeting metadata (JSON):\n{envelope}{}\n\nMeeting transcript:\n{}",

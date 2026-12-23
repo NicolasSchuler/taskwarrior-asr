@@ -1227,3 +1227,69 @@ async fn a_capture_keeps_its_capture_time_when_saved_again() {
     assert_eq!(meta["stage"], "commit_partial", "{meta}");
     assert_eq!(meta["captured_at"], "2026-11-03T00:30:00+01:00", "{meta}");
 }
+
+/// `--yes` saves what is usable and names what is not. Nothing usable is a failure that says why
+/// and keeps the words.
+#[tokio::test]
+async fn yes_text_saves_the_usable_items_and_names_the_rest() {
+    if !task_installed() {
+        return;
+    }
+    let llm = llm_replying(
+        r#"{"items":[
+            {"kind":"todo","description":"Book the room"},
+            {"kind":"done","target":"99","description":"close the ticket"}
+        ]}"#,
+    )
+    .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
+    let run = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .args(["text", "words", "--yes"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out, stderr)
+    };
+    let (out, stderr) = run(&[]);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Left out: “close the ticket”: no open task matches."),
+        "{stderr}"
+    );
+    assert_eq!(descriptions(&env), ["Book the room"]);
+    let (out, _) = run(&["--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        doc["warnings"].to_string().contains("no open task matches"),
+        "{doc}"
+    );
+
+    let deleting = llm_replying(
+        r#"{"items":[{"kind":"delete","target":null,"description":"delete the room task"}]}"#,
+    )
+    .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", deleting.uri()),
+    );
+    let out = env
+        .cmd()
+        .args(["text", "delete the room task", "--yes"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let stderr = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        stderr.contains("taskvoice does not delete by voice. Press x in `taskvoice today`."),
+        "{stderr}"
+    );
+    assert!(env.export().is_empty());
+    assert_eq!(only_saved_transcript(&env).1, "delete the room task");
+}

@@ -29,6 +29,9 @@ pub fn llm_advice(error: &LlmError, setup: Setup<'_>) -> String {
         LlmError::HttpStatus { .. } | LlmError::Interrupted { .. } => {
             "Try again. `taskvoice doctor` checks the server.".into()
         }
+        LlmError::NothingToSave => {
+            "Say what to do or remember, such as “send the draft on Friday”.".into()
+        }
     }
 }
 

@@ -14,6 +14,7 @@ use crate::http::{
 
 use super::schema::ReplyShape;
 use super::stream::{SseEvents, StreamChunk};
+use super::validation::Attempt;
 use super::{LlmError, TokenUsage, extract_json_object};
 
 /// One message of a chat-completions request (`role` is `system`, `user` or `assistant`).
@@ -536,11 +537,14 @@ impl LlmClient {
         Ok(content)
     }
 
-    /// The caller supplies one validator for both attempts so a repair can never widen scope.
+    /// Send `prompt` and check the reply, asking the model once to repair a reply that fails. The
+    /// caller supplies one validator for every reply, so a repair can never widen scope; it says
+    /// itself what [`Attempt::Last`] forgives. A repair that fails altogether does not undo what
+    /// the first reply got right.
     pub(super) async fn complete_validated<T>(
         &self,
         prompt: ChatPrompt<'_>,
-        validate: impl Fn(&str) -> Result<T, LlmError>,
+        validate: impl Fn(&str, Attempt) -> Result<T, LlmError>,
         repair_prompt: impl FnOnce(LlmError) -> String,
         stats: &mut RequestStats,
     ) -> Result<T, LlmError> {
@@ -548,7 +552,7 @@ impl LlmClient {
         let reply = self
             .send_chat(&history, prompt.temperature, prompt.shape, &mut stats.usage)
             .await?;
-        let instruction = match validate(&reply) {
+        let instruction = match validate(&reply, Attempt::First) {
             Ok(valid) => return Ok(valid),
             Err(err) => repair_prompt(err),
         };
@@ -563,8 +567,9 @@ impl LlmClient {
         });
         let repaired = self
             .send_chat(&history, REPAIR_TEMPERATURE, prompt.shape, &mut stats.usage)
-            .await?;
-        validate(&repaired)
+            .await
+            .and_then(|repaired| validate(&repaired, Attempt::Last));
+        repaired.or_else(|err| validate(&reply, Attempt::Last).map_err(|_| err))
     }
 
     /// Verify LLM reachability and JSON schema compliance for `taskvoice doctor`.

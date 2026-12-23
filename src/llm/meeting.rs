@@ -69,8 +69,8 @@ impl LlmClient {
                 temperature: MEETING_TEMPERATURE,
                 shape: Some(ReplyShape::Meeting),
             },
-            |reply| parse_and_validate_meeting_analysis_opt(reply, &ctx.default_due_time,
-                meeting_ctx.title_hint.as_deref(), Some(&prompt.targets)),
+            |reply, attempt| parse_and_validate_meeting_analysis_opt(reply, &ctx.default_due_time,
+                meeting_ctx.title_hint.as_deref(), Some(&prompt.targets), attempt),
             |err| format!(
                 "Your previous JSON output failed validation: {err}\n\
                  Return ONLY a valid JSON object matching the meeting schema (`title`, `summary`, `key_decisions`, `discussion_topics`, `open_questions`, `items`) with valid ISO dates (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS` or `null`) and targets ONLY from workspace.open_tasks."
@@ -124,7 +124,7 @@ impl LlmClient {
                     temperature: MEETING_MAP_TEMPERATURE,
                     shape: Some(ReplyShape::MeetingSegment),
                 },
-                validate_map_segment_reply,
+                |reply, _| validate_map_segment_reply(reply),
                 |err| format!(
                     "Your segment summary failed JSON validation: {err}\nReturn ONLY a valid JSON object with `segment_summary`, `key_decisions`, `discussion_topics`, `open_questions`, and `candidate_actions`."
                 ),
@@ -161,6 +161,7 @@ fn fallback_meeting_analysis(
         discussion_topics: Vec::new(),
         open_questions: Vec::new(),
         items: Vec::new(),
+        left_out: Vec::new(),
         decision_times: Vec::new(),
         speakers: Vec::new(),
     }

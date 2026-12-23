@@ -14,7 +14,7 @@
 //! `failed/` when processing fails. To delete a directory it first renames it to
 //! `processing/<id>.consumed/`, still holding the lock, and deletes `owner.lock` last.
 //! [`promote_orphaned_captures`] deletes such a directory that a failure or crash left behind
-//! once its lock is free, or, without a lock file, once it has not changed for ten minutes. `taskvoice retry` only ever looks at `failed/`, so it cannot
+//! once its lock is free, or, without a lock file, once it has not changed for ten minutes. `taskvoice inbox` only ever looks at `failed/`, so it cannot
 //! pick up a capture that is still in flight. A capture whose lock is free has lost its owner
 //! (crash, SIGKILL, power loss). [`promote_orphaned_captures`] moves unmarked orphans
 //! into `failed/` and reports marked ones for manual inspection.
@@ -24,7 +24,7 @@
 //! not have taken the lock yet.
 //!
 //! Non-Unix builds take no file locks (the lock helpers are no-ops there), so ownership cannot be
-//! detected: every in-flight capture looks orphaned, and a concurrent `taskvoice retry` may move
+//! detected: every in-flight capture looks orphaned, and a concurrent `taskvoice inbox` may move
 //! a capture into `failed/` (and retry it) while its owner is still processing it.
 
 use std::fs;
@@ -185,7 +185,7 @@ impl Drop for InFlightCapture {
     }
 }
 
-/// Move every orphaned in-flight capture (its owner gone) into `failed/` so `taskvoice retry`
+/// Move every orphaned in-flight capture (its owner gone) into `failed/` so `taskvoice inbox`
 /// can recover it, and delete what earlier deletions left behind. Captures whose owner is alive
 /// are left untouched. Returns one result per capture moved, or that could not be moved or
 /// deleted.

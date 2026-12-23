@@ -687,7 +687,7 @@ async fn run_meeting_reprocess(
     }
     if args.recommit && record.progress.pending_retry {
         bail!(
-            "meeting `{}` has tasks awaiting retry. Resolve them with `taskvoice retry` before using `--recommit`",
+            "meeting `{}` has tasks that wait. Resolve them with `taskvoice inbox` before using `--recommit`",
             record.id
         );
     }

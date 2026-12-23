@@ -125,7 +125,7 @@ fn toggle_stop_without_a_recording_does_nothing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "taskvoice toggle: not recording"
+        "Nothing is recording."
     );
     let json = json_result(&env, &["toggle", "--stop"]);
     assert_eq!(json["action"], "not_recording");

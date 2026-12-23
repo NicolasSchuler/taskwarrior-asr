@@ -340,16 +340,18 @@ pub fn render_structuring_frame(
 #[derive(Debug, Clone, Copy)]
 pub struct UnstructuredWords<'a> {
     pub transcript: &'a str,
-    /// What went wrong, such as `The language model is not reachable (host)`.
-    pub summary: &'a str,
-    /// What usually fixes it.
-    pub fix: &'a str,
+    /// What happened, such as `The language model is not reachable (host). Your words are kept.`
+    pub problem: &'a str,
+    /// What usually fixes it, or why what was asked for cannot be done.
+    pub details: &'a [String],
+    /// Offer to ask the model again, now or later. Not when it has answered: it would say the same.
+    pub can_ask_again: bool,
     pub input: CaptureInput,
 }
 
-/// The question asked when the language model could not sort a capture into tasks: the
-/// transcript (at most two rows), what went wrong, that the words are safe, what fixes it, and
-/// the answers, all of them at any width.
+/// The question asked when the language model could not sort a capture into tasks, or found
+/// nothing to save in it: the transcript (at most two rows), what happened, what helps, and the
+/// answers, all of them at any width.
 pub fn render_unstructured_choice_frame(
     words: &UnstructuredWords<'_>,
     repo_badge: Option<&str>,
@@ -364,11 +366,8 @@ pub fn render_unstructured_choice_frame(
     )];
     let transcript = sanitize_display_text(words.transcript.trim());
     rows.extend(quote_rows(&transcript, 2, width, color));
-    let why = format!(
-        "{}. Your words are kept.",
-        sanitize_display_text(words.summary)
-    );
-    let runs = [Run::words(&why, style::muted).gap(0)];
+    let problem = sanitize_display_text(words.problem);
+    let runs = [Run::words(&problem, style::muted).gap(0)];
     rows.extend(flow(
         &format!("  {} ", style::amber(color, "⚠")),
         &runs,
@@ -376,22 +375,32 @@ pub fn render_unstructured_choice_frame(
         width,
         color,
     ));
-    let fix = sanitize_display_text(words.fix);
-    let runs = [Run::words(&fix, style::muted).gap(0)];
-    rows.extend(flow(
-        &format!("    {} ", style::dim(color, "↳")),
-        &runs,
-        6,
-        width,
-        color,
-    ));
+    for detail in words.details {
+        let detail = sanitize_display_text(detail);
+        let runs = [Run::words(&detail, style::muted).gap(0)];
+        rows.extend(flow(
+            &format!("    {} ", style::dim(color, "↳")),
+            &runs,
+            6,
+            width,
+            color,
+        ));
+    }
     rows.push(String::new());
-    let hints = [
-        KeyHint::new("[r] try again", ESSENTIAL),
-        KeyHint::new("[Enter] review as one task", ESSENTIAL),
-        KeyHint::new("[s] keep for later", ESSENTIAL),
-        KeyHint::new("[Esc] discard", ESSENTIAL),
-    ];
+    let answers: &[&str] = if words.can_ask_again {
+        &[
+            "[r] try again",
+            "[Enter] review as one task",
+            "[s] keep for later",
+            "[Esc] discard",
+        ]
+    } else {
+        &["[Enter] review as one task", "[Esc] discard"]
+    };
+    let hints: Vec<KeyHint> = answers
+        .iter()
+        .map(|answer| KeyHint::new(*answer, ESSENTIAL))
+        .collect();
     rows.extend(render_key_choices(&hints, width, color));
     rows
 }

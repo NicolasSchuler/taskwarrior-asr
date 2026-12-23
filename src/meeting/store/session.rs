@@ -486,7 +486,7 @@ impl SessionLock {
         }
         if record.progress.pending_retry {
             bail!(
-                "meeting `{}` has tasks awaiting retry. Resolve them with `taskvoice retry` before deleting the meeting",
+                "meeting `{}` has tasks that wait. Resolve them with `taskvoice inbox` before deleting the meeting",
                 self.id
             );
         }

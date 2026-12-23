@@ -54,8 +54,13 @@ fn clean_json_preserves_literal_think_tag_inside_description() {
 }
 
 #[test]
-fn validation_rejects_bad_due_or_empty_items() {
-    assert!(parse_and_validate_items(r#"{"items": []}"#, "23:59:59").is_err());
+fn validation_rejects_a_bad_due_date_and_a_change_without_a_task() {
+    // Nothing to save is a valid answer; what to do with it is up to the caller.
+    assert!(
+        parse_and_validate_items(r#"{"items": []}"#, "23:59:59")
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         parse_and_validate_items(
             r#"{"items": [{"kind":"todo","description":"Test","due":"next Friday"}]}"#,
@@ -77,18 +82,20 @@ fn validation_rejects_bad_due_or_empty_items() {
 }
 
 #[test]
-fn llm_payload_asking_for_a_delete_or_snooze_is_rejected() {
-    for kind in ["delete", "snooze"] {
-        let payload =
-            format!(r#"{{"items": [{{"kind":"{kind}","description":"x","target":"1"}}]}}"#);
-        let err = parse_and_validate_items(&payload, "23:59:59").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "LLM returned invalid JSON structure: item[0].kind is invalid \
-             (expected todo, finding, done, update, annotate, start, or stop)",
-            "{kind}"
-        );
-    }
+fn a_delete_request_never_becomes_an_item_and_an_unknown_kind_is_rejected() {
+    let payload =
+        |kind| format!(r#"{{"items": [{{"kind":"{kind}","description":"x","target":"1"}}]}}"#);
+    assert!(
+        parse_and_validate_items(&payload("delete"), "23:59:59")
+            .unwrap()
+            .is_empty()
+    );
+    let err = parse_and_validate_items(&payload("snooze"), "23:59:59").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "LLM returned invalid JSON structure: item[0].kind is invalid \
+         (expected todo, finding, done, update, annotate, start, or stop)"
+    );
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -103,9 +110,10 @@ fn sha256_hex(text: &str) -> String {
 /// byte for byte the text that was written out by hand before (these are the SHA-256 digests of
 /// that text), so servers that cache the prompt prefix and the model see no change. Changing a
 /// prompt on purpose means updating its digest here: the current digests include the rule that
-/// keeps descriptions in the language of the input, and the meeting prompt the rule that
-/// starts a decision with the recording time the transcript marks (P12) and the `speakers` that
-/// name speaker labels after attendees.
+/// keeps descriptions in the language of the input, the capture prompt the rules for a delete
+/// request and for words without a task, and the meeting prompt the rule that starts a decision
+/// with the recording time the transcript marks, the `speakers` that name speaker labels after
+/// attendees, and the owner that starts another person's task.
 #[test]
 fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     use super::prompt::{STATIC_MEETING_SYSTEM_PROMPT, STATIC_STRUCTURING_SYSTEM_PROMPT};
@@ -123,11 +131,11 @@ fn the_system_prompts_built_from_the_kinds_are_unchanged() {
     }
     assert_eq!(
         sha256_hex(&STATIC_STRUCTURING_SYSTEM_PROMPT),
-        "48b76fc86b7762b916244b1b39098824cf90d424e6dedf62cf70890ab6cf5d76"
+        "78246b6249f2497aef8ed20fd6714d84c0380522c6b81b7a559f63c76dace3b3"
     );
     assert_eq!(
         sha256_hex(&STATIC_MEETING_SYSTEM_PROMPT),
-        "84a696afe33d6cc347a018b320453f9a65d0f1f9a22479ae8a6459c753a7ce5d"
+        "e541d6f33f62deeee1c1bc00d9c6f7c72aaa02b294a77367a05b0e9a6af10ea6"
     );
 }
 
@@ -390,6 +398,7 @@ async fn structure_retries_once_on_malformed_json_and_injects_glossary() {
             items,
             repaired,
             usage,
+            ..
         } => {
             assert!(repaired);
             assert_eq!(usage.completion_tokens, Some(70));
@@ -525,7 +534,7 @@ async fn capture_can_target_a_selected_task_beyond_the_first_page_by_id() {
 }
 
 #[tokio::test]
-async fn meeting_rejects_omitted_targets_on_both_attempts_including_after_reduction() {
+async fn a_meeting_keeps_its_summary_when_a_task_outside_the_list_is_named_twice() {
     let ctx = snapshot_with_extra_task(25);
     for transcript in [String::from("finish"), "finish outside ".repeat(2500)] {
         let server = MockServer::start().await;
@@ -551,7 +560,15 @@ async fn meeting_rejects_omitted_targets_on_both_attempts_including_after_reduct
         let result = fast_llm_client(&server)
             .analyze_meeting_with_fallback(&transcript, &MeetingAnalysisContext::default(), &ctx)
             .await;
-        assert!(matches!(result, MeetingAnalysisOutcome::Fallback { .. }));
+        let MeetingAnalysisOutcome::Analyzed { analysis, .. } = result else {
+            panic!("one unusable item must not cost the summary: {result:?}");
+        };
+        assert_eq!(analysis.summary, "result");
+        assert!(analysis.items.is_empty());
+        assert_eq!(
+            analysis.left_out[0].reason,
+            crate::domain::LeftOutReason::NoOpenTask
+        );
         assert_selection_on_both_attempts(&server, 25).await;
     }
 }
@@ -614,6 +631,7 @@ async fn failed_repair_keeps_usage_and_excludes_private_data_from_the_warning() 
         warning,
         usage,
         error,
+        ..
     } = outcome
     else {
         panic!("expected fallback after failed repair");
@@ -975,6 +993,7 @@ async fn meeting_analysis_validates_repairs_and_supports_empty_items() {
     .unwrap();
 
     let meeting_ctx = MeetingAnalysisContext {
+        my_name: None,
         title_hint: None,
         attendees: vec!["Alice".into(), "Bob".into()],
         bookmarks: vec![MeetingBookmark {
@@ -1519,4 +1538,93 @@ async fn a_connection_broken_mid_stream_is_an_interrupted_answer() {
     assert!(matches!(err, LlmError::Interrupted { .. }), "{err}");
     assert_eq!(shown, "- Send");
     server.join().unwrap();
+}
+
+/// One item the user cannot have must not cost the others: the model gets one chance to correct
+/// its reply, and what is still unusable is left out with its reason.
+#[tokio::test]
+async fn usable_items_survive_an_unusable_one_after_one_correction() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(chat_reply(
+            r#"{"items":[
+                {"kind":"todo","description":"Book the room"},
+                {"kind":"done","target":26,"description":"close the ticket"},
+                {"kind":"todo","description":"Order paper","due":"next Friday"}
+            ]}"#,
+        ))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let outcome = fast_llm_client(&server)
+        .structure_with_fallback("words", &snapshot_with_extra_task(25))
+        .await;
+    let StructureOutcome::Structured {
+        items, left_out, ..
+    } = outcome
+    else {
+        panic!("the usable item must be kept: {outcome:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].description, "Book the room");
+    let lines: Vec<String> = left_out.iter().map(|left| left.line()).collect();
+    assert_eq!(
+        lines,
+        [
+            "“close the ticket”: no open task matches.",
+            "“Order paper”: its date or another value could not be read.",
+        ]
+    );
+}
+
+/// The correction can come back worse than the first reply, which then counts.
+#[tokio::test]
+async fn a_failed_correction_keeps_what_the_first_reply_had() {
+    let server = MockServer::start().await;
+    for reply in [
+        r#"{"items":[{"kind":"todo","description":"Book the room"},{"kind":"done"}]}"#,
+        "Sorry, I cannot do that.",
+    ] {
+        Mock::given(method("POST"))
+            .respond_with(chat_reply(reply))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let outcome = fast_llm_client(&server)
+        .structure_with_fallback("words", &WorkspaceSnapshot::default())
+        .await;
+    let StructureOutcome::Structured {
+        items, left_out, ..
+    } = outcome
+    else {
+        panic!("the first reply must count: {outcome:?}");
+    };
+    assert_eq!(items[0].description, "Book the room");
+    assert_eq!(left_out.len(), 1);
+}
+
+/// "Nothing to save" is an answer, not a broken reply: it is not sent back for correction.
+#[tokio::test]
+async fn an_empty_reply_means_there_is_nothing_to_save() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(chat_reply(r#"{"items":[]}"#))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let outcome = fast_llm_client(&server)
+        .structure_with_fallback("thank you very much", &WorkspaceSnapshot::default())
+        .await;
+    assert!(
+        matches!(
+            &outcome,
+            StructureOutcome::Fallback {
+                error: LlmError::NothingToSave,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
 }

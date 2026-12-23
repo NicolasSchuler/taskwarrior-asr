@@ -195,6 +195,7 @@ impl SummaryRun<'_> {
             merge_instructions(&[ctx.instructions.as_deref(), record.instructions.as_deref()]);
 
         let meeting_ctx = MeetingAnalysisContext {
+            my_name: self.request.cfg.meeting.my_name.clone(),
             title_hint: record.progress.explicit_title.then(|| record.title.clone()),
             attendees: record.attendees.clone(),
             bookmarks: record.bookmarks.clone(),
@@ -511,7 +512,7 @@ impl SummaryRun<'_> {
             record.add_warning("An earlier Taskwarrior write has an unknown outcome. Check Taskwarrior before using `--recommit`");
         }
         if record.progress.pending_retry {
-            record.add_warning("Uncommitted tasks are awaiting `taskvoice retry`");
+            record.add_warning("Some tasks were not saved: `taskvoice inbox` opens them");
         }
         let note = match notes::export_session_note(
             session,
@@ -564,6 +565,10 @@ impl SummaryRun<'_> {
         let repo_badge = ctx.badge_label();
         let input = meeting_input(record);
         let header = |env| render_meeting_review_header(input, repo_badge.as_deref(), env);
+        let left_out = record
+            .analysis
+            .as_ref()
+            .map_or_else(Vec::new, |analysis| analysis.left_out.clone());
         let decision = review_items_interactive(
             renderer,
             guard,
@@ -584,6 +589,8 @@ impl SummaryRun<'_> {
                 extras: crate::application::review::ReviewExtras {
                     header: Some(&header),
                     leaving: crate::ui::views::LeavingReview::KeepsNote,
+                    left_out: &left_out,
+                    my_name: cfg.meeting.my_name.as_deref(),
                     ..Default::default()
                 },
             },

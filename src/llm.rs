@@ -20,7 +20,7 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::{StructuredItem, TwTask};
+use crate::domain::{LeftOut, StructuredItem, TwTask};
 use crate::http::{ConnectFailure, attempts_note};
 
 #[cfg(test)]
@@ -29,7 +29,7 @@ pub use meeting::split_transcript_segments;
 pub(crate) use question::ANSWER_SYSTEM_PROMPT as ANSWER_SYSTEM_PROMPT_FOR_TESTS;
 pub use question::AnswerPrompt;
 pub use transport::{LlmClient, StructuredOutput};
-pub use validation::{extract_json_object, strip_think_blocks};
+pub use validation::{Validated, extract_json_object, strip_think_blocks};
 #[cfg(test)]
 pub use validation::{
     parse_and_validate_items, parse_and_validate_items_in_snapshot,
@@ -83,6 +83,11 @@ pub enum LlmError {
     /// model-written strings.
     #[error("LLM returned invalid JSON structure: {0}")]
     InvalidSchema(String),
+
+    /// The reply was usable, and it holds nothing to save: the words name no task, finding or
+    /// change to an open task.
+    #[error("No task or finding in these words")]
+    NothingToSave,
 }
 
 /// Token counts the server reported, summed over every request one operation made (repair and
@@ -162,6 +167,9 @@ pub struct MeetingAnalysis {
     pub open_questions: Vec<String>,
     #[serde(default)]
     pub items: Vec<StructuredItem>,
+    /// Proposals that cannot be saved, shown in Review with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
     /// Seconds into the recording at which each of `key_decisions` was made, in the same order;
     /// `None` where the transcript and bookmarks show no such time. Empty when no decision has one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -215,6 +223,8 @@ impl MeetingAnalysis {
 #[derive(Debug, Clone, Default)]
 pub struct MeetingAnalysisContext {
     pub title_hint: Option<String>,
+    /// The user's name (`meeting.my_name`), so that their own tasks get no owner prefix.
+    pub my_name: Option<String>,
     pub attendees: Vec<String>,
     pub bookmarks: Vec<MeetingBookmark>,
     pub duration_secs: Option<f64>,
@@ -242,18 +252,24 @@ impl MeetingAnalysisOutcome {}
 
 #[derive(Debug, Clone)]
 pub enum StructureOutcome {
+    /// At least one item can be saved.
     Structured {
         items: Vec<StructuredItem>,
+        /// What else the model proposed, which cannot be saved.
+        left_out: Vec<LeftOut>,
         repaired: bool,
         usage: TokenUsage,
     },
-    /// The model could not structure the capture: `items` is the raw transcript as one todo.
+    /// The model could not structure the capture, or found nothing to save: `items` is the raw
+    /// transcript as one todo.
     Fallback {
         items: Vec<StructuredItem>,
+        /// What the model proposed instead, when it answered and none of it can be saved.
+        left_out: Vec<LeftOut>,
         warning: String,
         usage: TokenUsage,
-        /// Why: unreachable, rejected, timed out, or a reply still unusable after the repair
-        /// request.
+        /// Why: unreachable, rejected, timed out, a reply still unusable after the repair request,
+        /// or [`LlmError::NothingToSave`].
         error: LlmError,
     },
 }

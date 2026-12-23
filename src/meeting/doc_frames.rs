@@ -71,6 +71,7 @@ fn summary_record(duration_secs: f64) -> MeetingRecord {
         .single()
         .expect("a valid date");
     let analysis = MeetingAnalysis {
+        left_out: Vec::new(),
         title: "Weekly paper sync".into(),
         summary: "The team submits the draft on Friday and reruns the baseline on the new data \
                   split first."

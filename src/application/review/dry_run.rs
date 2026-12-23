@@ -5,7 +5,7 @@
 use super::cards::ReviewCard;
 use super::plain::card_lines;
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
-use super::{ReviewRequest, effective_review_commit_opts};
+use super::{ReviewRequest, effective_review_commit_opts, left_out_lines};
 use crate::application::workspace::pin_review_targets;
 use crate::domain::{StructuredItem, TwTask};
 use crate::planning::{BatchPlan, plan_batch};
@@ -55,6 +55,7 @@ pub(super) fn print_preview(
         .map(ToString::to_string)
         .into_iter()
         .chain(request.fallback_advice())
+        .chain(left_out_lines(extras.left_out))
         .collect();
 
     renderer.clear()?;

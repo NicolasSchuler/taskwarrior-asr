@@ -291,6 +291,48 @@ pub struct StructuredItem {
     pub tags: Vec<String>,
 }
 
+/// Something the model proposed that taskvoice cannot save, so that people see it instead of
+/// losing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    /// The item's own words; empty when the model gave none (a change to a task without a note).
+    #[serde(default)]
+    pub words: String,
+    pub reason: LeftOutReason,
+}
+
+/// Why something was left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutReason {
+    /// A change to a task that is not among the open tasks the model was shown.
+    NoOpenTask,
+    /// A request to delete a task. Deletion is not an [`ItemKind`]: only a person deletes, in
+    /// Today, Triage or with `taskvoice drop`.
+    DeleteUnsupported,
+    /// A date, priority or other value that cannot be read.
+    InvalidValue,
+}
+
+impl LeftOut {
+    /// What was left out and why, for people: `“Close the ticket”: no open task matches.`
+    pub fn line(&self) -> String {
+        let why = match self.reason {
+            LeftOutReason::NoOpenTask => "no open task matches.",
+            LeftOutReason::DeleteUnsupported => {
+                "taskvoice does not delete by voice. Press x in `taskvoice today`."
+            }
+            LeftOutReason::InvalidValue => "its date or another value could not be read.",
+        };
+        match (self.words.trim(), self.reason) {
+            ("", LeftOutReason::NoOpenTask) => format!("A change to a task: {why}"),
+            ("", LeftOutReason::DeleteUnsupported) => format!("A task to delete: {why}"),
+            ("", LeftOutReason::InvalidValue) => format!("An item without words: {why}"),
+            (words, _) => format!("“{words}”: {why}"),
+        }
+    }
+}
+
 /// How a batch of [`StructuredItem`]s is turned into `task` commands, beyond the items
 /// themselves. Built for captures by `CommitOptions::for_capture` in [`crate::capture_commit`].
 #[derive(Debug, Clone)]

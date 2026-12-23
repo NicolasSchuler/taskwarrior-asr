@@ -8,7 +8,7 @@
 //!
 //! `launcher` handles a press (stop the running worker or start one); `worker` is the background
 //! process (stop signals, `capture.lock`, the microphone); `pipeline` is what it does with a
-//! recording: transcribe, structure, then commit or keep the capture for `taskvoice retry`.
+//! recording: transcribe, structure, then commit or keep the capture for `taskvoice inbox`.
 //! This file holds what both sides read: the PID record and the lock and PID file paths.
 //!
 //! Files in the state directory owned here:
@@ -196,9 +196,43 @@ pub struct WorkerCapture<'a> {
     /// `-i/--instructions` for this capture.
     pub instructions: Option<&'a str>,
     /// `--allow-fallback`: commit the raw words as one task when the LLM cannot structure them,
-    /// instead of keeping the capture for `taskvoice retry`.
+    /// instead of keeping the capture for `taskvoice inbox`.
     pub allow_fallback: bool,
-    /// Queue the capture in the inbox for Review instead of committing it (`--inbox`, or
-    /// `behavior.hotkey_inbox` unless `--no-inbox`).
-    pub inbox: bool,
+    /// What is saved without a Review and what waits in the inbox.
+    pub mode: HotkeyMode,
+}
+
+/// What becomes of a hotkey capture, which nobody reviews before it is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HotkeyMode {
+    /// Save new tasks and findings. Changes to existing tasks, and what cannot be saved, wait in
+    /// the inbox: a misheard "done" must not close a task.
+    #[default]
+    SaveNew,
+    /// Queue everything in the inbox (`--inbox`, or `behavior.hotkey_inbox`).
+    QueueAll,
+    /// Save everything, changes to existing tasks included (`--no-inbox`).
+    SaveAll,
+}
+
+impl HotkeyMode {
+    /// The mode of a press with `--inbox` or `--no-inbox`, else the one `behavior.hotkey_inbox`
+    /// sets.
+    pub fn of(inbox: bool, no_inbox: bool, hotkey_inbox: bool) -> Self {
+        match (inbox, no_inbox) {
+            (true, _) => Self::QueueAll,
+            (false, true) => Self::SaveAll,
+            (false, false) if hotkey_inbox => Self::QueueAll,
+            (false, false) => Self::SaveNew,
+        }
+    }
+
+    /// The flag that asks a worker for this mode.
+    fn worker_flag(self) -> Option<&'static str> {
+        match self {
+            Self::SaveNew => None,
+            Self::QueueAll => Some("--inbox"),
+            Self::SaveAll => Some("--no-inbox"),
+        }
+    }
 }

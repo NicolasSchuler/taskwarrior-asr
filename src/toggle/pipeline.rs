@@ -1,13 +1,14 @@
 //! What the worker does with a recording once it stopped: keep a copy, transcribe, structure,
-//! then dispose of the capture (commit it, or keep it for `taskvoice retry`).
+//! then save what is new and queue the rest for `taskvoice inbox` (see [`HotkeyMode`]).
 //!
 //! Every step that ends the capture early returns the notification and the result it ends with
-//! ([`Ended`]), after keeping the words for `retry` where it can. Separate from the microphone
+//! ([`Ended`]), after keeping the words where it can. Separate from the microphone
 //! half, so it runs in tests against mock endpoints and an isolated Taskwarrior.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use super::HotkeyMode;
 use crate::application::capture::{NOTHING_HEARD_TITLE, mic_warning, nothing_heard_message};
 use crate::application::capture_clock;
 use crate::application::inbox::QueueRequest;
@@ -16,14 +17,15 @@ use crate::audio::AudioCaptureResult;
 use crate::audio::speech::heard_nothing;
 use crate::capture_commit::{
     CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable, Original,
-    OriginalAfterFailure, OriginalFate, commit_capture, resolve_after_commit,
+    OriginalAfterFailure, OriginalFate, SaveOnTotalFailure, commit_capture_saving,
+    resolve_after_commit,
 };
 use crate::config::Config;
 use crate::context::{ResolvedContext, sync_markdown_if_configured};
-use crate::domain::{CommitOptions, StructuredItem};
+use crate::domain::{CommitOptions, ItemKind, LeftOut, LeftOutReason, StructuredItem};
 use crate::history::UndoBatch;
 use crate::in_flight::InFlightCapture;
-use crate::llm::{LlmClient, LlmError, StructureOutcome};
+use crate::llm::{LlmClient, LlmError, StructureOutcome, Validated};
 use crate::notify::{
     Event, EventKind, emit_event, saved_with_warning_note, summarize_commit_failure,
     summarize_committed_items,
@@ -31,7 +33,9 @@ use crate::notify::{
 use crate::perf::{RunMetrics, record_perf};
 use crate::providers::{Providers, Warming};
 use crate::recovery::inbox::InboxSource;
-use crate::recovery::store::{CaptureStage, save_failed_transcript_with_meta};
+use crate::recovery::store::{
+    CaptureStage, delete_failed_capture, save_failed_transcript_with_meta,
+};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::count_noun;
 use crate::worker_log::{WorkerLog, error_fact};
@@ -51,6 +55,39 @@ impl WorkerNotice {
         }
     }
 }
+
+/// How the notification names what waits in the inbox for a person: `1 change waits in
+/// `taskvoice inbox``, or items when some of them cannot be saved as they are.
+fn waiting_phrase(waiting: &Validated) -> String {
+    let count = waiting.items.len() + waiting.left_out.len();
+    let what = if waiting.left_out.is_empty() {
+        count_noun(count, "change waits", "changes wait")
+    } else {
+        count_noun(count, "item waits", "items wait")
+    };
+    format!("{what} in `taskvoice inbox`")
+}
+
+/// Words the model could not sort: why, and the one task that holds them all. `LlmError` never
+/// quotes provider bodies or model text, so the error may be logged.
+struct Unsorted {
+    error: LlmError,
+    as_one_task: Vec<StructuredItem>,
+}
+
+/// Where a capture that ended early is: with its path for the log, without it for people.
+struct Kept {
+    logged: String,
+    shown: &'static str,
+}
+
+/// What a notification says first about a recording or words that are safe, and about ones that
+/// are not. `doctor` quotes the worker's log, where the reason and the paths are.
+const KEPT: &str = "Nothing is lost: `taskvoice inbox` opens it";
+const NOT_KEPT: &str = "The capture could NOT be kept: `taskvoice doctor` shows why";
+
+/// The notification's note when the recording of a saved capture is still there.
+const NOT_DELETED: &str = "the finished recording could not be deleted";
 
 /// How a capture ended: the notification to send and the worker's result.
 pub(crate) type Ended = (WorkerNotice, anyhow::Result<()>);
@@ -83,8 +120,8 @@ pub(crate) struct WorkerJob<'a> {
     pub(crate) device_name: &'a str,
     /// `--allow-fallback`: commit the raw words as one task when the LLM cannot structure them.
     pub(crate) allow_fallback: bool,
-    /// Queue the capture in the inbox for Review instead of committing it (P3).
-    pub(crate) inbox: bool,
+    /// What is saved without a Review and what waits in the inbox.
+    pub(crate) mode: HotkeyMode,
 }
 
 /// Everything the worker does after recording stops: skip a silent recording, keep the
@@ -149,12 +186,47 @@ impl Pipeline<'_, '_> {
         self.skip_silence(&audio)?;
         self.keep_recording(&audio);
         let (transcript, llm, workspace) = self.transcribe(clients, audio).await?;
-        if self.job.inbox {
-            let proposals = self.propose(&llm, &transcript, &workspace).await;
+        let proposals = self.propose(&llm, &transcript, &workspace).await;
+        if self.job.mode == HotkeyMode::QueueAll {
             return Ok(self.queue(proposals, &transcript, &workspace));
         }
-        let items = self.structure(&llm, &transcript, &workspace).await?;
-        Ok(self.dispose(&items, &transcript))
+        let Validated { items, left_out } = match proposals {
+            Ok(valid) => valid,
+            Err(words) if self.job.allow_fallback => {
+                self.log
+                    .error(&format!("structuring fell back: {}", words.error));
+                self.warnings.push(format!(
+                    "{}: saved your words as one task",
+                    words.error.brief()
+                ));
+                Validated {
+                    items: words.as_one_task,
+                    left_out: Vec::new(),
+                }
+            }
+            // Nobody reviews a hotkey capture, so its words are kept instead of becoming a task.
+            Err(words) => return Err(self.keep_unsorted(words.error, &transcript)),
+        };
+        // What cannot be saved as it is waits for a person in either mode.
+        let (now, changes): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|item| self.job.mode == HotkeyMode::SaveAll || item.kind.creates_task());
+        let waiting = Validated {
+            items: changes,
+            left_out,
+        };
+        if now.is_empty() {
+            return Ok(self.queue(Ok(waiting), &transcript, &workspace));
+        }
+        // From the marker on, a crash puts nothing back: neither a queued change nor a saved
+        // task is proposed again. The changes are queued first, so they cannot be lost either.
+        self.mark_commit()?;
+        if waiting.items.is_empty() && waiting.left_out.is_empty() {
+            return Ok(self.commit(&now, &transcript, None));
+        }
+        let phrase = waiting_phrase(&waiting);
+        let entry = self.queue_entry(Some(waiting), &transcript, &workspace)?;
+        Ok(self.commit(&now, &transcript, Some((&entry, &phrase))))
     }
 
     fn record_perf(&self, outcome: &str) {
@@ -191,7 +263,7 @@ impl Pipeline<'_, '_> {
 
     /// Note how the recording ended, and keep it in the in-flight spool before anything else
     /// can fail, so that a crash, sleep or kill during ASR, structuring or commit never loses it.
-    /// `taskvoice retry` cannot see it while this worker owns it.
+    /// Nothing else can open it while this worker owns it.
     fn keep_recording(&mut self, audio: &AudioCaptureResult) {
         if audio.truncated_by_limit {
             self.warnings.push(format!(
@@ -218,30 +290,73 @@ impl Pipeline<'_, '_> {
                 self.copy = Some(copy);
             }
             Err(err) => {
-                let warning = format!("the recording has no safety copy ({err})");
-                self.log.error(&warning);
-                self.warnings.push(warning.clone());
-                self.no_safety_copy = Some(warning);
+                let logged = format!("the recording has no safety copy ({err})");
+                self.log.error(&logged);
+                self.warnings
+                    .push("the recording has no safety copy".to_string());
+                self.no_safety_copy = Some(logged);
             }
         }
     }
 
-    /// Move the in-flight copy into `failed/` at `stage` and say where it went, for the failure
-    /// notification.
-    fn keep_for_retry(&mut self, stage: CaptureStage) -> String {
+    /// Move the in-flight copy into `failed/` at `stage` and say where it is.
+    fn keep_for_retry(&mut self, stage: CaptureStage) -> Kept {
         match self.copy.take() {
             Some(copy) => match copy.move_to_failed(stage) {
-                Ok(saved) => format!(
-                    "{} saved to {} (run `taskvoice retry`)",
-                    saved.kind_label(),
-                    saved.path().display()
-                ),
-                Err(err) => {
-                    format!("the capture could NOT be saved for `taskvoice retry`: {err}")
-                }
+                Ok(saved) => Kept {
+                    logged: format!(
+                        "{} saved to {} (run `taskvoice inbox`)",
+                        saved.kind_label(),
+                        saved.path().display()
+                    ),
+                    shown: KEPT,
+                },
+                Err(err) => Kept {
+                    logged: format!("the capture could NOT be kept: {err}"),
+                    shown: NOT_KEPT,
+                },
             },
-            None => self.no_safety_copy_note().to_string(),
+            None => Kept {
+                logged: self.no_safety_copy_note().to_string(),
+                shown: NOT_KEPT,
+            },
         }
+    }
+
+    /// End a capture that failed before anything was saved: keep it, log `what` with its cause,
+    /// and notify that it is safe, then why it failed (`shown`, without an address or a path).
+    fn give_up(
+        &mut self,
+        stage: CaptureStage,
+        title: &str,
+        what: &str,
+        shown: &str,
+        err: anyhow::Error,
+    ) -> Ended {
+        let kept = self.keep_for_retry(stage);
+        self.log
+            .error(&format!("{what}: {err:#} — {}", kept.logged));
+        (
+            WorkerNotice::new(title, format!("{}. {shown}.", kept.shown)),
+            Err(err.context(kept.logged)),
+        )
+    }
+
+    /// Mark the in-flight copy before the first write to the inbox or Taskwarrior, so that a
+    /// crash after it never replays the capture.
+    fn mark_commit(&mut self) -> Result<(), Ended> {
+        let Some(Err(err)) = self.copy.as_ref().map(InFlightCapture::begin_commit) else {
+            return Ok(());
+        };
+        let ended = self.give_up(
+            CaptureStage::Error,
+            NOT_SAVED,
+            "could not mark the capture before saving; nothing was saved",
+            "The state directory could not be written",
+            err.into(),
+        );
+        self.record_perf("commit_error");
+        Err(ended)
     }
 
     fn no_safety_copy_note(&self) -> &str {
@@ -269,16 +384,16 @@ impl Pipeline<'_, '_> {
         let Providers { asr, llm, .. } = match providers.map_or_else(|| Providers::new(cfg), Ok) {
             Ok(providers) => providers,
             Err(err) => {
-                let note = self.keep_for_retry(CaptureStage::Asr);
-                self.log
-                    .error(&format!("could not set up the HTTP client: {err} — {note}"));
-                return Err((
-                    WorkerNotice::new("taskvoice · ASR error", format!("{err} — {note}")),
-                    Err(anyhow::Error::from(err).context(note)),
+                return Err(self.give_up(
+                    CaptureStage::Asr,
+                    NOT_TRANSCRIBED,
+                    "could not set up the HTTP client",
+                    "The connection to the servers could not be set up",
+                    err.into(),
                 ));
             }
         };
-        // The same clock a later `taskvoice retry` of this capture uses.
+        // The same clock a later try of this capture uses.
         let prefetch = spawn_workspace_prefetch_at(
             tw.clone(),
             ctx.clone(),
@@ -297,13 +412,14 @@ impl Pipeline<'_, '_> {
             Ok(transcript) => transcript,
             Err(err) => {
                 prefetch.abort();
-                let note = self.keep_for_retry(CaptureStage::Asr);
-                self.log
-                    .error(&format!("transcription failed: {err} — {note}"));
                 self.record_perf("asr_error");
-                return Err((
-                    WorkerNotice::new("taskvoice · ASR error", format!("{err} — {note}")),
-                    Err(anyhow::Error::from(err).context(note)),
+                let shown = err.brief();
+                return Err(self.give_up(
+                    CaptureStage::Asr,
+                    NOT_TRANSCRIBED,
+                    "transcription failed",
+                    &shown,
+                    err.into(),
                 ));
             }
         };
@@ -315,21 +431,22 @@ impl Pipeline<'_, '_> {
         if let Some(copy) = &self.copy
             && let Err(err) = copy.save_transcript(&transcript)
         {
-            let warning = format!("the transcript has no safety copy ({err})");
-            self.log.error(&warning);
-            self.warnings.push(warning);
+            self.log
+                .error(&format!("the transcript has no safety copy ({err})"));
+            self.warnings
+                .push("the transcript has no safety copy".to_string());
         }
 
         let wait_started = Instant::now();
         let workspace = match prefetch.await {
             Ok(workspace) => workspace,
             Err(err) => {
-                let note = self.keep_for_retry(CaptureStage::Error);
-                self.log
-                    .error(&format!("reading Taskwarrior crashed: {err} — {note}"));
-                return Err((
-                    WorkerNotice::new("taskvoice · Taskwarrior error", format!("{err} — {note}")),
-                    Err(anyhow::Error::from(err).context(note)),
+                return Err(self.give_up(
+                    CaptureStage::Error,
+                    NOT_SAVED,
+                    "reading Taskwarrior crashed",
+                    "Taskwarrior could not be read",
+                    err.into(),
                 ));
             }
         };
@@ -340,207 +457,200 @@ impl Pipeline<'_, '_> {
         );
         self.metrics.task_calls += workspace.task_calls;
         if workspace.warning.is_some() {
-            let safe = workspace.log_warning.as_deref().unwrap_or_default();
-            self.log.error(safe);
-            if !safe.is_empty() {
-                self.warnings.push(safe.to_string());
-            }
+            self.log
+                .error(workspace.log_warning.as_deref().unwrap_or_default());
+            self.warnings.push(
+                "your open tasks could not be read, so a change to one of them may be missing"
+                    .to_string(),
+            );
         }
         Ok((transcript, llm, workspace))
     }
 
-    /// Have the LLM turn the transcript into items. When it cannot, the words are kept for
-    /// `taskvoice retry` unless `--allow-fallback` commits them as one task.
-    async fn structure(
-        &mut self,
-        llm: &LlmClient,
-        transcript: &str,
-        workspace: &PrefetchedWorkspace,
-    ) -> Result<Vec<StructuredItem>, Ended> {
-        let llm_t0 = Instant::now();
-        let outcome = llm
-            .structure_with_fallback(transcript, &workspace.snapshot)
-            .await;
-        self.metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
-        let items = match outcome {
-            StructureOutcome::Structured {
-                items,
-                repaired,
-                usage,
-            } => {
-                self.metrics.llm_repaired = repaired;
-                self.metrics.prompt_tokens = usage.prompt_tokens;
-                self.metrics.completion_tokens = usage.completion_tokens;
-                self.log
-                    .info(&format!("structured {} item(s)", items.len()));
-                items
-            }
-            StructureOutcome::Fallback {
-                items,
-                warning,
-                usage,
-                error,
-            } => {
-                self.metrics.llm_fallback = true;
-                self.metrics.prompt_tokens = usage.prompt_tokens;
-                self.metrics.completion_tokens = usage.completion_tokens;
-                if !self.job.allow_fallback {
-                    // Decision D3: nobody reviews a hotkey capture, so its words are kept for
-                    // `taskvoice retry` instead of becoming a raw-text task.
-                    return Err(self.queue_unstructured(error, transcript));
-                }
-                // `LlmError` never quotes provider bodies or model text, so `warning` is
-                // log-safe.
-                self.log.error(&format!("structuring fell back: {warning}"));
-                self.warnings
-                    .push(format!("{}: saved your words as one task", error.summary()));
-                items
-            }
-        };
-        for item in &items {
-            self.log.redact(&item.description);
-        }
-        Ok(items)
-    }
-
-    /// Inbox mode: what the model proposes, or why it could not structure the words (the
-    /// entry then waits with the words alone, and opening it structures them).
+    /// Have the model sort the transcript into items. A request it understood but that cannot be
+    /// saved (a delete, say) is a result too: no items, and what was left out.
     async fn propose(
         &mut self,
         llm: &LlmClient,
         transcript: &str,
         workspace: &PrefetchedWorkspace,
-    ) -> Result<Vec<StructuredItem>, String> {
+    ) -> Result<Validated, Unsorted> {
         let llm_t0 = Instant::now();
         let outcome = llm
             .structure_with_fallback(transcript, &workspace.snapshot)
             .await;
         self.metrics.ms.llm = Some(llm_t0.elapsed().as_millis() as u64);
-        match outcome {
+        let (valid, usage) = match outcome {
             StructureOutcome::Structured {
                 items,
+                left_out,
                 repaired,
                 usage,
             } => {
                 self.metrics.llm_repaired = repaired;
-                self.metrics.prompt_tokens = usage.prompt_tokens;
-                self.metrics.completion_tokens = usage.completion_tokens;
-                for item in &items {
-                    self.log.redact(&item.description);
-                }
-                self.log
-                    .info(&format!("structured {} item(s)", items.len()));
-                Ok(items)
+                (Ok(Validated { items, left_out }), usage)
             }
-            StructureOutcome::Fallback { usage, error, .. } => {
+            StructureOutcome::Fallback {
+                left_out, usage, ..
+            } if !left_out.is_empty() => (
+                Ok(Validated {
+                    items: Vec::new(),
+                    left_out,
+                }),
+                usage,
+            ),
+            StructureOutcome::Fallback {
+                items,
+                usage,
+                error,
+                ..
+            } => {
                 self.metrics.llm_fallback = true;
-                self.metrics.prompt_tokens = usage.prompt_tokens;
-                self.metrics.completion_tokens = usage.completion_tokens;
-                // `LlmError` never quotes provider bodies or model text.
-                self.log.error(&format!("structuring failed: {error}"));
-                Err(error.summary())
+                let words = Unsorted {
+                    error,
+                    as_one_task: items,
+                };
+                (Err(words), usage)
             }
+        };
+        self.metrics.prompt_tokens = usage.prompt_tokens;
+        self.metrics.completion_tokens = usage.completion_tokens;
+        if let Ok(valid) = &valid {
+            self.log_proposals(valid);
+        }
+        valid
+    }
+
+    /// Log how many items the model proposed and why any were left out, never their words, which
+    /// are redacted from every later line.
+    fn log_proposals(&mut self, valid: &Validated) {
+        let proposed = valid.items.iter().map(|item| &item.description);
+        for words in proposed.chain(valid.left_out.iter().map(|left| &left.words)) {
+            self.log.redact(words);
+        }
+        self.log
+            .info(&format!("structured {} item(s)", valid.items.len()));
+        for left in &valid.left_out {
+            self.log.info(&left_out_note(left.reason));
         }
     }
 
-    /// Inbox mode: queue the proposals (or the words alone) for Review and retire the recording.
-    /// Nothing reaches Taskwarrior, a spoken "done" included.
-    fn queue(
+    /// Write an inbox entry with `proposals`, or with the words alone when the model could not
+    /// structure them. Nothing reaches Taskwarrior. When it cannot be written, the whole capture
+    /// is kept instead.
+    fn queue_entry(
         &mut self,
-        proposals: Result<Vec<StructuredItem>, String>,
+        proposals: Option<Validated>,
         transcript: &str,
         workspace: &PrefetchedWorkspace,
-    ) -> Ended {
-        let WorkerJob {
-            state_dir,
-            ctx,
-            origin,
-            ..
-        } = self.job;
-        // Marked like a commit: should the worker die after queueing, `retry` does not replay
-        // the recording next to its inbox entry.
-        if let Some(copy) = &self.copy
-            && let Err(err) = copy.begin_commit()
-        {
-            let note = self.keep_for_retry(CaptureStage::Error);
-            let message = format!("could not queue the capture ({err}) — {note}");
-            self.log.error(&message);
-            self.record_perf("queue_error");
-            return (
-                WorkerNotice::new("taskvoice · not queued", message.clone()),
-                Err(anyhow::Error::new(err).context(message)),
-            );
-        }
-        let (items, unstructured) = match proposals {
-            Ok(items) => (Some(items), None),
-            Err(summary) => (None, Some(summary)),
+    ) -> Result<PathBuf, Ended> {
+        let (items, left_out) = match proposals {
+            Some(Validated { items, left_out }) if items.is_empty() => {
+                // Nothing to review but what was left out: its words, as new tasks to change.
+                (Some(as_new_tasks(&left_out, transcript)), left_out)
+            }
+            Some(Validated { items, left_out }) => (Some(items), left_out),
+            None => (None, Vec::new()),
         };
         let count = items.as_ref().map_or(0, Vec::len);
         let queued = crate::application::inbox::queue(QueueRequest {
-            state_dir,
-            origin,
+            state_dir: self.job.state_dir,
+            origin: self.job.origin,
             source: InboxSource::Hotkey,
             transcript,
             items,
+            left_out,
             open_tasks: &workspace.snapshot.open_tasks,
             source_file: None,
         });
-        let path = match queued {
-            Ok(path) => path,
+        match queued {
+            Ok(path) => {
+                self.log.info(&format!(
+                    "queued {count} item(s) in the inbox at {}",
+                    path.display()
+                ));
+                Ok(path)
+            }
             Err(err) => {
                 if let Some(copy) = &self.copy {
                     copy.clear_commit_marker();
                 }
-                let note = self.keep_for_retry(CaptureStage::Error);
-                let message = format!("could not queue the capture in the inbox ({err}) — {note}");
-                self.log.error(&message);
                 self.record_perf("queue_error");
-                return (
-                    WorkerNotice::new("taskvoice · not queued", message.clone()),
-                    Err(anyhow::Error::new(err).context(message)),
-                );
+                Err(self.give_up(
+                    CaptureStage::Error,
+                    NOT_SAVED,
+                    "could not queue the capture in the inbox",
+                    "The inbox could not be written",
+                    err.into(),
+                ))
+            }
+        }
+    }
+
+    /// Queue the proposals (or the words alone) for Review and retire the recording. Nothing
+    /// reaches Taskwarrior, a spoken "done" included.
+    fn queue(
+        &mut self,
+        proposals: Result<Validated, Unsorted>,
+        transcript: &str,
+        workspace: &PrefetchedWorkspace,
+    ) -> Ended {
+        // Marked like a commit: should the worker die after queueing, the recording is not
+        // replayed next to its inbox entry.
+        if let Err(ended) = self.mark_commit() {
+            return ended;
+        }
+        let (proposals, unstructured) = match proposals {
+            Ok(valid) => (Some(valid), None),
+            Err(words) => {
+                self.log
+                    .error(&format!("structuring failed: {}", words.error));
+                (None, Some(words.error.brief()))
             }
         };
+        let count = proposals
+            .as_ref()
+            .map_or(0, |valid| valid.items.len() + valid.left_out.len());
+        if let Err(ended) = self.queue_entry(proposals, transcript, workspace) {
+            return ended;
+        }
         if let Some(copy) = self.copy.take()
             && let Err(err) = copy.remove()
         {
-            let warning = format!("could not delete the processed recording ({err})");
-            self.log.error(&warning);
-            self.warnings.push(warning);
+            self.log
+                .error(&format!("could not delete the processed recording ({err})"));
+            self.warnings.push(NOT_DELETED.to_string());
         }
-        self.log.info(&format!(
-            "queued {count} item(s) in the inbox at {}",
-            path.display()
-        ));
         self.metrics.items = count;
         self.written = Some((EventKind::Queued, count));
         self.record_perf("queued");
-        let project = ctx
+        let scope = self
+            .job
+            .ctx
             .project
             .as_deref()
-            .map_or_else(|| "no project".to_string(), |p| format!("proj:{p}"));
-        let body = match unstructured {
-            None => format!(
-                "{} for {project} wait for review: run `taskvoice inbox`. Nothing was changed yet",
-                count_noun(count, "proposal", "proposals")
-            ),
-            Some(summary) => format!(
-                "{summary}: your words for {project} wait unstructured: run `taskvoice inbox`. Nothing was changed yet"
-            ),
+            .map_or_else(String::new, |project| format!(" ({project})"));
+        let waits = match &unstructured {
+            None => count_noun(count, "item waits", "items wait"),
+            Some(_) => "your words wait".to_string(),
         };
+        let mut body = "Open it with `taskvoice inbox`. Your tasks are unchanged".to_string();
+        if let Some(summary) = unstructured {
+            body.push_str(&format!(". {summary}"));
+        }
         (
             WorkerNotice::new(
-                "taskvoice · in the inbox",
+                &format!("taskvoice · {waits} for you{scope}"),
                 with_warnings(body, &self.warnings),
             ),
             Ok(()),
         )
     }
 
-    /// Decision D3 for the hotkey: keep the words for `taskvoice retry` (the in-flight copy at
-    /// stage `llm`, or the transcript when there is no copy), log it, record perf and say so in
-    /// the notification. Ends with [`ModelUnavailable`], so the worker exits non-zero.
-    fn queue_unstructured(&mut self, error: LlmError, transcript: &str) -> Ended {
+    /// Keep words the model could not sort (the in-flight copy at stage `llm`, or the transcript
+    /// when there is no copy), log it, record perf and say so in the notification. Ends with
+    /// [`ModelUnavailable`], so the worker exits non-zero.
+    fn keep_unsorted(&mut self, error: LlmError, transcript: &str) -> Ended {
         let kept = match self.copy.take() {
             Some(copy) => match copy.move_to_failed(CaptureStage::Llm) {
                 Ok(saved) => KeptWords::Saved(saved.path().to_path_buf()),
@@ -564,22 +674,29 @@ impl Pipeline<'_, '_> {
             "structuring failed: {} — {}",
             failure.error,
             match &failure.kept {
-                KeptWords::NotKept(why) => format!("could NOT be kept for retry ({why})"),
-                _ => format!("kept for `taskvoice retry` at {kept_at}"),
+                KeptWords::NotKept(why) => format!("could NOT be kept ({why})"),
+                _ => format!("kept for `taskvoice inbox` at {kept_at}"),
             }
         ));
         self.record_perf("llm_error");
         let title = match &failure.kept {
-            KeptWords::NotKept(_) => "taskvoice · not saved, NOT kept for retry",
-            _ => "taskvoice · not saved, kept for retry",
+            KeptWords::NotKept(_) => "taskvoice · not saved, words NOT kept",
+            _ => NOT_SAVED,
         };
         let notice = WorkerNotice::new(title, failure.notice_body());
         (notice, Err(anyhow::Error::new(failure)))
     }
 
-    /// Commit the items without Review (every hotkey capture is unreviewed), then retire or keep
-    /// the capture as every capture surface does ([`resolve_after_commit`]).
-    fn dispose(&mut self, items: &[StructuredItem], transcript: &str) -> Ended {
+    /// Save the items without Review (every hotkey capture is unreviewed), then retire or keep
+    /// the capture as every capture surface does ([`resolve_after_commit`]). The copy is marked
+    /// already ([`Self::mark_commit`]). `queued` is the inbox entry with the rest of the capture
+    /// and how the notification names it.
+    fn commit(
+        &mut self,
+        items: &[StructuredItem],
+        transcript: &str,
+        queued: Option<(&Path, &str)>,
+    ) -> Ended {
         let WorkerJob {
             cfg,
             state_dir,
@@ -590,52 +707,48 @@ impl Pipeline<'_, '_> {
         } = self.job;
         let commit_opts =
             CommitOptions::for_capture(cfg, ctx, CaptureReview::Unreviewed, Some(transcript));
-        if let Some(copy) = &self.copy
-            && let Err(err) = copy.begin_commit()
-        {
-            let message = format!(
-                "Could not mark the recording for commit ({err}). No tasks were written. Check `taskvoice retry`."
-            );
-            self.log.error(&message);
-            self.record_perf("commit_error");
-            return (
-                WorkerNotice::new("taskvoice · recording error", message.clone()),
-                Err(anyhow::Error::new(err).context(message)),
-            );
-        }
+        // With changes in the inbox, only the items themselves may be tried again: the words
+        // would propose the queued changes a second time.
+        let save = match queued {
+            Some(_) => SaveOnTotalFailure::ReviewedItems {
+                transcript: Some(transcript),
+            },
+            None => SaveOnTotalFailure::Transcript(transcript),
+        };
         tw.reset_call_count();
         let commit_t0 = Instant::now();
-        let committed = commit_capture(
-            tw,
-            state_dir,
-            items,
-            &commit_opts,
-            "toggle",
-            origin,
-            Some(transcript),
-        );
+        let committed =
+            commit_capture_saving(tw, state_dir, items, &commit_opts, "toggle", origin, save);
         let after = resolve_after_commit(committed.as_ref(), Original::InFlight(self.copy.take()));
         self.metrics.ms.commit = Some(commit_t0.elapsed().as_millis() as u64);
         match committed {
-            Ok(batch) => self.committed(&batch, after.warnings, transcript),
+            Ok(batch) => self.committed(&batch, after.warnings, transcript, queued),
             Err(failure) => {
+                // The original holds everything again, the queued part included.
+                if let (OriginalFate::Requeued(Some(_)), Some((entry, _))) = (&after.fate, queued)
+                    && let Err(err) = delete_failed_capture(entry)
+                {
+                    self.log
+                        .error(&format!("could not remove the inbox entry ({err})"));
+                }
                 let note = match after.fate {
                     OriginalFate::HeldForCheck => Some(RECONCILE_NOTE.to_string()),
-                    OriginalFate::Retired => after.warnings.into_iter().next(),
-                    OriginalFate::Requeued(Some(saved)) => Some(format!(
-                        "{} saved to {} (run `taskvoice retry`)",
-                        saved.kind_label(),
-                        saved.path().display()
-                    )),
+                    OriginalFate::Retired => after.warnings.first().map(|warning| {
+                        self.log.error(warning);
+                        NOT_DELETED.to_string()
+                    }),
+                    OriginalFate::Requeued(Some(_)) => Some(KEPT.to_string()),
                     OriginalFate::Requeued(None) => None,
-                    OriginalFate::NotRequeued(err) => Some(format!(
-                        "the capture could NOT be saved for `taskvoice retry`: {err}"
-                    )),
+                    OriginalFate::NotRequeued(err) => {
+                        self.log
+                            .error(&format!("the capture could NOT be kept: {err}"));
+                        Some(NOT_KEPT.to_string())
+                    }
                     // There was no in-flight copy.
                     OriginalFate::Untouched => match failure.original_after_failure() {
                         OriginalAfterFailure::Reconcile => Some(RECONCILE_NOTE.to_string()),
                         OriginalAfterFailure::Superseded => None,
-                        OriginalAfterFailure::Keep => Some(self.no_safety_copy_note().to_string()),
+                        OriginalAfterFailure::Keep => Some(NOT_KEPT.to_string()),
                     },
                 };
                 self.commit_failed(failure, note, transcript)
@@ -687,17 +800,23 @@ impl Pipeline<'_, '_> {
     }
 
     /// Report a committed capture, sync the Markdown brief and record perf.
-    fn committed(&mut self, batch: &UndoBatch, removal: Vec<String>, transcript: &str) -> Ended {
+    fn committed(
+        &mut self,
+        batch: &UndoBatch,
+        removal: Vec<String>,
+        transcript: &str,
+        queued: Option<(&Path, &str)>,
+    ) -> Ended {
         let WorkerJob { ctx, tw, .. } = self.job;
-        for warning in removal
-            .into_iter()
-            .chain((!batch.undo_available()).then(|| {
-                "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior."
-                    .to_string()
-            }))
-        {
-            self.log.error(&warning);
-            self.warnings.push(warning);
+        for problem in removal {
+            self.log.error(&problem);
+            self.warnings.push(NOT_DELETED.to_string());
+        }
+        if !batch.undo_available() {
+            let warning =
+                "Some changes cannot be reversed with `taskvoice undo`. Check Taskwarrior.";
+            self.log.error(warning);
+            self.warnings.push(warning.to_string());
         }
         // Item warnings can quote Taskwarrior or a hook (a task title, say): the notification
         // shows the first one without the transcript, the log only how many there were.
@@ -734,16 +853,15 @@ impl Pipeline<'_, '_> {
             }
         ));
 
-        let total_secs = (self.metrics.ms.total_machine_ms() as f64) / 1000.0;
-        let (base_title, body) = summarize_committed_items(
+        let (title, mut body) = summarize_committed_items(
             &batch.items,
             ctx.project.as_deref(),
             self.job.cfg.behavior.notify_task_text,
         );
-        let notice = WorkerNotice::new(
-            &format!("{base_title} · {total_secs:.1}s"),
-            with_warnings(body, &self.warnings),
-        );
+        if let Some((_, waits)) = queued {
+            body = format!("{waits} · {body}");
+        }
+        let notice = WorkerNotice::new(&title, with_warnings(body, &self.warnings));
 
         let sync_t0 = Instant::now();
         if let Err(err) = sync_markdown_if_configured(ctx, tw) {
@@ -757,6 +875,43 @@ impl Pipeline<'_, '_> {
     }
 }
 
+/// What was left out, for the log and a notification: the reason, never the words.
+fn left_out_note(reason: LeftOutReason) -> String {
+    let why = match reason {
+        LeftOutReason::NoOpenTask => "no open task matches",
+        LeftOutReason::DeleteUnsupported => "taskvoice does not delete by voice",
+        LeftOutReason::InvalidValue => "a value could not be read",
+    };
+    format!("left out 1 item: {why}")
+}
+
+/// The words of what was left out as new tasks, for a Review that has nothing else to show. A
+/// change without words of its own shows the whole capture once.
+fn as_new_tasks(left_out: &[LeftOut], transcript: &str) -> Vec<StructuredItem> {
+    let mut words: Vec<&str> = left_out.iter().map(|left| left.words.trim()).collect();
+    if words.iter().any(|words| words.is_empty()) {
+        words.retain(|words| !words.is_empty());
+        words.push(transcript.trim());
+    }
+    words
+        .into_iter()
+        .map(|words| StructuredItem {
+            kind: ItemKind::Todo,
+            description: words.to_string(),
+            target: None,
+            project: None,
+            due: None,
+            wait: None,
+            priority: None,
+            tags: Vec::new(),
+        })
+        .collect()
+}
+
+/// Titles of the notification for a capture that ended before anything was saved.
+const NOT_TRANSCRIBED: &str = "taskvoice · not transcribed yet";
+const NOT_SAVED: &str = "taskvoice · not saved yet";
+
 /// The notification's note when a write may have taken effect and the original is kept out of
-/// the retry queue.
+/// the waiting captures.
 const RECONCILE_NOTE: &str = "Check Taskwarrior before manually recovering the original recording.";

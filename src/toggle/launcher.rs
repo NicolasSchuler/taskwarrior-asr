@@ -57,10 +57,16 @@ impl ToggleOutcome {
 
     /// The line `toggle` prints without `--json`.
     pub fn summary(&self) -> String {
-        let action = self.action.replace('_', " ");
-        match self.pid {
-            Some(pid) => format!("taskvoice toggle: {action} (pid {pid})"),
-            None => format!("taskvoice toggle: {action}"),
+        let project = self
+            .project
+            .as_deref()
+            .map(|project| format!(" [{}]", crate::ui::sanitize_display_text(project)))
+            .unwrap_or_default();
+        match self.action.as_str() {
+            "started" => format!("Recording{project}. Press the hotkey again to save."),
+            "already_recording" => format!("Already recording{project}."),
+            "stopped" => format!("Saving{project}. A notification says what was saved."),
+            _ => "Nothing is recording.".to_string(),
         }
     }
 }
@@ -495,11 +501,7 @@ pub(crate) fn capture_worker_command(launch: &WorkerLaunch<'_>) -> Command {
     };
     cmd.arg("_capture-worker")
         // Resolved here, so the worker does what this press asked for.
-        .arg(if capture.inbox {
-            "--inbox"
-        } else {
-            "--no-inbox"
-        })
+        .args(capture.mode.worker_flag())
         .arg("--cwd")
         .arg(cwd)
         .arg("--pid-file")

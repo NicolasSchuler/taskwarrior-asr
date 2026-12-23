@@ -614,14 +614,20 @@ impl ModelUnavailable {
 }
 
 impl ModelUnavailable {
-    /// The short form of [`fmt::Display`] for a notification (the hotkey): the same first
-    /// sentence and the same words about where the capture is, without its path and options.
+    /// What a notification (the hotkey) says: first that the words are safe and what opens them,
+    /// then what happened. Never a path or an address.
     pub fn notice_body(&self) -> String {
+        let brief = self.error.brief();
         match &self.kept {
-            KeptWords::Saved(_) | KeptWords::StillQueued(_) => {
-                format!("{} {KEPT_FOR_RETRY}.", self.headline())
+            KeptWords::Saved(_) | KeptWords::StillQueued(_) | KeptWords::StillInInbox(_) => {
+                format!("Your words are kept: `taskvoice inbox` opens them. {brief}.")
             }
-            _ => self.to_string(),
+            KeptWords::Meeting(id) => format!(
+                "The transcript is saved: `taskvoice meeting reprocess {id}` tries again. {brief}."
+            ),
+            KeptWords::NotKept(_) => {
+                format!("Your words could NOT be kept: `taskvoice doctor` shows why. {brief}.")
+            }
         }
     }
 
@@ -928,7 +934,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hotkey_and_a_terminal_say_the_same_about_words_kept_for_retry() {
+    fn a_notification_says_first_where_the_words_are_and_names_no_path() {
         let failure = |kept| ModelUnavailable {
             error: LlmError::Unauthorized {
                 hint: "set KEY".into(),
@@ -936,18 +942,19 @@ mod tests {
             kept,
         };
         let saved = failure(KeptWords::Saved(PathBuf::from("/state/failed/a.txt")));
-        let terminal = saved.to_string();
-        let notice = saved.notice_body();
-        let shared = "The language model rejected the API key, so nothing was written to Taskwarrior. Your words are kept for `taskvoice retry`";
-        assert!(terminal.starts_with(shared), "{terminal}");
-        assert!(terminal.contains("/state/failed/a.txt"), "{terminal}");
-        assert_eq!(notice, format!("{shared}."));
-        let lost = failure(KeptWords::NotKept("disk full".into()));
-        assert_eq!(lost.notice_body(), lost.to_string());
-        assert!(
-            lost.notice_body()
-                .contains("could NOT be kept for retry (disk full)")
+        assert_eq!(
+            saved.notice_body(),
+            "Your words are kept: `taskvoice inbox` opens them. The language model rejected the API key."
         );
+        // The terminal has room for the file itself.
+        let terminal = saved.to_string();
+        assert!(terminal.contains("/state/failed/a.txt"), "{terminal}");
+        let lost = failure(KeptWords::NotKept("disk full at /state".into()));
+        assert_eq!(
+            lost.notice_body(),
+            "Your words could NOT be kept: `taskvoice doctor` shows why. The language model rejected the API key."
+        );
+        assert!(lost.to_string().contains("disk full at /state"), "{lost}");
     }
     use crate::context::ContextSource;
     use crate::domain::ItemKind;

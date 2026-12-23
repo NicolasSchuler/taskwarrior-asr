@@ -68,6 +68,7 @@ For [typed text only](connect-servers.md#text-only-setup), `[llm]` is all you ne
 | `llm.disable_thinking`, `llm.reasoning_effort` | Make a reasoning model answer directly when its replies are slow or unusable |
 | `llm.response_format` | Ask the server for JSON in the shape taskvoice expects. See [Reasoning models and JSON](connect-servers.md#reasoning-models-and-json) |
 | `asr.timeout_secs`, `llm.timeout_secs`, `meeting.llm_timeout_secs` | Give slow servers more time |
+| `meeting.my_name` | Your name as others say it. Tasks the summary gives to someone else then start as skipped in Review, and `--yes` leaves them out |
 | `meeting.asr_concurrency` | Send meeting chunks one at a time (`1`) to a server that cannot hold two requests, or more at once to a fast one. See [Live transcription and chunks](meetings.md#live-transcription-and-chunks) |
 | `meeting.speakers` | Ask the speech-to-text server to tell speakers apart in meetings (off by default). See [Speakers](meetings.md#speakers) |
 | `meeting.system_audio_device` | Take what the computer plays from another output (macOS) or a monitor input (Linux) when a meeting records it with `--system-audio`. See [Record what the computer plays](meetings.md#record-what-the-computer-plays) |
@@ -81,7 +82,7 @@ For [typed text only](connect-servers.md#text-only-setup), `[llm]` is all you ne
 | `behavior.annotate_transcript` | Stop adding the raw transcript to new tasks and findings from captures |
 | `behavior.notify` | Turn desktop notifications off |
 | `behavior.notify_task_text` | Show task descriptions in notifications, not only task numbers and counts. See [Notifications](privacy.md#notifications) |
-| `behavior.hotkey_inbox` | Queue hotkey captures in [the inbox](capture.md#review-captures-later-the-inbox) for Review instead of writing them to Taskwarrior. `toggle --inbox` / `--no-inbox` override it for one capture |
+| `behavior.hotkey_inbox` | Save nothing from the hotkey without a Review: whole captures wait in [the inbox](capture.md#review-captures-later-the-inbox). Off, only changes to existing tasks wait there. For one capture, `toggle --inbox` queues everything and `toggle --no-inbox` saves everything |
 | `behavior.on_event` | Run your own command when a recording starts or stops, when a capture is committed or fails, and when captures are queued in the inbox, for a status bar. Only in your config file. See [Show the recording in a status bar](integrations.md#show-the-recording-in-a-status-bar) |
 | `ui.plain` | Always run as with `--plain`: no animations or color, and Review as lines of text with prompts ([Plain mode](keys.md#plain-mode)). `init`, `config` and `trust` run before the file is read, so they still need `--plain` |
 | `behavior.remember_spellings` | Stop sending the spellings you [remembered](capture.md#remember-corrected-spellings) with `taskvoice spellings add`, without deleting them |
@@ -165,7 +166,7 @@ Some variables have special behavior or control paths.
 | --- | --- |
 | `TASKVOICE_VOCABULARY` | Comma-separated terms added to `vocabulary`. It does not replace the list, and terms already there (in any letter case) are skipped |
 | `TASKVOICE_ASR_API_KEY`, `TASKVOICE_LLM_API_KEY` | The key itself. It wins over `api_key_env` and `api_key`. See [API keys](#api-keys) |
-| `TASKVOICE_LLM_INSTRUCTIONS`, `TASKVOICE_LLM_EMBEDDING_MODEL`, `TASKVOICE_INBOX_TAG`, `TASKVOICE_MEETING_DIR` | An empty value clears the setting. For every other config-setting variable, plus `TASKVOICE_STATE_DIR` and `TASKVOICE_TASK_BIN`, an empty value counts as not set |
+| `TASKVOICE_LLM_INSTRUCTIONS`, `TASKVOICE_LLM_EMBEDDING_MODEL`, `TASKVOICE_INBOX_TAG`, `TASKVOICE_MEETING_DIR`, `TASKVOICE_MEETING_MY_NAME` | An empty value clears the setting. For every other config-setting variable, plus `TASKVOICE_STATE_DIR` and `TASKVOICE_TASK_BIN`, an empty value counts as not set |
 | `TASKVOICE_PLAIN` | The same as `ui.plain`, named like the `--plain` flag it makes permanent |
 | `TASKVOICE_CONFIG` | Path of the config file, the same as `--config`. An empty value is an error that names the variable (exit code 2): unset it to use the default file. Whitespace is treated as part of the path |
 | `TASKVOICE_STATE_DIR` | The state directory, where taskvoice keeps undo history, saved captures, meetings and logs. Default: `$XDG_STATE_HOME/taskvoice`, else `~/.local/state/taskvoice`. [Privacy and your data](privacy.md) lists what is inside |

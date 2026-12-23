@@ -23,7 +23,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::store::{FailedCaptureMeta, failed_dir, meta_path_for, new_failed_capture_path};
-use crate::domain::StructuredItem;
+use crate::domain::{LeftOut, StructuredItem};
 use crate::state::format::{NewerFormat, ReadError, from_json, to_json_pretty};
 use crate::state::write_private_file_atomic;
 
@@ -110,6 +110,9 @@ pub struct InboxPayload {
     /// the entry does first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<StructuredItem>>,
+    /// What else the model proposed and cannot be saved, shown when the entry is opened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
     /// The tasks `items` act on, as they were at capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<TargetState>,
@@ -295,6 +298,7 @@ mod tests {
 
     fn payload() -> InboxPayload {
         InboxPayload {
+            left_out: Vec::new(),
             source: InboxSource::Hotkey,
             transcript: "mark the ablation done".into(),
             items: Some(vec![StructuredItem {

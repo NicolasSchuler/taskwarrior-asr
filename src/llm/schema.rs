@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use super::prompt::DELETE_REQUEST;
 use crate::config::ResponseFormat;
 use crate::domain::ItemKind;
 
@@ -105,7 +106,8 @@ impl ReplyShape {
 }
 
 /// Each kind's prompt name, followed by its serialized name where that differs (`done`,
-/// `complete`): the names a reply may use without relying on the validator's looser aliases.
+/// `complete`): the names a reply may use without relying on the validator's looser aliases. Last
+/// the request to delete, which the validator leaves out.
 fn kind_names() -> Vec<&'static str> {
     ItemKind::ALL
         .into_iter()
@@ -113,6 +115,7 @@ fn kind_names() -> Vec<&'static str> {
             let prompt = kind.prompt_name();
             std::iter::once(prompt).chain((kind.as_str() != prompt).then_some(kind.as_str()))
         })
+        .chain([DELETE_REQUEST])
         .collect()
 }
 
@@ -188,11 +191,12 @@ mod tests {
     /// The kind names sent to the model are built from `ItemKind`; for today's kinds they are
     /// exactly the list the schema spelled out by hand before.
     #[test]
-    fn the_kind_enum_is_unchanged() {
+    fn the_kind_enum_lists_every_kind_and_the_delete_request() {
         assert_eq!(
             item_schema()["properties"]["kind"]["enum"],
             json!([
-                "todo", "finding", "done", "complete", "update", "annotate", "start", "stop"
+                "todo", "finding", "done", "complete", "update", "annotate", "start", "stop",
+                "delete"
             ])
         );
     }

@@ -5,8 +5,9 @@
 
 use super::cards::{ReviewCard, canonical};
 use super::fields::{field_hint, field_input};
+use super::owners::skip_others;
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
-use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
+use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts, left_out_lines};
 use crate::capture_commit::CaptureReview;
 use crate::domain::{CommitOptions, ItemKind, StructuredItem};
 use crate::planning::plan_batch;
@@ -60,6 +61,12 @@ pub(super) fn confirm_plain_commit(
         eprintln!("Clipboard: {}", sanitize_display_text(clipboard));
     }
     let mut cards = ReviewCard::deal(items, &[], request.open_tasks, request.recent_findings);
+    if skip_others(&mut cards, request.extras.my_name) {
+        eprintln!("Tasks for other people start skipped: answer e to bring one back.");
+    }
+    for line in left_out_lines(request.extras.left_out) {
+        eprintln!("{}", wrap_for_stderr(&sanitize_display_text(&line), 2));
+    }
     loop {
         let opts = effective_review_commit_opts(
             request.commit_opts,

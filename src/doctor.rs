@@ -1087,8 +1087,8 @@ fn llm_failure(e: &LlmError, cfg: &LlmConfig) -> Verdict {
             let (text, command) = connect_fix(SECTION, *failure);
             verdict.fix(text, command)
         }
-        // Doctor's probe is never streamed.
-        LlmError::Interrupted { .. } => verdict,
+        // Doctor's probe is never streamed and proposes no items.
+        LlmError::Interrupted { .. } | LlmError::NothingToSave => verdict,
         LlmError::InvalidSchema(_) => verdict.fix(
             format!(
                 "the server answered, but model `{}` did not return the requested JSON object; taskvoice needs a model that follows JSON instructions — try another `llm.model`",

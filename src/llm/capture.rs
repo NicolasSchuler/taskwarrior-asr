@@ -6,7 +6,7 @@ use crate::http::ConnectFailure;
 use super::prompt::{STATIC_STRUCTURING_SYSTEM_PROMPT, capture_prompt};
 use super::schema::ReplyShape;
 use super::transport::{ChatPrompt, RequestStats};
-use super::validation::{parse_and_validate_items_allowing_empty, parse_and_validate_items_opt};
+use super::validation::{Validated, parse_and_validate_items_opt};
 use super::{LlmClient, LlmError, StructureOutcome, WorkspaceSnapshot};
 
 /// Sampling temperature of the first structuring request.
@@ -48,48 +48,68 @@ impl LlmClient {
                 temperature: STRUCTURING_TEMPERATURE,
                 shape: Some(ReplyShape::Capture),
             },
-            |reply| {
-                if allow_empty {
-                    parse_and_validate_items_allowing_empty(
-                        reply,
-                        &ctx.default_due_time,
-                        Some(&prompt.targets),
-                    )
-                } else {
-                    parse_and_validate_items_opt(
-                        reply,
-                        &ctx.default_due_time,
-                        Some(&prompt.targets),
-                    )
-                }
-            },
+            |reply, attempt| parse_and_validate_items_opt(
+                reply,
+                &ctx.default_due_time,
+                Some(&prompt.targets),
+                attempt,
+            ),
             |err| format!(
                 "Your previous JSON output failed validation: {err}\n\
                  Return ONLY a valid JSON object `{{\"items\": [...]}}` matching the schema with valid ISO dates (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS or null) and targets ONLY from workspace.open_tasks."
             ),
             &mut stats
         ).await;
+        let fallback = |left_out, warning, error| StructureOutcome::Fallback {
+            items: vec![fallback_item(transcript, ctx.active_project.clone())],
+            left_out,
+            warning,
+            usage: stats.usage.clone(),
+            error,
+        };
         match reply {
-            Ok(items) => StructureOutcome::Structured {
-                items,
-                repaired: stats.repaired,
-                usage: stats.usage,
-            },
-            Err(err) => StructureOutcome::Fallback {
-                items: vec![fallback_item(transcript, ctx.active_project.clone())],
-                warning: format!("LLM structuring failed ({err}). Kept raw transcript as a todo."),
-                usage: stats.usage,
-                error: err,
-            },
+            Ok(Validated { items, left_out }) if allow_empty || !items.is_empty() => {
+                StructureOutcome::Structured {
+                    items,
+                    left_out,
+                    repaired: stats.repaired,
+                    usage: stats.usage,
+                }
+            }
+            Ok(Validated { left_out, .. }) => fallback(
+                left_out,
+                "No task or finding in these words. Kept them as one task.".to_string(),
+                LlmError::NothingToSave,
+            ),
+            Err(err) => fallback(
+                Vec::new(),
+                format!("LLM structuring failed ({err}). Kept raw transcript as a todo."),
+                err,
+            ),
         }
     }
 }
 
 impl LlmError {
-    /// What went wrong with the LLM, in one short line for people (it fits Review's warning line
-    /// on an 80-column terminal with a suffix): no URL path, key or provider text. The full error
-    /// stays available for `--json` and `caused by:`.
+    /// [`Self::brief`] for the terminal, where an unreachable server is named by its host.
     pub fn summary(&self) -> String {
+        match self {
+            Self::ConnectionFailed {
+                failure: ConnectFailure::InvalidAddress,
+                ..
+            } => self.brief(),
+            Self::ConnectionFailed { url, .. } => {
+                let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+                format!("{} ({host})", self.brief())
+            }
+            _ => self.brief(),
+        }
+    }
+
+    /// What went wrong with the language model, in one short line for people (it fits Review's
+    /// warning line on an 80-column terminal with a suffix) and for notifications: no address,
+    /// key or server text. The full error stays available for `--json` and `caused by:`.
+    pub fn brief(&self) -> String {
         match self {
             Self::Unauthorized { .. } => "The language model rejected the API key".into(),
             Self::NotFound { model, .. } => format!("The server has no language model `{model}`"),
@@ -100,10 +120,7 @@ impl LlmError {
                 failure: ConnectFailure::InvalidAddress,
                 ..
             } => "`llm.base_url` is not an http:// or https:// address".into(),
-            Self::ConnectionFailed { url, .. } => {
-                let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-                format!("The language model is not reachable ({host})")
-            }
+            Self::ConnectionFailed { .. } => "The language model is not reachable".into(),
             Self::HttpStatus { status, .. } => {
                 format!("The language model's server had an error (HTTP {status})")
             }
@@ -111,6 +128,7 @@ impl LlmError {
                 "The language model stopped before its answer was complete".into()
             }
             Self::InvalidSchema(_) => "The language model's reply could not be used".into(),
+            Self::NothingToSave => "No task or finding in these words".into(),
         }
     }
 }

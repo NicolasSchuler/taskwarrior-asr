@@ -97,8 +97,9 @@ notify = true
 # Show task descriptions (and Taskwarrior's reason for a refused change) in notifications. Off,
 # they show kinds, task numbers and counts only, so no task text reaches the notification history.
 notify_task_text = false
-# Queue hotkey captures in the inbox (`taskvoice inbox`) for Review instead of writing them to
-# Taskwarrior. `toggle --inbox` / `--no-inbox` override it for one capture.
+# Save nothing from the hotkey without a Review: whole captures wait in `taskvoice inbox`. Off, new
+# tasks and findings are saved at once and only changes to existing tasks wait there. For one
+# capture, `toggle --inbox` queues everything and `toggle --no-inbox` saves everything.
 hotkey_inbox = false
 # A command run on capture events, for a status bar (SketchyBar, Waybar) or a phone push: the
 # program and its arguments, without a shell, never waited for. It gets TASKVOICE_EVENT
@@ -140,6 +141,9 @@ llm_timeout_secs = 180
 # Audio chunks at the speech-to-text server at once for a --file, a reprocess and the chunks left
 # when a recording stops (1 = one after the other; at most 8; asr.command runs one at a time).
 asr_concurrency = 2
+# Your name as others say it. Tasks the summary gives to someone else (`[Ben] Check the split`)
+# then start as skipped in Review, and `--yes` leaves them out. Unset proposes them all alike.
+# my_name = "Ana"
 # Ask the speech-to-text server to tell speakers apart: "off", "diarized_json" (OpenAI style, sent
 # without the vocabulary hint) or "diarize" (Mistral style, sent without language or prompt hints).
 # Speaker labels a server returns unasked are kept either way. `meeting --speakers` and

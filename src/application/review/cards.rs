@@ -29,8 +29,7 @@ pub(in crate::application) fn related_hint_candidates<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelatedTask {
     pub(crate) uuid: String,
-    pub(crate) id: Option<u64>,
-    pub(crate) description: String,
+    pub(crate) task: ReviewTargetInfo,
     /// An open task, which a new item can be merged into; a logged finding cannot.
     pub(crate) open: bool,
 }
@@ -39,15 +38,15 @@ impl RelatedTask {
     fn of(task: &TwTask) -> Self {
         Self {
             uuid: task.uuid.clone(),
-            id: task.id.filter(|&id| id > 0),
-            description: task.description.clone(),
+            task: ReviewTargetInfo::of(task),
             open: task.status != "completed",
         }
     }
 
     /// `#12`, or `the matching task` without a working ID.
     pub(crate) fn label(&self) -> String {
-        self.id
+        self.task
+            .id
             .map_or_else(|| "the matching task".to_string(), |id| format!("#{id}"))
     }
 
@@ -55,12 +54,12 @@ impl RelatedTask {
     pub(crate) fn hint(&self) -> String {
         let prefix = if !self.open {
             "logged finding".to_string()
-        } else if let Some(id) = self.id {
+        } else if let Some(id) = self.task.id {
             format!("open #{id}")
         } else {
             "open task".to_string()
         };
-        let snippet = sanitize_display_text(&self.description);
+        let snippet = sanitize_display_text(&self.task.description);
         let short = if snippet.chars().count() > 54 {
             format!("{}…", snippet.chars().take(54).collect::<String>())
         } else {
@@ -249,10 +248,7 @@ impl ReviewCard {
             }
         };
         self.merge = self.merge.next();
-        let target = || ReviewTargetInfo {
-            id: related.id,
-            description: related.description.clone(),
-        };
+        let target = || related.task.clone();
         let pinned = Some(related.uuid.clone());
         match self.merge {
             Merge::Separate => {

@@ -1557,8 +1557,12 @@ fn processing_names_the_key_that_stops_it_and_asks_before_losing_a_recording() {
 fn a_failed_sorting_keeps_every_answer_in_view_at_any_width() {
     let words = UnstructuredWords {
         transcript: "remind me to send the plots to Ana before the meeting on Friday morning",
-        summary: "The language model is not reachable (127.0.0.1:8080)",
-        fix: "Start the language model on this computer. `taskvoice doctor` shows what is missing.",
+        problem: "The language model is not reachable (127.0.0.1:8080). Your words are kept.",
+        details: &[
+            "Start the language model on this computer. `taskvoice doctor` shows what is missing."
+                .to_string(),
+        ],
+        can_ask_again: true,
         input: CaptureInput::Microphone,
     };
     for width in [30, 40, 60, 80, 120] {
@@ -1855,10 +1859,7 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
 
     let state = ReviewViewState::new(false, false);
     // What application::workspace::resolve_review_targets finds for these items.
-    let info = |task: &TwTask| ReviewTargetInfo {
-        id: task.id,
-        description: task.description.clone(),
-    };
+    let info = ReviewTargetInfo::of;
     let targets = [
         Some(info(&open_tasks[0])),
         Some(info(&open_tasks[0])),

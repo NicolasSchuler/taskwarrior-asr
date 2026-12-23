@@ -365,7 +365,7 @@ pub fn summarize_committed_items(
 }
 
 /// Title and one-line body for a capture whose commit failed: what was saved (as in
-/// [`summarize_committed_items`]), what was not and whether `taskvoice retry` has it, then why.
+/// [`summarize_committed_items`]), what was not and whether `taskvoice inbox` has it, then why.
 ///
 /// Taskwarrior's reason can name the task it refused to change, so it is shown only with
 /// `task_text`, and even then `transcript` (the words the capture came from) is cut out of it: a
@@ -394,15 +394,17 @@ pub fn summarize_commit_failure(
         parts.push("1 write may have happened: check Taskwarrior before repeating it".to_string());
     }
     if unsaved > 0 {
-        let rest = if failure.saved_path().is_some() {
-            "kept for `taskvoice retry`"
+        parts.push(if failure.saved_path().is_some() {
+            format!(
+                "{} in `taskvoice inbox`",
+                crate::text::count_noun(unsaved, "item waits", "items wait")
+            )
         } else {
-            "could NOT be kept for retry"
-        };
-        parts.push(format!(
-            "not saved: {}, {rest}",
-            crate::text::count_noun(unsaved, "item", "items")
-        ));
+            format!(
+                "{} could NOT be kept",
+                crate::text::count_noun(unsaved, "item", "items")
+            )
+        });
     }
     if task_text {
         let reason = transcript.map_or_else(
@@ -413,7 +415,7 @@ pub fn summarize_commit_failure(
             parts.push(reason);
         }
     } else {
-        parts.push("Taskwarrior refused a change; `taskvoice retry` shows why".to_string());
+        parts.push("Taskwarrior refused a change".to_string());
     }
     (title, parts.join(" · "))
 }
@@ -459,8 +461,8 @@ pub fn error_notification_body(err: &anyhow::Error) -> String {
 
 /// What a notification may say about `cause`, for the error types checked to carry nothing
 /// private; `None` for every other type. Each type is matched variant by variant with no
-/// catch-all, so a new variant must be checked too: a server address (already reduced to its
-/// origin), status, model, program name or config path may appear, but never a provider's body,
+/// catch-all (the servers' errors in their own `brief`), so a new variant must be checked too: a
+/// status, model, program name or config file name may appear, but never an address, a provider's body,
 /// a library's message, task text, a transcript or anything the user typed. Add an error type
 /// only on purpose, after checking each of its variants the same way: an error type that is not
 /// listed here is never quoted.
@@ -471,53 +473,10 @@ fn describe_error(cause: &(dyn std::error::Error + 'static)) -> Option<String> {
     use crate::llm::LlmError;
 
     if let Some(err) = cause.downcast_ref::<AsrError>() {
-        return Some(match err {
-            AsrError::Unauthorized { .. } => {
-                "the ASR server refused the API key (HTTP 401/403)".to_string()
-            }
-            AsrError::NotFound { url, model } => {
-                format!("ASR endpoint or model `{model}` not found at `{url}`")
-            }
-            AsrError::Timeout {
-                url, timeout_secs, ..
-            } => format!("ASR request timed out after {timeout_secs}s against `{url}`"),
-            AsrError::ConnectionFailed { url, .. } => {
-                format!("could not connect to ASR server at `{url}`")
-            }
-            AsrError::HttpStatus { status, url, .. } => {
-                format!("ASR server returned HTTP {status} from `{url}`")
-            }
-            AsrError::EmptyTranscript => "ASR returned an empty transcript".to_string(),
-            AsrError::InvalidResponse(_) => {
-                "the ASR server's reply was not a transcript".to_string()
-            }
-            AsrError::Command { program, .. } => {
-                format!("speech-to-text command `{program}` failed")
-            }
-        });
+        return Some(err.brief());
     }
     if let Some(err) = cause.downcast_ref::<LlmError>() {
-        return Some(match err {
-            LlmError::Unauthorized { .. } => {
-                "the LLM server refused the API key (HTTP 401/403)".to_string()
-            }
-            LlmError::NotFound { url, model } => {
-                format!("LLM endpoint or model `{model}` not found at `{url}`")
-            }
-            LlmError::Timeout { url, timeout_secs } => {
-                format!("LLM request timed out after {timeout_secs}s against `{url}`")
-            }
-            LlmError::ConnectionFailed { url, .. } => {
-                format!("could not connect to LLM server at `{url}`")
-            }
-            LlmError::HttpStatus { status, url, .. } => {
-                format!("LLM server returned HTTP {status} from `{url}`")
-            }
-            LlmError::Interrupted { url } => {
-                format!("the LLM server at `{url}` stopped before the answer was complete")
-            }
-            LlmError::InvalidSchema(_) => "the LLM's answer could not be used".to_string(),
-        });
+        return Some(err.brief());
     }
     if let Some(err) = cause.downcast_ref::<AudioError>() {
         return Some(
@@ -554,16 +513,16 @@ fn describe_error(cause: &(dyn std::error::Error + 'static)) -> Option<String> {
         return Some(match err {
             ConfigError::NoHomeDir => "could not determine user home directory".to_string(),
             ConfigError::ReadFailed { path, .. } => {
-                format!("failed to read config file {}", path.display())
+                format!("could not read the settings file {}", file_name(path))
             }
             ConfigError::ParseFailed { path, .. } => {
-                format!("failed to parse config file {}", path.display())
+                format!("could not parse the settings file {}", file_name(path))
             }
             ConfigError::WriteFailed { path, .. } => {
-                format!("failed to write config file {}", path.display())
+                format!("could not write the settings file {}", file_name(path))
             }
             ConfigError::InvalidValue { key, path, .. } => {
-                format!("invalid `{key}` in {}", path.display())
+                format!("invalid `{key}` in {}", file_name(path))
             }
         });
     }
@@ -573,6 +532,13 @@ fn describe_error(cause: &(dyn std::error::Error + 'static)) -> Option<String> {
         );
     }
     None
+}
+
+/// The last part of `path`, for a notification.
+fn file_name(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
 }
 
 /// `text` with every copy of `words` (as given, or with its whitespace collapsed the way a
@@ -823,6 +789,7 @@ mod tests {
             .into(),
             LlmError::Interrupted { url: url() }.into(),
             LlmError::InvalidSchema(PRIVATE.into()).into(),
+            LlmError::NothingToSave.into(),
             AudioError::NoInputDevice.into(),
             AudioError::DeviceNotFound {
                 name: PRIVATE.into(),
@@ -876,12 +843,11 @@ mod tests {
             assert!(!body.contains("Marta"), "{err}: {body}");
         }
         let described: Vec<String> = errors.iter().map(error_notification_body).collect();
-        assert!(
-            described
-                .iter()
-                .any(|b| b.contains("http://asr.example:8081"))
-        );
-        assert!(described.iter().any(|b| b.contains("/cfg/config.toml")));
+        // What to look at is named, but no address and no path.
+        for body in &described {
+            assert!(!body.contains("://") && !body.contains("/cfg"), "{body}");
+        }
+        assert!(described.iter().any(|b| b.contains("config.toml")));
     }
 
     /// The event command gets the event, project, count and source, and is never waited for.

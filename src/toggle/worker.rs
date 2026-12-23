@@ -233,7 +233,7 @@ pub(super) async fn run_capture_worker_with(
     let device_name = capture.device_name.clone();
     metrics.ms.mic_open = Some(mic_t0.elapsed().as_millis() as u64);
     // Connections to both servers open while the user speaks; a client that cannot be built is
-    // reported after the recording, which is kept for `taskvoice retry`.
+    // reported after the recording, which is kept for `taskvoice inbox`.
     let providers = Providers::new(cfg).ok();
     let warming = providers
         .as_ref()
@@ -292,7 +292,7 @@ pub(super) async fn run_capture_worker_with(
         tw: &tw,
         device_name: &device_name,
         allow_fallback: capture_flags.allow_fallback,
-        inbox: capture_flags.inbox,
+        mode: capture_flags.mode,
     };
     let clients = WorkerProviders { providers, warming };
     let (notice, result) = process_worker_capture(job, clients, audio, metrics, &mut log).await;

@@ -3152,3 +3152,188 @@ fn try_ends_on_ctrl_c_or_a_closed_terminal_without_leaving_its_practice_folder()
     assert_eq!(practice_folders(temp.path()), 0);
     assert_eq!(env.export(), before);
 }
+
+/// A language model that answers every request with `reply`, and an environment that uses it.
+async fn env_with_model_reply(reply: &str) -> (IsolatedEnv, wiremock::MockServer) {
+    let llm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(support::chat_reply(reply)),
+        )
+        .mount(&llm)
+        .await;
+    let env = IsolatedEnv::new(
+        &support::net::unreachable_url(),
+        &format!("{}/v1", llm.uri()),
+    );
+    (env, llm)
+}
+
+/// Words without a task are no failure of the model: the question says so, offers no "keep for
+/// later" (asking again would give the same answer) and explains a request that cannot be done.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_without_a_task_are_not_shown_as_an_error() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _llm) = env_with_model_reply(r#"{"items":[]}"#).await;
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(env.cmd().args(["text", "thank you very much"]));
+        let asked = words_on(&term.wait_until("[Enter]"));
+        assert!(
+            asked.contains("No task or finding in these words."),
+            "{asked}"
+        );
+        for useless in ["[r]", "[s]", "doctor"] {
+            assert!(!asked.contains(useless), "{useless}: {asked}");
+        }
+        term.master().write_all(b"\x1b").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    assert!(env.export().is_empty() && env.failed_captures().is_empty());
+
+    let (env, _llm) = env_with_model_reply(
+        r#"{"items":[{"kind":"delete","description":"delete the room task"}]}"#,
+    )
+    .await;
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(env.cmd().args(["text", "delete the room task"]));
+        let asked = words_on(&term.wait_until("[Enter]"));
+        assert!(
+            asked.contains("taskvoice does not delete by voice. Press x in `taskvoice today`."),
+            "{asked}"
+        );
+        term.master().write_all(b"\x1b").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    assert!(env.export().is_empty());
+}
+
+/// Review says what was left out, and an edit shows the task's old value beside the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_names_what_was_left_out_and_shows_an_edits_old_value() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _llm) = env_with_model_reply(
+        r#"{"items":[
+            {"kind":"update","target":"1","priority":"H"},
+            {"kind":"done","target":"99","description":"close the ticket"}
+        ]}"#,
+    )
+    .await;
+    env.task(&[
+        "add",
+        "project:paper.ablation",
+        "priority:L",
+        "Book the room",
+    ]);
+    tokio::task::block_in_place(|| {
+        for plain in [false, true] {
+            let mut cmd = env.cmd();
+            cmd.args(["text", "raise the room"]);
+            if plain {
+                cmd.arg("--plain");
+            }
+            let mut term = Terminal::launch(&mut cmd);
+            let review = words_on(&term.wait_until(if plain { "[Y/n/e]" } else { "[Enter]" }));
+            assert!(review.contains("P:L → H"), "{review}");
+            assert!(
+                review.contains("“close the ticket”: no open task matches."),
+                "{review}"
+            );
+            if plain {
+                term.master().write_all(b"n\n").unwrap();
+            } else {
+                term.master().write_all(b"\x1b").unwrap();
+                term.wait_until("[y] yes");
+                term.master().write_all(b"y").unwrap();
+            }
+            assert!(term.wait_exit().success());
+        }
+    });
+    assert_eq!(env.export()[0]["priority"], "L");
+}
+
+/// With `meeting.my_name`, tasks for other people begin skipped, Space brings one back, and
+/// `--yes` leaves them out and names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_peoples_meeting_tasks_begin_skipped() {
+    if !task_installed() {
+        return;
+    }
+    let (env, _llm) = env_with_model_reply(
+        r#"{"title":"Sync","summary":"We split the work.","items":[
+            {"kind":"todo","description":"[Ana] Send the draft"},
+            {"kind":"todo","description":"[Ben] Check the split"}
+        ]}"#,
+    )
+    .await;
+    write(
+        env.repo.join("notes.txt"),
+        "Ana sends the draft, Ben checks.",
+    )
+    .unwrap();
+    let args = ["meeting", "--transcript", "notes.txt"];
+    let meeting = || {
+        let mut cmd = env.cmd();
+        cmd.env("TASKVOICE_MEETING_MY_NAME", "Ana").args(args);
+        cmd
+    };
+    let saved = || {
+        let mut saved: Vec<String> = env
+            .export()
+            .iter()
+            .map(|task| task["description"].as_str().unwrap().to_string())
+            .collect();
+        saved.sort();
+        saved
+    };
+    tokio::task::block_in_place(|| {
+        let mut term = Terminal::launch(&mut meeting());
+        let review = words_on(&term.wait_until("[Esc] leave"));
+        assert!(review.contains("save 1 of 2"), "{review}");
+        term.master().write_all(b"\r").unwrap();
+        assert!(term.wait_exit().success());
+    });
+    assert_eq!(saved(), ["[Ana] Send the draft"]);
+
+    let out = meeting().arg("--yes").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Left out, for someone else: [Ben] Check the split"),
+        "{stderr}"
+    );
+    assert_eq!(saved(), ["[Ana] Send the draft", "[Ana] Send the draft"]);
+
+    // Without a name every task is proposed alike.
+    let out = env.cmd().args(args).arg("--yes").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(saved().len(), 4);
+}
+
+/// Opening an inbox entry repeats what was left out when it was queued. Entries written before
+/// that field existed still open.
+#[test]
+fn an_inbox_entry_says_what_was_left_out() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    queue_in_inbox(
+        &env,
+        "20261222-091500-000-aaaaaa",
+        r#""source": "hotkey", "transcript": "delete the room task",
+        "items": [{"kind": "todo", "description": "delete the room task"}],
+        "left_out": [{"words": "delete the room task", "reason": "delete_unsupported"}]"#,
+    );
+    let mut term = Terminal::launch(env.cmd().args(["--plain", "--no-notify", "inbox"]));
+    let frame = words_on(&term.wait_until("[Y/n/e]"));
+    assert!(
+        frame.contains("taskvoice does not delete by voice. Press x in `taskvoice today`."),
+        "{frame}"
+    );
+    term.master().write_all(b"n\n").unwrap();
+    assert!(term.wait_exit().success());
+}

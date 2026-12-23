@@ -8,7 +8,7 @@ use crate::domain::{CommitOptions, StructuredItem};
 
 /// One item as a line of text: `TASK  Send the plots  proj:paper  due:Fri Dec 25 · in 3d  P:H`,
 /// or for a change to an existing task `DONE  #5 Prepare figures  note: ran it again`. Fields that
-/// changed in Review read `old → new` against `original`.
+/// changed in Review read `old → new` against `original`, and an edit's against the task.
 pub fn plain_item_line(
     item: &StructuredItem,
     target: Option<&ReviewTargetInfo>,
@@ -25,7 +25,7 @@ pub fn plain_item_line(
     });
     parts.extend(detail);
     parts.extend(
-        metadata_pills(item, original, opts, now)
+        metadata_pills(item, target, original, opts, now)
             .into_iter()
             .map(|(text, _)| text),
     );

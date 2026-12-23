@@ -7,7 +7,8 @@ use super::commit::{
     keep_unstructured_capture,
 };
 use super::review::{
-    Fallback, ReviewDecision, ReviewExtras, ReviewRequest, review_items_interactive,
+    Fallback, ReviewDecision, ReviewExtras, ReviewRequest, left_out_lines, print_left_out,
+    review_items_interactive,
 };
 use super::workspace::{PrefetchedWorkspace, spawn_workspace_prefetch_at};
 use super::{
@@ -25,7 +26,7 @@ use crate::capture_commit::CaptureReview;
 use crate::cli::TextArgs;
 use crate::config::Config;
 use crate::context::{ResolvedContext, merge_instructions, resolve_context};
-use crate::domain::CommitOptions;
+use crate::domain::{CommitOptions, LeftOut};
 use crate::in_flight::InFlightCapture;
 use crate::llm::{LlmClient, LlmError, StructureOutcome};
 use crate::notify::{self, EventKind, emit_event, send_notification};
@@ -138,7 +139,7 @@ pub struct VoiceNotSetUp;
 /// `asr.command` is set, and nothing accepts a connection at the built-in local address: such a
 /// recording could only fail ([`VoiceNotSetUp`]). The same goes for an address nothing can be
 /// sent to. Any other server someone set up is not checked here, since a recording it cannot take
-/// waits for `taskvoice retry`.
+/// waits for `taskvoice inbox`.
 pub(crate) fn check_speech_to_text_is_set_up(
     cfg: &Config,
     asr_configured: bool,
@@ -1296,7 +1297,7 @@ enum StructureStep {
     /// Review (or `--yes`) decided; the warnings shown so far, for `--json`.
     Reviewed(ReviewDecision, Vec<String>),
     /// Unattended (`--yes` without `--allow-fallback`), and the model could not structure the
-    /// words: keep them for `taskvoice retry`.
+    /// words: keep them for `taskvoice inbox`.
     ModelUnavailable(LlmError),
 }
 
@@ -1413,22 +1414,32 @@ async fn run_structure_and_review(
         drop(fut);
         answers_ms += llm_t0.elapsed().as_millis() as u64;
         metrics.ms.llm = Some(answers_ms);
-        let error = match &outcome {
-            StructureOutcome::Fallback { error, .. }
-                if !allow_fallback && !mode.dry_run && !mode.yes =>
-            {
-                error
-            }
+        let (error, left_out) = match &outcome {
+            StructureOutcome::Fallback {
+                error, left_out, ..
+            } if !allow_fallback && !mode.dry_run && !mode.yes => (error, left_out),
             _ => break outcome,
         };
         let setup = Setup {
             not_set_up: !llm_set_up,
             llm: Some(&cfg.llm),
         };
+        let nothing_to_save = matches!(error, LlmError::NothingToSave);
+        let problem = if nothing_to_save {
+            format!("{}.", error.summary())
+        } else {
+            format!("{}. Your words are kept.", error.summary())
+        };
+        let details: Vec<String> = if left_out.is_empty() {
+            vec![llm_advice(error, setup)]
+        } else {
+            left_out.iter().map(LeftOut::line).collect()
+        };
         let words = UnstructuredWords {
             transcript,
-            summary: &error.summary(),
-            fix: &llm_advice(error, setup),
+            problem: &problem,
+            details: &details,
+            can_ask_again: !nothing_to_save,
             input,
         };
         match ask_about_unstructured_words(renderer, &words, repo_badge.as_deref(), mode, ui)? {
@@ -1463,19 +1474,21 @@ async fn run_structure_and_review(
 
     // A fallback keeps the detailed warning for `--json` and shows one line to people.
     let mut fallback = None;
-    let (items, llm_warning, llm_notice) = match outcome {
+    let (items, left_out, llm_warning, llm_notice) = match outcome {
         StructureOutcome::Structured {
             items,
+            left_out,
             repaired,
             usage,
         } => {
             metrics.llm_repaired = repaired;
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;
-            (items, None, None)
+            (items, left_out, None, None)
         }
         StructureOutcome::Fallback {
             items,
+            left_out,
             warning,
             usage,
             error,
@@ -1484,14 +1497,20 @@ async fn run_structure_and_review(
             metrics.prompt_tokens = usage.prompt_tokens;
             metrics.completion_tokens = usage.completion_tokens;
             if mode.dry_run && !allow_fallback {
-                return Err(error.into());
+                let reasons = left_out_lines(&left_out).join(" ");
+                let error = anyhow::Error::new(error);
+                return Err(match reasons.is_empty() {
+                    true => error,
+                    false => error.context(reasons),
+                });
             }
             if mode.yes && !allow_fallback {
+                print_left_out(renderer, guard, left_out_lines(&left_out), ui)?;
                 return Ok(StructureStep::ModelUnavailable(error));
             }
             let notice = fallback_notice(&error, mode, ui);
             fallback = Some(error);
-            (items, Some(warning), Some(notice))
+            (items, left_out, Some(warning), Some(notice))
         }
     };
 
@@ -1509,6 +1528,7 @@ async fn run_structure_and_review(
     let capture_warnings: Vec<String> = [prior_warning, workspace_warning, llm_warning]
         .into_iter()
         .flatten()
+        .chain(left_out_lines(&left_out))
         .collect();
 
     let preview_review = if llm_fell_back {
@@ -1544,6 +1564,7 @@ async fn run_structure_and_review(
                 from_file: input == CaptureInput::File,
                 clipboard,
                 leaving: source.leaving(),
+                left_out: &left_out,
                 ..ReviewExtras::default()
             },
         },
@@ -1561,7 +1582,7 @@ enum UnstructuredChoice {
     TryAgain,
     /// Go on to Review with the words as one task (Enter).
     ReviewAsOneTask,
-    /// Keep the transcript for `taskvoice retry`, which starts again at structuring (s). Also
+    /// Keep the transcript for `taskvoice inbox`, which starts again at structuring (s). Also
     /// what a closed terminal or a stop signal chooses, so the words are never lost.
     SaveForLater,
     /// Drop the words (Esc or q).
@@ -1579,10 +1600,15 @@ fn ask_about_unstructured_words(
 ) -> anyhow::Result<UnstructuredChoice> {
     if mode.plain || !ui.is_tty {
         let _ = renderer.clear();
-        let problem = format!("{}. Your words are kept. {}", words.summary, words.fix);
-        eprintln!("{}", wrap_for_stderr(&problem, 0));
+        let problem = format!("{} {}", words.problem, words.details.join(" "));
+        eprintln!("{}", wrap_for_stderr(&sanitize_display_text(&problem), 0));
         eprint!(
-            "[r] try again, [Enter] review them as one task, [s] keep them for later, [d] discard: "
+            "{}",
+            match words.can_ask_again {
+                true =>
+                    "[r] try again, [Enter] review them as one task, [s] keep them for later, [d] discard: ",
+                false => "[Enter] review them as one task, [d] discard: ",
+            }
         );
         let _ = io::Write::flush(&mut io::stderr());
         let Ok(line) = read_prompt_line() else {
@@ -1633,9 +1659,13 @@ fn ask_about_unstructured_words(
                     continue;
                 }
                 match key.code {
-                    KeyCode::Char('r' | 'R') => return Ok(UnstructuredChoice::TryAgain),
+                    KeyCode::Char('r' | 'R') if words.can_ask_again => {
+                        return Ok(UnstructuredChoice::TryAgain);
+                    }
                     KeyCode::Enter => return Ok(UnstructuredChoice::ReviewAsOneTask),
-                    KeyCode::Char('s' | 'S') => return Ok(UnstructuredChoice::SaveForLater),
+                    KeyCode::Char('s' | 'S') if words.can_ask_again => {
+                        return Ok(UnstructuredChoice::SaveForLater);
+                    }
                     _ if is_discard_key(&key) => return Ok(UnstructuredChoice::Discard),
                     _ => {}
                 }

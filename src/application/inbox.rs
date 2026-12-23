@@ -18,12 +18,13 @@ use serde_json::json;
 use super::capture::run_text_string_flow;
 use super::commit::CaptureSource;
 use super::retry::{prepare_retry, retry_scope, run_saved_items_flow};
+use super::review::left_out_lines;
 use super::workspace::pin_resolvable_targets;
 use super::{CaptureOutput, CaptureRequest, FlowOutcome};
 use crate::capture_commit::CaptureOrigin;
 use crate::cli::InboxArgs;
 use crate::config::shell_arg;
-use crate::domain::{StructuredItem, TwTask};
+use crate::domain::{LeftOut, StructuredItem, TwTask};
 use crate::recovery::inbox::{
     InboxPayload, InboxSource, SOURCE_NOTE, TargetState, entry_name, list_entries, read_entry,
     save_entry, stage_entry,
@@ -46,6 +47,8 @@ pub(crate) struct QueueRequest<'a> {
     /// What the model proposed; `None` when it could not structure the words (or was not asked),
     /// so opening the entry structures them first.
     pub(crate) items: Option<Vec<StructuredItem>>,
+    /// What else it proposed and cannot be saved, shown when the entry is opened.
+    pub(crate) left_out: Vec<LeftOut>,
     /// The open tasks the proposals were made against: their targets are pinned to UUIDs and
     /// their state noted, so opening the entry can say what changed since.
     pub(crate) open_tasks: &'a [TwTask],
@@ -81,6 +84,7 @@ impl QueueRequest<'_> {
             source: self.source,
             transcript: self.transcript.to_string(),
             items,
+            left_out: self.left_out,
             targets,
             source_file: self.source_file,
         };
@@ -175,7 +179,10 @@ pub(crate) async fn run_inbox_flow(
             .unwrap_or_default(),
         captured_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
     );
-    let notice = changed_targets_notice(&TaskwarriorClient::default(), &payload.targets);
+    let notice = changed_targets_notice(&TaskwarriorClient::default(), &payload.targets)
+        .into_iter()
+        .chain(left_out_lines(&payload.left_out))
+        .reduce(|notice, line| format!("{notice} {line}"));
     let replay_cfg = scope.config(request.cfg);
     let replay = scope.request(&request, &replay_cfg, captured_at);
     let source = CaptureSource::Inbox(&path);

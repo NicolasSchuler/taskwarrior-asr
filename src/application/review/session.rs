@@ -6,8 +6,9 @@ use super::super::workspace::{pin_resolvable_targets, pin_review_targets};
 use super::cards::{CardExtras, ReviewCard, after_editor, canonical};
 use super::fields::{apply_field, field_hint, field_input};
 use super::keys::{ReviewKey, is_ctrl_c, review_key};
+use super::owners::skip_others;
 use super::summary::{ClipboardFate, Saving, TranscriptFate};
-use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts};
+use super::{ReviewDecision, ReviewRequest, effective_review_commit_opts, left_out_lines};
 use crate::capture_commit::CaptureReview;
 use crate::config::display_path;
 use crate::domain::{CommitOptions, ItemKind, Priority, StructuredItem};
@@ -20,9 +21,9 @@ use crate::ui::input::{LastCancelKey, drain_pending_key_events, is_discard_key};
 use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    CaptureInput, CardField, FormView, HelpOverlay, RenderEnv, ReviewViewState, render_review_help,
-    render_review_selection, render_transcript_overlay, review_transcript_is_cut,
-    review_visible_cards,
+    CaptureInput, CardField, FormView, HelpOverlay, LEFT_OUT_ROWS, RenderEnv, ReviewViewState,
+    render_review_help, render_review_selection, render_transcript_overlay,
+    review_transcript_is_cut, review_visible_cards,
 };
 use crate::ui::{TerminalGuard, sanitize_display_text, usable_size};
 use crossterm::event::{Event, KeyEvent, KeyEventKind};
@@ -158,12 +159,13 @@ pub(super) fn run(
 
 impl<'a> Session<'a> {
     fn new(items: Vec<StructuredItem>, unresolved: &[usize], request: ReviewRequest<'a>) -> Self {
-        let cards = ReviewCard::deal(
+        let mut cards = ReviewCard::deal(
             items,
             unresolved,
             request.open_tasks,
             request.recent_findings,
         );
+        let others = skip_others(&mut cards, request.extras.my_name);
         let mut view =
             ReviewViewState::new(request.cfg.ui.show_raw_commands, request.allow_rerecord);
         view.input = match (request.audio_stages, request.extras.from_file) {
@@ -174,6 +176,7 @@ impl<'a> Session<'a> {
         view.clipboard = request.extras.clipboard.map(ToString::to_string);
         view.proposed_from = request.extras.proposed_from.map(ToString::to_string);
         view.leaving = request.extras.leaving;
+        view.left_out = left_out_lines(request.extras.left_out);
         let notice = (!unresolved.is_empty()).then(|| {
             (
                 "Some of these tasks are no longer open: skip them with Space or change them \
@@ -181,6 +184,10 @@ impl<'a> Session<'a> {
                     .to_string(),
                 false,
             )
+        });
+        let for_others = "Tasks for other people start skipped: Space brings one back.";
+        let notice = notice.or_else(|| {
+            (others && request.combined_warning.is_none()).then(|| (for_others.to_string(), true))
         });
         Self {
             transcript: request.transcript_preview.map(ToString::to_string),
@@ -246,7 +253,8 @@ impl<'a> Session<'a> {
     fn draw(&mut self, renderer: &mut InlineRenderer, size: (usize, usize)) -> anyhow::Result<()> {
         let ui = self.request.ui;
         let (cols, rows) = size;
-        self.view.max_visible_cards = Some(review_visible_cards(rows));
+        let left_out_rows = self.view.left_out.len().min(LEFT_OUT_ROWS);
+        self.view.max_visible_cards = Some(review_visible_cards(rows - left_out_rows.min(rows)));
         let opts = self.effective_opts();
         self.view.can_undo = !self.undo.is_empty();
         self.view.spelling_offered = self.spelling.is_some();

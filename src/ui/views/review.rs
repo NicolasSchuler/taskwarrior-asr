@@ -28,6 +28,9 @@ use std::ops::Range;
 /// The most rows the transcript above the cards takes.
 const TRANSCRIPT_ROWS: usize = 2;
 
+/// The most proposals that cannot be saved Review names; the others are counted.
+pub const LEFT_OUT_ROWS: usize = 3;
+
 /// How Review is shown, apart from the cards: the selection, the open form or overlay, the
 /// command preview, the keys on offer, the size of the window of cards, and the lines the
 /// workflow adds (header, summary, how to fix a warning, clipboard text).
@@ -53,6 +56,8 @@ pub struct ReviewViewState {
     pub header: Option<String>,
     /// What a commit would save, shown above the keys.
     pub summary: Option<String>,
+    /// What else was proposed and cannot be saved, one line each, shown under the cards.
+    pub left_out: Vec<String>,
     /// What to change so that the warning does not happen again, shown beneath it.
     pub warning_hint: Option<String>,
     /// Clipboard text that will be attached to the new tasks (`--clipboard`).
@@ -84,6 +89,7 @@ impl ReviewViewState {
             transcript_open: false,
             header: None,
             summary: None,
+            left_out: Vec::new(),
             warning_hint: None,
             clipboard: None,
             proposed_from: None,
@@ -240,6 +246,26 @@ fn top_rows(
     (lines, status)
 }
 
+/// What else was proposed and cannot be saved: at most [`LEFT_OUT_ROWS`] lines, each marked like
+/// a skipped card.
+fn left_out_rows(left_out: &[String], width: usize, color: bool) -> Vec<String> {
+    let mut rows: Vec<String> = left_out
+        .iter()
+        .take(LEFT_OUT_ROWS)
+        .flat_map(|line| {
+            let text = sanitize_display_text(line);
+            let runs = [Run::words(&text, style::muted).gap(0)];
+            let lead = format!("  {} ", style::amber(color, "⊘"));
+            flow(&lead, &runs, 4, width, color)
+        })
+        .collect();
+    if left_out.len() > LEFT_OUT_ROWS {
+        let more = format!("and {} more", left_out.len() - LEFT_OUT_ROWS);
+        rows.push(format!("    {}", style::muted(color, &more)));
+    }
+    rows
+}
+
 /// The Review frame with explicit card boundaries for the interactive renderer.
 pub fn render_review_selection(
     transcript: Option<&str>,
@@ -317,6 +343,7 @@ pub fn render_review_selection(
     }
 
     lines.push(String::new());
+    lines.extend(left_out_rows(&state.left_out, width, color));
     if let Some(summary) = state.summary.as_deref().filter(|_| plan.is_some()) {
         let runs = [Run::words(summary, style::muted).gap(0)];
         lines.extend(flow("  ", &runs, 2, width, color));

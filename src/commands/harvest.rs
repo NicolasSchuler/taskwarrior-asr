@@ -314,6 +314,7 @@ async fn harvest(
         source: InboxSource::Agent,
         transcript: &label,
         items: Some(items),
+        left_out: Vec::new(),
         open_tasks: &workspace.snapshot.open_tasks,
         source_file: None,
     })?;

@@ -832,6 +832,7 @@ pub const SETTING_ENV_VARS: &[(&str, &str)] = &[
         "meeting.asr_concurrency",
         "TASKVOICE_MEETING_ASR_CONCURRENCY",
     ),
+    ("meeting.my_name", "TASKVOICE_MEETING_MY_NAME"),
     ("meeting.speakers", "TASKVOICE_MEETING_SPEAKERS"),
     (
         "meeting.system_audio_device",
@@ -855,6 +856,7 @@ pub const CLEAR_ON_BLANK_ENV_VARS: &[&str] = &[
     "TASKVOICE_LLM_EMBEDDING_MODEL",
     "TASKVOICE_LLM_INSTRUCTIONS",
     "TASKVOICE_MEETING_DIR",
+    "TASKVOICE_MEETING_MY_NAME",
 ];
 
 /// The variable that overrides `setting` (a dotted key such as `llm.model`), if any.
@@ -1034,10 +1036,10 @@ pub struct BehaviorConfig {
     /// spoken words reach the system's notification history. Default false.
     /// Env: `TASKVOICE_NOTIFY_TASK_TEXT`.
     pub notify_task_text: bool,
-    /// Queue hotkey captures in the inbox (`taskvoice inbox`) for Review instead of writing them
-    /// to Taskwarrior: the hotkey still records, transcribes and structures, but nothing changes
-    /// until you confirm, a spoken "done" included. `toggle --inbox` / `--no-inbox` override it
-    /// for one capture. Default false. Env: `TASKVOICE_HOTKEY_INBOX`.
+    /// Save nothing from the hotkey without a Review: whole captures wait in `taskvoice inbox`.
+    /// Off, new tasks and findings are saved at once and only changes to existing tasks wait there
+    /// (a spoken "done", say). For one capture, `toggle --inbox` queues everything and
+    /// `toggle --no-inbox` saves everything. Default false. Env: `TASKVOICE_HOTKEY_INBOX`.
     pub hotkey_inbox: bool,
     /// A command run on capture events, for a status bar or a phone push: the program and its
     /// arguments, run without a shell and never waited for, with `TASKVOICE_EVENT`
@@ -1103,6 +1105,12 @@ pub struct MeetingConfig {
     /// sends one after the other as before; 0 counts as 1, at most 8; `asr.command` always runs
     /// one at a time. Default 2. Env: `TASKVOICE_MEETING_ASR_CONCURRENCY`.
     pub asr_concurrency: usize,
+    /// Your name as others say it, such as `Ana` or `Ana Diaz`. Tasks the summary gives to someone
+    /// else (`[Ben] Check the split`) then start as skipped in Review, and `--yes` leaves them out.
+    /// Unset proposes everyone's tasks alike. Default none.
+    /// Env: `TASKVOICE_MEETING_MY_NAME` (blank clears it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub my_name: Option<String>,
     /// Ask the speech-to-text server to tell speakers apart: `off`, `diarized_json` (OpenAI
     /// style) or `diarize` (Mistral style); see [`SpeakerLabels`]. `meeting --speakers`
     /// overrides it for one meeting. Default `off`. Env: `TASKVOICE_MEETING_SPEAKERS`.
@@ -1127,6 +1135,7 @@ impl Default for MeetingConfig {
             keep_audio: false,
             llm_timeout_secs: 180,
             asr_concurrency: 2,
+            my_name: None,
             speakers: SpeakerLabels::Off,
             system_audio_device: None,
         }
@@ -1463,6 +1472,7 @@ impl Config {
                 keep_audio: true,
                 llm_timeout_secs: 90,
                 asr_concurrency: 4,
+                my_name: Some("Ana".into()),
                 speakers: SpeakerLabels::Diarize,
                 system_audio_device: Some("BlackHole 2ch".into()),
             },
@@ -1854,6 +1864,10 @@ impl EnvOverrides<'_> {
                 parse_u64,
             )
             .map(|requests| usize::try_from(requests).unwrap_or(usize::MAX)),
+        );
+        set(
+            &mut meeting.my_name,
+            self.optional_text("TASKVOICE_MEETING_MY_NAME"),
         );
         set(
             &mut meeting.speakers,

@@ -167,7 +167,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
         capture: WorkerCapture {
             instructions: Some("  focus on deadlines  "),
             allow_fallback: false,
-            inbox: false,
+            mode: HotkeyMode::SaveAll,
         },
         cwd,
         pid_file: pid,
@@ -206,7 +206,7 @@ fn worker_command_forwards_capture_flags_and_keeps_instructions_off_the_command_
         capture: WorkerCapture {
             instructions: Some("  "),
             allow_fallback: true,
-            inbox: true,
+            mode: HotkeyMode::QueueAll,
         },
         cwd,
         pid_file: pid,
@@ -531,7 +531,7 @@ async fn worker_that_records_nothing_frees_the_slot_and_logs_no_instructions() {
         capture: WorkerCapture {
             instructions: Some(instructions),
             allow_fallback: false,
-            inbox: false,
+            mode: HotkeyMode::default(),
         },
         ..worker_run(&cfg, state)
     };
@@ -694,7 +694,7 @@ fn a_stop_without_a_recording_does_nothing_and_cancels_the_start_it_overtook() {
         let outcome = run_toggle(press(state, ToggleIntent::Stop)).unwrap();
         assert_eq!(outcome.action, "not_recording");
         assert_eq!(outcome.pid, None);
-        assert_eq!(outcome.summary(), "taskvoice toggle: not recording");
+        assert_eq!(outcome.summary(), "Nothing is recording.");
     }
     let outcome = run_toggle(overtaken).unwrap();
     assert_eq!(outcome.action, "not_recording");
@@ -893,7 +893,7 @@ struct WorkerHarness {
     /// `toggle --allow-fallback`.
     allow_fallback: bool,
     /// `toggle --inbox`.
-    inbox: bool,
+    mode: HotkeyMode,
 }
 
 impl WorkerHarness {
@@ -922,7 +922,7 @@ impl WorkerHarness {
             origin,
             tw,
             allow_fallback: false,
-            inbox: false,
+            mode: HotkeyMode::default(),
         }
     }
 
@@ -1004,7 +1004,7 @@ impl WorkerHarness {
             tw: &self.tw,
             device_name: "Test Microphone",
             allow_fallback: self.allow_fallback,
-            inbox: self.inbox,
+            mode: self.mode,
         };
         let clients = WorkerProviders {
             providers: None,
@@ -1174,17 +1174,11 @@ async fn worker_partial_commit_notification_says_what_was_saved_and_where_the_re
             )
         } else {
             (
-                &[
-                    "1 new task (#1)",
-                    "Taskwarrior refused a change; `taskvoice retry` shows why",
-                ],
+                &["1 new task (#1)", "Taskwarrior refused a change"],
                 &["Email the reviewers", "Book the train"],
             )
         };
-        for expected in shown
-            .iter()
-            .chain(&["not saved: 1 item, kept for `taskvoice retry`"])
-        {
+        for expected in shown.iter().chain(&["1 item waits in `taskvoice inbox`"]) {
             assert!(
                 notice.body.contains(expected),
                 "{expected}: {}",
@@ -1263,6 +1257,8 @@ async fn worker_log_never_quotes_the_title_taskwarrior_gives_in_a_rejection() {
         .await;
         let mut harness = WorkerHarness::new(&asr, &llm);
         harness.cfg.behavior.notify_task_text = task_text;
+        // Only `--no-inbox` changes existing tasks without a Review.
+        harness.mode = HotkeyMode::SaveAll;
         harness.use_isolated_taskwarrior();
         let seeded = std::process::Command::new("task")
             .args(&harness.tw.extra_rc)
@@ -1341,7 +1337,7 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
             one,
             ("on-add.policy", &refuse_all),
             false,
-            ("nothing saved", "kept for `taskvoice retry`"),
+            ("nothing saved", "waits in `taskvoice inbox`"),
         ),
         (
             "saved with a warning",
@@ -1362,10 +1358,7 @@ async fn worker_log_stays_clean_when_a_hook_prints_task_text() {
             two,
             ("on-add.policy", &refuse_venue),
             false,
-            (
-                "saved 1 of 2",
-                "not saved: 1 item, kept for `taskvoice retry`",
-            ),
+            ("saved 1 of 2", "1 item waits in `taskvoice inbox`"),
         ),
     ];
     for ((case, reply, (hook, script), unknown, (title, body)), task_text) in cases
@@ -1503,7 +1496,11 @@ async fn worker_asr_failure_leaves_a_retryable_capture_and_a_log_entry() {
 
     let (notice, result) = harness.run().await;
     assert!(result.is_err());
-    assert_eq!(notice.title, "taskvoice · ASR error");
+    assert_eq!(notice.title, "taskvoice · not transcribed yet");
+    assert_eq!(
+        notice.body,
+        "Nothing is lost: `taskvoice inbox` opens it. The speech server had an error (HTTP 400)."
+    );
     assert_eq!(
         recorded_events(events.path(), 1),
         ["TASKVOICE_COUNT= TASKVOICE_EVENT=failed TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey"]
@@ -1517,12 +1514,7 @@ async fn worker_asr_failure_leaves_a_retryable_capture_and_a_log_entry() {
     // `retry` keeps the instructions given with the hotkey press.
     assert_eq!(meta.instructions.as_deref(), Some(INSTRUCTIONS));
     assert!(harness.in_flight_dirs().is_empty());
-    assert!(
-        notice
-            .body
-            .contains(&failed[0].path().display().to_string())
-    );
-
+    // The path is for the log.
     let log = harness.log();
     let entry = log
         .lines()
@@ -1581,15 +1573,11 @@ async fn worker_without_llm_keeps_the_capture_for_retry_and_notifies() {
         )),
         "the CLI hint needs the model error: {err:#}"
     );
-    assert_eq!(notice.title, "taskvoice · not saved, kept for retry");
-    assert!(
-        notice.body.starts_with(
-            "The language model rejected the API key, so nothing was written to Taskwarrior."
-        ),
-        "{}",
-        notice.body
+    assert_eq!(notice.title, "taskvoice · not saved yet");
+    assert_eq!(
+        notice.body,
+        "Your words are kept: `taskvoice inbox` opens them. The language model rejected the API key."
     );
-    assert!(notice.body.contains("`taskvoice retry`"), "{}", notice.body);
     assert!(
         harness
             .tw
@@ -1617,8 +1605,8 @@ async fn worker_without_llm_keeps_the_capture_for_retry_and_notifies() {
     assert!(!log.contains("camera-ready"), "{log}");
 }
 
-/// The notification must not promise a retry when the words could not be kept, and says where
-/// the recording still is.
+/// The notification must not promise what is not so when the words could not be kept, and says
+/// what shows more; the log says where the recording still is.
 #[tokio::test]
 async fn worker_without_llm_says_so_when_the_capture_cannot_be_kept_for_retry() {
     let asr = wiremock::MockServer::start().await;
@@ -1636,11 +1624,20 @@ async fn worker_without_llm_says_so_when_the_capture_cannot_be_kept_for_retry() 
 
     let (notice, result) = harness.run().await;
     assert!(result.is_err());
-    assert_eq!(notice.title, "taskvoice · not saved, NOT kept for retry");
+    assert_eq!(notice.title, "taskvoice · not saved, words NOT kept");
     let [in_flight] = harness.in_flight_dirs().try_into().unwrap();
-    for text in [notice.body, harness.log()] {
-        assert!(text.contains("could NOT be kept for retry"), "{text}");
-        assert!(text.contains(&in_flight.display().to_string()), "{text}");
+    let in_flight = in_flight.display().to_string();
+    let log = harness.log();
+    assert!(
+        notice.body.contains("`taskvoice doctor` shows why"),
+        "{notice:?}"
+    );
+    assert!(!notice.body.contains(&in_flight), "{notice:?}");
+    assert!(
+        log.contains("could NOT be kept") && log.contains(&in_flight),
+        "{log}"
+    );
+    for text in [notice.body, log] {
         assert!(!text.contains("camera-ready"), "{text}");
     }
 }
@@ -1708,9 +1705,7 @@ async fn worker_reports_a_taskwarrior_that_cannot_be_read_in_its_notification_an
     // The commit fails too, but the reason the LLM saw no tasks is reported with it.
     assert!(result.is_err());
     assert!(
-        notice
-            .body
-            .contains("could not read your Taskwarrior open tasks"),
+        notice.body.contains("your open tasks could not be read"),
         "{}",
         notice.body
     );
@@ -1720,14 +1715,7 @@ async fn worker_reports_a_taskwarrior_that_cannot_be_read_in_its_notification_an
         "{log}"
     );
     // Neither the notification nor the log leaks raw Taskwarrior stderr (Taskwarrior and its
-    // hooks can quote task text); both keep only the concise summary.
-    assert!(
-        notice
-            .body
-            .contains("(taskwarrior command failed (exit code 1))"),
-        "{}",
-        notice.body
-    );
+    // hooks can quote task text); the log keeps the concise summary.
     assert!(
         !notice.body.contains("simulated export failure"),
         "{}",
@@ -1795,7 +1783,7 @@ async fn inbox_mode_queues_a_spoken_done_without_touching_taskwarrior() {
     .await;
     let mut harness = WorkerHarness::new(&asr, &llm);
     harness.use_isolated_taskwarrior();
-    harness.inbox = true;
+    harness.mode = HotkeyMode::QueueAll;
     let events = TempDir::new().unwrap();
     harness.cfg.behavior.on_event = event_recorder(events.path());
     let seeded = std::process::Command::new("task")
@@ -1813,14 +1801,10 @@ async fn inbox_mode_queues_a_spoken_done_without_touching_taskwarrior() {
 
     let (notice, result) = harness.run().await;
     result.unwrap();
-    assert_eq!(notice.title, "taskvoice · in the inbox");
-    assert!(
-        notice
-            .body
-            .contains("1 proposal for proj:paper wait for review")
-            && notice.body.contains("taskvoice inbox"),
-        "{}",
-        notice.body
+    assert_eq!(notice.title, "taskvoice · 1 item waits for you (paper)");
+    assert_eq!(
+        notice.body,
+        "Open it with `taskvoice inbox`. Your tasks are unchanged"
     );
     assert!(!notice.body.contains("ablation"), "{}", notice.body);
     let still = harness.tw.fetch_task(&task.uuid).unwrap().unwrap();
@@ -1855,20 +1839,283 @@ async fn inbox_mode_queues_the_words_when_the_model_is_unavailable() {
     let llm = wiremock::MockServer::start().await;
     mount_transcript(&asr, "email the reviewers").await;
     let mut harness = WorkerHarness::new(&asr, &llm);
-    harness.inbox = true;
+    harness.mode = HotkeyMode::QueueAll;
 
     let (notice, result) = harness.run().await;
     result.unwrap();
+    assert_eq!(notice.title, "taskvoice · your words wait for you (paper)");
     assert!(
         notice
             .body
-            .contains("your words for proj:paper wait unstructured"),
+            .starts_with("Open it with `taskvoice inbox`. Your tasks are unchanged."),
         "{}",
         notice.body
     );
+    // A missing program is a path: only the log names it.
+    assert!(!notice.body.contains("no-such-task"), "{}", notice.body);
+    assert!(harness.log().contains("ERROR structuring failed"));
     assert!(list_failed_captures(harness.state()).is_empty());
     let entries = crate::recovery::inbox::list_entries(harness.state());
     let entry = crate::recovery::inbox::read_entry(&entries[0]).unwrap();
     assert_eq!(entry.items, None);
     assert_eq!(entry.transcript, "email the reviewers");
+}
+
+async fn mount_items(server: &wiremock::MockServer, items: &str) {
+    mount(
+        server,
+        "/v1/chat/completions",
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"content": format!(r#"{{"items":{items}}}"#)}}]
+        })),
+    )
+    .await;
+}
+
+const EMAIL_AND_DONE: &str = r#"[
+    {"kind":"todo","description":"Email the reviewers"},
+    {"kind":"done","target":"1","description":""}
+]"#;
+const EMAIL_AND_DONE_WORDS: &str = "email the reviewers and the ablation run is done";
+
+/// The one entry in the inbox.
+fn only_entry(state: &Path) -> crate::recovery::inbox::InboxPayload {
+    let entries = crate::recovery::inbox::list_entries(state);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    crate::recovery::inbox::read_entry(&entries[0]).unwrap()
+}
+
+/// Two servers that hear `words` and propose `items`, and a worker with a store of its own that
+/// holds the open task `Run the ablation` (#1).
+async fn worker_that_hears(words: &str, items: &str) -> (WorkerHarness, [wiremock::MockServer; 2]) {
+    let asr = wiremock::MockServer::start().await;
+    let llm = wiremock::MockServer::start().await;
+    mount_transcript(&asr, words).await;
+    mount_items(&llm, items).await;
+    let mut harness = WorkerHarness::new(&asr, &llm);
+    harness.use_isolated_taskwarrior();
+    let seeded = Command::new("task")
+        .args(&harness.tw.extra_rc)
+        .args(["rc.confirmation=no", "add", "project:paper"])
+        .arg("Run the ablation")
+        .output()
+        .unwrap();
+    assert!(seeded.status.success(), "{seeded:?}");
+    (harness, [asr, llm])
+}
+
+#[test]
+fn the_flags_of_a_press_beat_the_setting() {
+    for (inbox, no_inbox, setting, mode) in [
+        (false, false, false, HotkeyMode::SaveNew),
+        (false, false, true, HotkeyMode::QueueAll),
+        (true, false, false, HotkeyMode::QueueAll),
+        (false, true, true, HotkeyMode::SaveAll),
+        (false, true, false, HotkeyMode::SaveAll),
+    ] {
+        assert_eq!(HotkeyMode::of(inbox, no_inbox, setting), mode);
+    }
+}
+
+/// By default a new task is saved at once, while a spoken "done" waits: a misheard one must not
+/// close a task. Undo takes back what was saved and leaves the waiting change alone.
+#[tokio::test]
+async fn the_hotkey_saves_new_tasks_and_lets_changes_wait() {
+    if !crate::taskwarrior::task_available_for_tests(
+        "the_hotkey_saves_new_tasks_and_lets_changes_wait",
+    ) {
+        return;
+    }
+    let (mut harness, _servers) = worker_that_hears(EMAIL_AND_DONE_WORDS, EMAIL_AND_DONE).await;
+    let events = TempDir::new().unwrap();
+    harness.cfg.behavior.on_event = event_recorder(events.path());
+
+    let (notice, result) = harness.run().await;
+    result.unwrap();
+    assert_eq!(notice.title, "taskvoice · saved 1 (paper)");
+    assert!(
+        notice
+            .body
+            .starts_with("1 change waits in `taskvoice inbox` · "),
+        "{}",
+        notice.body
+    );
+    let open = || {
+        let mut open: Vec<String> = harness
+            .tw
+            .export_tasks(Some("paper"), Some("pending"), None)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.description)
+            .collect();
+        open.sort();
+        open
+    };
+    assert_eq!(open(), ["Email the reviewers", "Run the ablation"]);
+    let entry = only_entry(harness.state());
+    let waiting = entry.items.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].kind, crate::domain::ItemKind::Complete);
+    assert_eq!(entry.targets[0].id, Some(1));
+    // One capture is one event, and nothing of it is left anywhere else.
+    assert_eq!(
+        recorded_events(events.path(), 1),
+        [
+            "TASKVOICE_COUNT=1 TASKVOICE_EVENT=committed TASKVOICE_PROJECT=paper TASKVOICE_SOURCE=hotkey"
+        ]
+    );
+    assert!(harness.in_flight_dirs().is_empty());
+    assert!(list_failed_captures(harness.state()).is_empty());
+    let log = harness.log();
+    assert!(
+        !log.contains("reviewers") && !log.contains("ablation"),
+        "{log}"
+    );
+
+    harness
+        .tw
+        .undo_last_batch(harness.state())
+        .unwrap()
+        .unwrap();
+    assert_eq!(open(), ["Run the ablation"]);
+    assert_eq!(only_entry(harness.state()).items.unwrap().len(), 1);
+}
+
+/// `--no-inbox` saves the change too.
+#[tokio::test]
+async fn no_inbox_saves_changes_at_once() {
+    if !crate::taskwarrior::task_available_for_tests("no_inbox_saves_changes_at_once") {
+        return;
+    }
+    let (mut harness, _servers) = worker_that_hears(EMAIL_AND_DONE_WORDS, EMAIL_AND_DONE).await;
+    harness.mode = HotkeyMode::SaveAll;
+    let (notice, result) = harness.run().await;
+    result.unwrap();
+    assert_eq!(notice.title, "taskvoice · saved 2 (paper)");
+    let open = harness
+        .tw
+        .export_tasks(Some("paper"), Some("pending"), None)
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].description, "Email the reviewers");
+    assert!(crate::recovery::inbox::list_entries(harness.state()).is_empty());
+}
+
+/// What cannot be saved waits with its reason, whatever the mode, and the notification counts it.
+#[tokio::test]
+async fn a_delete_request_waits_with_its_reason_and_deletes_nothing() {
+    if !crate::taskwarrior::task_available_for_tests(
+        "a_delete_request_waits_with_its_reason_and_deletes_nothing",
+    ) {
+        return;
+    }
+    for mode in [
+        HotkeyMode::SaveNew,
+        HotkeyMode::SaveAll,
+        HotkeyMode::QueueAll,
+    ] {
+        let (mut harness, _servers) = worker_that_hears(
+            "delete the ablation run",
+            r#"[{"kind":"delete","target":"1","description":"delete the ablation run"}]"#,
+        )
+        .await;
+        harness.mode = mode;
+        let (notice, result) = harness.run().await;
+        result.unwrap();
+        assert_eq!(notice.title, "taskvoice · 1 item waits for you (paper)");
+        assert_eq!(
+            harness.tw.fetch_task("1").unwrap().unwrap().status,
+            "pending"
+        );
+        let entry = only_entry(harness.state());
+        assert_eq!(
+            entry.left_out[0].reason,
+            crate::domain::LeftOutReason::DeleteUnsupported
+        );
+        // Opening it has a card to show: the words, to change into something else.
+        assert_eq!(
+            entry.items.unwrap()[0].description,
+            "delete the ablation run"
+        );
+        let log = harness.log();
+        assert!(log.contains("taskvoice does not delete by voice"), "{log}");
+        assert!(!log.contains("ablation"), "{log}");
+    }
+}
+
+/// When Taskwarrior refuses the new task after the change was queued, each part waits once: the
+/// words are not kept, because they would propose the change a second time.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_new_task_waits_beside_the_queued_change() {
+    use std::os::unix::fs::PermissionsExt;
+    if !crate::taskwarrior::task_available_for_tests(
+        "a_refused_new_task_waits_beside_the_queued_change",
+    ) {
+        return;
+    }
+    let (harness, _servers) = worker_that_hears(EMAIL_AND_DONE_WORDS, EMAIL_AND_DONE).await;
+    let hook = harness.state().join("hooks").join("on-add.policy");
+    fs::write(&hook, "#!/bin/sh\ncat >/dev/null\necho refused\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (notice, result) = harness.run().await;
+    assert!(result.is_err());
+    assert!(notice.title.contains("nothing saved"), "{}", notice.title);
+    let entry = only_entry(harness.state());
+    assert_eq!(
+        entry.items.unwrap()[0].kind,
+        crate::domain::ItemKind::Complete
+    );
+    let failed = list_failed_captures(harness.state());
+    assert_eq!(failed.len(), 1);
+    let kept = read_failed_items(failed[0].path()).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].description, "Email the reviewers");
+    assert!(harness.in_flight_dirs().is_empty());
+}
+
+/// The worker is killed while Taskwarrior writes the new task, after the change was queued. The
+/// change waits once, and the recording is held for a check instead of being proposed again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worker_killed_between_queueing_and_saving_repeats_nothing() {
+    const NAME: &str = "a_worker_killed_between_queueing_and_saving_repeats_nothing";
+    const REPORT: &str = "TASKVOICE_TEST_KILLED_WORKER_REPORT";
+    if !crate::taskwarrior::task_available_for_tests(NAME) {
+        return;
+    }
+    if let Some(report) = std::env::var_os(REPORT) {
+        // The worker that dies, in a process of its own.
+        let (mut harness, _servers) = worker_that_hears(EMAIL_AND_DONE_WORDS, EMAIL_AND_DONE).await;
+        fs::write(report, harness.state().as_os_str().as_encoded_bytes()).unwrap();
+        harness.use_task_substitute(
+            "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = import ] && kill -9 $PPID; done\nexec task \"$@\"\n",
+        );
+        harness.run().await.1.unwrap();
+        panic!("the worker must not outlive its write");
+    }
+    let tmp = TempDir::new().unwrap();
+    let report = tmp.path().join("state-dir");
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("toggle::tests::{NAME}")])
+        .env(REPORT, &report)
+        .output()
+        .unwrap()
+        .status;
+    assert!(!status.success());
+    let state = PathBuf::from(fs::read_to_string(&report).unwrap());
+
+    // The next command looks for captures whose worker is gone.
+    let promoted = crate::in_flight::promote_orphaned_captures(&state);
+    let waiting = only_entry(&state).items.unwrap();
+    let in_flight = fs::read_dir(crate::in_flight::processing_dir(&state))
+        .unwrap()
+        .count();
+    let failed = list_failed_captures(&state);
+    let _ = fs::remove_dir_all(&state);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].kind, crate::domain::ItemKind::Complete);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!((promoted.len(), in_flight), (1, 1), "{promoted:?}");
 }

@@ -9,6 +9,7 @@ mod cards;
 mod dry_run;
 mod fields;
 mod keys;
+mod owners;
 mod plain;
 mod session;
 mod summary;
@@ -27,11 +28,13 @@ use crate::application::OutputMode;
 use crate::capture_commit::CaptureReview;
 use crate::config::Config;
 use crate::context::ResolvedContext;
-use crate::domain::{CommitOptions, ItemKind, StructuredItem, TwTask};
+use crate::domain::{CommitOptions, ItemKind, LeftOut, StructuredItem, TwTask};
 use crate::llm::LlmError;
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{LeavingReview, RenderEnv};
-use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
+use crate::ui::{
+    TerminalGuard, UiContext, count_noun, sanitize_display_text, style, wrap_for_stderr,
+};
 use std::path::Path;
 
 pub(crate) enum ReviewDecision {
@@ -65,7 +68,11 @@ pub(crate) struct ReviewRequest<'a> {
 impl ReviewRequest<'_> {
     /// What usually fixes the failure that left only the words as one task, if one did.
     fn fallback_advice(&self) -> Option<String> {
-        let fallback = self.extras.fallback?;
+        // Words without a task are no failure to fix.
+        let fallback = self
+            .extras
+            .fallback
+            .filter(|fallback| !matches!(fallback.error, LlmError::NothingToSave))?;
         let setup = Setup {
             not_set_up: fallback.not_set_up,
             llm: Some(&self.cfg.llm),
@@ -101,6 +108,11 @@ pub(crate) struct ReviewExtras<'a> {
     pub(crate) proposed_from: Option<&'a str>,
     /// What becomes of the capture when Review ends without a commit: a saved one stays saved.
     pub(crate) leaving: LeavingReview,
+    /// What else was proposed and cannot be saved, listed with the reason.
+    pub(crate) left_out: &'a [LeftOut],
+    /// The user's name (`meeting.my_name`): tasks named for someone else begin skipped, and
+    /// `--yes` leaves them out.
+    pub(crate) my_name: Option<&'a str>,
 }
 
 pub(crate) fn review_items_interactive(
@@ -115,6 +127,7 @@ pub(crate) fn review_items_interactive(
         combined_warning,
         mode,
         ui,
+        extras,
         ..
     } = request;
 
@@ -141,6 +154,20 @@ pub(crate) fn review_items_interactive(
             );
             guard.without_raw_mode(|| eprintln!("{warning}"));
         }
+        let (mine, others) = owners::split_others(items, extras.my_name);
+        items = mine;
+        let left_out = left_out_lines(extras.left_out)
+            .into_iter()
+            .filter(|_| !mode.json)
+            .chain(
+                others
+                    .iter()
+                    .map(|item| format!("Left out, for someone else: {}", item.description)),
+            );
+        print_left_out(renderer, guard, left_out, ui)?;
+        if items.is_empty() {
+            return Ok(ReviewDecision::Cancel);
+        }
         let opts = effective_review_commit_opts(commit_opts, &items, false, open_tasks, false);
         return Ok(ReviewDecision::Commit {
             items,
@@ -166,6 +193,32 @@ pub(crate) fn review_items_interactive(
     }
 
     session::run(renderer, guard, items, request)
+}
+
+/// Print what is not saved above a direct (`--yes`) result: permanent lines on stderr, so the
+/// progress frame goes first.
+pub(crate) fn print_left_out(
+    renderer: &mut InlineRenderer,
+    guard: &mut TerminalGuard,
+    lines: impl IntoIterator<Item = String>,
+    ui: UiContext,
+) -> std::io::Result<()> {
+    for line in lines {
+        renderer.clear()?;
+        let line = wrap_for_stderr(&sanitize_display_text(&line), 2);
+        let line = format!("{} {line}", style::amber(ui.color, "⚠"));
+        guard.without_raw_mode(|| eprintln!("{line}"));
+    }
+    Ok(())
+}
+
+/// One line for each proposal that cannot be saved: `Left out: “Close the ticket”: no open task
+/// matches.`
+pub(crate) fn left_out_lines(left_out: &[LeftOut]) -> Vec<String> {
+    left_out
+        .iter()
+        .map(|left| format!("Left out: {}", left.line()))
+        .collect()
 }
 
 /// Apply cross-project and skip-aware transcript suppression across the whole proposed batch so

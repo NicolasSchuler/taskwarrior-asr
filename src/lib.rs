@@ -442,10 +442,9 @@ impl<'a> Session<'a> {
             .map(|_| ())
     }
 
-    /// Whether a hotkey capture goes to the inbox: `--inbox`, or `behavior.hotkey_inbox` unless
-    /// `--no-inbox`.
-    fn hotkey_inbox(&self, inbox: bool, no_inbox: bool) -> bool {
-        inbox || (!no_inbox && self.cfg().behavior.hotkey_inbox)
+    /// What becomes of a hotkey capture, from the press's flags and `behavior.hotkey_inbox`.
+    fn hotkey_mode(&self, inbox: bool, no_inbox: bool) -> toggle::HotkeyMode {
+        toggle::HotkeyMode::of(inbox, no_inbox, self.cfg().behavior.hotkey_inbox)
     }
 
     fn toggle(&self, args: &cli::ToggleArgs) -> anyhow::Result<()> {
@@ -462,7 +461,7 @@ impl<'a> Session<'a> {
             capture: toggle::WorkerCapture {
                 instructions: self.cli.instructions.as_deref(),
                 allow_fallback: self.cli.allow_fallback,
-                inbox: self.hotkey_inbox(args.inbox, args.no_inbox),
+                mode: self.hotkey_mode(args.inbox, args.no_inbox),
             },
             config_path: self.cli.config.as_deref(),
             notify_enabled: self.output.notify_enabled,
@@ -495,7 +494,7 @@ impl<'a> Session<'a> {
                     .as_deref()
                     .or(forwarded_instructions.as_deref()),
                 allow_fallback: self.cli.allow_fallback,
-                inbox: self.hotkey_inbox(args.inbox, args.no_inbox),
+                mode: self.hotkey_mode(args.inbox, args.no_inbox),
             },
             pid_file: args.pid_file.as_deref(),
             notify_enabled: self.output.notify_enabled,

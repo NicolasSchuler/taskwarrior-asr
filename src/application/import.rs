@@ -224,6 +224,7 @@ pub(crate) async fn run_import_flow(
             source: InboxSource::Import,
             transcript: &transcript,
             items: None,
+            left_out: Vec::new(),
             open_tasks: &[],
             source_file: Some(name.clone()),
         })?;
@@ -602,6 +603,7 @@ mod tests {
             source: InboxSource::Import,
             transcript: "call the plumber",
             items: None,
+            left_out: Vec::new(),
             open_tasks: &[],
             source_file: Some("memo.m4a".into()),
         })

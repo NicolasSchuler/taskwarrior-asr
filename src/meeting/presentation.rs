@@ -855,6 +855,7 @@ mod tests {
             chunks: vec![],
             transcript: "hello world".into(),
             analysis: Some(crate::llm::MeetingAnalysis {
+                left_out: Vec::new(),
                 title: "Weekly Research Sync".into(),
                 summary: "Aligned on paper deadline.".into(),
                 key_decisions: vec!["Freeze baselines Wednesday".into()],

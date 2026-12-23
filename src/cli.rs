@@ -1224,12 +1224,13 @@ pub struct ToggleArgs {
     #[arg(long)]
     pub stop: bool,
 
-    /// Queue the capture in the inbox (`taskvoice inbox`) for Review instead of saving it to
-    /// Taskwarrior, whatever `behavior.hotkey_inbox` says.
+    /// Save nothing yet: the whole capture waits in `taskvoice inbox`, whatever
+    /// `behavior.hotkey_inbox` says.
     #[arg(long, conflicts_with = "no_inbox")]
     pub inbox: bool,
 
-    /// Save the capture to Taskwarrior even when `behavior.hotkey_inbox` is on.
+    /// Save everything at once, changes to existing tasks included, even when
+    /// `behavior.hotkey_inbox` is on.
     #[arg(long)]
     pub no_inbox: bool,
 }
@@ -1244,11 +1245,11 @@ pub struct CaptureWorkerArgs {
     #[arg(long)]
     pub pid_file: Option<PathBuf>,
 
-    /// Queue the capture in the inbox instead of saving it (as `toggle --inbox`).
+    /// Queue the whole capture in the inbox (as `toggle --inbox`).
     #[arg(long, conflicts_with = "no_inbox")]
     pub inbox: bool,
 
-    /// Save the capture even when `behavior.hotkey_inbox` is on (as `toggle --no-inbox`).
+    /// Save the whole capture (as `toggle --no-inbox`).
     #[arg(long)]
     pub no_inbox: bool,
 }
