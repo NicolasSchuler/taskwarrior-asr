@@ -57,6 +57,9 @@ if ! command -v cargo >/dev/null 2>&1; then
   . "${CARGO_HOME:-$HOME/.cargo}/env"
 fi
 
-ldd --version | head -n 1
+# Avoid `ldd --version | head -n 1`: under `set -o pipefail`, `head` closing the pipe early can
+# kill `ldd` with SIGPIPE (exit code 141).
+ldd_version="$(ldd --version)"
+printf '%s\n' "${ldd_version%%$'\n'*}"
 rustc --version
 cargo build --release --locked

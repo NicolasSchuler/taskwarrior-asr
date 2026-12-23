@@ -78,7 +78,15 @@ def test_build_linux_release_success() -> None:
 
             make_stub(fake_bin / "dnf", 'echo "dnf $*" >> "$TEST_LOG"\n')
             make_stub(fake_bin / "uname", f'echo "{arch}"\n')
-            make_stub(fake_bin / "ldd", 'echo "ldd (GNU libc) 2.28"\n')
+            # Emit >64 KiB across multiple lines so piping to `head -n 1` under `set -o pipefail`
+            # would deterministically fail with SIGPIPE (exit 141).
+            make_stub(
+                fake_bin / "ldd",
+                'printf "ldd (GNU libc) 2.28\\n"\n'
+                "for ((i = 0; i < 2000; i++)); do\n"
+                '  printf "Copyright (C) Free Software Foundation, Inc. padding-line-for-pipe-buffer\\n"\n'
+                "done\n",
+            )
             make_stub(
                 fake_bin / "curl",
                 """
@@ -156,6 +164,8 @@ echo "sha256sum digest=$digest path=$path" >> "$TEST_LOG"
                 in log
             ), log
             assert "cargo build --release --locked" in log, log
+            assert "ldd (GNU libc) 2.28" in res.stdout, res.stdout
+            assert "padding-line-for-pipe-buffer" not in res.stdout, res.stdout
             assert list(fake_tmp.iterdir()) == [], (
                 f"temp dir leaked: {list(fake_tmp.iterdir())}"
             )
