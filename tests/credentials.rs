@@ -50,11 +50,10 @@ async fn changing_servers_in_init_never_forwards_old_keys_on_doctor_requests() {
         agents_on_path: Vec::new,
     };
     let endpoint = format!("{}/v1", server.uri());
-    // Update; voice; "Another server" for each (after "Keep", the presets and, for
-    // speech-to-text, the language model's server); default model; no key; no test.
-    let mut input = Cursor::new(format!(
-        "y\n\n8\n{endpoint}\n\n\nn\n8\n{endpoint}\n\n\nn\n\n\n\n"
-    ));
+    // Update; voice; "Another server" for each (after "Keep", the presets and, for speech, the
+    // language model's server); default model. A server on this computer is tested without
+    // asking and without a key.
+    let mut input = Cursor::new(format!("y\n\n8\n{endpoint}\n\n8\n{endpoint}\n\n\n"));
     let mut output = Vec::new();
     let mut wizard = Prompter {
         input: &mut input,
@@ -86,12 +85,13 @@ async fn changing_servers_in_init_never_forwards_old_keys_on_doctor_requests() {
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("sk-synthetic"));
     }
+    // Two from the setup, then two from each doctor run.
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 4);
-    for request in &requests[..2] {
+    assert_eq!(requests.len(), 6);
+    for request in &requests[..4] {
         assert!(!request.headers.contains_key("authorization"));
     }
-    for request in &requests[2..] {
+    for request in &requests[4..] {
         assert_eq!(request.headers["authorization"], "Bearer sk-synthetic-new");
     }
 }

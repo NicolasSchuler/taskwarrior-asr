@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use crate::config::{Config, ProviderSection};
+use crate::doctor::ServerFailure;
 use crate::http::is_local_url;
 
 /// A provider the wizard can fill in. A row with no model for a role is not offered for it.
@@ -304,6 +305,7 @@ pub(crate) fn order_for(section: ProviderSection, ids: &[String]) -> Vec<String>
 pub(crate) enum TestResult {
     Passed(String),
     Failed {
+        failure: ServerFailure,
         summary: String,
         next_step: Option<String>,
     },
@@ -324,9 +326,13 @@ pub(crate) async fn run_test(
     loop {
         tokio::select! {
             result = &mut test => {
-                return Some(match result.passed {
-                    true => TestResult::Passed(result.summary),
-                    false => TestResult::Failed { summary: result.summary, next_step: result.next_step },
+                return Some(match result.failure {
+                    None => TestResult::Passed(result.summary),
+                    Some(failure) => TestResult::Failed {
+                        failure,
+                        summary: result.summary,
+                        next_step: result.next_step,
+                    },
                 });
             }
             () = tokio::time::sleep(Duration::from_millis(100)) => {

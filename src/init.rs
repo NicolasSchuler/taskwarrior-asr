@@ -3,11 +3,13 @@
 //! It checks that Taskwarrior is installed and has its configuration file (offering to let
 //! `task` create it), then asks how you will capture (voice and typed text, typed text only, or
 //! coding agents only). For each server it needs it offers the servers answering on this
-//! computer with their models, presets for common local and cloud providers, and any other
-//! address; then the model, the key (kept for that server only) and a connection test that
-//! sends no text of yours (see the `servers` submodule). Then the microphone, the finding tag
-//! and, inside Kitty, the overlay settings. A summary comes last, and nothing is written before
-//! you confirm it.
+//! computer with their models, presets for common local and cloud providers, any other address,
+//! and skipping it for now (the default when nothing answers here: adding tasks by hand needs no
+//! server); then the model and a connection test that sends no text of yours (see the `servers`
+//! submodule). A server on this computer is tested without asking, and its key is asked for only
+//! after it refused; for one elsewhere both are questions. After a failed test you choose the
+//! server again, skip it or save it anyway. Then the microphone and, inside Kitty, the overlay
+//! settings. A summary comes last, and nothing is written before you confirm it.
 //!
 //! <kbd>Esc</kbd> goes back a question and <kbd>Ctrl</kbd>+<kbd>C</kbd> cancels; either way an
 //! existing file stays as it was. Saving goes through [`ConfigDocument`] (owner-only `0600`):
@@ -27,14 +29,15 @@ use crate::config::{
     Config, ConfigDocument, OverlayExit, ProviderSection, default_config_path,
     is_valid_env_var_name, looks_like_literal_secret, replace_provider_url, shown_model,
 };
-use crate::http::diagnostic_origin;
+use crate::doctor::ServerFailure;
+use crate::http::{diagnostic_origin, is_local_url};
 use crate::install;
 use crate::kitty;
 use crate::taskwarrior::{TASK_BIN_ENV, TaskwarriorClient, TaskwarriorError};
 use crate::ui::{sanitize_display_text, style};
 
 pub use prompter::Prompter;
-use prompter::aborted;
+use prompter::{aborted, plain};
 pub use servers::LocalServer;
 use servers::{Found, Models, PRESETS, TestResult};
 
@@ -109,6 +112,8 @@ enum Choice {
     Preset(usize),
     /// An address the user types.
     Other,
+    /// None for now.
+    Skip,
 }
 
 /// One question of the wizard.
@@ -121,9 +126,7 @@ enum Step {
     Model(ProviderSection),
     Key(ProviderSection),
     Test(ProviderSection),
-    Language,
     Microphone,
-    FindingTag,
     KittyExit,
     KittyKeys,
     Summary,
@@ -174,12 +177,64 @@ struct Draft {
     mode: Mode,
     found: Option<Vec<Found>>,
     choice: PerServer<Option<Choice>>,
+    /// Left out for now, at the server question or after a failed test.
+    skipped: PerServer<bool>,
+    /// The key question was asked for the model chosen last.
+    key_asked: PerServer<bool>,
     tests: PerServer<Option<TestResult>>,
     /// Whether the file has an `[asr]` / `[llm]` table.
     configured: PerServer<bool>,
     taskwarrior_needs_setup: bool,
     initialize_taskwarrior: bool,
     install_kitty: bool,
+}
+
+impl Draft {
+    /// Whether the answers set up this server: the mode needs it and it was not skipped.
+    /// Skipping the language model skips the speech server too, whose words need one.
+    fn sets_up(&self, s: ProviderSection) -> bool {
+        match (self.mode, s) {
+            (Mode::Agents, _) | (Mode::Typed, ProviderSection::Asr) => false,
+            (_, ProviderSection::Llm) => !self.skipped.llm,
+            (Mode::Voice, ProviderSection::Asr) => !self.skipped.llm && !self.skipped.asr,
+        }
+    }
+
+    /// Whether the saved file has settings for this server, from now or from before.
+    fn has(&self, s: ProviderSection) -> bool {
+        self.sets_up(s) || *self.configured.get(s)
+    }
+
+    /// The servers saved although their test failed, each with what to change.
+    fn failed_tests(&self) -> Vec<(ProviderSection, String)> {
+        [ProviderSection::Llm, ProviderSection::Asr]
+            .into_iter()
+            .filter(|s| self.sets_up(*s))
+            .filter_map(|s| match self.tests.get(s) {
+                Some(TestResult::Failed {
+                    summary, next_step, ..
+                }) => Some((s, next_step.as_ref().unwrap_or(summary).clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// What the wizard calls a server.
+fn server_name(s: ProviderSection) -> &'static str {
+    match s {
+        ProviderSection::Asr => "Speech server",
+        ProviderSection::Llm => "Language model",
+    }
+}
+
+/// The answer that leaves a server out, naming what works without it.
+fn skip_label(s: ProviderSection) -> String {
+    match s {
+        ProviderSection::Llm => "Skip for now and add tasks by hand",
+        ProviderSection::Asr => "Skip for now and type instead of speaking",
+    }
+    .to_string()
 }
 
 /// The address, key settings and model of one server.
@@ -230,11 +285,11 @@ pub async fn run_init_with(
     let cfg = document.settings().clone();
 
     writeln!(p.out, "{}", style::cyan(color, "◆ taskvoice init — setup"))?;
-    writeln!(
-        p.out,
-        "  {}\n",
-        style::muted(color, &format!("Config path: {}", config_path.display()))
+    p.say(
+        &format!("Config path: {}", config_path.display()),
+        style::muted,
     )?;
+    writeln!(p.out)?;
 
     if existing_file {
         p.say(
@@ -250,7 +305,7 @@ pub async fn run_init_with(
 
     let taskwarrior_needs_setup = report_taskwarrior(p, &env.taskwarrior)?;
     p.say(
-        "Enter keeps the value in [brackets] · Esc goes back · Ctrl+C cancels without saving",
+        "[Enter] take the answer shown · [Esc] back · [Ctrl+C] cancel, save nothing",
         style::muted,
     )?;
 
@@ -273,6 +328,8 @@ pub async fn run_init_with(
             mode,
             found: None,
             choice: PerServer::default(),
+            skipped: PerServer::default(),
+            key_asked: PerServer::default(),
             tests: PerServer::default(),
             configured,
             taskwarrior_needs_setup,
@@ -304,80 +361,93 @@ pub async fn run_init_with(
         config_path.display()
     )?;
     if d.install_kitty && !crate::shutdown::termination_requested() {
-        let msg = install::install_kitty(true)?;
-        writeln!(p.out, "{msg}")?;
+        for line in install::install_kitty(true)?.lines() {
+            p.say(line, plain)?;
+        }
     }
     if d.initialize_taskwarrior && !crate::shutdown::termination_requested() {
-        writeln!(
-            p.out,
-            "\nTaskwarrior asks next whether to create its configuration file: answer yes."
+        writeln!(p.out)?;
+        p.say(
+            "Taskwarrior asks next whether to create its configuration file: answer yes.",
+            plain,
         )?;
         p.out.flush()?;
         match (env.initialize_taskwarrior)(&env.taskwarrior) {
             Ok(true) => writeln!(p.out, "{} Taskwarrior is ready.", style::green(color, "✓"))?,
-            _ => writeln!(
-                p.out,
-                "{} Taskwarrior is not set up yet: run `task` once and answer yes.",
-                style::amber(color, "!")
-            )?,
+            _ => {
+                let mark = style::amber(color, "!");
+                p.say(
+                    &format!(
+                        "{mark} Taskwarrior is not set up yet: run `task` once and answer yes."
+                    ),
+                    plain,
+                )?;
+            }
         }
     }
-    next_steps(p, env, d.mode)?;
+    next_steps(p, env, &d)?;
     Ok(())
 }
 
-/// What to try once the file is saved.
-fn next_steps(p: &mut Prompter<'_>, env: &InitEnvironment, mode: Mode) -> io::Result<()> {
+/// What to try once the file is saved, or what is missing when a saved server failed its test.
+fn next_steps(p: &mut Prompter<'_>, env: &InitEnvironment, d: &Draft) -> io::Result<()> {
+    const BY_HAND: &str = "taskvoice add \"Email the reviewers\"";
+    const TYPED: &str = "taskvoice text \"email the reviewers by Friday\"";
     let color = p.color;
-    writeln!(p.out, "\n{}", style::white_bold(color, "Next"))?;
-    match mode {
-        Mode::Voice => {
-            writeln!(
-                p.out,
-                "   Check everything, the microphone too:  {}",
-                style::cyan(color, "taskvoice doctor")
-            )?;
-            writeln!(
-                p.out,
-                "   Then record a capture:                 {}",
-                style::cyan(color, "taskvoice")
+    let failed = d.failed_tests();
+    let (llm, asr) = (d.has(ProviderSection::Llm), d.has(ProviderSection::Asr));
+    if !failed.is_empty() {
+        writeln!(p.out, "\n{}", style::amber(color, "Not ready yet"))?;
+        for (s, fix) in &failed {
+            p.say(
+                &format!("{}: {}", server_name(*s), sanitize_display_text(fix)),
+                plain,
             )?;
         }
-        Mode::Typed => writeln!(
-            p.out,
-            "   Try a typed capture:  {}",
-            style::cyan(color, "taskvoice text \"email the reviewers by Friday\"")
-        )?,
-        Mode::Agents => {}
+        p.say_command("Then check again", "taskvoice doctor")?;
+        if failed.iter().any(|(s, _)| *s == ProviderSection::Llm) {
+            p.say_command("Until then, add tasks by hand", BY_HAND)?;
+        } else {
+            p.say_command("Until then, type instead of speaking", TYPED)?;
+        }
     }
     let agents = (env.agents_on_path)();
-    if agents.is_empty() {
-        if mode == Mode::Agents {
-            writeln!(
-                p.out,
-                "   Connect a coding agent:  {}",
-                style::cyan(color, "taskvoice install claude")
-            )?;
-            writeln!(
-                p.out,
-                "   {}",
-                style::muted(
-                    color,
-                    "(or codex, gemini, cursor, vscode, zed, claude-desktop, agy)"
-                )
-            )?;
+    if failed.is_empty() || !agents.is_empty() {
+        writeln!(p.out, "\n{}", style::white_bold(color, "Next"))?;
+    }
+    if failed.is_empty() {
+        match d.mode {
+            Mode::Agents => {}
+            _ if !llm => {
+                p.say_command("Add a task", BY_HAND)?;
+                p.say_command("See your open tasks", "taskvoice today")?;
+                p.say_command("Set up the servers later", "taskvoice init")?;
+            }
+            Mode::Voice if asr => {
+                p.say_command("Check everything, the microphone too", "taskvoice doctor")?;
+                p.say_command("Then record a capture", "taskvoice")?;
+            }
+            Mode::Voice | Mode::Typed => p.say_command("Try a typed capture", TYPED)?,
         }
-    } else {
-        for (name, target) in agents {
-            writeln!(
-                p.out,
-                "   Connect {name}:  {}",
-                style::cyan(color, &format!("taskvoice install {target}"))
-            )?;
+        if d.mode == Mode::Voice && llm && !asr {
+            p.say_command("Set up a speech server later", "taskvoice init")?;
         }
     }
+    if agents.is_empty() && d.mode == Mode::Agents {
+        p.say_command("Connect a coding agent", "taskvoice install claude")?;
+        p.say(
+            "(or codex, gemini, cursor, vscode, zed, claude-desktop, agy)",
+            style::muted,
+        )?;
+    }
+    for (name, target) in agents {
+        p.say_command(
+            &format!("Connect {name}"),
+            &format!("taskvoice install {target}"),
+        )?;
+    }
     p.say(
-        "More: `taskvoice install shell`, `install hotkey`, `install kitty`, `install tmux`.",
+        "Hotkey, shell and terminal setups: `taskvoice install`. Other settings, such as the spoken language: `taskvoice config`.",
         style::muted,
     )
 }
@@ -433,9 +503,7 @@ impl Wizard<'_, '_> {
             Step::Model(s) => self.model(s),
             Step::Key(s) => self.key(s),
             Step::Test(s) => self.test(s).await,
-            Step::Language => self.language(),
             Step::Microphone => self.microphone(),
-            Step::FindingTag => self.finding_tag(),
             Step::KittyExit => self.kitty_exit(),
             Step::KittyKeys => self.kitty_keys(),
             Step::Summary => self.summary(),
@@ -466,7 +534,7 @@ impl Wizard<'_, '_> {
     fn mode(&mut self) -> io::Result<Nav> {
         self.heading("How will you capture?")?;
         let options = [
-            "Voice and typed text (speech-to-text and a language model)".to_string(),
+            "Voice and typed text (a speech server and a language model)".to_string(),
             "Typed text only (a language model)".to_string(),
             "Coding agents only (no servers needed)".to_string(),
         ];
@@ -477,9 +545,29 @@ impl Wizard<'_, '_> {
         };
         self.d.mode = modes[i];
         Ok(Nav::Next(match self.d.mode {
-            Mode::Agents => Step::FindingTag,
+            Mode::Agents => self.after_servers(),
             _ => Step::Server(ProviderSection::Llm),
         }))
+    }
+
+    /// The question after the ones about server `s`.
+    fn after_server(&self, s: ProviderSection) -> Step {
+        match s {
+            ProviderSection::Llm if self.d.mode == Mode::Voice && !self.d.skipped.llm => {
+                Step::Server(ProviderSection::Asr)
+            }
+            ProviderSection::Asr if self.d.sets_up(s) => Step::Microphone,
+            _ => self.after_servers(),
+        }
+    }
+
+    /// The question after everything about servers and recording.
+    fn after_servers(&self) -> Step {
+        if self.env.in_kitty {
+            Step::KittyExit
+        } else {
+            Step::Summary
+        }
     }
 
     /// The servers found on this computer, searched for the first time they are needed.
@@ -495,21 +583,31 @@ impl Wizard<'_, '_> {
     async fn server(&mut self, s: ProviderSection) -> io::Result<Nav> {
         match s {
             ProviderSection::Llm => {
-                self.heading("Language model (OpenAI-compatible chat)")?;
-                self.note("It turns what you say or type into task changes.")?;
+                self.heading(server_name(s))?;
+                self.note(
+                    "It turns what you say or type into task changes. Any OpenAI-compatible chat server works.",
+                )?;
             }
             ProviderSection::Asr => {
-                self.heading("Speech-to-text (OpenAI-compatible transcription)")?;
-                self.note("It turns your recordings into words.")?;
+                self.heading(server_name(s))?;
+                self.note(
+                    "It turns your recordings into words. Any OpenAI-compatible transcription server works.",
+                )?;
             }
         }
         let found = self.found().await?;
         if found.is_empty() {
-            self.note("No server answers on this computer's usual ports.")?;
+            self.note(match s {
+                ProviderSection::Llm => {
+                    "No server answers on this computer's usual ports. Adding tasks by hand works without one."
+                }
+                ProviderSection::Asr => "No server answers on this computer's usual ports.",
+            })?;
         }
         let mut options: Vec<(String, Choice)> = Vec::new();
         let current_url = fields(&mut self.d.cfg, s).url.clone();
-        if *self.d.configured.get(s) || self.d.choice.get(s).is_some() {
+        let earlier = *self.d.choice.get(s);
+        if *self.d.configured.get(s) || earlier.is_some_and(|choice| choice != Choice::Skip) {
             options.push((
                 format!(
                     "Keep the current server ({})",
@@ -549,18 +647,31 @@ impl Wizard<'_, '_> {
             "Another server (enter its address)".to_string(),
             Choice::Other,
         ));
+        options.push((skip_label(s), Choice::Skip));
 
-        let default = self
-            .d
-            .choice
-            .get(s)
-            .and_then(|c| options.iter().position(|(_, o)| *o == c))
+        // Enter skips when nothing here can serve yet. For speech, the language model's server
+        // was just chosen, so that stays the first suggestion.
+        let suggested =
+            if s == ProviderSection::Llm && !*self.d.configured.get(s) && found.is_empty() {
+                Choice::Skip
+            } else {
+                options[0].1
+            };
+        let default = options
+            .iter()
+            .position(|(_, o)| *o == earlier.unwrap_or(suggested))
             .unwrap_or(0);
         let labels: Vec<String> = options.iter().map(|(label, _)| label.clone()).collect();
         let Some(i) = self.p.choose("   Server", &labels, default)? else {
             return Ok(Nav::Back);
         };
         let choice = options[i].1;
+        *self.d.choice.get_mut(s) = Some(choice);
+        *self.d.tests.get_mut(s) = None;
+        *self.d.skipped.get_mut(s) = choice == Choice::Skip;
+        if choice == Choice::Skip {
+            return Ok(Nav::Next(self.after_server(s)));
+        }
         let llm_url = self.d.cfg.llm.base_url.clone();
         let llm_key = self.d.cfg.llm.api_key.clone();
         let llm_env = self.d.cfg.llm.api_key_env.clone();
@@ -568,7 +679,7 @@ impl Wizard<'_, '_> {
             Choice::Found(k) => Some(found[k].base_url.clone()),
             Choice::SameAsLlm => Some(llm_url),
             Choice::Preset(k) => Some(PRESETS[k].base_url.to_string()),
-            Choice::Keep | Choice::Other => None,
+            Choice::Keep | Choice::Other | Choice::Skip => None,
         };
         if let Some(next_url) = next_url {
             let f = fields(&mut self.d.cfg, s);
@@ -620,8 +731,6 @@ impl Wizard<'_, '_> {
                 self.d.cfg.asr.send_prompt = self.d.initial_cfg.asr.send_prompt;
             }
         }
-        *self.d.choice.get_mut(s) = Some(choice);
-        *self.d.tests.get_mut(s) = None;
         Ok(Nav::Next(if choice == Choice::Other {
             Step::Address(s)
         } else {
@@ -650,9 +759,7 @@ impl Wizard<'_, '_> {
         let f = fields(&mut self.d.cfg, s);
         let had_key = f.key.is_some() || f.env.is_some();
         if replace_provider_url(f.url, next, f.key, f.env) && had_key {
-            self.note(
-                "The server changed. Enter a key for this server or leave it blank for no saved key.",
-            )?;
+            self.note("The server changed, so the key saved for the old one is not used.")?;
         }
         Ok(Nav::Next(Step::Model(s)))
     }
@@ -682,7 +789,7 @@ impl Wizard<'_, '_> {
                 let ordered = servers::order_for(s, &ids);
                 let shown = &ordered[..ordered.len().min(SHOWN)];
                 for (i, id) in shown.iter().enumerate() {
-                    writeln!(self.p.out, "   [{}] {id}", i + 1)?;
+                    self.p.say_option(i + 1, id)?;
                 }
                 if ordered.len() > SHOWN {
                     self.note(&format!(
@@ -722,20 +829,43 @@ impl Wizard<'_, '_> {
             return Ok(Nav::Back);
         };
         *fields(&mut self.d.cfg, s).model = model;
-        let found_without_key = match *self.d.choice.get(s) {
+        *self.d.key_asked.get_mut(s) = false;
+        if s == ProviderSection::Asr {
+            self.settle_language()?;
+        }
+        // The key of the language model's server is used for speech too. Another server on this
+        // computer rarely wants one: it is asked for only when the server said so.
+        let wants_key = match *self.d.choice.get(s) {
+            Some(Choice::SameAsLlm) => false,
             Some(Choice::Found(k)) => self
                 .d
                 .found
                 .as_ref()
-                .is_some_and(|f| f[k].models != Models::NeedsKey),
-            _ => false,
+                .is_some_and(|f| f[k].models == Models::NeedsKey),
+            _ => !is_local_url(fields(&mut self.d.cfg, s).url),
         };
-        let same_as_llm = *self.d.choice.get(s) == Some(Choice::SameAsLlm);
-        Ok(Nav::Next(if found_without_key || same_as_llm {
-            Step::Test(s)
-        } else {
+        Ok(Nav::Next(if wants_key {
             Step::Key(s)
+        } else {
+            Step::Test(s)
         }))
+    }
+
+    /// Keep the spoken language an existing file sets, unless the speech model chosen takes none.
+    fn settle_language(&mut self) -> io::Result<()> {
+        let language = self.d.initial_cfg.asr.language.clone();
+        let asr = &self.d.cfg.asr;
+        let takes_none = servers::preset_at(&asr.base_url).is_some_and(|preset| {
+            !preset.language_field && preset.asr_model == Some(asr.model.as_str())
+        });
+        if takes_none && language.is_some() {
+            let model = asr.model.clone();
+            self.note(&format!(
+                "{model} finds the spoken language itself, so `asr.language` is removed."
+            ))?;
+        }
+        self.d.cfg.asr.language = language.filter(|_| !takes_none);
+        Ok(())
     }
 
     fn key(&mut self, s: ProviderSection) -> io::Result<Nav> {
@@ -749,17 +879,15 @@ impl Wizard<'_, '_> {
         else {
             return Ok(Nav::Back);
         };
+        *self.d.key_asked.get_mut(s) = true;
         let f = fields(&mut self.d.cfg, s);
         (*f.key, *f.env) = answer;
         Ok(Nav::Next(Step::Test(s)))
     }
 
     async fn test(&mut self, s: ProviderSection) -> io::Result<Nav> {
-        let next = match (s, self.d.mode) {
-            (ProviderSection::Llm, Mode::Voice) => Step::Server(ProviderSection::Asr),
-            (ProviderSection::Llm, _) => Step::FindingTag,
-            (ProviderSection::Asr, _) => Step::Language,
-        };
+        *self.d.skipped.get_mut(s) = false;
+        let next = self.after_server(s);
         let override_var = s.api_key_var();
         if std::env::var(override_var).is_ok_and(|v| !v.trim().is_empty()) {
             self.note(&format!(
@@ -768,15 +896,19 @@ impl Wizard<'_, '_> {
             *self.d.tests.get_mut(s) = Some(TestResult::Skipped(format!("{override_var} is set")));
             return Ok(Nav::Pass(next));
         }
-        // A server found on this computer has answered already; anything else is contacted
-        // only with the user's agreement.
-        let found_here = match *self.d.choice.get(s) {
-            Some(Choice::Found(_)) => true,
-            Some(Choice::SameAsLlm) => matches!(self.d.choice.llm, Some(Choice::Found(_))),
-            _ => false,
+        // A server elsewhere is contacted only with the user's agreement.
+        let url = fields(&mut self.d.cfg, s).url.clone();
+        let origin = diagnostic_origin(&url);
+        let here = is_local_url(&url);
+        // Without that question, Esc after the test goes to the question before it.
+        let go = |step| {
+            if here {
+                Nav::Pass(step)
+            } else {
+                Nav::Next(step)
+            }
         };
-        let origin = diagnostic_origin(fields(&mut self.d.cfg, s).url);
-        if !found_here {
+        if !here {
             let what = match s {
                 ProviderSection::Asr => "one second of silence",
                 ProviderSection::Llm => "a one-line test prompt",
@@ -807,60 +939,70 @@ impl Wizard<'_, '_> {
                     &format!("{mark} {}", sanitize_display_text(&summary)),
                     plain,
                 )?;
-                Ok(if found_here {
-                    Nav::Pass(next)
-                } else {
-                    Nav::Next(next)
-                })
+                Ok(go(next))
             }
-            TestResult::Failed { summary, next_step } => {
-                let mark = style::amber(self.p.color, "✗");
-                self.p.say(
-                    &format!("{mark} {}", sanitize_display_text(&summary)),
-                    plain,
-                )?;
-                if let Some(step) = next_step {
-                    self.note(&format!("To fix: {}", sanitize_display_text(&step)))?;
-                }
-                self.note("Keep them anyway, or answer n to choose the server again.")?;
-                let Some(keep) = self
-                    .p
-                    .confirm("   Keep these settings anyway? [Y/n]", true)?
-                else {
-                    return Ok(Nav::Back);
+            TestResult::Failed {
+                failure,
+                summary,
+                next_step,
+            } => {
+                let f = fields(&mut self.d.cfg, s);
+                let sent_a_key = f.key.is_some() || f.env.is_some();
+                let what = match failure {
+                    ServerFailure::KeyRefused if sent_a_key => {
+                        "The server refused the key.".to_string()
+                    }
+                    ServerFailure::KeyRefused => "The server wants a key.".to_string(),
+                    ServerFailure::KeyMissing | ServerFailure::Other => {
+                        sanitize_display_text(&summary)
+                    }
                 };
-                Ok(if keep {
-                    Nav::Next(next)
-                } else {
-                    Nav::Rewind(Step::Server(s))
-                })
+                let mark = style::amber(self.p.color, "✗");
+                self.p.say(&format!("{mark} {what}"), plain)?;
+                match failure {
+                    ServerFailure::KeyRefused | ServerFailure::KeyMissing => {
+                        if *self.d.key_asked.get(s) {
+                            self.failed_test(s, Some(Step::Key(s)))
+                        } else {
+                            Ok(go(Step::Key(s)))
+                        }
+                    }
+                    ServerFailure::Other => {
+                        if let Some(step) = next_step {
+                            self.note(&format!("To fix: {}", sanitize_display_text(&step)))?;
+                        }
+                        self.failed_test(s, None)
+                    }
+                }
             }
             TestResult::Skipped(_) => Ok(Nav::Next(next)),
         }
     }
 
-    fn language(&mut self) -> io::Result<Nav> {
-        let mut current = self.d.cfg.asr.language.clone().unwrap_or_default();
-        let asr = &self.d.cfg.asr;
-        if let Some(preset) = servers::preset_at(&asr.base_url)
-            && !preset.language_field
-            && preset.asr_model == Some(asr.model.as_str())
-        {
-            let model = asr.model.clone();
-            self.note(&format!(
-                "{model} takes no `language` field, so leave this blank."
-            ))?;
-            current.clear();
+    /// Ask what to do about a server whose test failed. `key` is the key question, offered first
+    /// when the server refused the key.
+    fn failed_test(&mut self, s: ProviderSection, key: Option<Step>) -> io::Result<Nav> {
+        let mut options = vec![
+            (
+                "Choose the server again".to_string(),
+                Nav::Rewind(Step::Server(s)),
+            ),
+            // Skipping either server ends the questions about servers.
+            (skip_label(s), Nav::Next(self.after_servers())),
+            (
+                "Save it anyway".to_string(),
+                Nav::Next(self.after_server(s)),
+            ),
+        ];
+        if let Some(key) = key {
+            options.insert(0, ("Enter the key again".to_string(), Nav::Rewind(key)));
         }
-        let Some(lang) = self.p.ask(
-            "   Spoken language (e.g. en, de; blank: detected)",
-            &current,
-        )?
-        else {
+        let labels: Vec<String> = options.iter().map(|(label, _)| label.clone()).collect();
+        let Some(i) = self.p.choose("   What now?", &labels, 0)? else {
             return Ok(Nav::Back);
         };
-        self.d.cfg.asr.language = (!lang.trim().is_empty()).then(|| lang.trim().to_string());
-        Ok(Nav::Next(Step::Microphone))
+        *self.d.skipped.get_mut(s) = labels[i] == skip_label(s);
+        Ok(options.swap_remove(i).1)
     }
 
     fn microphone(&mut self) -> io::Result<Nav> {
@@ -869,27 +1011,18 @@ impl Wizard<'_, '_> {
             self.note(
                 "This taskvoice binary was built without microphone support (`--file`, `taskvoice text`, and MCP still work; reinstall with default features to record from a microphone).",
             )?;
-            return Ok(Nav::Next(Step::FindingTag));
+            return Ok(Nav::Pass(self.after_servers()));
         }
         let devices = (self.env.input_devices)();
         if devices.is_empty() {
-            writeln!(
-                self.p.out,
-                "   {}",
-                style::amber(
-                    self.p.color,
-                    "No input devices found; using the system default."
-                )
+            self.p.say(
+                "No input devices found; using the system default.",
+                style::amber,
             )?;
-            return Ok(Nav::Pass(Step::FindingTag));
+            return Ok(Nav::Pass(self.after_servers()));
         }
         for (idx, name) in devices.iter().enumerate() {
-            writeln!(
-                self.p.out,
-                "   [{}] {}",
-                idx + 1,
-                sanitize_display_text(name)
-            )?;
+            self.p.say_option(idx + 1, &sanitize_display_text(name))?;
         }
         let current = self
             .d
@@ -907,33 +1040,11 @@ impl Wizard<'_, '_> {
             return Ok(Nav::Back);
         };
         self.d.cfg.audio.device = device;
-        Ok(Nav::Next(Step::FindingTag))
-    }
-
-    fn finding_tag(&mut self) -> io::Result<Nav> {
-        self.heading(if self.env.in_kitty {
-            "Workflow and Kitty"
-        } else {
-            "Workflow"
-        })?;
-        let current = self.d.cfg.behavior.finding_tag.clone();
-        let Some(tag) = self.p.ask_valid(
-            "   Tag for logged findings (e.g. finding, note)",
-            &current,
-            parse_tag,
-        )?
-        else {
-            return Ok(Nav::Back);
-        };
-        self.d.cfg.behavior.finding_tag = tag;
-        Ok(Nav::Next(if self.env.in_kitty {
-            Step::KittyExit
-        } else {
-            Step::Summary
-        }))
+        Ok(Nav::Next(self.after_servers()))
     }
 
     fn kitty_exit(&mut self) -> io::Result<Nav> {
+        self.heading("Kitty")?;
         let current = match self.d.cfg.ui.overlay_exit {
             OverlayExit::Notify => "notify",
             OverlayExit::Pause => "pause",
@@ -970,20 +1081,16 @@ impl Wizard<'_, '_> {
         Ok(Nav::Next(Step::Summary))
     }
 
-    /// Restore any sections excluded by the selected mode from `initial_cfg`, so edits made
-    /// before pressing Esc back to `Mode` (including pasted API keys) are never silently saved.
+    /// Restore the sections of servers left out by the selected mode or skipped from
+    /// `initial_cfg`, so edits made before going back or skipping (including pasted API keys) are
+    /// never silently saved.
     fn restore_excluded_sections(&mut self) {
-        match self.d.mode {
-            Mode::Voice => {}
-            Mode::Typed => {
-                self.d.cfg.asr = self.d.initial_cfg.asr.clone();
-                self.d.cfg.audio = self.d.initial_cfg.audio.clone();
-            }
-            Mode::Agents => {
-                self.d.cfg.llm = self.d.initial_cfg.llm.clone();
-                self.d.cfg.asr = self.d.initial_cfg.asr.clone();
-                self.d.cfg.audio = self.d.initial_cfg.audio.clone();
-            }
+        if !self.d.sets_up(ProviderSection::Llm) {
+            self.d.cfg.llm = self.d.initial_cfg.llm.clone();
+        }
+        if !self.d.sets_up(ProviderSection::Asr) {
+            self.d.cfg.asr = self.d.initial_cfg.asr.clone();
+            self.d.cfg.audio = self.d.initial_cfg.audio.clone();
         }
     }
 
@@ -993,17 +1100,22 @@ impl Wizard<'_, '_> {
         let mut rows: Vec<(&str, String)> = vec![(
             "Capture",
             match self.d.mode {
-                Mode::Voice => "voice and typed text",
-                Mode::Typed => "typed text",
                 Mode::Agents => "coding agents only",
+                _ if !self.d.has(ProviderSection::Llm) => "tasks added by hand",
+                Mode::Voice if self.d.has(ProviderSection::Asr) => "voice and typed text",
+                Mode::Voice | Mode::Typed => "typed text",
             }
             .to_string(),
         )];
-        if self.d.mode != Mode::Agents {
-            rows.push(("Language model", self.describe_server(ProviderSection::Llm)));
+        let asked: &[ProviderSection] = match self.d.mode {
+            Mode::Voice => &[ProviderSection::Llm, ProviderSection::Asr],
+            Mode::Typed => &[ProviderSection::Llm],
+            Mode::Agents => &[],
+        };
+        for &s in asked {
+            rows.push((server_name(s), self.describe_server(s)));
         }
-        if self.d.mode == Mode::Voice {
-            rows.push(("Speech-to-text", self.describe_server(ProviderSection::Asr)));
+        if self.d.sets_up(ProviderSection::Asr) {
             let device = self.d.cfg.audio.device.clone();
             rows.push((
                 "Microphone",
@@ -1013,7 +1125,6 @@ impl Wizard<'_, '_> {
                 ),
             ));
         }
-        rows.push(("Finding tag", self.d.cfg.behavior.finding_tag.clone()));
         if self.d.install_kitty {
             rows.push(("Kitty", "append the overlay keys to kitty.conf".to_string()));
         }
@@ -1038,6 +1149,13 @@ impl Wizard<'_, '_> {
 
     /// `model at origin · key · test`, without the key itself.
     fn describe_server(&mut self, s: ProviderSection) -> String {
+        if !self.d.sets_up(s) {
+            return if self.d.has(s) {
+                "skipped; its settings stay as they are".to_string()
+            } else {
+                "skipped for now".to_string()
+            };
+        }
         let test = match self.d.tests.get(s) {
             Some(TestResult::Passed(_)) => "test passed".to_string(),
             Some(TestResult::Failed { .. }) => "test failed".to_string(),
@@ -1058,11 +1176,6 @@ impl Wizard<'_, '_> {
             diagnostic_origin(f.url)
         )
     }
-}
-
-/// Text as it is, for [`Prompter::say`] with marks painted in already.
-fn plain(_color: bool, text: &str) -> String {
-    text.to_string()
 }
 
 /// Say whether Taskwarrior is installed and ready. A missing one does not stop the setup.
@@ -1139,15 +1252,6 @@ fn parse_non_empty(answer: &str) -> Result<String, String> {
     } else {
         Ok(trimmed.to_string())
     }
-}
-
-fn parse_tag(answer: &str) -> Result<String, String> {
-    crate::domain::sanitize_tag(answer).ok_or_else(|| {
-        format!(
-            "`{}` cannot be a Taskwarrior tag (use letters, digits, - or _, and not a reserved word)",
-            answer.trim()
-        )
-    })
 }
 
 /// `None` for the OS default, else the device chosen by number or named.
@@ -1257,9 +1361,9 @@ fn ask_auth(
     describe_auth(p, section, &answer, new_key.as_deref(), new_env.as_deref())?;
     for name in [section.api_key_var(), section.base_url_var()] {
         if std::env::var(name).is_ok_and(|v| !v.trim().is_empty()) {
-            writeln!(
-                p.out,
-                "   {name} is set and overrides file settings at runtime."
+            p.say(
+                &format!("{name} is set and overrides file settings at runtime."),
+                style::amber,
             )?;
         }
     }
@@ -1294,7 +1398,7 @@ fn describe_auth(
     } else {
         return Ok(());
     };
-    writeln!(p.out, "   {}", style::muted(p.color, &note))
+    p.say(&note, style::muted)
 }
 
 #[cfg(test)]

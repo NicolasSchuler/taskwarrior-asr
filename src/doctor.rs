@@ -219,6 +219,18 @@ struct Verdict {
     /// Advice that belongs in the detail after the summary (`summary — advice`).
     advice: Vec<String>,
     steps: Vec<NextStep>,
+    failure: ServerFailure,
+}
+
+/// What a failed server check failed on, for `taskvoice init`, which asks for a key after the
+/// first two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerFailure {
+    /// The server refused the key sent, or wants one and got none.
+    KeyRefused,
+    /// The variable that should hold the key is unset or no variable name.
+    KeyMissing,
+    Other,
 }
 
 impl Verdict {
@@ -228,7 +240,14 @@ impl Verdict {
             summary: summary.into(),
             advice: Vec::new(),
             steps: Vec::new(),
+            failure: ServerFailure::Other,
         }
+    }
+
+    /// Say what a failed server check failed on.
+    fn because(mut self, failure: ServerFailure) -> Self {
+        self.failure = failure;
+        self
     }
 
     fn skip(summary: impl Into<String>) -> Self {
@@ -306,7 +325,8 @@ fn check_missing_api_key_env(
                     "move a pasted key to `{key}.api_key`, or set `{key}.api_key_env` to the name of the variable that holds it"
                 ),
                 Some("taskvoice config edit".to_string()),
-            ),
+            )
+            .because(ServerFailure::KeyMissing),
         );
     }
     if looks_like_literal_secret(env_name) {
@@ -318,7 +338,8 @@ fn check_missing_api_key_env(
             .fix(
                 format!("check `{key}.api_key_env`, or run `taskvoice init`"),
                 Some("taskvoice config edit".to_string()),
-            ),
+            )
+            .because(ServerFailure::KeyMissing),
         );
     }
     Some(
@@ -329,7 +350,8 @@ fn check_missing_api_key_env(
         .fix(
             format!("export {env_name}=... in your shell profile, or run `taskvoice init`"),
             Some("taskvoice init".to_string()),
-        ),
+        )
+        .because(ServerFailure::KeyMissing),
     )
 }
 
@@ -812,7 +834,8 @@ fn microphone_verdict(probe: &MicProbe, macos: bool) -> Verdict {
 /// What one server's test request found, for `taskvoice init`.
 #[derive(Debug, Clone)]
 pub(crate) struct ServerTest {
-    pub passed: bool,
+    /// What it failed on; `None` when the server can be used.
+    pub failure: Option<ServerFailure>,
     pub summary: String,
     /// What to change, when the test failed.
     pub next_step: Option<String>,
@@ -827,7 +850,8 @@ pub(crate) async fn test_server(cfg: &Config, section: ProviderSection) -> Serve
         ProviderSection::Llm => check_llm_server(cfg.llm.clone()).await,
     };
     ServerTest {
-        passed: verdict.status == CheckStatus::Pass,
+        // A warning is about an optional setting: the server itself answered.
+        failure: (verdict.status == CheckStatus::Fail).then_some(verdict.failure),
         next_step: verdict.steps.first().map(|step| step.text.clone()),
         summary: verdict.summary,
     }
@@ -939,7 +963,9 @@ fn asr_failure(e: &AsrError, cfg: &AsrConfig) -> Verdict {
                 cfg.api_key_env.as_deref(),
                 cfg.api_key.as_deref(),
             );
-            verdict.fix(text, command)
+            verdict
+                .fix(text, command)
+                .because(ServerFailure::KeyRefused)
         }
         AsrError::Timeout { .. } => verdict.fix(
             "raise `asr.timeout_secs` or check the server's load (a model still loading can take this long)",
@@ -1095,7 +1121,9 @@ fn llm_failure(e: &LlmError, cfg: &LlmConfig) -> Verdict {
                 cfg.api_key_env.as_deref(),
                 cfg.api_key.as_deref(),
             );
-            verdict.fix(text, command)
+            verdict
+                .fix(text, command)
+                .because(ServerFailure::KeyRefused)
         }
         LlmError::Timeout { .. } => verdict.fix(
             "raise `llm.timeout_secs`, use a faster model, or check the server's load",
