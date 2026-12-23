@@ -134,7 +134,7 @@ pub fn hotkey_snippet(platform: HotkeyPlatform, exe: &Path) -> String {
          #   taskvoice looks for `task` on PATH, then in {}.\n\
          # - Outside a terminal, captures go to the repository your shell was last in when the\n\
          #   hook from `taskvoice install shell` is set up.\n\
-         # - Failed hotkey captures are kept for `taskvoice retry`; `taskvoice doctor` shows the\n\
+         # - Failed hotkey captures wait in `taskvoice inbox`; `taskvoice doctor` shows the\n\
          #   last error the hotkey worker logged.\n",
         crate::taskwarrior::FALLBACK_TASK_DIRS.join(", ")
     ));

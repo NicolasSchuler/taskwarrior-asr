@@ -282,6 +282,7 @@ fn describe_source(source: Option<&str>) -> String {
         "voice" => "your voice capture".to_owned(),
         "toggle" => "your hotkey capture".to_owned(),
         "retry" => "a retried capture".to_owned(),
+        "inbox" => "an inbox capture".to_owned(),
         "meeting" => "a meeting".to_owned(),
         "add" | "note" | "done" => format!("`taskvoice {source}`"),
         "mcp" => "a coding agent".to_owned(),
@@ -351,6 +352,7 @@ mod tests {
         assert_eq!(ago(4 * 86_400), "4 days ago");
         assert!(ago(30 * 86_400).starts_with("on 2026-11-"));
         assert_eq!(describe_source(Some("text")), " from your typed capture");
+        assert_eq!(describe_source(Some("inbox")), " from an inbox capture");
         assert_eq!(describe_source(Some("add")), " from `taskvoice add`");
         assert_eq!(
             describe_source(Some("today snooze")),

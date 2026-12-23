@@ -43,7 +43,8 @@ pub(crate) use capture::{MicrophoneStatus, pause_hint, render_recording_header};
 pub use help::{HelpGroup, HelpOverlay};
 pub use hints::LeavingReview;
 pub(crate) use hints::{ESSENTIAL, KeyHint, SHORTEST_DISCARD_NOTICE, fit_notice, render_key_hints};
-pub use inbox::{InboxRow, render_inbox_list};
+pub(crate) use inbox::render_inbox_entry;
+pub use inbox::{InboxOrigin, InboxRow, InboxText, render_inbox_list};
 #[cfg(test)]
 pub use lists::Severity;
 pub use lists::{

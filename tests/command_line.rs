@@ -247,7 +247,12 @@ fn without_a_terminal_the_actual_problem_is_named() {
             1,
             "no inbox capture matching `nosuch`",
         ),
-        (&["inbox"], 0, "The inbox is empty."),
+        (&["inbox"], 0, "The inbox is empty.   Captures you queue"),
+        (
+            &["inbox", "2"],
+            1,
+            "there is no capture 2: the inbox is empty",
+        ),
         (&["text"], 1, "text input cannot be empty"),
         (&["text", "Buy milk"], 1, "--yes"),
         (

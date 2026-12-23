@@ -326,7 +326,7 @@ fn laid_out(lead: &Lead, spans: &[Span], width: usize, color: bool) -> Vec<Strin
 /// break.
 fn text_rows(text: &str, whole: &[Range<usize>], room: usize) -> Vec<Range<usize>> {
     if text.width() <= room {
-        return vec![0..text.len()];
+        return std::iter::once(0..text.len()).collect();
     }
     let mut rows: Vec<Range<usize>> = Vec::new();
     for word in words(text, whole, room) {

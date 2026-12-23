@@ -186,7 +186,7 @@ async fn text_dry_run_prints_the_checked_proposals_and_writes_nothing() {
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stdout}\n{stderr}");
     assert_preview_json(&stdout, &uuid);
-    assert!(!stderr.contains("Cancelled"), "{stderr}");
+    assert!(!stderr.contains("Nothing was saved"), "{stderr}");
 
     // As text, and `--yes` changes nothing: a dry run never commits.
     let out = env
@@ -224,7 +224,7 @@ async fn text_dry_run_prints_the_checked_proposals_and_writes_nothing() {
         stdout.ends_with("Would save 2 items. The transcript is attached to each new task.\n"),
         "{stdout}"
     );
-    assert!(!stderr.contains("Cancelled"), "{stderr}");
+    assert!(!stderr.contains("Nothing was saved"), "{stderr}");
 
     assert_eq!(written(&env), before);
     // Each run reads the workspace once (open tasks, project and tag names), and writes nothing.
@@ -353,7 +353,11 @@ fn retry_dry_run_previews_a_saved_capture_and_keeps_it_and_interrupted_ones_queu
     );
     // A saved batch has no transcript to attach.
     assert!(stdout.ends_with("\nWould save 2 items.\n"), "{stdout}");
-    for unsaid in ["Kept saved capture", "Cancelled", "Recovered interrupted"] {
+    for unsaid in [
+        "stays in the inbox",
+        "Nothing was saved",
+        "Recovered interrupted",
+    ] {
         assert!(!stderr.contains(unsaid), "{stderr}");
     }
 
@@ -400,7 +404,7 @@ fn retry_dry_run_previews_a_saved_capture_and_keeps_it_and_interrupted_ones_queu
     let (stdout, stderr) = text(&out);
     assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
     assert!(
-        stderr.contains("is a spoken question, which proposes none; run `taskvoice retry 20261223-101500-000-aaaaaa.wav` to ask it"),
+        stderr.contains("is a spoken question, which proposes none; run `taskvoice inbox 20261223-101500-000-aaaaaa.wav` to ask it"),
         "{stderr}"
     );
     assert!(question.exists());

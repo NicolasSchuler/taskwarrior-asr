@@ -1231,12 +1231,12 @@ fn unreadable_editor_draft_is_an_error_not_an_empty_edit() {
 fn safety_copy_note_reports_a_failed_save() {
     let saved: io::Result<PathBuf> = Ok(PathBuf::from("/state/failed/a.wav"));
     assert_eq!(
-        safety_copy_note("audio", &saved, " (recover with `taskvoice retry`)"),
-        "audio preserved at /state/failed/a.wav (recover with `taskvoice retry`)"
+        safety_copy_note("audio", &saved),
+        "audio preserved at /state/failed/a.wav (recover with `taskvoice inbox a.wav`)"
     );
     let failed: io::Result<PathBuf> = Err(io::Error::other("disk full"));
     assert_eq!(
-        safety_copy_note("audio", &failed, " (recover with `taskvoice retry`)"),
+        safety_copy_note("audio", &failed),
         "audio could NOT be saved: disk full"
     );
 }

@@ -280,7 +280,7 @@ impl SummaryRun<'_> {
         else {
             return Ok(());
         };
-        // Decision D3: unattended, a meeting without a summary is an error unless
+        // Unattended, a meeting without a summary is an error unless
         // `--allow-fallback` accepts the raw-only note. Its session is the copy to reprocess.
         let unsummarized = model_error
             .filter(|_| mode.yes && !allow_fallback)

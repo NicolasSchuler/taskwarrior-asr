@@ -440,8 +440,14 @@ async fn partial_text_commit_prints_the_receipt_of_what_was_saved_then_the_error
     let saved = env.failed_captures();
     assert_eq!(saved.len(), 1, "{saved:?}");
     assert!(stderr.contains(&saved[0].display().to_string()), "{stderr}");
-    assert!(stderr.contains("taskvoice retry"), "{stderr}");
+    assert!(stderr.contains(&inbox_command(&saved[0])), "{stderr}");
     assert_eq!(descriptions(&env), ["First committed task"]);
+}
+
+/// The command an error names for the capture saved at `path`.
+fn inbox_command(path: &std::path::Path) -> String {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    format!("run `taskvoice inbox {name}`")
 }
 
 fn assert_failure_document(
@@ -680,12 +686,30 @@ fn yes_text_with_an_unreachable_model_keeps_the_words_for_retry_and_fails() {
     assert_eq!(meta["stage"], "llm");
     assert_eq!(meta["project"], "paper.ablation");
     assert!(stderr.contains(&path.display().to_string()), "{stderr}");
-    assert!(stderr.contains("taskvoice retry"), "{stderr}");
+    assert!(stderr.contains(&inbox_command(&path)), "{stderr}");
     assert!(stderr.contains("--allow-fallback"), "{stderr}");
     assert!(
         stderr.contains("hint: Start the language model on this computer."),
         "the connection hint must stay: {stderr}"
     );
+
+    // Both commands the error names work: the first keeps the words while the model is down, the
+    // second saves them as one task.
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let still_down = refused(&env, &["inbox", name, "--yes"]);
+    assert!(
+        still_down.contains("Your words are kept in the inbox at"),
+        "{still_down}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    let out = env
+        .cmd()
+        .args(["inbox", name, "--yes", "--allow-fallback"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(descriptions(&env), ["Email reviewers by Friday"]);
+    assert!(!path.exists());
 }
 
 #[test]
@@ -759,7 +783,8 @@ async fn yes_text_with_a_rejected_key_or_unusable_output_keeps_the_words_and_say
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("could not be used"), "{stderr}");
-    assert!(stderr.contains("taskvoice retry"), "{stderr}");
+    let path = only_saved_transcript(&env).0;
+    assert!(stderr.contains(&inbox_command(&path)), "{stderr}");
     assert_eq!(babbling.received_requests().await.unwrap().len(), 2);
     assert!(env.export().is_empty());
     assert_eq!(only_saved_transcript(&env).2["stage"], "llm");
@@ -1292,4 +1317,407 @@ async fn yes_text_saves_the_usable_items_and_names_the_rest() {
     );
     assert!(env.export().is_empty());
     assert_eq!(only_saved_transcript(&env).1, "delete the room task");
+}
+
+// ---------------------------------------------------------------------------------------------
+// `taskvoice inbox`: one list of queued and failed captures.
+// ---------------------------------------------------------------------------------------------
+
+/// Write a capture into `failed/`: `file` with `body`, and a sidecar when `meta` is given.
+fn put_capture(
+    env: &IsolatedEnv,
+    file: &str,
+    body: &str,
+    meta: Option<&str>,
+) -> std::path::PathBuf {
+    let queue = env.state_dir.join("failed");
+    fs::create_dir_all(&queue).unwrap();
+    let path = queue.join(file);
+    fs::write(&path, body).unwrap();
+    if let Some(meta) = meta {
+        fs::write(queue.join(format!("{file}.meta.json")), meta).unwrap();
+    }
+    path
+}
+
+fn one_task(description: &str) -> String {
+    serde_json::json!({
+        "items": [{"kind": "todo", "description": description}],
+        "transcript": description,
+    })
+    .to_string()
+}
+
+fn queued_task(description: &str) -> String {
+    serde_json::json!({
+        "v": 1,
+        "source": "hotkey",
+        "transcript": description,
+        "items": [{"kind": "todo", "description": description}],
+    })
+    .to_string()
+}
+
+fn refused(env: &IsolatedEnv, args: &[&str]) -> String {
+    let out = env.cmd().args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+    assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// Queued and failed captures are numbered together, oldest first, each with its kind, where it
+/// came from or what failed, and its words. What may already be in Taskwarrior is named, never
+/// listed; `retry` still sees only the failed ones, newest first.
+#[test]
+fn the_inbox_lists_queued_and_failed_captures_together_oldest_first() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let meta = r#"{"v": 1, "project": "paper.ablation", "cwd": "/tmp", "stage": "llm", "created_at": "2026-12-21T10:00:00Z"}"#;
+    put_capture(
+        &env,
+        "20261221-100000-000-bbbbbb.txt",
+        "Book the train",
+        Some(meta),
+    );
+    put_capture(
+        &env,
+        "20261220-100000-000-aaaaaa.inbox.json",
+        &queued_task("Email the reviewers"),
+        None,
+    );
+    put_capture(&env, "20261222-100000-000-cccccc.wav", "RIFF", None);
+    put_capture(
+        &env,
+        "20261222-110000-000-dddddd.items.json.committing",
+        &one_task("In progress"),
+        None,
+    );
+
+    let out = env.cmd().args(["inbox", "--list"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("dddddd.items.json.committing"), "{said}");
+    let list = String::from_utf8(out.stdout).unwrap();
+    let at = |needle: &str| {
+        list.find(needle)
+            .unwrap_or_else(|| panic!("no `{needle}`: {list}"))
+    };
+    assert!(list.starts_with("◆ Inbox: 3 captures wait\n"), "{list}");
+    let order = [
+        "  1  ",
+        "hotkey · 1 proposal\n",
+        "     Email the reviewers\n",
+        "  2  ",
+        "proj:paper.ablation · the language model could not sort it into tasks\n",
+        "     Book the train\n",
+        "  3  ",
+        "     a recording\n",
+    ]
+    .map(at);
+    assert!(order.is_sorted(), "{list}");
+    assert!(!list.contains("In progress"), "{list}");
+
+    let out = env.cmd().args(["inbox", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let column = |key: &str| -> Vec<serde_json::Value> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[key].clone())
+            .collect()
+    };
+    use serde_json::json;
+    assert_eq!(column("kind"), ["queued", "failed", "failed"]);
+    assert_eq!(
+        column("source"),
+        [json!("hotkey"), json!(null), json!(null)]
+    );
+    assert_eq!(column("proposals"), [json!(1), json!(null), json!(null)]);
+    assert_eq!(column("error"), [json!(null), json!(null), json!(null)]);
+    assert_eq!(
+        column("preview"),
+        [
+            json!("Email the reviewers"),
+            json!("Book the train"),
+            json!(null)
+        ]
+    );
+    assert_eq!(
+        column("step")[1],
+        "the language model could not sort it into tasks"
+    );
+
+    let out = env
+        .cmd()
+        .args(["retry", "--list", "--json"])
+        .output()
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let names: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["name"])
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "20261222-100000-000-cccccc.wav",
+            "20261221-100000-000-bbbbbb.txt"
+        ]
+    );
+}
+
+/// A number may have moved since the list was read. Without a person who sees the words it never
+/// discards or saves anything; the refusal names a command that does, by file name.
+#[test]
+fn a_number_alone_never_discards_or_saves_without_a_person() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let failed = put_capture(
+        &env,
+        "20261220-100000-000-aaaaaa.items.json",
+        &one_task("Book the train"),
+        None,
+    );
+    let queued = put_capture(
+        &env,
+        "20261221-100000-000-bbbbbb.inbox.json",
+        &queued_task("Email the reviewers"),
+        None,
+    );
+    let drop_failed = "`taskvoice inbox 20261220-100000-000-aaaaaa.items.json --drop`";
+    let drop_queued = "`taskvoice inbox 20261221-100000-000-bbbbbb.inbox.json --drop`";
+    for (args, named) in [
+        (&["inbox", "1", "--drop"][..], drop_failed),
+        (&["inbox", "1", "--drop", "--yes"], drop_failed),
+        (&["inbox", "1", "--drop", "--yes", "--json"], drop_failed),
+        (&["inbox", "2", "--drop", "--yes"], drop_queued),
+        // The oldest is a failed one, which `--drop --yes` never took before.
+        (&["inbox", "--drop", "--yes"], drop_failed),
+        (&["inbox", "--drop"], drop_failed),
+        (
+            &["inbox", "1", "--yes"],
+            "`taskvoice inbox 20261220-100000-000-aaaaaa.items.json --yes`",
+        ),
+        (
+            &["inbox", "--yes"],
+            "`taskvoice inbox 20261220-100000-000-aaaaaa.items.json --yes`",
+        ),
+        (&["inbox", "2", "--yes"], drop_queued),
+        (&["inbox", "20261221", "--yes"], drop_queued),
+        (&["inbox", "3"], "there is no capture 3: 2 wait"),
+        (&["inbox", "0", "--drop"], "there is no capture 0: 2 wait"),
+        // Four digits start a file name.
+        (
+            &["inbox", "2026", "--drop"],
+            "`2026` matches 2 inbox captures",
+        ),
+        (
+            &["inbox", "2025", "--drop"],
+            "no inbox capture matching `2025`",
+        ),
+    ] {
+        let said = refused(&env, args);
+        assert!(said.contains(named), "{args:?}: {said}");
+        assert!(failed.exists() && queued.exists(), "{args:?}: {said}");
+    }
+    assert!(env.export().is_empty());
+
+    // The commands the refusals name work.
+    let name = |path: &std::path::Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+    let out = env
+        .cmd()
+        .args(["inbox", &name(&failed), "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(descriptions(&env), ["Book the train"]);
+    assert!(!failed.exists() && queued.exists());
+    // Saved once: the same command finds nothing to save again.
+    let said = refused(&env, &["inbox", &name(&failed), "--yes", "--json"]);
+    assert!(said.contains("no inbox capture matching"), "{said}");
+    assert_eq!(env.export().len(), 1);
+
+    // As before, `--yes` answers for the oldest queued capture.
+    let out = env
+        .cmd()
+        .args(["inbox", "--drop", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let dropped: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dropped["kind"], "queued");
+    assert_eq!(dropped["dropped"], queued.to_str().unwrap());
+    assert!(!queued.exists());
+}
+
+/// Two commands for the same failed capture at the same time: the second waits for the first, then
+/// finds it gone. It is saved once.
+#[test]
+fn two_processes_opening_one_capture_save_it_once() {
+    if !task_installed() {
+        return;
+    }
+    use std::process::Stdio;
+    let env = IsolatedEnv::new("unused", "unused");
+    let file = "20261220-100000-000-aaaaaa.items.json";
+    put_capture(&env, file, &one_task("Book the train"), None);
+    let children: Vec<_> = (0..4)
+        .map(|at| {
+            let command = if at % 2 == 0 { "inbox" } else { "retry" };
+            env.cmd()
+                .args([command, file, "--yes", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let saved = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .filter(|out| out.status.success() && !out.stdout.starts_with(b"[]"))
+        .count();
+    assert_eq!(descriptions(&env), ["Book the train"]);
+    assert_eq!(saved, 1);
+    assert_eq!(
+        fs::read_dir(env.state_dir.join("failed")).unwrap().count(),
+        0
+    );
+}
+
+/// A capture that a killed taskvoice was saving may already be a task: it is named as such, has no
+/// number, and cannot be opened or discarded through the inbox.
+#[test]
+fn a_capture_claimed_by_a_killed_process_is_named_but_never_opened() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let claimed = [
+        "20261220-100000-000-aaaaaa.items.json.committing",
+        "20261220-110000-000-bbbbbb.inbox.json.committing",
+    ]
+    .map(|file| put_capture(&env, file, &one_task("Perhaps saved"), None));
+    let waiting = put_capture(
+        &env,
+        "20261221-100000-000-cccccc.items.json",
+        &one_task("Book the train"),
+        None,
+    );
+    for name in ["20261220-10", "20261220-11"] {
+        for action in ["--drop", "--yes"] {
+            let said = refused(&env, &["inbox", name, action]);
+            assert!(said.contains("no inbox capture matching"), "{said}");
+        }
+    }
+    let out = env
+        .cmd()
+        .args(["inbox", "20261221", "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("aaaaaa.items.json.committing"), "{said}");
+    assert!(said.contains("bbbbbb.inbox.json.committing"), "{said}");
+    assert_eq!(descriptions(&env), ["Book the train"]);
+    assert!(!waiting.exists() && claimed.iter().all(|path| path.exists()));
+}
+
+/// Captures a newer taskvoice wrote, and damaged ones, keep their number and say why they cannot be
+/// opened. They are not skipped for another capture, and only their name discards them.
+#[test]
+fn captures_this_version_cannot_read_are_listed_refused_and_kept() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let kept = [
+        put_capture(
+            &env,
+            "20261220-100000-000-aaaaaa.inbox.json",
+            r#"{"v": 99, "source": "hotkey", "transcript": "x"}"#,
+            None,
+        ),
+        put_capture(
+            &env,
+            "20261220-110000-000-bbbbbb.txt",
+            "Book the train",
+            Some(
+                r#"{"v": 99, "project": null, "cwd": "/tmp", "stage": "commit", "created_at": "2026-12-20T11:00:00Z"}"#,
+            ),
+        ),
+        put_capture(
+            &env,
+            "20261220-120000-000-cccccc.txt",
+            "Book the hotel",
+            Some(
+                r#"{"v": 1, "project": null, "cwd": "/tmp", "stage": "commit", "created_at": "2026-12-20T12:00:00Z", "kind": "dream"}"#,
+            ),
+        ),
+        put_capture(&env, "20261220-130000-000-dddddd.items.json", "{", None),
+    ];
+    let out = env.cmd().args(["inbox", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let errors: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["error"].as_str().unwrap())
+        .collect();
+    for (error, reason) in errors.iter().zip([
+        "written by a newer taskvoice",
+        "written by a newer taskvoice",
+        "capture kind `dream`",
+        "cannot be read",
+    ]) {
+        assert!(error.contains(reason), "{error}");
+    }
+    for (path, name) in kept.iter().zip(["aaaaaa", "bbbbbb", "cccccc", "dddddd"]) {
+        let file = path.file_name().unwrap().to_str().unwrap();
+        assert!(file.contains(name));
+        let out = env.cmd().args(["inbox", file, "--yes"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(kept.iter().all(|path| path.exists()), "{out:?}");
+    }
+    for path in &kept {
+        let file = path.file_name().unwrap().to_str().unwrap();
+        let out = env.cmd().args(["inbox", file, "--drop"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(!path.exists());
+    }
+    assert_eq!(
+        fs::read_dir(env.state_dir.join("failed")).unwrap().count(),
+        0
+    );
+}
+
+/// `retry` left the help, but scripts that call it, with every argument, still work.
+#[test]
+fn retry_is_hidden_from_the_help_and_still_accepted() {
+    let env = IsolatedEnv::new("unused", "unused");
+    let help = |args: &[&str]| {
+        let out = env.cmd().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let main = help(&["--help"]);
+    assert!(!main.contains("retry"), "{main}");
+    assert!(main.contains("  inbox "), "{main}");
+    assert!(help(&["retry", "--help"]).contains("`taskvoice inbox` lists and opens the same"));
+    let saved = put_capture(
+        &env,
+        "20261220-100000-000-aaaaaa.txt",
+        "Book the train",
+        None,
+    );
+    let listed = help(&["retry", "--list"]);
+    assert!(
+        listed.contains("20261220-100000-000-aaaaaa.txt"),
+        "{listed}"
+    );
+    let dropped = help(&["retry", "20261220", "--drop", "--json"]);
+    let dropped: serde_json::Value = serde_json::from_str(&dropped).unwrap();
+    assert_eq!(dropped["dropped"], saved.to_str().unwrap());
+    assert!(!saved.exists());
 }

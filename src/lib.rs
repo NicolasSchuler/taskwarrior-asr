@@ -35,7 +35,7 @@
 //! Everything taskvoice keeps lives in the state directory ([`config::state_dir`]), private to
 //! the user (`0700` directories, `0600` files). Each file has one owning module:
 //! - `history.jsonl` / `history.lock`: the undo journal ([`history`]).
-//! - `failed/`: captures waiting for `taskvoice retry`, with `.meta.json` sidecars (recovery store).
+//! - `failed/`: captures waiting in `taskvoice inbox`, with `.meta.json` sidecars (recovery store).
 //! - `processing/`: captures still in flight, each locked by its owning process ([`in_flight`]).
 //! - `capture.pid`, `capture.lock`, `toggle.lock`: hotkey worker
 //!   coordination ([`toggle`]).

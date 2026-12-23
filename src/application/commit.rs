@@ -1,6 +1,6 @@
 //! Resolve durable capture state before emitting receipts and notifications.
 
-use super::{CaptureOutput, OutputMode, RECOVER_WITH_RETRY, preserve_in_flight, safety_copy_note};
+use super::{CaptureOutput, OutputMode, preserve_in_flight, safety_copy_note};
 use crate::application::workspace::sync_markdown_warn;
 use crate::capture_commit::{
     AfterCommit, CaptureCommitFailure, CaptureOrigin, CaptureReview, KeptWords, ModelUnavailable,
@@ -16,8 +16,8 @@ use crate::meeting::store::{SessionLock, lock_session};
 use crate::notify::{Event, EventKind, emit_event, send_notification, summarize_committed_items};
 use crate::perf::presentation::format_timings_waterfall;
 use crate::perf::{RunMetrics, record_perf};
-use crate::recovery;
 use crate::recovery::store::{CaptureStage, FailedCapture, save_failed_transcript_with_meta};
+use crate::recovery::{self, inbox_command};
 use crate::shutdown::{stopped_by_signal_error, termination_requested};
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::renderer::InlineRenderer;
@@ -69,6 +69,16 @@ impl<'a> CaptureSource<'a> {
         }
     }
 
+    /// The last line when the capture ends without a save.
+    pub(super) fn not_saved(self) -> &'static str {
+        match self {
+            Self::Voice | Self::Text => "Nothing was saved.",
+            Self::Retry(_) | Self::Inbox(_) => {
+                "Nothing was saved. It stays in the inbox: `taskvoice inbox --list` shows how to open or discard it."
+            }
+        }
+    }
+
     /// What becomes of the capture when Review ends without a commit.
     pub(super) fn leaving(self) -> LeavingReview {
         match self {
@@ -103,13 +113,12 @@ pub(super) fn emit_capture_event(
     emit_event(&execution.cfg.behavior.on_event, &event);
 }
 
-/// Keep the words of a capture the language model could not structure for `taskvoice retry`
-/// instead of committing them: an unattended capture, or one whose user chose to save it for
-/// later. The in-flight copy moves to `failed/` at
-/// stage `llm`; without one, `transcript` is saved with the capture's origin and its `--clipboard`
-/// text (an in-flight recording already carries it); a capture retried from the queue stays where
-/// it is. With `--json`, prints the failure document. Returns the error to exit with, which for a
-/// choice of the user's is [`SavedForLater`].
+/// Keep the words of a capture the language model could not structure in the inbox instead of
+/// committing them: an unattended capture, or one whose user chose to save it for later. The
+/// in-flight copy moves to `failed/` at stage `llm`; without one, `transcript` is saved with the
+/// capture's origin and its `--clipboard` text (an in-flight recording already carries it); a
+/// capture opened from the inbox stays where it is. With `--json`, prints the failure document.
+/// Returns the error to exit with, which for a choice of the user's is [`SavedForLater`].
 pub(super) fn keep_unstructured_capture(
     error: LlmError,
     in_flight: Option<InFlightCapture>,
@@ -158,9 +167,11 @@ pub(super) fn keep_unstructured_capture(
     {
         let ui = output.ui;
         let reason = error.summary();
-        eprintln!(
+        // A closed terminal ends up here too, and `eprintln!` would panic on it.
+        let _ = writeln!(
+            io::stderr().lock(),
             "{}\n  {}",
-            wrap_for_stderr(notice, 0),
+            wrap_for_stderr(&sanitize_display_text(&notice), 0),
             style::muted(
                 ui.color,
                 &wrap_for_stderr(&sanitize_display_text(&reason), 2)
@@ -186,17 +197,17 @@ pub(super) fn keep_unstructured_capture(
 pub(crate) struct SavedForLater;
 
 /// What to tell a user who saved the words for later, or `None` when they could not be kept.
-fn saved_for_later(kept: &KeptWords) -> Option<&'static str> {
-    match kept {
-        KeptWords::Saved(_) => Some("Saved for later: run `taskvoice retry` once the model works."),
-        KeptWords::StillQueued(_) => {
-            Some("Still saved for later: run `taskvoice retry` once the model works.")
-        }
-        KeptWords::StillInInbox(_) => {
-            Some("Kept in the inbox: run `taskvoice inbox` once the model works.")
-        }
-        KeptWords::NotKept(_) | KeptWords::Meeting(_) => None,
-    }
+fn saved_for_later(kept: &KeptWords) -> Option<String> {
+    let (said, path) = match kept {
+        KeptWords::Saved(path) => ("Saved for later", path),
+        KeptWords::StillQueued(path) => ("Still saved for later", path),
+        KeptWords::StillInInbox(path) => ("Kept in the inbox", path),
+        KeptWords::NotKept(_) | KeptWords::Meeting(_) => return None,
+    };
+    Some(format!(
+        "{said}: run `{}` once the model works.",
+        inbox_command(path)
+    ))
 }
 
 /// Commit a reviewed capture, then print the receipt, notify and sync.
@@ -421,14 +432,10 @@ fn report_commit_failure(
                 FailedCapture::Transcript(_) => "transcript",
                 _ => "audio",
             };
-            failure.context(safety_copy_note(
-                what,
-                &Ok(saved.path().to_path_buf()),
-                RECOVER_WITH_RETRY,
-            ))
+            failure.context(safety_copy_note(what, &Ok(saved.path().to_path_buf())))
         }
         OriginalFate::NotRequeued(err) if had_in_flight => {
-            failure.context(safety_copy_note("recording", &Err(err), RECOVER_WITH_RETRY))
+            failure.context(safety_copy_note("recording", &Err(err)))
         }
         _ => failure,
     };

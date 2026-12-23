@@ -1543,7 +1543,7 @@ async fn worker_sends_the_forwarded_instructions_to_the_llm() {
     assert!(body.contains(INSTRUCTIONS), "{body}");
 }
 
-/// Decision D3: nobody reviews a hotkey capture, so words the LLM could not structure are
+/// Nobody reviews a hotkey capture, so words the LLM could not structure are
 /// kept for `taskvoice retry` (and the worker fails) unless `--allow-fallback` was given.
 #[tokio::test]
 async fn worker_without_llm_keeps_the_capture_for_retry_and_notifies() {

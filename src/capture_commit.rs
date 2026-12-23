@@ -1,5 +1,5 @@
 //! Commit a capture's items to Taskwarrior and, when that fails, save what was not committed so
-//! `taskvoice retry` can finish the job without duplicating anything.
+//! `taskvoice inbox` can finish the job without duplicating anything.
 //!
 //! Shared by the interactive flow, the hotkey worker and the meeting flow. Terminal output,
 //! notifications, perf records and Markdown sync stay with those callers.
@@ -16,11 +16,11 @@ use crate::domain::{CommitOptions, ItemKind, StructuredItem};
 use crate::history::{CommittedItem, UndoBatch};
 use crate::in_flight::InFlightCapture;
 use crate::llm::LlmError;
-use crate::recovery::RetryClaim;
 use crate::recovery::store::{
     CaptureKind, CaptureStage, FailedCapture, FailedCaptureMeta, save_failed_items_with_meta,
     save_failed_transcript_with_meta, save_reviewed_items,
 };
+use crate::recovery::{RetryClaim, inbox_command};
 use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError};
 use crate::text::count_noun;
 
@@ -153,7 +153,7 @@ impl CommitOptions {
     }
 }
 
-/// Where a capture was made. Written next to anything saved for `taskvoice retry` so the retry
+/// Where a capture was made. Written next to anything saved after a failure so that opening it
 /// runs in the same project and directory with the same instructions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureOrigin {
@@ -202,7 +202,7 @@ impl CaptureOrigin {
 /// What happened to the part of a capture that was not committed.
 #[derive(Debug)]
 pub enum SavedRemainder {
-    /// Saved for `taskvoice retry` at this path.
+    /// Waits in `taskvoice inbox` at this path.
     Saved(PathBuf),
     /// Saving failed; the remainder exists only in the error message.
     SaveFailed(std::io::Error),
@@ -506,7 +506,7 @@ pub struct FailureDetails<'a> {
     pub not_committed: &'a [StructuredItem],
     /// Items written with an unknown outcome: check Taskwarrior before repeating them.
     pub uncertain: &'a [StructuredItem],
-    /// The saved capture `taskvoice retry` picks up, if anything was saved.
+    /// The saved capture `taskvoice inbox` opens, if anything was saved.
     pub saved_for_retry: Option<&'a Path>,
     /// Evidence to compare with Taskwarrior before recovering anything by hand.
     pub check: Option<&'a Path>,
@@ -514,6 +514,7 @@ pub struct FailureDetails<'a> {
 
 impl FailureDetails<'_> {
     pub fn to_json(&self) -> Value {
+        // Kept as it was for scripts; `retry` takes the same captures as `inbox`.
         let retry_command = self
             .saved_for_retry
             .and_then(Path::file_name)
@@ -553,7 +554,7 @@ pub fn failure_document(
 /// Where the words of a capture the language model could not structure went.
 #[derive(Debug)]
 pub enum KeptWords {
-    /// Saved for `taskvoice retry` at this path.
+    /// Waits in `taskvoice inbox` at this path.
     Saved(PathBuf),
     /// The capture came from the retry queue and is still there, at this path.
     StillQueued(PathBuf),
@@ -565,8 +566,8 @@ pub enum KeptWords {
     Meeting(String),
 }
 
-/// Decision D3: an unattended capture (`--yes` or the hotkey) whose words the language model
-/// could not structure is kept for `taskvoice retry` instead of becoming a raw-text task. This
+/// An unattended capture (`--yes` or the hotkey) whose words the language model
+/// could not structure waits in `taskvoice inbox` instead of becoming a raw-text task. This
 /// also covers a model that answers but whose reply is still unusable after the repair request:
 /// unattended commits hold only model-structured or human-confirmed items. `--allow-fallback`
 /// restores the raw-text task.
@@ -579,7 +580,7 @@ pub struct ModelUnavailable {
 }
 
 impl ModelUnavailable {
-    /// The capture `taskvoice retry` will pick up, if it was kept.
+    /// The capture `taskvoice inbox` opens, if it was kept.
     pub fn saved_path(&self) -> Option<&Path> {
         match &self.kept {
             KeptWords::Saved(path)
@@ -639,30 +640,41 @@ impl ModelUnavailable {
     }
 }
 
-/// How every capture surface (an interactive `--yes` capture, `retry`, the hotkey) says that
-/// the words wait in the retry queue.
-const KEPT_FOR_RETRY: &str = "Your words are kept for `taskvoice retry`";
+/// How every capture surface (an interactive `--yes` capture, `inbox`, the hotkey) says that the
+/// words wait.
+const WORDS_KEPT: &str = "Your words are kept";
 
 impl fmt::Display for ModelUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ", self.headline())?;
+        // What opens the words again: with a model that did answer there is nothing to wait for.
+        let answered = matches!(self.error, LlmError::NothingToSave);
+        let open = |path: &Path| match (inbox_command(path), answered) {
+            (command, true) => format!("`{command}` opens them"),
+            (command, false) => format!("run `{command}` once the model works"),
+        };
+        const AS_ONE_TASK: &str =
+            "With `--yes --allow-fallback` it saves them as one task, word for word";
         match &self.kept {
             KeptWords::Saved(path) => write!(
                 f,
-                "{KEPT_FOR_RETRY} at {}: run it once the model works, or add `--allow-fallback` to save them as one task, word for word",
-                path.display()
+                "{WORDS_KEPT} at {}: {}. {AS_ONE_TASK}",
+                path.display(),
+                open(path)
             ),
             KeptWords::StillQueued(path) => write!(
                 f,
-                "{} stays in the retry queue: run `taskvoice retry` again once the model works, or add `--allow-fallback` to save the words as one task, word for word",
-                path.display()
+                "{WORDS_KEPT} in the inbox at {}: {}. {AS_ONE_TASK}",
+                path.display(),
+                open(path)
             ),
             KeptWords::StillInInbox(path) => write!(
                 f,
-                "{} stays in the inbox: run `taskvoice inbox` again once the model works",
-                path.display()
+                "{WORDS_KEPT} in the inbox at {}: {}",
+                path.display(),
+                open(path)
             ),
-            KeptWords::NotKept(why) => write!(f, "Your words could NOT be kept for retry ({why})"),
+            KeptWords::NotKept(why) => write!(f, "Your words could NOT be kept ({why})"),
             KeptWords::Meeting(id) => write!(
                 f,
                 "The meeting has no summary; its transcript and note are saved: run `taskvoice meeting reprocess {id}` once the model works, or add `--allow-fallback` to accept the note without a summary"
@@ -722,10 +734,11 @@ impl fmt::Display for CaptureCommitFailure {
             match &self.remainder {
                 SavedRemainder::Saved(path) => write!(
                     f,
-                    "; the {} {} saved to {} (run `taskvoice retry` to commit only those)",
+                    "; the {} {} saved to {} (run `{}` to save only those)",
                     count_noun(n, "uncommitted item", "uncommitted items"),
                     if n == 1 { "was" } else { "were" },
-                    path.display()
+                    path.display(),
+                    inbox_command(path)
                 )?,
                 SavedRemainder::SaveFailed(err) => write!(
                     f,
@@ -749,8 +762,9 @@ impl fmt::Display for CaptureCommitFailure {
                     };
                     write!(
                         f,
-                        "; {kind} preserved at {} (recover with `taskvoice retry`)",
-                        path.display()
+                        "; {kind} preserved at {} (recover with `{}`)",
+                        path.display(),
+                        inbox_command(path)
                     )?
                 }
                 SavedRemainder::SaveFailed(err) => {
@@ -768,7 +782,7 @@ impl fmt::Display for CaptureCommitFailure {
 
 impl std::error::Error for CaptureCommitFailure {}
 
-/// What [`commit_capture_saving`] keeps for `taskvoice retry` when nothing could be committed.
+/// What [`commit_capture_saving`] keeps for `taskvoice inbox` when nothing could be committed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SaveOnTotalFailure<'a> {
     /// Nothing: the caller keeps its own copy (the capture being retried, a meeting session).
@@ -781,7 +795,7 @@ pub(crate) enum SaveOnTotalFailure<'a> {
 }
 
 /// Commit `items` and record them for `taskvoice undo`. On failure, save what remains for
-/// `taskvoice retry`: the uncommitted items after a partial commit, or
+/// `taskvoice inbox`: the uncommitted items after a partial commit, or
 /// `transcript_on_total_failure` when nothing was committed (pass `None` when the caller keeps
 /// its own copy, e.g. the capture being retried or a meeting session). Saved captures keep the
 /// `source_annotation` of `opts`, so `retry` annotates their tasks the same way.
@@ -948,7 +962,12 @@ mod tests {
         );
         // The terminal has room for the file itself.
         let terminal = saved.to_string();
-        assert!(terminal.contains("/state/failed/a.txt"), "{terminal}");
+        assert!(
+            terminal.contains(
+                "at /state/failed/a.txt: run `taskvoice inbox a.txt` once the model works"
+            ),
+            "{terminal}"
+        );
         let lost = failure(KeptWords::NotKept("disk full at /state".into()));
         assert_eq!(
             lost.notice_body(),

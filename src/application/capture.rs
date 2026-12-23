@@ -243,7 +243,7 @@ pub(crate) async fn run_voice_flow(
             CaptureStageOutput::Cancelled => {
                 end_before_transcription(&mut renderer, &mut guard, &prefetch);
                 if !mode.json && !mode.plain {
-                    eprintln!("{}", style::muted(ui.color, "Cancelled."));
+                    eprintln!("{}", style::muted(ui.color, "Recording discarded."));
                 }
                 return Ok(FlowOutcome::Cancelled);
             }
@@ -651,7 +651,7 @@ pub(super) async fn process_recording(
         }
         Ok(StageResult::Cancelled) => {
             prefetch_handle.abort();
-            return end_before_commit(renderer, guard, in_flight, no_safety_copy, mode, ui);
+            return end_before_commit(renderer, guard, in_flight, no_safety_copy, source, mode, ui);
         }
         Err(err) => {
             prefetch_handle.abort();
@@ -758,7 +758,7 @@ pub(super) async fn process_recording(
             Ok(RecordingOutcome::ReRecord)
         }
         Ok(StructureStep::Reviewed(ReviewDecision::Cancel, _)) => {
-            end_before_commit(renderer, guard, in_flight, no_safety_copy, mode, ui)
+            end_before_commit(renderer, guard, in_flight, no_safety_copy, source, mode, ui)
         }
         Err(err) => {
             let failure = preserve_in_flight(in_flight, CaptureStage::Review, no_safety_copy, err);
@@ -776,6 +776,7 @@ fn end_before_commit(
     guard: &mut TerminalGuard,
     in_flight: Option<InFlightCapture>,
     no_safety_copy: Option<String>,
+    source: CaptureSource<'_>,
     mode: OutputMode,
     ui: UiContext,
 ) -> anyhow::Result<RecordingOutcome> {
@@ -796,7 +797,10 @@ fn end_before_commit(
     warn_unless_json(removal_warning, mode, ui);
     // A dry run ends here after printing its preview.
     if !mode.json && !mode.dry_run {
-        eprintln!("{}", style::muted(ui.color, "Cancelled."));
+        eprintln!(
+            "{}",
+            style::muted(ui.color, &wrap_for_stderr(source.not_saved(), 0))
+        );
     }
     Ok(RecordingOutcome::Cancelled)
 }
@@ -967,6 +971,7 @@ pub(super) async fn run_text_string_flow(
                 &mut guard,
                 in_flight,
                 no_safety_copy,
+                source,
                 mode,
                 ui,
             )?;

@@ -1,4 +1,8 @@
 //! Select and recover a saved input in its original workspace.
+//!
+//! `taskvoice inbox` opens the captures saved after a failure with [`replay_failed_capture`] and
+//! discards them with [`discard_failed_capture`]. `retry` is the older command for the same
+//! captures: hidden from the help, kept for scripts with its own `--json` and order.
 
 use super::capture::{run_text_string_flow, run_voice_flow};
 use super::commit::{CaptureExecution, CaptureSource, ReviewedCapture, commit_and_finalize};
@@ -10,20 +14,20 @@ use crate::application::workspace::emit_context_warning;
 use crate::application::{ConfirmationRequired, OutputMode, require_confirmation_possible};
 use crate::capture_commit::{CaptureOrigin, CaptureReview};
 use crate::cli::{AskArgs, RetryArgs};
-use crate::config::{Config, shell_arg};
+use crate::config::Config;
 use crate::context::resolve_context;
 use crate::domain::CommitOptions;
 use crate::in_flight::promote_orphaned_captures;
 use crate::meeting::store::lock_session_for_drop;
 use crate::perf::RunMetrics;
-use crate::recovery;
-use crate::recovery::inbox::SOURCE_NOTE;
+use crate::recovery::inbox::{SOURCE_NOTE, entry_name};
 use crate::recovery::store::{
     CaptureKind, FailedCapture, FailedCaptureMeta, FailedItemsPayload, RetryLockGuard,
     acquire_retry_lock, delete_failed_capture, failed_capture_preview, failed_dir,
     find_latest_failed_capture, list_failed_captures, load_metadata, meta_path_for, metadata_error,
     newer_format, read_failed_items_payload, saved_capture_time, try_retry_lock,
 };
+use crate::recovery::{self, inbox_command};
 use crate::state::format::NewerFormat;
 use crate::taskwarrior::TaskwarriorClient;
 use crate::ui::input::read_prompt_line;
@@ -160,7 +164,10 @@ pub(crate) fn run_saved_items_flow(
             renderer.clear()?;
             guard.restore();
             if !mode.json && !mode.dry_run {
-                eprintln!("{}", style::muted(ui.color, "Cancelled."));
+                eprintln!(
+                    "{}",
+                    style::muted(ui.color, &wrap_for_stderr(source.not_saved(), 0))
+                );
             }
             Ok(FlowOutcome::Cancelled)
         }
@@ -182,17 +189,12 @@ fn select_failed_capture(
     let captures = list_failed_captures(state_dir);
     let mut matches = Vec::new();
     for cap in captures {
-        let fname = cap
-            .path()
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if fname == raw || fname.starts_with(raw) {
+        if entry_name(cap.path()).starts_with(raw) {
             matches.push(cap);
         }
     }
     match matches.len() {
-        0 => bail!("no saved failed capture matching `{raw}` (run `taskvoice retry --list`)"),
+        0 => bail!("no saved failed capture matching `{raw}` (run `taskvoice inbox --list`)"),
         1 => Ok(matches.into_iter().next()),
         n => bail!(
             "ambiguous failed capture selector `{raw}` matched {n} files; pass a longer prefix"
@@ -201,7 +203,7 @@ fn select_failed_capture(
 }
 
 /// Whether a saved capture is a spoken `ask` question rather than a capture for tasks.
-fn is_saved_question(capture: &FailedCapture, meta: Option<&FailedCaptureMeta>) -> bool {
+pub(super) fn is_saved_question(capture: &FailedCapture, meta: Option<&FailedCaptureMeta>) -> bool {
     matches!(capture, FailedCapture::AudioWav(_))
         && meta.is_some_and(FailedCaptureMeta::is_question)
 }
@@ -220,7 +222,7 @@ fn retry_label(capture: &FailedCapture, meta: Option<&FailedCaptureMeta>) -> &'s
 ///
 /// Steps: take `retry.lock` and surface captures needing attention ([`prepare_retry`]), then
 /// either [`list_saved_captures`], or select one, read its sidecar ([`load_retry_meta`]) and
-/// [`drop_saved_capture`] or replay it in the scope it was captured in ([`retry_scope`]).
+/// [`drop_saved_capture`] or [`replay_failed_capture`].
 pub(crate) async fn run_retry_flow(
     request: CaptureRequest<'_>,
     output: CaptureOutput,
@@ -242,24 +244,47 @@ pub(crate) async fn run_retry_flow(
         return Ok(());
     };
     let meta = load_retry_meta(&capture, args.drop, output)?;
-    let question = is_saved_question(&capture, meta.as_ref());
     if args.drop {
-        let saved = SavedCapture {
-            capture: &capture,
-            meta: meta.as_ref(),
-            question,
-        };
-        return drop_saved_capture(request.state_dir, saved, args, output);
+        return drop_saved_capture(request.state_dir, &capture, meta.as_ref(), args, output);
     }
+    let name = sanitize_display_text(&entry_name(capture.path()));
+    let doing = if is_saved_question(&capture, meta.as_ref()) {
+        "Asking saved question"
+    } else {
+        "Retrying"
+    };
+    replay_failed_capture(request, output, &capture, meta.as_ref(), |project| {
+        eprintln!(
+            "{} {doing} {name}{}",
+            style::cyan(ui.color, "↻"),
+            project.map(|p| format!(" [proj:{p}]")).unwrap_or_default()
+        );
+    })
+    .await
+    .map(|_| ())
+}
 
+/// Send a capture saved after a failure through the steps it still needs, in the scope it was
+/// captured in, and end in Review (or, for a spoken question, in its answer). The caller holds
+/// `retry.lock` and read `meta` with [`load_retry_meta`].
+///
+/// `announce` says what is opened, with the project it is replayed for, once nothing stands in the
+/// way any more; `--json` stays silent. The capture is claimed before the first write and leaves
+/// the queue only when it was saved; leaving Review keeps it.
+pub(super) async fn replay_failed_capture(
+    request: CaptureRequest<'_>,
+    output: CaptureOutput,
+    capture: &FailedCapture,
+    meta: Option<&FailedCaptureMeta>,
+    announce: impl FnOnce(Option<&str>),
+) -> anyhow::Result<FlowOutcome> {
+    let CaptureOutput { mode, ui, .. } = output;
+    let question = is_saved_question(capture, meta);
     if question && mode.dry_run {
-        let name = capture
-            .path()
-            .file_name()
-            .map(|name| sanitize_display_text(&name.to_string_lossy()))
-            .unwrap_or_default();
         bail!(
-            "`retry --dry-run` previews the items a saved capture proposes, and `{name}` is a spoken question, which proposes none; run `taskvoice retry {name}` to ask it"
+            "`retry --dry-run` previews the items a saved capture proposes, and `{}` is a spoken question, which proposes none; run `{}` to ask it",
+            sanitize_display_text(&entry_name(capture.path())),
+            sanitize_display_text(&inbox_command(capture.path()))
         );
     }
     // Answering a question commits nothing, so only captures need a way to confirm.
@@ -269,33 +294,20 @@ pub(crate) async fn run_retry_flow(
     let clipboard = if question {
         None
     } else {
-        saved_clipboard(&capture, meta.as_ref(), mode)?
+        saved_clipboard(capture, meta, mode)?
     };
-    let scope = retry_scope(&request, meta.as_ref());
+    let scope = retry_scope(&request, meta);
     if !mode.json {
-        eprintln!(
-            "{} {} {}{}",
-            style::cyan(ui.color, "↻"),
-            if question {
-                "Asking saved question"
-            } else {
-                "Retrying"
-            },
-            sanitize_display_text(&file_name(capture.path())),
-            scope
-                .project
-                .map(|p| format!(" [proj:{p}]"))
-                .unwrap_or_default()
-        );
+        announce(scope.project);
     }
     let retry_cfg = scope.config(request.cfg);
     let mut saved = scope.request(
         &request,
         &retry_cfg,
-        saved_capture_time(capture.path(), meta.as_ref()),
+        saved_capture_time(capture.path(), meta),
     );
     saved.clipboard = clipboard;
-    let result = match &capture {
+    let outcome = match capture {
         FailedCapture::AudioWav(path) if question => {
             let ask = AskArgs {
                 question: Vec::new(),
@@ -317,33 +329,47 @@ pub(crate) async fn run_retry_flow(
             output,
             read_failed_items_payload(path)?,
             CaptureSource::Retry(path),
-            meta.as_ref(),
+            meta,
             None,
         ),
-    };
-
-    match result? {
-        FlowOutcome::Committed => {
-            // Only a spoken question has no mutation and therefore no claim.
-            if question {
-                delete_failed_capture(capture.path())?;
-            }
-            Ok(())
-        }
-        FlowOutcome::Cancelled => {
-            // Cancelling Review, or a saved question before its answer, keeps the capture. A dry
-            // run's preview already said nothing was written.
-            if !mode.json && !mode.dry_run {
-                let name = shell_arg(Path::new(&file_name(capture.path())));
-                let kept = format!(
-                    "Kept the saved capture: `taskvoice retry {name}` opens it again, `taskvoice retry {name} --drop` deletes it."
-                );
-                let kept = wrap_for_stderr(&sanitize_display_text(&kept), 2);
-                eprintln!("  {}", style::muted(ui.color, &kept));
-            }
-            Ok(())
-        }
+    }?;
+    match outcome {
+        // Only a spoken question has no mutation and therefore no claim.
+        FlowOutcome::Committed if question => delete_failed_capture(capture.path())?,
+        FlowOutcome::Committed => {}
+        // Review said that the capture stays; a question before its answer did not.
+        FlowOutcome::Cancelled if question && !mode.json => eprintln!(
+            "{}",
+            style::muted(ui.color, "The question stays in the inbox.")
+        ),
+        FlowOutcome::Cancelled => {}
     }
+    Ok(outcome)
+}
+
+/// Take `retry.lock` for a command that changes a waiting capture. Another taskvoice may hold it
+/// for as long as its Review is open, so this says what it waits for.
+pub(super) fn lock_waiting_captures(
+    state_dir: &Path,
+    output: CaptureOutput,
+) -> anyhow::Result<RetryLockGuard> {
+    let lock = match try_retry_lock(state_dir)? {
+        Some(lock) => lock,
+        None => {
+            if !output.mode.json {
+                let waiting = "Another taskvoice has a waiting capture open. This command goes on when that one is done; Ctrl-C stops it.";
+                eprintln!(
+                    "{}",
+                    style::muted(output.ui.color, &wrap_for_stderr(waiting, 0))
+                );
+            }
+            acquire_retry_lock(state_dir)?
+        }
+    };
+    if crate::shutdown::termination_requested() {
+        return Err(crate::shutdown::stopped_by_signal_error());
+    }
+    Ok(lock)
 }
 
 /// Take `retry.lock` (waiting for it, or only if free for `--list`), name captures that need a
@@ -358,11 +384,8 @@ pub(super) fn prepare_retry(
     let lock = if list_only {
         try_retry_lock(state_dir)?
     } else {
-        Some(acquire_retry_lock(state_dir)?)
+        Some(lock_waiting_captures(state_dir, output)?)
     };
-    if crate::shutdown::termination_requested() {
-        return Err(crate::shutdown::stopped_by_signal_error());
-    }
     for path in recovery::pending_checks(state_dir) {
         if lock.is_none() && path.extension().is_some_and(|ext| ext == "committing") {
             continue;
@@ -416,7 +439,7 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
                         "meta_error": err.to_string(),
                     }),
                 };
-                entry["name"] = json!(file_name(c.path()));
+                entry["name"] = json!(entry_name(c.path()));
                 entry["preview"] = json!(failed_capture_preview(c));
                 entry
             })
@@ -440,7 +463,7 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
         let (label, detail) = list_entry(&c);
         let lead = format!(
             "  [{label}] {}  ",
-            sanitize_display_text(&file_name(c.path()))
+            sanitize_display_text(&entry_name(c.path()))
         );
         let detail = sanitize_display_text(&detail);
         let runs = [Run::words(&detail, style::muted).gap(0)];
@@ -461,18 +484,10 @@ fn list_saved_captures(state_dir: &Path, output: CaptureOutput) -> anyhow::Resul
         "{}",
         style::muted(
             ui.stdout_color,
-            "  `taskvoice retry` takes the newest, `taskvoice retry NAME` a given one"
+            "  `taskvoice inbox NAME` opens one, `taskvoice inbox` the oldest"
         )
     )?;
     Ok(())
-}
-
-/// The file name of a saved capture, which `retry NAME` and `--drop` accept.
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
 }
 
 /// The label and detail `retry --list` prints for one saved capture.
@@ -502,7 +517,7 @@ fn list_entry(capture: &FailedCapture) -> (&'static str, String) {
 /// The selected capture's sidecar. A sidecar that cannot be read, or a capture kind only a newer
 /// taskvoice knows, stops a replay; `--drop` warns and goes on, so such a capture can still be
 /// removed.
-fn load_retry_meta(
+pub(super) fn load_retry_meta(
     capture: &FailedCapture,
     dropping: bool,
     output: CaptureOutput,
@@ -515,51 +530,80 @@ fn load_retry_meta(
         }
         Err(err) => return Err(metadata_error(err)),
     };
-    // A capture kind a newer taskvoice saved: only that version knows how to retry it.
-    if let Some(CaptureKind::Other(kind)) = meta.as_ref().map(|m| &m.kind)
-        && !dropping
-    {
-        return Err(NewerFormat {
-            file: capture.path().to_path_buf(),
-            what: "the saved capture".into(),
-            detail: format!("capture kind `{}`", sanitize_display_text(kind)),
-        }
-        .into());
+    if let Some(newer) = newer_kind(capture, meta.as_ref()).filter(|_| !dropping) {
+        return Err(newer.into());
     }
     Ok(meta)
 }
 
-/// The capture `retry` acts on, with its sidecar and whether it is a spoken question.
-#[derive(Clone, Copy)]
-struct SavedCapture<'a> {
-    capture: &'a FailedCapture,
-    meta: Option<&'a FailedCaptureMeta>,
-    question: bool,
+/// Why a capture of a kind only a newer taskvoice knows cannot be opened, or `None` for the kinds
+/// this one knows.
+pub(super) fn newer_kind(
+    capture: &FailedCapture,
+    meta: Option<&FailedCaptureMeta>,
+) -> Option<NewerFormat> {
+    let CaptureKind::Other(kind) = &meta?.kind else {
+        return None;
+    };
+    Some(NewerFormat {
+        file: capture.path().to_path_buf(),
+        what: "the saved capture".into(),
+        detail: format!("capture kind `{}`", sanitize_display_text(kind)),
+    })
 }
 
-/// `retry --drop`: confirm when no name was given, clear the meeting's pending retry, and remove
-/// the capture and its sidecar.
+/// `retry --drop`: confirm when no name was given, then [`discard_failed_capture`].
 fn drop_saved_capture(
     state_dir: &Path,
-    saved: SavedCapture<'_>,
+    capture: &FailedCapture,
+    meta: Option<&FailedCaptureMeta>,
     args: &RetryArgs,
     output: CaptureOutput,
 ) -> anyhow::Result<()> {
-    let SavedCapture {
-        capture,
-        meta,
-        question,
-    } = saved;
     let CaptureOutput { mode, ui, .. } = output;
     let explicit_selector = args
         .id
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    if !explicit_selector && !mode.yes && !confirm_drop(saved, output)? {
+    if !explicit_selector && !mode.yes && !confirm_drop(capture, meta, output)? {
         eprintln!("{}", style::muted(ui.color, "Cancelled."));
         return Ok(());
     }
+    discard_failed_capture(state_dir, capture, meta)?;
+    let mut out = io::stdout().lock();
+    if mode.json {
+        writeln!(
+            out,
+            "{}",
+            crate::text::to_json_pretty(&json!({
+                "dropped": capture.path(),
+                "kind": capture.kind_label(),
+            }))?
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{} Dropped saved {} {}",
+            style::green(ui.stdout_color, "✓"),
+            if is_saved_question(capture, meta) {
+                "question"
+            } else {
+                "capture"
+            },
+            capture.path().display()
+        )?;
+    }
+    Ok(())
+}
+
+/// Delete a capture saved after a failure for good, with its sidecar, and clear its meeting's
+/// pending retry. The caller holds `retry.lock`.
+pub(super) fn discard_failed_capture(
+    state_dir: &Path,
+    capture: &FailedCapture,
+    meta: Option<&FailedCaptureMeta>,
+) -> anyhow::Result<()> {
     let session = meta
         .and_then(|m| m.meeting_id.as_deref())
         .map(|id| lock_session_for_drop(state_dir, id))
@@ -579,39 +623,25 @@ fn drop_saved_capture(
     {
         return Err(err.into());
     }
-    let mut out = io::stdout().lock();
-    if mode.json {
-        writeln!(
-            out,
-            "{}",
-            crate::text::to_json_pretty(&json!({
-                "dropped": capture.path(),
-                "kind": capture.kind_label(),
-            }))?
-        )?;
-    } else {
-        writeln!(
-            out,
-            "{} Dropped saved {} {}",
-            style::green(ui.stdout_color, "✓"),
-            if question { "question" } else { "capture" },
-            capture.path().display()
-        )?;
-    }
     Ok(())
 }
 
 /// Ask before dropping the newest capture when no name was given. Refuses with
 /// [`ConfirmationRequired`] when it cannot ask (no terminal, or `--json`).
-fn confirm_drop(saved: SavedCapture<'_>, output: CaptureOutput) -> anyhow::Result<bool> {
-    let summary = drop_summary(saved);
+fn confirm_drop(
+    capture: &FailedCapture,
+    meta: Option<&FailedCaptureMeta>,
+    output: CaptureOutput,
+) -> anyhow::Result<bool> {
+    let summary = drop_summary(capture, meta);
     if !output.ui.can_prompt || output.mode.json {
         return Err(ConfirmationRequired(format!(
-            "refusing to drop newest {summary} without a name or confirmation (pass a NAME from `taskvoice retry --list`, or `--yes`)"
+            "refusing to drop newest {summary} without a name or confirmation (name it with `{} --drop`, or pass `--yes`)",
+            sanitize_display_text(&inbox_command(capture.path()))
         ))
         .into());
     }
-    if let Some(words) = failed_capture_preview(saved.capture) {
+    if let Some(words) = failed_capture_preview(capture) {
         let words = sanitize_display_text(&words);
         for row in quote_rows(&words, usize::MAX, output.ui.width, output.ui.color) {
             eprintln!("{row}");
@@ -626,9 +656,8 @@ fn confirm_drop(saved: SavedCapture<'_>, output: CaptureOutput) -> anyhow::Resul
 
 /// How the drop prompt names a capture: what it is, its file name, kind, stage and project, all
 /// passed through [`sanitize_display_text`].
-fn drop_summary(saved: SavedCapture<'_>) -> String {
-    let capture = saved.capture;
-    let what = if saved.question {
+fn drop_summary(capture: &FailedCapture, meta: Option<&FailedCaptureMeta>) -> String {
+    let what = if is_saved_question(capture, meta) {
         "question"
     } else {
         "capture"
@@ -640,7 +669,7 @@ fn drop_summary(saved: SavedCapture<'_>) -> String {
         .map(sanitize_display_text)
         .unwrap_or_else(|| capture.path().display().to_string());
     let mut details = vec![capture.kind_label().to_string()];
-    if let Some(m) = saved.meta {
+    if let Some(m) = meta {
         details.push(format!("stage:{}", sanitize_display_text(m.stage.as_str())));
         if let Some(ref p) = m.project {
             details.push(format!("proj:{}", sanitize_display_text(p)));
@@ -659,9 +688,10 @@ fn saved_clipboard<'a>(
 ) -> anyhow::Result<Option<&'a str>> {
     let clipboard = meta.and_then(|meta| meta.clipboard.as_deref());
     if clipboard.is_some() && mode.yes {
-        let name = sanitize_display_text(&file_name(capture.path()));
         bail!(
-            "`{name}` was saved with clipboard text, which only Review can attach, so `--yes` left it in the queue: run `taskvoice retry {name}` without `--yes`"
+            "`{}` was saved with clipboard text, which only Review can attach, so `--yes` left it where it is: run `{}` without `--yes`",
+            sanitize_display_text(&entry_name(capture.path())),
+            sanitize_display_text(&inbox_command(capture.path()))
         );
     }
     Ok(clipboard)
@@ -854,11 +884,7 @@ mod tests {
             stage: CaptureStage::from("asr\u{1b}[2J"),
             ..meta(Some("paper\u{7}"), dir.path(), None)
         };
-        let summary = drop_summary(SavedCapture {
-            capture: &capture,
-            meta: Some(&saved_meta),
-            question: false,
-        });
+        let summary = drop_summary(&capture, Some(&saved_meta));
         assert!(
             summary.starts_with("saved capture `20261222-120000.wav` (audio"),
             "{summary}"
